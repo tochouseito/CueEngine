@@ -150,6 +150,8 @@ class DX12FrameGraphFrames final
         std::array<std::uint64_t, 3> frequencies{};
 #if defined(CUE_ENABLE_TIMING_TRACE)
         std::array<std::uint64_t, 3> queueIdentities{};
+#endif
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
         std::uint64_t logicalFrame = 0;
 #endif
         std::vector<bool> recordedPasses;

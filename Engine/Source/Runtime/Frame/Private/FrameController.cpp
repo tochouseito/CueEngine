@@ -271,6 +271,8 @@ Result<bool> FrameController::advance()
         std::lock_guard lock(m_mutex);
         m_inputToRenderStartTimings.add(renderStart - frameStart);
     }
+    // Present を含む Render が始まる時点を、同じ Frame の外部イベントの基準にする
+    mark_tracy_frame(frame);
     TimingTraceScope traceRender("Frame.Render");
     auto renderResult = invoke_callback(m_render, frame, {}, "FrameController.render.exception");
     traceRender.finish();
@@ -634,6 +636,7 @@ Result<void> FrameController::render_loop(std::stop_token a_stopToken)
             std::lock_guard lock(m_mutex);
             m_inputToRenderStartTimings.add(start - inputSample);
         }
+        mark_tracy_frame(frame);
         TimingTraceScope traceRender("Frame.Render");
         auto result = invoke_callback(m_render, frame, a_stopToken, "FrameController.render.exception");
         traceRender.finish();

@@ -25,10 +25,33 @@ cmake --build --preset windows-vs2026-development --target CueSpikeTimingProbe C
 
 長時間の性能比較は CTest に登録しない。必要な実機操作は実行前に確認する。`scripts/capture_spike_etw.ps1` などの既存 Script は同じ実行 File 配置を参照できる。
 
+## TracyX で開発用 App を計測する
+
+TracyX の `tracyx-v1.1.0` を別の作業フォルダに用意する。Viewer と Agent は対象 App と別々に起動する。
+
+```powershell
+. scripts/vcpkg_environment.ps1
+$env:VCPKG_ROOT = get_vcpkg_root
+$tracySource = (Resolve-Path ../TracyX).Path
+$gameProject = (Resolve-Path Samples/RotateCube/RotateCube.cueproj).Path
+cmake --preset windows-vs2026 -DCUE_ENABLE_TRACYX=ON "-DCUE_TRACYX_SOURCE_DIR=$tracySource" "-DCUE_GAME_PROJECT=$gameProject"
+cmake --build --preset windows-vs2026-development --target Cue.GameAppPackage CueEditorHost CuePlayHost
+```
+
+1. `Build/Windows/x64/Development/App` のゲームを起動する。埋め込み Play で Script を見たい場合は `CuePlayHost.exe` を、SceneView の描画や Present を見たい場合は `CueEditorHost.exe` を対象にする。
+2. OS が選んだ TCP ポートを、対象の PID に対する `Get-NetTCPConnection -State Listen -OwningProcess <PID>` で確認する。ローカルで空いていれば通常は 8086 になる。
+3. 外部イベントも計測する場合は先に `TracyXAgent.exe <PID> <保存先>` を起動する。Viewer で `127.0.0.1` と手順 2 のポートへ接続する。CPU 区間だけなら Viewer で直接接続できる。
+
+Tracy の Frame 境界は Render 開始時に記録する。表示上の Frame 1 は FrameController の Frame 0 に対応する。
+GPU Pass の完了後に、提出時の Frame 番号と時間を Tracy の Messages に記録する。Viewer の Frame バーからフレームを選ぶと、`Frame Details` で CPU 区間と GPU Pass を確認できる。Agent と PresentMon Service を起動していれば、同じ番号の表示結果も確認できる。
+
+`CUE_ENABLE_TRACYX` は Debug と Development の計測を有効にする。Editor Play には上記でビルドした Editor と PlayHost を使う。
+開発用 App の生成は、上記の CMake 設定を持つビルドフォルダから実行する。
+
 ## 通常構成へ戻す
 
 ```powershell
-cmake --preset windows-vs2026 -DCUE_BUILD_PERFORMANCE_TOOLS=OFF -DCUE_ENABLE_TIMING_TRACE=OFF
+cmake --preset windows-vs2026 -DCUE_BUILD_PERFORMANCE_TOOLS=OFF -DCUE_ENABLE_TIMING_TRACE=OFF -DCUE_ENABLE_TRACYX=OFF
 pwsh -NoProfile -File scripts/codex_build.ps1
 ```
 

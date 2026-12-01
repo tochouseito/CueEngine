@@ -364,6 +364,10 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
                         timing.duration = std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(nanos));
                     else
                         timing.isAvailable = false;
+#if defined(CUE_ENABLE_TRACYX)
+                    if (timing.isAvailable)
+                        trace_tracy_gpu_pass(timing.name, frame.logicalFrame, timing.duration);
+#endif
                 }
 #if defined(CUE_ENABLE_TIMING_TRACE)
                 if (frame.recordedPasses[index])
@@ -611,7 +615,7 @@ Result<void> DX12FrameGraphFrames::mark_submitted(std::uint32_t a_frameIndex,
         return markResult;
     }
     frame.completion = std::move(a_completion);
-#if defined(CUE_ENABLE_TIMING_TRACE)
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
     frame.logicalFrame = timing_trace_frame();
 #endif
     return Result<void>::success();

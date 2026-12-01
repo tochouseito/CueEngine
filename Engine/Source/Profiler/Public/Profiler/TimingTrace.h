@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <limits>
 
+#include <Profiler/TracyProfiling.h>
+
 namespace cue
 {
 inline constexpr auto k_unknownTimingFrame = (std::numeric_limits<std::uint64_t>::max)();
@@ -73,6 +75,8 @@ namespace timing_trace_detail
 {
 #if defined(CUE_ENABLE_TIMING_TRACE)
 inline std::atomic<TimingTraceSink *> sink{nullptr};
+#endif
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
 inline thread_local std::uint64_t frame = k_unknownTimingFrame;
 #endif
 } // namespace timing_trace_detail
@@ -80,7 +84,7 @@ inline thread_local std::uint64_t frame = k_unknownTimingFrame;
 /// @brief 完了を回収した時点ではなく、提出した論理 Frame を保存するために使う
 inline std::uint64_t timing_trace_frame() noexcept
 {
-#if defined(CUE_ENABLE_TIMING_TRACE)
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
     return timing_trace_detail::frame;
 #else
     return k_unknownTimingFrame;
@@ -117,7 +121,7 @@ class TimingTraceFrame final
     /// @brief Frame の採用後にだけ呼び、未投入の待機へ別 Frame の ID を付けない
     explicit TimingTraceFrame(std::uint64_t a_frame) noexcept
     {
-#if defined(CUE_ENABLE_TIMING_TRACE)
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
         // 入れ子の Frame Scope へ入る前の論理 ID を退避する
         m_previous = timing_trace_detail::frame;
         timing_trace_detail::frame = a_frame;
@@ -129,7 +133,7 @@ class TimingTraceFrame final
     /// @brief 呼出元の Frame 対応を復元する
     ~TimingTraceFrame()
     {
-#if defined(CUE_ENABLE_TIMING_TRACE)
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
         // Scope 終了時に外側の論理 Frame ID へ戻す
         timing_trace_detail::frame = m_previous;
 #endif
@@ -138,7 +142,7 @@ class TimingTraceFrame final
     TimingTraceFrame &operator=(const TimingTraceFrame &) = delete;
 
   private:
-#if defined(CUE_ENABLE_TIMING_TRACE)
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
     std::uint64_t m_previous = k_unknownTimingFrame;
 #endif
 };
@@ -148,8 +152,14 @@ class TimingTraceScope final
 {
   public:
     /// @brief 固定名と任意の Fence 値などを開始点に関連付ける
-    explicit TimingTraceScope(const char *a_name, std::uint64_t a_detail = 0) noexcept
+    explicit TimingTraceScope(const char *a_name, std::uint64_t a_detail = 0,
+                              std::source_location a_location = std::source_location::current()) noexcept
     {
+#if defined(CUE_ENABLE_TRACYX)
+        m_zone = tracy_profiling_detail::begin_zone(a_name, timing_trace_frame(), a_location);
+#else
+        (void)a_location;
+#endif
 #if defined(CUE_ENABLE_TIMING_TRACE)
         m_sink = timing_trace_detail::sink.load(std::memory_order_acquire);
         // 時刻取得と記録の両 Callback が揃う場合だけ区間を開始する
@@ -191,11 +201,17 @@ class TimingTraceScope final
 #else
         (void)a_outcome;
 #endif
+#if defined(CUE_ENABLE_TRACYX)
+        tracy_profiling_detail::end_zone(m_zone);
+#endif
     }
     TimingTraceScope(const TimingTraceScope &) = delete;
     TimingTraceScope &operator=(const TimingTraceScope &) = delete;
 
   private:
+#if defined(CUE_ENABLE_TRACYX)
+    tracy_profiling_detail::Zone m_zone;
+#endif
 #if defined(CUE_ENABLE_TIMING_TRACE)
     TimingTraceSink *m_sink = nullptr;
     TimingTraceSpan m_span;

@@ -33,6 +33,14 @@ Windows 向け Texture Cook の初回に公式 Binary を取得し、Hash を照
 
 公式 Archive を CMake で Hash 検証して展開し、Header と x64 DLL／Import Library を変更せず利用する。NuGet restore は実行しない。Debug／Development の FrameGraph Pass の PIX Marker に使用し、Release では Marker を無効にする。Binary 配布時は DLL と上記 License／Notice を同梱する。
 
+## TracyX Client
+
+- 出自: [tochouseito/TracyX](https://github.com/tochouseito/TracyX)、`tracyx-v1.1.0`
+- 上流 Tracy: `0.15.0`（`aa5240ca19dd4978784b76f769f067cdda647615`）
+- License: [BSD 3-Clause](Licenses/TracyX-BSD-3-Clause.txt)、[libbacktrace Notice](Licenses/TracyX-libbacktrace.txt)
+
+開発者が `CUE_ENABLE_TRACYX=ON` と `CUE_TRACYX_SOURCE_DIR` を明示した Debug／Development に Client と Frame Bridge を静的 Link する。Viewer と Agent は TracyX の独立した配布物を利用する。Client を含む Binary と Source の再配布では、上記の Copyright、許諾条件と免責文を添付する。
+
 ## Dear ImGui
 
 - 出自: https://github.com/ocornut/imgui
