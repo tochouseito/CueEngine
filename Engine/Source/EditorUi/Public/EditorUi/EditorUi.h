@@ -146,6 +146,7 @@ struct EditorUiContext final
     bool isProjectOpen = true;
     bool canOpenProject = true;
     std::uint64_t sceneTextureId = 0;
+    std::uint64_t gameTextureId = 0;
     float displayWidth = 1280;
     float displayHeight = 720;
     std::string_view errorText;
@@ -186,6 +187,13 @@ struct EditorUiContext final
     }
 };
 
+/// @brief 直前の UI 描画で表示された View の画像
+struct EditorViewVisibility final
+{
+    bool isSceneVisible = false;
+    bool isGameVisible = false;
+};
+
 /// @brief ImGui の Panel と入力中の表示値を所有する。Scene や Preview World は変更しない
 /// Host が Main Thread で所有し、Current な ImGui Context 内の build_frame から draw を呼ぶ
 class EditorUi final
@@ -212,7 +220,9 @@ class EditorUi final
     /// Document / Context は呼出中だけ借用する。Current な ImGui Context と Main Thread を必要とする
     [[nodiscard]] Result<std::vector<EditorAction>> draw(const SceneDocument *a_document,
                                                          const EditorUiContext &a_context);
-    /// @brief 直前の draw で Scene View が Play 入力を受け取れると判定したか返す。Main Thread 専用
+    /// @brief 同じ Frame で描画が必要な View を Main Thread に返す
+    [[nodiscard]] EditorViewVisibility view_visibility() const noexcept;
+    /// @brief 直前の draw で Game View が Play 入力を受け取れると判定したか返す。Main Thread 専用
     [[nodiscard]] bool is_game_input_captured() const noexcept;
     /// @brief 入力 Buffer と確認応答を再同期し、次の操作・確認を受け付ける状態へ戻す
     /// Context 外から呼べる。表示中 Popup の回収は次の draw で行う

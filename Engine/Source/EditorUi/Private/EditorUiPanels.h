@@ -70,6 +70,8 @@ struct EditorUiState
     bool isAssetListVisible = false;
     bool isAssetBrowserVisible = true;
     bool hasInitializedLayout = false;
+    EditorViewVisibility viewVisibility;
+    bool wasGameViewPlaying = false;
     bool isGameInputCaptured = false;
     bool shouldResetLayout = false;
     bool isLogVisible = true;
@@ -224,8 +226,10 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
 void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                            std::vector<EditorAction> &a_actions);
-/// @brief 論理 Texture ID の Scene View を描き、実行中の Game が画像領域で入力を受け取れるか返す
+/// @brief 編集用 Camera の画像を表示し、実際に画像が見えているか返す
 [[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
+/// @brief Game Camera の画像を表示し、画像の可視性と Play 入力の取得状態を返す
+[[nodiscard]] bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, bool &a_inputCaptured);
 /// @brief 保存状態と回復可能な操作エラーを表示する
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state);
 /// @brief Host から借用した通知・エラーを全文表示する

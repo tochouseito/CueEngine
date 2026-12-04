@@ -105,6 +105,7 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         compositionConfig.configure = a_config.configure;
         compositionConfig.displayPass = std::move(a_config.displayPass);
         compositionConfig.displayPassFactory = a_config.displayPassFactory;
+        compositionConfig.isFinalColorClearEnabled = a_config.isFinalColorClearEnabled;
         // 抽象 Pass の組立てと論理 Plan の Build を先に完了させる
         auto compositionResult = create_main_frame_graph(colorDesc, {pipelines}, std::move(compositionConfig), a_progress);
         if (!compositionResult.has_value())
@@ -135,6 +136,7 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         result->m_clearColor = a_config.clearColor;
         result->m_frameCount = a_config.frameCount;
         result->m_hasOneShotDisplayPass = hasOneShotDisplayPass;
+        result->m_isFinalColorClearEnabled = a_config.isFinalColorClearEnabled;
         // Frame ごとの Callback 配列を先に確保し、記録時の生成を避ける
         auto cacheResult = result->build_execution_cache();
         if (!cacheResult.has_value())
@@ -835,6 +837,7 @@ Result<void> DX12MainFrameGraph::resize(const DX12ResourceContext &a_resources, 
     DX12MainFrameGraphConfig rebuildConfig;
     rebuildConfig.frameCount = m_frameCount;
     rebuildConfig.clearColor = m_clearColor;
+    rebuildConfig.isFinalColorClearEnabled = m_isFinalColorClearEnabled;
     try
     {
         // Callback の複製失敗は旧 Graph と BackBuffer に手を触れる前に返す

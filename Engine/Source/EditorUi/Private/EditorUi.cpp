@@ -102,12 +102,17 @@ void build_editor_layout(ImGuiID a_dockId, ImVec2 a_size)
     const auto folders = ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Left, 0.24f, nullptr, &assets);
     ImGui::DockBuilderDockWindow("Hierarchy###Objects##EditorObjects", hierarchy);
     ImGui::DockBuilderDockWindow("Scene View##EditorSceneView", top);
+    ImGui::DockBuilderDockWindow("Game View##EditorGameView", top);
     ImGui::DockBuilderDockWindow("Inspector##EditorInspector", inspector);
     ImGui::DockBuilderDockWindow("Project Folders###EditorProjectFolders", folders);
     ImGui::DockBuilderDockWindow("Assets###EditorAssets", assets);
     ImGui::DockBuilderDockWindow("Log###EditorLog", assets);
     ImGui::DockBuilderDockWindow("Build##EditorBuild", assets);
     ImGui::DockBuilderFinish(a_dockId);
+    if (auto *node = ImGui::DockBuilderGetNode(top))
+    {
+        node->SelectedTabId = ImHashStr("#TAB", 0, ImHashStr("Scene View##EditorSceneView"));
+    }
     // 初期配置では作成順に関係なくファイル一覧を最初に表示する
     if (auto *node = ImGui::DockBuilderGetNode(assets))
         node->SelectedTabId = ImHashStr("#TAB", 0, ImHashStr("Assets###EditorAssets"));
@@ -146,13 +151,26 @@ void draw_editor_dockspace(const EditorUiContext &a_context, EditorUiState &a_st
                                     ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
         if (a_state.shouldResetLayout || !hasSavedLayout)
             build_editor_layout(dockId, ImGui::GetContentRegionAvail());
-        else if (!ImGui::FindWindowSettingsByID(ImHashStr("Log###EditorLog")))
+        else
         {
-            // 旧 Layout の選択中 Tab を維持し、Log を開いたときは Assets と同じ Dock を使う
-            a_state.isLogVisible = false;
-            const auto *assets = ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
-            if (assets && assets->DockId && ImGui::DockBuilderGetNode(assets->DockId))
-                ImGui::DockBuilderDockWindow("Log###EditorLog", assets->DockId);
+            if (!ImGui::FindWindowSettingsByID(ImHashStr("Log###EditorLog")))
+            {
+                // 旧 Layout の選択中 Tab を維持し、Log を開いたときは Assets と同じ Dock を使う
+                a_state.isLogVisible = false;
+                const auto *assets = ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
+                if (assets && assets->DockId && ImGui::DockBuilderGetNode(assets->DockId))
+                {
+                    ImGui::DockBuilderDockWindow("Log###EditorLog", assets->DockId);
+                }
+            }
+            if (!ImGui::FindWindowSettingsByID(ImHashStr("Game View##EditorGameView")))
+            {
+                const auto *scene = ImGui::FindWindowSettingsByID(ImHashStr("Scene View##EditorSceneView"));
+                if (scene && scene->DockId && ImGui::DockBuilderGetNode(scene->DockId))
+                {
+                    ImGui::DockBuilderDockWindow("Game View##EditorGameView", scene->DockId);
+                }
+            }
         }
         a_state.hasInitializedLayout = true;
         a_state.shouldResetLayout = false;
@@ -410,6 +428,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
 {
     if (!ImGui::GetCurrentContext() || !m_state)
         return Result<std::vector<EditorAction>>::failure({ErrorCategory::InvalidState, "EditorUi.draw.context"});
+    m_state->viewVisibility = {};
     m_state->isGameInputCaptured = false;
     try
     {
@@ -440,7 +459,9 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         // Modal の初回 Frame も無効化し、Popup がまだ開く前の背景入力を処理しない
         const bool isInputBlocked =
             context.isUnsavedConfirmationRequested || wasScriptCreationRequested || context.scriptRemoval;
-        bool hasSceneViewFocus = false;
+        const bool focusGameView = context.isPlaying && !m_state->wasGameViewPlaying && !isInputBlocked;
+        m_state->wasGameViewPlaying = context.isPlaying;
+        bool hasGameViewFocus = false;
         ImGui::BeginDisabled(isInputBlocked);
         struct DisabledScope final
         {
@@ -461,13 +482,16 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
                 auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
                 if (!inspector.has_value())
                     return Result<std::vector<EditorAction>>::failure(*inspector.try_error());
-                hasSceneViewFocus = draw_scene_view(context, actions);
             }
             else
             {
                 draw_object_list(nullptr, context, *m_state, actions);
                 draw_empty_inspector(context);
-                (void)draw_scene_view(context, actions);
+            }
+            m_state->viewVisibility.isSceneVisible = draw_scene_view(context, actions);
+            if (context.gameTextureId != 0)
+            {
+                m_state->viewVisibility.isGameVisible = draw_game_view(context, focusGameView, hasGameViewFocus);
             }
             draw_asset_browser(context, *m_state, actions);
             draw_editor_log(context, *m_state);
@@ -493,7 +517,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
                                   m_state->shouldCloseUnsavedPopup, actions);
         // Menu や新規 Modal が同一 Frame に開いた場合も、ゲームへ操作を転送しない
         m_state->isGameInputCaptured =
-            hasSceneViewFocus && !isInputBlocked && !context.isBuildConfirmationRequested &&
+            hasGameViewFocus && !isInputBlocked && !context.isBuildConfirmationRequested &&
             !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
             !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         return Result<std::vector<EditorAction>>::success(std::move(actions));
@@ -507,6 +531,11 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
 bool EditorUi::is_game_input_captured() const noexcept
 {
     return m_state && m_state->isGameInputCaptured;
+}
+
+EditorViewVisibility EditorUi::view_visibility() const noexcept
+{
+    return m_state ? m_state->viewVisibility : EditorViewVisibility{};
 }
 
 void EditorUi::reset() noexcept
@@ -523,6 +552,8 @@ void EditorUi::reset() noexcept
     m_state->playTransform = {};
     m_state->hierarchy = {};
     m_state->wasPlaying = false;
+    m_state->wasGameViewPlaying = false;
+    m_state->viewVisibility = {};
     m_state->isGameInputCaptured = false;
     m_state->shouldCloseScriptCreationPopup |= m_state->isScriptCreationRequested;
     m_state->isScriptCreationRequested = false;

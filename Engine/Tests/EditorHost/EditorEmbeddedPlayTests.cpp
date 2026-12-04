@@ -87,6 +87,8 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     config.scriptModule = a_module;
     config.gameConfiguration = cue::current_game_build_configuration();
     config.imgui.settingsFile.clear();
+    // 正常な Play では二つの画像を並べ、同じ UI 記録で両方の SRV を参照する
+    config.imgui.isDockingEnabled = a_mode != 6;
     config.logging.isFileEnabled = false;
     config.buildUi = [] { return cue::Result<void>::success(); };
     config.createBackend = [](cue::IFileSystem *a_files, cue::Clock &a_clock)

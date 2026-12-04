@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +22,24 @@ class MeshData;
 
 /// @brief GPU Texture の現行世代が設定予算を超える要求を表す診断
 inline constexpr std::string_view k_textureBudgetError = "SceneRenderer.texture_budget";
+
+/// @brief Scene Renderer の二番目の描画結果を読む Pass と共有する資源名
+inline constexpr char k_secondaryViewColor[] = "SecondaryViewColor";
+
+/// @brief 同じ Snapshot から必要な描画だけを作る。補助 Camera を指定しなければ本来の Camera を使う
+struct SceneRenderViews final
+{
+    bool isPrimaryVisible = true;
+    bool isSecondaryVisible = false;
+    std::optional<RenderCameraData> primaryCamera;
+};
+
+/// @brief Main Graph の既定 Clear を使う構成と、ビュー内で Clear する構成を指定する
+struct SceneRenderPassOptions final
+{
+    bool hasSecondaryView = false;
+    bool shouldClearPrimaryColor = false;
+};
 
 /// @brief Project の永続 Mesh ID と、その ID に登録する不変の CPU Geometry
 struct SceneMeshDesc final
@@ -66,13 +85,14 @@ class ISceneRenderer
     /// true は公開済みまたは未要求、false は転送中。失敗時は従来の世代を維持する
     [[nodiscard]] virtual Result<bool> poll_material_update() = 0;
     /// @brief Main から採用 Frame の描画値を一度だけ渡す。最大 64 未消費 Frame を保持する
-    [[nodiscard]] virtual Result<void> publish_frame(std::uint64_t a_frame, SceneRenderSnapshot a_snapshot) = 0;
+    [[nodiscard]] virtual Result<void> publish_frame(std::uint64_t a_frame, SceneRenderSnapshot a_snapshot,
+                                                    SceneRenderViews a_views = {}) = 0;
     /// @brief 同じ Frame の Snapshot を選択し、記録 Callback 復帰後は取消・失敗でも回収する
     /// Callback は同じ Thread で Graph を実行する。再入・並行 render_frame は禁止する
     [[nodiscard]] virtual Result<void> render_frame(std::uint64_t a_frame,
                                                     const std::function<Result<void>()> &a_record) = 0;
-    /// @brief FinalColor へ描画する Pass 群を未構築 Graph に登録する。失敗した Graph は破棄する
-    [[nodiscard]] virtual Result<void> add_passes(FrameGraph &a_graph) = 0;
+    /// @brief FinalColor と必要なら二番目の描画先へ描く Pass を登録する。失敗した Graph は破棄する
+    [[nodiscard]] virtual Result<void> add_passes(FrameGraph &a_graph, SceneRenderPassOptions a_options = {}) = 0;
     /// @brief Frame 排出後の再構成で未消費 Snapshot を破棄する
     [[nodiscard]] virtual Result<void> discard_pending() = 0;
     /// @brief Graph 破棄後に Snapshot を回収して MeshHandle を退役する。繰返し呼べる

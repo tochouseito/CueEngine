@@ -75,9 +75,8 @@ void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAct
     if (hasChanged && camera.to_matrix().has_value())
         emit_editor_action(a_actions, EditorActionKind::SetSceneViewCamera, {}, camera);
 }
-} // namespace
-
-bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
+/// @brief Dock されていない場合も両方の View を並べて表示できる初期位置を決める
+void set_view_panel_position(const EditorUiContext &a_context, bool a_isGameView)
 {
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
@@ -85,11 +84,39 @@ bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
     const float left = (std::min)(240.0f, width * 0.22f);
     const float right = (std::min)(300.0f, width * 0.27f);
     const float top = editor_panel_top();
-    set_initial_panel(viewport->WorkPos.x + left, top, (std::max)(width - left - right, 64.0f),
+    const float centerWidth = (std::max)(width - left - right, 128.0f);
+    const float panelWidth = a_context.gameTextureId ? centerWidth * 0.5f : centerWidth;
+    const float x = viewport->WorkPos.x + left + (a_isGameView ? panelWidth : 0.0f);
+    set_initial_panel(x, top, panelWidth,
                       (std::max)(height - (top - viewport->Pos.y) - 32 - a_context.reservedBottomHeight, 64.0f));
+}
+
+/// @brief 描画先と同じ Aspect で表示し、完全に Clip された画像は描画要求から外す
+bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId)
+{
+    const auto available = ImGui::GetContentRegionAvail();
+    if (available.x <= 0 || available.y <= 0)
+    {
+        return false;
+    }
+    const float aspect = (std::max)(a_context.displayWidth, 1.0f) / (std::max)(a_context.displayHeight, 1.0f);
+    ImVec2 size{available.x, available.x / aspect};
+    if (size.y > available.y)
+    {
+        size = {available.y * aspect, available.y};
+    }
+    const auto cursor = ImGui::GetCursorPos();
+    ImGui::SetCursorPos({cursor.x + (available.x - size.x) * 0.5f, cursor.y + (available.y - size.y) * 0.5f});
+    ImGui::Image(ImTextureRef(static_cast<ImTextureID>(a_textureId)), size);
+    return ImGui::IsItemVisible();
+}
+} // namespace
+
+bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
+{
+    set_view_panel_position(a_context, false);
     PanelScope panel(a_context.text("Scene View##EditorSceneView", "シーンビュー###Scene View##EditorSceneView"),
-                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar |
-                         (a_context.isPlaying ? ImGuiWindowFlags_NoNavInputs : 0));
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
     if (!panel.is_visible())
     {
         return false;
@@ -107,57 +134,67 @@ bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
     }
     {
         EditorDisabledScope disabled(!a_context.sceneViewCamera);
-        if (ImGui::SmallButton(a_context.text("Scene camera", "シーンカメラ###Scene camera")))
+        if (ImGui::SmallButton(a_context.text("Reset Camera", "カメラをリセット###Reset Camera")))
+        {
             emit_editor_action(a_actions, EditorActionKind::ResetSceneViewCamera);
+        }
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled(a_context.sceneViewCamera ? a_context.text("Editor camera", "エディターカメラ")
-                                                  : a_context.text("Scene camera", "シーンカメラ"));
+    ImGui::TextDisabled(a_context.text("RMB + WASD/QE: move | RMB drag: look | Wheel: dolly",
+                                       "右ボタン＋WASD/QE で移動、右ドラッグで視点変更、ホイールで前後移動"));
+    const bool isVisible = draw_view_image(a_context, a_context.sceneTextureId);
+    if (isVisible)
+    {
+        navigate_scene_view(a_context, a_actions);
+    }
+    return isVisible;
+}
+
+bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, bool &a_inputCaptured)
+{
+    set_view_panel_position(a_context, true);
+    if (a_focusOnPlay)
+    {
+        ImGui::SetNextWindowFocus();
+    }
+    PanelScope panel(a_context.text("Game View##EditorGameView", "ゲームビュー###Game View##EditorGameView"),
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar |
+                         (a_context.isPlaying ? ImGuiWindowFlags_NoNavInputs : 0));
+    if (!panel.is_visible())
+    {
+        return false;
+    }
+    if (!a_context.isProjectOpen)
+    {
+        ImGui::TextUnformatted(a_context.text("Open a project from File > Open Project...",
+                                              "「ファイル」→「プロジェクトを開く...」から開いてください。"));
+        return false;
+    }
+    if (!a_context.isSceneViewEnabled)
+    {
+        ImGui::TextUnformatted(a_context.text("Game View unavailable.", "ゲームビューを利用できません。"));
+        return false;
+    }
     if (a_context.isPlaying)
     {
-        ImGui::SameLine();
         ImGui::TextUnformatted(a_context.script.isWaitingForDebugger
                                    ? a_context.text("Waiting for debugger", "デバッガーの接続待ち")
                                : a_context.isPlayBusy ? a_context.text("Play transition...", "再生状態を切り替え中...")
                                                       : a_context.text("Playing", "再生中"));
-    }
-    if (a_context.isPlaying)
-    {
         ImGui::TextDisabled(a_context.text("Click the image to send game input.",
                                            "画像をクリックするとゲームに入力できます。"));
     }
-    else
+    const bool isVisible = draw_view_image(a_context, a_context.gameTextureId);
+    if (isVisible && a_context.isPlaying && !a_context.isPlayBusy && ImGui::IsItemHovered() &&
+        !ImGui::IsAnyItemActive())
     {
-        ImGui::TextDisabled(a_context.text("RMB + WASD/QE: move | RMB drag: look | Wheel: dolly",
-                                           "右ボタン＋WASD/QE で移動、右ドラッグで視点変更、ホイールで前後移動"));
+        // Image は Active ID を持たないため、クリックで Game View に明示的に Focus を移す
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+        {
+            ImGui::SetWindowFocus();
+        }
+        a_inputCaptured = ImGui::IsWindowFocused();
     }
-    const auto available = ImGui::GetContentRegionAvail();
-    if (available.x <= 0 || available.y <= 0)
-    {
-        return false;
-    }
-    const float aspect = width / height;
-    ImVec2 size{available.x, available.x / aspect};
-    if (size.y > available.y)
-        size = {available.y * aspect, available.y};
-    const auto cursor = ImGui::GetCursorPos();
-    ImGui::SetCursorPos({cursor.x + (available.x - size.x) * 0.5f, cursor.y + (available.y - size.y) * 0.5f});
-    ImGui::Image(ImTextureRef(static_cast<ImTextureID>(a_context.sceneTextureId)), size);
-    if (!a_context.isPlaying)
-    {
-        navigate_scene_view(a_context, a_actions);
-        return false;
-    }
-    if (a_context.isPlayBusy || !ImGui::IsItemHovered() || ImGui::IsAnyItemActive())
-    {
-        return false;
-    }
-    // Image は Active ID を持たないため、このクリックで明示的に Scene View へ Focus を移す
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
-    {
-        ImGui::SetWindowFocus();
-    }
-    return ImGui::IsWindowFocused();
+    return isVisible;
 }
 
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state)

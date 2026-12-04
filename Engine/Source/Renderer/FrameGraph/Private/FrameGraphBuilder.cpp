@@ -425,7 +425,8 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(GpuB
 }
 
 /// @brief 名前付きの Default Buffer を登録する
-Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std::string a_name, GpuBufferDesc a_desc)
+Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std::string a_name, GpuBufferDesc a_desc,
+                                                                           bool a_allowsAliasing)
 {
     if (a_desc.byteSize == 0 || a_desc.memory != GpuMemoryUsage::Default)
     {
@@ -436,6 +437,7 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std:
     resource.name = std::move(a_name);
     resource.kind = GpuResourceKind::Buffer;
     resource.bufferDesc = a_desc;
+    resource.allowsAliasing = a_allowsAliasing;
     return add_resource(std::move(resource));
 }
 
@@ -1090,7 +1092,8 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                                      last.textureDesc.isRenderTarget == resource.textureDesc.isRenderTarget &&
                                          last.textureDesc.isDepthStencil == resource.textureDesc.isDepthStencil;
                                  // Queue を跨ぐ Resource の終了遷移は最終合流に置くため、途中 Alias 再利用を行わない
-                                 return !usesMultipleQueues(resource) && !usesMultipleQueues(last) &&
+                                 return resource.allowsAliasing && last.allowsAliasing &&
+                                        !usesMultipleQueues(resource) && !usesMultipleQueues(last) &&
                                         a_slot.kind == resource.kind && isSameTextureHeap &&
                                         *last.lastUse < *resource.firstUse;
                              });

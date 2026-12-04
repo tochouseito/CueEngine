@@ -42,6 +42,7 @@ struct DX12MainFrameGraphConfig final
     std::unique_ptr<FrameGraphPass> displayPass;
     // サイズ変更後の Graph に同じ実体を再利用せず、新しい表示 Pass を生成する
     std::function<std::unique_ptr<FrameGraphPass>()> displayPassFactory;
+    bool isFinalColorClearEnabled = true;
 };
 
 /// @brief 旧 FrameGraphPass 契約で本番描画 Graph を構築・記録する
@@ -177,6 +178,7 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     std::array<float, 4> m_clearColor{};
     std::uint32_t m_frameCount = 0;
     bool m_hasOneShotDisplayPass = false;
+    bool m_isFinalColorClearEnabled = true;
     std::shared_ptr<ICommandCompletion> m_latestCompletion;
 };
 } // namespace cue::dx12

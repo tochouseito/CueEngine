@@ -127,6 +127,8 @@ struct FrameGraphResourcePlan final
     GpuResourceHandle poolHandle;
     // 再利用する一時資源も Graph 終了時に初期条件へ戻すか
     bool restoreFinalState = false;
+    // false の一時資源は Placed のまま、同じ物理領域を他の資源と共有しない
+    bool allowsAliasing = true;
     /// Build で集約した用途。記録時に全 Pass を再走査しない
     bool isWritten = false;
     /// Transition / UAV State は Read 宣言でも他 Graph の同時 State 使用を排他する
@@ -249,8 +251,9 @@ class FrameGraphBuilder final
     /// @brief Default Buffer を論理的な一時 Resource として登録する
     [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_buffer(GpuBufferDesc a_desc);
 
-    /// @brief 名前を付けて一時 Buffer を登録する
-    [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_buffer(std::string a_name, GpuBufferDesc a_desc);
+    /// @brief 名前を付けて一時 Buffer を登録する。Alias を禁止して固有の GPU アドレスを保持できる
+    [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_buffer(std::string a_name, GpuBufferDesc a_desc,
+                                                                          bool a_allowsAliasing = true);
 
     /// @brief 二次元 Texture を論理的な一時 Resource として登録する
     [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_texture2d(GpuTexture2DDesc a_desc);

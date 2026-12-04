@@ -206,11 +206,12 @@ class EditorImGuiRenderer final : public IImGuiRenderer
                           : Result<void>::failure({ErrorCategory::InvalidState, "EditorImGuiRenderer.manager"});
     }
 
-    /// @brief 今回の物理 FinalColor を Scene View の論理参照へ解決して記録する
+    /// @brief 今回の Scene / Game 描画先を各 View の論理参照へ解決して記録する
     [[nodiscard]] Result<void> record_scene_draw_data(FrameGraphContext &a_context,
-                                                      FrameGraphResourceHandle a_source) override
+                                                      FrameGraphResourceHandle a_scene,
+                                                      FrameGraphResourceHandle a_game) override
     {
-        return *m_manager ? (*m_manager)->record_draw_data(a_context, a_source)
+        return *m_manager ? (*m_manager)->record_draw_data(a_context, a_scene, a_game)
                           : Result<void>::failure({ErrorCategory::InvalidState, "EditorImGuiRenderer.manager"});
     }
 
@@ -404,8 +405,15 @@ Result<ProfilerSnapshot> EditorHost::profiler_snapshot() const
 MainFrameGraphConfig EditorHost::prepare_graph(MainFrameGraphConfig a_config)
 {
     auto configure = std::move(a_config.configure);
-    a_config.configure = [this, configure = std::move(configure)](FrameGraph &a_graph,
-                                                                  FrameGraphResourceHandle a_finalColor) -> Result<void>
+    m_hasSceneView = !a_config.displayPass && !a_config.displayPassFactory;
+    // 注入 Pass は従来どおり利用できるよう、呼出側の構成にはその Clear 規則を適用する
+    if (m_hasSceneView && !configure)
+    {
+        a_config.isFinalColorClearEnabled = false;
+    }
+    const bool clearsPrimary = !a_config.isFinalColorClearEnabled;
+    a_config.configure = [this, configure = std::move(configure), clearsPrimary](
+                             FrameGraph &a_graph, FrameGraphResourceHandle a_finalColor) -> Result<void>
     {
         if (configure)
         {
@@ -415,17 +423,17 @@ MainFrameGraphConfig EditorHost::prepare_graph(MainFrameGraphConfig a_config)
         }
         if (!m_sceneRenderer)
             return Result<void>::success();
-        return m_sceneRenderer->add_passes(a_graph);
+        return m_sceneRenderer->add_passes(a_graph, {m_hasSceneView, clearsPrimary});
     };
     // 表示 Pass が未指定のときだけ Editor の ImGuiPass を注入する
-    if (!a_config.displayPass && !a_config.displayPassFactory)
+    if (m_hasSceneView)
     {
-        m_hasSceneView = true;
-        // Resize 後の新しい Graph Handle を持つ Pass を作る。Manager と Texture Heap は継続所有する
+        // Resize 後の新しい Graph の描画先を UI の論理 Texture へ接続する
         a_config.displayPassFactory = [this]()
         {
-            return std::make_unique<ImGuiPass>(std::make_unique<EditorImGuiRenderer>(m_imgui),
-                                               has_preview() || m_enableProjectOpening);
+            const bool hasViews = m_sceneRenderer != nullptr;
+            return std::make_unique<ImGuiPass>(std::make_unique<EditorImGuiRenderer>(m_imgui), hasViews,
+                                               hasViews ? std::string_view(k_secondaryViewColor) : std::string_view{});
         };
     }
     return a_config;
@@ -1227,9 +1235,11 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     m_frameTiming = frameTiming.take_value();
     m_uiTiming = uiTiming.take_value();
     traceStatistics.finish();
+    EditorViewVisibility viewVisibility;
+    math::floatTransform sceneCameraOrigin{{0, 0, 3}};
     // 子 Process の失敗は編集用 World に伝播させず、ImGui の Lock 外で回収する
     auto built = m_imgui->build_frame(
-        [this]() -> Result<void>
+        [this, &viewVisibility, &sceneCameraOrigin]() -> Result<void>
         {
             // Host 独自の UI も Modal 中に変更を要求しないよう無効化する
             ImGui::BeginDisabled(m_editing && m_editing->pendingChange.has_value());
@@ -1243,6 +1253,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             context.language = m_editing->language;
             context.drawGraphicsPreferences = [this] { return build_graphics_preferences_ui(); };
             context.sceneTextureId = k_sceneViewTextureId;
+            context.gameTextureId = m_hasSceneView && m_sceneRenderer ? k_gameViewTextureId : 0;
             context.displayWidth = display.x;
             context.displayHeight = display.y;
             context.errorText = m_editing->error;
@@ -1299,7 +1310,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.playScene = m_editing->playScene ? &*m_editing->playScene : nullptr;
             }
             context.sceneViewCamera = m_editing->sceneViewCamera;
-            if (m_editing->application && !context.isPlaying && !context.sceneViewCamera)
+            if (m_editing->application)
             {
                 const auto &objects = m_editing->application->document().scene().descriptor().objects;
                 for (const auto &object : objects)
@@ -1309,12 +1320,13 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                         const auto pose = m_editing->application->read_preview_world_pose(object.objectId);
                         if (pose.has_value())
                         {
-                            context.sceneCameraTransform = *pose.try_value();
+                            sceneCameraOrigin = *pose.try_value();
                         }
                         break;
                     }
                 }
             }
+            context.sceneCameraTransform = sceneCameraOrigin;
             if (m_gameBuildService)
             {
                 const auto &status = m_gameBuildService->status();
@@ -1362,6 +1374,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             }
             m_imgui->set_game_input_captured(m_editing->window && m_editing->window->is_focused() &&
                                              m_editing->ui->is_game_input_captured());
+            viewVisibility = m_editing->ui->view_visibility();
             m_editing->actions = actions.take_value();
             return Result<void>::success();
         });
@@ -1374,6 +1387,12 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     if (m_sceneRenderer)
     {
         SceneRenderSnapshot frameScene;
+        SceneRenderViews views;
+        if (m_hasSceneView)
+        {
+            views.isPrimaryVisible = viewVisibility.isSceneVisible;
+            views.isSecondaryVisible = viewVisibility.isGameVisible;
+        }
         const auto state = play_state();
         const bool isPlayActive = state == PlayState::Starting || state == PlayState::Running ||
                                   state == PlayState::Stopping || state == PlayState::WaitingForDebugger;
@@ -1391,20 +1410,23 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 return Result<void>::failure(*snapshot.try_error());
             frameScene = snapshot.take_value();
         }
-        if (m_editing && m_editing->sceneViewCamera)
+        if (m_hasSceneView && views.isPrimaryVisible && m_editing)
         {
-            auto view = math::view_from_transform(*m_editing->sceneViewCamera);
+            // Play 側の Camera と分離し、編集時の基準姿勢または View 内の操作で視点を決める
+            auto view = math::view_from_transform(m_editing->sceneViewCamera.value_or(sceneCameraOrigin));
             if (!view.has_value())
                 return Result<void>::failure(*view.try_error());
-            if (!frameScene.camera)
-                frameScene.camera.emplace();
-            frameScene.camera->view = view.take_value();
+            views.primaryCamera = RenderCameraData{view.take_value()};
         }
         if (isPlayActive && m_editing && m_editing->window)
         {
             const auto size = m_editing->window->client_size();
-            auto valid = validate_editor_play_view(frameScene, float((std::max)(size.width, 1u)) /
-                                                                   float((std::max)(size.height, 1u)));
+            const float aspect = float((std::max)(size.width, 1u)) / float((std::max)(size.height, 1u));
+            auto valid = validate_editor_play_view(frameScene, aspect);
+            if (valid.has_value() && views.primaryCamera)
+            {
+                valid = validate_editor_play_view(frameScene, aspect, &*views.primaryCamera);
+            }
             if (!valid.has_value())
             {
                 // 有限な入力同士でも積で Overflow する。ゲーム値の異常を Editor の描画失敗へ伝播させない
@@ -1437,7 +1459,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 }
             }
         }
-        auto published = m_sceneRenderer->publish_frame(a_frame, std::move(frameScene));
+        auto published = m_sceneRenderer->publish_frame(a_frame, std::move(frameScene), std::move(views));
         if (!published.has_value())
             return published;
     }

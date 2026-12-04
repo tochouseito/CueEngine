@@ -386,6 +386,7 @@ int test_play_view_ui()
     liveScene.objects.back().transform->position.x = 11;
     cue::EditorUiContext display;
     display.sceneTextureId = 0xCE003;
+    display.gameTextureId = 0xCE004;
     display.isPlaying = true;
     display.canStop = true;
     display.playSessionId = 17;
@@ -453,12 +454,17 @@ int test_play_view_ui()
     display.playSessionId = 18;
     CUE_EDITOR_UI_CHECK(advance());
 
-    // Play 画像に Focus を戻した間だけゲーム入力を許可し、Editor Camera と Editor Shortcut は動かさない
+    // 2 枚を同時に表示し、Game View の操作は Editor Camera や Shortcut に伝播させない
     auto *view = ImGui::FindWindowByName("Scene View##EditorSceneView");
-    CUE_EDITOR_UI_CHECK(view != nullptr);
+    auto *gameView = ImGui::FindWindowByName("Game View##EditorGameView");
+    CUE_EDITOR_UI_CHECK(view != nullptr && gameView != nullptr);
+    CUE_EDITOR_UI_CHECK(ui->view_visibility().isSceneVisible && ui->view_visibility().isGameVisible);
+    CUE_EDITOR_UI_CHECK(has_texture(static_cast<ImTextureID>(display.sceneTextureId)) &&
+                        has_texture(static_cast<ImTextureID>(display.gameTextureId)));
     const auto center = view->Rect().GetCenter();
-    ImGui::FocusWindow(view);
-    io.AddMousePosEvent(center.x, center.y);
+    const auto gameCenter = gameView->Rect().GetCenter();
+    ImGui::FocusWindow(gameView);
+    io.AddMousePosEvent(gameCenter.x, gameCenter.y);
     CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
     io.AddMouseWheelEvent(0, 1);
     io.AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -472,23 +478,23 @@ int test_play_view_ui()
     CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
     display.isUnsavedConfirmationRequested = false;
     CUE_EDITOR_UI_CHECK(advance());
-    ImGui::FocusWindow(view);
+    ImGui::FocusWindow(gameView);
     io.AddMousePosEvent(0, 0);
-    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
-    display.isPlaying = false;
     CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
     CUE_EDITOR_UI_CHECK(!application->document().is_transform_editing());
 
-    // SceneView 内の Wheel は表示 Camera のみを動かし、外側の入力は受け取らない
+    // Play 中も Scene View の Wheel は Editor Camera だけを動かす
     ImGui::FocusWindow(view);
     io.AddMousePosEvent(center.x, center.y);
-    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
     io.AddMouseWheelEvent(0, 1);
     auto camera = frame(*ui, application->document(), display);
     CUE_EDITOR_UI_CHECK(camera.has_value() && camera.try_value()->size() == 1);
     CUE_EDITOR_UI_CHECK(camera.try_value()->front().kind == cue::EditorActionKind::SetSceneViewCamera);
     CUE_EDITOR_UI_CHECK(camera.try_value()->front().transform.position.z == 2.5f);
     display.sceneViewCamera = camera.try_value()->front().transform;
+    display.isPlaying = false;
+    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
     io.AddMousePosEvent(view->DC.CursorStartPos.x + 35, view->DC.CursorStartPos.y + ImGui::GetFrameHeight() * 0.5f);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
     io.AddMouseButtonEvent(0, true);
@@ -534,6 +540,7 @@ int main()
     auto ui = uiResult.take_value();
     cue::EditorUiContext display;
     display.sceneTextureId = 0xCE001;
+    display.gameTextureId = 0xCE005;
     CUE_EDITOR_UI_CHECK(!ui->draw(application->document(), display).has_value());
 
     std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
@@ -551,6 +558,21 @@ int main()
     auto idle = frame(*ui, application->document(), display);
     CUE_EDITOR_UI_CHECK(idle.has_value() && idle.try_value()->empty());
     CUE_EDITOR_UI_CHECK(has_texture(static_cast<ImTextureID>(display.sceneTextureId)));
+    // 同じ Dock の非選択 Tab は画像も描画要求も生成しない
+    CUE_EDITOR_UI_CHECK(ui->view_visibility().isSceneVisible && !ui->view_visibility().isGameVisible);
+    CUE_EDITOR_UI_CHECK(!has_texture(static_cast<ImTextureID>(display.gameTextureId)));
+    auto *gameTab = ImGui::FindWindowByName("Game View##EditorGameView");
+    auto *sceneTab = ImGui::FindWindowByName("Scene View##EditorSceneView");
+    CUE_EDITOR_UI_CHECK(gameTab && sceneTab);
+    ImGui::FocusWindow(gameTab);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(!ui->view_visibility().isSceneVisible && ui->view_visibility().isGameVisible);
+    CUE_EDITOR_UI_CHECK(!has_texture(static_cast<ImTextureID>(display.sceneTextureId)) &&
+                        has_texture(static_cast<ImTextureID>(display.gameTextureId)));
+    ImGui::FocusWindow(sceneTab);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
 
     // 初回 Frame と旧 Layout のどちらでも Menu の表示・入力領域を各 Panel が覆わない
     auto *menu = ImGui::FindWindowByName("##MainMenuBar");

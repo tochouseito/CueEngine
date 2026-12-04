@@ -62,6 +62,7 @@ struct Capture final
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     bool readsCommandCount = false;
+    bool shouldCapture = true;
 
     /// @brief 現在の FinalColor に対応する RowPitch と Readback Buffer を用意する
     cue::Result<void> prepare(std::uint32_t a_width, std::uint32_t a_height)
@@ -145,13 +146,14 @@ class CapturePass final : public cue::FrameGraphPass
 {
   public:
     /// @brief Test Owner が GPU 完了まで維持するコピー先を借用する
-    explicit CapturePass(Capture &a_capture) : m_capture(a_capture)
+    explicit CapturePass(Capture &a_capture, bool a_isSecondary = false)
+        : m_capture(a_capture), m_isSecondary(a_isSecondary)
     {
     }
     /// @brief PIX と Graph 計画に固定の名前を公開する
     const char *name() const noexcept override
     {
-        return "CaptureFinalColor";
+        return m_isSecondary ? "CaptureSecondaryColor" : "CaptureFinalColor";
     }
     /// @brief MeshPass と同じ Graphics Queue に Copy を記録する
     cue::QueueType type() const noexcept override
@@ -161,15 +163,15 @@ class CapturePass final : public cue::FrameGraphPass
     /// @brief 新 Graph の FinalColor Handle と寸法を取得する
     cue::Result<void> setup(cue::FrameGraphBuilder &a_builder) override
     {
-        auto color = a_builder.get_texture("FinalColorTexture");
+        auto color = a_builder.get_texture(m_isSecondary ? cue::k_secondaryViewColor : "FinalColorTexture");
         if (!color.has_value())
             return cue::Result<void>::failure(*color.try_error());
         m_color = color.take_value();
-        auto depth = a_builder.get_texture("SceneDepth");
+        auto depth = a_builder.get_texture(m_isSecondary ? "SecondaryViewDepth" : "SceneDepth");
         if (!depth.has_value())
             return cue::Result<void>::failure(*depth.try_error());
         m_depth = depth.take_value();
-        auto counts = a_builder.get_buffer("Scene.IndirectCounts");
+        auto counts = a_builder.get_buffer(m_isSecondary ? "Secondary.Scene.IndirectCounts" : "Scene.IndirectCounts");
         if (!counts.has_value())
             return cue::Result<void>::failure(*counts.try_error());
         m_counts = counts.take_value();
@@ -192,6 +194,10 @@ class CapturePass final : public cue::FrameGraphPass
     /// @brief 宣言済み FinalColor から Readback Buffer へ Native Copy を記録する
     cue::Result<void> execute(cue::FrameGraphContext &a_context) override
     {
+        if (!m_capture.shouldCapture)
+        {
+            return cue::Result<void>::success();
+        }
         auto *native = dynamic_cast<cue::dx12::DX12FrameGraphContext *>(&a_context);
         if (!native || !native->resource(m_color) || !native->resource(m_depth))
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "SceneTest.capture_context"});
@@ -220,6 +226,7 @@ class CapturePass final : public cue::FrameGraphPass
 
   private:
     Capture &m_capture;
+    bool m_isSecondary;
     cue::FrameGraphResourceHandle m_color;
     cue::FrameGraphResourceHandle m_depth;
     cue::FrameGraphResourceHandle m_counts;
@@ -723,6 +730,73 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     CHECK(verify_debug_messages(*device->device()));
     CHECK(graph->shutdown().has_value());
     graph.reset();
+
+    // 1 Frame の Cube を二つの Camera から描き、別々の Color / Depth と間接引数を使うことを確認する
+    Capture secondary;
+    secondary.device = device->device();
+    cue::dx12::DX12MainFrameGraphConfig dualConfig;
+    dualConfig.clearColor = {0.02f, 0.03f, 0.04f, 1.0f};
+    dualConfig.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle)
+    {
+        auto added = renderer->add_passes(a_graph, {true, false});
+        if (!added.has_value())
+        {
+            return added;
+        }
+        added = a_graph.add_pass(std::make_unique<CapturePass>(capture));
+        if (!added.has_value())
+        {
+            return added;
+        }
+        return a_graph.add_pass(std::make_unique<CapturePass>(secondary, true));
+    };
+    auto dual = cue::dx12::DX12MainFrameGraph::create(*backend->get_resource_context(), *backend->get_swap_chain(),
+                                                     std::move(dualConfig));
+    CHECK(dual.has_value());
+    graph = dual.take_value();
+    cue::math::floatTransform sideCamera;
+    sideCamera.position.x = 3;
+    sideCamera.rotation = *rotation.try_value();
+    auto side = cue::math::view_from_transform(sideCamera);
+    CHECK(side.has_value());
+    const cue::RenderCameraData sideView{side.take_value()};
+    CHECK(renderer->publish_frame(20, base, {true, true, sideView}).has_value() && record(20));
+    const auto scenePixel = capture.center();
+    const auto gamePixel = secondary.center();
+    CHECK(scenePixel.has_value() && (*scenePixel.try_value())[0] > 180 && (*scenePixel.try_value())[2] < 80);
+    CHECK(gamePixel.has_value() && (*gamePixel.try_value())[2] > 180 && (*gamePixel.try_value())[0] < 80);
+
+    // 非表示 Camera の投影値が不正でも、表示中の描画や Graph 枠を汚染しない
+    auto hiddenCamera = sideView;
+    hiddenCamera.nearClip = 0.0f;
+    capture.shouldCapture = false;
+    CHECK(renderer->publish_frame(21, base, {false, true, hiddenCamera}).has_value() && record(21));
+    const auto gameOnlyPixel = secondary.center();
+    CHECK(gameOnlyPixel.has_value() && *gameOnlyPixel.try_value() == *gamePixel.try_value());
+    auto sceneOnly = base;
+    sceneOnly.camera = hiddenCamera;
+    secondary.shouldCapture = false;
+    capture.shouldCapture = true;
+    CHECK(renderer->publish_frame(22, sceneOnly, {true, false, sideView}).has_value() && record(22));
+    const auto sceneOnlyPixel = capture.center();
+    CHECK(sceneOnlyPixel.has_value() && *sceneOnlyPixel.try_value() == *scenePixel.try_value());
+    capture.shouldCapture = false;
+    CHECK(renderer->publish_frame(23, sceneOnly, {false, false, hiddenCamera}).has_value() && record(23));
+
+    capture.shouldCapture = true;
+    secondary.shouldCapture = true;
+    CHECK(graph->resize(*backend->get_resource_context(), 80, 72).has_value());
+    CHECK(renderer->publish_frame(24, base, {true, true, sideView}).has_value() && record(24));
+    const auto resizedScene = capture.center();
+    const auto resizedGame = secondary.center();
+    CHECK(resizedScene.has_value() && *resizedScene.try_value() == *scenePixel.try_value());
+    CHECK(resizedGame.has_value() && *resizedGame.try_value() == *gamePixel.try_value());
+    CHECK(verify_debug_messages(*device->device()));
+    CHECK(graph->shutdown().has_value());
+    graph.reset();
+    secondary.readback.reset();
+    secondary.depthReadback.reset();
+    secondary.countReadback.reset();
     capture.readback.reset();
     capture.depthReadback.reset();
     capture.countReadback.reset();

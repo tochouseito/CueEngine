@@ -877,6 +877,7 @@ Result<void> WindowsHost::initialize()
     graphConfig.configure = m_config.graph.configure;
     graphConfig.displayPass = std::move(m_config.graph.displayPass);
     graphConfig.displayPassFactory = m_config.graph.displayPassFactory;
+    graphConfig.isFinalColorClearEnabled = m_config.graph.isFinalColorClearEnabled;
     if (m_config.isStartupGraphPreparedInBackground)
     {
         auto prepared =
@@ -1458,6 +1459,7 @@ Result<void> WindowsHost::apply_pending_settings()
         graphConfig.clearColor = settings.presentation.clearColor;
         graphConfig.configure = m_config.graph.configure;
         graphConfig.displayPassFactory = m_config.graph.displayPassFactory;
+        graphConfig.isFinalColorClearEnabled = m_config.graph.isFinalColorClearEnabled;
         // 新しい GPU 枠数に対応する Graph と物理資源を作り直す
         auto graph = dx12::DX12MainFrameGraph::create(*m_state->dx12Backend->get_resource_context(),
                                                       *m_state->dx12Backend->get_swap_chain(), std::move(graphConfig),

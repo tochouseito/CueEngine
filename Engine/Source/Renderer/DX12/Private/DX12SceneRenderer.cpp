@@ -172,6 +172,7 @@ struct SceneRendererState final
     struct PublishedFrame final
     {
         SceneRenderSnapshot snapshot;
+        SceneRenderViews views;
         std::shared_ptr<const sceneMeshSet> meshAssets;
         std::shared_ptr<const dx12::SceneMaterialSet> materials;
     };
@@ -221,7 +222,8 @@ constexpr std::array<BufferSpec, BufferCount> k_buffers = {{
     {"Scene.IndirectArguments", {k_maxDraws * sizeof(IndirectDraw), GpuMemoryUsage::Default, true}},
     {"Scene.IndirectCounts", {k_maxDraws * sizeof(std::uint32_t), GpuMemoryUsage::Default, true}},
 }};
-constexpr std::array k_uploadBuffers = {Transforms, Candidates, MeshRanges, Pages};
+constexpr std::size_t k_viewCount = 2;
+constexpr std::array k_sharedUploadBuffers = {Candidates, MeshRanges, Pages};
 
 struct DrawPage final
 {
@@ -245,8 +247,35 @@ struct MeshFrame final
 struct MeshGraph final
 {
     std::shared_ptr<SceneRendererState> scene;
-    std::array<FrameGraphResourceHandle, BufferCount> buffers{};
+    std::array<std::array<FrameGraphResourceHandle, BufferCount>, k_viewCount> buffers{};
     std::array<MeshFrame, k_maxFrames> frames{};
+    SceneRenderPassOptions options;
+
+    /// @brief GPU 枠で有効な View 数を Graph 構築時に固定する
+    [[nodiscard]] std::size_t view_count() const noexcept
+    {
+        return options.hasSecondaryView ? k_viewCount : 1;
+    }
+
+    /// @brief 記録中の Frame に対する可視性を Main の UI 状態と同じ値で判定する
+    [[nodiscard]] bool is_visible(std::size_t a_view) const noexcept
+    {
+        const auto &active = scene->active;
+        return active && (a_view == 0 ? active->views.isPrimaryVisible : active->views.isSecondaryVisible);
+    }
+
+    /// @brief 主 View だけ Camera を上書きできる。可視でない View に加えて Camera のない View も空描画にする
+    [[nodiscard]] const RenderCameraData *camera(std::size_t a_view) const noexcept
+    {
+        if (!is_visible(a_view))
+        {
+            return nullptr;
+        }
+        const auto &active = *scene->active;
+        const auto &camera = a_view == 0 && active.views.primaryCamera ? active.views.primaryCamera
+                                                                      : active.snapshot.camera;
+        return camera ? &*camera : nullptr;
+    }
 };
 
 /// @brief Ready から転送中に変わった Page は今の Frame だけ見送る
@@ -290,12 +319,25 @@ class MeshUploadPass final : public FrameGraphPass
     /// @brief 後続 Pass の入出力となる Default Buffer を確保する
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
-        for (std::size_t index = 0; index < k_buffers.size(); ++index)
+        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
         {
-            auto created = a_builder.create_transient_buffer(k_buffers[index].name, k_buffers[index].desc);
-            if (!created.has_value())
-                return Result<void>::failure(*created.try_error());
-            m_graph->buffers[index] = created.take_value();
+            for (std::size_t index = 0; index < k_buffers.size(); ++index)
+            {
+                if (view != 0 && index >= Candidates && index <= Pages)
+                {
+                    m_graph->buffers[view][index] = m_graph->buffers[0][index];
+                    continue;
+                }
+                const auto &spec = k_buffers[index];
+                const auto name = view == 0 ? std::string(spec.name) : std::string("Secondary.") + spec.name;
+                // Root SRV / UAV は GPU アドレスしか渡さないため、別 View の Buffer と同じ領域を共有しない
+                auto created = a_builder.create_transient_buffer(name, spec.desc, !m_graph->options.hasSecondaryView);
+                if (!created.has_value())
+                {
+                    return Result<void>::failure(*created.try_error());
+                }
+                m_graph->buffers[view][index] = created.take_value();
+            }
         }
         return Result<void>::success();
     }
@@ -303,12 +345,21 @@ class MeshUploadPass final : public FrameGraphPass
     /// @brief Upload 先だけを宣言し、固定 State の Upload Heap は GPU 枠で保持する
     Result<void> describe_resources(FrameGraphBuilder &a_builder) override
     {
-        for (const auto buffer : k_uploadBuffers)
+        for (const auto buffer : k_sharedUploadBuffers)
         {
-            auto used = a_builder.use(m_graph->buffers[buffer], FrameGraphAccess::Write,
+            auto used = a_builder.use(m_graph->buffers[0][buffer], FrameGraphAccess::Write,
                                       FrameGraphResourceState::CopyDestination);
             if (!used.has_value())
                 return used;
+        }
+        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+        {
+            auto used = a_builder.use(m_graph->buffers[view][Transforms], FrameGraphAccess::Write,
+                                      FrameGraphResourceState::CopyDestination);
+            if (!used.has_value())
+            {
+                return used;
+            }
         }
         return Result<void>::success();
     }
@@ -331,14 +382,34 @@ class MeshUploadPass final : public FrameGraphPass
             return Result<void>::success();
         const auto &snapshot = scene.active->snapshot;
         const auto &meshAssets = *scene.active->meshAssets;
+        // 同じ候補と Page を共有し、Camera に依存する行列だけを可視 View ごとに準備する
+        std::array<const RenderCameraData *, k_viewCount> cameras{};
+        std::array<math::float4x4, k_viewCount> projections{};
+        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+        {
+            const auto *camera = m_graph->camera(view);
+            if (camera)
+            {
+                auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
+                                                          float(a_context.width()) / float(a_context.height()),
+                                                          camera->nearClip, camera->farClip);
+                if (!projection.has_value())
+                {
+                    return Result<void>::failure(*projection.try_error());
+                }
+                cameras[view] = camera;
+                projections[view] = projection.take_value();
+            }
+        }
+        if (std::ranges::none_of(cameras, [](const auto *a_camera) { return a_camera != nullptr; }))
+        {
+            return Result<void>::success();
+        }
         frame.materials = scene.active->materials;
-        if (!snapshot.camera || !frame.materials)
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.Upload.camera"});
-        const auto projection = math::perspective_rh_zo(snapshot.camera->verticalFovRadians,
-                                                        float(a_context.width()) / float(a_context.height()),
-                                                        snapshot.camera->nearClip, snapshot.camera->farClip);
-        if (!projection.has_value())
-            return Result<void>::failure(*projection.try_error());
+        if (!frame.materials)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Scene.Upload.materials"});
+        }
 
         std::map<std::string_view, std::optional<std::uint32_t>> resolved;
         // Mesh と Material の存在する組だけを密に並べ、最大数の積で Batch を確保しない
@@ -350,9 +421,15 @@ class MeshUploadPass final : public FrameGraphPass
         std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> groupIndices;
         std::vector<DrawGroup> groups;
         std::vector<Candidate> candidates;
-        std::vector<matrixRecord> transforms;
+        std::array<std::vector<matrixRecord>, k_viewCount> transforms;
         candidates.reserve(snapshot.objects.size());
-        transforms.reserve(snapshot.objects.size());
+        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+        {
+            if (cameras[view])
+            {
+                transforms[view].reserve(snapshot.objects.size());
+            }
+        }
         for (const auto &object : snapshot.objects)
         {
             auto [entry, inserted] = resolved.try_emplace(object.meshId);
@@ -385,15 +462,28 @@ class MeshUploadPass final : public FrameGraphPass
             if (newGroup)
                 groups.push_back({meshIndex});
             ++groups[group->second].candidateCount;
-            const auto wvp = object.world * snapshot.camera->view * *projection.try_value();
-            if (!math::is_finite(wvp))
-                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.Upload.transform"});
-            matrixRecord packed{};
-            for (std::size_t row = 0; row < 4; ++row)
-                for (std::size_t column = 0; column < 4; ++column)
-                    packed[row * 4 + column] = wvp.values[row][column];
-            candidates.push_back({static_cast<std::uint32_t>(transforms.size()), group->second, materialId});
-            transforms.push_back(packed);
+            for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+            {
+                if (!cameras[view])
+                {
+                    continue;
+                }
+                const auto wvp = object.world * cameras[view]->view * projections[view];
+                if (!math::is_finite(wvp))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.Upload.transform"});
+                }
+                matrixRecord packed{};
+                for (std::size_t row = 0; row < 4; ++row)
+                {
+                    for (std::size_t column = 0; column < 4; ++column)
+                    {
+                        packed[row * 4 + column] = wvp.values[row][column];
+                    }
+                }
+                transforms[view].push_back(packed);
+            }
+            candidates.push_back({static_cast<std::uint32_t>(candidates.size()), group->second, materialId});
         }
         if (candidates.empty())
             return Result<void>::success();
@@ -433,14 +523,13 @@ class MeshUploadPass final : public FrameGraphPass
         for (auto &candidate : candidates)
             candidate.groupIndex = remap[candidate.groupIndex];
 
-        const std::array payloads = {std::as_bytes(std::span<const matrixRecord>{transforms}),
-                                     std::as_bytes(std::span<const Candidate>{candidates}),
+        const std::array payloads = {std::as_bytes(std::span<const Candidate>{candidates}),
                                      std::as_bytes(std::span<const MeshRange>{meshRanges}),
                                      std::as_bytes(std::span<const Page>{pages})};
         if (!frame.upload)
         {
-            std::uint64_t capacity = 0;
-            for (const auto buffer : k_uploadBuffers)
+            std::uint64_t capacity = m_graph->view_count() * k_buffers[Transforms].desc.byteSize;
+            for (const auto buffer : k_sharedUploadBuffers)
                 capacity += k_buffers[buffer].desc.byteSize;
             auto created = dx12::DX12GpuResource::create_buffer(
                 *scene.resources->device.device(), {capacity, GpuMemoryUsage::Upload}, L"CueEngine Scene Upload");
@@ -449,17 +538,34 @@ class MeshUploadPass final : public FrameGraphPass
             frame.upload = created.take_value();
         }
         std::uint64_t offset = 0;
-        for (std::size_t index = 0; index < payloads.size(); ++index)
+        const auto upload = [&](FrameGraphResourceHandle a_target, std::span<const std::byte> a_payload)
         {
-            const auto payload = payloads[index];
-            auto written = frame.upload->write(offset, payload);
+            auto written = frame.upload->write(offset, a_payload);
             if (!written.has_value())
                 return written;
-            auto copied = native->copy_upload_buffer(*frame.upload, m_graph->buffers[k_uploadBuffers[index]],
-                                                     payload.size(), offset);
+            auto copied = native->copy_upload_buffer(*frame.upload, a_target, a_payload.size(), offset);
+            offset += a_payload.size();
+            return copied;
+        };
+        for (std::size_t index = 0; index < payloads.size(); ++index)
+        {
+            auto copied = upload(m_graph->buffers[0][k_sharedUploadBuffers[index]], payloads[index]);
             if (!copied.has_value())
+            {
                 return copied;
-            offset += payload.size();
+            }
+        }
+        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+        {
+            if (!transforms[view].empty())
+            {
+                auto copied = upload(m_graph->buffers[view][Transforms],
+                                     std::as_bytes(std::span<const matrixRecord>{transforms[view]}));
+                if (!copied.has_value())
+                {
+                    return copied;
+                }
+            }
         }
         frame.candidateCount = static_cast<std::uint32_t>(candidates.size());
         frame.groupCount = static_cast<std::uint32_t>(groups.size());
@@ -525,14 +631,15 @@ class MeshComputePass final : public FrameGraphPass
 {
   public:
     /// @brief 一つの Compute 段階と、その段階だけが使う Binding を設定する
-    MeshComputePass(std::shared_ptr<MeshGraph> a_graph, ComputeStage a_stage)
-        : m_graph(std::move(a_graph)), m_stage(a_stage)
+    MeshComputePass(std::shared_ptr<MeshGraph> a_graph, ComputeStage a_stage, std::size_t a_view)
+        : m_graph(std::move(a_graph)), m_stage(a_stage), m_view(a_view),
+          m_name(a_view == 0 ? a_stage.name : std::string("Secondary.") + a_stage.name)
     {
     }
     /// @brief GPU 計測で各段階を区別する
     const char *name() const noexcept override
     {
-        return m_stage.name;
+        return m_name.c_str();
     }
     /// @brief Graphics Queue 上の Compute として Copy・Draw と同じ Timeline で動かす
     QueueType type() const noexcept override
@@ -569,7 +676,7 @@ class MeshComputePass final : public FrameGraphPass
         {
             const bool isUav = binding.type == RootParameterType::UnorderedAccess;
             auto used = a_builder.use(
-                m_graph->buffers[binding.buffer], isUav ? FrameGraphAccess::Write : FrameGraphAccess::Read,
+                m_graph->buffers[m_view][binding.buffer], isUav ? FrameGraphAccess::Write : FrameGraphAccess::Read,
                 isUav ? FrameGraphResourceState::UnorderedAccess : FrameGraphResourceState::NonPixelShaderRead);
             if (!used.has_value())
                 return used;
@@ -581,8 +688,10 @@ class MeshComputePass final : public FrameGraphPass
     Result<void> execute(FrameGraphContext &a_context) override
     {
         const auto &frame = m_graph->frames[a_context.frame_index()];
-        if (frame.candidateCount == 0)
+        if (frame.candidateCount == 0 || !m_graph->camera(m_view))
+        {
             return Result<void>::success();
+        }
         auto pipeline = a_context.set_compute_pipeline(m_pipeline);
         if (!pipeline.has_value())
             return pipeline;
@@ -594,7 +703,7 @@ class MeshComputePass final : public FrameGraphPass
         for (std::uint32_t index = 0; index < m_stage.bindings.size(); ++index)
         {
             const auto &binding = m_stage.bindings[index];
-            const auto handle = m_graph->buffers[binding.buffer];
+            const auto handle = m_graph->buffers[m_view][binding.buffer];
             auto bound = binding.type == RootParameterType::UnorderedAccess
                              ? a_context.bind_buffer_uav(handle, index + 1)
                              : a_context.bind_buffer_srv(handle, index + 1);
@@ -612,6 +721,8 @@ class MeshComputePass final : public FrameGraphPass
   private:
     std::shared_ptr<MeshGraph> m_graph;
     ComputeStage m_stage;
+    std::size_t m_view;
+    std::string m_name;
     PipelineStateHandle m_pipeline;
 };
 
@@ -620,13 +731,13 @@ class MeshPass final : public FrameGraphPass
 {
   public:
     /// @brief Mesh の借用と GPU 用バッチを生成側の Pass と共有する
-    explicit MeshPass(std::shared_ptr<MeshGraph> a_graph) : m_graph(std::move(a_graph))
+    MeshPass(std::shared_ptr<MeshGraph> a_graph, std::size_t a_view) : m_graph(std::move(a_graph)), m_view(a_view)
     {
     }
     /// @brief PIX と GPU 計測で使う Pass 名を返す
     const char *name() const noexcept override
     {
-        return "MeshPass";
+        return m_view == 0 ? "MeshPass" : "Secondary.MeshPass";
     }
     /// @brief 記録先は引数生成と同じ Graphics Queue
     QueueType type() const noexcept override
@@ -644,20 +755,31 @@ class MeshPass final : public FrameGraphPass
         auto colorDesc = a_builder.texture_desc(m_color);
         if (!colorDesc.has_value())
             return Result<void>::failure(*colorDesc.try_error());
-        m_format = colorDesc.try_value()->format;
+        const auto colorFormat = colorDesc.take_value();
+        m_format = colorFormat.format;
+        m_clearColor = colorFormat.clearColor;
+        if (m_view != 0)
+        {
+            auto secondary = a_builder.create_transient_texture2d(k_secondaryViewColor, colorFormat);
+            if (!secondary.has_value())
+            {
+                return Result<void>::failure(*secondary.try_error());
+            }
+            m_color = secondary.take_value();
+        }
         GpuTexture2DDesc depthDesc;
-        depthDesc.width = colorDesc.try_value()->width;
-        depthDesc.height = colorDesc.try_value()->height;
+        depthDesc.width = colorFormat.width;
+        depthDesc.height = colorFormat.height;
         depthDesc.format = GpuTextureFormat::D32Float;
         depthDesc.isDepthStencil = true;
-        auto depth = a_builder.create_transient_texture2d("SceneDepth", depthDesc);
+        auto depth = a_builder.create_transient_texture2d(m_view == 0 ? "SceneDepth" : "SecondaryViewDepth", depthDesc);
         if (!depth.has_value())
             return Result<void>::failure(*depth.try_error());
         m_depth = depth.take_value();
         const auto &scene = *m_graph->scene;
 
         RootSignatureDesc root;
-        root.name = "MeshPass.Root";
+        root.name = std::string(name()) + ".Root";
         root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 0, 0, 1},
                            {RootParameterType::ShaderResource, ShaderVisibility::Vertex, 0},
                            {RootParameterType::ShaderResource, ShaderVisibility::Vertex, 1},
@@ -677,7 +799,7 @@ class MeshPass final : public FrameGraphPass
         if (!pixel.has_value())
             return Result<void>::failure(*pixel.try_error());
         GraphicsPipelineStateDesc pipeline;
-        pipeline.name = "MeshPass.Pipeline";
+        pipeline.name = std::string(name()) + ".Pipeline";
         pipeline.rootSignature = rootResult.take_value();
         pipeline.vertexShader = vertex.take_value();
         pipeline.pixelShader = pixel.take_value();
@@ -703,18 +825,19 @@ class MeshPass final : public FrameGraphPass
     /// @brief 描画先と Compute の書き込み結果を Graph に宣言する
     Result<void> describe_resources(FrameGraphBuilder &a_builder) override
     {
+        const auto &buffers = m_graph->buffers[m_view];
         const std::array uses = {
             FrameGraphUse{m_color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget},
             FrameGraphUse{m_depth, FrameGraphAccess::Write, FrameGraphResourceState::DepthWrite},
-            FrameGraphUse{m_graph->buffers[Transforms], FrameGraphAccess::Read,
+            FrameGraphUse{buffers[Transforms], FrameGraphAccess::Read,
                           FrameGraphResourceState::NonPixelShaderRead},
-            FrameGraphUse{m_graph->buffers[Candidates], FrameGraphAccess::Read,
+            FrameGraphUse{buffers[Candidates], FrameGraphAccess::Read,
                           FrameGraphResourceState::NonPixelShaderRead},
-            FrameGraphUse{m_graph->buffers[Instances], FrameGraphAccess::Read,
+            FrameGraphUse{buffers[Instances], FrameGraphAccess::Read,
                           FrameGraphResourceState::NonPixelShaderRead},
-            FrameGraphUse{m_graph->buffers[Arguments], FrameGraphAccess::Read,
+            FrameGraphUse{buffers[Arguments], FrameGraphAccess::Read,
                           FrameGraphResourceState::IndirectArgument},
-            FrameGraphUse{m_graph->buffers[CommandCounts], FrameGraphAccess::Read,
+            FrameGraphUse{buffers[CommandCounts], FrameGraphAccess::Read,
                           FrameGraphResourceState::IndirectArgument},
         };
         for (const auto &use : uses)
@@ -729,6 +852,19 @@ class MeshPass final : public FrameGraphPass
     /// @brief バッチの先頭と描画インスタンス件数を GPU 生成の引数・Count Buffer から取得する
     Result<void> execute(FrameGraphContext &a_context) override
     {
+        // 非表示の View には Clear / Draw を記録せず、次の表示 Frame で初期化する
+        if (!m_graph->is_visible(m_view))
+        {
+            return Result<void>::success();
+        }
+        if (m_view != 0 || m_graph->options.shouldClearPrimaryColor)
+        {
+            auto color = a_context.clear_render_target(m_color, m_clearColor);
+            if (!color.has_value())
+            {
+                return color;
+            }
+        }
         auto *native = dynamic_cast<dx12::DX12FrameGraphContext *>(&a_context);
         if (!native)
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshPass.context"});
@@ -740,21 +876,21 @@ class MeshPass final : public FrameGraphPass
         if (!targets.has_value())
             return targets;
         auto clear = a_context.clear_depth(m_depth, 1.0f);
-        if (!clear.has_value() || frame.candidateCount == 0)
+        if (!clear.has_value() || frame.candidateCount == 0 || !m_graph->camera(m_view))
             return clear;
         auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
         if (!viewport.has_value())
             return viewport;
-        const std::array srvs = {m_graph->buffers[Transforms], m_graph->buffers[Candidates],
-                                 m_graph->buffers[Instances]};
+        const auto &buffers = m_graph->buffers[m_view];
+        const std::array srvs = {buffers[Transforms], buffers[Candidates], buffers[Instances]};
         for (std::uint32_t index = 0; index < srvs.size(); ++index)
         {
             auto bound = a_context.bind_buffer_srv(srvs[index], index + 1);
             if (!bound.has_value())
                 return bound;
         }
-        auto *arguments = native->indirect_buffer(m_graph->buffers[Arguments]);
-        auto *counts = native->indirect_buffer(m_graph->buffers[CommandCounts]);
+        auto *arguments = native->indirect_buffer(buffers[Arguments]);
+        auto *counts = native->indirect_buffer(buffers[CommandCounts]);
         if (!arguments || !counts)
             return Result<void>::failure({ErrorCategory::InvalidState, "MeshPass.indirect_buffers"});
         return native->record_external_graphics(
@@ -799,10 +935,12 @@ class MeshPass final : public FrameGraphPass
 
   private:
     std::shared_ptr<MeshGraph> m_graph;
+    std::size_t m_view;
     FrameGraphResourceHandle m_color;
     FrameGraphResourceHandle m_depth;
     PipelineStateHandle m_pipeline;
     GpuTextureFormat m_format = GpuTextureFormat::Rgba8Unorm;
+    std::array<float, 4> m_clearColor{};
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_signature;
 };
 
@@ -890,12 +1028,12 @@ class SceneRenderer final : public ISceneRenderer
         return m_state->assetTransfers;
     }
     /// @brief 非消費 Frame の容量と値を検証して公開する
-    Result<void> publish_frame(std::uint64_t a_frame, SceneRenderSnapshot a_snapshot) override
+    Result<void> publish_frame(std::uint64_t a_frame, SceneRenderSnapshot a_snapshot, SceneRenderViews a_views) override
     {
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped || !m_state->materials || !m_state->meshAssets || m_state->pending.size() >= k_maxFrames ||
             (m_state->lastPublished && a_frame <= *m_state->lastPublished) || a_snapshot.objects.size() > k_maxDraws ||
-            (!a_snapshot.objects.empty() && !a_snapshot.camera))
+            (!a_snapshot.objects.empty() && !a_snapshot.camera && !a_views.primaryCamera))
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.publish_frame"});
         try
         {
@@ -913,7 +1051,8 @@ class SceneRenderer final : public ISceneRenderer
                         {ErrorCategory::InvalidArgument, "SceneRenderer.material_id:" + *object.materialId});
             }
             m_state->pending.emplace(
-                a_frame, SceneRendererState::PublishedFrame{std::move(a_snapshot), m_state->meshAssets, m_state->materials});
+                a_frame, SceneRendererState::PublishedFrame{std::move(a_snapshot), std::move(a_views),
+                                                            m_state->meshAssets, m_state->materials});
             m_state->lastPublished = a_frame;
             return Result<void>::success();
         }
@@ -951,7 +1090,7 @@ class SceneRenderer final : public ISceneRenderer
         return result;
     }
     /// @brief Resize 後にも新しい論理 Handle と Frame 資源を使う Pass 群を登録する
-    Result<void> add_passes(FrameGraph &a_graph) override
+    Result<void> add_passes(FrameGraph &a_graph, SceneRenderPassOptions a_options) override
     {
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped)
@@ -960,16 +1099,27 @@ class SceneRenderer final : public ISceneRenderer
         {
             auto graph = std::make_shared<MeshGraph>();
             graph->scene = m_state;
+            graph->options = a_options;
             auto added = a_graph.add_pass(std::make_unique<MeshUploadPass>(graph));
             if (!added.has_value())
                 return added;
-            for (const auto &stage : k_computeStages)
+            for (std::size_t view = 0; view < graph->view_count(); ++view)
             {
-                added = a_graph.add_pass(std::make_unique<MeshComputePass>(graph, stage));
+                for (const auto &stage : k_computeStages)
+                {
+                    added = a_graph.add_pass(std::make_unique<MeshComputePass>(graph, stage, view));
+                    if (!added.has_value())
+                    {
+                        return added;
+                    }
+                }
+                added = a_graph.add_pass(std::make_unique<MeshPass>(graph, view));
                 if (!added.has_value())
+                {
                     return added;
+                }
             }
-            return a_graph.add_pass(std::make_unique<MeshPass>(std::move(graph)));
+            return Result<void>::success();
         }
         catch (const std::bad_alloc &)
         {

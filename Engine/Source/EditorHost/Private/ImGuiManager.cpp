@@ -839,7 +839,8 @@ Result<ImGuiTransferInfo> ImGuiManager::transfer_info() const
 }
 
 /// @brief Owner の直接記録または有効な Render Scope 内から、一度だけ描画を記録する
-Result<void> ImGuiManager::record_draw_data(FrameGraphContext &a_context, FrameGraphResourceHandle a_sceneSource)
+Result<void> ImGuiManager::record_draw_data(FrameGraphContext &a_context, FrameGraphResourceHandle a_sceneSource,
+                                           FrameGraphResourceHandle a_gameSource)
 {
     TimingTraceScope traceScope("ImGui.Record");
     if (std::this_thread::get_id() != m_ownerId && g_recordingManager != this)
@@ -864,7 +865,7 @@ Result<void> ImGuiManager::record_draw_data(FrameGraphContext &a_context, FrameG
             return Result<void>::failure({ErrorCategory::InvalidState, "ImGuiManager.record.duplicate"});
         }
         // Worker 経路は Main の可変 DrawData ではなく Snapshot を記録する
-        auto result = m_state->renderer->record(snapshot.draw, a_context, a_sceneSource);
+        auto result = m_state->renderer->record(snapshot.draw, a_context, a_sceneSource, a_gameSource);
         snapshot.wasRecorded = result.has_value();
         return result;
     }
@@ -885,7 +886,7 @@ Result<void> ImGuiManager::record_draw_data(FrameGraphContext &a_context, FrameG
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "ImGuiManager.draw_data"});
     }
-    auto recorded = m_state->renderer->record(*draw, a_context, a_sceneSource);
+    auto recorded = m_state->renderer->record(*draw, a_context, a_sceneSource, a_gameSource);
     if (recorded.has_value())
     {
         m_state->lastRecordedFrame = m_state->info.frames;

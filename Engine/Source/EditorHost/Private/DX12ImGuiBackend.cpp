@@ -51,19 +51,24 @@ class ContextScope final
     ImGuiContext *m_previous;
 };
 
-/// @brief Snapshot 内の論理 Scene 参照だけを記録中の Native ID へ置き換え、復帰時に戻す
-class SceneTextureScope final
+constexpr std::array k_viewTextureIds = {static_cast<ImTextureID>(k_sceneViewTextureId),
+                                         static_cast<ImTextureID>(k_gameViewTextureId)};
+constexpr auto k_noViewSlot = (std::numeric_limits<std::size_t>::max)();
+
+/// @brief Snapshot 内の論理 View 参照を記録中の Native ID へ置き換え、復帰時に戻す
+class ViewTextureScope final
 {
   public:
     /// @brief Render 所有の Snapshot のみを変更し、Main の DrawData には触れない
-    SceneTextureScope(ImDrawData &a_draw, ImTextureID a_native) : m_draw(a_draw), m_native(a_native)
+    ViewTextureScope(ImDrawData &a_draw, ImTextureID a_logical, ImTextureID a_native)
+        : m_draw(a_draw), m_logical(a_logical), m_native(a_native)
     {
-        replace(static_cast<ImTextureID>(k_sceneViewTextureId), m_native);
+        replace(m_logical, m_native);
     }
     /// @brief 記録が失敗・例外になった場合も論理参照を復元する
-    ~SceneTextureScope()
+    ~ViewTextureScope()
     {
-        replace(m_native, static_cast<ImTextureID>(k_sceneViewTextureId));
+        replace(m_native, m_logical);
     }
 
   private:
@@ -76,6 +81,7 @@ class SceneTextureScope final
                     command.TexRef = ImTextureRef(a_to);
     }
     ImDrawData &m_draw;
+    ImTextureID m_logical;
     ImTextureID m_native;
 };
 } // namespace
@@ -99,8 +105,8 @@ class DX12ImGuiBackend::State final
     dx12::DX12GpuCommandQueue *queue = nullptr;
     std::unique_ptr<dx12::DX12DescriptorAllocator> allocator;
     std::vector<Descriptor> descriptors;
-    // Scene 用 Slot は物理 Graph 枠ごとに分離し、Main が作る論理 Texture ID とは独立する
-    std::vector<std::size_t> sceneSlots;
+    // 同じ GPU 枠の Scene / Game へ別々の SRV を割り当て、両方を同じ UI 記録から読めるようにする
+    std::vector<std::array<std::size_t, k_viewTextureIds.size()>> viewSlots;
     ImGuiRendererInfo info;
     GpuTextureFormat format = GpuTextureFormat::Rgba8Unorm;
     bool isInitialized = false;
@@ -230,13 +236,13 @@ class DX12ImGuiBackend::State final
                            { return a_slot.handle.is_valid() && !a_slot.isReserved && a_slot.gpu.ptr == a_id; });
     }
 
-    /// @brief 現在の物理 FinalColor を UI 専用 Heap へ登録する。旧利用 Fence の完了後だけ書き換える
-    [[nodiscard]] Result<ImTextureID> prepare_scene(dx12::DX12FrameGraphContext &a_context,
-                                                    FrameGraphResourceHandle a_source)
+    /// @brief View の物理 Texture を UI 専用 Heap へ登録する。旧利用 Fence の完了後だけ書き換える
+    [[nodiscard]] Result<ImTextureID> prepare_view(dx12::DX12FrameGraphContext &a_context,
+                                                   FrameGraphResourceHandle a_source, std::size_t a_view)
     {
         const auto frame = a_context.frame_index();
         auto *resource = a_context.resource(a_source);
-        if (frame >= sceneSlots.size() || !resource)
+        if (frame >= viewSlots.size() || !resource)
             return Result<ImTextureID>::failure({ErrorCategory::InvalidArgument, "ImGuiDX12.scene.resource"});
         const auto desc = resource->GetDesc();
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
@@ -244,8 +250,8 @@ class DX12ImGuiBackend::State final
             (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
              desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT))
             return Result<ImTextureID>::failure({ErrorCategory::InvalidArgument, "ImGuiDX12.scene.format"});
-        auto &index = sceneSlots[frame];
-        if (index == (std::numeric_limits<std::size_t>::max)())
+        auto &index = viewSlots[frame][a_view];
+        if (index == k_noViewSlot)
         {
             auto reserved = reserve(1);
             if (!reserved.has_value())
@@ -272,16 +278,23 @@ class DX12ImGuiBackend::State final
     /// @brief Queue 完了後の Scene 用 Descriptor を公式 Texture と分けて返却する
     [[nodiscard]] Result<void> release_scene_views()
     {
-        for (auto &index : sceneSlots)
+        for (auto &frame : viewSlots)
         {
-            if (index == (std::numeric_limits<std::size_t>::max)())
-                continue;
-            auto released = allocator->release(descriptors[index].handle);
-            if (!released.has_value())
-                return released;
-            descriptors[index] = {};
-            index = (std::numeric_limits<std::size_t>::max)();
-            --info.activeDescriptors;
+            for (auto &index : frame)
+            {
+                if (index == k_noViewSlot)
+                {
+                    continue;
+                }
+                auto released = allocator->release(descriptors[index].handle);
+                if (!released.has_value())
+                {
+                    return released;
+                }
+                descriptors[index] = {};
+                index = k_noViewSlot;
+                --info.activeDescriptors;
+            }
         }
         return Result<void>::success();
     }
@@ -342,7 +355,7 @@ Result<std::unique_ptr<DX12ImGuiBackend>> DX12ImGuiBackend::create(IBackend &a_b
         state.ringFences.resize(a_frameCount, 0);
         state.info.descriptorCapacity = a_capacity;
         state.descriptors.resize(a_capacity);
-        state.sceneSlots.resize(a_frameCount, (std::numeric_limits<std::size_t>::max)());
+        state.viewSlots.resize(a_frameCount, {k_noViewSlot, k_noViewSlot});
         // UI 専用の Shader-visible SRV Heap を生成する
         auto heap = dx12::DX12DescriptorAllocator::create(*state.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                                           a_capacity, true);
@@ -421,7 +434,7 @@ Result<void> DX12ImGuiBackend::new_frame()
 
 /// @brief Texture 更新と公式 Native 記録を Graph の Graphics Command へ接続する
 Result<void> DX12ImGuiBackend::record(ImDrawData &a_draw, FrameGraphContext &a_context,
-                                      FrameGraphResourceHandle a_sceneSource)
+                                      FrameGraphResourceHandle a_sceneSource, FrameGraphResourceHandle a_gameSource)
 {
     TimingTraceScope traceScope("ImGui.GpuRecord");
     auto *context = dynamic_cast<dx12::DX12FrameGraphContext *>(&a_context);
@@ -472,19 +485,38 @@ Result<void> DX12ImGuiBackend::record(ImDrawData &a_draw, FrameGraphContext &a_c
     {
         return prepared;
     }
-    bool hasSceneImage = false;
+    std::array<bool, k_viewTextureIds.size()> hasViewImage{};
     for (const auto *list : a_draw.CmdLists)
-        for (const auto &command : list->CmdBuffer)
-            hasSceneImage |= !command.UserCallback && command.ElemCount && command.GetTexID() == k_sceneViewTextureId;
-    std::optional<SceneTextureScope> sceneTexture;
-    if (hasSceneImage)
     {
-        if (!a_sceneSource.is_valid())
-            return Result<void>::failure({ErrorCategory::InvalidState, "ImGuiDX12.scene.source"});
-        auto scene = state.prepare_scene(*context, a_sceneSource);
-        if (!scene.has_value())
-            return Result<void>::failure(*scene.try_error());
-        sceneTexture.emplace(a_draw, *scene.try_value());
+        for (const auto &command : list->CmdBuffer)
+        {
+            if (!command.UserCallback && command.ElemCount)
+            {
+                for (std::size_t view = 0; view < k_viewTextureIds.size(); ++view)
+                {
+                    hasViewImage[view] |= command.GetTexID() == k_viewTextureIds[view];
+                }
+            }
+        }
+    }
+    std::array<std::optional<ViewTextureScope>, k_viewTextureIds.size()> viewTextures;
+    const std::array sources = {a_sceneSource, a_gameSource};
+    for (std::size_t view = 0; view < sources.size(); ++view)
+    {
+        if (!hasViewImage[view])
+        {
+            continue;
+        }
+        if (!sources[view].is_valid())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "ImGuiDX12.view.source"});
+        }
+        auto texture = state.prepare_view(*context, sources[view], view);
+        if (!texture.has_value())
+        {
+            return Result<void>::failure(*texture.try_error());
+        }
+        viewTextures[view].emplace(a_draw, k_viewTextureIds[view], texture.take_value());
     }
     for (const auto *list : a_draw.CmdLists)
     {

@@ -28,8 +28,10 @@ Escape は入力開始値を子 Process へ要求し、Authoring の Begin / Pre
 表示には Play 用の所有 Snapshot と受理された応答を用い、SceneDocument の保存値・Undo を変更しない。
 Widget ID は Authoring / Play と Session ID で分離し、子の終了・再起動時に未確定の入力を持ち越さない。
 
-SceneView は Host が公開した描画 Texture を表示し、Play 中は別 Process の実行結果を用いる。
+Scene View と Game View は同じ Scene の描画値を共有し、Play 中は両方とも別 Process の実行結果を用いる。
+Scene View は編集用 Camera を使い、Game View は Scene / Play の Camera を使う。
+同じ Dock にある非選択 Tab は画像の描画を要求しない。別々に Dock すれば同時に表示できる。
 右 Mouse と WASD / QE、右 Mouse Drag、Wheel の操作は表示用 Editor Camera の要求に限定する。
 Camera 操作は SceneView の Image を Hover し、Panel に Focus がある間だけ有効にする。
-`Scene camera` は Editor Camera の上書きを解除し、Scene にある Camera の表示へ戻す。
-保存 Scene / 実行 World の Camera と、ゲーム側への入力は変更しない。
+`Reset Camera` は Editor Camera を編集用の初期位置へ戻す。
+Play 中のゲーム入力は、Game View の画像にポインターがあり Panel に Focus がある間だけ送る。

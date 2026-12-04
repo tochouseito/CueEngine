@@ -20,6 +20,7 @@ namespace cue
 {
 // Main の UI Snapshot には Native Descriptor ではなく、この予約済み論理 Texture ID を保持する
 inline constexpr std::uint64_t k_sceneViewTextureId = 0xfffffffffffffff0ull;
+inline constexpr std::uint64_t k_gameViewTextureId = 0xfffffffffffffff1ull;
 class IBackend;
 class FrameGraphContext;
 class IFileSystem;
@@ -164,7 +165,8 @@ class ImGuiManager final
     /// GPU 完了後に Manager を停止する
     /// 外部記録後に同じ Context で描画を続ける場合は Pipeline / Target / Viewport / Binding を再設定する
     [[nodiscard]] Result<void> record_draw_data(FrameGraphContext &a_context,
-                                                FrameGraphResourceHandle a_sceneSource = {});
+                                                FrameGraphResourceHandle a_sceneSource = {},
+                                                FrameGraphResourceHandle a_gameSource = {});
 
     /// @brief GPU Backend の描画枠と Descriptor の所有数を Owner Thread へ返す
     [[nodiscard]] Result<ImGuiRendererInfo> renderer_info() const;
@@ -193,7 +195,7 @@ class ImGuiManager final
     /// UI 構築成功後に一度呼ぶ。転送時は publish 成功後に使い、持越し入力は次の Frame へ残す
     [[nodiscard]] Result<void> take_input_events(std::vector<InputEventTiming> &a_events);
 
-    /// @brief Scene View の現在の入力許可を設定する。解除時は次の転送に Reset を記録する。Owner Thread 専用
+    /// @brief Game View の現在の入力許可を設定する。解除時は次の転送に Reset を記録する。Owner Thread 専用
     void set_game_input_captured(bool a_isCaptured) noexcept;
 
     /// @brief 前回取得後のゲーム入力を所有値として返す。Owner Thread 専用で UI Frame の有無に依存しない

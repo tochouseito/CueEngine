@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <FrameGraph/FrameGraph.h>
@@ -22,8 +23,9 @@ class IImGuiRenderer
     /// Context は呼出中だけ借用する。Reset / Close / Submit と Resource 遷移は行わない
     [[nodiscard]] virtual Result<void> record_draw_data(FrameGraphContext &a_context) = 0;
 
-    /// @brief 今回の FinalColor を Scene View の論理 Texture 参照へ接続して UI を記録する
-    [[nodiscard]] virtual Result<void> record_scene_draw_data(FrameGraphContext &a_context, FrameGraphResourceHandle)
+    /// @brief 今回の Scene / Game の描画先を UI 内の論理 Texture 参照へ接続して記録する
+    [[nodiscard]] virtual Result<void> record_scene_draw_data(FrameGraphContext &a_context, FrameGraphResourceHandle,
+                                                             FrameGraphResourceHandle)
     {
         return record_draw_data(a_context);
     }
@@ -32,13 +34,14 @@ class IImGuiRenderer
 /// @brief BackBuffer を Clear し、Host が注入した UI 実装で最後の描画を記録する
 ///
 /// Pass は Adapter を一意所有する。Adapter が借用する UI Owner は Graph 破棄まで生存させる
-/// Scene 表示時は FinalColor の Read / ShaderRead も宣言し、物理 Texture の解決を記録時に委譲する
+/// View の描画結果を Read / ShaderRead として宣言し、物理 Texture の解決を記録時に委譲する
 class ImGuiPass final : public FrameGraphPass
 {
   public:
-    /// @brief 注入された Adapter の所有権を受け取る
-    explicit ImGuiPass(std::unique_ptr<IImGuiRenderer> a_renderer, bool a_displaysScene = false) noexcept
-        : m_renderer(std::move(a_renderer)), m_displaysScene(a_displaysScene)
+    /// @brief Adapter の所有権を受け取る。Game Color の名前は setup が終わるまで借用する
+    explicit ImGuiPass(std::unique_ptr<IImGuiRenderer> a_renderer, bool a_displaysScene = false,
+                       std::string_view a_gameColorName = {}) noexcept
+        : m_renderer(std::move(a_renderer)), m_gameColorName(a_gameColorName), m_displaysScene(a_displaysScene)
     {
     }
 
@@ -82,6 +85,15 @@ class ImGuiPass final : public FrameGraphPass
                 return Result<void>::failure(*scene.try_error());
             m_scene = scene.take_value();
         }
+        if (!m_gameColorName.empty())
+        {
+            auto game = a_builder.get_texture(m_gameColorName);
+            if (!game.has_value())
+            {
+                return Result<void>::failure(*game.try_error());
+            }
+            m_game = game.take_value();
+        }
         return Result<void>::success();
     }
 
@@ -90,9 +102,22 @@ class ImGuiPass final : public FrameGraphPass
     {
         // ImGui が直接描く Back Buffer の書込みを Graph へ宣言する
         auto target = a_builder.use(m_backBuffer, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
-        if (!target.has_value() || !m_displaysScene)
+        if (!target.has_value())
+        {
             return target;
-        return a_builder.use(m_scene, FrameGraphAccess::Read, FrameGraphResourceState::ShaderRead);
+        }
+        for (const auto source : {m_scene, m_game})
+        {
+            if (source.is_valid())
+            {
+                auto used = a_builder.use(source, FrameGraphAccess::Read, FrameGraphResourceState::ShaderRead);
+                if (!used.has_value())
+                {
+                    return used;
+                }
+            }
+        }
+        return Result<void>::success();
     }
 
     /// @brief 宣言済み Target の準備後に UI 記録を委譲し、Present 遷移は Graph に任せる
@@ -115,14 +140,16 @@ class ImGuiPass final : public FrameGraphPass
             return target;
         }
         // 上位 Editor が所有する実装へ UI の Command 記録を委譲する
-        return m_displaysScene ? m_renderer->record_scene_draw_data(a_context, m_scene)
-                               : m_renderer->record_draw_data(a_context);
+        return m_scene.is_valid() || m_game.is_valid() ? m_renderer->record_scene_draw_data(a_context, m_scene, m_game)
+                                                      : m_renderer->record_draw_data(a_context);
     }
 
   private:
     std::unique_ptr<IImGuiRenderer> m_renderer;
     FrameGraphResourceHandle m_backBuffer;
     FrameGraphResourceHandle m_scene;
+    FrameGraphResourceHandle m_game;
+    std::string_view m_gameColorName;
     bool m_displaysScene = false;
     std::array<float, 4> m_clearColor{};
 };
