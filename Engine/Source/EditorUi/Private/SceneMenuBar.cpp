@@ -81,6 +81,32 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
             ImGui::SetItemDefaultFocus();
     }
 }
+/// @brief Play の Button を一つの操作として維持し、Icon の色だけを指定する
+[[nodiscard]] bool draw_play_button(std::string_view a_icon, const char *a_label, const char *a_id)
+{
+    constexpr ImVec4 k_playIconColor{0.38f, 0.82f, 0.47f, 1.0f};
+    const auto label = a_label ? editor_icon_label(a_icon, a_label) : std::string(a_icon);
+    const auto labelSize = ImGui::CalcTextSize(label.c_str());
+    const auto padding = ImGui::GetStyle().FramePadding;
+    const bool wasPressed = ImGui::Button(a_id, {labelSize.x + padding.x * 2, labelSize.y + padding.y * 2});
+    if (ImGui::IsItemVisible())
+    {
+        const auto rowMin = ImGui::GetItemRectMin();
+        const auto rowMax = ImGui::GetItemRectMax();
+        const ImVec2 position{rowMin.x + padding.x, rowMin.y + padding.y};
+        auto *drawList = ImGui::GetWindowDrawList();
+        // Button の色と入力処理は ImGui に任せ、Label と Icon は別々の色で重ねる
+        drawList->PushClipRect(rowMin, rowMax, true);
+        drawList->AddText(position, ImGui::GetColorU32(k_playIconColor), a_icon.data(), a_icon.data() + a_icon.size());
+        if (a_label)
+        {
+            const auto prefix = ImGui::CalcTextSize(label.data(), label.data() + a_icon.size() + 1);
+            drawList->AddText({position.x + prefix.x, position.y}, ImGui::GetColorU32(ImGuiCol_Text), a_label);
+        }
+        drawList->PopClipRect();
+    }
+    return wasPressed;
+}
 } // namespace
 
 void request_script_creation(EditorUiState &a_state, std::vector<EditorAction> &a_actions)
@@ -116,9 +142,18 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
                             EditorActionKind a_kind, bool a_isEnabled, const char *a_tooltip = nullptr)
     {
         EditorDisabledScope disabled(!a_isInputEnabled || !a_isEnabled);
-        auto label = isCompact ? std::string(a_icon) : editor_icon_label(a_icon, a_label);
-        label += a_id;
-        if (ImGui::Button(label.c_str()))
+        bool wasPressed = false;
+        if (a_kind == EditorActionKind::Play)
+        {
+            wasPressed = draw_play_button(a_icon, isCompact ? nullptr : a_label, a_id);
+        }
+        else
+        {
+            auto label = isCompact ? std::string(a_icon) : editor_icon_label(a_icon, a_label);
+            label += a_id;
+            wasPressed = ImGui::Button(label.c_str());
+        }
+        if (wasPressed)
         {
             finish_transform_input(a_state, a_actions);
             emit_editor_action(a_actions, a_kind);

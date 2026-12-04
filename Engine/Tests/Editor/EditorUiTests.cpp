@@ -1,5 +1,6 @@
 #include <EditorUi/EditorUi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -250,12 +251,22 @@ int test_asset_browser_ui()
     auto played = frame(editorUi, document, display);
     CUE_EDITOR_UI_CHECK(played.has_value() && played.try_value()->size() == 1 &&
                         played.try_value()->front().kind == cue::EditorActionKind::Play);
+    // 緑の頂点は Play Icon の一文字分だけで、Label や他の Button は同じ色にしない
+    const auto playIconColor = ImGui::GetColorU32(ImVec4{0.38f, 0.82f, 0.47f, 1.0f});
+    const auto countPlayIconVertices = [toolbar, playIconColor] {
+        const auto &vertices = toolbar->DrawList->VtxBuffer;
+        return std::count_if(vertices.begin(), vertices.end(), [playIconColor](const ImDrawVert &a_vertex) {
+            return a_vertex.col == playIconColor;
+        });
+    };
+    CUE_EDITOR_UI_CHECK(countPlayIconVertices() == 4);
     display.isPlaying = true;
     display.canStop = true;
     ImGui::ActivateItemByID(ImHashStr("ToolbarPlayback", 0, toolbar->ID));
     auto stopped = frame(editorUi, document, display);
     CUE_EDITOR_UI_CHECK(stopped.has_value() && stopped.try_value()->size() == 1 &&
                         stopped.try_value()->front().kind == cue::EditorActionKind::Stop);
+    CUE_EDITOR_UI_CHECK(countPlayIconVertices() == 0);
     display.isPlaying = false;
 
     // Scene の行から、背景用の操作ではなく対象 Scene を開く要求を返す
