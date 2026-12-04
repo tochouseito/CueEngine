@@ -548,7 +548,7 @@ if(WIN32)
                          Cue.EditorHost.ProjectUnsupportedVersion PROPERTIES TIMEOUT 15)
     # Project の配置は正しくても、Scene 本文が不正なら表示基盤の生成前に拒否する
     file(READ "${PROJECT_SOURCE_DIR}/Samples/RotateCube/Content/Scenes/RotateCube.cuescene" taskSceneDescriptor)
-    string(REGEX REPLACE "formatVersion=[0-9]+" "formatVersion=4" taskBadScene "${taskSceneDescriptor}")
+    string(REGEX REPLACE "formatVersion=[0-9]+" "formatVersion=999" taskBadScene "${taskSceneDescriptor}")
     file(WRITE "${taskProjectFixture}/Content/Scenes/Unsupported.cuescene" "${taskBadScene}")
     string(REPLACE "RotateCube.cuescene" "Unsupported.cuescene" taskBadSceneProject "${taskProjectDescriptor}")
     file(WRITE "${taskProjectFixture}/UnsupportedScene.cueproj" "${taskBadSceneProject}")
