@@ -33,6 +33,48 @@ void draw_empty_rows(ImVec2 a_origin, float a_width, std::size_t a_rowIndex)
                                 colors[rowIndex % 2]);
     }
 }
+
+/// @brief Project Folders と同じ Style で、親の幹を次の子まで伸ばして枝を描く
+void draw_tree_branch(ImVec2 &a_parent, ImVec2 a_child)
+{
+    const auto &style = ImGui::GetStyle();
+    if (style.TreeLinesSize <= 0)
+    {
+        return;
+    }
+
+    auto *drawList = ImGui::GetWindowDrawList();
+    const auto color = ImGui::GetColorU32(ImGuiCol_TreeLines);
+    a_child.x = std::trunc(a_child.x);
+    a_child.y = std::trunc(a_child.y);
+    const float width = (std::max)(a_child.x - a_parent.x, 0.0f);
+    const float rounding = std::clamp(style.TreeLinesRounding, 0.0f, width);
+    const float endY = a_child.y - rounding;
+    const float clipTop = drawList->GetClipRectMin().y;
+    const float clipBottom = drawList->GetClipRectMax().y;
+    const float start = (std::max)(a_parent.y, clipTop);
+    const float end = (std::min)(endY, clipBottom);
+    if (start < end)
+    {
+        drawList->AddLine({a_parent.x, start}, {a_parent.x, end}, color, style.TreeLinesSize);
+    }
+    a_parent.y = endY;
+
+    if (width > 0 && a_child.y >= clipTop && endY < clipBottom)
+    {
+        if (rounding > 0)
+        {
+            drawList->PathArcToFast({a_parent.x + rounding + 0.5f, endY}, rounding, 6, 3);
+            drawList->PathLineTo({a_child.x + 0.5f, a_child.y});
+            drawList->PathStroke(color, style.TreeLinesSize);
+        }
+        else
+        {
+            drawList->AddLine({a_parent.x, a_child.y}, a_child, color, style.TreeLinesSize);
+        }
+    }
+}
+
 constexpr char k_hierarchyDragType[] = "CUE_HIERARCHY_OBJECT";
 constexpr char k_deleteHierarchyPopup[] = "###DeleteHierarchy";
 constexpr auto k_objectIconColor = IM_COL32(255, 159, 67, 255);
@@ -247,6 +289,10 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
             std::size_t depth;
         };
         std::vector<Entry> pending{{firstChild[count], 0}};
+        // ImGui の Tree Stack と独立させ、深い階層や名前入力中も同じ枝をつなぐ
+        std::vector<ImVec2> branches;
+        const auto &style = ImGui::GetStyle();
+        const float branchOffset = ImGui::GetTreeNodeToLabelSpacing() * 0.5f;
         while (!pending.empty())
         {
             const auto [index, depth] = pending.back();
@@ -260,20 +306,32 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
             ImGui::TableNextColumn();
             ++visibleRows;
             ImGui::PushID(object.objectId.c_str());
-            const float indent = ImGui::GetStyle().IndentSpacing * static_cast<float>(depth);
+            const float indent = style.IndentSpacing * static_cast<float>(depth);
             if (depth != 0)
             {
                 ImGui::Indent(indent);
             }
 
+            const auto labelOrigin = ImGui::GetCursorScreenPos();
+            bool isOpen = false;
+            float bottomY = labelOrigin.y;
+            const auto connect_to_parent = [&]
+            {
+                const auto topY = ImGui::GetItemRectMin().y;
+                bottomY = ImGui::GetItemRectMax().y;
+                if (depth != 0)
+                {
+                    draw_tree_branch(branches[depth - 1],
+                                     {labelOrigin.x + style.FramePadding.x - style.ItemInnerSpacing.x,
+                                      (topY + bottomY) * 0.5f});
+                }
+            };
             if (input.renameId == object.objectId)
             {
                 draw_name_input(object, a_state, a_actions);
                 // 入力中も現在の展開状態と子の表示を維持する
-                if (hasChildren && input.isRenamedNodeOpen)
-                {
-                    pending.push_back({firstChild[index], depth + 1});
-                }
+                isOpen = input.isRenamedNodeOpen;
+                connect_to_parent();
             }
             else
             {
@@ -282,14 +340,10 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                                              ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_DefaultOpen;
                 const auto flags = k_nodeFlags | (hasChildren ? 0 : ImGuiTreeNodeFlags_Leaf) |
                                    (wasSelected ? ImGuiTreeNodeFlags_Selected : 0);
-                const auto labelOrigin = ImGui::GetCursorScreenPos();
-                const bool isOpen = ImGui::TreeNodeEx("##HierarchyObject", flags);
+                isOpen = ImGui::TreeNodeEx("##HierarchyObject", flags);
+                connect_to_parent();
                 const auto *tooltip =
                     ImGui::IsItemVisible() ? draw_object_label(object, a_context, labelOrigin) : nullptr;
-                if (isOpen && hasChildren)
-                {
-                    pending.push_back({firstChild[index], depth + 1});
-                }
                 bool requestedSelect = ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen() && !wasSelected;
                 const bool doubleClicked = ImGui::IsItemHovered() && !ImGui::IsItemToggledOpen() &&
                                            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
@@ -356,6 +410,12 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                 {
                     ImGui::SetTooltip("%s", tooltip);
                 }
+            }
+            if (isOpen && hasChildren)
+            {
+                branches.resize(depth + 1);
+                branches[depth] = {std::trunc(labelOrigin.x + branchOffset), bottomY};
+                pending.push_back({firstChild[index], depth + 1});
             }
             if (depth != 0)
             {

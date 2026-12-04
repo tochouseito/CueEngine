@@ -1,6 +1,7 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -14,6 +15,32 @@ namespace cue
 {
 namespace
 {
+/// @brief ImGui が保持する名前の下書きを Enter で確定し、正本へ一つの変更要求を送る
+void draw_object_name(const SceneDocument &a_document, const SceneObjectDescriptor &a_object,
+                      const EditorUiContext &a_context, EditorUiState &a_state,
+                      std::vector<EditorAction> &a_actions)
+{
+    // Scene の名前は最大 256 Byte。編集中の値は InputText の ID ごとに保持される
+    std::array<char, 257> name{};
+    (void)std::string_view(a_object.name).copy(name.data(), name.size() - 1);
+    const bool canEdit = !a_context.isPlaying && !a_context.isPlayBusy;
+    const auto access = canEdit ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_ReadOnly;
+    ImGui::PushID(&a_document);
+    ImGui::PushID(a_object.objectId.c_str());
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool submitted = ImGui::InputText("##InspectorObjectName", name.data(), name.size(),
+                                            access | ImGuiInputTextFlags_EnterReturnsTrue |
+                                                ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::PopID();
+    ImGui::PopID();
+    if (canEdit && submitted && a_object.name != name.data())
+    {
+        finish_transform_input(a_state, a_actions);
+        emit_editor_action(a_actions, EditorActionKind::RenameObject, a_object.objectId);
+        a_actions.back().objectName = name.data();
+    }
+}
+
 struct TransformFieldStyle
 {
     std::string_view label;
@@ -85,7 +112,8 @@ struct TransformFieldInput
     ImGui::SetNextItemWidth(-1);
     // 数値入力中の有効値も Draft へ反映し、Enter 前の Close でも未保存状態を検出できるようにする
     ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
-    const bool changed = ImGui::DragFloat3(a_inputLabel, values, style.speed, 0, 0, "%.3f");
+    const bool changed =
+        ImGui::DragFloat3(a_inputLabel, values, style.speed, 0, 0, "%.3f", ImGuiSliderFlags_ColorMarkers);
     ImGui::PopItemFlag();
     const TransformFieldInput input{{values[0], values[1], values[2]}, ImGui::GetItemID(), changed,
                                     ImGui::IsItemActivated(), ImGui::IsItemDeactivated()};
@@ -362,7 +390,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
         ImGui::TextUnformatted(a_context.text("Select an object.", "オブジェクトを選択してください。"));
         return Result<void>::success();
     }
-    ImGui::TextUnformatted(object->name.c_str());
+    draw_object_name(a_document, *object, a_context, a_state, a_actions);
     ImGui::Separator();
     if (a_context.isPlaying)
     {

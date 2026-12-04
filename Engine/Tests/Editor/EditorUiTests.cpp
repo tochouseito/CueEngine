@@ -404,7 +404,8 @@ int test_play_view_ui()
     // Live 値から始まる Scalar を編集し、Document の Begin / Preview / Commit を一件も発行しない
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_EDITOR_UI_CHECK(inspector != nullptr);
-    const float positionOffset = 2 * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 1;
+    const float positionOffset = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() +
+                                 ImGui::GetStyle().ItemSpacing.y + 1;
     const auto advance = [&]()
     {
         auto result = frame(*ui, application->document(), display);
@@ -680,8 +681,20 @@ int main()
 
     // 子の行は展開中だけ選択でき、折り畳みでは同じ座標が空白のままになる
     const std::string cameraId = objects.front().objectId;
+    auto &treeLineStyle = ImGui::GetStyle().Colors[ImGuiCol_TreeLines];
+    const auto originalTreeLineStyle = treeLineStyle;
+    treeLineStyle = {0.28f, 0.63f, 0.83f, 1.0f};
+    const auto treeLineColor = ImGui::GetColorU32(ImGuiCol_TreeLines);
+    const auto hasTreeLines = [&]
+    {
+        const auto &vertices = hierarchy->DrawList->VtxBuffer;
+        return std::any_of(vertices.begin(), vertices.end(), [treeLineColor](const auto &a_vertex) {
+            return a_vertex.col == treeLineColor;
+        });
+    };
     CUE_EDITOR_UI_CHECK(application->reparent_object(*cube.try_value(), cameraId).has_value());
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(hasTreeLines());
     const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f;
     const float childRowY = firstRow.y + rowHeight + ImGui::GetTextLineHeight() * 0.5f;
     io.AddMousePosEvent(firstRow.x + 70, childRowY);
@@ -704,6 +717,8 @@ int main()
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
     const auto collapsed = frame(*ui, application->document(), display);
     CUE_EDITOR_UI_CHECK(collapsed.has_value() && collapsed.try_value()->empty());
+    CUE_EDITOR_UI_CHECK(!hasTreeLines());
+    treeLineStyle = originalTreeLineStyle;
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
     CUE_EDITOR_UI_CHECK(application->undo().has_value());
@@ -719,9 +734,58 @@ int main()
     io.AddKeyEvent(ImGuiMod_Ctrl, false);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
 
-    // Rotation の実数値入力へ nan を入力しても、Editor を停止せず有効な姿勢を維持する
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_EDITOR_UI_CHECK(inspector != nullptr);
+    // Position・Rotation・Scale の 3 行に X / Y / Z のマーカーが描かれる
+    for (const auto marker : {IM_COL32(240, 20, 20, 255), IM_COL32(20, 240, 20, 255), IM_COL32(20, 20, 240, 255)})
+    {
+        const auto color = ImGui::GetColorU32(marker);
+        const auto &vertices = inspector->DrawList->VtxBuffer;
+        CUE_EDITOR_UI_CHECK(std::count_if(vertices.begin(), vertices.end(), [color](const ImDrawVert &a_vertex)
+        {
+            return a_vertex.col == color;
+        }) >= 12);
+    }
+    // 名前の下書きは Escape で破棄し、Enter で確定した変更だけを Undo に積む
+    const auto originalName = application->document().scene().descriptor().objects.back().name;
+    const auto focusName = [&]
+    {
+        io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
+                            inspector->DC.CursorStartPos.y + ImGui::GetFrameHeight() * 0.5f);
+        CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+        io.AddMouseButtonEvent(0, true);
+        CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+        io.AddMouseButtonEvent(0, false);
+        CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+        return 0;
+    };
+    CUE_EDITOR_UI_CHECK(focusName() == 0);
+    io.AddInputCharactersUTF8("Discard this name");
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(std::strcmp(context->InputTextState.GetText(), "Discard this name") == 0);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    const auto cancelledName = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(cancelledName.has_value() && cancelledName.try_value()->empty());
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(application->document().scene().descriptor().objects.back().name == originalName);
+    CUE_EDITOR_UI_CHECK(focusName() == 0);
+    io.AddInputCharactersUTF8("Inspector Cube");
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    const auto confirmedName = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(confirmedName.has_value() && confirmedName.try_value()->size() == 1);
+    const auto &inspectorRename = confirmedName.try_value()->front();
+    CUE_EDITOR_UI_CHECK(inspectorRename.kind == cue::EditorActionKind::RenameObject &&
+                        inspectorRename.objectId == *cube.try_value() && inspectorRename.objectName == "Inspector Cube");
+    CUE_EDITOR_UI_CHECK(application->rename_object(inspectorRename.objectId, inspectorRename.objectName).has_value());
+    CUE_EDITOR_UI_CHECK(application->document().scene().descriptor().objects.back().name == "Inspector Cube");
+    CUE_EDITOR_UI_CHECK(application->undo().has_value());
+    CUE_EDITOR_UI_CHECK(application->document().scene().descriptor().objects.back().name == originalName);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+
+    // Rotation の実数値入力へ nan を入力しても、Editor を停止せず有効な姿勢を維持する
     const auto rotationBefore = application->document().scene().descriptor().objects.back().transform->rotation;
     const auto revisionBefore = application->document().revision();
     bool sawBegin = false;
@@ -763,7 +827,7 @@ int main()
         }
         return true;
     };
-    const float rotationOffset = 3 * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing() +
+    const float rotationOffset = 2 * ImGui::GetTextLineHeightWithSpacing() + 2 * ImGui::GetFrameHeightWithSpacing() +
                                  ImGui::GetStyle().ItemSpacing.y + 1;
     const auto selectRotationInput = [&]
     {
