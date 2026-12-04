@@ -68,6 +68,11 @@ void end_zone(Zone &a_zone) noexcept
 }
 } // namespace tracy_profiling_detail
 
+bool tracy_is_connected() noexcept
+{
+    return TracyCIsConnected;
+}
+
 void mark_tracy_frame(std::uint64_t a_frame) noexcept
 {
     if (a_frame == k_unknownTimingFrame || !TracyCIsConnected)

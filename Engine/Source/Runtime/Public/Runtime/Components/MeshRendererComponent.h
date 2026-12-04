@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -10,7 +11,9 @@
 
 namespace cue
 {
-/// @brief CPU Asset Identity だけを所有し、描画先の MeshHandle / GPU Resource は所有しない
+struct TextureResource;
+
+/// @brief Mesh ID と実行時に指定した CPU Texture を所有する
 /// Owner Thread で利用する。Project の ID 解決は描画側が行う
 class MeshRendererComponent final : public ecs::IComponentTag
 {
@@ -41,7 +44,20 @@ class MeshRendererComponent final : public ecs::IComponentTag
         return m_assetId;
     }
 
+    /// @brief Asset 要求とは独立して Texture を保持する。空なら Material の設定に戻す
+    void set_base_color_texture(std::shared_ptr<const TextureResource> a_texture) noexcept
+    {
+        m_texture = std::move(a_texture);
+    }
+
+    /// @brief 描画 Snapshot が Component の更新後も使える所有参照を返す
+    [[nodiscard]] std::shared_ptr<const TextureResource> base_color_texture() const noexcept
+    {
+        return m_texture;
+    }
+
   private:
     std::string m_assetId{k_cubeMeshId};
+    std::shared_ptr<const TextureResource> m_texture;
 };
 } // namespace cue

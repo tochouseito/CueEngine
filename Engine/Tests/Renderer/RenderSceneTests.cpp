@@ -1,7 +1,9 @@
 #include <SceneRuntime/RenderSceneExtraction.h>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 #include <Runtime/Components/CameraComponent.h>
@@ -122,10 +124,56 @@ bool verify_extraction()
     CHECK(independent.objects[0].meshId == cue::k_cubeMeshId && independent.camera->view.values[3][2] == -3);
     return true;
 }
+/// @brief 描画対象が疎な World でも Camera と Mesh の値および順序が Slot 基準で一致する
+bool verify_sparse_snapshot()
+{
+    auto created = cue::World::create();
+    CHECK(created.has_value());
+    auto &world = **created.try_value();
+    const auto scene = world.create_scene_instance("Sparse Render Scene");
+    CHECK(scene.has_value());
+    std::array<cue::EntityHandle, 24> entities{};
+    for (std::size_t index = 0; index < entities.size(); ++index)
+    {
+        auto entity = world.create_entity(*scene.try_value(), std::to_string(index), "Fixture");
+        CHECK(entity.has_value());
+        entities[index] = entity.take_value();
+    }
+    auto cameraTransform = world.add_component<cue::TransformComponent>(entities[7]);
+    CHECK(cameraTransform.has_value() && world.add_component<cue::CameraComponent>(entities[7]).has_value());
+    cue::math::floatTransform view;
+    view.position.z = 3;
+    CHECK((*cameraTransform.try_value())->set_local(view).has_value());
+    // Component の追加順と複数の Archetype による列挙順の違いを検出する
+    for (const auto index : {18u, 12u, 3u})
+    {
+        auto transform = world.add_component<cue::TransformComponent>(entities[index]);
+        auto mesh = world.add_component<cue::MeshRendererComponent>(entities[index]);
+        CHECK(transform.has_value() && mesh.has_value());
+        cue::math::floatTransform local;
+        local.position.x = static_cast<float>(index);
+        CHECK((*transform.try_value())->set_local(local).has_value());
+        (*mesh.try_value())->set_active(index != 12);
+    }
+    const auto inactiveCamera = world.add_component<cue::CameraComponent>(entities[18]);
+    CHECK(inactiveCamera.has_value());
+    (*inactiveCamera.try_value())->set_active(false);
+    CHECK(world.initialize().has_value());
+
+    const auto snapshot = cue::extract_render_scene(world);
+    CHECK(snapshot.has_value() && snapshot.try_value()->camera && snapshot.try_value()->objects.size() == 2);
+    CHECK(snapshot.try_value()->camera->view.values[3][2] == -3);
+    CHECK(snapshot.try_value()->objects[0].world.values[3][0] == 3 &&
+          snapshot.try_value()->objects[0].meshId == cue::k_cubeMeshId);
+    CHECK(snapshot.try_value()->objects[1].world.values[3][0] == 18 &&
+          snapshot.try_value()->objects[1].meshId == cue::k_cubeMeshId);
+    CHECK(world.shutdown().has_value());
+    return true;
+}
 } // namespace
 
 /// @brief World の抽出境界と Snapshot の値所有を GPU なしで検証する
 int main()
 {
-    return verify_empty() && verify_extraction() ? 0 : 1;
+    return verify_empty() && verify_extraction() && verify_sparse_snapshot() ? 0 : 1;
 }

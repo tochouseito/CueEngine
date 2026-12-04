@@ -32,7 +32,7 @@ GameSession::~GameSession()
 
 Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                                                          std::unique_ptr<RuntimeGameModule> a_module,
-                                                         scriptDiagnosticCallback a_report)
+                                                         scriptDiagnosticCallback a_report, ResourceManager *a_assets)
 {
     using SessionResult = Result<std::unique_ptr<GameSession>>;
     try
@@ -47,7 +47,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         auto attached = attach_scene_scripts(a_scene, *world, *instance.try_value());
         if (!attached.has_value())
             return SessionResult::failure(*attached.try_error());
-        auto createdSystem = ScriptSystem::create(std::move(a_module), std::move(a_report));
+        auto createdSystem = ScriptSystem::create(std::move(a_module), std::move(a_report), a_assets);
         if (!createdSystem.has_value())
             return SessionResult::failure(*createdSystem.try_error());
         auto *scripts = createdSystem.try_value()->get();
@@ -77,13 +77,16 @@ Result<void> GameSession::check_running() const
     return Result<void>::success();
 }
 
-Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime)
+Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input)
 {
     auto access = check_running();
     if (!access.has_value())
         return access;
     ScopedFlag busy(m_isBusy);
+    // その更新で実行される Script へ値を共有し、停止 Callback に古い押下や移動を渡さない
+    m_scripts->set_input_frame(a_input);
     auto updated = m_world->update(a_deltaTime);
+    m_scripts->set_input_frame({});
     if (!updated.has_value())
     {
         m_failure = *updated.try_error();

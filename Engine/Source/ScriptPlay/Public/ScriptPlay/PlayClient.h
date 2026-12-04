@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include <Foundation/GameInput.h>
 #include <Foundation/Path.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
@@ -124,6 +125,8 @@ class PlayClient final
     /// @brief 実行中 Object の Transform 変更を次の更新前へ予約する。成功値は応答照合用 ID
     [[nodiscard]] Result<std::uint64_t> set_transform(std::string_view a_objectId,
                                                       const math::floatTransform &a_transform);
+    /// @brief 埋め込み Play の入力を次の非待機 poll へ予約する。旧世代の子と停止中は受け取らない
+    [[nodiscard]] Result<void> submit_input(const GameInputFrame &a_input);
     /// @brief 最後の確定値を Owner Thread だけに貸す。次の poll / start / stop / 破棄で失効する
     /// 開始前・停止中・失敗後は nullptr。低速な Editor に対して Snapshot を無制限に蓄積しない
     [[nodiscard]] const PlayViewSnapshot *view_snapshot() const noexcept;

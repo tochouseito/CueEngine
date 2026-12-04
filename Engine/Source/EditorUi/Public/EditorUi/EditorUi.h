@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -170,6 +171,8 @@ struct EditorUiContext final
     std::span<const EditorAssetFolder> assetFolders;
     std::span<const EditorMaterialChoice> materials;
     const EditorScriptRemovalView *scriptRemoval = nullptr;
+    // GPU / Window の実装型を UI へ渡さず、Graphics Tab が表示される間だけ Host の Control を描く
+    std::function<Result<void>()> drawGraphicsPreferences;
 
     /// @brief 表示言語だけを切り替える。ImGui の ID 付き Label には共通の ID を指定する
     [[nodiscard]] const char *text(const char *a_english, const char *a_japanese) const noexcept
@@ -204,6 +207,8 @@ class EditorUi final
     /// Document / Context は呼出中だけ借用する。Current な ImGui Context と Main Thread を必要とする
     [[nodiscard]] Result<std::vector<EditorAction>> draw(const SceneDocument *a_document,
                                                          const EditorUiContext &a_context);
+    /// @brief 直前の draw で Scene View が Play 入力を受け取れると判定したか返す。Main Thread 専用
+    [[nodiscard]] bool is_game_input_captured() const noexcept;
     /// @brief 入力 Buffer と確認応答を再同期し、次の操作・確認を受け付ける状態へ戻す
     /// Context 外から呼べる。表示中 Popup の回収は次の draw で行う
     void reset() noexcept;

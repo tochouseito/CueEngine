@@ -35,7 +35,9 @@ Engine Preview 5 以降では、ゲームは別プロセスで実行しながら
 
 Play 中も Inspector で Transform と Script の設定を変更できます。これらは実行中の値だけに反映し、**Stop** 後は編集用の Scene に戻ります。Play 中の変更は Scene に保存されません。
 
-Scene View の画像上では、右マウスボタンを押しながら **WASD / QE** で移動、右ドラッグで向きを変更、ホイールで前後移動できます。**Scene camera** で Scene の Camera 表示へ戻ります。この操作で Scene に保存した Camera は変更されません。
+編集中の Scene View では、右マウスボタンを押しながら **WASD / QE** で移動、右ドラッグで向きを変更、ホイールで前後移動できます。**Scene camera** で Scene の Camera 表示へ戻ります。この操作で Scene に保存した Camera は変更されません。
+
+ゲーム入力に対応した SDK では、Play 中の Scene View の画像をクリックすると、マウスとキーボードの入力がゲーム側へ届きます。Script は `input()` でその更新の状態を取得でき、`is_down()`、`was_pressed()`、`was_released()` で保持・押下・解放を確認できます。リポジトリの `Samples/RotateCube` は、WASD で移動し、Space でシーンに保存した位置へ戻ります。製品Appではウィンドウにフォーカスがある間、同じ操作が使えます。
 
 :::note 起動シーン
 

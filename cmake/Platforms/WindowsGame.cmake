@@ -9,12 +9,10 @@ set_property(GLOBAL PROPERTY CUE_GAME_Windows_HOST_TARGET Cue.GameHost.Windows)
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_MAIN_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../../Engine/Source/GameHost/Windows/Main.cpp")
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_APPLICATION_FACTORY cue_add_windows_game_application)
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_RUNTIME_FILES
-    dxcompiler.dll dxil.dll "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime.dll>")
+    "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime.dll>")
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_LICENSE_FILES
     "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime-MIT.txt>"
-    "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime-ThirdPartyNotices.txt>"
-    DirectXShaderCompiler-MS.txt DirectXShaderCompiler-LLVM.txt
-    DirectXShaderCompiler-MIT.txt DirectXShaderCompiler-HLSL.txt)
+    "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime-ThirdPartyNotices.txt>")
 
 # Editor を実行する OS と別に、選択した出力対象とコンパイラの一致を検証する
 function(cue_validate_windows_game_toolchain)
@@ -49,5 +47,20 @@ function(cue_add_windows_game_application a_target a_gameStatic a_runtimeDirecto
         target_compile_options(${a_target} PRIVATE /utf-8 $<$<CONFIG:Development>:/O2> $<$<CONFIG:Development>:/Zi>)
         target_link_options(${a_target} PRIVATE $<$<CONFIG:Development>:/DEBUG>)
     endif()
-    cue_copy_shader_runtime(${a_target})
+    # 明示した計測用 App には静的 Link した Client の Notice を収録する
+    if(TARGET Cue.TracyXClient)
+        set_property(GLOBAL APPEND PROPERTY CUE_GAME_Windows_LICENSE_FILES
+            "$<$<CONFIG:Debug,Development>:TracyX-BSD-3-Clause.txt>"
+            "$<$<CONFIG:Debug,Development>:TracyX-libbacktrace.txt>")
+    endif()
+    # 構成に応じて PIX を配置する。DXC は Cook 用 Tool として使う
+    get_filename_component(taskSdkRoot "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../.." ABSOLUTE)
+    add_custom_target(${a_target}.ProductRuntime
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCUE_PIX_CONFIGURATION=$<CONFIG>"
+            "-DCUE_PIX_SOURCE=$<TARGET_FILE:Cue.WinPixEventRuntime>"
+            "-DCUE_PIX_LICENSE_DIRECTORY=${taskSdkRoot}/ThirdParty/Licenses"
+            "-DCUE_PIX_OUTPUT_DIRECTORY=$<TARGET_FILE_DIR:${a_target}>"
+            -P "${taskSdkRoot}/cmake/CopyPixRuntime.cmake"
+        VERBATIM)
 endfunction()

@@ -66,7 +66,8 @@ Result<AppValidationOptions> read_app_validation_options()
                 options.isWarp = true;
             else if (key == "--validate-only" && !options.isValidateOnly)
                 options.isValidateOnly = true;
-            else if ((key == "--frames" || key == "--validation-report") && ++index < count)
+            else if ((key == "--frames" || key == "--validation-report" || key == "--pso-cache-directory") &&
+                     ++index < count)
             {
                 auto value = utf16_to_utf8(arguments[index]);
                 if (!value.has_value())
@@ -79,12 +80,17 @@ Result<AppValidationOptions> read_app_validation_options()
                         options.maxFrames > 1'000'000)
                         return OptionsResult::failure({ErrorCategory::InvalidArgument, "GameApp.frames"});
                 }
-                else if (key == "--validation-report" && !options.report)
+                else if (key == "--validation-report" || key == "--pso-cache-directory")
                 {
+                    auto &destination = key == "--validation-report" ? options.report : options.pipelineCacheDirectory;
+                    if (destination)
+                        return OptionsResult::failure({ErrorCategory::InvalidArgument, "GameApp.duplicate_argument"});
                     auto file = Path::create(text);
                     if (!file.has_value() || !file.try_value()->is_absolute())
-                        return OptionsResult::failure({ErrorCategory::InvalidArgument, "GameApp.report_path"});
-                    options.report = file.take_value();
+                        return OptionsResult::failure({ErrorCategory::InvalidArgument,
+                                                       key == "--validation-report" ? "GameApp.report_path"
+                                                                                    : "GameApp.pso_cache_path"});
+                    destination = file.take_value();
                 }
                 else
                     return OptionsResult::failure({ErrorCategory::InvalidArgument, "GameApp.duplicate_argument"});
@@ -123,7 +129,18 @@ Result<void> write_app_validation_report(IFileSystem &a_files, const AppValidati
         text += "staticRegistration=" + std::string(a_metrics.isStaticRegistration ? "true\n" : "false\n");
         text += "completedSimulationTicks=" + std::to_string(a_metrics.completedSimulationTicks) + '\n';
         text += "completedRenders=" + std::to_string(a_metrics.completedRenders) + '\n';
+        text += "textureOverrideFrames=" + std::to_string(a_metrics.textureOverrideFrames) + '\n';
+        text += "textureBudgetRejections=" + std::to_string(a_metrics.textureBudgetRejections) + '\n';
         text += "meshCount=" + std::to_string(a_metrics.meshCount) + '\n';
+        text += "startupPsoMemoryHits=" + std::to_string(a_metrics.startupPsoMemoryHits) + '\n';
+        text += "startupPsoCreations=" + std::to_string(a_metrics.startupPsoCreations) + '\n';
+        text += "startupPsoDiskHits=" + std::to_string(a_metrics.startupPsoDiskHits) + '\n';
+        text += "startupPsoDiskMisses=" + std::to_string(a_metrics.startupPsoDiskMisses) + '\n';
+        text += "startupPsoDiskRejected=" + std::to_string(a_metrics.startupPsoDiskRejected) + '\n';
+        text += "startupPsoDiskLoadFailures=" + std::to_string(a_metrics.startupPsoDiskLoadFailures) + '\n';
+        text += "startupPsoDiskSaveFailures=" + std::to_string(a_metrics.startupPsoDiskSaveFailures) + '\n';
+        text += "startupPsoCreationNanoseconds=" + std::to_string(a_metrics.startupPsoCreationNanoseconds) + '\n';
+        text += "hostInitializationNanoseconds=" + std::to_string(a_metrics.hostInitializationNanoseconds) + '\n';
         text += "hasCamera=" + std::string(a_metrics.hasCamera ? "true\n" : "false\n");
         text += "normalShutdown=" + std::string(a_metrics.hasNormalShutdown ? "true\n" : "false\n");
         append_matrix(text, "initialWorld", a_metrics.initialWorld);

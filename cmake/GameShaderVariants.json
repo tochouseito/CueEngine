@@ -1,0 +1,56 @@
+[
+    {
+        "id": "75c0b347-8640-4d43-889c-a5a37e637b73",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "73fe5aca-095f-4e5f-8c8e-5a2ad78bf66d",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "e1d1d5eb-40fc-493c-a343-1a4afbe71845",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "reset_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "d84f538c-41c3-4755-a21f-303d7ee4f976",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "count_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "4cb15e47-7530-47ea-a2d9-8697d89c21c7",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "prefix_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "8d343678-3796-4e08-b046-04d2f64cefdc",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "fill_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "07c5c68f-19a6-40f7-8258-0bd0cf685549",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "emit_commands",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "2977f8fb-e389-4d00-9469-dfa5f2cde03e",
+        "file": "Hlsl/FullscreenTriangle.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "5e362fe4-048a-47cc-9a16-d67a1bcdeb6f",
+        "file": "Hlsl/FullscreenTriangle.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    }
+]

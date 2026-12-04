@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +15,8 @@
 
 namespace cue
 {
+class AssetId;
+class AssetPack;
 class IFileSystem;
 
 /// @brief 保存用の透視 Camera 設定。Runtime Component や表示先の Aspect を保存しない
@@ -72,6 +75,13 @@ class Scene final
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);
     /// @brief .cuescene を抽象 FileSystem から上限付きで読む。CWD を変えず、FileSystem は呼出中だけ借用する
     [[nodiscard]] static Result<Scene> load(IFileSystem &a_files, const Path &a_file);
+    /// @brief Pack の型付き ID から Scene を読み、索引の ID と依存先が本文に一致する場合だけ公開する
+    /// Pack と ID は呼出中だけ借用する。同じ Pack の File 操作は呼出側で直列化する
+    [[nodiscard]] static Result<Scene> load(const AssetPack &a_pack, const AssetId &a_id);
+    /// @brief ResourceManager が取得した本文も、Pack の ID と直接依存を確認してから公開する
+    /// 入力は呼出中だけ借用する。返された Scene は本文や索引の寿命に依存しない
+    [[nodiscard]] static Result<Scene> parse_packed(std::span<const std::byte> a_bytes, const AssetId &a_id,
+                                                    std::span<const AssetId> a_dependencies);
     /// @brief round-trip 可能な UTF-8 を所有文字列で返す。外部出力はせず、保存側が replace_file を利用する
     [[nodiscard]] Result<std::string> serialize() const;
     /// @brief Scene が所有する永続設定を読み取り専用で借用する

@@ -10,9 +10,16 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 3u
+#define CUE_SCRIPT_ABI_VERSION 8u
+#define CUE_SCRIPT_ABI_VERSION_7 7u
+#define CUE_SCRIPT_ABI_VERSION_6 6u
+#define CUE_SCRIPT_ABI_VERSION_5 5u
+#define CUE_SCRIPT_ABI_VERSION_4 4u
+#define CUE_SCRIPT_ABI_VERSION_3 3u
 #define CUE_SCRIPT_ABI_VERSION_2 2u
 #define CUE_SCRIPT_MESH_ID_CAPACITY 256u
+#define CUE_SCRIPT_INPUT_KEY_CAPACITY 128u
+#define CUE_SCRIPT_INPUT_BUTTON_CAPACITY 5u
 
 #ifdef __cplusplus
 extern "C"
@@ -46,6 +53,36 @@ extern "C"
         uint32_t index;
         uint64_t generation;
     } CueScriptSceneInstance;
+
+    // Asset の CPU 読込を一つの Scene Instance が参照する。保存や別 World への持ち越しには使わない
+    typedef struct CueScriptAssetRequest
+    {
+        uint64_t world;
+        uint64_t value;
+    } CueScriptAssetRequest;
+
+    // Key / Button は GameInput の値順。各 Byte は down=1, pressed=2, released=4 の組合せ
+    typedef struct CueScriptInput
+    {
+        uint8_t keys[CUE_SCRIPT_INPUT_KEY_CAPACITY];
+        uint8_t buttons[CUE_SCRIPT_INPUT_BUTTON_CAPACITY];
+        int32_t mouseDeltaX;
+        int32_t mouseDeltaY;
+        int32_t wheelX;
+        int32_t wheelY;
+        uint32_t isCaptured;
+    } CueScriptInput;
+
+    enum
+    {
+        CUE_SCRIPT_ASSET_TEXTURE = 0,
+        CUE_SCRIPT_ASSET_MATERIAL = 1,
+        CUE_SCRIPT_ASSET_MODEL = 2,
+        CUE_SCRIPT_ASSET_LOADING = 0,
+        CUE_SCRIPT_ASSET_READY = 1,
+        CUE_SCRIPT_ASSET_FAILED = 2,
+        CUE_SCRIPT_ASSET_CANCELLED = 3
+    };
 
     typedef struct CueScriptTransform
     {
@@ -112,6 +149,9 @@ extern "C"
         CueScriptString propertyId;
         CueScriptString displayName;
         CueScriptPropertyValue defaultValue;
+        // ABI 6 から追加する。旧 Module はここまでの従来領域だけを書き込む
+        uint32_t isEditable;
+        uint32_t isPersistent;
     } CueScriptPropertyInfo;
 
     typedef uint64_t CueScriptInstance;
@@ -134,6 +174,18 @@ extern "C"
                                                        CueScriptInstance *);
         CueScriptStatus(CUE_SCRIPT_CALL *get_scene_instance)(void *, CueScriptEntity, CueScriptSceneInstance *);
         CueScriptStatus(CUE_SCRIPT_CALL *change_transform)(void *, CueScriptEntity, const CueScriptTransformChange *);
+        CueScriptStatus(CUE_SCRIPT_CALL *request_asset)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                         CueScriptAssetRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *asset_status)(void *, CueScriptEntity, CueScriptAssetRequest, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *cancel_asset)(void *, CueScriptEntity, CueScriptAssetRequest);
+        CueScriptStatus(CUE_SCRIPT_CALL *release_asset)(void *, CueScriptEntity, CueScriptAssetRequest);
+        // 発行元 Scene の参照を描画対象へ割り当てる。空の Request は既定 Material へ戻す
+        CueScriptStatus(CUE_SCRIPT_CALL *set_base_color_texture)(void *, CueScriptEntity, CueScriptEntity,
+                                                                   CueScriptAssetRequest);
+        // 末尾の任意機能。structSize に含まれる場合だけ、通常要求より低い優先度で読み始める
+        CueScriptStatus(CUE_SCRIPT_CALL *prefetch_asset)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                          CueScriptAssetRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *read_input)(void *, CueScriptInput *);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる

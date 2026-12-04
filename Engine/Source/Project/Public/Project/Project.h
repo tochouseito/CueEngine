@@ -15,6 +15,28 @@ class IFileSystem;
 /// FileSystem に触れず、Thread に依存しない。Target 名を Path や実行 Command として解釈しない
 [[nodiscard]] bool is_valid_game_target(std::string_view a_name) noexcept;
 
+/// @brief プロジェクト作成時に選んだゲームスクリプトの方式
+enum class ProjectScriptMode : std::uint8_t
+{
+    NativeCpp
+};
+
+/// @brief 既知の方式だけを永続 ID に変換する
+[[nodiscard]] constexpr std::string_view project_script_mode_id(ProjectScriptMode a_mode) noexcept
+{
+    return a_mode == ProjectScriptMode::NativeCpp ? std::string_view("native-cpp") : std::string_view{};
+}
+
+/// @brief 永続 ID を厳密に読み取り、未対応の方式を既定値へ置き換えない
+[[nodiscard]] constexpr std::optional<ProjectScriptMode> parse_project_script_mode(std::string_view a_id) noexcept
+{
+    if (a_id == project_script_mode_id(ProjectScriptMode::NativeCpp))
+    {
+        return ProjectScriptMode::NativeCpp;
+    }
+    return std::nullopt;
+}
+
 /// @brief .cueproj v1 / v2 の永続設定を所有し、一時的な Runtime Handle や PC 固有 Path を含めない
 struct ProjectDescriptor final
 {
@@ -30,6 +52,8 @@ struct ProjectDescriptor final
     std::optional<std::string> gameTarget;
     // v2 の指定 Engine。PC 固有の配置は Hub の登録情報で解決する
     std::optional<std::string> engineVersion;
+    // 方式が未記載の Project は、従来の Native C++ として読み込む
+    ProjectScriptMode scriptMode = ProjectScriptMode::NativeCpp;
 };
 
 /// @brief 検証済み Project 設定と、その File を基準に解決した配置を値で所有する

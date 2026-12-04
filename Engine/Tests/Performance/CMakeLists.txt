@@ -3,6 +3,19 @@ add_executable(CueImGuiDescriptorLookupProbe ImGuiDescriptorLookupProbe.cpp)
 set(taskPerformanceTargets CueImGuiDescriptorLookupProbe)
 
 if(WIN32)
+    add_executable(CueWorldQueryTimingProbe WorldQueryTimingProbe.cpp)
+    add_executable(CueWorldQueryVectorTimingProbe EXCLUDE_FROM_ALL WorldQueryTimingProbe.cpp)
+    target_compile_definitions(CueWorldQueryVectorTimingProbe PRIVATE CUE_ECS_BENCH_VECTOR)
+    foreach(taskEcsProbe IN ITEMS CueWorldQueryTimingProbe CueWorldQueryVectorTimingProbe)
+        target_link_libraries(${taskEcsProbe} PRIVATE Cue.SceneRuntime Cue.Jobs Cue.Memory Cue.Profiler Cue.Platform.Windows)
+        target_compile_definitions(${taskEcsProbe} PRIVATE "CUE_ECS_BENCH_CONFIG=\"$<CONFIG>\"")
+        if(TARGET Cue.TracyXClient)
+            target_link_libraries(${taskEcsProbe} PRIVATE "$<$<CONFIG:Debug,Development>:Cue.TracyXClient>")
+            target_compile_definitions(${taskEcsProbe} PRIVATE "$<$<CONFIG:Debug,Development>:CUE_ECS_BENCH_TRACY>")
+        endif()
+        list(APPEND taskPerformanceTargets ${taskEcsProbe})
+    endforeach()
+
     add_executable(CueM09FramePacingProbe M09FramePacingProbe.cpp)
     target_link_libraries(CueM09FramePacingProbe PRIVATE Cue.EditorHost imgui::imgui)
 
@@ -17,6 +30,13 @@ if(WIN32)
 
     list(APPEND taskPerformanceTargets CueM09FramePacingProbe CueSpikeTimingProbe CueSpikeEtwExport
         CueFrameControllerTimingProbe)
+    if(TARGET Cue.TracyXClient)
+        add_executable(CueNativeScriptTimingProbe NativeScriptTimingProbe.cpp)
+        target_link_libraries(CueNativeScriptTimingProbe PRIVATE Cue.SceneRuntime Cue.ScriptRuntime.Windows
+            Cue.Platform.Windows Cue.Foundation.Windows Cue.TracyXClient)
+        target_compile_definitions(CueNativeScriptTimingProbe PRIVATE "$<$<CONFIG:Debug,Development>:CUE_SCRIPT_CPU_PROBE>")
+        list(APPEND taskPerformanceTargets CueNativeScriptTimingProbe)
+    endif()
 endif()
 
 foreach(taskTarget IN LISTS taskPerformanceTargets)

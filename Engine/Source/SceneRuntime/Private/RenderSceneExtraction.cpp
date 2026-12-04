@@ -69,6 +69,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world)
                             if (const auto *component = *material.try_value();
                                 component && component->is_active() && !component->material_id().empty())
                                 object.materialId.emplace(component->material_id());
+                            object.textureOverride = a_mesh.base_color_texture();
                             snapshot.objects.push_back(std::move(object));
                         }
                     }

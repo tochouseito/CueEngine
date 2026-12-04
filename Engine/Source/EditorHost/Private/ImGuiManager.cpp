@@ -26,6 +26,7 @@
 #include <FrameGraph/FrameGraph.h>
 #include <Platform/Diagnostics.h>
 #include <Platform/Windows/WindowsFileSystem.h>
+#include <Platform/Windows/WindowsGameInput.h>
 #include <Platform/Windows/WindowsPlatform.h>
 
 #include "DX12ImGuiBackend.h"
@@ -114,6 +115,7 @@ public:
   ImGuiContext *context = nullptr;
   Window *window = nullptr;
   WindowsMessageHandlerToken handler;
+  WindowsGameInput gameInput;
   ImGuiManagerConfig config;
   // ImGui 1.92 の遅延 Glyph 生成も参照するため、Context の破棄まで TTF を所有する
   EditorFonts fonts;
@@ -314,6 +316,13 @@ Result<std::unique_ptr<ImGuiManager>> ImGuiManager::create(Window &a_window, ImG
                 }
                 // 他の Context が Current の場合も、この Window の Context へ入力を配送する
                 ScopedContext active(borrowed->context);
+                // 入力の順序を保つ。Win32 Backend が Capture を解放すると別 Message が同期で届く
+                if (a_message.message == WM_CANCELMODE ||
+                    (a_message.message == WM_CAPTURECHANGED && a_message.lParam != 0))
+                {
+                    borrowed->gameInput.set_captured(false);
+                }
+                borrowed->gameInput.handle(a_message);
                 // 今回の Native Message に対応する ImGui Event ID の範囲を記録する
                 const auto nextInput = borrowed->context->InputEventsNextEventId;
                 const auto value = ImGui_ImplWin32_WndProcHandler(static_cast<HWND>(a_message.window),
@@ -1022,6 +1031,19 @@ Result<void> ImGuiManager::take_input_events(std::vector<InputEventTiming> &a_ev
     a_events.clear();
     a_events.swap(m_state->frameInput);
     return Result<void>::success();
+}
+
+void ImGuiManager::set_game_input_captured(bool a_isCaptured) noexcept
+{
+    if (std::this_thread::get_id() == m_ownerId && m_state)
+    {
+        m_state->gameInput.set_captured(a_isCaptured);
+    }
+}
+
+GameInputFrame ImGuiManager::take_game_input() noexcept
+{
+    return std::this_thread::get_id() == m_ownerId && m_state ? m_state->gameInput.take_frame() : GameInputFrame{};
 }
 
 /// @brief Renderer に依存せず Draw Data を確定し、呼出元の Context を復元する

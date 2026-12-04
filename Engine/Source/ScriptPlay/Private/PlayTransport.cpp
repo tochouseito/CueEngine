@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -27,7 +28,10 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 3;
+constexpr std::uint32_t k_version = 4;
+constexpr std::uint32_t k_inputSchema = 1;
+constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
+constexpr std::string_view k_inputPipeSuffix = ".input";
 constexpr std::size_t k_headerBytes = 32;
 constexpr std::size_t k_maxMessageBytes = 5 * 1024 * 1024;
 constexpr std::size_t k_maxQueueBytes = 8 * 1024 * 1024;
@@ -44,6 +48,7 @@ enum class Message : std::uint32_t
     ContinueDebug = 4,
     RequestView = 5,
     SetTransform = 6,
+    Input = 7,
     Types = 101,
     Ready = 102,
     Ack = 103,
@@ -122,6 +127,23 @@ struct Writer final
         std::memcpy(&bits, &a_value, sizeof(bits));
         u32(bits);
     }
+    /// @brief 配列の要素と固定幅の差分だけを書き、GameInputFrame の ABI に依存しない
+    void input(const GameInputFrame &a_input)
+    {
+        u32((a_input.isCaptured ? 1u : 0u) | (a_input.didReset ? 2u : 0u));
+        for (const auto flags : a_input.keys)
+        {
+            u32(flags);
+        }
+        for (const auto flags : a_input.buttons)
+        {
+            u32(flags);
+        }
+        u32(std::bit_cast<std::uint32_t>(a_input.mouseDeltaX));
+        u32(std::bit_cast<std::uint32_t>(a_input.mouseDeltaY));
+        u32(std::bit_cast<std::uint32_t>(a_input.wheelX));
+        u32(std::bit_cast<std::uint32_t>(a_input.wheelY));
+    }
     /// @brief Matrix の要素を行優先で書き、C++ の Padding を Protocol に含めない
     void matrix(const math::float4x4 &a_value)
     {
@@ -187,6 +209,31 @@ struct Reader final
         const auto low = u32();
         const auto high = u32();
         return low | (static_cast<std::uint64_t>(high) << 32);
+    }
+    /// @brief 選択済み入力 Schema の固定長 Payload だけを解釈し、予約ビットを拒否する
+    GameInputFrame input()
+    {
+        GameInputFrame input;
+        const auto capture = u32();
+        input.isCaptured = (capture & 1u) != 0;
+        input.didReset = (capture & 2u) != 0;
+        valid = valid && capture <= 3u;
+        const auto readFlags = [&]<typename T>(T &a_values)
+        {
+            for (auto &flags : a_values)
+            {
+                const auto value = u32();
+                valid = valid && value <= (k_inputDown | k_inputPressed | k_inputReleased);
+                flags = static_cast<std::uint8_t>(value);
+            }
+        };
+        readFlags(input.keys);
+        readFlags(input.buttons);
+        input.mouseDeltaX = std::bit_cast<std::int32_t>(u32());
+        input.mouseDeltaY = std::bit_cast<std::int32_t>(u32());
+        input.wheelX = std::bit_cast<std::int32_t>(u32());
+        input.wheelY = std::bit_cast<std::int32_t>(u32());
+        return input;
     }
     /// @brief Float を固定幅で読み、NaN / Inf を境界で拒否する
     float real()
@@ -462,8 +509,16 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
         {
             auto value = a_reader.property();
             auto name = a_reader.text(256);
+            const auto editable = a_reader.u32();
+            const auto persistent = a_reader.u32();
+            if (editable > 1 || persistent > 1)
+            {
+                return Result<std::vector<ScriptTypeDescriptor>>::failure(
+                    {ErrorCategory::InvalidArgument, "Play.property_access"});
+            }
             type.properties.push_back(
-                {std::move(value.propertyId), std::move(name), value.kind, value.number, value.boolean});
+                {std::move(value.propertyId), std::move(name), value.kind, value.number, value.boolean,
+                 {editable != 0, persistent != 0}});
         }
         auto validated = validate_script_type(type);
         if (!validated.has_value() || !typeIds.insert(type.typeId).second)
@@ -552,6 +607,7 @@ struct PlayClient::State final
     std::thread::id owner = std::this_thread::get_id();
     PlayState state = PlayState::Idle;
     Endpoint endpoint;
+    GameInputState pendingInput;
     Handle job;
     Handle process;
     std::uint64_t deadline = 0;
@@ -572,6 +628,22 @@ struct PlayClient::State final
     bool isDebug = false;
     bool hasDebugWaiting = false;
     bool hasDebugContinued = false;
+    bool acceptsInput = false;
+    bool isInputCaptured = false;
+    bool hasPendingInput = false;
+
+    /// @brief Pipe 停滞中は新規 Frame を積み増さず、入力の境界を一つにまとめる
+    Result<void> queue_input()
+    {
+        if (!hasPendingInput || endpoint.outgoing.size() != endpoint.sent)
+        {
+            return Result<void>::success();
+        }
+        Writer payload;
+        payload.input(pendingInput.take_frame());
+        hasPendingInput = false;
+        return endpoint.queue(Message::Input, 0, payload);
+    }
 
     /// @brief 所有子 Process だけを終了して通信を閉じ、失敗を保存する
     void fail(std::string a_error)
@@ -662,8 +734,17 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     state.isDebug = a_isDebug;
     state.hasDebugWaiting = false;
     state.hasDebugContinued = false;
-    const auto pipeName = L"\\\\.\\pipe\\CueEngine.Play." + std::to_wstring(GetCurrentProcessId()) + L"." +
-                          std::to_wstring(state.endpoint.session);
+    state.pendingInput = {};
+    state.acceptsInput = false;
+    state.isInputCaptured = false;
+    state.hasPendingInput = false;
+    auto pipeName = L"\\\\.\\pipe\\CueEngine.Play." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                    std::to_wstring(state.endpoint.session);
+    // 従来の親へ新しい Ready Payload を送らず、従来の子が受理する起動引数だけを使う
+    if (state.config.isEmbedded && !a_describe)
+    {
+        pipeName += k_inputPipeSuffixWide;
+    }
     state.endpoint.pipe = Handle(CreateNamedPipeW(
         pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr));
@@ -888,9 +969,18 @@ Result<void> PlayClient::poll()
                     state.types = types.take_value();
                     state.hasMetadata = true;
                 }
-                else if (packet.kind == Message::Ready && packet.request == 0 && reader.complete() &&
+                else if (packet.kind == Message::Ready && packet.request == 0 &&
                          !state.isDescribe && state.hasMetadata && !state.hasReady)
                 {
+                    if (state.config.isEmbedded && !reader.complete())
+                    {
+                        state.acceptsInput = reader.u32() == k_inputSchema;
+                    }
+                    if (!reader.complete())
+                    {
+                        state.fail("Play.ready_protocol");
+                        return Result<void>::success();
+                    }
                     state.hasReady = true;
                     if (state.state != PlayState::Stopping)
                         state.state = PlayState::Running;
@@ -996,6 +1086,12 @@ Result<void> PlayClient::poll()
         // 取得要求は常に一件だけ保つ。Editor 停止中に子から Frame を蓄積させない
         if (state.state == PlayState::Running && state.config.isEmbedded)
         {
+            auto input = state.queue_input();
+            if (!input.has_value())
+            {
+                state.fail(input.try_error()->operation);
+                return Result<void>::success();
+            }
             if (state.viewRequest && state.isDebug && is_debugger_attached())
                 state.viewDeadline = GetTickCount64() + k_startTimeoutMs;
             if (state.viewRequest && GetTickCount64() >= state.viewDeadline)
@@ -1119,6 +1215,37 @@ Result<std::uint64_t> PlayClient::set_transform(std::string_view a_objectId, con
     }
 }
 
+Result<void> PlayClient::submit_input(const GameInputFrame &a_input)
+{
+    auto &state = *m_state;
+    if (std::this_thread::get_id() != state.owner)
+    {
+        return Result<void>::failure({ErrorCategory::WrongThread, "Play.submit_input"});
+    }
+    if (state.state != PlayState::Running || !state.acceptsInput)
+    {
+        return Result<void>::success();
+    }
+    const auto hasEdge = [](std::uint8_t a_flags) { return (a_flags & (k_inputPressed | k_inputReleased)) != 0; };
+    if (a_input.isCaptured != state.isInputCaptured || a_input.didReset || a_input.mouseDeltaX ||
+        a_input.mouseDeltaY || a_input.wheelX || a_input.wheelY || std::ranges::any_of(a_input.keys, hasEdge) ||
+        std::ranges::any_of(a_input.buttons, hasEdge))
+    {
+        state.isInputCaptured = a_input.isCaptured;
+        state.pendingInput.merge(a_input);
+        state.hasPendingInput = true;
+    }
+    try
+    {
+        return state.queue_input();
+    }
+    catch (...)
+    {
+        state.fail("Play.submit_input.exception");
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Play.submit_input.exception"});
+    }
+}
+
 const PlayViewSnapshot *PlayClient::view_snapshot() const noexcept
 {
     return std::this_thread::get_id() == m_state->owner && m_state->state == PlayState::Running && m_state->view
@@ -1183,6 +1310,7 @@ struct PlayServer::State final
     bool hasDebugWaiting = false;
     bool hasDebugContinued = false;
     bool hasReady = false;
+    bool advertisesInput = false;
     std::uint64_t viewRequest = 0;
 };
 
@@ -1203,6 +1331,7 @@ Result<std::unique_ptr<PlayServer>> PlayServer::connect(std::string_view a_pipeN
     {
         auto state = std::make_unique<State>();
         state->isDebug = a_isDebug;
+        state->advertisesInput = a_pipeName.ends_with(k_inputPipeSuffix);
         state->endpoint.pipe = Handle(CreateFileW(name.try_value()->c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                                   OPEN_EXISTING, 0, nullptr));
         if (state->endpoint.pipe.value == INVALID_HANDLE_VALUE)
@@ -1279,6 +1408,12 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 if (!is_valid_uuid_text(command.objectId))
                     reader.valid = false;
             }
+            else if (packet.kind == Message::Input && m_state->hasReady && m_state->advertisesInput &&
+                     packet.request == 0)
+            {
+                command.kind = PlayCommand::Kind::Input;
+                command.input = reader.input();
+            }
             else
                 return Result<std::vector<PlayCommand>>::failure({ErrorCategory::InvalidArgument, "Play.command"});
             if (!reader.complete())
@@ -1314,8 +1449,10 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
         payload.u32(static_cast<std::uint32_t>(type.properties.size()));
         for (const auto &property : type.properties)
         {
-            payload.property({property.propertyId, property.kind, property.defaultNumber, property.defaultBoolean});
+            payload.property(property.default_value());
             payload.text(property.displayName);
+            payload.u32(property.access.isEditable ? 1u : 0u);
+            payload.u32(property.access.isPersistent ? 1u : 0u);
         }
     }
     return m_state->endpoint.queue(Message::Types, 0, payload);
@@ -1327,7 +1464,12 @@ Result<void> PlayServer::send_ready()
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_ready"});
     if (m_state->isDebug && !m_state->hasDebugContinued)
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debug_not_continued"});
-    auto queued = m_state->endpoint.queue(Message::Ready, 0, {});
+    Writer payload;
+    if (m_state->advertisesInput)
+    {
+        payload.u32(k_inputSchema);
+    }
+    auto queued = m_state->endpoint.queue(Message::Ready, 0, payload);
     if (queued.has_value())
         m_state->hasReady = true;
     return queued;

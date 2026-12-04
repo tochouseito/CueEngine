@@ -6,11 +6,13 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,11 +27,14 @@
 #include <DX12/DX12RenderDevice.h>
 #include <DX12/DX12SwapChain.h>
 #include <Foundation/ScopedFlag.h>
+#include <Foundation/Windows/UtfConversion.h>
+#include <Jobs/JobSystem.h>
 #include <Logging/FileLogSink.h>
 #include <Logging/Logger.h>
 #include <Platform/Diagnostics.h>
 #include <Platform/WindowSystem.h>
 #include <Platform/Windows/WindowsDebugLogSink.h>
+#include <Platform/Windows/WindowsEnvironment.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
 #include <RHI/BackendFactory.h>
@@ -41,6 +46,22 @@ namespace cue
 {
 namespace
 {
+/// @brief 起動 Worker の表示名、診断名と、Close 時に許容する取消結果を指定する
+struct StartupWork final
+{
+    const wchar_t *titleSuffix;
+    std::string_view threadName;
+    std::string_view operation;
+    std::string_view cancellationOperation{};
+};
+
+/// @brief Worker が組み立てた Pass 数を Window 所有 Thread に通知する
+struct StartupGraphProgress final
+{
+    std::atomic<std::size_t> completedPasses = 0;
+    std::atomic<std::size_t> totalPasses = 0;
+};
+
 /// @brief 起動ごとの新規 File と構成別の DebugSink を、Host の所有 Logger に組み立てる
 Result<std::unique_ptr<Logger>> create_host_logger(IFileSystem &a_files, const StoragePaths &a_paths,
                                                    const HostLoggingConfig &a_config, Path &a_logFile)
@@ -109,6 +130,15 @@ class WindowsHost::State final
     {
     }
 
+    /// @brief 初回 Graph を Worker で Build し、Main では準備状況の表示と Window Event の処理を続ける
+    [[nodiscard]] Result<bool> prepare_startup_graph(const dx12::DX12ResourceContext &a_resources,
+                                                      dx12::DX12MainFrameGraphConfig a_config,
+                                                      HWND a_window, const std::string &a_title);
+    /// @brief 起動 Worker を表示中の Window に接続し、Close や失敗時も回収してから戻る
+    [[nodiscard]] Result<bool> run_startup_work(HWND a_window, const std::string &a_title,
+                                               const StartupWork &a_work, ThreadRoutine a_routine,
+                                               const StartupGraphProgress *a_progress = nullptr);
+
     Profiler &profiler;
     // Window、Backend、UI と Worker の破棄まで時計を維持する
     WindowsThreadServices services;
@@ -126,6 +156,9 @@ class WindowsHost::State final
     dx12::DX12Backend *dx12Backend = nullptr;
     std::unique_ptr<dx12::DX12MainFrameGraph> graph;
     std::unique_ptr<Runtime> runtime;
+    // FrameController の待機点と分け、Job の通知で FPS 待機を起こさない
+    std::unique_ptr<Waiter> jobWaiter;
+    std::unique_ptr<JobSystem> jobs;
     std::atomic<bool> isRenderStopped = false;
     std::atomic<bool> isPresentationSuspended = false;
     // 要求寸法と実際の表示寸法は Window を所有する Main Thread だけが操作する
@@ -370,6 +403,171 @@ class WindowsHost::State final
     }
 };
 
+Result<bool> WindowsHost::State::prepare_startup_graph(const dx12::DX12ResourceContext &a_resources,
+                                                        dx12::DX12MainFrameGraphConfig a_config,
+                                                        HWND a_window, const std::string &a_title)
+{
+    StartupGraphProgress counts;
+    std::unique_ptr<dx12::DX12MainFrameGraph> preparedGraph;
+    auto &swapChain = *dx12Backend->get_swap_chain();
+    auto result = run_startup_work(
+        a_window, a_title,
+        {L" - Preparing graphics", "Cue.StartupGraph", "WindowsHost.startup_graph", "FrameGraph.build.canceled"},
+        [&](std::stop_token a_stop)
+        {
+            const frameGraphBuildProgress progress = [&](std::size_t a_completed, std::size_t a_total) noexcept
+            {
+                counts.totalPasses.store(a_total, std::memory_order_relaxed);
+                counts.completedPasses.store(a_completed, std::memory_order_release);
+                return !a_stop.stop_requested();
+            };
+            auto built = dx12::DX12MainFrameGraph::create(a_resources, swapChain, std::move(a_config), &profiler,
+                                                        progress);
+            if (!built.has_value())
+                return Result<void>::failure(*built.try_error());
+            preparedGraph = built.take_value();
+            return Result<void>::success();
+        },
+        &counts);
+    // Worker の回収と Close の確認が完了した後で、初回 Graph を公開する
+    if (result.has_value() && *result.try_value())
+        graph = std::move(preparedGraph);
+    return result;
+}
+
+Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::string &a_title,
+                                                  const StartupWork &a_work, ThreadRoutine a_routine,
+                                                  const StartupGraphProgress *a_progress)
+{
+    using startResult = Result<bool>;
+    const std::string operation(a_work.operation);
+    const auto platformError = [&](const char *a_suffix, DWORD a_code) -> Error
+    { return {ErrorCategory::PlatformFailure, operation + a_suffix, a_code}; };
+
+    auto title = utf8_to_utf16(a_title);
+    if (!title.has_value())
+        return startResult::failure(*title.try_error());
+
+    // 準備専用の Title を表示し、後段へ進むときに元の Title を復元する
+    const auto loadingTitle = *title.try_value() + a_work.titleSuffix;
+    if (!SetWindowTextW(a_window, loadingTitle.c_str()))
+        return startResult::failure(platformError(".title", GetLastError()));
+    if (window->state() != WindowState::Visible)
+    {
+        auto shown = window->show();
+        if (!shown.has_value())
+            return startResult::failure(*shown.try_error());
+    }
+
+    const HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!readyEvent)
+        return startResult::failure(platformError(".event", GetLastError()));
+    const auto closeEvent = [](void *a_event) noexcept { CloseHandle(a_event); };
+    const std::unique_ptr<void, decltype(closeEvent)> event(readyEvent, closeEvent);
+
+    // 完了 Event と Task は Worker より長く維持する。例外も Future へ記録して Main を起こす
+    std::packaged_task<Result<void>(std::stop_token)> task(std::move(a_routine));
+    auto prepared = task.get_future();
+    auto started = services.threadFactory->start(
+        [&task, readyEvent](std::stop_token a_stop)
+        {
+            task(a_stop);
+            SetEvent(readyEvent);
+            return Result<void>::success();
+        },
+        a_work.threadName);
+    if (!started.has_value())
+        return startResult::failure(*started.try_error());
+
+    auto worker = started.take_value();
+    std::optional<Error> failure;
+    std::optional<std::size_t> displayedPasses;
+    bool isCanceled = false;
+    const auto pumpLoadingWindow = [&]() -> startResult
+    {
+        auto pumped = system->pump_events();
+        if (!pumped.has_value())
+            return startResult::failure(*pumped.try_error());
+        isDestroyed = window->state() == WindowState::Destroyed;
+        if (isDestroyed || window->state() == WindowState::CloseRequested)
+            return startResult::success(false);
+        if (*pumped.try_value() == PumpStatus::QuitRequested)
+            return startResult::failure({ErrorCategory::InvalidState, operation + ".quit"});
+        return startResult::success(true);
+    };
+    // 描画はまだ提出せず、終了や再描画の Message だけを Owner Thread で処理する
+    while (true)
+    {
+        auto pumped = pumpLoadingWindow();
+        if (!pumped.has_value())
+        {
+            failure = *pumped.try_error();
+            break;
+        }
+        if (!*pumped.try_value())
+        {
+            isCanceled = true;
+            break;
+        }
+        if (prepared.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            break;
+
+        if (a_progress)
+        {
+            const auto completed = a_progress->completedPasses.load(std::memory_order_acquire);
+            const auto total = a_progress->totalPasses.load(std::memory_order_relaxed);
+            if (total && displayedPasses != completed)
+            {
+                const auto text = loadingTitle + L" (" + std::to_wstring(completed) + L"/" +
+                                  std::to_wstring(total) + L")";
+                if (!SetWindowTextW(a_window, text.c_str()))
+                {
+                    failure = platformError(".title", GetLastError());
+                    break;
+                }
+                displayedPasses = completed;
+            }
+        }
+        if (MsgWaitForMultipleObjectsEx(1, &readyEvent, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+        {
+            failure = platformError(".wait", GetLastError());
+            break;
+        }
+    }
+
+    // 処理の取消を通知しても、実行中の I/O や Native 処理が戻るまで借用先を維持する
+    if (failure || isCanceled)
+        worker->request_stop();
+    auto joined = worker->join();
+    if (failure)
+        return startResult::failure(std::move(*failure));
+    if (!joined.has_value())
+        return startResult::failure(*joined.try_error());
+    // join が配送した最後の Close / Destroy も、起動結果を公開する前に反映する
+    auto pumped = pumpLoadingWindow();
+    if (!pumped.has_value())
+        return pumped;
+    isCanceled = isCanceled || !*pumped.try_value();
+
+    try
+    {
+        auto result = prepared.get();
+        if (isCanceled &&
+            (result.has_value() ||
+             (!a_work.cancellationOperation.empty() && result.try_error()->operation == a_work.cancellationOperation)))
+            return startResult::success(false);
+        if (!result.has_value())
+            return startResult::failure(*result.try_error());
+        if (!SetWindowTextW(a_window, title.try_value()->c_str()))
+            return startResult::failure(platformError(".title", GetLastError()));
+        return startResult::success(true);
+    }
+    catch (...)
+    {
+        return startResult::failure({ErrorCategory::PlatformFailure, operation + ".exception"});
+    }
+}
+
 /// @brief 起動設定と構築 Thread を固定する
 WindowsHost::WindowsHost(WindowsHostConfig a_config)
     : m_config(std::move(a_config)), m_ownerId(std::this_thread::get_id())
@@ -380,6 +578,58 @@ WindowsHost::WindowsHost(WindowsHostConfig a_config)
 Clock *WindowsHost::clock() const noexcept
 {
     return std::this_thread::get_id() == m_ownerId && m_state ? m_state->clock : nullptr;
+}
+
+/// @brief Host が所有する Window の現在の表示設定を上位へ複製する
+Result<WindowDisplayInfo> WindowsHost::display_info() const
+{
+    using DisplayResult = Result<WindowDisplayInfo>;
+    if (std::this_thread::get_id() != m_ownerId)
+    {
+        return DisplayResult::failure({ErrorCategory::WrongThread, "WindowsHost.display_info"});
+    }
+    if (!m_state || !m_state->window || m_lifecycle == Lifecycle::Stopped)
+    {
+        return DisplayResult::failure({ErrorCategory::InvalidState, "WindowsHost.display_info"});
+    }
+    return m_state->window->display_info();
+}
+
+Result<JobSystem *> WindowsHost::job_system()
+{
+    using jobResult = Result<JobSystem *>;
+    if (std::this_thread::get_id() != m_ownerId)
+        return jobResult::failure({ErrorCategory::WrongThread, "WindowsHost.job_system"});
+    if (!m_state || m_lifecycle != Lifecycle::Running || m_isShuttingDown)
+        return jobResult::failure({ErrorCategory::InvalidState, "WindowsHost.job_system"});
+    if (m_state->jobs)
+        return jobResult::success(m_state->jobs.get());
+
+    JobSystemDesc desc;
+    if (m_config.jobWorkerCount)
+    {
+        desc.workerCount = *m_config.jobWorkerCount;
+    }
+    else
+    {
+        auto environment = query_windows_environment();
+        if (!environment.has_value())
+            return jobResult::failure(*environment.try_error());
+        const auto available = environment.try_value()->logicalCpuCount;
+        const auto frameThreads = m_config.frame.useWorkerThreads ? 3u : 1u;
+        // Main と、初期設定で動く Update／Render の CPU 枠を Job の自動割当てから外す
+        desc.workerCount = available > frameThreads ? available - frameThreads : 0u;
+    }
+
+    auto waiter = create_windows_waiter();
+    if (!waiter.has_value())
+        return jobResult::failure(*waiter.try_error());
+    auto jobs = JobSystem::create(desc, *m_state->services.threadFactory, **waiter.try_value());
+    if (!jobs.has_value())
+        return jobResult::failure(*jobs.try_error());
+    m_state->jobWaiter = waiter.take_value();
+    m_state->jobs = jobs.take_value();
+    return jobResult::success(m_state->jobs.get());
 }
 
 IFileSystem *WindowsHost::file_system() const noexcept
@@ -490,7 +740,8 @@ Result<void> WindowsHost::initialize()
     m_state->paths = paths.take_value();
 
     // 保存先のディレクトリを作成する
-    auto directories = create_storage_directories(*m_state->files, m_state->paths);
+    auto directories = create_storage_directories(*m_state->files, m_state->paths,
+                                                    !m_config.isStartupGraphPreparedInBackground);
     if (!directories.has_value())
     {
         return rollback(*directories.try_error());
@@ -538,6 +789,24 @@ Result<void> WindowsHost::initialize()
         }
     }
 
+    if (m_config.callbacks.prepareStartupContent)
+    {
+        auto loadingWindow = borrow_windows_window_handle(*m_state->window);
+        if (!loadingWindow.has_value())
+            return rollback(*loadingWindow.try_error());
+        auto prepared = m_state->run_startup_work(
+            static_cast<HWND>(*loadingWindow.try_value()), m_config.window.title,
+            {L" - Loading assets", "Cue.StartupAssets", "WindowsHost.startup_assets"},
+            m_config.callbacks.prepareStartupContent);
+        if (!prepared.has_value())
+            return rollback(*prepared.try_error());
+        if (!*prepared.try_value())
+        {
+            m_lifecycle = Lifecycle::StartupCanceled;
+            return Result<void>::success();
+        }
+    }
+
     // Backend が Device を所有し、Window より先に停止できる順序で保持する
     // 独自 Factory または既定 Factory に FileSystem と時計を渡す
     auto backendResult = m_config.callbacks.createBackend
@@ -561,8 +830,12 @@ Result<void> WindowsHost::initialize()
     {
         return rollback(*handleResult.try_error());
     }
-    m_state->presentationSize = m_state->window->client_size();
-    m_state->request_resize(m_state->presentationSize);
+    const auto handle = static_cast<HWND>(*handleResult.try_value());
+    const auto requestedSize = m_state->window->client_size();
+    // 起動中に Client Area が空になっても、初回 SwapChain は有効な寸法で構築して表示を保留する
+    m_state->presentationSize =
+        requestedSize.width && requestedSize.height ? requestedSize : m_config.window.clientSize;
+    m_state->request_resize(requestedSize);
 
     // Swap Chain の設定を構築する
     dx12::DX12SwapChainConfig swapConfig{};
@@ -573,7 +846,7 @@ Result<void> WindowsHost::initialize()
     swapConfig.isTearingAllowed = m_config.presentation.isTearingAllowed;
     swapConfig.isWaitableEnabled = m_config.presentation.isWaitableEnabled;
     swapConfig.maxQueuedFrames = m_config.presentation.maxQueuedFrames;
-    auto swapResult = m_state->dx12Backend->create_swap_chain(*handleResult.try_value(), swapConfig);
+    auto swapResult = m_state->dx12Backend->create_swap_chain(handle, swapConfig);
     if (!swapResult.has_value())
     {
         return rollback(*swapResult.try_error());
@@ -604,13 +877,26 @@ Result<void> WindowsHost::initialize()
     graphConfig.configure = m_config.graph.configure;
     graphConfig.displayPass = std::move(m_config.graph.displayPass);
     graphConfig.displayPassFactory = m_config.graph.displayPassFactory;
-    auto graphResult = dx12::DX12MainFrameGraph::create(*resources, *m_state->dx12Backend->get_swap_chain(),
-                                                        std::move(graphConfig), &m_state->profiler);
-    if (!graphResult.has_value())
+    if (m_config.isStartupGraphPreparedInBackground)
     {
-        return rollback(*graphResult.try_error());
+        auto prepared =
+            m_state->prepare_startup_graph(*resources, std::move(graphConfig), handle, m_config.window.title);
+        if (!prepared.has_value())
+            return rollback(*prepared.try_error());
+        if (!*prepared.try_value())
+        {
+            m_lifecycle = Lifecycle::StartupCanceled;
+            return Result<void>::success();
+        }
     }
-    m_state->graph = graphResult.take_value();
+    else
+    {
+        auto graphResult = dx12::DX12MainFrameGraph::create(*resources, *m_state->dx12Backend->get_swap_chain(),
+                                                            std::move(graphConfig), &m_state->profiler);
+        if (!graphResult.has_value())
+            return rollback(*graphResult.try_error());
+        m_state->graph = graphResult.take_value();
+    }
 
     // FrameController が借りる共通 Service を渡して Runtime を生成する
     m_state->runtime =
@@ -749,11 +1035,12 @@ Result<void> WindowsHost::initialize()
         return rollback(*runtimeResult.try_error());
     }
 
-    // GPU と Frame の初期化に成功した後で Window を表示する
-    auto showResult = m_state->window->show();
-    if (!showResult.has_value())
+    // 起動 Worker を使わない構成では GPU と Frame の初期化が終わってから Window を表示する
+    if (!m_config.isStartupGraphPreparedInBackground && !m_config.callbacks.prepareStartupContent)
     {
-        return rollback(*showResult.try_error());
+        auto showResult = m_state->window->show();
+        if (!showResult.has_value())
+            return rollback(*showResult.try_error());
     }
 
     m_lifecycle = Lifecycle::Running;
@@ -769,7 +1056,11 @@ Result<bool> WindowsHost::step()
     {
         return Result<bool>::failure({ErrorCategory::WrongThread, "WindowsHost.step"});
     }
-    if (m_lifecycle != Lifecycle::Running || m_isStepping)
+    if (m_lifecycle == Lifecycle::StartupCanceled)
+    {
+        return Result<bool>::success(false);
+    }
+    if (m_lifecycle != Lifecycle::Running || m_isStepping || m_isShuttingDown)
     {
         return Result<bool>::failure({ErrorCategory::InvalidState, "WindowsHost.step"});
     }
@@ -821,6 +1112,18 @@ Result<bool> WindowsHost::step()
         {
             m_state->isDestroyed = true;
             m_state->isRenderStopped.store(true);
+        }
+        else if (event.type == WindowEventType::DisplayChanged || event.type == WindowEventType::DpiChanged)
+        {
+            // Render が次に Present する前に、同一 Monitor の mode 変更でも旧位相を捨てる
+            if (m_state->dx12Backend && m_state->dx12Backend->get_swap_chain())
+            {
+                m_state->dx12Backend->get_swap_chain()->notify_display_change();
+            }
+            std::lock_guard lock(m_state->timingMutex);
+            m_state->presentationTiming.hasRefreshTiming = false;
+            m_state->presentationTiming.hasDisplayTiming = false;
+            m_state->presentationTiming.refreshInterval = {};
         }
         else if (event.type == WindowEventType::Minimized || event.type == WindowEventType::Resized ||
                  event.type == WindowEventType::Restored)
@@ -1332,9 +1635,18 @@ Result<void> WindowsHost::shutdown()
     {
         return Result<void>::failure({ErrorCategory::WrongThread, "WindowsHost.shutdown"});
     }
-    if (m_isStepping)
+    if (m_isStepping || m_isShuttingDown)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "WindowsHost.shutdown"});
+    }
+    ScopedFlag shuttingDown(m_isShuttingDown);
+    if (m_state && m_state->jobs)
+    {
+        // Frame Callback が Job を待っていても、先に取消を通知してから Frame Worker を join する
+        // Owner 上で実行中の Job 自身が呼んだ場合は、状態を変える前に拒否する
+        auto stopping = m_state->jobs->request_stop();
+        if (!stopping.has_value())
+            return stopping;
     }
     m_lifecycle = Lifecycle::Stopped;
     // Window や Backend の生成前に失敗した場合も未使用の Pass と Callback を回収する
@@ -1350,11 +1662,29 @@ Result<void> WindowsHost::shutdown()
     if (m_state->runtime)
     {
         auto runtimeResult = m_state->runtime->shutdown();
-        if (!runtimeResult.has_value())
+        const auto *error = runtimeResult.try_error();
+        // Host の終了要求で取り消した Frame Job は通常終了として扱い、Routine 自体の失敗は返す
+        if (error && (!m_state->jobs || !JobSystem::is_shutdown_cancellation(*error)))
         {
-            failure = *runtimeResult.try_error();
+            failure = *error;
         }
         m_state->runtime.reset();
+    }
+    if (m_config.callbacks.shutdownRuntimeWorkers)
+    {
+        // 上位の I/O Worker が投入済み CPU Job の結果を受け取るまで JobSystem を維持する
+        auto stopWorkers = std::exchange(m_config.callbacks.shutdownRuntimeWorkers, {});
+        auto stopped = stopWorkers();
+        if (!stopped.has_value() && !failure)
+            failure = *stopped.try_error();
+    }
+    if (m_state->jobs)
+    {
+        auto stopped = m_state->jobs->shutdown();
+        if (!stopped.has_value() && !failure)
+            failure = *stopped.try_error();
+        m_state->jobs.reset();
+        m_state->jobWaiter.reset();
     }
     if (m_state->graph)
     {

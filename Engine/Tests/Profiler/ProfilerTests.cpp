@@ -2,9 +2,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <new>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include <Memory/MemoryAllocator.h>
 #include <Profiler/Profiler.h>
 #include <Profiler/TraceBuffer.h>
 
@@ -105,6 +109,76 @@ int test_lifetime()
     }
     retained.add(std::chrono::nanoseconds(44));
     return retained.statistics().lastDuration.count() == 44 ? 0 : 8;
+}
+
+/// @brief 共通予算の不足時に登録を保全し、Profiler 破棄後も制御ブロックの返却まで予算を所有する
+int test_allocator_lifetime()
+{
+    auto tiny = cue::MemoryAllocator::create({.byteLimit = 1});
+    if (!tiny.has_value())
+    {
+        return 17;
+    }
+    std::shared_ptr<cue::MemoryAllocator> tinyOwner(tiny.take_value());
+    bool wasExhausted = false;
+    try
+    {
+        cue::Profiler profiler(tinyOwner);
+    }
+    catch (const std::bad_alloc &)
+    {
+        wasExhausted = true;
+    }
+    if (!wasExhausted || tinyOwner->statistics().allocatedBytes != 0)
+    {
+        return 18;
+    }
+
+    auto created = cue::MemoryAllocator::create({.byteLimit = 4096});
+    if (!created.has_value())
+    {
+        return 19;
+    }
+    std::shared_ptr<cue::MemoryAllocator> allocator(created.take_value());
+    std::weak_ptr<cue::MemoryAllocator> lifetime = allocator;
+    cue::ProfileMetric retained;
+    {
+        cue::Profiler profiler(allocator);
+        retained = profiler.create_metric("SharedBudget");
+        const auto before = allocator->statistics().allocatedBytes;
+        if (before == 0)
+        {
+            return 20;
+        }
+        try
+        {
+            static_cast<void>(profiler.create_metric(std::string(8192, 'x')));
+            return 21;
+        }
+        catch (const std::bad_alloc &)
+        {
+            // 失敗した名前と制御ブロックを返し、登録済み系列と次の ID を維持する
+        }
+        const auto snapshot = profiler.snapshot();
+        if (!snapshot.has_value() || snapshot.try_value()->metrics.size() != 1 ||
+            snapshot.try_value()->metrics.front().id != 1 || allocator->statistics().allocatedBytes != before)
+        {
+            return 22;
+        }
+    }
+    if (allocator->statistics().allocatedBytes == 0)
+    {
+        return 23;
+    }
+    allocator->shutdown();
+    allocator.reset();
+    retained.add(std::chrono::nanoseconds(31));
+    if (lifetime.expired() || retained.statistics().lastDuration.count() != 31)
+    {
+        return 24;
+    }
+    retained = {};
+    return lifetime.expired() ? 0 : 25;
 }
 
 /// @brief 同時登録と複数 Producer の記録中も Snapshot が完全な所有値として成立するか確認する
@@ -210,6 +284,10 @@ int main()
         return result;
     }
     if (const auto result = test_lifetime())
+    {
+        return result;
+    }
+    if (const auto result = test_allocator_lifetime())
     {
         return result;
     }

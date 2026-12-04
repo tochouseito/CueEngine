@@ -7,6 +7,7 @@
 #include <string_view>
 #include <thread>
 
+#include <Foundation/GameInput.h>
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
@@ -15,6 +16,7 @@
 
 namespace cue
 {
+class ResourceManager;
 class Scene;
 class World;
 
@@ -36,11 +38,13 @@ class GameSession final
     GameSession &operator=(const GameSession &) = delete;
     /// @brief Scene を実体化し、Module を所有する ScriptSystem の初期化まで完成させる
     /// 途中失敗では部分 Session を公開しない。Module と World は呼出 Thread で回収する
+    /// Asset Manager を指定する場合は Session の shutdown と破棄まで生存させる
     [[nodiscard]] static Result<std::unique_ptr<GameSession>> create(const Scene &a_scene,
                                                                      std::unique_ptr<RuntimeGameModule> a_module,
-                                                                     scriptDiagnosticCallback a_report = {});
+                                                                     scriptDiagnosticCallback a_report = {},
+                                                                     ResourceManager *a_assets = nullptr);
     /// @brief 外部の時間入力で Script と Transform を更新する。FPS 制御は Host が担当する
-    [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime);
+    [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input = {});
     /// @brief 描画側へ渡せる独立した値を抽出する。World / Component の借用を含めない
     [[nodiscard]] Result<SceneRenderSnapshot> snapshot();
     /// @brief 実行 Scene 内の Object / Script を指定し、次の更新前境界で設定を反映する

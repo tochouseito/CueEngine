@@ -256,26 +256,28 @@ Result<std::unique_ptr<DX12ShaderCompiler>> DX12ShaderCompiler::create(IFileSyst
     }
 }
 
+std::string_view default_shader_profile(ShaderStage a_stage) noexcept
+{
+    switch (a_stage)
+    {
+    case ShaderStage::Vertex:
+        return "vs_6_0";
+    case ShaderStage::Pixel:
+        return "ps_6_0";
+    case ShaderStage::Compute:
+        return "cs_6_0";
+    }
+    return {};
+}
+
 /// @brief Stage と Profile を照合し、Shader のコンパイル失敗を成功 Blob にしない
 Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const ShaderCompileDesc &a_desc)
 {
     using blobResult = Result<Microsoft::WRL::ComPtr<IDxcBlob>>;
-    const char *prefix = nullptr;
-    switch (a_desc.stage)
-    {
-    case ShaderStage::Vertex:
-        prefix = "vs_";
-        break;
-    case ShaderStage::Pixel:
-        prefix = "ps_";
-        break;
-    case ShaderStage::Compute:
-        prefix = "cs_";
-        break;
-    }
-    if (!m_state || !prefix || !is_valid_text(a_desc.filePath) || !is_valid_text(a_desc.entryPoint) ||
+    const auto defaultProfile = default_shader_profile(a_desc.stage);
+    if (!m_state || defaultProfile.empty() || !is_valid_text(a_desc.filePath) || !is_valid_text(a_desc.entryPoint) ||
         (!a_desc.targetProfile.empty() &&
-         (!is_valid_text(a_desc.targetProfile) || !a_desc.targetProfile.starts_with(prefix))))
+         (!is_valid_text(a_desc.targetProfile) || !a_desc.targetProfile.starts_with(defaultProfile.substr(0, 3)))))
     {
         return blobResult::failure({ErrorCategory::InvalidArgument, "DXC.compile.desc"});
     }
@@ -285,7 +287,7 @@ Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const Shade
         auto pathResult = utf8_to_utf16(a_desc.filePath);
         auto entryResult = utf8_to_utf16(a_desc.entryPoint);
         auto profileResult =
-            utf8_to_utf16(a_desc.targetProfile.empty() ? std::string(prefix) + "6_0" : a_desc.targetProfile);
+            utf8_to_utf16(a_desc.targetProfile.empty() ? defaultProfile : std::string_view(a_desc.targetProfile));
         if (!pathResult.has_value())
         {
             return blobResult::failure(*pathResult.try_error());

@@ -323,6 +323,10 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
         {
             return waitResult;
         }
+#if defined(CUE_ENABLE_TIMING_TRACE)
+        // 詳細 Trace の記録先は GPU Pass ごとに引き直さず、この枠の回収に使う
+        auto *traceSink = timing_trace_gpu_sink();
+#endif
         // Queue ごとに独立した Readback を持ち、並列 Resolve が同じ Resource へ書き込まない
         // Queue ごとの Readback から回収済みの Timestamp を読む
         for (std::size_t type = 0; type < frame.timestampReadbacks.size(); ++type)
@@ -370,23 +374,20 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
 #endif
                 }
 #if defined(CUE_ENABLE_TIMING_TRACE)
-                if (frame.recordedPasses[index])
+                if (traceSink && frame.recordedPasses[index])
                 {
-                    if (auto *sink = timing_trace_gpu_sink())
-                    {
-                        TimingTraceGpuRecord sample;
-                        sample.kind = 2;
-                        sample.name = timing.name.c_str();
-                        sample.frame = frame.logicalFrame;
-                        sample.queue = frame.queueIdentities[type];
-                        sample.queueType = static_cast<std::uint32_t>(type);
-                        sample.detail = index;
-                        sample.beginTick = ticks[index * 2];
-                        sample.endTick = ticks[index * 2 + 1];
-                        sample.frequency = frequency;
-                        sample.status = timing.isAvailable ? 0 : -1;
-                        sink->recordGpu(sink->context, sample);
-                    }
+                    TimingTraceGpuRecord sample;
+                    sample.kind = 2;
+                    sample.name = timing.name.c_str();
+                    sample.frame = frame.logicalFrame;
+                    sample.queue = frame.queueIdentities[type];
+                    sample.queueType = static_cast<std::uint32_t>(type);
+                    sample.detail = index;
+                    sample.beginTick = ticks[index * 2];
+                    sample.endTick = ticks[index * 2 + 1];
+                    sample.frequency = frequency;
+                    sample.status = timing.isAvailable ? 0 : -1;
+                    traceSink->recordGpu(traceSink->context, sample);
                 }
 #endif
             }
@@ -711,13 +712,17 @@ Result<void> DX12FrameGraphFrames::shutdown()
     {
         return Result<void>::success();
     }
-#if defined(CUE_ENABLE_TIMING_TRACE)
+#if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
     // 最後の枠も完了後に回収し、終了直前の GPU 標本を取りこぼさない
-    if (timing_trace_gpu_sink())
+    if (timing_trace_gpu_sink() || tracy_is_connected())
     {
-        // 全枠の GPU 完了を回収してから Descriptor を返す
+        // GPU へ提出済みの枠を回収してから Descriptor を返す
         for (std::uint32_t index = 0; index < m_frames.size(); ++index)
         {
+            if (!m_frames[index].completion)
+            {
+                continue;
+            }
             auto result = begin_frame(index);
             if (!result.has_value())
             {

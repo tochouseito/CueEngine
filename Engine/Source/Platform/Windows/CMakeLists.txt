@@ -2,8 +2,11 @@
 add_library(Cue.Platform.Windows STATIC
     Private/Diagnostics.cpp
     Private/WindowsPlatform.cpp
+    Private/WindowsGameInput.cpp
     Private/WindowsThreadServices.cpp
+    Private/WindowsEnvironment.cpp
     Private/WindowsFileSystem.cpp
+    Private/WindowsAsyncFile.cpp
     Private/WindowsDebugLogSink.cpp
 )
 

@@ -17,6 +17,7 @@ struct AppValidationOptions final
     bool isWarp = false;
     bool isValidateOnly = false;
     std::optional<Path> report;
+    std::optional<Path> pipelineCacheDirectory;
     bool isRequested = false;
 };
 
@@ -25,7 +26,18 @@ struct AppValidationMetrics final
 {
     std::uint64_t completedSimulationTicks = 0;
     std::uint64_t completedRenders = 0;
+    std::uint64_t textureOverrideFrames = 0;
+    std::uint64_t textureBudgetRejections = 0;
     std::uint64_t meshCount = 0;
+    std::uint64_t startupPsoMemoryHits = 0;
+    std::uint64_t startupPsoCreations = 0;
+    std::uint64_t startupPsoDiskHits = 0;
+    std::uint64_t startupPsoDiskMisses = 0;
+    std::uint64_t startupPsoDiskRejected = 0;
+    std::uint64_t startupPsoDiskLoadFailures = 0;
+    std::uint64_t startupPsoDiskSaveFailures = 0;
+    std::uint64_t startupPsoCreationNanoseconds = 0;
+    std::uint64_t hostInitializationNanoseconds = 0;
     bool hasCamera = false;
     bool isStaticRegistration = false;
     bool hasNormalShutdown = false;

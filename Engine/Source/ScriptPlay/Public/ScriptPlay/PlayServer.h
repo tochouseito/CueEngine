@@ -20,7 +20,8 @@ struct PlayCommand final
         SetProperty,
         ContinueDebug,
         RequestView,
-        SetTransform
+        SetTransform,
+        Input
     };
     Kind kind = Kind::Stop;
     std::uint64_t requestId = 0;
@@ -29,6 +30,7 @@ struct PlayCommand final
     std::string scriptInstanceId;
     ScriptPropertyValue value;
     math::floatTransform transform;
+    GameInputFrame input;
 };
 
 /// @brief 専用 Play Process が所有する通信端点。World / DLL の所有権は持たない

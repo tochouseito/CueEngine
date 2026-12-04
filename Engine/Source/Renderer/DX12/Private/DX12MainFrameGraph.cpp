@@ -37,15 +37,17 @@ DX12MainFrameGraph::DX12MainFrameGraph(CreateToken) noexcept
 Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create(const DX12ResourceContext &a_resources,
                                                                        DX12SwapChain &a_swapChain,
                                                                        DX12MainFrameGraphConfig a_config,
-                                                                       Profiler *a_profiler)
+                                                                       Profiler *a_profiler,
+                                                                       const frameGraphBuildProgress &a_progress)
 {
-    return create_internal(a_resources, a_swapChain, std::move(a_config), a_profiler);
+    return create_internal(a_resources, a_swapChain, std::move(a_config), a_profiler, {}, {}, a_progress);
 }
 
 /// @brief 再生成時に CPU 系列を再登録せず、既存の履歴と記録先を引き継ぐ
 Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
     const DX12ResourceContext &a_resources, DX12SwapChain &a_swapChain, DX12MainFrameGraphConfig a_config,
-    Profiler *a_profiler, ProfileMetric a_recordTimings, ProfileMetric a_frameWaitTimings)
+    Profiler *a_profiler, ProfileMetric a_recordTimings, ProfileMetric a_frameWaitTimings,
+    const frameGraphBuildProgress &a_progress)
 {
     using GraphResult = Result<std::unique_ptr<DX12MainFrameGraph>>;
     // Backend の生成基盤を借用し、描画に必要な Device、Queue と枠数を検証する
@@ -104,7 +106,7 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         compositionConfig.displayPass = std::move(a_config.displayPass);
         compositionConfig.displayPassFactory = a_config.displayPassFactory;
         // 抽象 Pass の組立てと論理 Plan の Build を先に完了させる
-        auto compositionResult = create_main_frame_graph(colorDesc, {pipelines}, std::move(compositionConfig));
+        auto compositionResult = create_main_frame_graph(colorDesc, {pipelines}, std::move(compositionConfig), a_progress);
         if (!compositionResult.has_value())
         {
             return GraphResult::failure(*compositionResult.try_error());

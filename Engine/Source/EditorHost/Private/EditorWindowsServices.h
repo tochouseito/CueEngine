@@ -1,7 +1,6 @@
 #pragma once
 
 #include <optional>
-#include <string>
 #include <string_view>
 
 #include <Foundation/Path.h>
@@ -12,9 +11,6 @@ namespace cue
 class Window;
 class IFileSystem;
 enum class EditorLanguage;
-
-/// @brief 非零の小文字 UUID を新規 Object ID として生成する。任意 Thread で呼べる
-[[nodiscard]] Result<std::string> create_editor_object_id();
 
 /// @brief Owner Window 付き Scene 選択 Dialog を表示し、キャンセル時は空の成功を返す
 /// Window 生成 Thread 専用。Path は呼出中だけ借用し、返却 Path の Project 内検証は呼出側が行う

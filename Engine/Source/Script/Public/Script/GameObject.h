@@ -12,6 +12,7 @@
 #include <typeinfo>
 #include <utility>
 
+#include <Foundation/GameInput.h>
 #include <Foundation/Result.h>
 #include <Script/Abi.h>
 #include <Script/Components.h>
@@ -22,6 +23,23 @@ namespace cue
 class Behaviour;
 class ScriptModule;
 class ScriptTransform;
+
+/// @brief Script が製品 Pack から要求できる CPU Asset の型を指定する
+enum class ScriptAssetKind : std::uint32_t
+{
+    Texture = CUE_SCRIPT_ASSET_TEXTURE,
+    Material = CUE_SCRIPT_ASSET_MATERIAL,
+    Model = CUE_SCRIPT_ASSET_MODEL,
+};
+
+/// @brief CPU Asset の読込状態。Ready の値は GPU へ転送済みとは限らない
+enum class ScriptAssetStatus : std::uint32_t
+{
+    Loading = CUE_SCRIPT_ASSET_LOADING,
+    Ready = CUE_SCRIPT_ASSET_READY,
+    Failed = CUE_SCRIPT_ASSET_FAILED,
+    Cancelled = CUE_SCRIPT_ASSET_CANCELLED,
+};
 
 /// @brief Module 境界の Status を SDK 内の所有 Error に変換する
 [[nodiscard]] Result<void> script_result(CueScriptStatus a_status);
@@ -72,6 +90,28 @@ class GameObject final
     [[nodiscard]] Result<GameObject> find_by_name(CueScriptSceneInstance a_instance, std::string_view a_name) const;
     /// @brief Host の診断窓口へ通知する。ファイル出力先を Script 側で決めない
     [[nodiscard]] Result<void> report(std::uint32_t a_severity, std::string_view a_text) const;
+
+    /// @brief 現在の Simulation 更新の入力を複写する。同じ Callback 中は繰り返して同じ状態を取得できる
+    [[nodiscard]] Result<GameInputFrame> input() const;
+
+    /// @brief 現在の Script の Scene から Asset を要求し、待機せずに参照 ID を取得する
+    /// 同じ Asset の読込を共有する。参照 ID は別の Callback でも所属 Scene の生存中は使える
+    [[nodiscard]] Result<CueScriptAssetRequest> request_asset(std::string_view a_id, ScriptAssetKind a_kind) const;
+    /// @brief 現在の Scene の先読みを登録する。通常要求と同じ読込を共有し、Scene の破棄時に参照を解放する
+    /// 上限到達や取消は呼出側が扱う。参照には既存の状態確認・解放 API を使う
+    [[nodiscard]] Result<CueScriptAssetRequest> prefetch_asset(std::string_view a_id, ScriptAssetKind a_kind) const;
+    /// @brief 所属 Scene の参照について、CPU での読込状態を待機せず取得する
+    [[nodiscard]] Result<ScriptAssetStatus> asset_status(CueScriptAssetRequest a_request) const;
+    /// @brief 自分の要求を取り消し、他の Scene が持つ参照と読込を維持する
+    /// 参照 ID は Cancelled の確認に使える。明示解放または Scene の破棄で失効する
+    [[nodiscard]] Result<void> cancel_asset(CueScriptAssetRequest a_request) const;
+    /// @brief 所属 Scene の参照を破棄し、以後は同じ参照 ID を拒否する
+    [[nodiscard]] Result<void> release_asset(CueScriptAssetRequest a_request) const;
+    /// @brief 同じ Scene で CPU 読込済みの Texture を、この Object の Base Color に指定する
+    /// 適用後は Object が参照を保持する。描画用の切替は GPU 転送完了後に反映する
+    [[nodiscard]] Result<void> set_base_color_texture(CueScriptAssetRequest a_request) const;
+    /// @brief この Object の Texture 指定を外し、元の Material の Base Color Texture に戻す
+    [[nodiscard]] Result<void> clear_base_color_texture() const;
 
     /// @brief 起動済みの T を同じ Game Module 内で借用して同期実行する
     /// World の Owner Thread 専用。Behaviour と対象 GameObject は Callback 中のみ有効
@@ -162,6 +202,13 @@ class GameObject final
     [[nodiscard]] Result<ScriptCamera> camera() const;
     /// @brief Component の Asset ID を値へ変換する
     [[nodiscard]] Result<ScriptMeshRenderer> mesh_renderer() const;
+    /// @brief 古い ABI の Table を超えて読まず、現在の Asset 操作の利用可否を返す
+    [[nodiscard]] bool has_asset_api() const noexcept;
+    /// @brief Scene 所属と戻り値を検証し、選択した優先度の入口に ID を渡す
+    [[nodiscard]] Result<CueScriptAssetRequest> submit_asset(std::string_view a_id, ScriptAssetKind a_kind,
+                                                             bool a_isPrefetch) const;
+    /// @brief 別 Entity の窓口を使う場合も、呼び出している Script の Scene を資源の所有先にする
+    [[nodiscard]] CueScriptEntity asset_owner() const noexcept;
     /// @brief 再帰の上限を検証し、型と割当を Module 内で解決する
     [[nodiscard]] Result<Behaviour *> find_script(const std::type_info &a_type, std::string_view a_instanceId) const;
     template <typename T> struct CallbackResult

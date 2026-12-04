@@ -45,7 +45,8 @@ struct FrameGraphComposition final
 /// 構築は同一 Thread で行い、失敗時は注入した Pass と途中生成物も破棄する
 [[nodiscard]] inline Result<FrameGraphComposition> create_main_frame_graph(GpuTexture2DDesc a_colorDesc,
                                                                            const FrameGraphBuildContext &a_context,
-                                                                           MainFrameGraphConfig a_config = {})
+                                                                           MainFrameGraphConfig a_config = {},
+                                                                           const frameGraphBuildProgress &a_progress = {})
 {
     using GraphResult = Result<FrameGraphComposition>;
     // FinalColor の宣言と生成用 Context を持つ Builder を用意する
@@ -111,7 +112,7 @@ struct FrameGraphComposition final
         {
             return GraphResult::failure(*presentResult.try_error());
         }
-        auto buildResult = graph->build();
+        auto buildResult = graph->build(a_progress);
         // 全 Pass の宣言後に論理実行計画を確定する
         if (!buildResult.has_value())
         {

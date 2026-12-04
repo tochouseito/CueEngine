@@ -202,7 +202,8 @@ function(cue_add_game_project a_file)
     cue_validate_project_utf8("${taskHex}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${taskFile}")
     file(STRINGS "${taskFile}" taskLines ENCODING UTF-8)
-    set(taskKnown formatVersion projectId name applicationName sourceRoot contentRoot startupScene gameTarget engineVersion)
+    set(taskKnown formatVersion projectId name applicationName sourceRoot contentRoot startupScene gameTarget
+        engineVersion scriptMode)
     set(taskSeen)
     foreach(taskLine IN LISTS taskLines)
         string(STRIP "${taskLine}" taskLine)
@@ -238,6 +239,10 @@ function(cue_add_game_project a_file)
         endif()
     elseif(DEFINED task_engineVersion)
         message(FATAL_ERROR "Cue engineVersion requires formatVersion 2")
+    endif()
+    # 未記載の旧 Project も現在の Native C++ ビルド経路を利用する
+    if("scriptMode" IN_LIST taskSeen AND NOT task_scriptMode STREQUAL "native-cpp")
+        message(FATAL_ERROR "Cue project scriptMode is unsupported: ${task_scriptMode}")
     endif()
     string(LENGTH "${task_projectId}" taskIdLength)
     if(NOT taskIdLength EQUAL 36)
@@ -358,7 +363,6 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
         message(FATAL_ERROR "Cue startupScene is missing or outside Content: ${a_startupScene}")
     endif()
     cue_validate_real_path("${taskScene}")
-    file(RELATIVE_PATH taskSceneRelative "${a_content}" "${taskScene}")
     set(taskRuntime "${a_binary}/App/$<CONFIG>")
     set(taskApp "${_CUE_GAME_OUTPUT}/$<CONFIG>/App")
     foreach(taskConfiguration IN LISTS CMAKE_CONFIGURATION_TYPES)
@@ -370,39 +374,57 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
     set(taskStartupTemplate "${a_binary}/GameStartup.base.cueapp")
     set(taskPackageTemplate "${a_binary}/GamePackage.base.cuepackage")
     file(WRITE "${taskStartupTemplate}"
-        "formatVersion=1\nprojectId=${a_projectId}\ngameTarget=${a_gameTarget}\napplicationName=${a_applicationName}\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\nstartupScene=Content/${taskSceneRelative}\nwindowTitle=${a_title}\nwindowWidth=1280\nwindowHeight=720\ntargetFramesPerSecond=60\n")
+        "formatVersion=2\nprojectId=${a_projectId}\ngameTarget=${a_gameTarget}\napplicationName=${a_applicationName}\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\nwindowTitle=${a_title}\nwindowWidth=1280\nwindowHeight=720\ntargetFramesPerSecond=60\n")
     file(WRITE "${taskPackageTemplate}"
         "formatVersion=1\nprojectId=${a_projectId}\ngameTarget=${a_gameTarget}\napplicationName=${a_applicationName}\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\n")
     get_property(taskRuntimeFiles GLOBAL PROPERTY "CUE_GAME_${_CUE_GAME_PLATFORM}_RUNTIME_FILES")
     get_property(taskLicenseFiles GLOBAL PROPERTY "CUE_GAME_${_CUE_GAME_PLATFORM}_LICENSE_FILES")
+    get_property(taskDxcDirectory GLOBAL PROPERTY CUE_DXC_RUNTIME_DIR)
+    get_property(taskShaderDirectory GLOBAL PROPERTY CUE_SHADER_SOURCE_DIRECTORY)
+    if(NOT EXISTS "${taskDxcDirectory}/dxc.exe" OR NOT IS_DIRECTORY "${taskShaderDirectory}")
+        message(FATAL_ERROR "Product shader Cook requires the SDK's DXC executable and Shader source directory")
+    endif()
     string(REPLACE ";" "\n" taskRuntimeList "${taskRuntimeFiles}")
     string(REPLACE ";" "\n" taskLicenseList "${taskLicenseFiles}")
     # 構成ごとに依存の式を評価し、Release へ開発用 Runtime を混入させない
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Runtime.txt" CONTENT "${taskRuntimeList}\n")
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Licenses.txt" CONTENT "${taskLicenseList}\n")
+    set(taskShaderManifest "${a_binary}/AppLists/$<CONFIG>/CookedShaders.json")
     set(taskPackageCommand "${CMAKE_COMMAND}"
         "-DCUE_APP_SOURCE=${taskRuntime}"
         "-DCUE_APP_EXECUTABLE=${taskRuntime}/${a_applicationName}${_CUE_GAME_APPLICATION_SUFFIX}"
         "-DCUE_APP_OUTPUT=${taskApp}"
         "-DCUE_APP_CONFIGURATION=$<CONFIG>"
+        "-DCUE_APP_PLATFORM=${_CUE_GAME_PLATFORM}"
+        "-DCUE_APP_ARCHITECTURE=${_CUE_GAME_ARCHITECTURE}"
         "-DCUE_APP_PROJECT_ID=${a_projectId}"
         "-DCUE_APP_APPLICATION=${a_applicationName}"
         "-DCUE_APP_EXECUTABLE_NAME=${a_applicationName}${_CUE_GAME_APPLICATION_SUFFIX}"
         "-DCUE_STARTUP_TEMPLATE=${taskStartupTemplate}"
         "-DCUE_PACKAGE_TEMPLATE=${taskPackageTemplate}"
         "-DCUE_STARTUP_SCENE=${taskScene}"
-        "-DCUE_STARTUP_SCENE_RELATIVE=Content/${taskSceneRelative}"
+        "-DCUE_COOKED_SCENE_ID_FILE=${a_binary}/AppLists/$<CONFIG>/StartupScene.id"
         "-DCUE_APP_CONTENT_ROOT=${a_content}"
         "-DCUE_APP_COOK_CACHE=${a_binary}/Tools"
+        "-DCUE_APP_SHADER_MANIFEST=${taskShaderManifest}"
         "-DCUE_APP_RUNTIME_LIST=${a_binary}/AppLists/$<CONFIG>/Runtime.txt"
         "-DCUE_APP_LICENSE_LIST=${a_binary}/AppLists/$<CONFIG>/Licenses.txt")
     set(taskPublisher "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PublishGameApp.cmake")
     set(taskInputs "${a_binary}/AppLists/$<CONFIG>/PackageInputs.cpp")
+    find_program(taskGamePowerShell NAMES pwsh REQUIRED)
+    # Shader Cook の成否を Build が直接受け取り、失敗した場合は Pack を組み立てない
+    add_custom_target(${taskApplication}.ShaderCook
+        COMMAND "${taskGamePowerShell}" -NoProfile -NonInteractive -File
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CookGameShaders.ps1" -ShaderRoot "${taskShaderDirectory}"
+            -DxcExecutable "${taskDxcDirectory}/dxc.exe" -OutputManifest "${taskShaderManifest}"
+            -Configuration "$<CONFIG>"
+        BYPRODUCTS "${taskShaderManifest}"
+        VERBATIM)
     # F5 でも App の Build だけで公開を完了する。Link に影響しない素材の変更は小さい生成 Source に伝える
     add_custom_target(${taskApplication}.PackageInputs
         COMMAND ${taskPackageCommand} "-DCUE_APP_INPUTS_SOURCE=${taskInputs}" -P "${taskPublisher}"
-        BYPRODUCTS "${taskInputs}"
-        DEPENDS ${taskApplication}.ShaderRuntime
+        BYPRODUCTS "${taskInputs}" "${a_binary}/AppLists/$<CONFIG>/StartupScene.id"
+        DEPENDS ${taskApplication}.ProductRuntime ${taskApplication}.ShaderCook
         VERBATIM)
     target_sources(${taskApplication} PRIVATE "${taskInputs}")
     add_dependencies(${taskApplication} ${taskApplication}.PackageInputs)

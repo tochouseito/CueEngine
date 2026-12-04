@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <stop_token>
+#include <string_view>
 #include <thread>
 
 #define WIN32_LEAN_AND_MEAN
@@ -11,6 +13,43 @@
 
 namespace
 {
+/// @brief Routine の最初の命令から UTF-8 名を確認でき、不正名では Routine が起動しないことを検証する
+int test_thread_names(cue::ThreadFactory &a_factory)
+{
+    auto named = a_factory.start([](std::stop_token) -> cue::Result<void>
+    {
+        PWSTR description = nullptr;
+        const auto status = GetThreadDescription(GetCurrentThread(), &description);
+        const std::unique_ptr<wchar_t, decltype(&LocalFree)> owned(description, LocalFree);
+        if (FAILED(status) || !owned || std::wstring_view(owned.get()) != L"Cue.更新")
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "Test.ThreadDescription", status});
+        }
+        return cue::Result<void>::success();
+    }, "Cue.更新");
+    if (!named.has_value() || !(*named.try_value())->join().has_value())
+    {
+        return 1;
+    }
+
+    // 不正な UTF-8 と、Windows 側で値が途中で切れる埋め込み NUL を異常入力として扱う
+    std::atomic<bool> didRun = false;
+    const auto routine = [&](std::stop_token)
+    {
+        didRun = true;
+        return cue::Result<void>::success();
+    };
+    for (const auto name : {std::string_view{"\xC3\x28"}, std::string_view{"Cue\0Worker", 10}})
+    {
+        const auto rejected = a_factory.start(routine, name);
+        if (rejected.has_value() || rejected.try_error()->category != cue::ErrorCategory::InvalidArgument || didRun)
+        {
+            return 2;
+        }
+    }
+    return 0;
+}
+
 /// @brief Thread ごとの Timer が互いを上書きせず、Sleep 中の停止を即座に解除する
 int test_timer_isolation(cue::WindowsThreadServices &a_services)
 {
@@ -59,6 +98,10 @@ int run_tests()
         return 1;
     }
     auto services = servicesResult.take_value();
+    if (const auto result = test_thread_names(*services.threadFactory); result != 0)
+    {
+        return 30 + result;
+    }
     if (const auto result = test_timer_isolation(services); result != 0)
     {
         return 20 + result;

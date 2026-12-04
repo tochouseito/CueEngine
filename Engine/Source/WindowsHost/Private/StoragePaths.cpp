@@ -142,7 +142,7 @@ Result<StoragePaths> resolve_storage_paths(IFileSystem &a_files, const StoragePa
     }
 }
 
-Result<void> create_storage_directories(IFileSystem &a_files, const StoragePaths &a_paths)
+Result<void> create_storage_directories(IFileSystem &a_files, const StoragePaths &a_paths, bool a_isPsoCacheRequired)
 {
     // Directory を作る前にすべての保存先の形式を検証する
     for (const auto *path : {&a_paths.dataRoot, &a_paths.logs, &a_paths.shaderCache, &a_paths.psoCache})
@@ -154,6 +154,8 @@ Result<void> create_storage_directories(IFileSystem &a_files, const StoragePaths
     }
     for (const auto *path : {&a_paths.dataRoot, &a_paths.logs, &a_paths.shaderCache, &a_paths.psoCache})
     {
+        if (path == &a_paths.psoCache && !a_isPsoCacheRequired)
+            continue;
         // 検証済みの保存先を親 Directory も含めて作成する
         auto created = a_files.create_directories(*path);
         if (!created.has_value())

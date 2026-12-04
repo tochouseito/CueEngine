@@ -296,8 +296,8 @@ class EditorHost final
     /// @brief 表示 Pass 未指定時に Manager を借用する ImGuiPass を生成する
     [[nodiscard]] MainFrameGraphConfig prepare_graph(MainFrameGraphConfig a_config);
 
-    /// @brief 公開範囲と要求 / 適用状態を既定 UI に表示する
-    [[nodiscard]] Result<void> build_performance_settings_ui();
+    /// @brief 環境設定の Graphics Tab に描画と表示の要求 / 適用状態を表示する
+    [[nodiscard]] Result<void> build_graphics_preferences_ui();
 
     ImGuiManagerConfig m_imguiConfig;
     editorUiCallback m_buildUi;

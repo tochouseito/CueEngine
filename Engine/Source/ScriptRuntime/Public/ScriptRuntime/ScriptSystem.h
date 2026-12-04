@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <ECS/ECSManager.h>
+#include <Foundation/GameInput.h>
 #include <Runtime/WorldHandle.h>
 #include <Runtime/WorldSystem.h>
 #include <ScriptData/ScriptData.h>
@@ -13,6 +14,7 @@
 
 namespace cue
 {
+class ResourceManager;
 class Scene;
 class World;
 
@@ -50,12 +52,16 @@ class ScriptSystem final : public WorldSystem
     /// @brief 正常な停止は World::shutdown が行う。残った ABI Token も Module より先に破棄する
     ~ScriptSystem() override;
     /// @brief Module を一意所有する System を作る。World::add_system へ渡して使う
+    /// Asset Manager が指定された場合は System の停止と破棄まで借用する
     [[nodiscard]] static Result<std::unique_ptr<ScriptSystem>> create(std::unique_ptr<RuntimeGameModule> a_module,
-                                                                      scriptDiagnosticCallback a_report = {});
+                                                                      scriptDiagnosticCallback a_report = {},
+                                                                      ResourceManager *a_assets = nullptr);
     /// @brief 全割当を検証・生成する。非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
     /// @brief 追加・削除を照合し、有効な Script を登録順で更新する
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
+    /// @brief World Owner が更新の直前に所有値を設定する。更新後は空の値に戻す
+    void set_input_frame(const GameInputFrame &a_input) noexcept;
     /// @brief 開始済み Script を逆順で一度だけ停止し、失敗しても全 Token の回収を試みる
     /// Entity の削除後も呼ばれるため、stop の GameObject は既に無効な場合がある
     [[nodiscard]] Result<void> shutdown(World &a_world) override;

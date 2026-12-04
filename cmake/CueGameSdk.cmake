@@ -46,7 +46,7 @@ function(cue_add_standalone_game_project a_file)
 
     if(CUE_GAME_BUILD_APP)
         # 製品用だけに描画と Runtime を追加し、Editor / Tool / Play Host は生成しない
-        foreach(taskModule IN ITEMS Assets ECS Platform Scene RenderData Profiler Logging
+        foreach(taskModule IN ITEMS Memory Assets ECS Platform Jobs Scene RenderData Profiler Logging
                 Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
             add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}" "${PROJECT_BINARY_DIR}/${taskModule}")
@@ -58,18 +58,6 @@ function(cue_add_standalone_game_project a_file)
     set(PROJECT_BINARY_DIR "${taskGameBinaryRoot}")
     if(CUE_GAME_BUILD_APP)
         cue_add_game_project("${taskProject}")
-        get_property(taskApplication GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_TARGET)
-        if(NOT "${taskApplication}" STREQUAL "")
-            # Root Engine の実行 Target 一覧は読み込まないため、製品の依存 Target で PIX を先に配置する
-            add_custom_command(TARGET "${taskApplication}.ShaderRuntime" POST_BUILD
-                COMMAND "${CMAKE_COMMAND}"
-                    "-DCUE_PIX_CONFIGURATION=$<CONFIG>"
-                    "-DCUE_PIX_SOURCE=$<TARGET_FILE:Cue.WinPixEventRuntime>"
-                    "-DCUE_PIX_LICENSE_DIRECTORY=${taskSdkRoot}/ThirdParty/Licenses"
-                    "-DCUE_PIX_OUTPUT_DIRECTORY=$<TARGET_FILE_DIR:${taskApplication}>"
-                    -P "${taskSdkRoot}/cmake/CopyPixRuntime.cmake"
-                VERBATIM)
-        endif()
     else()
         cue_add_game_project("${taskProject}" NO_APP)
     endif()

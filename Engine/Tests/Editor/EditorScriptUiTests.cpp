@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include <imgui.h>
@@ -354,9 +355,11 @@ int main()
     cue::ScriptTypeDescriptor type;
     type.typeId = script.typeId;
     type.displayName = "Rotate Cube";
+    type.schemaVersion = script.schemaVersion + 1;
     type.properties.push_back({"reverse", "Reverse", cue::ScriptPropertyKind::Boolean, 0, false});
-    type.properties.push_back({"speed", "Speed", cue::ScriptPropertyKind::Number, 1, false});
-    const std::vector types{type};
+    type.properties.push_back({"speed", "Rotation speed", cue::ScriptPropertyKind::Number, 1, false});
+    type.properties.push_back({"added", "Added", cue::ScriptPropertyKind::Boolean, 0, true});
+    std::vector types{type};
     display.scriptTypes = types;
     display.canPlay = true;
     display.isPlaying = true;
@@ -434,6 +437,29 @@ int main()
     CUE_SCRIPT_UI_CHECK(afterPlay.has_value() && afterPlay.try_value()->empty());
     io.AddKeyEvent(ImGuiKey_Enter, false);
     CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    // 型から返された編集制限を外部入力によるフォーカス操作でも越えない
+    types.front().properties.front().access.isEditable = false;
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto readOnlySeed = ImHashStr("reverse", 0, scriptSeed);
+    ImGui::ActivateItemByID(ImHashStr("##Value", 0, readOnlySeed));
+    auto readOnly = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(readOnly.has_value() && readOnly.try_value()->empty());
+    // 削除された項目と型が変わった項目に、それぞれの移行理由を表示する
+    types.front().properties.erase(types.front().properties.begin());
+    types.front().properties.front().kind = cue::ScriptPropertyKind::Boolean;
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    auto incompatible = ui->draw(app->document(), display);
+    const std::string_view log = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    const bool hasReasons = log.find("This property was removed from the script.") != std::string_view::npos &&
+                            log.find("The type of this property changed.") != std::string_view::npos;
+    ImGui::LogFinish();
+    ImGui::Render();
+    CUE_SCRIPT_UI_CHECK(incompatible.has_value() && incompatible.try_value()->empty() && hasReasons);
+    const auto addedSeed = ImHashStr("added", 0, scriptSeed);
+    ImGui::ActivateItemByID(ImHashStr("##Value", 0, addedSeed));
+    auto blockedEdit = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(blockedEdit.has_value() && blockedEdit.try_value()->empty());
     auto final = app->document().scene().serialize();
     CUE_SCRIPT_UI_CHECK(final.has_value() && *final.try_value() == *original.try_value());
     CUE_SCRIPT_UI_CHECK(!playScene.objects.front().scripts.front().properties.front().boolean);

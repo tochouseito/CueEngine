@@ -4,9 +4,17 @@
 #include <cstddef>
 #include <cstring>
 #include <iterator>
+#include <list>
 #include <optional>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 
+#if defined(TRACY_ENABLE)
+#include <tracy/Tracy.hpp>
+#endif
+
+#include <Assets/ResourceManager.h>
 #include <Foundation/Utf8.h>
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
@@ -108,6 +116,12 @@ struct ScriptSystem::State final
         ScriptDescriptor descriptor;
         bool isActive;
     };
+    /// @brief 同じ Scene Instance に属する Script の Asset 参照を、Entity の寿命と分けて保持する
+    struct SceneAssetRequests final
+    {
+        SceneInstanceHandle scene;
+        std::unordered_map<std::uint64_t, ResourceRequest> references;
+    };
 
     // Module は最初に宣言し、全 Token と Callback の保持値より後に破棄する
     std::unique_ptr<RuntimeGameModule> module;
@@ -117,21 +131,28 @@ struct ScriptSystem::State final
     World *callbackWorld = nullptr;
     bool isRunning = false;
     bool isBusy = false;
+    bool isUpdateCallback = false;
     CueScriptEngineApi engine{};
+    ResourceManager *assets = nullptr;
+    std::list<SceneAssetRequests> assetScopes;
+    std::uint64_t nextAssetRequest = 1;
+    GameInputFrame input;
 
     /// @brief Game Callback の間だけ World API を有効にし、例外の経路でも借用を解除する
     class CallbackScope final
     {
       public:
         /// @brief 呼出し対象の World を一時的に借用する
-        CallbackScope(State &a_state, World &a_world) noexcept : m_state(a_state)
+        CallbackScope(State &a_state, World &a_world, bool a_isUpdate = false) noexcept : m_state(a_state)
         {
             m_state.callbackWorld = &a_world;
+            m_state.isUpdateCallback = a_isUpdate;
         }
         /// @brief Callback の外では Engine API の利用を拒否する
         ~CallbackScope()
         {
             m_state.callbackWorld = nullptr;
+            m_state.isUpdateCallback = false;
         }
 
       private:
@@ -145,6 +166,262 @@ struct ScriptSystem::State final
         if (!state || !state->callbackWorld)
             return nullptr;
         return state->callbackWorld;
+    }
+    /// @brief Callback の間だけ、全 Script に共通な入力を ABI の固定幅値で返す
+    static CueScriptStatus CUE_SCRIPT_CALL read_input(void *a_context, CueScriptInput *a_output) noexcept
+    {
+        if (!callback_world(a_context) || !a_output)
+        {
+            return status(1, "Script.callback_context");
+        }
+        const auto &state = *static_cast<State *>(a_context);
+        *a_output = {};
+        if (!state.isUpdateCallback)
+        {
+            return status(0);
+        }
+        const auto &input = state.input;
+        std::ranges::copy(input.keys, a_output->keys);
+        std::ranges::copy(input.buttons, a_output->buttons);
+        a_output->mouseDeltaX = input.mouseDeltaX;
+        a_output->mouseDeltaY = input.mouseDeltaY;
+        a_output->wheelX = input.wheelX;
+        a_output->wheelY = input.wheelY;
+        a_output->isCaptured = input.isCaptured ? 1u : 0u;
+        return status(0);
+    }
+    /// @brief 削除済み・世代変更済みの Scene だけの共有参照を Owner Thread で解放する
+    [[nodiscard]] Result<void> release_dead_scene_assets(World &a_world)
+    {
+        auto scope = assetScopes.begin();
+        while (scope != assetScopes.end())
+        {
+            const auto alive = a_world.is_alive(scope->scene);
+            if (!alive.has_value())
+                return Result<void>::failure(*alive.try_error());
+            if (!*alive.try_value())
+                scope = assetScopes.erase(scope);
+            else
+                ++scope;
+        }
+        return Result<void>::success();
+    }
+    /// @brief 通常要求を呼出し元 Scene に登録し、同じ ID の先読みを使用できるようにする
+    static CueScriptStatus CUE_SCRIPT_CALL request_asset(void *a_context, CueScriptEntity a_entity,
+                                                           CueScriptString a_id, std::uint32_t a_kind,
+                                                           CueScriptAssetRequest *a_request) noexcept
+    {
+        return submit_asset(a_context, a_entity, a_id, a_kind, a_request, ResourceRequestPriority::Demand);
+    }
+    /// @brief Scene の終了時に解放する参照として、低優先度の先読みを登録する
+    static CueScriptStatus CUE_SCRIPT_CALL prefetch_asset(void *a_context, CueScriptEntity a_entity,
+                                                            CueScriptString a_id, std::uint32_t a_kind,
+                                                            CueScriptAssetRequest *a_request) noexcept
+    {
+        return submit_asset(a_context, a_entity, a_id, a_kind, a_request, ResourceRequestPriority::Prefetch);
+    }
+    /// @brief ABI の種別と世代を確認し、Scene の参照 ID を公開する
+    static CueScriptStatus submit_asset(void *a_context, CueScriptEntity a_entity, CueScriptString a_id,
+                                         std::uint32_t a_kind, CueScriptAssetRequest *a_request,
+                                         ResourceRequestPriority a_priority) noexcept
+    {
+        try
+        {
+            auto *world = callback_world(a_context);
+            if (!world || !a_request)
+                return status(1, "Script.callback_context");
+            auto &state = *static_cast<State *>(a_context);
+            if (!state.assets)
+                return status(1, "Script.assets_unavailable");
+            if (!a_id.data || a_id.size == 0 || a_id.size > 256 || state.nextAssetRequest == 0)
+                return status(1, "Script.asset_request.arguments");
+
+            AssetKind kind;
+            switch (a_kind)
+            {
+            case CUE_SCRIPT_ASSET_TEXTURE:
+                kind = AssetKind::Texture;
+                break;
+            case CUE_SCRIPT_ASSET_MATERIAL:
+                kind = AssetKind::Material;
+                break;
+            case CUE_SCRIPT_ASSET_MODEL:
+                kind = AssetKind::Model;
+                break;
+            default:
+                return status(1, "Script.asset_request.kind");
+            }
+            const auto scene = world->scene_instance(entity(a_entity));
+            if (!scene.has_value())
+                return status(*scene.try_error());
+            const auto id = AssetId::parse({a_id.data, a_id.size}, kind);
+            if (!id.has_value())
+                return status(*id.try_error());
+            auto request = state.assets->request(*id.try_value(), a_priority);
+            if (!request.has_value())
+                return status(*request.try_error());
+
+            auto scope = std::ranges::find(state.assetScopes, *scene.try_value(), &SceneAssetRequests::scene);
+            if (scope == state.assetScopes.end())
+            {
+                state.assetScopes.push_back({*scene.try_value(), {}});
+                scope = std::prev(state.assetScopes.end());
+            }
+            const auto value = state.nextAssetRequest;
+            scope->references.emplace(value, request.take_value());
+            ++state.nextAssetRequest;
+            *a_request = {scene.try_value()->world, value};
+            return status(0);
+        }
+        catch (...)
+        {
+            return status(3, "Script.asset_request.exception");
+        }
+    }
+    /// @brief Request を作った Scene と同じ世代からの操作だけを受け付ける
+    [[nodiscard]] static Result<SceneAssetRequests *> asset_scope(void *a_context, CueScriptEntity a_entity,
+                                                                  CueScriptAssetRequest a_request)
+    {
+        using scopeResult = Result<SceneAssetRequests *>;
+        auto *world = callback_world(a_context);
+        if (!world)
+            return scopeResult::failure({ErrorCategory::InvalidState, "Script.callback_context"});
+        const auto scene = world->scene_instance(entity(a_entity));
+        if (!scene.has_value())
+            return scopeResult::failure(*scene.try_error());
+        if (a_request.world != scene.try_value()->world || a_request.value == 0)
+            return scopeResult::failure({ErrorCategory::InvalidArgument, "Script.asset_request.handle"});
+        auto &scopes = static_cast<State *>(a_context)->assetScopes;
+        auto found = std::ranges::find(scopes, *scene.try_value(), &SceneAssetRequests::scene);
+        if (found == scopes.end())
+            return scopeResult::failure({ErrorCategory::InvalidArgument, "Script.asset_request.handle"});
+        return scopeResult::success(&*found);
+    }
+    /// @brief 完了を待たず、CPU Asset の状態を ABI の固定幅値で返す
+    static CueScriptStatus CUE_SCRIPT_CALL asset_status(void *a_context, CueScriptEntity a_entity,
+                                                          CueScriptAssetRequest a_request, std::uint32_t *a_value) noexcept
+    {
+        try
+        {
+            if (!a_value)
+                return status(1, "Script.asset_status.output");
+            const auto scope = asset_scope(a_context, a_entity, a_request);
+            if (!scope.has_value())
+                return status(*scope.try_error());
+            const auto &references = (*scope.try_value())->references;
+            const auto found = references.find(a_request.value);
+            if (found == references.end())
+                return status(1, "Script.asset_request.handle");
+            switch (found->second.status())
+            {
+            case ResourceRequestStatus::Loading:
+                *a_value = CUE_SCRIPT_ASSET_LOADING;
+                break;
+            case ResourceRequestStatus::Ready:
+                *a_value = CUE_SCRIPT_ASSET_READY;
+                break;
+            case ResourceRequestStatus::Failed:
+                *a_value = CUE_SCRIPT_ASSET_FAILED;
+                break;
+            case ResourceRequestStatus::Cancelled:
+                *a_value = CUE_SCRIPT_ASSET_CANCELLED;
+                break;
+            }
+            return status(0);
+        }
+        catch (...)
+        {
+            return status(3, "Script.asset_status.exception");
+        }
+    }
+    /// @brief 指定 Scene の参照だけを取り消すか破棄し、例外を ABI の外へ出さない
+    static CueScriptStatus finish_asset(void *a_context, CueScriptEntity a_entity, CueScriptAssetRequest a_request,
+                                        bool a_release) noexcept
+    {
+        try
+        {
+            const auto scope = asset_scope(a_context, a_entity, a_request);
+            if (!scope.has_value())
+                return status(*scope.try_error());
+            auto &references = (*scope.try_value())->references;
+            const auto found = references.find(a_request.value);
+            if (found == references.end())
+                return status(1, "Script.asset_request.handle");
+            if (a_release)
+                references.erase(found);
+            else
+                found->second.cancel();
+            return status(0);
+        }
+        catch (...)
+        {
+            return status(3, "Script.asset_release.exception");
+        }
+    }
+    /// @brief 参照 ID は維持し、読込結果の所有だけを取り消す
+    static CueScriptStatus CUE_SCRIPT_CALL cancel_asset(void *a_context, CueScriptEntity a_entity,
+                                                          CueScriptAssetRequest a_request) noexcept
+    {
+        return finish_asset(a_context, a_entity, a_request, false);
+    }
+    /// @brief 参照 ID と読込結果の所有を同時に手放す
+    static CueScriptStatus CUE_SCRIPT_CALL release_asset(void *a_context, CueScriptEntity a_entity,
+                                                           CueScriptAssetRequest a_request) noexcept
+    {
+        return finish_asset(a_context, a_entity, a_request, true);
+    }
+    /// @brief Scene の所有権と Texture の読込状態を照合し、対象 Mesh へ独立した参照を渡す
+    static CueScriptStatus CUE_SCRIPT_CALL set_base_color_texture(void *a_context, CueScriptEntity a_owner,
+                                                                    CueScriptEntity a_target,
+                                                                    CueScriptAssetRequest a_request) noexcept
+    {
+        try
+        {
+            auto *world = callback_world(a_context);
+            if (!world)
+                return status(1, "Script.callback_context");
+            if (!static_cast<State *>(a_context)->assets)
+                return status(1, "Script.assets_unavailable");
+            const auto target = entity(a_target);
+            const auto ownerScene = world->scene_instance(entity(a_owner));
+            const auto targetScene = world->scene_instance(target);
+            if (!ownerScene.has_value())
+                return status(*ownerScene.try_error());
+            if (!targetScene.has_value())
+                return status(*targetScene.try_error());
+            if (*ownerScene.try_value() != *targetScene.try_value())
+                return status(1, "Script.texture.target_scene");
+            auto mesh = world->get_component<MeshRendererComponent>(target);
+            if (!mesh.has_value())
+                return status(*mesh.try_error());
+
+            if (a_request.world == 0 && a_request.value == 0)
+            {
+                (*mesh.try_value())->set_base_color_texture({});
+                return status(0);
+            }
+            const auto scope = asset_scope(a_context, a_owner, a_request);
+            if (!scope.has_value())
+                return status(*scope.try_error());
+            const auto &references = (*scope.try_value())->references;
+            const auto found = references.find(a_request.value);
+            if (found == references.end())
+                return status(1, "Script.asset_request.handle");
+            const auto loaded = found->second.poll();
+            if (!loaded.has_value())
+                return status(*loaded.try_error());
+            if (!*loaded.try_value())
+                return status(1, "Script.texture.loading");
+            const auto *texture = std::get_if<std::shared_ptr<const TextureResource>>(&**loaded.try_value());
+            if (!texture || !*texture)
+                return status(1, "Script.texture.kind");
+            (*mesh.try_value())->set_base_color_texture(*texture);
+            return status(0);
+        }
+        catch (...)
+        {
+            return status(3, "Script.texture.exception");
+        }
     }
     /// @brief 例外を DLL の外へ出さず、生存を世代付き Handle で検証する
     static CueScriptStatus CUE_SCRIPT_CALL is_alive(void *a_context, CueScriptEntity a_entity,
@@ -455,29 +732,36 @@ struct ScriptSystem::State final
             return status(3, "Script.report.exception");
         }
     }
-    /// @brief 既定値を補完し、型不一致や未知 Property を実行前に検出する
-    Result<ScriptDescriptor> resolve(const ScriptDescriptor &a_descriptor) const
+    /// @brief Module が所有する不変の型定義を参照する
+    [[nodiscard]] const ScriptTypeDescriptor *find_type(std::string_view a_typeId) const
     {
         const auto &types = module->types();
         const auto type = std::find_if(types.begin(), types.end(),
-                                       [&](const auto &a_type) { return a_type.typeId == a_descriptor.typeId; });
-        if (type == types.end())
+                                       [&](const auto &a_type) { return a_type.typeId == a_typeId; });
+        return type == types.end() ? nullptr : &*type;
+    }
+
+    /// @brief 既定値を補完し、型不一致や未知 Property を実行前に検出する
+    Result<ScriptDescriptor> resolve(const ScriptDescriptor &a_descriptor) const
+    {
+        const auto *type = find_type(a_descriptor.typeId);
+        if (!type)
+        {
             return Result<ScriptDescriptor>::failure(
                 {ErrorCategory::InvalidArgument, "Script.type_missing:" + a_descriptor.typeId});
+        }
         auto valid = validate_script_binding(a_descriptor, *type);
         if (!valid.has_value())
             return Result<ScriptDescriptor>::failure(*valid.try_error());
         auto resolved = a_descriptor;
+        resolved.schemaVersion = type->schemaVersion;
         resolved.properties.clear();
         for (const auto &property : type->properties)
         {
             const auto value =
                 std::find_if(a_descriptor.properties.begin(), a_descriptor.properties.end(),
                              [&](const auto &a_value) { return a_value.propertyId == property.propertyId; });
-            resolved.properties.push_back(value != a_descriptor.properties.end()
-                                              ? *value
-                                              : ScriptPropertyValue{property.propertyId, property.kind,
-                                                                    property.defaultNumber, property.defaultBoolean});
+            resolved.properties.push_back(value != a_descriptor.properties.end() ? *value : property.default_value());
         }
         return Result<ScriptDescriptor>::success(std::move(resolved));
     }
@@ -665,7 +949,8 @@ ScriptSystem::~ScriptSystem()
         }
 }
 Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<RuntimeGameModule> a_module,
-                                                           scriptDiagnosticCallback a_report)
+                                                           scriptDiagnosticCallback a_report,
+                                                           ResourceManager *a_assets)
 {
     using SystemResult = Result<std::unique_ptr<ScriptSystem>>;
     try
@@ -678,13 +963,28 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         auto state = std::make_unique<State>();
         state->module = std::move(a_module);
         state->reportCallback = std::move(a_report);
+        state->assets = a_assets;
         const auto version = state->module->api().abiVersion;
-        const auto apiSize = version == CUE_SCRIPT_ABI_VERSION_2 ? offsetof(CueScriptEngineApi, change_transform)
-                                                                 : sizeof(CueScriptEngineApi);
+        auto apiSize = sizeof(CueScriptEngineApi);
+        if (version == CUE_SCRIPT_ABI_VERSION_2)
+            apiSize = offsetof(CueScriptEngineApi, change_transform);
+        else if (version == CUE_SCRIPT_ABI_VERSION_3)
+            apiSize = offsetof(CueScriptEngineApi, request_asset);
+        else if (version == CUE_SCRIPT_ABI_VERSION_4)
+            apiSize = offsetof(CueScriptEngineApi, set_base_color_texture);
+        else if (version <= CUE_SCRIPT_ABI_VERSION_6)
+        {
+            apiSize = offsetof(CueScriptEngineApi, prefetch_asset);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_7)
+        {
+            apiSize = offsetof(CueScriptEngineApi, read_input);
+        }
         state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
                          State::get_transform, State::set_transform, State::find_by_name, State::report,
                          State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
-                         State::change_transform};
+                         State::change_transform, State::request_asset, State::asset_status, State::cancel_asset,
+                         State::release_asset, State::set_base_color_texture, State::prefetch_asset, State::read_input};
         return SystemResult::success(std::make_unique<ScriptSystem>(CreateToken{}, std::move(state)));
     }
     catch (...)
@@ -707,14 +1007,25 @@ Result<void> ScriptSystem::initialize(World &a_world)
         return Result<void>::failure(*desired.try_error());
     return m_state->reconcile(a_world, *desired.try_value());
 }
+void ScriptSystem::set_input_frame(const GameInputFrame &a_input) noexcept
+{
+    m_state->input = a_input;
+}
+
 Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_context)
 {
+#if defined(TRACY_ENABLE)
+    ZoneNamedN(scriptUpdate, "ScriptSystem.Update", true);
+#endif
     auto owner = m_state->module->check_owner();
     if (!owner.has_value())
         return owner;
     if (m_state->world != &a_world || !m_state->isRunning || m_state->isBusy)
         return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.update.lifecycle"});
     ScopedFlag busy(m_state->isBusy);
+    const auto released = m_state->release_dead_scene_assets(a_world);
+    if (!released.has_value())
+        return Result<void>::failure(*released.try_error());
     auto desired = m_state->desired(a_world);
     if (!desired.has_value())
         return Result<void>::failure(*desired.try_error());
@@ -722,6 +1033,9 @@ Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_co
     if (!reconciled.has_value())
         return reconciled;
     const auto &api = m_state->module->api();
+#if defined(TRACY_ENABLE)
+    ZoneNamedN(dispatchUpdates, "ScriptSystem.DispatchUpdates", true);
+#endif
     for (const auto &item : *desired.try_value())
     {
         if (!item.isActive)
@@ -729,9 +1043,16 @@ Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_co
         const auto record = std::find_if(
             m_state->records.begin(), m_state->records.end(), [&](const auto &a_record)
             { return a_record.entity == item.entity && a_record.descriptor.instanceId == item.descriptor.instanceId; });
-        State::CallbackScope scope(*m_state, a_world);
-        auto result = checked(api.update(api.context, record->token, &m_state->engine, entity(item.entity),
-                                         {a_context.deltaTime.count(), a_context.tick}));
+        State::CallbackScope scope(*m_state, a_world, true);
+        const auto callback = [&]
+        {
+#if defined(TRACY_ENABLE)
+            ZoneScopedN("Script.UpdateCallback");
+#endif
+            return api.update(api.context, record->token, &m_state->engine, entity(item.entity),
+                              {a_context.deltaTime.count(), a_context.tick});
+        }();
+        auto result = checked(callback);
         if (!result.has_value())
             return result;
     }
@@ -754,6 +1075,7 @@ Result<void> ScriptSystem::shutdown(World &a_world)
             failure = *released.try_error();
     }
     m_state->records.clear();
+    m_state->assetScopes.clear();
     return failure ? Result<void>::failure(*failure) : Result<void>::success();
 }
 Result<void> ScriptSystem::set_property(World &a_world, EntityHandle a_entity, std::string_view a_instanceId,
@@ -773,12 +1095,16 @@ Result<void> ScriptSystem::set_property(World &a_world, EntityHandle a_entity, s
                                [&](const auto &a_script) { return a_script.instanceId == a_instanceId; });
     if (target == scripts.end())
         return Result<void>::failure({ErrorCategory::InvalidArgument, "ScriptSystem.property.instance_missing"});
-    auto property = std::find_if(target->properties.begin(), target->properties.end(),
-                                 [&](const auto &a_property) { return a_property.propertyId == a_value.propertyId; });
-    if (property == target->properties.end())
-        target->properties.push_back(a_value);
-    else
-        *property = a_value;
+    const auto *type = m_state->find_type(target->typeId);
+    if (!type)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.type_missing:" + target->typeId});
+    }
+    auto edited = apply_script_property_edit(*target, *type, a_value);
+    if (!edited.has_value())
+    {
+        return edited;
+    }
     auto resolved = m_state->resolve(*target);
     if (!resolved.has_value())
         return Result<void>::failure(*resolved.try_error());

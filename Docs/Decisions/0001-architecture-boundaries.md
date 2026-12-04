@@ -136,6 +136,13 @@ Thread-safeと明記しないAPIはThread-safeとみなさない。Ownerのい�
 | M27 Job System | TaskはOwnerと完了・取消・失敗伝達を持ち、World変更はSafe Pointへ集約する | 並列化Workload、Scheduler、Worker数、Affinity、Profiling |
 | M28 Asset Pipeline | SourceとRuntime Dataを分け、Pathを恒久Identityにしない。Built-in AssetとProject Assetを区別する | Project Asset ID形式、Database、Importer、Cooker、Cache、Incremental Build、Bundle Format |
 
+CueEngine の FrameController は Update／Render の専用 Thread とフレームの順序を管理する。
+コアの `JobSystem` は分割可能な CPU 作業を実行し、`ThreadFactory` と専用の `Waiter` を Host から受け取る。
+`WindowsHost::job_system()` は最初の取得時に生成し、専用 Frame Thread 数と独立した Worker 数を指定できる。
+自動設定時は Process が利用できる論理 CPU 数から初期の Frame 用 Thread 数を引く。Worker 数 0 の場合は wait の呼出側で直列実行する。
+依存 Job の結果を確定してから後続を実行し、OS／GPU の長時間待機はロード用 Worker 等が担当する。
+Host は Job の取消と停止を通知し、Frame と Job の実行を回収してから Window や GPU を破棄する。
+
 ## Alternatives
 
 | 案 | 判断 | 理由 |

@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
@@ -25,19 +26,65 @@ class FailureBehaviour final : public cue::Behaviour
     /// @brief Native Crash 相当の終了と無応答を子 Process に限定して再現する
     void start() override
     {
+        if (m_hasStarted || update_tick() != 0 || delta_time().count() != 0)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Failure.start.context"};
+        }
+        m_hasStarted = true;
         if (m_mode == 1)
             TerminateProcess(GetCurrentProcess(), 0xc0000005);
         if (m_mode == 2)
             Sleep(INFINITE);
+        if (m_mode == 9)
+        {
+            throw cue::Error{cue::ErrorCategory::PlatformFailure, "Failure.start"};
+        }
     }
     /// @brief void の入口の例外も子の異常停止として伝播する
     void update() override
     {
+        if (!m_hasStarted || update_tick() <= m_lastTick)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Failure.update.context"};
+        }
+        m_lastTick = update_tick();
         ++m_ticks;
         if (m_mode == 3)
             throw cue::Error{cue::ErrorCategory::Fatal, "Failure.update"};
         if (m_mode == 8)
             throw std::runtime_error("Failure.fixture_exception");
+        if (m_mode == 10)
+        {
+            // 演算子は例外を投げず、Callback 境界で暗黙の書き込み失敗を Status に変換する
+            transform.position.x += std::numeric_limits<float>::infinity();
+        }
+        if (m_mode == 11)
+        {
+            // 親に返る Transform を使い、子の Script が実際の Tick で受け取った入力だけを記録する
+            auto received = input();
+            if (!received.has_value())
+            {
+                throw *received.try_error();
+            }
+            const auto &frame = *received.try_value();
+            const int taps = static_cast<int>(frame.was_pressed(cue::GameKey::A)) +
+                             10 * static_cast<int>(frame.was_released(cue::GameKey::A));
+            const int mouse = static_cast<int>(frame.was_pressed(cue::GameMouseButton::Left)) +
+                              10 * static_cast<int>(frame.was_released(cue::GameMouseButton::Left)) +
+                              frame.mouseDeltaX + frame.mouseDeltaY +
+                              (frame.wheelX + frame.wheelY) / cue::k_inputWheelNotch;
+            transform.position.x += static_cast<float>(taps);
+            transform.position.y += static_cast<float>(mouse);
+            if (frame.is_down(cue::GameKey::D))
+            {
+                transform.position.z += 1.0f;
+            }
+            if (m_hadInputCapture && !frame.isCaptured)
+            {
+                transform.position.z = -1.0f;
+            }
+            m_hadInputCapture = frame.isCaptured;
+        }
         // Ready と最初の View の後に障害を起こし、実行中の分離・回復を確認する
         if (m_ticks > 20 && m_mode == 4)
             RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 0, nullptr);
@@ -72,6 +119,9 @@ class FailureBehaviour final : public cue::Behaviour
   private:
     double m_mode = 0;
     std::uint64_t m_ticks = 0;
+    std::uint64_t m_lastTick = 0;
+    bool m_hasStarted = false;
+    bool m_hadInputCapture = false;
 };
 
 } // namespace

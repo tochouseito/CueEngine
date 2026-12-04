@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+#include <stop_token>
 #include <vector>
 
 #include <Foundation/Path.h>
@@ -9,7 +11,15 @@
 namespace cue
 {
 class AssetCatalog;
+class AssetPack;
 class IFileSystem;
+class JobSystem;
+class MemoryAllocator;
+class ResourceManager;
+class Scene;
+struct MaterialResource;
+struct ModelResource;
+struct ProjectTextureCache;
 
 /// @brief 描画登録前の Mesh・Material・Texture を同じ Asset 世代として所有する
 struct SceneAssets final
@@ -18,12 +28,42 @@ struct SceneAssets final
     std::vector<SceneMaterialDesc> materials;
 };
 
-/// @brief 制作時の Catalog を検証して、Owner Thread で描画用の所有値を用意する
-[[nodiscard]] Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_contentRoot);
-/// @brief 検証済み Catalog の Model と Material を描画用に読み込む
-[[nodiscard]] Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog);
+/// @brief 製品 Scene の描画入力と、Runtime でも同じ読み込み結果を使うための CPU 所有参照
+struct ProductSceneAssets final
+{
+    SceneAssets render;
+    std::shared_ptr<const MeshData> builtinCube;
+    std::vector<std::shared_ptr<const ModelResource>> models;
+    std::vector<std::shared_ptr<const MaterialResource>> materials;
+};
 
-/// @brief 製品 App の配置先にある Pack を読む。旧 App では必要な場合だけ Pack の存在を要求する
-[[nodiscard]] Result<SceneAssets> load_product_assets(IFileSystem &a_files, const Path &a_appDirectory,
-                                                       bool a_requiresPack);
+/// @brief 制作時の Catalog を検証して、Owner Thread で描画用の所有値を用意する
+/// @param a_textureCache 同じ Project の再読込で再利用する Snapshot。読込が成功した時だけ置き換える
+/// @param a_stop 同期 I/O の完了後に準備を取り消せる。取消時は従来の Snapshot を維持する
+[[nodiscard]] Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_contentRoot,
+                                                     std::shared_ptr<const ProjectTextureCache> *a_textureCache = nullptr,
+                                                     std::stop_token a_stop = {});
+/// @brief 検証済み Catalog の Model と Material を描画用に読み込む
+/// @param a_textureCache 同じ Project の再読込で再利用する Snapshot。読込が成功した時だけ置き換える
+/// @param a_stop 同期 I/O の完了後に準備を取り消せる。取消時は従来の Snapshot を維持する
+[[nodiscard]] Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog,
+                                                     std::shared_ptr<const ProjectTextureCache> *a_textureCache = nullptr,
+                                                     std::stop_token a_stop = {});
+
+/// @brief 同じ Pack を実行中も利用できるよう安定した所有権を返す。旧 App の任意 Pack が欠損なら空の成功
+/// 開く処理の間は呼出 Thread が待機する。FileSystem と Allocator は Pack より長く維持する
+[[nodiscard]] Result<std::unique_ptr<AssetPack>> open_product_asset_pack(
+    IFileSystem &a_files, const Path &a_appDirectory, bool a_requiresPack, const MemoryAllocator &a_allocator,
+    std::stop_token a_stop = {});
+
+/// @brief Pack と同じ世代の起動・実行時の型別 Loader を構築する。Pack が空なら組み込みだけを解決する
+/// Pack と JobSystem の Pointer を置く変数は Manager の破棄まで維持する
+/// 起動 Worker での使用を終えてから、Owner Thread がその変数を設定して start_async を呼ぶ
+[[nodiscard]] Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(
+    const AssetPack *a_pack, JobSystem *&a_cpuJobs);
+
+/// @brief Scene の直接参照と Model の既定 Material を解決し、描画入力と依存資産の所有参照を返す
+/// 起動 Worker が呼ぶ。Scene と Manager は呼出中だけ借用する。失敗時は描画側へ公開しない
+[[nodiscard]] Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceManager &a_manager,
+                                                              std::stop_token a_stop = {});
 } // namespace cue

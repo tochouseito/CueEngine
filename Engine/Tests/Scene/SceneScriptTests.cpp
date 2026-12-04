@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <limits>
+#include <utility>
 
 #include "SceneFixtures.h"
 
@@ -14,6 +15,46 @@
             return __LINE__;                                                                                           \
         }                                                                                                              \
     } while (false)
+
+/// @brief 表示名の変更と項目追加は旧 Scene を受理し、衝突する変更では保存値を保全する
+int test_schema_evolution(cue::SceneDescriptor a_scene)
+{
+    using namespace cue;
+    auto &saved = a_scene.objects.front().scripts.front();
+    const ScriptTypeDescriptor current{saved.typeId, "Rotate Cube", saved.schemaVersion + 1,
+                                       {{"speed", "Rotation speed", ScriptPropertyKind::Number, 90, false},
+                                        {"clockwise", "Clockwise", ScriptPropertyKind::Boolean, 0, false},
+                                        {"reverse", "Reverse", ScriptPropertyKind::Boolean, 0, false}}};
+    const auto original = saved;
+    const ScriptPropertyValue reverse{"reverse", ScriptPropertyKind::Boolean, 0, true};
+    CUE_SCRIPT_SCENE_CHECK(validate_script_binding(saved, current).has_value() && saved == original);
+    auto changedKind = current;
+    changedKind.properties[0].kind = ScriptPropertyKind::Boolean;
+    const auto kind = apply_script_property_edit(saved, changedKind, reverse);
+    CUE_SCRIPT_SCENE_CHECK(!kind.has_value() && kind.try_error()->operation == "Script.property_kind_changed:speed" &&
+                           saved == original);
+    auto removed = current;
+    removed.properties.erase(removed.properties.begin());
+    const auto missing = apply_script_property_edit(saved, removed, reverse);
+    CUE_SCRIPT_SCENE_CHECK(!missing.has_value() && missing.try_error()->operation == "Script.property_removed:speed" &&
+                           saved == original);
+    auto future = original;
+    future.schemaVersion = current.schemaVersion + 1;
+    CUE_SCRIPT_SCENE_CHECK(!validate_script_binding(future, current).has_value());
+    CUE_SCRIPT_SCENE_CHECK(apply_script_property_edit(saved, current, reverse).has_value());
+    CUE_SCRIPT_SCENE_CHECK(saved.schemaVersion == current.schemaVersion && saved.properties.size() == 3 &&
+                           saved.properties[0] == original.properties[0] &&
+                           saved.properties[1] == original.properties[1] && saved.properties[2] == reverse);
+    auto updated = Scene::create(std::move(a_scene));
+    CUE_SCRIPT_SCENE_CHECK(updated.has_value());
+    auto text = updated.try_value()->serialize();
+    CUE_SCRIPT_SCENE_CHECK(text.has_value());
+    auto reloaded = Scene::parse(*text.try_value());
+    CUE_SCRIPT_SCENE_CHECK(reloaded.has_value());
+    CUE_SCRIPT_SCENE_CHECK(reloaded.try_value()->descriptor().objects.front().scripts.front() ==
+                           updated.try_value()->descriptor().objects.front().scripts.front());
+    return 0;
+}
 
 /// @brief 未解決 Script の保存、v1 互換、v2 の厳密な構文・数値検証を確認する
 int main()
@@ -48,6 +89,7 @@ int main()
                            scripts.back().properties.front().number == std::numeric_limits<double>::min());
     auto again = parsed.try_value()->serialize();
     CUE_SCRIPT_SCENE_CHECK(again.has_value() && *again.try_value() == *text.try_value());
+    CUE_SCRIPT_SCENE_CHECK(test_schema_evolution(parsed.try_value()->descriptor()) == 0);
 
     // v1 は既存の内容を読み続けるが、Script のある新しい形式を誤って受け入れない
     auto oldVersion = *text.try_value();

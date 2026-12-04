@@ -25,6 +25,7 @@
 
 // === ECS includes ===
 #include <ECS/ComponentIDHelper.h>
+#include <Memory/MicroArray.h>
 
 namespace cue::ecs
 {
@@ -61,6 +62,11 @@ struct IComponentTag
 
 // コンポーネントが複数持てるか(デフォルトは持てない)
 template <typename T> struct IsMultiComponent : std::false_type
+{
+};
+
+/// @brief 型ごとに単一 Component のページ配置を選ぶ。複数インスタンス型の格納には適用しない
+template <typename T> struct UsesMicroArray : std::false_type
 {
 };
 
@@ -125,6 +131,22 @@ class ECSManager
 {
     friend class Prototype;
 
+    /// @brief 単体 ECS でもページ型を利用できるよう、借用先がなければ初回だけ所有する
+    const MemoryAllocator &component_allocator()
+    {
+        if (!m_allocator)
+        {
+            auto created = MemoryAllocator::create();
+            if (auto *error = created.try_error())
+            {
+                throw std::move(*error);
+            }
+            m_ownedAllocator = created.take_value();
+            m_allocator = m_ownedAllocator.get();
+        }
+        return *m_allocator;
+    }
+
   public:
     class ISystem;
     class SystemPipeline;
@@ -132,6 +154,10 @@ class ECSManager
     // --- エンティティ管理 ---
     ECSManager() = default;
     explicit ECSManager(clockCallback a_clock) noexcept : m_clock(std::move(a_clock))
+    {
+    }
+    /// @brief World の Allocator を借用する。全 Component Pool の破棄まで生存させる
+    explicit ECSManager(const MemoryAllocator &a_allocator) noexcept : m_allocator(&a_allocator)
     {
     }
     ~ECSManager() = default;
@@ -168,12 +194,22 @@ class ECSManager
     }
 
     // --- Entity create / recycle ---
+    /// @brief 次の生成で使う ID を返す。Owner Thread で次の構造変更までの準備に使う
+    [[nodiscard]] Entity next_entity_id() const noexcept
+    {
+        return m_recycleEntities.empty() ? m_nextEntityId + Entity{1} : m_recycleEntities.back();
+    }
+
     [[nodiscard]]
     inline const Entity generate_entity()
     {
         require_mutation_allowed();
-        const Entity entity = m_recycleEntities.empty() ? ++m_nextEntityId : m_recycleEntities.back();
-        if (!m_recycleEntities.empty())
+        const Entity entity = next_entity_id();
+        if (m_recycleEntities.empty())
+        {
+            m_nextEntityId = entity;
+        }
+        else
         {
             m_recycleEntities.pop_back();
         }
@@ -1063,16 +1099,23 @@ class ECSManager
         return (it != m_typeToComponents.end()) ? it->second.get() : nullptr;
     }
 
-    // --- ComponentPool (vector‑backed) ---
+    // --- ComponentPool ---
     template <ComponentType T> class ComponentPool : public IComponentPool
     {
-        using Storage = std::vector<T>; // ★ vector 版
+        static constexpr bool k_isPaged = UsesMicroArray<T>::value && !IsMultiComponent<T>::value;
+        using Storage = std::conditional_t<k_isPaged, MicroArray<T>, std::vector<T>>;
         static constexpr std::uint32_t kInvalid = ~0u;
 
       public:
-        explicit ComponentPool(std::size_t a_reserveEntities = 0)
+        /// @brief 連続 Storage の既存の初期容量を設定する
+        explicit ComponentPool(std::size_t a_reserveEntities = 0) requires (!k_isPaged)
         {
             m_storage.reserve(a_reserveEntities);
+        }
+
+        /// @brief Page を必要になった時点で確保する Storage を作る
+        explicit ComponentPool(const MemoryAllocator &a_allocator) requires k_isPaged : m_storage(a_allocator)
+        {
         }
 
         // 登録された型がマルチかどうかを返す
@@ -1090,23 +1133,11 @@ class ECSManager
             }
             else
             {
-                if (m_entityToIndex.size() <= a_e)
+                if (a_e < m_entityToIndex.size() && m_entityToIndex[a_e] != kInvalid)
                 {
-                    m_entityToIndex.resize(a_e + 1, kInvalid);
+                    return &m_storage[m_entityToIndex[a_e]];
                 }
-                std::uint32_t idx = m_entityToIndex[a_e];
-                if (idx == kInvalid)
-                {
-                    idx = static_cast<std::uint32_t>(m_storage.size());
-                    m_storage.emplace_back(); // default construct
-                    if (m_indexToEntity.size() <= idx)
-                    {
-                        m_indexToEntity.resize(idx + 1, kInvalid);
-                    }
-                    m_entityToIndex[a_e] = idx;
-                    m_indexToEntity[idx] = a_e;
-                }
-                return &m_storage[idx];
+                return &append_single(a_e);
             }
         }
 
@@ -1275,21 +1306,7 @@ class ECSManager
                 else
                 {
                     // 新規にコピーする場合
-                    m_storage.emplace_back(m_storage[idxSrc]);
-                    auto &newComp = m_storage.back();
-                    newComp;
-
-                    std::uint32_t idxDst = static_cast<std::uint32_t>(m_storage.size() - 1);
-                    if (m_entityToIndex.size() <= a_dst)
-                    {
-                        m_entityToIndex.resize(a_dst + 1, kInvalid);
-                    }
-                    if (m_indexToEntity.size() <= idxDst)
-                    {
-                        m_indexToEntity.resize(idxDst + 1, kInvalid);
-                    }
-                    m_entityToIndex[a_dst] = idxDst;
-                    m_indexToEntity[idxDst] = a_dst;
+                    append_single(a_dst, m_storage[idxSrc]);
                 }
                 /*T* comp = GetComponent(dst);
                 if (comp)
@@ -1360,18 +1377,7 @@ class ECSManager
             {
                 // 単一コンポーネントなら storage に直接 emplace_back
                 // （operator= ではなく、T のコピーコンストラクタで構築される）
-                if (m_entityToIndex.size() <= a_e)
-                {
-                    m_entityToIndex.resize(a_e + 1, kInvalid);
-                }
-                std::uint32_t idx = static_cast<std::uint32_t>(m_storage.size());
-                m_storage.emplace_back(*static_cast<T *>(a_rawPtr));
-                if (m_indexToEntity.size() <= idx)
-                {
-                    m_indexToEntity.resize(idx + 1, kInvalid);
-                }
-                m_entityToIndex[a_e] = idx;
-                m_indexToEntity[idx] = a_e;
+                append_single(a_e, *static_cast<T *>(a_rawPtr));
             }
         }
 
@@ -1399,24 +1405,13 @@ class ECSManager
             }
             else
             {
-                if (m_entityToIndex.size() <= a_e)
+                if (a_e < m_entityToIndex.size() && m_entityToIndex[a_e] != kInvalid)
                 {
-                    m_entityToIndex.resize(a_e + 1, kInvalid);
-                }
-                std::uint32_t &idx = m_entityToIndex[a_e];
-                if (idx == kInvalid)
-                {
-                    idx = static_cast<std::uint32_t>(m_storage.size());
-                    m_storage.push_back(a_comp);
-                    if (m_indexToEntity.size() <= idx)
-                    {
-                        m_indexToEntity.resize(idx + 1, kInvalid);
-                    }
-                    m_indexToEntity[idx] = a_e;
+                    m_storage[m_entityToIndex[a_e]] = a_comp;
                 }
                 else
                 {
-                    m_storage[idx] = a_comp;
+                    append_single(a_e, a_comp);
                 }
             }
         }
@@ -1523,27 +1518,7 @@ class ECSManager
             {
                 for (auto &[e, comp] : m_stagingSingle)
                 {
-                    if (m_entityToIndex.size() <= e)
-                    {
-                        m_entityToIndex.resize(e + 1, kInvalid);
-                    }
-                    std::uint32_t idx = m_entityToIndex[e];
-
-                    if (idx == kInvalid)
-                    {
-                        idx = static_cast<std::uint32_t>(m_storage.size());
-                        m_storage.push_back(comp);
-                        if (m_indexToEntity.size() <= idx)
-                        {
-                            m_indexToEntity.resize(idx + 1, kInvalid);
-                        }
-                        m_entityToIndex[e] = idx;
-                        m_indexToEntity[idx] = e;
-                    }
-                    else
-                    {
-                        m_storage[idx] = comp; // 上書き
-                    }
+                    add_prefab_component(e, comp);
                 }
                 m_stagingSingle.clear();
             }
@@ -1559,6 +1534,28 @@ class ECSManager
         }
 
       private:
+        /// @brief 新規値の構築が成功してから Entity と添字を公開する。確保失敗で中途半端な対応を残さない
+        template <typename... Args> T &append_single(Entity a_entity, Args &&...a_args)
+        {
+            if (m_storage.size() >= kInvalid)
+            {
+                throw std::length_error("ECS component pool capacity");
+            }
+            const auto index = static_cast<std::uint32_t>(m_storage.size());
+            if (m_entityToIndex.size() <= a_entity)
+            {
+                m_entityToIndex.resize(static_cast<std::size_t>(a_entity) + 1, kInvalid);
+            }
+            if (m_indexToEntity.size() <= index)
+            {
+                m_indexToEntity.resize(static_cast<std::size_t>(index) + 1, kInvalid);
+            }
+            auto &value = m_storage.emplace_back(std::forward<Args>(a_args)...);
+            m_entityToIndex[a_entity] = index;
+            m_indexToEntity[index] = a_entity;
+            return value;
+        }
+
         Storage m_storage;                                  // dense
         std::vector<std::uint32_t> m_entityToIndex;         // entity -> index
         std::vector<Entity> m_indexToEntity;                // index  -> entity
@@ -1579,8 +1576,19 @@ class ECSManager
 
     template <ComponentType T> ComponentPool<T> &ensure_pool()
     {
-        CompID id = ComponentPool<T>::get_id();
-        auto [it, inserted] = m_typeToComponents.try_emplace(id, std::make_shared<ComponentPool<T>>(4096));
+        const CompID id = ComponentPool<T>::get_id();
+        auto it = m_typeToComponents.find(id);
+        if (it == m_typeToComponents.end())
+        {
+            if constexpr (UsesMicroArray<T>::value && !IsMultiComponent<T>::value)
+            {
+                it = m_typeToComponents.emplace(id, std::make_shared<ComponentPool<T>>(component_allocator())).first;
+            }
+            else
+            {
+                it = m_typeToComponents.emplace(id, std::make_shared<ComponentPool<T>>(4096)).first;
+            }
+        }
         return *static_cast<ComponentPool<T> *>(it->second.get());
     }
 
@@ -2437,6 +2445,12 @@ class ECSManager
         return m_archToEntities;
     }
 
+    /// @brief 確定済みの Component 構成別索引を構造変更まで読み取り専用で借用する
+    [[nodiscard]] const std::unordered_map<Archetype, EntityContainer> &get_arch_to_entities() const noexcept
+    {
+        return m_archToEntities;
+    }
+
   private:
     /// @brief 実際に初期化する地点でのみ通知を消費し、他 Callback による Active 変更を反映する
     void consume_pending_initialization(ISystem *a_system, Entity a_entity)
@@ -2651,6 +2665,9 @@ class ECSManager
     SystemPipeline m_allSystemsPipeline{};
     std::vector<std::weak_ptr<IIComponentEventListener>> m_componentListeners;
     std::unordered_map<Archetype, EntityContainer> m_archToEntities;
+    // 型別 Pool を先に破棄し、すべての Page を Allocator へ返却する
+    std::unique_ptr<MemoryAllocator> m_ownedAllocator;
+    const MemoryAllocator *m_allocator = nullptr;
     std::unordered_map<CompID, std::shared_ptr<IComponentPool>> m_typeToComponents;
     double m_lastTotalUpdateTimeMs = 0.0; // 最後に計測した全システム更新の所要時間（ms）
     std::unordered_map<std::type_index, double>

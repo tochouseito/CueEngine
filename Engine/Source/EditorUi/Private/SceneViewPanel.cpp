@@ -77,7 +77,7 @@ void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAct
 }
 } // namespace
 
-void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
+bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
 {
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
@@ -88,19 +88,22 @@ void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
     set_initial_panel(viewport->WorkPos.x + left, top, (std::max)(width - left - right, 64.0f),
                       (std::max)(height - (top - viewport->Pos.y) - 32 - a_context.reservedBottomHeight, 64.0f));
     PanelScope panel(a_context.text("Scene View##EditorSceneView", "シーンビュー###Scene View##EditorSceneView"),
-                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar |
+                         (a_context.isPlaying ? ImGuiWindowFlags_NoNavInputs : 0));
     if (!panel.is_visible())
-        return;
+    {
+        return false;
+    }
     if (!a_context.isProjectOpen)
     {
         ImGui::TextUnformatted(a_context.text("Open a project from File > Open Project...",
                                               "「ファイル」→「プロジェクトを開く...」から開いてください。"));
-        return;
+        return false;
     }
     if (!a_context.isSceneViewEnabled || a_context.sceneTextureId == 0)
     {
         ImGui::TextUnformatted(a_context.text("Scene View unavailable.", "シーンビューを利用できません。"));
-        return;
+        return false;
     }
     {
         EditorDisabledScope disabled(!a_context.sceneViewCamera);
@@ -118,11 +121,21 @@ void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
                                : a_context.isPlayBusy ? a_context.text("Play transition...", "再生状態を切り替え中...")
                                                       : a_context.text("Playing", "再生中"));
     }
-    ImGui::TextDisabled(a_context.text("RMB + WASD/QE: move | RMB drag: look | Wheel: dolly",
-                                       "右ボタン＋WASD/QE で移動、右ドラッグで視点変更、ホイールで前後移動"));
+    if (a_context.isPlaying)
+    {
+        ImGui::TextDisabled(a_context.text("Click the image to send game input.",
+                                           "画像をクリックするとゲームに入力できます。"));
+    }
+    else
+    {
+        ImGui::TextDisabled(a_context.text("RMB + WASD/QE: move | RMB drag: look | Wheel: dolly",
+                                           "右ボタン＋WASD/QE で移動、右ドラッグで視点変更、ホイールで前後移動"));
+    }
     const auto available = ImGui::GetContentRegionAvail();
     if (available.x <= 0 || available.y <= 0)
-        return;
+    {
+        return false;
+    }
     const float aspect = width / height;
     ImVec2 size{available.x, available.x / aspect};
     if (size.y > available.y)
@@ -130,7 +143,21 @@ void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
     const auto cursor = ImGui::GetCursorPos();
     ImGui::SetCursorPos({cursor.x + (available.x - size.x) * 0.5f, cursor.y + (available.y - size.y) * 0.5f});
     ImGui::Image(ImTextureRef(static_cast<ImTextureID>(a_context.sceneTextureId)), size);
-    navigate_scene_view(a_context, a_actions);
+    if (!a_context.isPlaying)
+    {
+        navigate_scene_view(a_context, a_actions);
+        return false;
+    }
+    if (a_context.isPlayBusy || !ImGui::IsItemHovered() || ImGui::IsAnyItemActive())
+    {
+        return false;
+    }
+    // Image は Active ID を持たないため、このクリックで明示的に Scene View へ Focus を移す
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+    {
+        ImGui::SetWindowFocus();
+    }
+    return ImGui::IsWindowFocused();
 }
 
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state)

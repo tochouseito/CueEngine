@@ -67,6 +67,8 @@ Manifest 内 Path は Engine Root 内の相対 Path とし、Link / Traversal �
 ## Project 作成と指定 Engine
 
 `.cueproj` v1 の読み取りを維持する。v2 は `engineVersion` を必須で追加し、移植可能な SemVer だけを保存する。
+`scriptMode` は v1 / v2 の任意項目とし、省略時は `native-cpp`（現行 C++）として読み込む。
+新規 Project には選択した方式を保存する。既存 Project の読み込みだけでは File を変更しない。
 Engine の絶対 Path、ユーザー設定、インストール状態は Project に書かない。
 Hub は登録した Engine の Version を照合して起動し、指定版がない場合に別版へ自動置換しない。
 開発 checkout はローカル登録とし、Hub の修復 / 削除 / 自動更新の対象にしない。
@@ -81,11 +83,13 @@ Hub は登録した Engine の Version を照合して起動し、指定版が�
 CueProjectTool.exe validate --project <absolute .cueproj>
 CueProjectTool.exe create --directory <new absolute directory> --name <display name>
   --application-name <identifier> --template Empty3D|RotateCube --engine-version <version>
+  [--script-mode native-cpp]
 ```
 
 stdout は一つの JSON Object（`schemaVersion=1`, `success`, `projectFile`, `projectId`, `name`,
 `engineVersion`, `message`）を返す。成功 Exit 0、入力 / 運用失敗 Exit 1、予期しない失敗 Exit 2。
 名前を Shell の Command として扱わず、Hub は引数を個別に渡す。
+旧版の ProjectTool が引数を拒否した場合、Hub は `native-cpp` の作成だけを旧形式の引数で再試行する。
 作成は独立した正規 Template を利用し、Samples の編集内容をコピーしない。
 同じ親 Directory 内の所有 Staging で生成・検証し、上書き不可 Rename で完成 Project を公開する。
 失敗時に回収するのは自分で生成した File だけとし、不明な File が混入した Staging は残して診断する。

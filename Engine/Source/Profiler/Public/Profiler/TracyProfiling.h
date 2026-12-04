@@ -27,6 +27,9 @@ void end_zone(Zone &a_zone) noexcept;
 } // namespace tracy_profiling_detail
 
 #if defined(CUE_ENABLE_TRACYX)
+/// @brief 終了時の GPU 計測など、接続中だけ必要な処理を判定する
+[[nodiscard]] bool tracy_is_connected() noexcept;
+
 /// @brief Render の開始を FrameMark として通知し、Agent へ同じ境界の時刻を渡す
 /// 同じ FrameController の Render Thread から、論理 Frame ごとに一度だけ呼ぶ
 void mark_tracy_frame(std::uint64_t a_frame) noexcept;
@@ -35,6 +38,9 @@ void mark_tracy_frame(std::uint64_t a_frame) noexcept;
 void trace_tracy_gpu_pass(std::string_view a_pass, std::uint64_t a_frame,
                          std::chrono::nanoseconds a_duration) noexcept;
 #else
+/// @brief TracyX を含まない Build に接続は存在しない
+[[nodiscard]] constexpr bool tracy_is_connected() noexcept { return false; }
+
 /// @brief 計測なしの Build で FrameController の呼出を残さない
 inline void mark_tracy_frame(std::uint64_t) noexcept {}
 

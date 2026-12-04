@@ -173,6 +173,51 @@ cue::ScriptTypeDescriptor move_type()
     return type;
 }
 
+/// @brief メンバー登録の数値変換、型付き既定値、編集・保存可否を検証する
+int test_property_binding()
+{
+    struct Configurable final : cue::Behaviour
+    {
+        float speed = 0;
+        bool isEnabled = false;
+    };
+    auto speed = cue::bind_script_property("speed", "Speed", &Configurable::speed, 90.0f,
+                                           [](double a_value) { return a_value <= 36000.0; });
+    auto enabled =
+        cue::bind_script_property("enabled", "Enabled", &Configurable::isEnabled, true, nullptr, {false, false});
+    Configurable instance;
+    CUE_SCRIPT_CHECK(speed.setter(instance, speed.descriptor.default_value()).has_value() && instance.speed == 90);
+    CUE_SCRIPT_CHECK(
+        enabled.setter(instance, enabled.descriptor.default_value()).has_value() && instance.isEnabled);
+    CUE_SCRIPT_CHECK(
+        !speed.setter(instance, {"speed", cue::ScriptPropertyKind::Number, 36000.0001, false}).has_value() &&
+        instance.speed == 90);
+    CUE_SCRIPT_CHECK(
+        !speed.setter(instance, {"speed", cue::ScriptPropertyKind::Number, -(std::numeric_limits<double>::max)(),
+                                 false})
+             .has_value() &&
+        instance.speed == 90);
+
+    auto registration =
+        cue::make_script_registration<Configurable>("test.config", "Config", 1, {speed, enabled});
+    cue::ScriptDescriptor assignment{"b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01", "test.config"};
+    CUE_SCRIPT_CHECK(cue::validate_script_binding(assignment, registration.descriptor).has_value());
+    CUE_SCRIPT_CHECK(cue::validate_script_property_edit(assignment, registration.descriptor,
+                                                       speed.descriptor.default_value()).has_value());
+    CUE_SCRIPT_CHECK(!cue::validate_script_property_edit(assignment, registration.descriptor,
+                                                        enabled.descriptor.default_value()).has_value());
+    assignment.properties.push_back(enabled.descriptor.default_value());
+    CUE_SCRIPT_CHECK(!cue::validate_script_binding(assignment, registration.descriptor).has_value());
+    auto module = cue::ScriptModule::create({std::move(registration)});
+    CUE_SCRIPT_CHECK(module.has_value());
+    CueScriptModuleApi api{};
+    CUE_SCRIPT_CHECK((*module.try_value())->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0);
+    CueScriptPropertyInfo property{};
+    CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 1, &property).code == 0 && property.isEditable == 0 &&
+                     property.isPersistent == 0);
+    return 0;
+}
+
 /// @brief ABI 不一致・既定値・生存・例外・停止・失効 Token を一連で確認する
 int test_module()
 {
@@ -320,6 +365,11 @@ int test_module_entry()
 /// @brief Engine / GPU を起動せず SDK の ABI と所有権契約を検証する
 int main()
 {
+    const auto binding = test_property_binding();
+    if (binding != 0)
+    {
+        return binding;
+    }
     const auto result = test_module();
     if (result != 0)
         return result;

@@ -1,0 +1,242 @@
+#include <Scene/Prefab.h>
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <limits>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include <Assets/AssetId.h>
+#include <Assets/BuiltinMesh.h>
+#include <Assets/PrefabData.h>
+#include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/PrefabParentComponent.h>
+#include <Runtime/Components/TransformComponent.h>
+#include <Runtime/World.h>
+#include <SceneRuntime/PrefabInstantiation.h>
+
+#ifdef _WIN32
+#include <Assets/AssetPack.h>
+#include <Assets/ResourceManager.h>
+#include <Foundation/Windows/UtfConversion.h>
+#include <Memory/MemoryAllocator.h>
+#include <Platform/Windows/WindowsFileSystem.h>
+#include <Platform/Windows/WindowsPlatform.h>
+#include <WindowsHost/SceneAssets.h>
+#endif
+
+namespace
+{
+using namespace cue;
+using namespace std::chrono_literals;
+
+constexpr std::string_view k_prefabId = "2e6e88c2-1900-4ad9-be5e-000000000001";
+constexpr std::string_view k_child = "2e6e88c2-1900-4ad9-be5e-000000000002";
+constexpr std::string_view k_parent = "2e6e88c2-1900-4ad9-be5e-000000000003";
+constexpr std::string_view k_definition = R"(prefabVersion=1
+prefabId=2e6e88c2-1900-4ad9-be5e-000000000001
+name=Linked Cubes
+
+[object 2e6e88c2-1900-4ad9-be5e-000000000002]
+name=Child
+parent=2e6e88c2-1900-4ad9-be5e-000000000003
+transform.position=2,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+mesh.assetId=cue://engine/mesh/cube
+
+[object 2e6e88c2-1900-4ad9-be5e-000000000003]
+name=Parent
+transform.position=1,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+)";
+
+#define CHECK(...)                                                                                                     \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(__VA_ARGS__))                                                                                             \
+        {                                                                                                              \
+            std::fprintf(stderr, "PrefabTests:%d: %s\n", __LINE__, #__VA_ARGS__);                                       \
+            return false;                                                                                              \
+        }                                                                                                              \
+    } while (false)
+
+/// @brief 定義順に依存せず、同じ Prefab の 2 Instance が互いに独立することを確認する
+bool verify_instances(const Prefab &a_prefab)
+{
+    auto created = World::create();
+    CHECK(created.has_value());
+    auto &world = **created.try_value();
+    math::floatTransform transform;
+    transform.position.x = 30;
+    const std::array overrides{PrefabTransformOverride{k_parent, transform}};
+    const auto first = instantiate_prefab(a_prefab, world, overrides);
+    CHECK(first.has_value() && world.initialize().has_value());
+
+    SceneInstanceHandle second{};
+    // 個々の値は World::defer が所有し、確定中まで結果の Handle は返らない
+    CHECK(defer_prefab(a_prefab, world, {}, [&](SceneInstanceHandle a_instance) { second = a_instance; }).has_value());
+    CHECK(second.world == 0 && world.update(1ms).has_value() && second.world != 0 && second != *first.try_value());
+
+    const auto childA = world.find_by_id(*first.try_value(), k_child);
+    const auto childB = world.find_by_id(second, k_child);
+    const auto parentA = world.find_by_id(*first.try_value(), k_parent);
+    const auto parentB = world.find_by_id(second, k_parent);
+    CHECK(childA.has_value() && childB.has_value() && parentA.has_value() && parentB.has_value());
+    const auto linkA = world.get_component<const PrefabParentComponent>(*childA.try_value());
+    const auto linkB = world.get_component<const PrefabParentComponent>(*childB.try_value());
+    CHECK(linkA.has_value() && linkB.has_value() && (*linkA.try_value())->parent == *parentA.try_value() &&
+          (*linkB.try_value())->parent == *parentB.try_value());
+    const auto other = world.get_component<const TransformComponent>(*parentB.try_value());
+    const auto adjusted = world.get_component<TransformComponent>(*parentA.try_value());
+    CHECK(other.has_value() && adjusted.has_value() && (*other.try_value())->world_matrix().values[3][0] == 1 &&
+          (*adjusted.try_value())->world_matrix().values[3][0] == 30);
+    transform.position.x = 40;
+    CHECK((*adjusted.try_value())->set_local(transform).has_value() && world.update(1ms).has_value() &&
+          (*other.try_value())->world_matrix().values[3][0] == 1);
+
+    transform.position.x = std::numeric_limits<float>::quiet_NaN();
+    const std::array invalid{PrefabTransformOverride{k_parent, transform}};
+    CHECK(!instantiate_prefab(a_prefab, world, invalid).has_value() && !defer_prefab(a_prefab, world, invalid).has_value());
+    const auto entities = world.entities();
+    CHECK(entities.has_value() && entities.try_value()->size() == 4);
+    CHECK(world.destroy_scene_instance(*first.try_value()).has_value());
+    const auto alive = world.is_alive(*parentB.try_value());
+    CHECK(alive.has_value() && *alive.try_value());
+    return world.shutdown().has_value();
+}
+
+/// @brief 親参照の循環、欠損と Asset Index の不整合を World を作る前に拒否する
+bool verify_invalid_definitions()
+{
+    auto missing = std::string(k_definition);
+    missing.replace(missing.find("parent=") + 7, k_parent.size(), k_prefabId);
+    const auto missingParent = Prefab::parse(missing);
+    CHECK(!missingParent.has_value() && missingParent.try_error()->operation.starts_with("Prefab.parent_missing"));
+    const auto cycle = Prefab::parse(std::string(k_definition) + "parent=" + std::string(k_child) + '\n');
+    CHECK(!cycle.has_value() && cycle.try_error()->operation == "Prefab.parent_cycle");
+
+    auto modelText = std::string(k_definition);
+    modelText.replace(modelText.find(k_cubeMeshId), k_cubeMeshId.size(), k_child);
+    const auto bytes = std::as_bytes(std::span(modelText.data(), modelText.size()));
+    PrefabResource resource{std::string(k_prefabId), {bytes.begin(), bytes.end()}, {}};
+    auto model = AssetId::parse(k_child, AssetKind::Model);
+    auto texture = AssetId::parse(k_child, AssetKind::Texture);
+    CHECK(model.has_value() && texture.has_value());
+    const auto missingModel = Prefab::parse_resource(resource);
+    CHECK(!missingModel.has_value() && missingModel.try_error()->operation.starts_with("Prefab.pack_dependency_missing"));
+    resource.dependencies.push_back(texture.take_value());
+    CHECK(!Prefab::parse_resource(resource).has_value());
+    resource.dependencies.front() = model.take_value();
+    CHECK(Prefab::parse_resource(resource).has_value());
+    resource.assetId = k_parent;
+    CHECK(!Prefab::parse_resource(resource).has_value());
+    return true;
+}
+
+/// @brief Object を生成した後の親リンク設定に失敗した場合の回収を観測する
+class RejectParentLinks final : public WorldSystem
+{
+  public:
+    /// @brief 失敗する更新と停止まで定義と観測値を借用する
+    RejectParentLinks(const Prefab &a_prefab, bool &a_isRolledBack)
+        : m_prefab(a_prefab), m_isRolledBack(a_isRolledBack)
+    {
+    }
+    /// @brief Object の生成と既知の値設定を通し、親リンクだけは書き込みを許可しない
+    WorldSystemDesc describe() const override
+    {
+        return {.access = WorldSystemAccess{.writes = WorldSystemAccess::types<TransformComponent,
+                                                                               MeshRendererComponent>()}};
+    }
+    /// @brief 確定まで生成を遅らせる
+    Result<void> update(World &a_world, const WorldUpdateContext &) override
+    {
+        return defer_prefab(m_prefab, a_world);
+    }
+    /// @brief 失敗した Tick の終了後も、生成前から存在した Entity が残ることを確かめる
+    Result<void> shutdown(World &a_world) override
+    {
+        const auto entities = a_world.entities();
+        m_isRolledBack = entities.has_value() && entities.try_value()->size() == 1;
+        return Result<void>::success();
+    }
+
+  private:
+    const Prefab &m_prefab;
+    bool &m_isRolledBack;
+};
+
+/// @brief 確定途中の失敗が部分 Instance を残さず、従来の World 失敗契約を維持することを確認する
+bool verify_rollback(const Prefab &a_prefab)
+{
+    bool rolledBack = false;
+    auto created = World::create();
+    CHECK(created.has_value());
+    auto &world = **created.try_value();
+    const auto scene = world.create_scene_instance("Existing");
+    CHECK(scene.has_value() && world.create_entity(*scene.try_value(), "keep", "Keep").has_value());
+    CHECK(world.add_system(std::make_unique<RejectParentLinks>(a_prefab, rolledBack)).has_value() &&
+          world.initialize().has_value());
+    const auto failed = world.update(1ms);
+    CHECK(!failed.has_value() && failed.try_error()->operation == "World.system_write_not_declared");
+    const auto stopped = world.shutdown();
+    CHECK(!stopped.has_value() && rolledBack);
+    return true;
+}
+
+#ifdef _WIN32
+/// @brief 実 Cooker の Pack から非同期 ResourceManager を経由して Asset ID で生成する
+bool verify_product(std::wstring_view a_productDirectory)
+{
+    auto native = utf16_to_utf8(a_productDirectory);
+    CHECK(native.has_value());
+    const auto root = Path::create(*native.try_value());
+    auto files = create_windows_file_system();
+    auto allocator = MemoryAllocator::create();
+    CHECK(root.has_value() && files.has_value() && allocator.has_value());
+    auto pack = open_product_asset_pack(**files.try_value(), *root.try_value(), true, **allocator.try_value());
+    CHECK(pack.has_value());
+    JobSystem *jobs = nullptr;
+    auto manager = create_product_resource_manager(pack.try_value()->get(), jobs);
+    auto threads = create_windows_thread_services();
+    CHECK(manager.has_value() && threads.has_value() &&
+          (*manager.try_value())->start_async(*threads.try_value()->threadFactory).has_value());
+    const auto prefabId = AssetId::parse(k_prefabId, AssetKind::Prefab);
+    const auto missing = AssetId::parse(k_child, AssetKind::Prefab);
+    const auto wrong = AssetId::parse(k_prefabId, AssetKind::Scene);
+    const auto wrongEntry = AssetId::parse("2e6e88c2-1900-4ad9-be5e-000000000004", AssetKind::Prefab);
+    CHECK(prefabId.has_value() && missing.has_value() && wrong.has_value() && wrongEntry.has_value());
+    auto prefab = Prefab::load(**manager.try_value(), *prefabId.try_value());
+    CHECK(prefab.has_value() && verify_instances(*prefab.try_value()));
+    CHECK(!Prefab::load(**manager.try_value(), *missing.try_value()).has_value() &&
+          !Prefab::load(**manager.try_value(), *wrong.try_value()).has_value());
+    const auto mismatched = Prefab::load(**manager.try_value(), *wrongEntry.try_value());
+    CHECK(!mismatched.has_value() && mismatched.try_error()->operation.starts_with("AssetPack.type_mismatch"));
+    CHECK((*manager.try_value())->shutdown().has_value());
+    return true;
+}
+#endif
+#undef CHECK
+} // namespace
+
+/// @brief Prefab の解析と実体化を検証し、Pack Fixture があれば製品読込経路も検証する
+#ifdef _WIN32
+int wmain(int a_argc, wchar_t **a_argv)
+{
+    if (a_argc == 2)
+    {
+        return verify_product(a_argv[1]) ? 0 : 1;
+    }
+#else
+int main()
+{
+#endif
+    const auto prefab = Prefab::parse(k_definition);
+    return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_invalid_definitions() &&
+           verify_rollback(*prefab.try_value()) ? 0 : 1;
+}

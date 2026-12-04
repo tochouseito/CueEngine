@@ -63,6 +63,7 @@ internal static class Program
             var listPage = (Grid)window.FindName("ProjectListPage");
             var creationPage = (ProjectCreationView)window.FindName("ProjectCreationPage");
             var engineSelector = (ComboBox)creationPage.FindName("CreationEngineSelector");
+            var scriptModeSelector = (ComboBox)creationPage.FindName("CreationScriptModeSelector");
             if (projects.Items.Count != 1 || !Equals(projects.Items[0], remembered) ||
                 !Equals(add.Content, "追加") || !Equals(create.Content, "新しいプロジェクト") ||
                 add.Command != model.RegisterProject || create.Command != model.ShowProjectCreation ||
@@ -75,6 +76,11 @@ internal static class Program
             Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             if (creationPage.Visibility != Visibility.Visible || listPage.Visibility != Visibility.Collapsed || model.IsBusy)
                 throw new InvalidOperationException("新しい Project の作成ページへ切り替わりません");
+            if (scriptModeSelector.Items.Count != 1 || !Equals(scriptModeSelector.SelectedValue, ProjectScriptMode.NativeCpp) ||
+                model.SelectedScriptMode != ProjectScriptMode.NativeCpp)
+            {
+                throw new InvalidOperationException("新規 Project のスクリプト方式に現行 C++ が表示されません");
+            }
             // 入力は親 Folder のままとし、表示する作成先だけを Project 名へ追従させる
             var initialParent = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             if (model.ProjectDirectory != initialParent) throw new InvalidOperationException("初期保存先に固定の Project 名が含まれています");

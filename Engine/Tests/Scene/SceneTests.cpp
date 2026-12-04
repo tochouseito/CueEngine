@@ -4,11 +4,39 @@
 #include <limits>
 
 #include <Foundation/Uuid.h>
+#include <Scene/TransformMetadata.h>
 
 #include "SceneFixtures.h"
 
 namespace
 {
+/// @brief 保存 Field の識別子・値の種別・既定値が定義から取得できることを確認する
+int test_transform_metadata()
+{
+    using namespace cue;
+    const auto &position = k_transformFields[0];
+    const auto &rotation = k_transformFields[1];
+    const auto &scale = k_transformFields[2];
+    if (k_transformType.typeId != "cue.Transform" || k_transformType.schemaVersion != 1 ||
+        position.property.id != "transform.position" || rotation.property.id != "transform.rotation" ||
+        scale.property.id != "transform.scale" || position.property.kind != PropertyValueKind::Vector3 ||
+        rotation.property.kind != PropertyValueKind::Quaternion || scale.property.kind != PropertyValueKind::Vector3 ||
+        std::get<math::float3>(position.default_value()) != math::float3{} ||
+        std::get<math::floatQuaternion>(rotation.default_value()) != math::floatQuaternion{} ||
+        std::get<math::float3>(scale.default_value()) != math::float3{1, 1, 1})
+    {
+        return __LINE__;
+    }
+    math::floatTransform transform;
+    if (rotation.write(transform, math::float3{1, 2, 3}) || transform.rotation != math::floatQuaternion{} ||
+        !position.write(transform, math::float3{1, 2, 3}) ||
+        position.read(transform) != transformFieldValue{math::float3{1, 2, 3}})
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
 /// @brief 値の独立性、Serialize の完全復元、各 Component の任意性を確認する
 int test_values()
 {
@@ -71,6 +99,9 @@ int test_invalid_data()
           scene_replaced("transform.position=1,2,3", "transform.position=1x,2,3"),
           scene_replaced("transform.rotation=0,0,0,1", "transform.rotation=0,0,0,0"),
           scene_replaced("transform.scale=2,3,4", ""), scene_replaced("transform.scale=2,3,4", "mesh.asset=Unknown"),
+          std::string(cue::tests::k_sceneText) + "transform.position=4,5,6\n",
+          std::string(cue::tests::k_sceneText) + "transform.worldMatrix=1\n",
+          std::string(cue::tests::k_sceneText) + "transform.dirty=true\n",
           scene_replaced("[object ", "[unknown "), std::string(cue::tests::k_sceneText) + "name=Duplicate\n",
           std::string(cue::tests::k_sceneText) + "\n[object 9a00d731-7759-424c-9ade-fd086d624551]\nname=Duplicate\n",
           std::string(cue::tests::k_sceneText) + "#\xff\n",
@@ -117,7 +148,7 @@ int test_text_boundaries()
 /// @brief Scene の形式・値・Serialize を Platform Backend なしで検証する
 int main()
 {
-    for (const auto test : {test_values, test_invalid_data, test_text_boundaries})
+    for (const auto test : {test_transform_metadata, test_values, test_invalid_data, test_text_boundaries})
     {
         const auto result = test();
         if (result)

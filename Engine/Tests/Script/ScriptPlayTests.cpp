@@ -150,6 +150,124 @@ int test_play(const cue::Path &a_executable, const cue::Path &a_module)
     return 0;
 }
 
+/// @brief 埋め込み Play の IPC を経由して Script へ入力を届け、Tick を越える保持と Reset を検証する
+int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixture)
+{
+    auto created = cue::PlayClient::create({a_executable, a_fixture, true, 0, true});
+    auto scene = make_scene("test.Failure", 11);
+    if (!created.has_value() || !scene.has_value())
+    {
+        return __LINE__;
+    }
+    auto client = created.take_value();
+    if (!client->start(*scene.try_value()).has_value() || !wait_state(*client, cue::PlayState::Running))
+    {
+        return __LINE__;
+    }
+    const auto waitPose = [&](bool a_isReset)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        do
+        {
+            if (!client->poll().has_value() || client->state() != cue::PlayState::Running)
+            {
+                return false;
+            }
+            const auto *view = client->view_snapshot();
+            if (view && view->transforms.size() == 1)
+            {
+                const auto &position = view->transforms.front().transform.position;
+                if (position.x == 11.0f && position.y == 14.0f &&
+                    (a_isReset ? position.z == -1.0f : position.z >= 3.0f))
+                {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    cue::GameInputState input;
+    input.set_captured(true);
+    input.set_key(cue::GameKey::A, true);
+    input.set_key(cue::GameKey::D, true);
+    input.set_button(cue::GameMouseButton::Left, true);
+    input.add_motion(5, -3);
+    input.add_wheel(-cue::k_inputWheelNotch, 2 * cue::k_inputWheelNotch);
+    if (!client->submit_input(input.take_frame()).has_value())
+    {
+        return __LINE__;
+    }
+    input.set_key(cue::GameKey::A, false);
+    input.set_button(cue::GameMouseButton::Left, false);
+    if (!client->submit_input(input.take_frame()).has_value() || !waitPose(false))
+    {
+        return __LINE__;
+    }
+    input.set_captured(false);
+    if (!client->submit_input(input.take_frame()).has_value() || !waitPose(true) ||
+        !client->stop().has_value() || !wait_state(*client, cue::PlayState::Stopped))
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief Editor と同じ埋め込み Play 経路で、Sample の移動と初期位置への復帰を確認する
+int test_rotate_cube_input(const cue::Path &a_executable, const cue::Path &a_module)
+{
+    auto created = cue::PlayClient::create({a_executable, a_module, true, 0, true});
+    auto scene = make_scene();
+    if (!created.has_value() || !scene.has_value())
+    {
+        return __LINE__;
+    }
+    auto client = created.take_value();
+    if (!client->start(*scene.try_value()).has_value() || !wait_state(*client, cue::PlayState::Running))
+    {
+        return __LINE__;
+    }
+    const auto wait_position = [&](const auto &a_match)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!client->poll().has_value() || client->state() != cue::PlayState::Running)
+            {
+                return false;
+            }
+            if (const auto *view = client->view_snapshot(); view && view->transforms.size() == 1 &&
+                a_match(view->transforms.front().transform.position))
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    cue::GameInputState input;
+    input.set_captured(true);
+    input.set_key(cue::GameKey::W, true);
+    input.set_key(cue::GameKey::D, true);
+    if (!client->submit_input(input.take_frame()).has_value() ||
+        !wait_position([](const auto &a_position) { return a_position.x > 0.1f && a_position.y > 0.1f; }))
+    {
+        return __LINE__;
+    }
+    input.set_key(cue::GameKey::W, false);
+    input.set_key(cue::GameKey::D, false);
+    // 押してすぐ離した場合も、次の更新で Space の押下を一度だけ扱う
+    input.set_key(cue::GameKey::Space, true);
+    input.set_key(cue::GameKey::Space, false);
+    if (!client->submit_input(input.take_frame()).has_value() ||
+        !wait_position([](const auto &a_position) { return a_position == cue::math::float3{}; }) ||
+        !client->stop().has_value() || !wait_state(*client, cue::PlayState::Stopped))
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
 /// @brief Native 終了・通常失敗・無応答のすべてで呼出元 Process が継続できることを検証する
 int test_failure(const cue::Path &a_executable, const cue::Path &a_fixture)
 {
@@ -190,6 +308,39 @@ int test_failure(const cue::Path &a_executable, const cue::Path &a_fixture)
 /// @brief 子が Code 0 で終了しても未知 Request / 不正 Header の応答を受理しない
 int test_protocol(const cue::Path &a_executable)
 {
+    // 入力 Schema を提示しない旧世代の埋め込み子は、Play を続けても新しい Command を受け取らない
+    auto legacyModule = a_executable.parent().join("legacy-input.dll");
+    if (!legacyModule.has_value())
+    {
+        return __LINE__;
+    }
+    auto legacy = cue::PlayClient::create({a_executable, legacyModule.take_value(), true, 0, true});
+    auto legacyScene = make_scene();
+    if (!legacy.has_value() || !legacyScene.has_value())
+    {
+        return __LINE__;
+    }
+    auto &client = **legacy.try_value();
+    cue::GameInputState input;
+    input.set_captured(true);
+    input.set_key(cue::GameKey::A, true);
+    if (!client.start(*legacyScene.try_value()).has_value() || !wait_state(client, cue::PlayState::Running) ||
+        !client.submit_input(input.take_frame()).has_value())
+    {
+        return __LINE__;
+    }
+    for (unsigned index = 0; index < 3; ++index)
+    {
+        if (!client.poll().has_value() || client.state() != cue::PlayState::Running)
+        {
+            return __LINE__;
+        }
+    }
+    if (!client.stop().has_value() || !wait_state(client, cue::PlayState::Stopped))
+    {
+        return __LINE__;
+    }
+
     // 不正な選択構成を子へ送る前に拒否し、既存の既定構成指定なしは維持する
     auto invalidModule = a_executable.parent().join("invalid-configuration.dll");
     if (!invalidModule.has_value())
@@ -228,6 +379,11 @@ int test_protocol(const cue::Path &a_executable)
     if (!described.has_value() || !wait_state(**created.try_value(), cue::PlayState::Stopped) ||
         (*created.try_value())->types().size() != 256 || (*created.try_value())->types()[255].properties.size() != 32)
         return __LINE__;
+    const auto &properties = (*created.try_value())->types().back().properties;
+    if (properties[30].access.isPersistent || properties[31].access.isEditable || !properties[29].can_edit())
+    {
+        return __LINE__;
+    }
     // Debug 子が許可前に Metadata を送り出した場合も、通常の応答として受理しない
     auto prematureModule = a_executable.parent().join("premature-debug-types.dll");
     if (!prematureModule.has_value())
@@ -300,6 +456,14 @@ int main(int a_count, char **a_arguments)
     if (!executable.has_value() || !module.has_value() || !fixture.has_value() || !protocol.has_value())
         return 2;
     auto result = test_play(*executable.try_value(), *module.try_value());
+    if (!result)
+    {
+        result = test_embedded_input(*executable.try_value(), *fixture.try_value());
+    }
+    if (!result)
+    {
+        result = test_rotate_cube_input(*executable.try_value(), *module.try_value());
+    }
     if (!result)
         result = test_failure(*executable.try_value(), *fixture.try_value());
     if (!result)

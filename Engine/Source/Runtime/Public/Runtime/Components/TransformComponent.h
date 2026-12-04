@@ -61,3 +61,13 @@ class TransformComponent final : public ecs::IComponentTag
     bool m_isDirty = true;
 };
 } // namespace cue
+
+namespace cue::ecs
+{
+#if defined(CUE_ENABLE_TRANSFORM_MICRO_ARRAY)
+/// @brief World の Transform 本体を同型の Page へ配置する
+template <> struct UsesMicroArray<TransformComponent> : std::true_type
+{
+};
+#endif
+} // namespace cue::ecs

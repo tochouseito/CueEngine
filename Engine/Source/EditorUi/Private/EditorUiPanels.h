@@ -70,9 +70,12 @@ struct EditorUiState
     bool isAssetListVisible = false;
     bool isAssetBrowserVisible = true;
     bool hasInitializedLayout = false;
+    bool isGameInputCaptured = false;
     bool shouldResetLayout = false;
     bool isLogVisible = true;
     bool shouldFocusLog = false;
+    bool isPreferencesVisible = false;
+    bool shouldFocusPreferences = false;
     bool hasScriptRemovalPopup = false;
     /// @brief Play 専用の入力 Buffer。Session / 選択の変更で破棄し、Document の編集 Transaction と共有しない
     struct PlayTransformInput
@@ -148,8 +151,8 @@ class PanelScope final
 {
   public:
     /// @brief Panel を開始し、折り畳み等による内容描画の要否を保持する
-    explicit PanelScope(const char *a_name, ImGuiWindowFlags a_flags = 0)
-        : m_isVisible(ImGui::Begin(a_name, nullptr, a_flags))
+    explicit PanelScope(const char *a_name, ImGuiWindowFlags a_flags = 0, bool *a_isOpen = nullptr)
+        : m_isVisible(ImGui::Begin(a_name, a_isOpen, a_flags))
     {
         // 保存済みの旧 Layout でも Menu / Status を覆わせない。別 Viewport の Panel は動かさない
         if (!(a_flags & ImGuiWindowFlags_NoDocking) && !ImGui::IsWindowDocked() &&
@@ -210,8 +213,8 @@ void draw_object_list(const SceneDocument &a_document, const EditorUiContext &a_
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
 void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                            std::vector<EditorAction> &a_actions);
-/// @brief Host から借用した論理 Texture ID の Image を描画する
-void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
+/// @brief 論理 Texture ID の Scene View を描き、実行中の Game が画像領域で入力を受け取れるか返す
+[[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
 /// @brief 保存状態と回復可能な操作エラーを表示する
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state);
 /// @brief Host から借用した通知・エラーを全文表示する

@@ -16,9 +16,9 @@ namespace cue
 namespace
 {
 constexpr std::size_t k_maxProjectBytes = 64 * 1024;
-constexpr std::array<std::string_view, 9> k_keys{"formatVersion",   "projectId",  "name",
+constexpr std::array<std::string_view, 10> k_keys{"formatVersion",   "projectId",  "name",
                                                  "applicationName", "sourceRoot", "contentRoot",
-                                                 "startupScene",    "gameTarget", "engineVersion"};
+                                                 "startupScene",    "gameTarget", "engineVersion", "scriptMode"};
 constexpr std::size_t k_requiredKeys = 6;
 
 /// @brief 設定の区切りに使う Space / Tab と CRLF の CR だけを取り除く
@@ -170,10 +170,16 @@ Result<ProjectDescriptor> parse_descriptor(std::string_view a_text)
             return Result<ProjectDescriptor>::failure({ErrorCategory::InvalidArgument, "Project.gameTarget"});
         gameTarget = values[7];
     }
+    const auto scriptMode = values[9].empty() ? std::optional{ProjectScriptMode::NativeCpp}
+                                             : parse_project_script_mode(values[9]);
+    if (!scriptMode)
+    {
+        return Result<ProjectDescriptor>::failure({ErrorCategory::InvalidArgument, "Project.scriptMode"});
+    }
     return Result<ProjectDescriptor>::success(
         {values[0] == "2" ? 2U : 1U, std::string(values[1]), std::string(values[2]), std::string(values[3]),
          source.take_value(), content.take_value(), std::move(startupScene), std::move(gameTarget),
-         values[8].empty() ? std::nullopt : std::optional<std::string>(values[8])});
+         values[8].empty() ? std::nullopt : std::optional<std::string>(values[8]), *scriptMode});
 }
 
 /// @brief 設定で指定した配置が存在する Directory か確認する

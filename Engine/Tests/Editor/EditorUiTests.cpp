@@ -14,6 +14,8 @@
 
 #include <Editor/EditorApplication.h>
 
+#include "EditorTestSupport.h"
+
 namespace
 {
 #define CUE_EDITOR_UI_CHECK(...)                                                                                       \
@@ -138,48 +140,46 @@ int test_unselected_editor()
     CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
     CUE_EDITOR_UI_CHECK(copied == display.noticeText);
 
-    // Project 未選択でメニューから切り替え、既存 Window の ID と位置を保持する
+    // Project 未選択でも Edit Menu から環境設定を開ける
     display.noticeText = {};
     const auto *hierarchy = ImGui::FindWindowByName("Objects##EditorObjects");
     CUE_EDITOR_UI_CHECK(hierarchy && hierarchy->Active);
     const auto position = hierarchy->Pos;
-    auto &popupStack = context->OpenPopupStack;
     const auto *menuBar = ImGui::FindWindowByName("##MainMenuBar");
     CUE_EDITOR_UI_CHECK(menuBar && menuBar->Active);
+    const auto &style = ImGui::GetStyle();
+    const float editX = menuBar->Pos.x + style.FramePadding.x + style.ItemSpacing.x * 3 +
+                        ImGui::CalcTextSize("File").x + ImGui::CalcTextSize("Edit").x * 0.5f;
+    int graphicsDraws = 0;
+    display.drawGraphicsPreferences = [&graphicsDraws] {
+        ++graphicsDraws;
+        ImGui::TextUnformatted("Graphics settings fixture");
+        return cue::Result<void>::success();
+    };
+    io.AddMousePosEvent(editX, menuBar->Pos.y + menuBar->Size.y * 0.5f);
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
+    io.AddMouseButtonEvent(0, true);
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
+    io.AddMouseButtonEvent(0, false);
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
+    const auto &popupStack = context->OpenPopupStack;
+    CUE_EDITOR_UI_CHECK(popupStack.Size == 1 && popupStack.back().Window);
+    ImGui::ActivateItemByID(ImHashStr("Preferences...", 0, popupStack.back().Window->ID));
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
+    const auto *preferences = ImGui::FindWindowByName("Preferences###EditorPreferences");
+    CUE_EDITOR_UI_CHECK(preferences && preferences->Active && graphicsDraws == 0);
+    const auto tabBarId = ImHashStr("PreferencesTabs", 0, preferences->ID);
+    const auto generalId = ImHashStr("###PreferencesGeneral", 0, tabBarId);
     for (const auto language : {cue::EditorLanguage::Japanese, cue::EditorLanguage::English})
     {
-        const auto &style = ImGui::GetStyle();
-        const float viewX = menuBar->Pos.x + style.FramePadding.x + style.ItemSpacing.x * 5 +
-                            ImGui::CalcTextSize(display.text("File", "ファイル")).x +
-                            ImGui::CalcTextSize(display.text("Edit", "編集")).x +
-                            ImGui::CalcTextSize(display.text("View", "表示")).x * 0.5f;
-        io.AddMousePosEvent(viewX, menuBar->Pos.y + menuBar->Size.y * 0.5f);
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        io.AddMouseButtonEvent(0, true);
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        io.AddMouseButtonEvent(0, false);
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        CUE_EDITOR_UI_CHECK(popupStack.Size == 1 && popupStack.back().Window);
-        const auto menuStart = popupStack.back().Window->DC.CursorStartPos;
-        const float lineHeight = ImGui::GetTextLineHeight();
-        const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
-        io.AddMousePosEvent(menuStart.x + 5, menuStart.y + rowHeight + lineHeight * 0.5f);
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        CUE_EDITOR_UI_CHECK(popupStack.Size == 2 && popupStack.back().Window);
-        const auto submenuStart = popupStack.back().Window->DC.CursorStartPos;
-        const float row = language == cue::EditorLanguage::Japanese ? rowHeight : 0;
-        io.AddMousePosEvent(submenuStart.x + 5, submenuStart.y + row + lineHeight * 0.5f);
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        io.AddMouseButtonEvent(0, true);
-        CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
-        io.AddMouseButtonEvent(0, false);
+        ImGui::ActivateItemByID(ImHashStr(cue::editor_text(language, "English", "日本語"), 0, generalId));
         auto changed = empty_frame(*ui, display);
         CUE_EDITOR_UI_CHECK(changed.has_value() && changed.try_value()->size() == 1);
         CUE_EDITOR_UI_CHECK(changed.try_value()->front().kind == cue::EditorActionKind::SetLanguage);
         CUE_EDITOR_UI_CHECK(changed.try_value()->front().language == language);
         display.language = language;
-        // 描画中の文字列を採取し、メニュー操作の次 Frame から選択言語が使われることを確認する
+        // 次 Frame から選択言語を使い、環境設定と Dock の Window ID を保持する
         ImGui::NewFrame();
         ImGui::LogToBuffer();
         const auto localized = ui->draw(nullptr, display);
@@ -191,9 +191,15 @@ int test_unselected_editor()
         CUE_EDITOR_UI_CHECK(localized.has_value() && hasLocalizedLabel);
         const auto *name = cue::editor_text(language, "Hierarchy###Objects##EditorObjects",
                                            "ヒエラルキー###Objects##EditorObjects");
+        const auto *preferencesName = cue::editor_text(language, "Preferences###EditorPreferences",
+                                                       "環境設定###EditorPreferences");
+        CUE_EDITOR_UI_CHECK(ImGui::FindWindowByName(preferencesName) == preferences && preferences->Active);
         CUE_EDITOR_UI_CHECK(ImGui::FindWindowByName(name) == hierarchy && hierarchy->Active);
         CUE_EDITOR_UI_CHECK(hierarchy->Pos.x == position.x && hierarchy->Pos.y == position.y);
     }
+    ImGui::ActivateItemByID(ImHashStr("###PreferencesGraphics", 0, tabBarId));
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value());
+    CUE_EDITOR_UI_CHECK(empty_frame(*ui, display).has_value() && graphicsDraws > 0);
     return 0;
 }
 
@@ -394,7 +400,7 @@ int test_play_view_ui()
     io.AddMouseButtonEvent(0, false);
     io.AddKeyEvent(ImGuiMod_Ctrl, false);
     CUE_EDITOR_UI_CHECK(advance());
-    CUE_EDITOR_UI_CHECK(io.WantTextInput);
+    CUE_EDITOR_UI_CHECK(io.WantTextInput && !ui->is_game_input_captured());
     io.AddKeyEvent(ImGuiMod_Ctrl, true);
     CUE_EDITOR_UI_CHECK(advance());
     io.AddKeyEvent(ImGuiKey_A, true);
@@ -420,15 +426,35 @@ int test_play_view_ui()
     CUE_EDITOR_UI_CHECK(advance());
     display.playSessionId = 18;
     CUE_EDITOR_UI_CHECK(advance());
-    display.isPlaying = false;
+
+    // Play 画像に Focus を戻した間だけゲーム入力を許可し、Editor Camera と Editor Shortcut は動かさない
+    auto *view = ImGui::FindWindowByName("Scene View##EditorSceneView");
+    CUE_EDITOR_UI_CHECK(view != nullptr);
+    const auto center = view->Rect().GetCenter();
+    ImGui::FocusWindow(view);
+    io.AddMousePosEvent(center.x, center.y);
+    CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
+    io.AddMouseWheelEvent(0, 1);
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
+    io.AddKeyEvent(ImGuiKey_S, true);
+    CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
+    io.AddKeyEvent(ImGuiKey_S, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
     CUE_EDITOR_UI_CHECK(advance());
+    display.isUnsavedConfirmationRequested = true;
+    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
+    display.isUnsavedConfirmationRequested = false;
+    CUE_EDITOR_UI_CHECK(advance());
+    ImGui::FocusWindow(view);
+    io.AddMousePosEvent(0, 0);
+    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
+    display.isPlaying = false;
+    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
     CUE_EDITOR_UI_CHECK(!application->document().is_transform_editing());
 
     // SceneView 内の Wheel は表示 Camera のみを動かし、外側の入力は受け取らない
-    auto *view = ImGui::FindWindowByName("Scene View##EditorSceneView");
-    CUE_EDITOR_UI_CHECK(view != nullptr);
     ImGui::FocusWindow(view);
-    const auto center = view->Rect().GetCenter();
     io.AddMousePosEvent(center.x, center.y);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
     io.AddMouseWheelEvent(0, 1);
@@ -465,6 +491,9 @@ int main()
     CUE_EDITOR_UI_CHECK(test_play_view_ui() == 0);
     cue::EditorApplicationConfig config;
     unsigned id = 0;
+    auto content = cue::Path::create("/Content");
+    CUE_EDITOR_UI_CHECK(content.has_value());
+    config.contentRoot = content.take_value();
     config.generateId = [&id]()
     {
         char text[37]{};
@@ -554,6 +583,16 @@ int main()
     // 選択中の Cube と別の行を右クリックし、行の ID を削除要求に含める
     const auto *hierarchy = ImGui::FindWindowByName("Hierarchy###Objects##EditorObjects");
     CUE_EDITOR_UI_CHECK(hierarchy != nullptr);
+    // 交互色と選択色の両方が実際の描画 Data に含まれることを確かめる
+    const auto &vertices = hierarchy->DrawList->VtxBuffer;
+    const auto alternate = ImGui::GetColorU32(ImGuiCol_TableRowBgAlt);
+    const auto selection = ImGui::GetColorU32(ImGuiCol_Header);
+    CUE_EDITOR_UI_CHECK(std::any_of(vertices.begin(), vertices.end(), [alternate](const auto &a_vertex) {
+        return a_vertex.col == alternate;
+    }));
+    CUE_EDITOR_UI_CHECK(std::any_of(vertices.begin(), vertices.end(), [selection](const auto &a_vertex) {
+        return a_vertex.col == selection;
+    }));
     const auto firstRow = hierarchy->DC.CursorStartPos;
     io.AddMousePosEvent(firstRow.x + 8, firstRow.y + ImGui::GetTextLineHeight() * 0.5f);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
@@ -627,24 +666,29 @@ int main()
     };
     const float rotationOffset = 3 * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing() +
                                  ImGui::GetStyle().ItemSpacing.y + 1;
-    io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
-                        inspector->DC.CursorStartPos.y + rotationOffset + ImGui::GetFrameHeight() * 0.5f);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddKeyEvent(ImGuiMod_Ctrl, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddMouseButtonEvent(0, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddMouseButtonEvent(0, false);
-    io.AddKeyEvent(ImGuiMod_Ctrl, false);
-    CUE_EDITOR_UI_CHECK(advance());
-    CUE_EDITOR_UI_CHECK(io.WantTextInput);
-    io.AddKeyEvent(ImGuiMod_Ctrl, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddKeyEvent(ImGuiKey_A, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddKeyEvent(ImGuiKey_A, false);
-    io.AddKeyEvent(ImGuiMod_Ctrl, false);
-    CUE_EDITOR_UI_CHECK(advance());
+    const auto selectRotationInput = [&]
+    {
+        io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
+                            inspector->DC.CursorStartPos.y + rotationOffset + ImGui::GetFrameHeight() * 0.5f);
+        CUE_EDITOR_UI_CHECK(advance());
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        CUE_EDITOR_UI_CHECK(advance());
+        io.AddMouseButtonEvent(0, true);
+        CUE_EDITOR_UI_CHECK(advance());
+        io.AddMouseButtonEvent(0, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        CUE_EDITOR_UI_CHECK(advance());
+        CUE_EDITOR_UI_CHECK(io.WantTextInput);
+        io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        CUE_EDITOR_UI_CHECK(advance());
+        io.AddKeyEvent(ImGuiKey_A, true);
+        CUE_EDITOR_UI_CHECK(advance());
+        io.AddKeyEvent(ImGuiKey_A, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        CUE_EDITOR_UI_CHECK(advance());
+        return 0;
+    };
+    CUE_EDITOR_UI_CHECK(selectRotationInput() == 0);
     io.AddInputCharactersUTF8("nan");
     CUE_EDITOR_UI_CHECK(advance());
     CUE_EDITOR_UI_CHECK(std::strcmp(context->InputTextState.GetText(), "nan") == 0);
@@ -661,24 +705,7 @@ int main()
     const auto revisionBeforeLiveInput = application->document().revision();
     sawBegin = false;
     sawCommit = false;
-    io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
-                        inspector->DC.CursorStartPos.y + rotationOffset + ImGui::GetFrameHeight() * 0.5f);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddKeyEvent(ImGuiMod_Ctrl, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddMouseButtonEvent(0, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddMouseButtonEvent(0, false);
-    io.AddKeyEvent(ImGuiMod_Ctrl, false);
-    CUE_EDITOR_UI_CHECK(advance());
-    CUE_EDITOR_UI_CHECK(io.WantTextInput);
-    io.AddKeyEvent(ImGuiMod_Ctrl, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddKeyEvent(ImGuiKey_A, true);
-    CUE_EDITOR_UI_CHECK(advance());
-    io.AddKeyEvent(ImGuiKey_A, false);
-    io.AddKeyEvent(ImGuiMod_Ctrl, false);
-    CUE_EDITOR_UI_CHECK(advance());
+    CUE_EDITOR_UI_CHECK(selectRotationInput() == 0);
     io.AddInputCharactersUTF8("30");
     CUE_EDITOR_UI_CHECK(advance());
     CUE_EDITOR_UI_CHECK(std::strcmp(context->InputTextState.GetText(), "30") == 0);
@@ -703,6 +730,26 @@ int main()
                         rotationBefore);
     auto restoredPreview = application->read_preview_transform(*cube.try_value());
     CUE_EDITOR_UI_CHECK(restoredPreview.has_value() && restoredPreview.try_value()->rotation == rotationBefore);
+
+    // 同じ Inspector から操作を確定し、回転の表示形式と保存形式をまたぐ Round-trip を検証する
+    sawCommit = false;
+    CUE_EDITOR_UI_CHECK(selectRotationInput() == 0);
+    io.AddInputCharactersUTF8("30");
+    CUE_EDITOR_UI_CHECK(advance());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(advance());
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(advance());
+    CUE_EDITOR_UI_CHECK(sawCommit && !application->document().is_transform_editing());
+    const auto committedRotation = application->document().scene().descriptor().objects.back().transform->rotation;
+    CUE_EDITOR_UI_CHECK(committedRotation == draftRotation);
+    cue::tests::EditorMemoryFiles sceneFiles;
+    auto savePath = cue::Path::create("/Content/Scenes/Transform.cuescene");
+    CUE_EDITOR_UI_CHECK(savePath.has_value() && application->save_scene(sceneFiles, *savePath.try_value()).has_value());
+    const auto &saved = sceneFiles.entries.at(savePath.try_value()->utf8()).text;
+    CUE_EDITOR_UI_CHECK(saved.find("transform.rotation=") != std::string::npos &&
+                        saved.find("transform.worldMatrix") == std::string::npos &&
+                        saved.find("transform.dirty") == std::string::npos);
 
     // 見えているだけでなく File Menu を実 Mouse 入力で開けることを確認する
     io.AddMousePosEvent(menu->Pos.x + 12, menu->Pos.y + menu->Size.y * 0.5f);
@@ -853,6 +900,10 @@ int main()
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
     auto afterModal = application->document().scene().serialize();
     CUE_EDITOR_UI_CHECK(afterModal.has_value() && *afterModal.try_value() == textBeforeModal);
+    CUE_EDITOR_UI_CHECK(application->open_scene(sceneFiles, *savePath.try_value()).has_value() &&
+                        !application->document().is_dirty());
+    CUE_EDITOR_UI_CHECK(application->document().scene().descriptor().objects.back().transform->rotation ==
+                        committedRotation);
     CUE_EDITOR_UI_CHECK(application->shutdown().has_value());
     return 0;
 }

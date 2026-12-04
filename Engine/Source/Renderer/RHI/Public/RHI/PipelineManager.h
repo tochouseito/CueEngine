@@ -209,7 +209,7 @@ class IPipelineManager
 
     /// @brief Root の構成を検証して生成し、失敗時は何も公開しない
     [[nodiscard]] virtual Result<RootSignatureHandle> create_root_signature(RootSignatureDesc a_desc) = 0;
-    /// @brief HLSL をコンパイルして Blob を保持し、診断を Error へ返す
+    /// @brief 設定した形式と Variant の Shader Blob を保持し、診断を Error へ返す
     [[nodiscard]] virtual Result<ShaderBlobHandle> create_shader_blob(ShaderCompileDesc a_desc) = 0;
     /// @brief 同じ Manager の Root と VS／PS を使って Graphics PSO を生成する
     [[nodiscard]] virtual Result<PipelineStateHandle> create_graphics_pipeline(GraphicsPipelineStateDesc a_desc) = 0;

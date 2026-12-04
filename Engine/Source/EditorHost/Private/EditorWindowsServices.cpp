@@ -1,7 +1,6 @@
 #include "EditorWindowsServices.h"
 
 #include <algorithm>
-#include <array>
 #include <memory>
 #include <new>
 #include <utility>
@@ -15,7 +14,6 @@
 #include <wrl/client.h>
 
 #include <EditorUi/EditorLanguage.h>
-#include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/FileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
@@ -111,39 +109,6 @@ struct ShellPathDeleter final
     return Result<void>::success();
 }
 } // namespace
-
-Result<std::string> create_editor_object_id()
-{
-    // CoCreateGuid は COM Interface を使わず、呼出側の Apartment 初期化を必要としない
-    GUID identifier{};
-    const auto result = CoCreateGuid(&identifier);
-    if (FAILED(result))
-    {
-        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "CoCreateGuid", result});
-    }
-    std::array<wchar_t, 39> formatted{};
-    if (StringFromGUID2(identifier, formatted.data(), static_cast<int>(formatted.size())) != 39)
-    {
-        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "StringFromGUID2"});
-    }
-    // 外側の波括弧を除き、Scene 契約に合わせて英字を小文字へ正規化する
-    std::string text;
-    text.reserve(36);
-    for (std::size_t index = 1; index <= 36; ++index)
-    {
-        auto character = formatted[index];
-        if (character >= L'A' && character <= L'F')
-        {
-            character += L'a' - L'A';
-        }
-        text.push_back(static_cast<char>(character));
-    }
-    if (!is_valid_uuid_text(text))
-    {
-        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "Editor.ObjectId.uuid"});
-    }
-    return Result<std::string>::success(std::move(text));
-}
 
 Result<std::optional<Path>> choose_scene_file(Window &a_window, bool a_isSave, const Path *a_initialFile,
                                               const Path *a_contentRoot, EditorLanguage a_language)

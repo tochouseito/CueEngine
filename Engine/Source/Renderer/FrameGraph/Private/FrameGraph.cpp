@@ -151,7 +151,7 @@ Result<void> FrameGraph::add_pass(std::unique_ptr<FrameGraphPass> a_pass)
 }
 
 /// @brief Legacy と同じ二段階の Pass 宣言を既存の Plan Builder へ渡す
-Result<void> FrameGraph::build()
+Result<void> FrameGraph::build(const frameGraphBuildProgress &a_progress)
 {
     if (!m_builder || m_buildAttempted)
     {
@@ -162,7 +162,7 @@ Result<void> FrameGraph::build()
     auto result = Result<void>::success();
     try
     {
-        result = build_passes();
+        result = build_passes(a_progress);
     }
     catch (const std::bad_alloc &)
     {
@@ -182,7 +182,7 @@ Result<void> FrameGraph::build()
 }
 
 /// @brief 各 Pass の生成依頼と Access 宣言から一度だけ Plan を確定する
-Result<void> FrameGraph::build_passes()
+Result<void> FrameGraph::build_passes(const frameGraphBuildProgress &a_progress)
 {
     if (m_buildAttempted || !m_builder || m_passes.empty())
     {
@@ -196,6 +196,11 @@ Result<void> FrameGraph::build_passes()
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.build.disabled_pass"});
         }
+    }
+    std::size_t completedPasses = 0;
+    if (a_progress && !a_progress(completedPasses, m_passes.size()))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.build.canceled"});
     }
     for (const auto &pass : m_passes)
     {
@@ -218,6 +223,12 @@ Result<void> FrameGraph::build_passes()
         if (!describeResult.has_value())
         {
             return describeResult;
+        }
+        ++completedPasses;
+        // 作成中の Native PSO は中断できないため、次の Pass の生成へ進む前に取消を確認する
+        if (a_progress && !a_progress(completedPasses, m_passes.size()))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.build.canceled"});
         }
     }
     // 依存関係・寿命・Barrier の計画を確定する

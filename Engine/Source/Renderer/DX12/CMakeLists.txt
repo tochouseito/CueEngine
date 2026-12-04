@@ -54,6 +54,7 @@ add_library(Cue.Renderer.DX12 STATIC
     Private/DX12MainFrameGraph.cpp
     Private/DX12MeshPool.cpp
     Private/DX12SceneMaterials.cpp
+    Private/DX12TexturePool.cpp
     Private/DX12SceneRenderer.cpp
     Private/DX12PlacedResourceAllocator.cpp
     Private/DX12RenderDevice.cpp
@@ -61,6 +62,7 @@ add_library(Cue.Renderer.DX12 STATIC
     Private/DX12ResourceLeakChecker.cpp
     Private/DX12ViewManager.cpp
     Private/DX12SwapChain.cpp
+    Private/DX12PipelineDiskCache.cpp
     Private/DX12PipelineManager.cpp
     Private/DX12ShaderCompiler.cpp
 )
@@ -70,7 +72,7 @@ target_include_directories(Cue.Renderer.DX12 PRIVATE "${CMAKE_CURRENT_BINARY_DIR
 target_link_libraries(Cue.Renderer.DX12
     PUBLIC Cue.Foundation Cue.Profiler Cue.Renderer.FrameGraph Cue.Renderer.Passes Cue.Renderer.RHI Cue.Renderer.SceneRender
     PRIVATE Cue.Foundation.Windows Cue.Platform.Windows
-        "$<$<NOT:$<CONFIG:Release>>:Cue.WinPixEventRuntime>" d3d12 dxgi dxguid
+        "$<$<NOT:$<CONFIG:Release>>:Cue.WinPixEventRuntime>" bcrypt d3d12 dxgi dxguid version
 )
 target_compile_features(Cue.Renderer.DX12 PUBLIC cxx_std_20)
 

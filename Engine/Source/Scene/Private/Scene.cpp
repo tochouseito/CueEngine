@@ -6,31 +6,44 @@
 #include <cmath>
 #include <limits>
 #include <new>
+#include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include <Assets/AssetCatalog.h>
+#include <Assets/AssetPack.h>
+#include <Assets/ResourceManager.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Math/Projection.h>
 #include <Platform/FileSystem.h>
+#include <Scene/Prefab.h>
+#include <Scene/TransformMetadata.h>
 
 namespace cue
 {
 namespace
 {
 constexpr std::array<std::string_view, 3> k_sceneKeys{"formatVersion", "sceneId", "name"};
-constexpr std::array<std::string_view, 11> k_objectKeys{"name",
+constexpr std::array<std::string_view, 3> k_prefabKeys{"prefabVersion", "prefabId", "name"};
+constexpr std::array<std::string_view, 8> k_objectKeys{"name",
                                                         "active",
-                                                        "transform.position",
-                                                        "transform.rotation",
-                                                        "transform.scale",
                                                         "camera.projection",
                                                         "camera.fovYRadians",
                                                         "camera.near",
                                                         "camera.far",
                                                         "mesh.assetId",
                                                         "material.assetId"};
+constexpr auto k_transformKeys = []
+{
+    std::array<std::string_view, k_transformFields.size()> keys{};
+    for (std::size_t index = 0; index < keys.size(); ++index)
+    {
+        keys[index] = k_transformFields[index].property.id;
+    }
+    return keys;
+}();
 
 /// @brief 一つの Script の必須項目を追跡し、不完全・重複項目を既定値で補完しない
 struct ParsedScript final
@@ -173,6 +186,7 @@ template <std::size_t Count> Result<std::array<float, Count>> parse_numbers(std:
 /// @brief 一つの Object を完成させる。Transform の一部だけを既定値で補完しない
 Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
                            const std::array<std::string_view, k_objectKeys.size()> &a_values,
+                           const std::array<std::string_view, k_transformKeys.size()> &a_transform,
                            const std::vector<ParsedScript> &a_scripts)
 {
     if (a_id.empty())
@@ -180,33 +194,56 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
     if (a_values[0].empty() || (!a_values[1].empty() && a_values[1] != "true" && a_values[1] != "false"))
         return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.object_fields"});
     SceneObjectDescriptor object{std::string(a_id), std::string(a_values[0]), a_values[1] != "false", {}};
-    if (!a_values[2].empty() || !a_values[3].empty() || !a_values[4].empty())
+    if (std::ranges::any_of(a_transform, [](auto a_value) { return !a_value.empty(); }))
     {
-        auto position = parse_numbers<3>(a_values[2]);
-        auto rotation = parse_numbers<4>(a_values[3]);
-        auto scale = parse_numbers<3>(a_values[4]);
-        if (!position.has_value() || !rotation.has_value() || !scale.has_value())
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.transform_fields"});
-        const auto &p = *position.try_value();
-        const auto &q = *rotation.try_value();
-        const auto &s = *scale.try_value();
-        object.transform = math::floatTransform{{p[0], p[1], p[2]}, {q[0], q[1], q[2], q[3]}, {s[0], s[1], s[2]}};
+        math::floatTransform transform;
+        for (std::size_t index = 0; index < k_transformFields.size(); ++index)
+        {
+            const auto &field = k_transformFields[index];
+            if (!field.property.access.isPersistent)
+            {
+                continue;
+            }
+            // Transform がある場合は既存形式と同じく全保存項目を要求する
+            bool written = false;
+            if (field.property.kind == PropertyValueKind::Quaternion)
+            {
+                const auto values = parse_numbers<4>(a_transform[index]);
+                if (const auto *v = values.try_value())
+                {
+                    written = field.write(transform, math::floatQuaternion{(*v)[0], (*v)[1], (*v)[2], (*v)[3]});
+                }
+            }
+            else
+            {
+                const auto values = parse_numbers<3>(a_transform[index]);
+                if (const auto *v = values.try_value())
+                {
+                    written = field.write(transform, math::float3{(*v)[0], (*v)[1], (*v)[2]});
+                }
+            }
+            if (!written)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.transform_fields"});
+            }
+        }
+        object.transform = transform;
     }
-    if (!a_values[5].empty() || !a_values[6].empty() || !a_values[7].empty() || !a_values[8].empty())
+    if (!a_values[2].empty() || !a_values[3].empty() || !a_values[4].empty() || !a_values[5].empty())
     {
         // Component の一部だけを既定値で補完せず、未知の投影方式も拒否する
-        auto fov = parse_numbers<1>(a_values[6]);
-        auto nearClip = parse_numbers<1>(a_values[7]);
-        auto farClip = parse_numbers<1>(a_values[8]);
-        if (a_values[5] != "perspective" || !fov.has_value() || !nearClip.has_value() || !farClip.has_value())
+        auto fov = parse_numbers<1>(a_values[3]);
+        auto nearClip = parse_numbers<1>(a_values[4]);
+        auto farClip = parse_numbers<1>(a_values[5]);
+        if (a_values[2] != "perspective" || !fov.has_value() || !nearClip.has_value() || !farClip.has_value())
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.camera_fields"});
         object.camera =
             SceneCameraDescriptor{(*fov.try_value())[0], (*nearClip.try_value())[0], (*farClip.try_value())[0]};
     }
-    if (!a_values[9].empty())
-        object.mesh = SceneMeshDescriptor{std::string(a_values[9])};
-    if (!a_values[10].empty())
-        object.material = SceneMaterialDescriptor{std::string(a_values[10])};
+    if (!a_values[6].empty())
+        object.mesh = SceneMeshDescriptor{std::string(a_values[6])};
+    if (!a_values[7].empty())
+        object.material = SceneMaterialDescriptor{std::string(a_values[7])};
     for (const auto &script : a_scripts)
     {
         if (script.fields != 7)
@@ -229,9 +266,10 @@ void append_number(std::string &a_text, float a_value)
 }
 
 /// @brief Component の既知成分を comma 区切りで Serialize する
-template <typename... T> void append_values(std::string &a_text, const char *a_key, T... a_values)
+template <typename... T> void append_values(std::string &a_text, std::string_view a_key, T... a_values)
 {
     a_text += a_key;
+    a_text += '=';
     const std::array values{a_values...};
     for (std::size_t index = 0; index < values.size(); ++index)
     {
@@ -310,20 +348,43 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
     }
 }
 
-Result<Scene> Scene::parse(std::string_view a_text)
+namespace
 {
+struct ParentReference final
+{
+    std::string_view child;
+    std::string_view parent;
+};
+
+/// @brief Scene と Prefab で共通の Object 保存データを読み、Prefab の親 ID だけを別に取る
+Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<ParentReference> *a_parents = nullptr)
+{
+    using parseResult = Result<SceneDescriptor>;
     try
     {
-        if (a_text.size() > k_maxFileBytes || !is_valid_utf8_text(a_text))
-            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.text"});
+        if (a_text.size() > Scene::k_maxFileBytes || !is_valid_utf8_text(a_text))
+            return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.text"});
         if (a_text.starts_with("\xef\xbb\xbf"))
             a_text.remove_prefix(3);
         SceneDescriptor descriptor;
+        const auto &headerKeys = a_parents ? k_prefabKeys : k_sceneKeys;
         std::array<std::string_view, k_sceneKeys.size()> header{};
         std::array<std::string_view, k_objectKeys.size()> object{};
+        std::array<std::string_view, k_transformKeys.size()> transform{};
         std::vector<ParsedScript> scripts;
         std::string_view objectId;
+        std::string_view parentId;
         bool hasScripts = false;
+        const auto finish = [&]
+        {
+            auto finished = finish_object(descriptor, objectId, object, transform, scripts);
+            if (finished.has_value() && !parentId.empty())
+            {
+                a_parents->push_back({objectId, parentId});
+                parentId = {};
+            }
+            return finished;
+        };
         for (std::size_t offset = 0; offset < a_text.size();)
         {
             const auto newline = a_text.find('\n', offset);
@@ -335,56 +396,189 @@ Result<Scene> Scene::parse(std::string_view a_text)
             if (line.starts_with('['))
             {
                 if (!line.starts_with("[object ") || !line.ends_with(']'))
-                    return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.object_section"});
-                auto finished = finish_object(descriptor, objectId, object, scripts);
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.object_section"});
+                auto finished = finish();
                 if (!finished.has_value())
-                    return Result<Scene>::failure(*finished.try_error());
+                    return parseResult::failure(*finished.try_error());
                 objectId = trim(line.substr(8, line.size() - 9));
                 if (!is_valid_uuid_text(objectId))
-                    return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.object_id"});
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.object_id"});
                 object = {};
+                transform = {};
                 scripts.clear();
                 continue;
             }
             const auto separator = line.find('=');
             if (separator == std::string_view::npos)
-                return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.syntax"});
+                return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.syntax"});
             const auto key = trim(line.substr(0, separator));
             const auto value = trim(line.substr(separator + 1));
+            if (!objectId.empty())
+            {
+                const auto field = std::ranges::find(k_transformKeys, key);
+                if (field != k_transformKeys.end())
+                {
+                    const auto index = static_cast<std::size_t>(field - k_transformKeys.begin());
+                    if (!k_transformFields[index].property.access.isPersistent)
+                    {
+                        return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.key:" + std::string(key)});
+                    }
+                    auto stored = store_value(k_transformKeys, transform, key, value);
+                    if (!stored.has_value())
+                    {
+                        return parseResult::failure(*stored.try_error());
+                    }
+                    continue;
+                }
+            }
+            if (a_parents && !objectId.empty() && key == "parent")
+            {
+                if (!parentId.empty() || !is_valid_uuid_text(value))
+                {
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.parent_id"});
+                }
+                parentId = value;
+                continue;
+            }
             if (!objectId.empty() && key.starts_with("script."))
             {
+                if (a_parents)
+                {
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
+                }
                 auto stored = store_script(scripts, key, value);
                 if (!stored.has_value())
-                    return Result<Scene>::failure(*stored.try_error());
+                    return parseResult::failure(*stored.try_error());
                 hasScripts = true;
                 continue;
             }
-            auto stored = objectId.empty() ? store_value(k_sceneKeys, header, key, value)
+            auto stored = objectId.empty() ? store_value(headerKeys, header, key, value)
                                            : store_value(k_objectKeys, object, key, value);
             if (!stored.has_value())
-                return Result<Scene>::failure(*stored.try_error());
+                return parseResult::failure(*stored.try_error());
         }
-        auto finished = finish_object(descriptor, objectId, object, scripts);
+        auto finished = finish();
         if (!finished.has_value())
-            return Result<Scene>::failure(*finished.try_error());
+            return parseResult::failure(*finished.try_error());
         for (std::size_t index = 0; index < header.size(); ++index)
             if (header[index].empty())
-                return Result<Scene>::failure(
-                    {ErrorCategory::InvalidArgument, "Scene.missing:" + std::string(k_sceneKeys[index])});
+                return parseResult::failure(
+                    {ErrorCategory::InvalidArgument, "Scene.missing:" + std::string(headerKeys[index])});
         const bool hasMaterials = std::ranges::any_of(descriptor.objects, [](const SceneObjectDescriptor &a_object)
                                                        { return a_object.material.has_value(); });
-        if ((header[0] != "1" && header[0] != "2" && header[0] != "3") || (header[0] == "1" && hasScripts) ||
-            (header[0] != "3" && hasMaterials))
-            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
-        descriptor.formatVersion = static_cast<std::uint32_t>(header[0].front() - '0');
+        if (a_parents)
+        {
+            if (header[0] != "1" || descriptor.objects.empty())
+            {
+                return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
+            }
+            descriptor.formatVersion = hasMaterials ? 3u : 1u;
+        }
+        else
+        {
+            if ((header[0] != "1" && header[0] != "2" && header[0] != "3") || (header[0] == "1" && hasScripts) ||
+                (header[0] != "3" && hasMaterials))
+            {
+                return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
+            }
+            descriptor.formatVersion = static_cast<std::uint32_t>(header[0].front() - '0');
+        }
         descriptor.sceneId = header[1];
         descriptor.name = header[2];
-        return create(std::move(descriptor));
+        return parseResult::success(std::move(descriptor));
     }
     catch (const std::bad_alloc &)
     {
-        return Result<Scene>::failure({ErrorCategory::PlatformFailure, "Scene.parse.allocation"});
+        return parseResult::failure({ErrorCategory::PlatformFailure, "Scene.parse.allocation"});
     }
+}
+} // namespace
+
+Result<Scene> Scene::parse(std::string_view a_text)
+{
+    auto parsed = parse_objects(a_text);
+    return parsed.has_value() ? create(parsed.take_value()) : Result<Scene>::failure(*parsed.try_error());
+}
+
+Prefab::Prefab(Scene a_objects, std::vector<std::optional<std::size_t>> a_parents)
+    : m_objects(std::move(a_objects)), m_parents(std::move(a_parents))
+{
+}
+
+Result<Prefab> Prefab::parse(std::string_view a_text)
+{
+    using prefabResult = Result<Prefab>;
+    try
+    {
+        std::vector<ParentReference> references;
+        auto parsed = parse_objects(a_text, &references);
+        if (!parsed.has_value())
+        {
+            return prefabResult::failure(*parsed.try_error());
+        }
+        auto scene = Scene::create(parsed.take_value());
+        if (!scene.has_value())
+        {
+            return prefabResult::failure(*scene.try_error());
+        }
+        if (references.empty())
+        {
+            return prefabResult::success(Prefab(scene.take_value(), {}));
+        }
+        const auto &objects = scene.try_value()->descriptor().objects;
+        std::unordered_map<std::string_view, std::size_t> byId;
+        byId.reserve(objects.size());
+        for (std::size_t index = 0; index < objects.size(); ++index)
+        {
+            byId.emplace(objects[index].objectId, index);
+        }
+        std::vector<std::optional<std::size_t>> parents(objects.size());
+        for (const auto &link : references)
+        {
+            const auto parent = byId.find(link.parent);
+            if (parent == byId.end())
+            {
+                return prefabResult::failure({ErrorCategory::InvalidArgument,
+                                              "Prefab.parent_missing:" + std::string(link.parent)});
+            }
+            parents[byId.at(link.child)] = parent->second;
+        }
+        // 深い親参照でも呼出 Stack を消費せず、確定済みの経路は再走査しない
+        enum class Visit { New, Visiting, Complete };
+        std::vector<Visit> states(objects.size(), Visit::New);
+        for (std::size_t index = 0; index < objects.size(); ++index)
+        {
+            auto node = std::optional{index};
+            while (node && states[*node] == Visit::New)
+            {
+                states[*node] = Visit::Visiting;
+                node = parents[*node];
+            }
+            if (node && states[*node] == Visit::Visiting)
+            {
+                return prefabResult::failure({ErrorCategory::InvalidArgument, "Prefab.parent_cycle"});
+            }
+            for (node = index; node && states[*node] == Visit::Visiting; node = parents[*node])
+            {
+                states[*node] = Visit::Complete;
+            }
+        }
+        return prefabResult::success(Prefab(scene.take_value(), std::move(parents)));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return prefabResult::failure({ErrorCategory::PlatformFailure, "Prefab.parse.allocation"});
+    }
+}
+
+const Scene &Prefab::objects() const noexcept
+{
+    return m_objects;
+}
+
+std::span<const std::optional<std::size_t>> Prefab::parents() const noexcept
+{
+    return m_parents;
 }
 
 Result<Scene> Scene::load(IFileSystem &a_files, const Path &a_file)
@@ -408,6 +602,122 @@ Result<Scene> Scene::load(IFileSystem &a_files, const Path &a_file)
     }
 }
 
+Result<Scene> Scene::load(const AssetPack &a_pack, const AssetId &a_id)
+{
+    try
+    {
+        const auto bytes = a_pack.read_scene_buffer(a_id);
+        if (!bytes.has_value())
+            return Result<Scene>::failure(*bytes.try_error());
+        const auto entry = a_pack.lookup(a_id);
+        if (!entry.has_value())
+            return Result<Scene>::failure(*entry.try_error());
+        return parse_packed(bytes.try_value()->bytes(), a_id, (*entry.try_value())->dependencies);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<Scene>::failure({ErrorCategory::PlatformFailure, "Scene.pack_load.allocation"});
+    }
+}
+
+namespace
+{
+/// @brief Object が参照する型付き Asset と、Package に列挙された直接依存を照合する
+Result<void> verify_object_dependencies(const SceneDescriptor &a_descriptor, std::span<const AssetId> a_dependencies,
+                                        std::string_view a_kind)
+{
+    // 組み込み Cube は Pack の行を持たない。Project 内の直接参照だけを索引と照合する
+    std::unordered_set<std::string_view> models;
+    std::unordered_set<std::string_view> materials;
+    for (const auto &object : a_descriptor.objects)
+    {
+        if (object.mesh && object.mesh->assetId != k_cubeMeshId)
+        {
+            models.insert(object.mesh->assetId);
+        }
+        if (object.material)
+        {
+            materials.insert(object.material->assetId);
+        }
+    }
+    for (const auto &dependency : a_dependencies)
+    {
+        const bool matches = dependency.kind() == AssetKind::Model
+                                 ? models.erase(dependency.text()) == 1
+                                 : dependency.kind() == AssetKind::Material && materials.erase(dependency.text()) == 1;
+        if (!matches)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                          std::string(a_kind) + ".pack_dependency:" + dependency.text()});
+        }
+    }
+    if (!models.empty() || !materials.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                      std::string(a_kind) + ".pack_dependency_missing:" + a_descriptor.sceneId});
+    }
+    return Result<void>::success();
+}
+} // namespace
+
+Result<Scene> Scene::parse_packed(std::span<const std::byte> a_bytes, const AssetId &a_id,
+                                  std::span<const AssetId> a_dependencies)
+{
+    try
+    {
+        if (a_id.kind() != AssetKind::Scene)
+            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "AssetPack.scene_kind:" + a_id.text()});
+        auto scene = parse({a_bytes.empty() ? "" : reinterpret_cast<const char *>(a_bytes.data()), a_bytes.size()});
+        if (!scene.has_value())
+            return scene;
+        const auto &descriptor = scene.try_value()->descriptor();
+        if (descriptor.sceneId != a_id.text())
+            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.pack_id:" + a_id.text()});
+
+        auto dependencies = verify_object_dependencies(descriptor, a_dependencies, "Scene");
+        return dependencies.has_value() ? std::move(scene) : Result<Scene>::failure(*dependencies.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<Scene>::failure({ErrorCategory::PlatformFailure, "Scene.pack_load.allocation"});
+    }
+}
+
+Result<Prefab> Prefab::parse_resource(const PrefabResource &a_resource)
+{
+    using prefabResult = Result<Prefab>;
+    try
+    {
+        const auto &bytes = a_resource.bytes;
+        auto prefab = parse({bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+        if (!prefab.has_value())
+        {
+            return prefab;
+        }
+        const auto &descriptor = prefab.try_value()->objects().descriptor();
+        if (descriptor.sceneId != a_resource.assetId)
+        {
+            return prefabResult::failure({ErrorCategory::InvalidArgument, "Prefab.pack_id:" + a_resource.assetId});
+        }
+        auto dependencies = verify_object_dependencies(descriptor, a_resource.dependencies, "Prefab");
+        return dependencies.has_value() ? std::move(prefab) : prefabResult::failure(*dependencies.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return prefabResult::failure({ErrorCategory::PlatformFailure, "Prefab.pack_load.allocation"});
+    }
+}
+
+Result<Prefab> Prefab::load(ResourceManager &a_assets, const AssetId &a_id, std::stop_token a_stop)
+{
+    auto resource = a_assets.load_prefab(a_id, a_stop);
+    if (!resource.has_value())
+    {
+        return Result<Prefab>::failure(*resource.try_error());
+    }
+    return parse_resource(**resource.try_value());
+}
+
 Result<std::string> Scene::serialize() const
 {
     try
@@ -420,18 +730,32 @@ Result<std::string> Scene::serialize() const
                     "\nactive=" + (object.isActive ? "true\n" : "false\n");
             if (object.transform)
             {
-                const auto &value = *object.transform;
-                append_values(text, "transform.position=", value.position.x, value.position.y, value.position.z);
-                append_values(text, "transform.rotation=", value.rotation.x, value.rotation.y, value.rotation.z,
-                              value.rotation.w);
-                append_values(text, "transform.scale=", value.scale.x, value.scale.y, value.scale.z);
+                for (const auto &field : k_transformFields)
+                {
+                    if (!field.property.access.isPersistent)
+                    {
+                        continue;
+                    }
+                    std::visit([&](const auto &a_value)
+                    {
+                        using valueType = std::remove_cvref_t<decltype(a_value)>;
+                        if constexpr (std::is_same_v<valueType, math::floatQuaternion>)
+                        {
+                            append_values(text, field.property.id, a_value.x, a_value.y, a_value.z, a_value.w);
+                        }
+                        else
+                        {
+                            append_values(text, field.property.id, a_value.x, a_value.y, a_value.z);
+                        }
+                    }, field.read(*object.transform));
+                }
             }
             if (object.camera)
             {
                 text += "camera.projection=perspective\n";
-                append_values(text, "camera.fovYRadians=", object.camera->verticalFovRadians);
-                append_values(text, "camera.near=", object.camera->nearClip);
-                append_values(text, "camera.far=", object.camera->farClip);
+                append_values(text, "camera.fovYRadians", object.camera->verticalFovRadians);
+                append_values(text, "camera.near", object.camera->nearClip);
+                append_values(text, "camera.far", object.camera->farClip);
             }
             if (object.mesh)
                 text += "mesh.assetId=" + object.mesh->assetId + '\n';

@@ -18,7 +18,8 @@ namespace
 {
 constexpr std::size_t k_maxDefinitionBytes = 4096;
 constexpr std::string_view k_metaExtension = ".cuemeta";
-constexpr std::array<std::string_view, 4> k_textureKeys{"version", "assetId", "type", "colorSpace"};
+constexpr std::array<std::string_view, 5> k_textureKeys{"version", "assetId", "type", "colorSpace",
+                                                      "includeInPackage"};
 constexpr std::array<std::string_view, 5> k_materialKeys{"version", "assetId", "type", "baseColor",
                                                        "baseColorTexture"};
 
@@ -129,7 +130,7 @@ std::string_view bytes_as_text(std::span<const std::byte> a_bytes) noexcept
                            : std::string_view(reinterpret_cast<const char *>(a_bytes.data()), a_bytes.size());
 }
 
-/// @brief サイドカー名から隣接 PNG を求め、型と色空間を照合する
+/// @brief サイドカー名から隣接 PNG を求め、型・色空間・任意の製品収録指定を照合する
 Result<TextureAsset> read_texture(IFileSystem &a_files, const Path &a_meta, std::string_view a_text)
 {
     auto fields = read_fields(a_text, k_textureKeys);
@@ -137,8 +138,9 @@ Result<TextureAsset> read_texture(IFileSystem &a_files, const Path &a_meta, std:
     {
         return Result<TextureAsset>::failure(*fields.try_error());
     }
-    const auto &[version, id, type, colorSpace] = *fields.try_value();
-    if (type != "Texture" || (colorSpace != "sRGB" && colorSpace != "Linear"))
+    const auto &[version, id, type, colorSpace, includeInPackage] = *fields.try_value();
+    if (type != "Texture" || (colorSpace != "sRGB" && colorSpace != "Linear") ||
+        (!includeInPackage.empty() && includeInPackage != "true" && includeInPackage != "false"))
     {
         return Result<TextureAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_fields"});
     }
@@ -156,8 +158,9 @@ Result<TextureAsset> read_texture(IFileSystem &a_files, const Path &a_meta, std:
     {
         return Result<TextureAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_source_missing"});
     }
-    return Result<TextureAsset>::success(
-        {std::string(id), source.take_value(), colorSpace == "sRGB" ? TextureColorSpace::Srgb : TextureColorSpace::Linear});
+    return Result<TextureAsset>::success({std::string(id), source.take_value(),
+                                          colorSpace == "sRGB" ? TextureColorSpace::Srgb : TextureColorSpace::Linear,
+                                          includeInPackage == "true"});
 }
 
 struct CatalogEntries final
@@ -416,6 +419,38 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
     {
         return Result<AssetCatalog>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
     }
+}
+
+Result<void> AssetCatalog::lookup(const AssetId &a_id) const
+{
+    if (a_id.is_builtin())
+        return Result<void>::success();
+    switch (a_id.kind())
+    {
+    case AssetKind::Texture:
+    {
+        const auto found = texture(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Material:
+    {
+        const auto found = material(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Model:
+    {
+        const auto found = model(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Scene:
+        // 編集用 Scene の情報は Project が所有し、Cook 後に Pack の索引へ載せる
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.scene_requires_project"});
+    case AssetKind::Shader:
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.shader_requires_pack"});
+    case AssetKind::Prefab:
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.prefab_requires_pack"});
+    }
+    return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.asset_kind"});
 }
 
 /// @brief Texture の ID を照会し、関連する別型の登録があれば型不一致とする

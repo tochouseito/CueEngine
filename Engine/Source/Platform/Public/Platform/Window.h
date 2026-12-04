@@ -57,6 +57,20 @@ public:
     /// @brief Client AreaのSizeを返す
     [[nodiscard]] virtual WindowSize client_size() const noexcept = 0;
 
+    /// @brief Window が入力 Focus を保持するか返す
+    /// Owner Thread 専用。破棄後または非対応の Window は false を返す
+    [[nodiscard]] virtual bool is_focused() const noexcept
+    {
+        return false;
+    }
+
+    /// @brief 現在属する Monitor の DPI・解像度・公称 Refresh を所有値で返す
+    /// Owner Thread 専用。失敗時は Window 状態を変えない。非対応実装は InvalidState を返す
+    [[nodiscard]] virtual Result<WindowDisplayInfo> display_info() const
+    {
+        return Result<WindowDisplayInfo>::failure({ErrorCategory::InvalidState, "Window.display_info.unsupported"});
+    }
+
     /// @brief FIFOの次のEventを取り出し、空なら出力値を変更しない
     [[nodiscard]] virtual bool try_pop_event(WindowEvent& a_event) noexcept = 0;
 

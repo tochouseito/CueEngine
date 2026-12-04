@@ -1,6 +1,7 @@
 #include <Script/GameObject.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 
@@ -215,5 +216,130 @@ Result<void> GameObject::report(std::uint32_t a_severity, std::string_view a_tex
     if (!m_api.report || a_text.size() > (std::numeric_limits<std::uint32_t>::max)())
         return Result<void>::failure({ErrorCategory::InvalidArgument, "GameObject.report.arguments"});
     return script_result(m_api.report(m_api.context, a_severity, borrow(a_text)));
+}
+
+Result<GameInputFrame> GameObject::input() const
+{
+    using inputResult = Result<GameInputFrame>;
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_7 || m_api.structSize < sizeof(CueScriptEngineApi) || !m_api.read_input)
+    {
+        return inputResult::failure({ErrorCategory::InvalidState, "GameObject.input_api"});
+    }
+    CueScriptInput data{};
+    auto read = script_result(m_api.read_input(m_api.context, &data));
+    if (!read.has_value())
+    {
+        return inputResult::failure(std::move(*read.try_error()));
+    }
+    GameInputFrame result;
+    static_assert(result.keys.size() <= CUE_SCRIPT_INPUT_KEY_CAPACITY);
+    static_assert(result.buttons.size() == CUE_SCRIPT_INPUT_BUTTON_CAPACITY);
+    std::copy_n(data.keys, result.keys.size(), result.keys.begin());
+    std::copy_n(data.buttons, result.buttons.size(), result.buttons.begin());
+    result.mouseDeltaX = data.mouseDeltaX;
+    result.mouseDeltaY = data.mouseDeltaY;
+    result.wheelX = data.wheelX;
+    result.wheelY = data.wheelY;
+    result.isCaptured = data.isCaptured != 0;
+    return inputResult::success(result);
+}
+
+bool GameObject::has_asset_api() const noexcept
+{
+    return m_api.abiVersion >= CUE_SCRIPT_ABI_VERSION_4 &&
+           m_api.structSize >= offsetof(CueScriptEngineApi, set_base_color_texture) &&
+           m_api.request_asset && m_api.asset_status && m_api.cancel_asset && m_api.release_asset;
+}
+
+CueScriptEntity GameObject::asset_owner() const noexcept
+{
+    return m_access && m_access->callback ? m_access->callback->object.m_entity : m_entity;
+}
+
+Result<CueScriptAssetRequest> GameObject::request_asset(std::string_view a_id, ScriptAssetKind a_kind) const
+{
+    return submit_asset(a_id, a_kind, false);
+}
+
+Result<CueScriptAssetRequest> GameObject::prefetch_asset(std::string_view a_id, ScriptAssetKind a_kind) const
+{
+    return submit_asset(a_id, a_kind, true);
+}
+
+Result<CueScriptAssetRequest> GameObject::submit_asset(std::string_view a_id, ScriptAssetKind a_kind,
+                                                       bool a_isPrefetch) const
+{
+    using requestResult = Result<CueScriptAssetRequest>;
+    if (!has_asset_api())
+    {
+        return requestResult::failure({ErrorCategory::InvalidState, "GameObject.asset_api"});
+    }
+    if (a_isPrefetch && (m_api.structSize < offsetof(CueScriptEngineApi, read_input) || !m_api.prefetch_asset))
+    {
+        return requestResult::failure({ErrorCategory::InvalidState, "GameObject.prefetch_api"});
+    }
+    if (a_id.empty() || a_id.size() > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return requestResult::failure({ErrorCategory::InvalidArgument, "GameObject.asset_id"});
+    }
+    const auto owner = asset_owner();
+    CueScriptAssetRequest request{};
+    const auto submit = a_isPrefetch ? m_api.prefetch_asset : m_api.request_asset;
+    auto result = script_result(submit(m_api.context, owner, borrow(a_id), static_cast<std::uint32_t>(a_kind), &request));
+    if (!result.has_value())
+    {
+        return requestResult::failure(std::move(*result.try_error()));
+    }
+    if (request.value == 0 || request.world != owner.world)
+    {
+        return requestResult::failure({ErrorCategory::InvalidState, "GameObject.asset_request"});
+    }
+    return requestResult::success(request);
+}
+
+Result<ScriptAssetStatus> GameObject::asset_status(CueScriptAssetRequest a_request) const
+{
+    using statusResult = Result<ScriptAssetStatus>;
+    if (!has_asset_api())
+        return statusResult::failure({ErrorCategory::InvalidState, "GameObject.asset_api"});
+    std::uint32_t value = 0;
+    auto result = script_result(m_api.asset_status(m_api.context, asset_owner(), a_request, &value));
+    if (!result.has_value())
+        return statusResult::failure(std::move(*result.try_error()));
+    if (value > CUE_SCRIPT_ASSET_CANCELLED)
+        return statusResult::failure({ErrorCategory::InvalidState, "GameObject.asset_status"});
+    return statusResult::success(static_cast<ScriptAssetStatus>(value));
+}
+
+Result<void> GameObject::cancel_asset(CueScriptAssetRequest a_request) const
+{
+    if (!has_asset_api())
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameObject.asset_api"});
+    return script_result(m_api.cancel_asset(m_api.context, asset_owner(), a_request));
+}
+
+Result<void> GameObject::release_asset(CueScriptAssetRequest a_request) const
+{
+    if (!has_asset_api())
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameObject.asset_api"});
+    return script_result(m_api.release_asset(m_api.context, asset_owner(), a_request));
+}
+
+Result<void> GameObject::set_base_color_texture(CueScriptAssetRequest a_request) const
+{
+    if (a_request.world == 0 || a_request.value == 0)
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameObject.asset_request"});
+    if (m_api.abiVersion < CUE_SCRIPT_ABI_VERSION_5 || m_api.structSize < offsetof(CueScriptEngineApi, prefetch_asset) ||
+        !m_api.set_base_color_texture)
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameObject.texture_api"});
+    return script_result(m_api.set_base_color_texture(m_api.context, asset_owner(), m_entity, a_request));
+}
+
+Result<void> GameObject::clear_base_color_texture() const
+{
+    if (m_api.abiVersion < CUE_SCRIPT_ABI_VERSION_5 || m_api.structSize < offsetof(CueScriptEngineApi, prefetch_asset) ||
+        !m_api.set_base_color_texture)
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameObject.texture_api"});
+    return script_result(m_api.set_base_color_texture(m_api.context, asset_owner(), m_entity, {}));
 }
 } // namespace cue

@@ -2,8 +2,10 @@ cmake_minimum_required(VERSION 4.2)
 
 # 成功 Marker の公開までゲームを起動可能にしない。Source / Content を変更せず、専用 App だけを更新する
 foreach(taskRequired IN ITEMS CUE_APP_SOURCE CUE_APP_EXECUTABLE CUE_APP_OUTPUT
-    CUE_APP_CONFIGURATION CUE_APP_PROJECT_ID CUE_APP_APPLICATION CUE_APP_EXECUTABLE_NAME
-    CUE_STARTUP_TEMPLATE CUE_PACKAGE_TEMPLATE CUE_STARTUP_SCENE CUE_STARTUP_SCENE_RELATIVE
+    CUE_APP_CONFIGURATION CUE_APP_PLATFORM CUE_APP_ARCHITECTURE
+    CUE_APP_PROJECT_ID CUE_APP_APPLICATION CUE_APP_EXECUTABLE_NAME
+    CUE_STARTUP_TEMPLATE CUE_PACKAGE_TEMPLATE CUE_STARTUP_SCENE CUE_COOKED_SCENE_ID_FILE
+    CUE_APP_CONTENT_ROOT CUE_APP_COOK_CACHE CUE_APP_SHADER_MANIFEST
     CUE_APP_RUNTIME_LIST CUE_APP_LICENSE_LIST)
     if(NOT DEFINED ${taskRequired} OR "${${taskRequired}}" STREQUAL "")
         message(FATAL_ERROR "Cue app publication argument is missing: ${taskRequired}")
@@ -87,40 +89,53 @@ elseif(EXISTS "${taskOutput}")
 endif()
 file(STRINGS "${CUE_APP_RUNTIME_LIST}" taskRuntimeFiles ENCODING UTF-8)
 file(STRINGS "${CUE_APP_LICENSE_LIST}" taskLicenseFiles ENCODING UTF-8)
-file(GLOB_RECURSE taskShaderFiles LIST_DIRECTORIES FALSE RELATIVE "${taskSource}"
-    "${taskSource}/EngineResources/Shader/*")
-if(NOT taskShaderFiles)
-    message(FATAL_ERROR "Cue app shaders were not staged")
-endif()
-set(taskCopiedFiles "${CUE_APP_EXECUTABLE_NAME}" "${CUE_STARTUP_SCENE_RELATIVE}"
-    ${taskRuntimeFiles} ${taskLicenseFiles} ${taskShaderFiles})
-
-# Cook 済み Pack を Link 入力に含め、画像・Material・Model を編集した Build でも公開する
 set(taskRelativeAssets "Content/Assets.cuepak")
 set(taskStagedAssets "${taskSource}/${taskRelativeAssets}")
-set(taskHasAssets FALSE)
-if(DEFINED CUE_APP_CONTENT_ROOT)
+set(taskDebugMarker "${taskSource}/GamePackage.cuepackage")
+set(taskCopiedFiles "${CUE_APP_EXECUTABLE_NAME}" "${taskRelativeAssets}"
+    ${taskRuntimeFiles} ${taskLicenseFiles})
+
+# Asset が起動 Scene だけの場合も Pack を生成する。設定には同じ Cook で確定した UUID を使う
+cue_app_validate_path("${taskStagedAssets}")
+cue_app_validate_path("${CUE_COOKED_SCENE_ID_FILE}")
+if(DEFINED CUE_APP_INPUTS_SOURCE)
+    set(taskCandidateAssets "${CUE_COOKED_SCENE_ID_FILE}.cuepak")
+    cue_app_validate_path("${taskCandidateAssets}")
     cue_app_validate_path("${CUE_APP_CONTENT_ROOT}")
-    file(GLOB_RECURSE taskAssetFiles LIST_DIRECTORIES FALSE "${CUE_APP_CONTENT_ROOT}/*.cuemeta"
-        "${CUE_APP_CONTENT_ROOT}/*.cuemat" "${CUE_APP_CONTENT_ROOT}/*.cuemodel")
-    file(STRINGS "${CUE_STARTUP_SCENE}" taskReferencedMaterials REGEX "^[ \t]*material\\.assetId[ \t]*="
-        ENCODING UTF-8)
-    file(STRINGS "${CUE_STARTUP_SCENE}" taskReferencedModels REGEX "^[ \t]*mesh\\.assetId[ \t]*="
-        ENCODING UTF-8)
-    list(FILTER taskReferencedModels EXCLUDE REGEX "=[ \t]*cue://engine/mesh/cube[ \t]*$")
-    if(taskAssetFiles OR taskReferencedMaterials OR taskReferencedModels)
-        set(taskHasAssets TRUE)
-        cue_app_validate_path("${taskStagedAssets}")
-        if(DEFINED CUE_APP_INPUTS_SOURCE)
-            cue_app_validate_path("${CUE_APP_COOK_CACHE}")
-            find_program(taskPowerShell NAMES pwsh REQUIRED)
-            execute_process(COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File
-                "${CMAKE_CURRENT_LIST_DIR}/CookGameAssets.ps1" -ContentRoot "${CUE_APP_CONTENT_ROOT}"
-                -OutputFile "${taskStagedAssets}" -StartupScene "${CUE_STARTUP_SCENE}" -ToolCache "${CUE_APP_COOK_CACHE}"
-                COMMAND_ERROR_IS_FATAL ANY)
-        endif()
-        list(APPEND taskCopiedFiles "${taskRelativeAssets}")
+    cue_app_validate_path("${CUE_STARTUP_SCENE}")
+    cue_app_validate_path("${CUE_APP_COOK_CACHE}")
+    cue_app_validate_path("${CUE_APP_SHADER_MANIFEST}")
+    find_program(taskPowerShell NAMES pwsh REQUIRED)
+    execute_process(COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File
+        "${CMAKE_CURRENT_LIST_DIR}/CookGameAssets.ps1" -ContentRoot "${CUE_APP_CONTENT_ROOT}"
+        -OutputFile "${taskCandidateAssets}" -StartupScene "${CUE_STARTUP_SCENE}" -ToolCache "${CUE_APP_COOK_CACHE}"
+        -TargetPlatform "${CUE_APP_PLATFORM}" -TargetArchitecture "${CUE_APP_ARCHITECTURE}" -PackStartupScene
+        -ShaderManifest "${CUE_APP_SHADER_MANIFEST}"
+        OUTPUT_VARIABLE taskSceneId OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+else()
+    file(STRINGS "${CUE_COOKED_SCENE_ID_FILE}" taskSceneId ENCODING UTF-8)
+endif()
+string(LENGTH "${taskSceneId}" taskSceneIdLength)
+if(NOT taskSceneIdLength EQUAL 36 OR NOT taskSceneId MATCHES "^[0-9a-f-]+$")
+    message(FATAL_ERROR "Cue cooked startup Scene ID is invalid")
+endif()
+if(DEFINED CUE_APP_INPUTS_SOURCE)
+    file(SHA256 "${taskCandidateAssets}" taskCandidateHash)
+    set(taskStagedHash "")
+    if(EXISTS "${taskStagedAssets}")
+        file(SHA256 "${taskStagedAssets}" taskStagedHash)
     endif()
+    if(taskCandidateHash STREQUAL taskStagedHash)
+        file(REMOVE "${taskCandidateAssets}")
+    else()
+        # Link 失敗時は、新しい Pack と旧設定を実行可能な組合せとして残さない
+        cue_app_validate_path("${taskDebugMarker}")
+        file(REMOVE "${taskDebugMarker}")
+        get_filename_component(taskStagedDirectory "${taskStagedAssets}" DIRECTORY)
+        file(MAKE_DIRECTORY "${taskStagedDirectory}")
+        file(RENAME "${taskCandidateAssets}" "${taskStagedAssets}")
+    endif()
+    file(CONFIGURE OUTPUT "${CUE_COOKED_SCENE_ID_FILE}" CONTENT "${taskSceneId}\n" @ONLY)
 endif()
 set(taskNewOwned ${taskCopiedFiles} GameStartup.cueapp GamePackage.cuepackage)
 list(REMOVE_DUPLICATES taskNewOwned)
@@ -136,8 +151,8 @@ endforeach()
 function(cue_app_source_for a_relative a_output)
     if(a_relative STREQUAL CUE_APP_EXECUTABLE_NAME)
         set("${a_output}" "${CUE_APP_EXECUTABLE}" PARENT_SCOPE)
-    elseif(a_relative STREQUAL CUE_STARTUP_SCENE_RELATIVE)
-        set("${a_output}" "${CUE_STARTUP_SCENE}" PARENT_SCOPE)
+    elseif(a_relative STREQUAL "TracyX-BSD-3-Clause.txt" OR a_relative STREQUAL "TracyX-libbacktrace.txt")
+        set("${a_output}" "${CMAKE_CURRENT_LIST_DIR}/../ThirdParty/Licenses/${a_relative}" PARENT_SCOPE)
     else()
         set("${a_output}" "${taskSource}/${a_relative}" PARENT_SCOPE)
     endif()
@@ -147,7 +162,7 @@ endfunction()
 if(DEFINED CUE_APP_INPUTS_SOURCE)
     file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" taskFingerprint)
     set(taskNeedsRepair FALSE)
-    foreach(taskInput IN ITEMS "${CUE_STARTUP_TEMPLATE}" "${CUE_PACKAGE_TEMPLATE}")
+    foreach(taskInput IN ITEMS "${CUE_STARTUP_TEMPLATE}" "${CUE_PACKAGE_TEMPLATE}" "${CUE_COOKED_SCENE_ID_FILE}")
         file(SHA256 "${taskInput}" taskHash)
         string(APPEND taskFingerprint ";${taskHash}")
     endforeach()
@@ -156,7 +171,7 @@ if(DEFINED CUE_APP_INPUTS_SOURCE)
             set(taskNeedsRepair TRUE)
         endif()
     endforeach()
-    foreach(taskRelative IN ITEMS GameStartup.cueapp GamePackage.cuepackage "${CUE_STARTUP_SCENE_RELATIVE}")
+    foreach(taskRelative IN ITEMS GameStartup.cueapp GamePackage.cuepackage)
         if(NOT EXISTS "${taskSource}/${taskRelative}" OR IS_DIRECTORY "${taskSource}/${taskRelative}")
             set(taskNeedsRepair TRUE)
         endif()
@@ -184,22 +199,13 @@ if(DEFINED CUE_APP_INPUTS_SOURCE)
 endif()
 
 file(READ "${CUE_STARTUP_TEMPLATE}" taskStartup)
-string(APPEND taskStartup "configuration=${CUE_APP_CONFIGURATION}\n")
+string(APPEND taskStartup "configuration=${CUE_APP_CONFIGURATION}\nstartupSceneAssetId=${taskSceneId}\n")
 file(READ "${CUE_PACKAGE_TEMPLATE}" taskPackage)
 string(APPEND taskPackage "configuration=${CUE_APP_CONFIGURATION}\n")
-set(taskDebugMarker "${taskSource}/GamePackage.cuepackage")
 set(taskDebugStartup "${taskSource}/GameStartup.cueapp")
-set(taskDebugScene "${taskSource}/${CUE_STARTUP_SCENE_RELATIVE}")
-foreach(taskDebugFile IN ITEMS "${taskDebugMarker}" "${taskDebugStartup}" "${taskDebugScene}")
+foreach(taskDebugFile IN ITEMS "${taskDebugMarker}" "${taskDebugStartup}")
     cue_app_validate_path("${taskDebugFile}")
 endforeach()
-if(NOT taskHasAssets AND EXISTS "${taskStagedAssets}")
-    cue_app_validate_path("${taskStagedAssets}")
-    if(IS_DIRECTORY "${taskStagedAssets}")
-        message(FATAL_ERROR "Cue staged asset pack was replaced by a directory")
-    endif()
-    file(REMOVE "${taskStagedAssets}")
-endif()
 
 # MSBuild が Link を省略して POST_BUILD だけ実行しても、同じ完成物を再公開しない
 set(taskIsCurrent FALSE)
@@ -207,17 +213,13 @@ if(EXISTS "${taskOwner}" AND taskOldOwned STREQUAL taskNewOwned
    AND EXISTS "${taskMarker}" AND NOT IS_DIRECTORY "${taskMarker}"
    AND EXISTS "${taskOutput}/GameStartup.cueapp" AND NOT IS_DIRECTORY "${taskOutput}/GameStartup.cueapp"
    AND EXISTS "${taskDebugMarker}" AND NOT IS_DIRECTORY "${taskDebugMarker}"
-   AND EXISTS "${taskDebugStartup}" AND NOT IS_DIRECTORY "${taskDebugStartup}"
-   AND EXISTS "${taskDebugScene}" AND NOT IS_DIRECTORY "${taskDebugScene}")
+   AND EXISTS "${taskDebugStartup}" AND NOT IS_DIRECTORY "${taskDebugStartup}")
     file(READ "${taskMarker}" taskPublishedPackage)
     file(READ "${taskOutput}/GameStartup.cueapp" taskPublishedStartup)
     file(READ "${taskDebugMarker}" taskDebugPackage)
     file(READ "${taskDebugStartup}" taskDebugConfig)
-    file(SHA256 "${taskDebugScene}" taskDebugHash)
-    file(SHA256 "${CUE_STARTUP_SCENE}" taskSceneHash)
     if(taskPublishedPackage STREQUAL taskPackage AND taskPublishedStartup STREQUAL taskStartup
-       AND taskDebugPackage STREQUAL taskPackage AND taskDebugConfig STREQUAL taskStartup
-       AND taskDebugHash STREQUAL taskSceneHash)
+       AND taskDebugPackage STREQUAL taskPackage AND taskDebugConfig STREQUAL taskStartup)
         set(taskIsCurrent TRUE)
         foreach(taskRelative IN LISTS taskCopiedFiles)
             cue_app_source_for("${taskRelative}" taskFrom)
@@ -269,14 +271,19 @@ foreach(taskRelative IN LISTS taskOldOwned)
             message(FATAL_ERROR "Cue old owned file was replaced by a directory")
         endif()
         file(REMOVE "${taskOutput}/${taskRelative}")
+        if(taskRelative MATCHES "^Content/.*\\.cuescene$|^EngineResources/Shader/|^(dxcompiler|dxil)\\.dll$|^DirectXShaderCompiler-.*\\.txt$")
+            # 旧 Publisher が同時に作った Scene・Shader 入力も Link 出力から回収する
+            set(taskOldDebugFile "${taskSource}/${taskRelative}")
+            cue_app_validate_path("${taskOldDebugFile}")
+            if(EXISTS "${taskOldDebugFile}" AND NOT IS_DIRECTORY "${taskOldDebugFile}")
+                file(REMOVE "${taskOldDebugFile}")
+            endif()
+        endif()
     endif()
 endforeach()
 string(REPLACE ";" "\n" taskOwnedText "${taskNewOwned}")
 string(APPEND taskOwnedText "\n")
-# Link 出力には Shader Runtime があるため、同じ Scene と起動設定を置けばデバッガーから直接起動できる
-get_filename_component(taskDebugSceneDirectory "${taskDebugScene}" DIRECTORY)
-file(MAKE_DIRECTORY "${taskDebugSceneDirectory}")
-file(COPY_FILE "${taskOutput}/${CUE_STARTUP_SCENE_RELATIVE}" "${taskDebugScene}" ONLY_IF_DIFFERENT)
+# Link 出力には同じ Pack があり、起動設定を置けばデバッガーから直接起動できる
 cue_app_publish_text("${taskDebugStartup}" "${taskStartup}")
 cue_app_publish_text("${taskOutput}/GameStartup.cueapp" "${taskStartup}")
 cue_app_publish_text("${taskOwnedList}" "${taskOwnedText}")

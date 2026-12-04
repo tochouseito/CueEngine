@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
+#include <limits>
 #include <string>
 #include <utility>
 
+#include <Assets/AssetPack.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
@@ -15,9 +18,11 @@ namespace cue
 namespace
 {
 constexpr std::size_t k_maxConfigBytes = 64 * 1024;
-constexpr std::array<std::string_view, 12> k_configKeys{
+constexpr std::array<std::string_view, 16> k_configKeys{
     "formatVersion", "projectId",    "gameTarget",  "applicationName", "platform",     "architecture",
-    "configuration", "startupScene", "windowTitle", "windowWidth",     "windowHeight", "targetFramesPerSecond"};
+    "configuration", "windowTitle", "windowWidth", "windowHeight", "targetFramesPerSecond",
+    "startupScene", "startupSceneAssetId", "streamingMaxQueued", "streamingCpuCacheMiB", "streamingGpuTextureMiB"};
+constexpr std::size_t k_mib = 1024 * 1024;
 constexpr std::array<std::string_view, 7> k_packageKeys{
     "formatVersion", "projectId", "gameTarget", "applicationName", "platform", "architecture", "configuration"};
 
@@ -44,10 +49,11 @@ bool valid_identifier(std::string_view a_value) noexcept
                                   (a_char >= '0' && a_char <= '9') || a_char == '_' || a_char == '-';
                        });
 }
-/// @brief 必須 Key だけの Schema を所有値へ読む。部分的な設定を公開しない
+/// @brief Key を所有値へ読み、末尾の版別 Key 以外はすべて必須とする
 template <std::size_t Count>
 Result<std::array<std::string, Count>> parse_values(std::string_view a_text,
-                                                    const std::array<std::string_view, Count> &a_keys)
+                                                    const std::array<std::string_view, Count> &a_keys,
+                                                    std::size_t a_requiredCount = Count)
 {
     using ParseResult = Result<std::array<std::string, Count>>;
     if (a_text.empty() || a_text.size() > k_maxConfigBytes || !is_valid_utf8_text(a_text))
@@ -76,7 +82,8 @@ Result<std::array<std::string, Count>> parse_values(std::string_view a_text,
             return ParseResult::failure(invalid("GameStartup.duplicate_key"));
         values[index] = value;
     }
-    if (std::any_of(values.begin(), values.end(), [](const auto &a_value) { return a_value.empty(); }))
+    if (std::any_of(values.begin(), values.begin() + a_requiredCount,
+                    [](const auto &a_value) { return a_value.empty(); }))
         return ParseResult::failure(invalid("GameStartup.missing_key"));
     return ParseResult::success(std::move(values));
 }
@@ -90,8 +97,9 @@ Result<std::uint32_t> parse_number(std::string_view a_text, std::uint32_t a_limi
         return Result<std::uint32_t>::failure(invalid("GameStartup.number"));
     return Result<std::uint32_t>::success(value);
 }
-/// @brief Config / 完成 Marker と Scene の親も含め、Package 内の Link 参照を拒否する
-Result<void> validate_file(IFileSystem &a_files, const Path &a_root, const Path &a_file)
+/// @brief 完成 Marker・設定・収録データの親も含め、Package 内の Link 参照を拒否する
+Result<void> validate_file(IFileSystem &a_files, const Path &a_root, const Path &a_file,
+                           const char *a_incomplete = "GameStartup.incomplete_package")
 {
     std::string prefix = a_root.utf8();
     if (!prefix.ends_with('/'))
@@ -110,7 +118,7 @@ Result<void> validate_file(IFileSystem &a_files, const Path &a_root, const Path 
             return Result<void>::failure(*info.try_error());
         const auto expected = separator == std::string_view::npos ? FileType::Regular : FileType::Directory;
         if (!*info.try_value() || (**info.try_value()).type != expected)
-            return Result<void>::failure(invalid("GameStartup.incomplete_package"));
+            return Result<void>::failure(invalid(a_incomplete));
         if (separator == std::string_view::npos)
             return Result<void>::success();
         offset = separator + 1;
@@ -135,33 +143,73 @@ Result<GameStartupConfig> parse_game_startup(std::string_view a_text)
 {
     try
     {
-        auto parsed = parse_values(a_text, k_configKeys);
+        auto parsed = parse_values(a_text, k_configKeys, 11);
         if (!parsed.has_value())
             return Result<GameStartupConfig>::failure(*parsed.try_error());
         const auto &values = *parsed.try_value();
-        if (values[0] != "1" || !is_valid_uuid_text(values[1]))
+        const bool isLegacy = values[0] == "1";
+        if ((!isLegacy && values[0] != "2") || !is_valid_uuid_text(values[1]))
             return Result<GameStartupConfig>::failure(invalid("GameStartup.version_or_identity"));
         for (const auto index : {2u, 3u, 4u, 5u})
             if (!valid_identifier(values[index]))
                 return Result<GameStartupConfig>::failure(invalid("GameStartup.identifier"));
         if (values[6] != "Debug" && values[6] != "Development" && values[6] != "Release")
             return Result<GameStartupConfig>::failure(invalid("GameStartup.configuration"));
-        auto scene = Path::create(values[7]);
-        if (!scene.has_value() || scene.try_value()->is_absolute() ||
-            !scene.try_value()->utf8().starts_with("Content/") || scene.try_value()->extension() != ".cuescene" ||
-            values[7].find(':') != std::string::npos)
-            return Result<GameStartupConfig>::failure(invalid("GameStartup.scene_path"));
-        if (values[8].size() > 256 || std::any_of(values[8].begin(), values[8].end(),
+        // 同じ設定で Path と Asset ID の両方を指定すると、起動 Scene が曖昧になる
+        Path scenePath;
+        if (isLegacy)
+        {
+            auto scene = Path::create(values[11]);
+            if (!values[12].empty() || !scene.has_value() || scene.try_value()->is_absolute() ||
+                !scene.try_value()->utf8().starts_with("Content/") || scene.try_value()->extension() != ".cuescene" ||
+                values[11].find(':') != std::string::npos)
+                return Result<GameStartupConfig>::failure(invalid("GameStartup.scene_path"));
+            scenePath = scene.take_value();
+        }
+        else if (!values[11].empty() || !is_valid_uuid_text(values[12]))
+            return Result<GameStartupConfig>::failure(invalid("GameStartup.scene_asset_id"));
+        if (values[7].size() > 256 || std::any_of(values[7].begin(), values[7].end(),
                                                   [](unsigned char a_char) { return a_char < 32 || a_char == 127; }))
             return Result<GameStartupConfig>::failure(invalid("GameStartup.window_title"));
-        auto width = parse_number(values[9], 16384, false);
-        auto height = parse_number(values[10], 16384, false);
-        auto fps = parse_number(values[11], 10000, true);
+        auto width = parse_number(values[8], 16384, false);
+        auto height = parse_number(values[9], 16384, false);
+        auto fps = parse_number(values[10], 10000, true);
         if (!width.has_value() || !height.has_value() || !fps.has_value())
             return Result<GameStartupConfig>::failure(invalid("GameStartup.window_or_fps"));
-        return Result<GameStartupConfig>::success({values[1], values[2], values[3], values[4], values[5], values[6],
-                                                   scene.take_value(), values[8], *width.try_value(),
-                                                   *height.try_value(), *fps.try_value()});
+        GameStartupConfig config{values[1], values[2], values[3], values[4], values[5], values[6],
+                                 std::move(scenePath), values[7], *width.try_value(), *height.try_value(),
+                                 *fps.try_value(), values[12]};
+        // 旧設定は既定値を使い、0 MiB は保持を無効にする明示指定として扱う
+        if (!values[13].empty())
+        {
+            const auto queued = parse_number(values[13], 4096, false);
+            if (!queued.has_value())
+            {
+                return Result<GameStartupConfig>::failure(invalid("GameStartup.streamingMaxQueued"));
+            }
+            config.streamingMaxQueued = *queued.try_value();
+        }
+        if (!values[14].empty())
+        {
+            constexpr auto k_maxCpuMiB = static_cast<std::uint32_t>(
+                (std::min)((std::numeric_limits<std::size_t>::max)() / k_mib, std::size_t{65536}));
+            const auto cpu = parse_number(values[14], k_maxCpuMiB, true);
+            if (!cpu.has_value())
+            {
+                return Result<GameStartupConfig>::failure(invalid("GameStartup.streamingCpuCacheMiB"));
+            }
+            config.streamingCpuCacheBytes = k_mib * *cpu.try_value();
+        }
+        if (!values[15].empty())
+        {
+            const auto gpu = parse_number(values[15], 65536, true);
+            if (!gpu.has_value())
+            {
+                return Result<GameStartupConfig>::failure(invalid("GameStartup.streamingGpuTextureMiB"));
+            }
+            config.streamingGpuTextureBytes = static_cast<std::uint64_t>(k_mib) * *gpu.try_value();
+        }
+        return Result<GameStartupConfig>::success(std::move(config));
     }
     catch (...)
     {
@@ -203,10 +251,13 @@ Result<GameStartupConfig> load_game_startup(IFileSystem &a_files, const Path &a_
         for (std::size_t index = 0; index < expected.size(); ++index)
             if ((*package.try_value())[index] != expected[index])
                 return Result<GameStartupConfig>::failure(invalid("GameStartup.package_identity_mismatch"));
-        auto scene = a_executableDirectory.join(value.startupScene);
-        if (!scene.has_value())
-            return Result<GameStartupConfig>::failure(*scene.try_error());
-        auto valid = validate_file(a_files, a_executableDirectory, *scene.try_value());
+        const bool isPacked = !value.startupSceneAssetId.empty();
+        auto content = isPacked ? a_executableDirectory.join(k_gameAssetPack)
+                                : a_executableDirectory.join(value.startupScene);
+        if (!content.has_value())
+            return Result<GameStartupConfig>::failure(*content.try_error());
+        auto valid = validate_file(a_files, a_executableDirectory, *content.try_value(),
+                                   isPacked ? "GameStartup.asset_pack_missing" : "GameStartup.incomplete_package");
         if (!valid.has_value())
             return Result<GameStartupConfig>::failure(*valid.try_error());
         // 検証中の Marker 変化を拒否する。同一識別の実行中再配布は別途非対応とする

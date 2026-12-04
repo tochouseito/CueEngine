@@ -1,8 +1,14 @@
 #pragma once
 
+#include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <limits>
 #include <memory>
+#include <string>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -11,19 +17,99 @@
 
 namespace cue
 {
+using scriptPropertySetter = std::function<Result<void>(Behaviour &, const ScriptPropertyValue &)>;
+
 /// @brief 型情報と生成関数を同じ Module で所有する。Factory の例外は ABI Adapter が捕捉する
 struct ScriptRegistration final
 {
     ScriptTypeDescriptor descriptor;
     std::unique_ptr<Behaviour> (*create)() = nullptr;
     const std::type_info *type = nullptr;
+    // 自動登録を使う型だけ、descriptor.properties と同じ順で Setter を所有する
+    std::vector<scriptPropertySetter> setters;
 };
 
 /// @brief 派生型の Factory を登録する。C++ の所有権を Module の外へ移さない
 template <std::derived_from<Behaviour> T>
 [[nodiscard]] ScriptRegistration make_script_registration(ScriptTypeDescriptor a_descriptor)
 {
-    return {std::move(a_descriptor), []() -> std::unique_ptr<Behaviour> { return std::make_unique<T>(); }, &typeid(T)};
+    return {std::move(a_descriptor), []() -> std::unique_ptr<Behaviour> { return std::make_unique<T>(); }, &typeid(T),
+            {}};
+}
+
+/// @brief C++ メンバーへの設定を、同じ型の登録時だけ使用できるように保持する
+template <std::derived_from<Behaviour> T> struct ScriptPropertyBinding final
+{
+    ScriptPropertyDescriptor descriptor;
+    scriptPropertySetter setter;
+};
+
+/// @brief C++ メンバーと公開項目を結び、型変換と任意の検証を終えてから代入する
+/// 数値の検証には保存形式の double を渡し、float への丸めで拒否条件が変わらないようにする
+template <std::derived_from<Behaviour> T, typename V>
+    requires(std::same_as<V, bool> || std::same_as<V, float> || std::same_as<V, double>)
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
+    std::type_identity_t<bool (*)(std::conditional_t<std::same_as<V, bool>, bool, double>)> a_validate = nullptr,
+    ScriptPropertyAccess a_access = {})
+{
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName)};
+    descriptor.access = a_access;
+    if constexpr (std::same_as<V, bool>)
+    {
+        descriptor.kind = ScriptPropertyKind::Boolean;
+        descriptor.defaultBoolean = a_default;
+    }
+    else
+    {
+        descriptor.defaultNumber = a_default;
+    }
+    return {std::move(descriptor),
+            [a_member, a_validate](Behaviour &a_instance, const ScriptPropertyValue &a_value)
+            {
+                const auto value = [&]()
+                {
+                    if constexpr (std::same_as<V, bool>)
+                    {
+                        return a_value.boolean;
+                    }
+                    else
+                    {
+                        return a_value.number;
+                    }
+                }();
+                if constexpr (!std::same_as<V, bool>)
+                {
+                    if (!std::isfinite(value) || std::abs(value) > (std::numeric_limits<V>::max)())
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_number_range"});
+                    }
+                }
+                if (!a_member || (a_validate && !a_validate(value)))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_value"});
+                }
+                static_cast<T &>(a_instance).*a_member = static_cast<V>(value);
+                return Result<void>::success();
+            }};
+}
+
+/// @brief 一つの宣言から Metadata と Setter を同じ順序で作り、選択した Module に閉じ込める
+template <std::derived_from<Behaviour> T>
+[[nodiscard]] ScriptRegistration make_script_registration(std::string a_id, std::string a_displayName,
+                                                          std::uint32_t a_schemaVersion,
+                                                          std::initializer_list<ScriptPropertyBinding<T>> a_properties)
+{
+    auto registration =
+        make_script_registration<T>({std::move(a_id), std::move(a_displayName), a_schemaVersion, {}});
+    registration.descriptor.properties.reserve(a_properties.size());
+    registration.setters.reserve(a_properties.size());
+    for (const auto &property : a_properties)
+    {
+        registration.descriptor.properties.push_back(property.descriptor);
+        registration.setters.push_back(property.setter);
+    }
+    return registration;
 }
 
 /// @brief Game Module 内の登録・Instance を所有し、Version 付き C ABI で操作する

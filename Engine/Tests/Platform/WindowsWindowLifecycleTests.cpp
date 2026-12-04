@@ -1,10 +1,88 @@
 #include <Platform/Windows/WindowsPlatform.h>
 
+#include <cstdio>
 #include <memory>
+#include <thread>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+
+namespace
+{
+struct MonitorPair final
+{
+    HMONITOR current;
+    HMONITOR other = nullptr;
+};
+
+/// @brief テスト Window の現在の表示先とは異なる表示先を見つける
+BOOL CALLBACK find_second_monitor(HMONITOR a_monitor, HDC, LPRECT, LPARAM a_data)
+{
+    auto &pair = *reinterpret_cast<MonitorPair *>(a_data);
+    if (a_monitor != pair.current && !pair.other)
+    {
+        pair.other = a_monitor;
+    }
+    return TRUE;
+}
+
+/// @brief 複数画面が使える場合は実際の Window を移動し、表示先と DPI の更新を確認して元の位置に戻す
+bool verify_monitor_move(cue::Window &a_window, HWND a_handle, const cue::WindowDisplayInfo &a_initial)
+{
+    MonitorPair pair{MonitorFromWindow(a_handle, MONITOR_DEFAULTTONEAREST)};
+    if (!EnumDisplayMonitors(nullptr, nullptr, find_second_monitor, reinterpret_cast<LPARAM>(&pair)))
+    {
+        return false;
+    }
+    if (!pair.other)
+    {
+        std::puts("Single monitor. Native monitor move skipped.");
+        return true;
+    }
+    MONITORINFOEXW target{};
+    target.cbSize = sizeof(target);
+    if (!GetMonitorInfoW(pair.other, reinterpret_cast<MONITORINFO *>(&target)))
+    {
+        return false;
+    }
+    const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (!previous)
+    {
+        return false;
+    }
+    RECT original{};
+    constexpr UINT k_moveFlags = SWP_NOACTIVATE | SWP_NOZORDER;
+    const bool moved = GetWindowRect(a_handle, &original) &&
+                       SetWindowPos(a_handle, nullptr, target.rcWork.left + 24, target.rcWork.top + 24, 480, 360,
+                                    k_moveFlags);
+    auto changed = a_window.display_info();
+    bool sawDisplay = false;
+    bool sawDpi = false;
+    cue::WindowEvent event{};
+    while (a_window.try_pop_event(event))
+    {
+        sawDisplay |= event.type == cue::WindowEventType::DisplayChanged;
+        sawDpi |= event.type == cue::WindowEventType::DpiChanged;
+    }
+    const bool restored = moved && SetWindowPos(a_handle, nullptr, original.left, original.top,
+                                                original.right - original.left, original.bottom - original.top,
+                                                k_moveFlags);
+    SetThreadDpiAwarenessContext(previous);
+    while (a_window.try_pop_event(event))
+    {
+    }
+    if (!changed.has_value())
+    {
+        return false;
+    }
+    const auto &onOther = *changed.try_value();
+    std::printf("Monitor move: DPI %u -> %u, refresh %u -> %u Hz\n", a_initial.dpi, onOther.dpi,
+                a_initial.refreshHz, onOther.refreshHz);
+    return restored && sawDisplay && onOther.monitorName != a_initial.monitorName &&
+           (onOther.dpi == a_initial.dpi || sawDpi);
+}
+} // namespace
 
 /// @brief 生成失敗後の再試行、実WindowのClose経路とClass解放を確認する
 int main()
@@ -85,6 +163,92 @@ int main()
     {
     }
 
+
+    // 実際の跨ぎで WM_DPICHANGED を受け取れるよう、HWND は Monitor 別 DPI で作成する
+    if (!AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(handle), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    {
+        return 29;
+    }
+    // 表示情報は現在属する Monitor の所有値を返し、別 Thread の取得を拒否する
+    auto display = window->display_info();
+    if (!display.has_value() || display.try_value()->monitorName.empty() || display.try_value()->dpi == 0 ||
+        display.try_value()->resolution.width == 0 || display.try_value()->resolution.height == 0)
+    {
+        return 21;
+    }
+    MONITORINFOEXW monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!GetMonitorInfoW(MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST),
+                         reinterpret_cast<MONITORINFO *>(&monitorInfo)) ||
+        !EnumDisplaySettingsExW(monitorInfo.szDevice, ENUM_CURRENT_SETTINGS, &mode, 0) ||
+        display.try_value()->resolution.width != mode.dmPelsWidth ||
+        display.try_value()->resolution.height != mode.dmPelsHeight ||
+        ((mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1 &&
+         display.try_value()->refreshHz != mode.dmDisplayFrequency))
+    {
+        return 22;
+    }
+    bool rejectedThread = false;
+    std::thread other([&]()
+    {
+        auto queried = window->display_info();
+        rejectedThread = !queried.has_value() && queried.try_error()->category == cue::ErrorCategory::WrongThread;
+    });
+    other.join();
+    if (!rejectedThread)
+    {
+        return 23;
+    }
+
+    // Focus は Native Handler と同じ同期 Message で状態と Event に反映される
+    SendMessageW(handle, WM_KILLFOCUS, 0, 0);
+    SendMessageW(handle, WM_SETFOCUS, 0, 0);
+    if (!window->is_focused())
+    {
+        return 24;
+    }
+    SendMessageW(handle, WM_KILLFOCUS, 0, 0);
+    if (window->is_focused())
+    {
+        return 25;
+    }
+    bool gained = false;
+    bool lost = false;
+    while (window->try_pop_event(event))
+    {
+        gained |= event.type == cue::WindowEventType::FocusGained;
+        lost |= event.type == cue::WindowEventType::FocusLost;
+    }
+    if (!gained || !lost)
+    {
+        return 26;
+    }
+
+    RECT suggested{};
+    if (!GetWindowRect(handle, &suggested))
+    {
+        return 27;
+    }
+    SendMessageW(handle, WM_DPICHANGED, MAKELONG(120, 120), reinterpret_cast<LPARAM>(&suggested));
+    SendMessageW(handle, WM_DISPLAYCHANGE, 32, MAKELONG(1920, 1080));
+    bool dpiChanged = false;
+    bool displayChanged = false;
+    while (window->try_pop_event(event))
+    {
+        dpiChanged |= event.type == cue::WindowEventType::DpiChanged && event.dpi == 120;
+        displayChanged |= event.type == cue::WindowEventType::DisplayChanged;
+    }
+    if (!dpiChanged || !displayChanged)
+    {
+        return 28;
+    }
+    if (!verify_monitor_move(*window, handle, *display.try_value()))
+    {
+        return 30;
+    }
+
     // 最小化と復元は順序を保った Event として届く
     SendMessageW(handle, WM_SIZE, SIZE_MINIMIZED, 0);
     SendMessageW(handle, WM_SIZE, SIZE_RESTORED, 0);
@@ -108,7 +272,7 @@ int main()
     // 明示破棄は Destroyed を通知し、二度目も成功する
     if (!window->destroy().has_value() || window->state() != cue::WindowState::Destroyed ||
         IsWindow(handle) || !window->try_pop_event(event) || event.type != cue::WindowEventType::Destroyed ||
-        !window->destroy().has_value())
+        !window->destroy().has_value() || window->display_info().has_value())
     {
         return 12;
     }

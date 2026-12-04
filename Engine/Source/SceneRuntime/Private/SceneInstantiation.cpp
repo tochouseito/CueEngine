@@ -1,10 +1,19 @@
 #include <SceneRuntime/SceneInstantiation.h>
 
+#include <algorithm>
+#include <new>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/PrefabParentComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
+#include <Scene/Prefab.h>
+#include <SceneRuntime/PrefabInstantiation.h>
 
 namespace cue
 {
@@ -47,9 +56,9 @@ class InstanceRollback final
     SceneInstanceHandle m_instance;
     bool m_released = false;
 };
-} // namespace
-
-Result<SceneInstanceHandle> instantiate_scene(const Scene &a_scene, World &a_world)
+/// @brief 検証済み Object を生成し、親参照も解決してから Instance を返す
+Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_world,
+                                                std::span<const std::optional<std::size_t>> a_parents)
 {
     try
     {
@@ -66,12 +75,22 @@ Result<SceneInstanceHandle> instantiate_scene(const Scene &a_scene, World &a_wor
             needsMesh = needsMesh || object.mesh.has_value();
             needsMaterial = needsMaterial || object.material.has_value();
         }
+        if (!a_parents.empty() && ecs::ComponentID<PrefabParentComponent>() >= 256)
+        {
+            return Result<SceneInstanceHandle>::failure(
+                {ErrorCategory::InvalidArgument, "PrefabInstantiation.component_capacity"});
+        }
         if ((needsTransform && ecs::ComponentID<TransformComponent>() >= 256) ||
             (needsCamera && ecs::ComponentID<CameraComponent>() >= 256) ||
             (needsMesh && ecs::ComponentID<MeshRendererComponent>() >= 256) ||
             (needsMaterial && ecs::ComponentID<MaterialComponent>() >= 256))
             return Result<SceneInstanceHandle>::failure(
                 {ErrorCategory::InvalidArgument, "SceneInstantiation.component_capacity"});
+        std::vector<EntityHandle> handles;
+        if (!a_parents.empty())
+        {
+            handles.reserve(descriptor.objects.size());
+        }
         auto instance = a_world.create_scene_instance(descriptor.sceneId);
         if (!instance.has_value())
             return instance;
@@ -81,6 +100,10 @@ Result<SceneInstanceHandle> instantiate_scene(const Scene &a_scene, World &a_wor
             auto entity = a_world.create_entity(*instance.try_value(), object.objectId, object.name);
             if (!entity.has_value())
                 return Result<SceneInstanceHandle>::failure(*entity.try_error());
+            if (!a_parents.empty())
+            {
+                handles.push_back(*entity.try_value());
+            }
             if (object.transform)
             {
                 auto component = a_world.add_component<TransformComponent>(*entity.try_value());
@@ -123,12 +146,109 @@ Result<SceneInstanceHandle> instantiate_scene(const Scene &a_scene, World &a_wor
             if (!active.has_value())
                 return Result<SceneInstanceHandle>::failure(*active.try_error());
         }
+        // 親が定義順で後方でも、生成済みのこの Instance 内の Handle に結び付けられる
+        for (std::size_t index = 0; index < a_parents.size(); ++index)
+        {
+            if (!a_parents[index])
+            {
+                continue;
+            }
+            auto component = a_world.add_component<PrefabParentComponent>(handles[index]);
+            if (!component.has_value())
+            {
+                return Result<SceneInstanceHandle>::failure(*component.try_error());
+            }
+            (*component.try_value())->parent = handles[*a_parents[index]];
+        }
         rollback.release();
         return instance;
     }
     catch (...)
     {
         return Result<SceneInstanceHandle>::failure({ErrorCategory::Fatal, "SceneInstantiation.exception"});
+    }
+}
+
+/// @brief 元の定義を維持し、生成用の所有値だけに指定された Transform を反映する
+Result<Scene> prepare_prefab(const Prefab &a_prefab, std::span<const PrefabTransformOverride> a_overrides)
+{
+    try
+    {
+        if (a_overrides.empty())
+        {
+            return Result<Scene>::success(a_prefab.objects());
+        }
+        auto descriptor = a_prefab.objects().descriptor();
+        std::unordered_set<std::string_view> applied;
+        for (const auto &entry : a_overrides)
+        {
+            const auto object = std::ranges::find(descriptor.objects, entry.objectId, &SceneObjectDescriptor::objectId);
+            if (object == descriptor.objects.end() || !applied.insert(entry.objectId).second)
+            {
+                return Result<Scene>::failure({ErrorCategory::InvalidArgument, "PrefabInstantiation.override_object"});
+            }
+            object->transform = entry.local;
+        }
+        // Camera の Transform など Object 固有の制約も、生成前に同じ規則で検証する
+        return Scene::create(std::move(descriptor));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<Scene>::failure({ErrorCategory::PlatformFailure, "PrefabInstantiation.allocation"});
+    }
+}
+} // namespace
+
+Result<SceneInstanceHandle> instantiate_scene(const Scene &a_scene, World &a_world)
+{
+    return instantiate_objects(a_scene, a_world, {});
+}
+
+Result<SceneInstanceHandle> instantiate_prefab(const Prefab &a_prefab, World &a_world,
+                                               std::span<const PrefabTransformOverride> a_overrides)
+{
+    if (a_overrides.empty())
+    {
+        return instantiate_objects(a_prefab.objects(), a_world, a_prefab.parents());
+    }
+    auto prepared = prepare_prefab(a_prefab, a_overrides);
+    if (!prepared.has_value())
+    {
+        return Result<SceneInstanceHandle>::failure(*prepared.try_error());
+    }
+    return instantiate_objects(*prepared.try_value(), a_world, a_prefab.parents());
+}
+
+Result<void> defer_prefab(const Prefab &a_prefab, World &a_world,
+                         std::span<const PrefabTransformOverride> a_overrides,
+                         std::function<void(SceneInstanceHandle)> a_onCreated)
+{
+    auto prepared = prepare_prefab(a_prefab, a_overrides);
+    if (!prepared.has_value())
+    {
+        return Result<void>::failure(*prepared.try_error());
+    }
+    try
+    {
+        const auto parents = a_prefab.parents();
+        return a_world.defer([objects = prepared.take_value(), links = std::vector(parents.begin(), parents.end()),
+                              onCreated = std::move(a_onCreated)](World &a_runtime) -> Result<void>
+        {
+            auto instance = instantiate_objects(objects, a_runtime, links);
+            if (!instance.has_value())
+            {
+                return Result<void>::failure(*instance.try_error());
+            }
+            if (onCreated)
+            {
+                onCreated(*instance.try_value());
+            }
+            return Result<void>::success();
+        });
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "PrefabInstantiation.defer_allocation"});
     }
 }
 } // namespace cue

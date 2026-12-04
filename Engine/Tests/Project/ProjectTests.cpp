@@ -53,6 +53,7 @@ int test_loading(cue::tests::TemporaryFiles &a_fixture)
         result.try_value()->source_directory().utf8() != directory.utf8() + "/Source" ||
         result.try_value()->content_directory().utf8() != directory.utf8() + "/Content" ||
         result.try_value()->descriptor().sourceRoot.utf8() != "Source" ||
+        result.try_value()->descriptor().scriptMode != cue::ProjectScriptMode::NativeCpp ||
         result.try_value()->descriptor().name != "RotateCube" || result.try_value()->descriptor().startupScene ||
         result.try_value()->startup_scene_file() != nullptr)
     {
@@ -60,12 +61,13 @@ int test_loading(cue::tests::TemporaryFiles &a_fixture)
     }
     const auto project = result.take_value();
     // 元の File が変わっても、公開した Project の所有値は書き換わらない
-    if (!write_text(files, path, replace_value("name=RotateCube", "name=回転 Cube")))
+    if (!write_text(files, path, replace_value("name=RotateCube", "name=回転 Cube") + "scriptMode=native-cpp\n"))
     {
         return __LINE__;
     }
     auto changed = cue::Project::load(files, path);
     if (!changed.has_value() || changed.try_value()->descriptor().name != "回転 Cube" ||
+        changed.try_value()->descriptor().scriptMode != cue::ProjectScriptMode::NativeCpp ||
         project.descriptor().name != "RotateCube")
     {
         return __LINE__;
@@ -141,6 +143,9 @@ int test_failures(cue::tests::TemporaryFiles &a_fixture)
                                replace_value("contentRoot=Content", "contentRoot=Missing"),
                                std::string(k_descriptor) + "name=Duplicate\n",
                                std::string(k_descriptor) + "unknown=value\n",
+                               std::string(k_descriptor) + "scriptMode=\n",
+                               std::string(k_descriptor) + "scriptMode=unsupported\n",
+                               std::string(k_descriptor) + "scriptMode=native-cpp\nscriptMode=native-cpp\n",
                                std::string(k_descriptor) + "#\xff\n",
                                std::string(k_descriptor) + std::string("#\0comment", 9),
                                std::string(64 * 1024 + 1, 'x')};

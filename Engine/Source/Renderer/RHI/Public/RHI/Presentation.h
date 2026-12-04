@@ -35,6 +35,8 @@ struct PresentationTiming final
     std::chrono::steady_clock::time_point lastDisplay;
     // 有効な表示統計から求めた Refresh の周期
     std::chrono::nanoseconds refreshInterval{};
+    // 現在の Monitor mode の公称 Refresh。DXGI 統計の位相や周期の代用にはしない
+    std::uint32_t nominalRefreshHz = 0;
     bool hasDisplayTiming = false;
     // SyncQPCTime は表示 Frame 自体の時刻ではなく、この Refresh の QPC 標本
     std::chrono::steady_clock::time_point lastRefresh;

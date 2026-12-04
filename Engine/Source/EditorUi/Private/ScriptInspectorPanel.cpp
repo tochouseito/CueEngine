@@ -37,14 +37,26 @@ class ScriptComboScope final
     }
 };
 
-/// @brief 設定値を明示登録された Property 名へ解決する。未知の Property も値を保持して表示する
-const ScriptPropertyDescriptor *find_property(const ScriptTypeDescriptor *a_type, std::string_view a_id)
+/// @brief 破棄せず保持した保存値を、適用できない理由と一緒に表示する
+void draw_property_migration(ScriptPropertyCompatibility a_compatibility, const EditorUiContext &a_context)
 {
-    if (!a_type)
-        return nullptr;
-    const auto found = std::find_if(a_type->properties.begin(), a_type->properties.end(),
-                                    [&](const auto &a_property) { return a_property.propertyId == a_id; });
-    return found == a_type->properties.end() ? nullptr : &*found;
+    switch (a_compatibility)
+    {
+    case ScriptPropertyCompatibility::Missing:
+        ImGui::TextWrapped("%s", a_context.text("This property was removed from the script.",
+                                               "この項目は現在のスクリプト定義から削除されています。"));
+        break;
+    case ScriptPropertyCompatibility::KindChanged:
+        ImGui::TextWrapped("%s", a_context.text("The type of this property changed.",
+                                               "この項目の型が変更されています。"));
+        break;
+    case ScriptPropertyCompatibility::NoLongerPersistent:
+        ImGui::TextWrapped("%s", a_context.text("This property is no longer saved.",
+                                               "この項目は現在の定義では保存対象外です。"));
+        break;
+    case ScriptPropertyCompatibility::Compatible:
+        break;
+    }
 }
 } // namespace
 
@@ -110,30 +122,48 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
                 a_actions.push_back(std::move(action));
             }
         }
+        const bool isCompatible = type && validate_script_binding(script, *type).has_value();
         if (!type)
-            ImGui::TextWrapped(a_context.text("Script type unavailable. Saved settings are preserved.",
-                                              "スクリプト型を読み込めません。保存済みの設定は保持されます。"));
-        else if (type->schemaVersion != script.schemaVersion)
-            ImGui::TextWrapped(
-                a_context.text("Script schema changed. Saved settings are preserved; reassign the script to migrate.",
-                               "スクリプトの定義が変更されました。保存済みの設定は保持されます。移行するにはスクリプト"
-                               "を割り当て直してください。"));
+        {
+            ImGui::TextWrapped("%s", a_context.text("Script type unavailable. Saved settings are preserved.",
+                                                   "スクリプト型を読み込めません。保存済みの設定は保持されます。"));
+        }
+        else if (script.schemaVersion > type->schemaVersion)
+        {
+            ImGui::TextWrapped("%s", a_context.text("Saved settings use a newer script definition.",
+                                                   "保存済みの設定には、現在より新しいスクリプト定義が必要です。"));
+        }
+        else if (!isCompatible)
+        {
+            ImGui::TextWrapped("%s", a_context.text("Saved settings require migration. The original values are preserved.",
+                                                   "設定の移行が必要です。元の保存値は保持されます。"));
+        }
         // 省略された Property も型の既定値から表示する。編集するまでは保存正本へ追加しない
         auto properties = script.properties;
         if (type)
+        {
             for (const auto &metadata : type->properties)
+            {
                 if (std::none_of(properties.begin(), properties.end(),
                                  [&](const auto &a_value) { return a_value.propertyId == metadata.propertyId; }))
-                    properties.push_back(
-                        {metadata.propertyId, metadata.kind, metadata.defaultNumber, metadata.defaultBoolean});
+                {
+                    properties.push_back(metadata.default_value());
+                }
+            }
+        }
         // 未解決型の設定は破壊せず、登録型と一致する Property だけを編集する
-        for (const auto &property : properties)
+        for (std::size_t index = 0; index < properties.size(); ++index)
         {
-            const auto *metadata = find_property(type, property.propertyId);
+            const auto &property = properties[index];
+            const auto *metadata = type ? type->find_property(property.propertyId) : nullptr;
             ScriptIdScope propertyId(property.propertyId.c_str());
-            EditorDisabledScope disabled(!metadata || metadata->kind != property.kind ||
-                                         (type && type->schemaVersion != script.schemaVersion) || a_context.isPlayBusy);
             ImGui::TextUnformatted(metadata ? metadata->displayName.c_str() : property.propertyId.c_str());
+            // 新しい Schema の未知 ID は追加された項目の可能性があるため、削除とは判定しない
+            if (type && script.schemaVersion <= type->schemaVersion && index < script.properties.size())
+            {
+                draw_property_migration(check_saved_script_property(metadata, property.kind), a_context);
+            }
+            EditorDisabledScope disabled(!isCompatible || !metadata || !metadata->can_edit() || a_context.isPlayBusy);
             auto value = property;
             bool changed = false;
             ImGui::SetNextItemWidth(-1);

@@ -28,6 +28,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/CueHub.cmake")
 
 if(BUILD_TESTING)
     add_subdirectory(Engine/Tests)
+    add_subdirectory(Samples/EcsComposition)
 endif()
 
 cue_set_game_solution_startup()
@@ -35,9 +36,11 @@ cue_set_game_solution_startup()
 # Executable の出力 Directory を集め、並列 Build でも同じ DLL を競合して Copy しない
 function(cue_collect_pix_outputs a_directory)
     get_property(taskTargets DIRECTORY "${a_directory}" PROPERTY BUILDSYSTEM_TARGETS)
+    get_property(taskGameApp GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_TARGET)
     foreach(taskTarget IN LISTS taskTargets)
         get_target_property(taskType ${taskTarget} TYPE)
-        if(taskType STREQUAL "EXECUTABLE")
+        # 製品 Project は PackageInputs より前に専用 Target で PIX を配置する
+        if(taskType STREQUAL "EXECUTABLE" AND NOT taskTarget STREQUAL taskGameApp)
             add_dependencies(${taskTarget} Cue.PixRuntime)
             get_target_property(taskOutput ${taskTarget} RUNTIME_OUTPUT_DIRECTORY)
             if(NOT taskOutput)

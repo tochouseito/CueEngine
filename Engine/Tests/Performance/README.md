@@ -22,8 +22,14 @@ cmake --build --preset windows-vs2026-development --target CueSpikeTimingProbe C
 | `CueM09FramePacingProbe` | Frame Pacing の比較 |
 | `CueFrameControllerTimingProbe` | CPU FrameController の比較 |
 | `CueImGuiDescriptorLookupProbe` | Descriptor 検索の単独マイクロベンチマーク |
+| `CueWorldQueryTimingProbe` | MicroArray を使う ECS の全 Slot 走査・索引 Query、直列・JobSystem の比較（Windows） |
+| `CueWorldQueryVectorTimingProbe` | 同じ計測用 Component を連続配列に置いた比較基準（Windows） |
+
+`CueWorldQueryTimingProbe --transform` は、実際の `TransformComponent` の更新と描画用 Snapshot の抽出を計測する。このモードの格納方式は別々の Build Directory で `CUE_ENABLE_TRANSFORM_MICRO_ARRAY` を切り替えて比較する。
 
 長時間の性能比較は CTest に登録しない。必要な実機操作は実行前に確認する。`scripts/capture_spike_etw.ps1` などの既存 Script は同じ実行 File 配置を参照できる。
+
+ECS の計測条件、実行コマンドと結果は [M14 ECS 物量テスト](../../../Docs/Research/M14-Ecs-Benchmark.md) に記録する。
 
 ## TracyX で開発用 App を計測する
 
@@ -44,9 +50,14 @@ cmake --build --preset windows-vs2026-development --target Cue.GameAppPackage Cu
 
 Tracy の Frame 境界は Render 開始時に記録する。表示上の Frame 1 は FrameController の Frame 0 に対応する。
 GPU Pass の完了後に、提出時の Frame 番号と時間を Tracy の Messages に記録する。Viewer の Frame バーからフレームを選ぶと、`Frame Details` で CPU 区間と GPU Pass を確認できる。Agent と PresentMon Service を起動していれば、同じ番号の表示結果も確認できる。
+Tracy が接続中なら、終了時に提出済みの描画枠から最後の GPU 標本も回収する。
 
 `CUE_ENABLE_TRACYX` は Debug と Development の計測を有効にする。Editor Play には上記でビルドした Editor と PlayHost を使う。
 開発用 App の生成は、上記の CMake 設定を持つビルドフォルダから実行する。
+
+CPU 区間とフレーム別の GPU Pass 時間を確認するときは、`CUE_ENABLE_TRACYX=ON` と `CUE_ENABLE_TIMING_TRACE=OFF` を使う。両方を有効にして Sink を登録すると、同じ区間を両方に配送する。Spike 調査で GPU の生 Tick、Queue の提出・校正、CPU の Thread Cycle と処理結果が必要な場合は、詳細 Trace を有効にして `CueSpikeTimingProbe` で採取する。CSV は調査 Tool が記録停止後に保存する。
+
+#167 の確認では RotateCube の Development App を WARP で 480 フレーム描画した。TracyX の CSV で `DXGI.Present` の CPU 区間と GPU Pass の番号が Frame 1 から 480 まで一致し、最後の Frame に 9 件の GPU Pass があった。比較した Release App は同じ CMake 設定でも `Cue.TracyXClient` をリンクせず、120 フレームの回転と正常終了を確認した。この検証の Present は DXGI 呼出区間を指す。
 
 ## 通常構成へ戻す
 

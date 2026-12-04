@@ -61,11 +61,12 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         auto state = std::make_unique<State>();
         std::uint32_t version = CUE_SCRIPT_ABI_VERSION;
         auto status = a_entry(version, &state->api);
-        // Preview 7 の Module は明示的な Version 拒否を返す。初期化失敗はそのまま報告する
+        // 旧 Module は明示的な Version 拒否を返す。初期化失敗はそのまま報告する
         constexpr char k_versionError[] = "ScriptModule.abi_version";
-        if (status.code == 1 && std::strncmp(status.message, k_versionError, sizeof(k_versionError)) == 0)
+        while (version > CUE_SCRIPT_ABI_VERSION_2 && status.code == 1 &&
+               std::strncmp(status.message, k_versionError, sizeof(k_versionError)) == 0)
         {
-            version = CUE_SCRIPT_ABI_VERSION_2;
+            --version;
             state->api = {};
             status = a_entry(version, &state->api);
         }
@@ -102,9 +103,20 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
                 auto propertyName = copy_text(property.displayName);
                 if (!propertyId.has_value() || !propertyName.has_value() || property.defaultValue.boolean > 1)
                     return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_metadata"});
+                // ABI 5 以前の Module は編集・保存を許可していたため、従来の既定値を補う
+                ScriptPropertyAccess access;
+                if (version > CUE_SCRIPT_ABI_VERSION_5)
+                {
+                    if (property.isEditable > 1 || property.isPersistent > 1)
+                    {
+                        return ModuleResult::failure(
+                            {ErrorCategory::InvalidArgument, "GameModule.property_access"});
+                    }
+                    access = {property.isEditable != 0, property.isPersistent != 0};
+                }
                 type.properties.push_back({propertyId.take_value(), propertyName.take_value(),
                                            static_cast<ScriptPropertyKind>(property.defaultValue.kind),
-                                           property.defaultValue.number, property.defaultValue.boolean != 0});
+                                           property.defaultValue.number, property.defaultValue.boolean != 0, access});
             }
             auto valid = validate_script_type(type);
             if (!valid.has_value())

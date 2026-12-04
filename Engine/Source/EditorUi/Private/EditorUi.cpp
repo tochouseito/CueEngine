@@ -16,6 +16,77 @@ namespace cue
 {
 namespace
 {
+/// @brief 環境設定を表示し、Editor 共通の操作は既存の Action として返す
+[[nodiscard]] Result<void> draw_preferences(const EditorUiContext &a_context, EditorUiState &a_state,
+                                            std::vector<EditorAction> &a_actions)
+{
+    if (!a_state.isPreferencesVisible)
+    {
+        return Result<void>::success();
+    }
+
+    ImGui::SetNextWindowSize({640.0f, 480.0f}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, {0.5f, 0.5f});
+    if (std::exchange(a_state.shouldFocusPreferences, false))
+    {
+        ImGui::SetNextWindowFocus();
+    }
+    PanelScope panel(a_context.text("Preferences###EditorPreferences", "環境設定###EditorPreferences"),
+                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse, &a_state.isPreferencesVisible);
+    EditorDisabledScope disabled(a_context.isBuildConfirmationRequested);
+    if (!panel.is_visible() || !a_state.isPreferencesVisible || !ImGui::BeginTabBar("PreferencesTabs"))
+    {
+        return Result<void>::success();
+    }
+    struct TabBarScope final
+    {
+        /// @brief 操作要求の追加や Graphics 描画が失敗しても Tab Bar を閉じる
+        ~TabBarScope()
+        {
+            ImGui::EndTabBar();
+        }
+    } tabs;
+
+    if (ImGui::BeginTabItem(a_context.text("General###PreferencesGeneral", "一般###PreferencesGeneral")))
+    {
+        ImGui::TextUnformatted(a_context.text("Language", "言語"));
+        auto language = a_context.language;
+        // 切り替え前の言語に関わらず、各言語名はその言語の表記で表示する
+        if (ImGui::RadioButton("English", language == EditorLanguage::English))
+        {
+            language = EditorLanguage::English;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("日本語", language == EditorLanguage::Japanese))
+        {
+            language = EditorLanguage::Japanese;
+        }
+        ImGui::EndTabItem();
+        if (language != a_context.language)
+        {
+            finish_transform_input(a_state, a_actions);
+            EditorAction action;
+            action.kind = EditorActionKind::SetLanguage;
+            action.language = language;
+            a_actions.push_back(std::move(action));
+        }
+    }
+    if (a_context.drawGraphicsPreferences &&
+        ImGui::BeginTabItem(a_context.text("Graphics###PreferencesGraphics", "グラフィックス###PreferencesGraphics")))
+    {
+        struct TabItemScope final
+        {
+            /// @brief Host の Control が失敗しても選択中の Tab を閉じる
+            ~TabItemScope()
+            {
+                ImGui::EndTabItem();
+            }
+        } tab;
+        return a_context.drawGraphicsPreferences();
+    }
+    return Result<void>::success();
+}
+
 /// @brief 標準 Panel の配置を一つの DockSpace に作り、非表示の Panel にも初回表示位置を割り当てる
 void build_editor_layout(ImGuiID a_dockId, ImVec2 a_size)
 {
@@ -346,6 +417,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
 {
     if (!ImGui::GetCurrentContext() || !m_state)
         return Result<std::vector<EditorAction>>::failure({ErrorCategory::InvalidState, "EditorUi.draw.context"});
+    m_state->isGameInputCaptured = false;
     try
     {
         auto context = a_context;
@@ -375,6 +447,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         // Modal の初回 Frame も無効化し、Popup がまだ開く前の背景入力を処理しない
         const bool isInputBlocked =
             context.isUnsavedConfirmationRequested || wasScriptCreationRequested || context.scriptRemoval;
+        bool hasSceneViewFocus = false;
         ImGui::BeginDisabled(isInputBlocked);
         struct DisabledScope final
         {
@@ -395,12 +468,12 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
                 auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
                 if (!inspector.has_value())
                     return Result<std::vector<EditorAction>>::failure(*inspector.try_error());
-                draw_scene_view(context, actions);
+                hasSceneViewFocus = draw_scene_view(context, actions);
             }
             else
             {
                 draw_empty_project_panels(context);
-                draw_scene_view(context, actions);
+                (void)draw_scene_view(context, actions);
             }
             draw_asset_browser(context, *m_state, actions);
             draw_editor_log(context, *m_state);
@@ -410,6 +483,11 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             draw_editor_toolbar(a_document, context, *m_state, actions, !isInputBlocked);
             // Panel より後に Menu を構築し、旧 Layout から移行する Frame でも入力領域を確保する
             draw_scene_menu(a_document, *m_state, actions, context, !isInputBlocked);
+            auto preferences = draw_preferences(context, *m_state, actions);
+            if (!preferences.has_value())
+            {
+                return Result<std::vector<EditorAction>>::failure(*preferences.try_error());
+            }
         }
         if (isInputBlocked)
             actions.clear();
@@ -419,12 +497,22 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         draw_script_removal(context, *m_state, actions);
         draw_unsaved_confirmation(context, m_state->wasUnsavedConfirmationRequested, m_state->hasUnsavedResponse,
                                   m_state->shouldCloseUnsavedPopup, actions);
+        // Menu や新規 Modal が同一 Frame に開いた場合も、ゲームへ操作を転送しない
+        m_state->isGameInputCaptured =
+            hasSceneViewFocus && !isInputBlocked && !context.isBuildConfirmationRequested &&
+            !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         return Result<std::vector<EditorAction>>::success(std::move(actions));
     }
     catch (const std::bad_alloc &)
     {
         return Result<std::vector<EditorAction>>::failure({ErrorCategory::PlatformFailure, "EditorUi.draw.allocation"});
     }
+}
+
+bool EditorUi::is_game_input_captured() const noexcept
+{
+    return m_state && m_state->isGameInputCaptured;
 }
 
 void EditorUi::reset() noexcept
@@ -440,6 +528,7 @@ void EditorUi::reset() noexcept
     m_state->hasInvalidRotationInput = false;
     m_state->playTransform = {};
     m_state->wasPlaying = false;
+    m_state->isGameInputCaptured = false;
     m_state->shouldCloseScriptCreationPopup |= m_state->isScriptCreationRequested;
     m_state->isScriptCreationRequested = false;
     m_state->shouldOpenScriptCreationPopup = false;

@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include <Foundation/PropertyMetadata.h>
 #include <Foundation/Result.h>
 
 namespace cue
@@ -55,6 +56,13 @@ struct ScriptDescriptor final
     [[nodiscard]] bool operator==(const ScriptDescriptor &) const = default;
 };
 
+/// @brief Inspector からの編集と Scene への保存をそれぞれ許可する
+struct ScriptPropertyAccess final
+{
+    bool isEditable = true;
+    bool isPersistent = true;
+};
+
 /// @brief Game Module から複写する公開 Property の不変 Metadata
 struct ScriptPropertyDescriptor final
 {
@@ -63,6 +71,34 @@ struct ScriptPropertyDescriptor final
     ScriptPropertyKind kind = ScriptPropertyKind::Number;
     double defaultNumber = 0;
     bool defaultBoolean = false;
+    ScriptPropertyAccess access{};
+
+    /// @brief C++ Script の保存形式・ABI 値から共通 Metadata へ対応付ける
+    [[nodiscard]] PropertyMetadata metadata() const noexcept
+    {
+        auto valueKind = PropertyValueKind::Invalid;
+        if (kind == ScriptPropertyKind::Number)
+        {
+            valueKind = PropertyValueKind::Number;
+        }
+        else if (kind == ScriptPropertyKind::Boolean)
+        {
+            valueKind = PropertyValueKind::Boolean;
+        }
+        return {propertyId, valueKind, {access.isEditable, access.isPersistent}};
+    }
+
+    /// @brief 保存する設定だけを Inspector の編集対象として扱う
+    [[nodiscard]] bool can_edit() const noexcept
+    {
+        return metadata().access.can_edit_saved_value();
+    }
+
+    /// @brief Editor と Runtime で同じ既定値を使う
+    [[nodiscard]] ScriptPropertyValue default_value() const
+    {
+        return {propertyId, kind, defaultNumber, defaultBoolean};
+    }
 };
 
 /// @brief Editor が Game Code を実行せず利用できる型情報。Callback や DLL 参照は持たない
@@ -72,6 +108,24 @@ struct ScriptTypeDescriptor final
     std::string displayName;
     std::uint32_t schemaVersion = 1;
     std::vector<ScriptPropertyDescriptor> properties;
+
+    /// @brief Script 型の永続識別子と Schema Version を共通契約で借用する
+    [[nodiscard]] PropertyTypeMetadata metadata() const noexcept
+    {
+        return {typeId, schemaVersion};
+    }
+
+    /// @brief 永続 ID に対応する定義を、この型情報が生存する間だけ借用する
+    [[nodiscard]] const ScriptPropertyDescriptor *find_property(std::string_view a_id) const noexcept;
+};
+
+/// @brief 保存済みの設定を現行の項目へ適用できるかを表す
+enum class ScriptPropertyCompatibility
+{
+    Compatible,
+    Missing,
+    KindChanged,
+    NoLongerPersistent
 };
 
 inline constexpr std::size_t k_maxScriptsPerObject = 32;
@@ -84,7 +138,18 @@ inline constexpr std::size_t k_maxScriptTypes = 256;
 [[nodiscard]] Result<void> validate_script(const ScriptDescriptor &a_script);
 /// @brief DLL / 外部 Metadata の容量・型・重複・既定値を検証する
 [[nodiscard]] Result<void> validate_script_type(const ScriptTypeDescriptor &a_type);
-/// @brief 型と保存値の互換性を検証する。省略 Property は既定値を利用できる
+/// @brief 同じ永続 ID の Property に、保存済みの型と値を引き継げるか判定する
+[[nodiscard]] ScriptPropertyCompatibility check_saved_script_property(const ScriptPropertyDescriptor *a_property,
+                                                                         ScriptPropertyKind a_savedKind) noexcept;
+/// @brief 同じ型の過去 Schema も、保存値が全て適用できれば受理する
 [[nodiscard]] Result<void> validate_script_binding(const ScriptDescriptor &a_script,
                                                    const ScriptTypeDescriptor &a_type);
+/// @brief 既知の Schema に属する型付き設定だけを Inspector から変更できるようにする
+[[nodiscard]] Result<void> validate_script_property_edit(const ScriptDescriptor &a_script,
+                                                         const ScriptTypeDescriptor &a_type,
+                                                         const ScriptPropertyValue &a_value);
+/// @brief 編集候補へ値を設定する。成功時だけ現行 Schema を記録し、他の保存値は保持する
+[[nodiscard]] Result<void> apply_script_property_edit(ScriptDescriptor &a_script,
+                                                      const ScriptTypeDescriptor &a_type,
+                                                      const ScriptPropertyValue &a_value);
 } // namespace cue

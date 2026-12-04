@@ -1,16 +1,25 @@
 #include <Assets/AssetCatalog.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <Assets/AssetPack.h>
+#include <Assets/BuiltinMesh.h>
+#include <Memory/MemoryAllocator.h>
+#include <Platform/AsyncFile.h>
+
+#include "../Support/FileSystemProbe.h"
 #include "../Support/TemporaryFiles.h"
 
 namespace
@@ -29,6 +38,173 @@ constexpr std::string_view k_textureId = "67dc366c-de02-4f19-820e-e929fba54a0f";
 constexpr std::string_view k_materialId = "d35cc395-7476-480e-9f8b-914fecebf70f";
 constexpr std::string_view k_otherId = "7248a69e-ced0-4d74-9195-ee0ded44ec95";
 constexpr std::string_view k_modelId = "f149fddd-d27b-4fd4-9ebe-48a220f7ff40";
+constexpr std::string_view k_sceneId = "ff8c2333-150b-4837-a102-0c8bb85b7d21";
+
+/// @brief 長さが足りない完了と、待機中に Stop が入る完了を区別する
+struct ReadState final
+{
+    std::span<const std::byte> content;
+    std::stop_source *stop = nullptr;
+    bool hasCancelled = false;
+    bool hasWaited = false;
+    unsigned openCount = 0;
+    std::uint64_t offset = 1;
+    std::size_t length = 0;
+    const cue::MemoryAllocator *allocator = nullptr;
+    const std::byte *destination = nullptr;
+    std::size_t allocatedDuringCancel = 0;
+};
+
+/// @brief Pack が持つ Stop Token の通知が、保留 Request だけへ届くか検証する
+class AsyncReadProbe final : public cue::IAsyncRead
+{
+  public:
+    /// @brief 指定バイト数の領域を完了か取消まで所有する
+    AsyncReadProbe(ReadState &a_state, cue::MemoryBuffer a_buffer) : m_state(a_state), m_buffer(std::move(a_buffer))
+    {
+    }
+
+    /// @brief 試験用の Request は wait の開始まで保留する
+    cue::Result<std::optional<cue::AsyncReadCompletion>> poll() override
+    {
+        return cue::Result<std::optional<cue::AsyncReadCompletion>>::success(std::nullopt);
+    }
+
+    /// @brief 待機中の Stop、短い完了、正常完了を試験条件に応じて返す
+    cue::Result<cue::AsyncReadCompletion> wait() override
+    {
+        m_state.hasWaited = true;
+        if (m_state.stop)
+            static_cast<void>(m_state.stop->request_stop());
+        if (m_state.hasCancelled)
+        {
+            m_buffer.reset();
+            return cue::Result<cue::AsyncReadCompletion>::success({cue::AsyncReadStatus::Cancelled, 0, {}});
+        }
+        const auto size = m_state.content.empty() ? m_buffer.size() - 1 : m_buffer.size();
+        return cue::Result<cue::AsyncReadCompletion>::success(
+            {cue::AsyncReadStatus::Completed, size, std::move(m_buffer)});
+    }
+
+    /// @brief 取消通知時点では Buffer が OS に借用されている状態として扱う
+    cue::Result<void> cancel() override
+    {
+        m_state.hasCancelled = true;
+        m_state.allocatedDuringCancel = m_state.allocator->statistics().allocatedBytes;
+        return cue::Result<void>::success();
+    }
+
+  private:
+    ReadState &m_state;
+    cue::MemoryBuffer m_buffer;
+};
+
+/// @brief Header の範囲指定と #157 の Allocator の利用を観測する
+class AsyncFileProbe final : public cue::IAsyncFile
+{
+  public:
+    /// @brief Probe を所有する Fixture の状態を借用する
+    explicit AsyncFileProbe(ReadState &a_state) : m_state(a_state)
+    {
+    }
+
+    /// @brief 短い完了だけを試す場合は、Header 分のサイズを返す
+    cue::Result<std::uint64_t> size() const override
+    {
+        return cue::Result<std::uint64_t>::success(m_state.content.empty() ? 16 : m_state.content.size());
+    }
+
+    /// @brief 指定範囲の確保と Request の生成だけを行い、完了は wait に委ねる
+    cue::Result<std::unique_ptr<cue::IAsyncRead>> read(std::uint64_t a_offset, std::size_t a_length,
+                                                       const cue::MemoryAllocator &a_allocator) override
+    {
+        using readResult = cue::Result<std::unique_ptr<cue::IAsyncRead>>;
+        m_state.offset = a_offset;
+        m_state.length = a_length;
+        if (m_state.content.empty() ? a_length != 16
+                                    : (a_offset > m_state.content.size() ||
+                                       a_length > m_state.content.size() - a_offset))
+        {
+            return readResult::failure({cue::ErrorCategory::InvalidArgument, "AsyncFileProbe.length"});
+        }
+        m_state.allocator = &a_allocator;
+        auto data = a_allocator.allocate(a_length);
+        if (!data.has_value())
+            return readResult::failure(*data.try_error());
+        auto destination = data.try_value()->bytes();
+        m_state.destination = destination.data();
+        if (m_state.content.empty())
+        {
+            std::ranges::fill(destination, std::byte{0});
+        }
+        else
+        {
+            std::ranges::copy(m_state.content.subspan(static_cast<std::size_t>(a_offset), a_length), destination.begin());
+        }
+        return readResult::success(std::make_unique<AsyncReadProbe>(m_state, data.take_value()));
+    }
+
+  private:
+    ReadState &m_state;
+};
+
+/// @brief 同期 Open を禁止し、Pack が位置指定 I/O だけで開かれることを観測する
+class AsyncPackFiles final : public cue::tests::FileSystemProbe
+{
+  public:
+    /// @brief 他の操作には既存の FileSystem Probe を利用する
+    AsyncPackFiles(cue::IFileSystem &a_files, ReadState &a_state) : FileSystemProbe(a_files), m_state(a_state)
+    {
+        failRead = true;
+    }
+
+    /// @brief 非同期 Open を記録し、仮想 Handle を返す
+    cue::Result<std::unique_ptr<cue::IAsyncFile>> open_async(const cue::Path &) override
+    {
+        ++m_state.openCount;
+        return cue::Result<std::unique_ptr<cue::IAsyncFile>>::success(std::make_unique<AsyncFileProbe>(m_state));
+    }
+
+  private:
+    ReadState &m_state;
+};
+
+/// @brief 途中 EOF、確保上限、投入前と保留中の取消後に Pack や Buffer が残らないことを検証する
+int test_async_read_failures()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    ReadState state;
+    AsyncPackFiles files(*fixture.files, state);
+    auto path = fixture.root.join("Transient.cuepak");
+    auto created = cue::MemoryAllocator::create({16});
+    CHECK(path.has_value() && created.has_value());
+    auto allocator = created.take_value();
+
+    const auto shortRead = cue::AssetPack::open_async(files, *path.try_value(), *allocator);
+    CHECK(!shortRead.has_value() && shortRead.try_error()->operation == "AssetPack.truncated");
+    CHECK(state.hasWaited && state.offset == 0 && state.length == 16 && !state.hasCancelled);
+    CHECK(allocator->statistics().allocatedBytes == 0);
+
+    auto constrained = cue::MemoryAllocator::create({15});
+    CHECK(constrained.has_value());
+    state = {};
+    const auto exhausted = cue::AssetPack::open_async(files, *path.try_value(), **constrained.try_value());
+    CHECK(!exhausted.has_value() && state.openCount == 1 && state.length == 16 && !state.hasWaited);
+    CHECK((*constrained.try_value())->statistics().allocatedBytes == 0);
+
+    std::stop_source stop;
+    state = {.stop = &stop};
+    const auto cancelled = cue::AssetPack::open_async(files, *path.try_value(), *allocator, stop.get_token());
+    CHECK(!cancelled.has_value() && cancelled.try_error()->operation == "AssetPack.cancelled");
+    CHECK(state.openCount == 1 && state.hasWaited && state.hasCancelled && state.allocatedDuringCancel == 16);
+    CHECK(allocator->statistics().allocatedBytes == 0);
+
+    const auto alreadyStopped = cue::AssetPack::open_async(files, *path.try_value(), *allocator, stop.get_token());
+    CHECK(!alreadyStopped.has_value() && alreadyStopped.try_error()->operation == "AssetPack.cancelled");
+    CHECK(state.openCount == 1);
+    return 0;
+}
 
 /// @brief 索引検証用のファイルを一時 Content だけに作成する
 bool write(cue::IFileSystem &a_files, const cue::Path &a_root, std::string_view a_name, std::string_view a_content)
@@ -56,6 +232,457 @@ void append(std::vector<std::byte> &a_bytes, std::string_view a_text)
 {
     const auto bytes = std::as_bytes(std::span(a_text));
     a_bytes.insert(a_bytes.end(), bytes.begin(), bytes.end());
+}
+
+/// @brief Scene の予算、I/O 取消中の所有、完了後のコピーなし移譲を確認する
+int test_scene_buffers()
+{
+    using cue::AssetPack;
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    const auto path = fixture.root.join("SceneBuffer.cuepak");
+    const auto id = cue::AssetId::parse(k_sceneId, cue::AssetKind::Scene);
+    CHECK(path.has_value() && id.has_value());
+    const auto text = "formatVersion=3\nsceneId=" + std::string(k_sceneId) + "\nname=Buffer\n";
+    const auto expected = std::as_bytes(std::span(text));
+    std::vector<std::byte> packed;
+    append(packed, "CUEPACK3");
+    append(packed, 1, 4);
+    append(packed, 0, 4);
+    append(packed, k_sceneId);
+    append(packed, 4, 4);
+    append(packed, 16 + 72, 8);
+    append(packed, text.size(), 8);
+    append(packed, 1, 4);
+    append(packed, 0, 4);
+    append(packed, 0, 4);
+    append(packed, 0, 4);
+    append(packed, text);
+    CHECK(fixture.files->write_all(*path.try_value(), packed, true).has_value());
+
+    cue::MemoryBuffer retained;
+    {
+        const auto owned = AssetPack::open(*fixture.files, *path.try_value());
+        CHECK(owned.has_value());
+        auto loaded = owned.try_value()->read_scene_buffer(*id.try_value());
+        CHECK(loaded.has_value());
+        retained = loaded.take_value();
+    }
+    // 既定の同期 Pack と、その Pack が所有する Allocator を破棄した後にも、本文は生存する
+    CHECK(std::ranges::equal(retained.bytes(), expected));
+    retained.reset();
+
+    auto created = cue::MemoryAllocator::create({.byteLimit = packed.size()});
+    CHECK(created.has_value());
+    auto allocator = created.take_value();
+    const auto sync = AssetPack::open(*fixture.files, *path.try_value(), *allocator);
+    ReadState state{.content = packed};
+    AsyncPackFiles files(*fixture.files, state);
+    const auto async = AssetPack::open_index_async(files, *path.try_value(), *allocator);
+    CHECK(sync.has_value() && async.has_value() && allocator->statistics().allocatedBytes == 0);
+
+    auto occupied = allocator->allocate(packed.size());
+    CHECK(occupied.has_value());
+    state.hasWaited = false;
+    for (const auto *pack : {sync.try_value(), async.try_value()})
+    {
+        const auto denied = pack->read_scene_buffer(*id.try_value());
+        CHECK(!denied.has_value() && denied.try_error()->operation == "MemoryAllocator.capacity");
+        CHECK(allocator->statistics().allocatedBytes == packed.size());
+    }
+    CHECK(!state.hasWaited);
+    occupied.try_value()->reset();
+
+    std::stop_source stop;
+    state.stop = &stop;
+    const auto cancelled = async.try_value()->read_scene_buffer(*id.try_value(), stop.get_token());
+    CHECK(!cancelled.has_value() && cancelled.try_error()->operation == "AssetPack.cancelled");
+    CHECK(state.hasWaited && state.hasCancelled && state.allocatedDuringCancel == expected.size());
+    CHECK(allocator->statistics().allocatedBytes == 0);
+    state.stop = nullptr;
+    state.hasCancelled = false;
+
+    for (const auto *pack : {sync.try_value(), async.try_value()})
+    {
+        auto read = pack->read_scene_buffer(*id.try_value());
+        CHECK(read.has_value() && std::ranges::equal(read.try_value()->bytes(), expected));
+        CHECK(allocator->statistics().allocatedBytes == expected.size());
+        if (pack == async.try_value())
+        {
+            CHECK(read.try_value()->bytes().data() == state.destination);
+        }
+        read.try_value()->reset();
+        CHECK(allocator->statistics().allocatedBytes == 0);
+    }
+    return 0;
+}
+
+/// @brief Pack の DDS 本文をコピーせず保持し、複製と Pack・Allocator 破棄後も Mip を借用できることを確認する
+int test_texture_buffers()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    const auto path = fixture.root.join("TextureBuffer.cuepak");
+    CHECK(path.has_value());
+
+    std::vector<std::byte> dds(cue::k_ddsHeaderSize + 16);
+    std::ranges::copy(std::as_bytes(std::span("DDS ", 4)), dds.begin());
+    const auto write_u32 = [&](std::size_t a_offset, std::uint32_t a_value)
+    {
+        for (std::uint32_t index = 0; index < 4; ++index)
+            dds[a_offset + index] = static_cast<std::byte>((a_value >> (index * 8)) & 0xffu);
+    };
+    write_u32(4, 124);
+    write_u32(12, 2);
+    write_u32(16, 2);
+    write_u32(20, 8);
+    write_u32(76, 32);
+    write_u32(80, 4);
+    std::ranges::copy(std::as_bytes(std::span("DX10", 4)), dds.begin() + 84);
+    write_u32(128, 29);
+    write_u32(132, 3);
+    write_u32(140, 1);
+    for (std::size_t index = cue::k_ddsHeaderSize; index < dds.size(); ++index)
+        dds[index] = static_cast<std::byte>(index - cue::k_ddsHeaderSize);
+
+    std::vector<std::byte> packed;
+    append(packed, "CUEPACK3");
+    append(packed, 1, 4);
+    append(packed, 0, 4);
+    append(packed, k_textureId);
+    append(packed, 1, 4);
+    append(packed, 16 + 72, 8);
+    append(packed, dds.size(), 8);
+    append(packed, 1, 4);
+    append(packed, 0, 4);
+    append(packed, 0, 4);
+    append(packed, 0, 4);
+    packed.insert(packed.end(), dds.begin(), dds.end());
+    CHECK(fixture.files->write_all(*path.try_value(), packed, true).has_value());
+
+    cue::TextureData retained;
+    {
+        auto created = cue::MemoryAllocator::create({.byteLimit = dds.size()});
+        CHECK(created.has_value());
+        auto allocator = created.take_value();
+        ReadState state{.content = packed};
+        AsyncPackFiles files(*fixture.files, state);
+        auto pack = cue::AssetPack::open_index_async(files, *path.try_value(), *allocator);
+        CHECK(pack.has_value() && allocator->statistics().allocatedBytes == 0);
+
+        // DDS の I/O が保留中に Stop が入っても、完了確認まで領域を返さない
+        std::stop_source duringRead;
+        state.stop = &duringRead;
+        const auto interrupted = pack.try_value()->read_texture(k_textureId, duringRead.get_token());
+        CHECK(!interrupted.has_value() && interrupted.try_error()->operation == "AssetPack.cancelled" &&
+              state.hasWaited && state.hasCancelled && state.allocatedDuringCancel == dds.size() &&
+              allocator->statistics().allocatedBytes == 0);
+        state = {.content = packed};
+
+        auto decoded = pack.try_value()->read_texture(k_textureId);
+        CHECK(decoded.has_value());
+        CHECK(decoded.try_value()->bytes.empty() && decoded.try_value()->ddsBytes &&
+              decoded.try_value()->mip_bytes().data() == state.destination + cue::k_ddsHeaderSize &&
+              std::ranges::equal(decoded.try_value()->mip_bytes(), std::span(dds).subspan(cue::k_ddsHeaderSize)) &&
+              allocator->statistics().allocatedBytes == dds.size());
+        std::stop_source stop;
+        static_cast<void>(stop.request_stop());
+        const auto cancelled = pack.try_value()->read_texture(k_textureId, stop.get_token());
+        CHECK(!cancelled.has_value() && cancelled.try_error()->operation == "AssetPack.cancelled" &&
+              allocator->statistics().allocatedBytes == dds.size());
+        const auto exhausted = pack.try_value()->read_texture(k_textureId);
+        CHECK(!exhausted.has_value() && exhausted.try_error()->operation == "MemoryAllocator.capacity" &&
+              allocator->statistics().allocatedBytes == dds.size());
+        retained = decoded.take_value();
+        auto copy = retained;
+        retained = {};
+        CHECK(copy.mip_bytes().data() == state.destination + cue::k_ddsHeaderSize &&
+              allocator->statistics().allocatedBytes == dds.size());
+        retained = std::move(copy);
+    }
+    CHECK(cue::validate_texture_data(retained).has_value() &&
+          std::ranges::equal(retained.mip_bytes(), std::span(dds).subspan(cue::k_ddsHeaderSize)));
+    return 0;
+}
+
+/// @brief V2／V3 の索引から依存閉包を取得し、V3 の起動 Scene を型付き ID から読む
+int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std::byte> a_encodedModel,
+                      bool a_hasScene)
+{
+    const auto materialText = material(k_textureId);
+    const auto sceneText = "formatVersion=3\nsceneId=" + std::string(k_sceneId) + "\nname=Packed Scene\n";
+    const std::array<std::byte, 152> texturePayload{}; // この試験では Texture 本文を遅延読込する
+    const std::uint32_t entryCount = a_hasScene ? 4 : 3;
+    const std::uint32_t dependencyCount = a_hasScene ? 4 : 2;
+    const std::size_t entriesSize = 16 + entryCount * 72;
+    const std::size_t firstPayload = entriesSize + dependencyCount * 4;
+    std::vector<std::byte> bytes;
+    append(bytes, a_hasScene ? "CUEPACK3" : "CUEPACK2");
+    append(bytes, entryCount, 4);
+    append(bytes, dependencyCount, 4);
+    // 全 Payload を検証せずに索引だけ読めることを確認するため、型ごとに異なる長さを使う
+    const auto addEntry = [&](std::string_view a_id, std::uint32_t a_kind, std::uint64_t a_offset,
+                              std::size_t a_size, std::uint32_t a_start, std::uint32_t a_count)
+    {
+        append(bytes, a_id);
+        append(bytes, a_kind, 4);
+        append(bytes, a_offset, 8);
+        append(bytes, a_size, 8);
+        append(bytes, 1, 4);
+        append(bytes, a_start, 4);
+        append(bytes, a_count, 4);
+        append(bytes, 0, 4);
+    };
+    addEntry(k_textureId, 1, firstPayload, texturePayload.size(), 0, 0);
+    addEntry(k_materialId, 2, firstPayload + texturePayload.size(), materialText.size(), 0, 1);
+    addEntry(k_modelId, 3, firstPayload + texturePayload.size() + materialText.size(), a_encodedModel.size(), 1, 1);
+    if (a_hasScene)
+        addEntry(k_sceneId, 4, firstPayload + texturePayload.size() + materialText.size() + a_encodedModel.size(),
+                 sceneText.size(), 2, 2);
+    append(bytes, 0, 4);
+    append(bytes, 1, 4);
+    if (a_hasScene)
+    {
+        append(bytes, 1, 4);
+        append(bytes, 2, 4);
+    }
+    bytes.insert(bytes.end(), texturePayload.begin(), texturePayload.end());
+    append(bytes, materialText);
+    bytes.insert(bytes.end(), a_encodedModel.begin(), a_encodedModel.end());
+    if (a_hasScene)
+        append(bytes, sceneText);
+
+    auto path = a_fixture.root.join("Relocated/NewName.cuepak");
+    auto &files = *a_fixture.files;
+    CHECK(path.has_value() && files.write_all(*path.try_value(), bytes, true).has_value());
+    auto pack = cue::AssetPack::open(files, *path.try_value());
+    auto modelId = cue::AssetId::parse(k_modelId, cue::AssetKind::Model);
+    auto wrongId = cue::AssetId::parse(k_modelId, cue::AssetKind::Texture);
+    auto absentId = cue::AssetId::parse(k_otherId, cue::AssetKind::Texture);
+    auto cubeId = cue::AssetId::parse(cue::k_cubeMeshId, cue::AssetKind::Model);
+    auto sceneId = cue::AssetId::parse(k_sceneId, cue::AssetKind::Scene);
+    auto wrongSceneId = cue::AssetId::parse(k_modelId, cue::AssetKind::Scene);
+    CHECK(pack.has_value() && modelId.has_value() && wrongId.has_value() && absentId.has_value() && cubeId.has_value() &&
+          sceneId.has_value() && wrongSceneId.has_value());
+    CHECK(!pack.try_value()->uses_cooked_shaders());
+    CHECK(!cue::AssetId::parse(cue::k_cubeMeshId, cue::AssetKind::Texture).has_value());
+    auto model = pack.try_value()->lookup(*modelId.try_value());
+    auto wrong = pack.try_value()->lookup(*wrongId.try_value());
+    auto absent = pack.try_value()->lookup(*absentId.try_value());
+    auto cube = pack.try_value()->lookup(*cubeId.try_value());
+    CHECK(!wrong.has_value() && wrong.try_error()->operation.starts_with("AssetPack.type_mismatch:"));
+    CHECK(!absent.has_value() && absent.try_error()->operation.starts_with("AssetPack.missing_asset:"));
+    CHECK(cube.has_value() && (*cube.try_value())->id.is_builtin() && (*cube.try_value())->size == 0);
+    CHECK(model.has_value() && (*model.try_value())->formatVersion == 1 && (*model.try_value())->dependencies.size() == 1);
+    auto resolvedMaterial = pack.try_value()->lookup((*model.try_value())->dependencies.front());
+    CHECK(resolvedMaterial.has_value() && (*resolvedMaterial.try_value())->id.text() == k_materialId &&
+          (*resolvedMaterial.try_value())->dependencies.size() == 1);
+    auto resolvedTexture = pack.try_value()->lookup((*resolvedMaterial.try_value())->dependencies.front());
+    CHECK(resolvedTexture.has_value() && (*resolvedTexture.try_value())->id.text() == k_textureId &&
+          (*resolvedTexture.try_value())->offset == firstPayload && (*resolvedTexture.try_value())->size == 152);
+    auto wrongScene = pack.try_value()->read_scene(*wrongSceneId.try_value());
+    auto scene = pack.try_value()->read_scene(*sceneId.try_value());
+    CHECK(!wrongScene.has_value() && wrongScene.try_error()->operation.starts_with("AssetPack.type_mismatch:"));
+    if (a_hasScene)
+    {
+        const auto entry = pack.try_value()->lookup(*sceneId.try_value());
+        CHECK(entry.has_value() && (*entry.try_value())->dependencies.size() == 2);
+        CHECK((*entry.try_value())->dependencies[0].text() == k_materialId &&
+              (*entry.try_value())->dependencies[1].text() == k_modelId);
+        CHECK(scene.has_value() && std::ranges::equal(*scene.try_value(), std::as_bytes(std::span(sceneText))));
+    }
+    else
+    {
+        CHECK(!scene.has_value() && scene.try_error()->operation.starts_with("AssetPack.scene_missing:"));
+    }
+
+    auto allocator = cue::MemoryAllocator::create();
+    CHECK(allocator.has_value());
+    std::stop_source openStop;
+    auto async = cue::AssetPack::open_async(files, *path.try_value(), **allocator.try_value(), openStop.get_token());
+    CHECK(async.has_value() && async.try_value()->materials().size() == 1 && async.try_value()->models().size() == 1);
+    const auto asyncModel = async.try_value()->read_model(k_modelId);
+    CHECK(asyncModel.has_value() && asyncModel.try_value()->asset.materialAssetId == k_materialId &&
+          asyncModel.try_value()->mesh.positions()[1].x == 1.0f);
+    const auto asyncScene = async.try_value()->read_scene(*sceneId.try_value());
+    CHECK(asyncScene.has_value() == a_hasScene);
+    if (a_hasScene)
+        CHECK(std::ranges::equal(*asyncScene.try_value(), std::as_bytes(std::span(sceneText))));
+    const auto asyncTexture = async.try_value()->read_texture(k_textureId);
+    CHECK(!asyncTexture.has_value() && asyncTexture.try_error()->operation == "TextureDds.header");
+    CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
+
+    // 起動 Worker の停止後も Pack を維持し、後続の要求だけで取消と再読込を制御できる
+    static_cast<void>(openStop.request_stop());
+    const auto cancelled = async.try_value()->read_model(k_modelId);
+    CHECK(!cancelled.has_value() && cancelled.try_error()->operation == "AssetPack.cancelled");
+    std::stop_source requestStop;
+    static_cast<void>(requestStop.request_stop());
+    const auto cancelledRequest = async.try_value()->read_model(k_modelId, requestStop.get_token());
+    CHECK(!cancelledRequest.has_value() && cancelledRequest.try_error()->operation == "AssetPack.cancelled");
+    const auto retried = async.try_value()->read_model(k_modelId, {});
+    CHECK(retried.has_value() && retried.try_value()->asset.materialAssetId == k_materialId);
+    CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
+
+    // Pack の Open では索引だけを確認し、Material 本文の破損はその ID を読んだ時だけ検出する
+    auto lazy = cue::AssetPack::open_index_async(files, *path.try_value(), **allocator.try_value());
+    CHECK(lazy.has_value() && lazy.try_value()->materials().empty() && lazy.try_value()->models().empty());
+    const auto lazyMaterial = lazy.try_value()->read_material(k_materialId, {});
+    CHECK(lazyMaterial.has_value() && lazyMaterial.try_value()->baseColorTexture == k_textureId);
+    auto invalidPayload = bytes;
+    invalidPayload[firstPayload + texturePayload.size()] = std::byte{0};
+    const auto brokenPath = a_fixture.root.join("InvalidPayload.cuepak");
+    CHECK(brokenPath.has_value() && files.write_all(*brokenPath.try_value(), invalidPayload).has_value());
+    auto broken = cue::AssetPack::open_index_async(files, *brokenPath.try_value(), **allocator.try_value());
+    CHECK(broken.has_value() && broken.try_value()->read_model(k_modelId).has_value());
+    CHECK(!broken.try_value()->read_material(k_materialId, {}).has_value());
+    CHECK(broken.try_value()->read_scene(*sceneId.try_value(), {}).has_value() == a_hasScene);
+    CHECK(!cue::AssetPack::open(files, *brokenPath.try_value()).has_value());
+    CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
+
+    // 不正な索引では Asset や依存関係を部分的に公開しない
+    const auto reject = [&](std::string_view a_name, std::size_t a_offset, std::byte a_value,
+                            std::string_view a_error)
+    {
+        auto invalid = bytes;
+        invalid[a_offset] = a_value;
+        auto file = a_fixture.root.join(a_name);
+        if (!file.has_value() || !files.write_all(*file.try_value(), invalid).has_value())
+            return false;
+        auto result = cue::AssetPack::open(files, *file.try_value());
+        return !result.has_value() && result.try_error()->operation.starts_with(a_error);
+    };
+    CHECK(reject("UnknownVersion.cuepak", 16 + 56, std::byte{2}, "AssetPack.format_version:"));
+    CHECK(reject("BadRange.cuepak", 16 + 40, std::byte{0}, "AssetPack.entry"));
+    CHECK(reject("BadDependencyIndex.cuepak", entriesSize, static_cast<std::byte>(entryCount),
+                 "AssetPack.dependency_index"));
+    CHECK(reject("WrongDependency.cuepak", entriesSize + 4, std::byte{0}, "AssetPack.dependency_mismatch:"));
+    const auto wrongDependencyPath = a_fixture.root.join("WrongDependency.cuepak");
+    CHECK(wrongDependencyPath.has_value());
+    const auto wrongDependency =
+        cue::AssetPack::open_index_async(files, *wrongDependencyPath.try_value(), **allocator.try_value());
+    CHECK(wrongDependency.has_value());
+    const auto mismatchedModel = wrongDependency.try_value()->read_model(k_modelId);
+    CHECK(!mismatchedModel.has_value() &&
+          mismatchedModel.try_error()->operation.starts_with("AssetPack.dependency_mismatch:"));
+    CHECK(reject("MissingDependency.cuepak", 16, std::byte{'1'}, "AssetPack.missing_dependency:"));
+    if (a_hasScene)
+    {
+        CHECK(reject("SceneDependsOnTexture.cuepak", entriesSize + 8, std::byte{0}, "AssetPack.scene_dependency_type:"));
+        CHECK(reject("DuplicateSceneDependency.cuepak", entriesSize + 12, std::byte{1}, "AssetPack.dependency_index"));
+        CHECK(reject("SceneInLegacyVersion.cuepak", 7, std::byte{'2'}, "AssetPack.entry"));
+    }
+    auto duplicate = bytes;
+    std::ranges::copy(std::span{bytes}.subspan(16, 36), duplicate.begin() + 16 + 72);
+    auto duplicatePath = a_fixture.root.join("DuplicateId.cuepak");
+    CHECK(duplicatePath.has_value() && files.write_all(*duplicatePath.try_value(), duplicate).has_value());
+    CHECK(!cue::AssetPack::open(files, *duplicatePath.try_value()).has_value());
+    return 0;
+}
+
+/// @brief Renderer の検証を必要としない、外枠だけが有効な DXBC を Shader Fixture に使う
+std::vector<std::byte> shader_payload(std::string_view a_key)
+{
+    std::vector<std::byte> bytes;
+    append(bytes, a_key.size(), 4);
+    append(bytes, a_key);
+    append(bytes, "DXBC");
+    bytes.resize(bytes.size() + 16); // Container Hash
+    append(bytes, 1, 4);
+    append(bytes, 45, 4);
+    append(bytes, 1, 4);
+    append(bytes, 36, 4);
+    append(bytes, "DXIL");
+    append(bytes, 1, 4);
+    append(bytes, 0, 1);
+    return bytes;
+}
+
+/// @brief V4 の Shader を Key 順に読み、版・重複・破損を利用側に伝える
+int test_shader_pack()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    constexpr std::string_view vertexKey = "Hlsl/StaticMesh.hlsl|vs_main|vs_6_0|";
+    constexpr std::string_view pixelKey = "Hlsl/StaticMesh.hlsl|ps_main|ps_6_0|";
+    const auto vertex = shader_payload(vertexKey);
+    const auto pixel = shader_payload(pixelKey);
+    constexpr std::size_t firstOffset = 16 + 2 * 72;
+    const auto secondOffset = firstOffset + vertex.size();
+    std::vector<std::byte> bytes;
+    append(bytes, "CUEPACK4");
+    append(bytes, 2, 4);
+    append(bytes, 0, 4);
+    const auto addEntry = [&](std::string_view a_id, std::size_t a_offset, std::size_t a_size)
+    {
+        append(bytes, a_id);
+        append(bytes, 5, 4);
+        append(bytes, a_offset, 8);
+        append(bytes, a_size, 8);
+        append(bytes, 1, 4);
+        bytes.resize(bytes.size() + 12); // Shader の依存は空
+    };
+    addEntry(k_textureId, firstOffset, vertex.size());
+    addEntry(k_materialId, secondOffset, pixel.size());
+    bytes.insert(bytes.end(), vertex.begin(), vertex.end());
+    bytes.insert(bytes.end(), pixel.begin(), pixel.end());
+
+    const auto load = [&](std::string_view a_name, std::span<const std::byte> a_data)
+    {
+        const auto path = fixture.root.join(a_name);
+        if (!path.has_value())
+            return cue::Result<cue::AssetPack>::failure(*path.try_error());
+        auto written = files.write_all(*path.try_value(), a_data);
+        return written.has_value() ? cue::AssetPack::open(files, *path.try_value())
+                                   : cue::Result<cue::AssetPack>::failure(*written.try_error());
+    };
+    auto pack = load("Shaders.cuepak", bytes);
+    CHECK(pack.has_value() && pack.try_value()->uses_cooked_shaders());
+    const auto typed = cue::AssetId::parse(k_textureId, cue::AssetKind::Shader);
+    CHECK(typed.has_value() && pack.try_value()->lookup(*typed.try_value()).has_value());
+    const auto shaders = pack.try_value()->read_shaders();
+    CHECK(shaders.has_value() && shaders.try_value()->size() == 2);
+    CHECK((*shaders.try_value())[0].key == pixelKey && (*shaders.try_value())[1].key == vertexKey);
+    CHECK(std::ranges::equal((*shaders.try_value())[1].bytecode, std::span{vertex}.subspan(4 + vertexKey.size())));
+
+    auto allocator = cue::MemoryAllocator::create();
+    const auto shaderPath = fixture.root.join("Shaders.cuepak");
+    CHECK(allocator.has_value() && shaderPath.has_value());
+    const auto async = cue::AssetPack::open_index_async(files, *shaderPath.try_value(), **allocator.try_value());
+    CHECK(async.has_value() && async.try_value()->uses_cooked_shaders());
+    const auto asyncShaders = async.try_value()->read_shaders();
+    CHECK(asyncShaders.has_value() && asyncShaders.try_value()->size() == 2 &&
+          (*asyncShaders.try_value())[1].key == vertexKey &&
+          (*asyncShaders.try_value())[1].bytecode == (*shaders.try_value())[1].bytecode);
+    CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
+
+    auto invalid = bytes;
+    invalid[7] = std::byte{'3'};
+    CHECK(!load("ShaderInV3.cuepak", invalid).has_value());
+    invalid = bytes;
+    invalid[firstOffset + 4 + vertexKey.size() + 32] = std::byte{0xff};
+    auto corrupt = load("CorruptShader.cuepak", invalid);
+    CHECK(corrupt.has_value());
+    const auto rejected = corrupt.try_value()->read_shaders();
+    CHECK(!rejected.has_value() && rejected.try_error()->operation == "AssetPack.shader_bytecode:" + std::string(vertexKey));
+    invalid = bytes;
+    std::ranges::copy(std::as_bytes(std::span{vertexKey}), invalid.begin() + secondOffset + 4);
+    auto duplicate = load("DuplicateShader.cuepak", invalid);
+    CHECK(duplicate.has_value());
+    const auto duplicateShaders = duplicate.try_value()->read_shaders();
+    CHECK(!duplicateShaders.has_value() &&
+          duplicateShaders.try_error()->operation.starts_with("AssetPack.duplicate_shader_key:"));
+
+    // 欠損しても Cook 済み経路を示す。どの Shader が不足するかは利用側が照合する
+    std::vector<std::byte> empty;
+    append(empty, "CUEPACK4");
+    empty.resize(16);
+    auto missing = load("MissingShaders.cuepak", empty);
+    CHECK(missing.has_value() && missing.try_value()->uses_cooked_shaders());
+    const auto missingShaders = missing.try_value()->read_shaders();
+    CHECK(missingShaders.has_value() && missingShaders.try_value()->empty());
+    return 0;
 }
 
 /// @brief Model の参照と全 Geometry を Content と製品パックの両方から読み直す
@@ -125,14 +752,40 @@ int test_model_asset()
     CHECK(loaded.has_value() && loaded.try_value()->asset.materialAssetId == k_materialId &&
           loaded.try_value()->mesh.positions()[1].x == 1.0f &&
           std::ranges::equal(loaded.try_value()->mesh.indices16(), mesh.try_value()->indices16()));
-    return 0;
+    auto legacyId = cue::AssetId::parse(k_modelId, cue::AssetKind::Model);
+    CHECK(legacyId.has_value());
+    auto legacyEntry = opened.try_value()->lookup(*legacyId.try_value());
+    CHECK(legacyEntry.has_value() && (*legacyEntry.try_value())->dependencies.size() == 1 &&
+          (*legacyEntry.try_value())->dependencies.front().text() == k_materialId);
+    // 旧 Pack の索引に依存がなくても、要求した Model 本文から Material を解決できる
+    const auto allocator = cue::MemoryAllocator::create();
+    CHECK(allocator.has_value());
+    auto lazy = cue::AssetPack::open_index_async(files, *packPath.try_value(), **allocator.try_value());
+    CHECK(lazy.has_value());
+    const auto lazyEntry = lazy.try_value()->lookup(*legacyId.try_value());
+    CHECK(lazyEntry.has_value() && (*lazyEntry.try_value())->dependencies.empty());
+    const auto lazyModel = lazy.try_value()->read_model(k_modelId, {});
+    CHECK(lazyModel.has_value() && lazyModel.try_value()->asset.materialAssetId == k_materialId);
+    const auto lazyMaterial = lazy.try_value()->read_material(k_materialId, {});
+    CHECK(lazyMaterial.has_value() && lazyMaterial.try_value()->assetId == k_materialId);
+    if (auto tested = test_indexed_pack(fixture, *encoded.try_value(), false); tested != 0)
+        return tested;
+    return test_indexed_pack(fixture, *encoded.try_value(), true);
 }
 } // namespace
 
 /// @brief 再 Import、移動・改名、重複・欠落・型不一致を実 FileSystem と同じ手順で確認する
 int main()
 {
+    if (const int result = test_async_read_failures(); result != 0)
+        return result;
+    if (const int result = test_scene_buffers(); result != 0)
+        return result;
+    if (const int result = test_texture_buffers(); result != 0)
+        return result;
     if (const int result = test_model_asset(); result != 0)
+        return result;
+    if (const int result = test_shader_pack(); result != 0)
         return result;
 
     cue::tests::TemporaryFiles fixture;
@@ -150,10 +803,22 @@ int main()
     auto sidecar = root.join("Textures/UV.png.cuemeta");
     CHECK(source.has_value() && sidecar.has_value());
     auto imported = cue::import_texture(files, root, *source.try_value(), k_textureId);
-    CHECK(imported.has_value() && imported.try_value()->assetId == k_textureId);
+    CHECK(imported.has_value() && imported.try_value()->assetId == k_textureId &&
+          !imported.try_value()->isPackageRequested);
     auto repeated = cue::import_texture(files, root, *source.try_value(), k_otherId, cue::TextureColorSpace::Linear);
     CHECK(repeated.has_value() && repeated.try_value()->assetId == k_textureId &&
           repeated.try_value()->colorSpace == cue::TextureColorSpace::Srgb);
+    const auto metadata = "version=1\nassetId=" + std::string(k_textureId) +
+                          "\ntype=Texture\ncolorSpace=sRGB\nincludeInPackage=";
+    CHECK(write(files, root, "Textures/UV.png.cuemeta", metadata + "yes\n"));
+    const auto invalidPackageFlag = cue::AssetCatalog::load(files, root);
+    CHECK(!invalidPackageFlag.has_value() && invalidPackageFlag.try_error()->operation == "AssetCatalog.texture_fields");
+    CHECK(write(files, root, "Textures/UV.png.cuemeta", metadata + "false\n"));
+    const auto excluded = cue::AssetCatalog::load(files, root);
+    CHECK(excluded.has_value() && !excluded.try_value()->textures().front().isPackageRequested);
+    CHECK(write(files, root, "Textures/UV.png.cuemeta", metadata + "true\n"));
+    auto reread = cue::import_texture(files, root, *source.try_value(), k_otherId);
+    CHECK(reread.has_value() && reread.try_value()->assetId == k_textureId && reread.try_value()->isPackageRequested);
     CHECK(write(files, root, "Materials/Test.cuemat", material(k_textureId)));
 
     auto loaded = cue::AssetCatalog::load(files, root);
@@ -174,7 +839,10 @@ int main()
     auto moved = cue::AssetCatalog::load(files, root);
     CHECK(moved.has_value());
     auto texture = moved.try_value()->texture(k_textureId);
-    CHECK(texture.has_value() && (*texture.try_value())->source.utf8() == newSource.try_value()->utf8());
+    CHECK(texture.has_value() && (*texture.try_value())->source.utf8() == newSource.try_value()->utf8() &&
+          (*texture.try_value())->isPackageRequested);
+    auto typedTexture = cue::AssetId::parse(k_textureId, cue::AssetKind::Texture);
+    CHECK(typedTexture.has_value() && moved.try_value()->lookup(*typedTexture.try_value()).has_value());
 
     CHECK(write(files, root, "Materials/Test.cuemat", material(k_otherId)));
     auto missingReference = cue::AssetCatalog::load(files, root);

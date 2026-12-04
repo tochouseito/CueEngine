@@ -11,10 +11,13 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
+#include <Assets/AssetId.h>
 #include <Assets/BuiltinMesh.h>
+#include <Assets/ResourceManager.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12FrameGraphContext.h>
 #include <DX12/DX12GpuResource.h>
@@ -108,6 +111,13 @@ bool is_same_geometry(const MeshData &a_left, const MeshData &a_right)
             std::ranges::equal(a_left.indices32(), a_right.indices32()));
 }
 
+/// @brief MeshPass が使用する全頂点 Stream と Index が揃っているか確認する
+[[nodiscard]] bool has_geometry(const MeshData &a_mesh) noexcept
+{
+    return !a_mesh.positions().empty() && !a_mesh.normals().empty() && !a_mesh.uv0().empty() &&
+           a_mesh.index_count() != 0;
+}
+
 /// @brief 全 Project Mesh を検証し、Copy Fence 完了済みの次世代を部分公開せずに作る
 Result<std::shared_ptr<const sceneMeshSet>>
 prepare_meshes(IMeshPool &a_pool, const sceneMeshSet &a_current, std::span<const SceneMeshDesc> a_meshes)
@@ -119,8 +129,7 @@ prepare_meshes(IMeshPool &a_pool, const sceneMeshSet &a_current, std::span<const
         for (const auto &asset : a_meshes)
         {
             // 組み込み Cube は Project Mesh と独立して保持する。描画は全頂点 Stream を必要とする
-            if (!is_valid_uuid_text(asset.assetId) || !asset.mesh || asset.mesh->positions().empty() ||
-                asset.mesh->normals().empty() || asset.mesh->uv0().empty() || asset.mesh->index_count() == 0 ||
+            if (!is_valid_uuid_text(asset.assetId) || !asset.mesh || !has_geometry(*asset.mesh) ||
                 !next->try_emplace(asset.assetId).second)
                 return MeshSetResult::failure(
                     {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_definition:" + asset.assetId});
@@ -154,6 +163,11 @@ prepare_meshes(IMeshPool &a_pool, const sceneMeshSet &a_current, std::span<const
 
 struct SceneRendererState final
 {
+    /// @brief Renderer の生成時に Texture の現行世代の常駐予算を固定する
+    explicit SceneRendererState(std::uint64_t a_textureBudgetBytes) : texturePool(a_textureBudgetBytes)
+    {
+    }
+
     /// @brief 公開時点の Mesh と Material の世代を Scene の値と一緒に固定する
     struct PublishedFrame final
     {
@@ -169,6 +183,9 @@ struct SceneRendererState final
     MeshHandle cube;
     std::shared_ptr<const sceneMeshSet> meshAssets;
     std::shared_ptr<const dx12::SceneMaterialSet> materials;
+    dx12::DX12TexturePool texturePool;
+    std::optional<dx12::SceneMaterialUpdate> materialUpdate;
+    dx12::SceneAssetTransferCounts assetTransfers;
     std::map<std::uint64_t, PublishedFrame> pending;
     std::optional<PublishedFrame> active;
     std::optional<std::uint64_t> lastPublished;
@@ -746,10 +763,10 @@ class MeshPass final : public FrameGraphPass
             {
                 // Copy の完了後に公開した不変資源を Frame が保持し、COMMON は読取時に昇格する
                 const auto &materials = *frame.materials;
-                ID3D12DescriptorHeap *heaps[] = {materials.heap.Get()};
+                ID3D12DescriptorHeap *heaps[] = {materials.textures->heap.Get()};
                 a_list.SetDescriptorHeaps(1, heaps);
                 a_list.SetGraphicsRootShaderResourceView(4, materials.records->resource()->GetGPUVirtualAddress());
-                a_list.SetGraphicsRootDescriptorTable(5, materials.heap->GetGPUDescriptorHandleForHeapStart());
+                a_list.SetGraphicsRootDescriptorTable(5, materials.textures->heap->GetGPUDescriptorHandleForHeapStart());
                 a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 for (std::size_t index = 0; index < frame.pages.size(); ++index)
                 {
@@ -819,6 +836,59 @@ class SceneRenderer final : public ISceneRenderer
     {
         return replace_assets(a_meshes, a_materials);
     }
+    /// @brief 旧世代を描画に残し、新しい Texture と Material を Copy Queue へ提出する
+    Result<void> begin_material_update(std::span<const SceneMaterialDesc> a_materials) override
+    {
+        using R = Result<void>;
+        std::shared_ptr<const dx12::SceneMaterialSet> current;
+        {
+            const std::lock_guard lock(m_state->mutex);
+            if (m_state->isStopped || m_state->materialUpdate)
+                return R::failure({ErrorCategory::InvalidState, "SceneRenderer.begin_material_update"});
+            current = m_state->materials;
+        }
+
+        // Owner Thread が一件ずつ提出し、Render Thread の旧世代の借用とは交差できる
+        dx12::SceneAssetTransferCounts transfers;
+        auto submitted = dx12::submit_scene_materials(*m_state->backend, m_state->texturePool, current, a_materials,
+                                                      transfers, false);
+        const std::lock_guard lock(m_state->mutex);
+        m_state->assetTransfers.textures += transfers.textures;
+        m_state->assetTransfers.materialBuffers += transfers.materialBuffers;
+        if (!submitted.has_value())
+            return R::failure(std::move(*submitted.try_error()));
+        m_state->materialUpdate.emplace(submitted.take_value());
+        return R::success();
+    }
+    /// @brief 正常完了した Copy の世代だけを次の publish_frame に引き渡す
+    Result<bool> poll_material_update() override
+    {
+        using R = Result<bool>;
+        const std::lock_guard lock(m_state->mutex);
+        if (m_state->isStopped)
+            return R::failure({ErrorCategory::InvalidState, "SceneRenderer.poll_material_update"});
+        if (!m_state->materialUpdate)
+            return R::success(true);
+        auto &update = *m_state->materialUpdate;
+        if (update.completion)
+        {
+            auto status = update.completion->completion_status();
+            if (!status.has_value() || !*status.try_value())
+                return status;
+        }
+        // 古い Heap と Texture は、すでに公開・記録した Frame 側の所有参照が維持する
+        update.release_staging();
+        m_state->texturePool.publish(update.materials->textures);
+        m_state->materials = std::move(update.materials);
+        m_state->materialUpdate.reset();
+        return R::success(true);
+    }
+    /// @brief 検証用に、Copy Queue へ提出済みの転送回数を返す
+    [[nodiscard]] dx12::SceneAssetTransferCounts asset_transfer_counts() const
+    {
+        const std::lock_guard lock(m_state->mutex);
+        return m_state->assetTransfers;
+    }
     /// @brief 非消費 Frame の容量と値を検証して公開する
     Result<void> publish_frame(std::uint64_t a_frame, SceneRenderSnapshot a_snapshot) override
     {
@@ -833,7 +903,9 @@ class SceneRenderer final : public ISceneRenderer
             {
                 if (!math::is_finite(object.world))
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.object"});
-                if (object.meshId != k_cubeMeshId && !m_state->meshAssets->contains(object.meshId))
+                const bool hasMesh = object.meshId == k_cubeMeshId ? m_state->cube.is_valid()
+                                                                  : m_state->meshAssets->contains(object.meshId);
+                if (!hasMesh)
                     return Result<void>::failure(
                         {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_id:" + object.meshId});
                 if (object.materialId && !m_state->materials->ids.contains(*object.materialId))
@@ -921,6 +993,18 @@ class SceneRenderer final : public ISceneRenderer
             return Result<void>::success();
         if (m_state->isRendering)
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.shutdown_rendering"});
+        std::optional<Error> failure;
+        if (m_state->materialUpdate)
+        {
+            auto &update = *m_state->materialUpdate;
+            auto waited = update.completion ? update.completion->wait() : Result<void>::success();
+            if (waited.has_value())
+                update.release_staging();
+            else
+                failure.emplace(std::move(*waited.try_error()));
+            // 正常完了を証明できない Copy は Command Pool の停止まで所有権を維持する
+            m_state->materialUpdate.reset();
+        }
         if (m_state->cube.is_valid())
         {
             auto retired = m_state->meshes->retire(m_state->cube);
@@ -932,7 +1016,10 @@ class SceneRenderer final : public ISceneRenderer
         m_state->pending.clear();
         m_state->meshAssets.reset();
         m_state->materials.reset();
+        m_state->texturePool.publish(nullptr);
         auto collected = m_state->meshes->collect();
+        if (failure)
+            return Result<void>::failure(std::move(*failure));
         return collected.has_value() ? Result<void>::success() : Result<void>::failure(*collected.try_error());
     }
 
@@ -945,7 +1032,7 @@ class SceneRenderer final : public ISceneRenderer
         std::shared_ptr<const dx12::SceneMaterialSet> materials;
         {
             const std::lock_guard lock(m_state->mutex);
-            if (m_state->isStopped)
+            if (m_state->isStopped || m_state->materialUpdate)
                 return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.set_assets"});
             meshes = m_state->meshAssets;
             materials = m_state->materials;
@@ -959,7 +1046,14 @@ class SceneRenderer final : public ISceneRenderer
         }
         if (a_materials && (!a_materials->empty() || !materials || !materials->ids.empty()))
         {
-            auto created = dx12::create_scene_materials(*m_state->backend, *a_materials);
+            dx12::SceneAssetTransferCounts transfers;
+            auto created = dx12::create_scene_materials(*m_state->backend, m_state->texturePool, materials,
+                                                        *a_materials, transfers);
+            {
+                const std::lock_guard lock(m_state->mutex);
+                m_state->assetTransfers.textures += transfers.textures;
+                m_state->assetTransfers.materialBuffers += transfers.materialBuffers;
+            }
             if (!created.has_value())
                 return Result<void>::failure(*created.try_error());
             materials = created.take_value();
@@ -967,6 +1061,9 @@ class SceneRenderer final : public ISceneRenderer
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped)
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.set_assets"});
+        // Copy Fence 完了済みの資源だけを、以後公開する Frame と Texture Pool へまとめて反映する
+        if (a_materials)
+            m_state->texturePool.publish(materials->textures);
         m_state->meshAssets = std::move(meshes);
         m_state->materials = std::move(materials);
         return Result<void>::success();
@@ -974,9 +1071,12 @@ class SceneRenderer final : public ISceneRenderer
 
     std::shared_ptr<SceneRendererState> m_state;
 };
-} // namespace
 
-Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend)
+/// @brief Cube の取得元に応じて初期登録を行い、共通の GPU 初期化・回収順を保つ
+[[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_renderer(IBackend &a_backend,
+                                                                    const MeshData *a_builtinCube,
+                                                                     bool a_useDefaultCube,
+                                                                     std::uint64_t a_textureBudgetBytes)
 {
     using RendererResult = Result<std::unique_ptr<ISceneRenderer>>;
     auto *native = dynamic_cast<dx12::DX12Backend *>(&a_backend);
@@ -985,23 +1085,43 @@ Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backen
         return RendererResult::failure({ErrorCategory::InvalidArgument, "SceneRenderer.backend"});
     try
     {
-        auto state = std::make_shared<SceneRendererState>();
+        auto state = std::make_shared<SceneRendererState>(a_textureBudgetBytes);
         state->resources = native->get_resource_context();
         state->meshes = native->get_mesh_pool();
         state->backend = native;
         state->meshAssets = std::make_shared<const sceneMeshSet>();
         auto renderer = std::make_unique<SceneRenderer>(state);
-        // 失敗や例外でも Renderer の停止処理が登録済み資源を回収する
-        auto cube = create_cube_mesh();
-        if (!cube.has_value())
-            return RendererResult::failure(*cube.try_error());
-        auto uploaded = state->meshes->upload(*cube.try_value());
-        if (!uploaded.has_value())
-            return RendererResult::failure(*uploaded.try_error());
-        state->cube = uploaded.take_value();
-        auto ready = state->meshes->wait_ready(state->cube);
-        if (!ready.has_value())
-            return RendererResult::failure(*ready.try_error());
+        std::shared_ptr<const MeshData> defaultCube;
+        const MeshData *cubeMesh = a_builtinCube;
+        if (a_useDefaultCube)
+        {
+            // 編集・Play は Project の選択前にも組み込み ID を共通 Model Loader で解決する
+            auto assets = ResourceManager::create_builtin();
+            if (!assets.has_value())
+                return RendererResult::failure(*assets.try_error());
+            const auto cubeId = AssetId::parse(k_cubeMeshId, AssetKind::Model);
+            if (!cubeId.has_value())
+                return RendererResult::failure(*cubeId.try_error());
+            const auto cube = (*assets.try_value())->load_model(*cubeId.try_value());
+            if (!cube.has_value())
+                return RendererResult::failure(*cube.try_error());
+            defaultCube = (*cube.try_value())->mesh;
+            cubeMesh = defaultCube.get();
+        }
+        if (cubeMesh)
+        {
+            if (!has_geometry(*cubeMesh))
+                return RendererResult::failure(
+                    {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_definition:" + std::string(k_cubeMeshId)});
+            // 登録後に待機や初期化が失敗した場合も、Renderer の停止処理が GPU 資源を回収する
+            auto uploaded = state->meshes->upload(*cubeMesh);
+            if (!uploaded.has_value())
+                return RendererResult::failure(*uploaded.try_error());
+            state->cube = uploaded.take_value();
+            auto ready = state->meshes->wait_ready(state->cube);
+            if (!ready.has_value())
+                return RendererResult::failure(*ready.try_error());
+        }
         auto material = renderer->set_materials({});
         if (!material.has_value())
             return RendererResult::failure(*material.try_error());
@@ -1012,4 +1132,30 @@ Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backen
         return RendererResult::failure({ErrorCategory::PlatformFailure, "SceneRenderer.create_allocation"});
     }
 }
+} // namespace
+
+Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend)
+{
+    return create_renderer(a_backend, nullptr, true, k_textureDataByteLimit);
+}
+
+Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend, const MeshData *a_builtinCube)
+{
+    return create_renderer(a_backend, a_builtinCube, false, k_textureDataByteLimit);
+}
+
+Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend, const MeshData *a_builtinCube,
+                                                              std::uint64_t a_textureBudgetBytes)
+{
+    return create_renderer(a_backend, a_builtinCube, false, a_textureBudgetBytes);
+}
 } // namespace cue
+
+namespace cue::dx12
+{
+SceneAssetTransferCounts scene_asset_transfer_counts(const ISceneRenderer &a_renderer)
+{
+    const auto *native = dynamic_cast<const SceneRenderer *>(&a_renderer);
+    return native ? native->asset_transfer_counts() : SceneAssetTransferCounts{};
+}
+} // namespace cue::dx12

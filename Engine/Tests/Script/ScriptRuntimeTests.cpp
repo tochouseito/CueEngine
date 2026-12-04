@@ -1,13 +1,20 @@
 #include <ScriptRuntime/ScriptSystem.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -20,9 +27,15 @@
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
+#include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 #include <Script/Module.h>
 #include <Script/ScriptEvent.h>
+
+#if defined(_WIN32)
+#include <Assets/ResourceManager.h>
+#include <Platform/Windows/WindowsPlatform.h>
+#endif
 
 namespace
 {
@@ -49,7 +62,7 @@ struct Counters final
     unsigned stopped = 0;
     unsigned setters = 0;
     unsigned stoppedDeadEntity = 0;
-    bool shouldFailStart = false;
+    unsigned failAtStart = 0;
     bool shouldThrowUpdate = false;
     bool shouldReport = false;
 };
@@ -58,6 +71,10 @@ struct Counters final
 Counters g_counters;
 std::unique_ptr<cue::ScriptModule> g_module;
 std::optional<std::uint32_t> g_configurationOverride;
+std::uint32_t g_legacyAbi = 0;
+std::uint32_t g_lastAbiRequest = 0;
+unsigned g_abiRequests = 0;
+bool g_checkedLegacyPrefix = false;
 
 class Move final : public cue::Behaviour
 {
@@ -85,10 +102,15 @@ class Move final : public cue::Behaviour
     void start() override
     {
         ++g_counters.started;
-        if (delta_time_seconds() != 0.0f)
-            throw cue::Error{cue::ErrorCategory::InvalidState, "Move.start.delta_time"};
-        if (g_counters.shouldFailStart)
+        if (m_hasStarted || delta_time_seconds() != 0.0f || update_tick() != 0)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Move.start.context"};
+        }
+        m_hasStarted = true;
+        if (g_counters.started == g_counters.failAtStart)
+        {
             throw cue::Error{cue::ErrorCategory::PlatformFailure, "Move.partial_start"};
+        }
         auto object = self();
         if (const auto *error = object.try_error())
             throw *error;
@@ -105,6 +127,11 @@ class Move final : public cue::Behaviour
     /// @brief ABI 経由の Transform 変更と終端例外を検証する
     void update() override
     {
+        if (!m_hasStarted || update_tick() <= m_lastTick)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Move.update.order"};
+        }
+        m_lastTick = update_tick();
         ++g_counters.updated;
         if (g_counters.shouldThrowUpdate)
             throw std::runtime_error("Move.update fixture exception");
@@ -129,16 +156,71 @@ class Move final : public cue::Behaviour
 
   private:
     double m_speed = 0;
+    std::uint64_t m_lastTick = 0;
+    bool m_hasStarted = false;
 };
+
+/// @brief 旧 Module と同様に、報告された Engine API の版と Table の大きさを厳密に照合する
+CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
+                                             CueScriptEntity) noexcept
+{
+    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_2
+                              ? offsetof(CueScriptEngineApi, change_transform)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_3
+                              ? offsetof(CueScriptEngineApi, request_asset)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_4
+                              ? offsetof(CueScriptEngineApi, set_base_color_texture)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_7
+                              ? offsetof(CueScriptEngineApi, read_input)
+                              : offsetof(CueScriptEngineApi, prefetch_asset);
+    g_checkedLegacyPrefix = a_api && a_api->abiVersion == g_legacyAbi && a_api->structSize == expected;
+    CueScriptStatus result{};
+    result.code = g_checkedLegacyPrefix ? 0u : 1u;
+    return result;
+}
+
+/// @brief 旧 DLL と同じく ABI 6 で追加した Access 領域へ書き込まない
+CueScriptStatus CUE_SCRIPT_CALL legacy_property_info(void *, std::uint32_t a_type, std::uint32_t a_index,
+                                                    CueScriptPropertyInfo *a_output) noexcept
+{
+    CueScriptModuleApi native{};
+    (void)g_module->get_api(CUE_SCRIPT_ABI_VERSION, native);
+    CueScriptPropertyInfo property{};
+    const auto status = native.property_info(native.context, a_type, a_index, &property);
+    if (status.code == 0)
+    {
+        a_output->propertyId = property.propertyId;
+        a_output->displayName = property.displayName;
+        a_output->defaultValue = property.defaultValue;
+    }
+    return status;
+}
 
 /// @brief SDK の登録を公開する C 互換入口。Fixture 所有者は Runtime より長く生存する
 CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleApi *a_api) noexcept
 {
+    g_lastAbiRequest = a_version;
+    ++g_abiRequests;
     if (!g_module || !a_api)
     {
         CueScriptStatus error{};
         error.code = 1;
         return error;
+    }
+    if (g_legacyAbi != 0)
+    {
+        if (a_version != g_legacyAbi)
+            return g_module->get_api(0, *a_api);
+        const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
+        a_api->abiVersion = a_version;
+        if (a_version < CUE_SCRIPT_ABI_VERSION_6)
+        {
+            a_api->property_info = legacy_property_info;
+        }
+        a_api->start = legacy_start;
+        a_api->stop = [](void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity) -> CueScriptStatus
+        { return {}; };
+        return status;
     }
     const auto status = g_module->get_api(a_version, *a_api);
     if (status.code == 0 && g_configurationOverride)
@@ -151,6 +233,10 @@ bool reset_module()
 {
     g_module.reset();
     g_configurationOverride.reset();
+    g_legacyAbi = 0;
+    g_lastAbiRequest = 0;
+    g_abiRequests = 0;
+    g_checkedLegacyPrefix = false;
     g_counters = {};
     cue::ScriptTypeDescriptor type{
         "test.move", "Move", 1, {{"speed", "Speed", cue::ScriptPropertyKind::Number, 2, false}}};
@@ -179,13 +265,14 @@ struct Fixture final
 };
 
 /// @brief Scene の保存値を実体化し、Script の開始直前まで準備する
-cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {})
+cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {},
+                            cue::ResourceManager *a_assets = nullptr)
 {
     using namespace cue;
     auto module = RuntimeGameModule::from_static(entry);
     if (!module.has_value())
         return Result<Fixture>::failure(*module.try_error());
-    auto system = ScriptSystem::create(module.take_value(), std::move(a_report));
+    auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets);
     auto created = World::create();
     if (!system.has_value() || !created.has_value())
         return Result<Fixture>::failure({ErrorCategory::Fatal, "Fixture.prepare"});
@@ -312,7 +399,8 @@ int test_multiple_and_instances()
     auto extraEntity = world.find_by_name(*extra.try_value(), "Cube");
     CUE_RUNTIME_SCRIPT_CHECK(extraEntity.has_value() && *extraEntity.try_value() != fixture.entity);
     CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value());
-    CUE_RUNTIME_SCRIPT_CHECK(g_counters.created == 4 && g_counters.started == 4 && g_counters.setters == 6);
+    CUE_RUNTIME_SCRIPT_CHECK(g_counters.created == 4 && g_counters.started == 4 && g_counters.setters == 6 &&
+                             g_counters.updated == 0);
     CUE_RUNTIME_SCRIPT_CHECK(world.update(1s).has_value() && g_counters.updated == 4 && g_counters.setters == 6);
     auto left = world.get_component<TransformComponent>(fixture.entity);
     auto right = world.get_component<TransformComponent>(*extraEntity.try_value());
@@ -331,6 +419,223 @@ int test_multiple_and_instances()
     CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value() && g_counters.stopped == 4 && g_counters.destroyed == 4);
     return 0;
 }
+
+#if defined(_WIN32)
+constexpr std::string_view k_runtimeTexture = "4ef37aaa-04aa-4b1d-b581-eb6a16fa363e";
+constexpr std::string_view k_leavingSceneTexture = "45fd3275-49ca-4fcb-a2ff-9e38ec516dbe";
+
+/// @brief 同じ型の Script が異なる Scene で使用した参照と状態を Owner Thread で観測する
+struct AssetSceneProbe final
+{
+    std::array<CueScriptAssetRequest, 2> tickets{};
+    std::array<cue::ScriptAssetStatus, 2> states{};
+    std::array<bool, 2> rejectedOther{};
+    std::array<std::size_t, 2> updates{};
+    std::size_t count = 0;
+    bool shouldBind = false;
+    bool didBind = false;
+    bool shouldClear = false;
+    bool shouldPrefetchBeforeLeaving = false;
+} g_assetScenes;
+
+class LoadSceneAsset final : public cue::Behaviour
+{
+  public:
+    /// @brief 同じ ID を自身の Scene の所有として要求する
+    void start() override
+    {
+        m_scene = g_assetScenes.count++;
+        auto request = m_scene == 0 ? prefetch_asset(k_runtimeTexture, cue::ScriptAssetKind::Texture)
+                                    : request_asset(k_runtimeTexture, cue::ScriptAssetKind::Texture);
+        if (!request.has_value())
+            throw *request.try_error();
+        g_assetScenes.tickets.at(m_scene) = request.take_value();
+    }
+    /// @brief 自分の Scene は状態を読めるが、他の Scene の参照は借用できないことを確認する
+    void update() override
+    {
+        const auto ticket = g_assetScenes.tickets.at(m_scene);
+        if (m_scene != 0 || !g_assetScenes.didBind)
+        {
+            auto current = asset_status(ticket);
+            if (!current.has_value())
+                throw *current.try_error();
+            g_assetScenes.states.at(m_scene) = current.take_value();
+        }
+        const auto otherTicket = g_assetScenes.tickets.at(1 - m_scene);
+        g_assetScenes.rejectedOther.at(m_scene) = !asset_status(otherTicket).has_value();
+        if (m_scene == 0 && g_assetScenes.shouldBind && !g_assetScenes.didBind)
+        {
+            if (set_base_color_texture(otherTicket).has_value())
+                throw cue::Error{cue::ErrorCategory::InvalidState, "Test.foreign_texture_ticket"};
+            auto bound = set_base_color_texture(ticket);
+            if (!bound.has_value())
+                throw *bound.try_error();
+            auto released = release_asset(ticket);
+            if (!released.has_value())
+                throw *released.try_error();
+            if (set_base_color_texture(ticket).has_value())
+                throw cue::Error{cue::ErrorCategory::InvalidState, "Test.stale_texture_ticket"};
+            g_assetScenes.didBind = true;
+        }
+        if (m_scene == 0 && g_assetScenes.shouldClear)
+        {
+            auto cleared = clear_base_color_texture();
+            if (!cleared.has_value())
+                throw *cleared.try_error();
+            g_assetScenes.shouldClear = false;
+        }
+        if (m_scene == 0 && g_assetScenes.shouldPrefetchBeforeLeaving)
+        {
+            auto started = prefetch_asset(k_leavingSceneTexture, cue::ScriptAssetKind::Texture);
+            if (!started.has_value())
+            {
+                throw *started.try_error();
+            }
+            g_assetScenes.shouldPrefetchBeforeLeaving = false;
+        }
+        ++g_assetScenes.updates.at(m_scene);
+    }
+
+  private:
+    std::size_t m_scene = 0;
+};
+
+/// @brief 実 World の別 Scene で重複要求を共有し、最後の Scene が消えるまで Asset を保持する
+int test_asset_scene_lifetime()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    using textureResult = Result<std::shared_ptr<const TextureResource>>;
+    g_assetScenes = {};
+    std::atomic<unsigned> loads{0};
+    std::atomic<bool> leavingStarted{false};
+    std::atomic<bool> leavingCancelled{false};
+    std::mutex observedMutex;
+    std::weak_ptr<const TextureResource> observed;
+    auto services = create_windows_thread_services();
+    CUE_RUNTIME_SCRIPT_CHECK(services.has_value());
+    auto manager = ResourceManager::create_async(
+        { [&](const AssetId &a_id, std::stop_token a_stop)
+          {
+              if (a_id.text() == k_leavingSceneTexture)
+              {
+                  leavingStarted = true;
+                  const auto deadline = std::chrono::steady_clock::now() + 3s;
+                  while (!a_stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+                  {
+                      std::this_thread::sleep_for(1ms);
+                  }
+                  leavingCancelled = a_stop.stop_requested();
+                  return textureResult::failure({ErrorCategory::InvalidState, "Test.scene_left"});
+              }
+              ++loads;
+              TextureData data{1, 1, TextureColorSpace::Srgb, {std::byte{255}, {}, {}, std::byte{255}}};
+              auto value = std::make_shared<const TextureResource>(TextureResource{std::move(data), a_id.text()});
+              const std::lock_guard lock(observedMutex);
+              observed = value;
+              return textureResult::success(std::move(value));
+          },
+          [](const AssetId &, std::stop_token)
+          { return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "Test.unexpected_material"}); },
+          [](const AssetId &, std::stop_token)
+          { return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "Test.unexpected_model"}); } },
+        *services.try_value()->threadFactory);
+    CUE_RUNTIME_SCRIPT_CHECK(manager.has_value());
+    auto module = ScriptModule::create({make_script_registration<LoadSceneAsset>({"test.asset", "Asset", 1, {}})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+
+    auto script = assignment();
+    script.typeId = "test.asset";
+    auto prepared = prepare({script}, {}, manager.try_value()->get());
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    CUE_RUNTIME_SCRIPT_CHECK(world.add_component<CameraComponent>(fixture.entity).has_value() &&
+                             world.add_component<MeshRendererComponent>(fixture.entity).has_value());
+    auto extra = world.create_scene_instance("8d94c2b1-9b6a-435c-ade7-c01f473c3951");
+    CUE_RUNTIME_SCRIPT_CHECK(extra.has_value() && *extra.try_value() != fixture.instance);
+    auto entity = world.create_entity(*extra.try_value(), k_objectId, "Another Cube");
+    CUE_RUNTIME_SCRIPT_CHECK(entity.has_value());
+    auto scripts = world.add_component<ScriptComponent>(*entity.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(scripts.has_value() && (*scripts.try_value())->set_scripts({script}).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && g_assetScenes.count == 2);
+
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    const auto allReady = []()
+    {
+        return std::ranges::all_of(g_assetScenes.states,
+                                   [](ScriptAssetStatus a_state) { return a_state == ScriptAssetStatus::Ready; });
+    };
+    while (!allReady() && std::chrono::steady_clock::now() < deadline)
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+        std::this_thread::sleep_for(1ms);
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(allReady() && loads.load() == 1);
+    CUE_RUNTIME_SCRIPT_CHECK(g_assetScenes.rejectedOther[0] && g_assetScenes.rejectedOther[1]);
+    CUE_RUNTIME_SCRIPT_CHECK(g_assetScenes.tickets[0].value != g_assetScenes.tickets[1].value);
+
+    // Texture の割当て後に Request を解放しても、描画 Snapshot は Component と独立して所有する
+    g_assetScenes.shouldBind = true;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_assetScenes.didBind);
+    auto extracted = extract_render_scene(world);
+    CUE_RUNTIME_SCRIPT_CHECK(extracted.has_value() && extracted.try_value()->objects.size() == 1);
+    std::optional<SceneRenderSnapshot> previous(extracted.take_value());
+    CUE_RUNTIME_SCRIPT_CHECK(previous->objects.front().textureOverride &&
+                             previous->objects.front().textureOverride->assetId == k_runtimeTexture);
+    g_assetScenes.shouldClear = true;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && !g_assetScenes.shouldClear);
+    const auto current = extract_render_scene(world);
+    CUE_RUNTIME_SCRIPT_CHECK(current.has_value() && current.try_value()->objects.size() == 1 &&
+                             !current.try_value()->objects.front().textureOverride);
+
+    // Scene A を破棄した境界で保留中の先読みを取り消し、Scene B の共有参照は保つ
+    g_assetScenes.shouldPrefetchBeforeLeaving = true;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    const auto prefetchDeadline = std::chrono::steady_clock::now() + 3s;
+    while (!leavingStarted && std::chrono::steady_clock::now() < prefetchDeadline)
+    {
+        std::this_thread::sleep_for(1ms);
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(leavingStarted);
+    const auto secondUpdates = g_assetScenes.updates[1];
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(fixture.instance).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    const auto cancelDeadline = std::chrono::steady_clock::now() + 3s;
+    while (!leavingCancelled && std::chrono::steady_clock::now() < cancelDeadline)
+    {
+        std::this_thread::sleep_for(1ms);
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(leavingCancelled);
+    {
+        const std::lock_guard lock(observedMutex);
+        CUE_RUNTIME_SCRIPT_CHECK(!observed.expired() && g_assetScenes.states[1] == ScriptAssetStatus::Ready &&
+                                 g_assetScenes.updates[1] == secondUpdates + 1);
+    }
+    // Scene B と既存 Snapshot の最後の参照がなくなった時点で CPU Texture を回収する
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(*extra.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    {
+        const std::lock_guard lock(observedMutex);
+        CUE_RUNTIME_SCRIPT_CHECK(!observed.expired());
+    }
+    previous.reset();
+    const auto released = [&]()
+    {
+        const std::lock_guard lock(observedMutex);
+        return observed.expired();
+    };
+    const auto releaseDeadline = std::chrono::steady_clock::now() + 3s;
+    while (!released() && std::chrono::steady_clock::now() < releaseDeadline)
+        std::this_thread::sleep_for(1ms);
+    CUE_RUNTIME_SCRIPT_CHECK(released() && loads.load() == 1);
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    CUE_RUNTIME_SCRIPT_CHECK((*manager.try_value())->shutdown().has_value());
+    return 0;
+}
+#endif
 
 /// @brief GameObject の診断が Native API を介さず Host の注入 Callback へ届くことを確認する
 int test_diagnostics()
@@ -380,16 +685,22 @@ int test_failures()
     }
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
-        auto prepared = prepare({assignment()});
+        // 先行 Instance は開始済み、後続 Instance は start の途中で失敗した状態から回収する
+        auto prepared = prepare({assignment(), assignment(k_secondScriptId)});
         CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
         auto fixture = prepared.take_value();
-        g_counters.shouldFailStart = true;
-        CUE_RUNTIME_SCRIPT_CHECK(!fixture.world->initialize().has_value() && g_counters.started == 1);
+        g_counters.failAtStart = 2;
+        const auto started = fixture.world->initialize();
+        CUE_RUNTIME_SCRIPT_CHECK(!started.has_value() && started.try_error()->operation == "Script:Move.partial_start" &&
+                                 g_counters.started == 2);
         CUE_RUNTIME_SCRIPT_CHECK(!fixture.world->update(1s).has_value() && g_counters.updated == 0);
         auto stopped = fixture.world->shutdown();
-        CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() && g_counters.stopped == 1 && g_counters.destroyed == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() && stopped.try_error()->operation == started.try_error()->operation &&
+                                 g_counters.stopped == 2 && g_counters.destroyed == 2);
         auto repeated = fixture.world->shutdown();
-        CUE_RUNTIME_SCRIPT_CHECK(!repeated.has_value() && g_counters.stopped == 1 && g_counters.destroyed == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(!repeated.has_value() &&
+                                 repeated.try_error()->operation == started.try_error()->operation &&
+                                 g_counters.stopped == 2 && g_counters.destroyed == 2);
     }
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
@@ -399,10 +710,12 @@ int test_failures()
         CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value());
         g_counters.shouldThrowUpdate = true;
         auto failed = fixture.world->update(1s);
-        CUE_RUNTIME_SCRIPT_CHECK(!failed.has_value() && failed.try_error()->category == ErrorCategory::Fatal);
+        CUE_RUNTIME_SCRIPT_CHECK(!failed.has_value() && failed.try_error()->category == ErrorCategory::Fatal &&
+                                 failed.try_error()->operation == "Script:Script.unhandled_exception");
         CUE_RUNTIME_SCRIPT_CHECK(!fixture.world->update(1s).has_value() && g_counters.updated == 1);
         auto stopped = fixture.world->shutdown();
-        CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() && g_counters.stopped == 1 && g_counters.destroyed == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() && stopped.try_error()->operation == failed.try_error()->operation &&
+                                 g_counters.stopped == 1 && g_counters.destroyed == 1);
     }
     return 0;
 }
@@ -474,7 +787,199 @@ int test_configurations()
     return 0;
 }
 
+/// @brief 正常な Module Table の一項目だけを変更し、Loader の拒否条件を個別に検証する
+template <auto a_member, auto a_invalid>
+CueScriptStatus CUE_SCRIPT_CALL invalid_module_table(std::uint32_t a_version, CueScriptModuleApi *a_api) noexcept
+{
+    const auto status = entry(a_version, a_api);
+    if (status.code == 0)
+    {
+        a_api->*a_member = a_invalid;
+    }
+    return status;
+}
+
+/// @brief ABI 6 の Access だけを不正値にし、残りは正常な Metadata を返す
+template <auto a_member>
+CueScriptStatus CUE_SCRIPT_CALL invalid_property_access(void *a_context, std::uint32_t a_type, std::uint32_t a_index,
+                                                        CueScriptPropertyInfo *a_output) noexcept
+{
+    CueScriptModuleApi api{};
+    const auto queried = g_module->get_api(CUE_SCRIPT_ABI_VERSION, api);
+    if (queried.code != 0)
+    {
+        return queried;
+    }
+    const auto status = api.property_info(a_context, a_type, a_index, a_output);
+    if (status.code == 0)
+    {
+        a_output->*a_member = 2;
+    }
+    return status;
+}
+
+/// @brief ABI の版・サイズ・必須関数に問題がある DLL は登録せずロード参照を手放す
+int test_invalid_module_tables()
+{
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    const CueScriptGetModuleFunction invalidEntries[]{
+        invalid_module_table<&CueScriptModuleApi::abiVersion, CUE_SCRIPT_ABI_VERSION + 1>,
+        invalid_module_table<&CueScriptModuleApi::structSize, sizeof(CueScriptModuleApi) - 1>,
+        invalid_module_table<&CueScriptModuleApi::structSize, sizeof(CueScriptModuleApi) + 1>,
+        invalid_module_table<&CueScriptModuleApi::pointerSize, sizeof(void *) == 8 ? 4u : 8u>,
+        invalid_module_table<&CueScriptModuleApi::context, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::start, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::update, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
+    int unloads = 0;
+    int attempted = 0;
+    for (const auto candidate : invalidEntries)
+    {
+        ++attempted;
+        const auto rejected = cue::RuntimeGameModule::from_dynamic(candidate, std::make_unique<TestModuleLibrary>(unloads));
+        CUE_RUNTIME_SCRIPT_CHECK(!rejected.has_value() && rejected.try_error()->operation == "GameModule.abi_mismatch" &&
+                                 unloads == attempted);
+    }
+    const CueScriptGetModuleFunction invalidAccessEntries[]{
+        invalid_module_table<&CueScriptModuleApi::property_info,
+                             invalid_property_access<&CueScriptPropertyInfo::isEditable>>,
+        invalid_module_table<&CueScriptModuleApi::property_info,
+                             invalid_property_access<&CueScriptPropertyInfo::isPersistent>>};
+    for (const auto candidate : invalidAccessEntries)
+    {
+        ++attempted;
+        const auto rejected = cue::RuntimeGameModule::from_dynamic(candidate, std::make_unique<TestModuleLibrary>(unloads));
+        CUE_RUNTIME_SCRIPT_CHECK(!rejected.has_value() && rejected.try_error()->operation == "GameModule.property_access" &&
+                                 unloads == attempted);
+    }
+    return 0;
+}
+
+/// @brief 版の拒否とは異なる初期化失敗を同じ Status code で返す
+CueScriptStatus CUE_SCRIPT_CALL failed_registration(std::uint32_t a_version, CueScriptModuleApi *) noexcept
+{
+    g_lastAbiRequest = a_version;
+    ++g_abiRequests;
+    CueScriptStatus failure{};
+    failure.code = 1;
+    std::ranges::copy("Fixture.registration_failed", failure.message);
+    return failure;
+}
+
+/// @brief 旧版への再試行を明示的な版の拒否と対応範囲に限る
+int test_abi_negotiation()
+{
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    const auto failed = cue::RuntimeGameModule::from_static(failed_registration);
+    CUE_RUNTIME_SCRIPT_CHECK(!failed.has_value() &&
+                             failed.try_error()->operation == "GameModule:Fixture.registration_failed" &&
+                             g_abiRequests == 1 && g_lastAbiRequest == CUE_SCRIPT_ABI_VERSION);
+
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    g_legacyAbi = 1;
+    const auto unsupported = cue::RuntimeGameModule::from_static(entry);
+    CUE_RUNTIME_SCRIPT_CHECK(!unsupported.has_value() &&
+                             unsupported.try_error()->operation == "GameModule:ScriptModule.abi_version" &&
+                             g_abiRequests == CUE_SCRIPT_ABI_VERSION - CUE_SCRIPT_ABI_VERSION_2 + 1 &&
+                             g_lastAbiRequest == CUE_SCRIPT_ABI_VERSION_2);
+    return 0;
+}
+
+/// @brief 版 7〜2 の Module の Metadata を従来どおり読み、対応する Engine API を渡す
+int test_legacy_api_prefix()
+{
+    for (const auto version :
+         {CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6, CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4,
+          CUE_SCRIPT_ABI_VERSION_3,
+          CUE_SCRIPT_ABI_VERSION_2})
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+        g_legacyAbi = version;
+        auto loaded = cue::RuntimeGameModule::from_static(entry);
+        CUE_RUNTIME_SCRIPT_CHECK(loaded.has_value() && (*loaded.try_value())->types()[0].properties[0].can_edit());
+        auto fixture = prepare({assignment()});
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.has_value());
+        auto &world = *fixture.try_value()->world;
+        CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && g_checkedLegacyPrefix);
+        CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    }
+    g_legacyAbi = 0;
+    return 0;
+}
+
+class ReadGameInput final : public cue::Behaviour
+{
+  public:
+    /// @brief 起動 Callback に最初の更新の入力を渡さないことを確認する
+    void start() override
+    {
+        const auto state = input();
+        if (!state.has_value() || state.try_value()->isCaptured)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Test.start_input"};
+        }
+    }
+
+    /// @brief 読み取りは入力を消費せず、同じ更新中の値が全 Script で共有される
+    void update() override
+    {
+        const auto first = input();
+        const auto second = input();
+        if (!first.has_value() || !second.has_value() || first.try_value()->keys != second.try_value()->keys)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Test.input_consumed"};
+        }
+        if (first.try_value()->is_down(cue::GameKey::D))
+        {
+            transform.position.x += 1.0f;
+        }
+        if (first.try_value()->was_pressed(cue::GameKey::Space) &&
+            first.try_value()->was_released(cue::GameKey::Space) &&
+            first.try_value()->was_pressed(cue::GameMouseButton::Left))
+        {
+            transform.position.y = static_cast<float>(first.try_value()->mouseDeltaX + first.try_value()->wheelY);
+        }
+    }
+};
+
+/// @brief 実 World の Script Callback に固定幅 ABI を通して入力値を渡す
+int test_input_callback()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    auto module = ScriptModule::create({make_script_registration<ReadGameInput>({"test.input", "Input", 1, {}})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.input";
+    script.properties.clear();
+    auto prepared = prepare({script});
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    GameInputState input;
+    input.set_captured(true);
+    input.set_key(GameKey::D, true);
+    input.set_key(GameKey::Space, true);
+    input.set_key(GameKey::Space, false);
+    input.set_button(GameMouseButton::Left, true);
+    input.add_motion(3, 0);
+    input.add_wheel(0, 120);
+    fixture.scripts->set_input_frame(input.take_frame());
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value() && fixture.world->update(1ms).has_value());
+    auto transform = fixture.world->get_component<TransformComponent>(fixture.entity);
+    CUE_RUNTIME_SCRIPT_CHECK(transform.has_value() && (*transform.try_value())->local().position.x == 1.0f &&
+                             (*transform.try_value())->local().position.y == 123.0f);
+    input.set_captured(false);
+    fixture.scripts->set_input_frame(input.take_frame());
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.world->update(1ms).has_value() &&
+                             (*transform.try_value())->local().position.x == 1.0f);
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.world->shutdown().has_value());
+    return 0;
+}
+
 unsigned g_received = 0;
+constexpr const char *k_otherPulseId = "720c8d4f-2060-406d-9562-621e2f52d3aa";
+constexpr std::string_view k_probeMeshId = "4ba0fe97-cc36-41f5-93d7-27073cb57b34";
 
 class PulseSource final : public cue::Behaviour
 {
@@ -560,6 +1065,13 @@ class PulseReceiver final : public cue::Behaviour
         }
         auto missing = find_script_by_name<PulseSource>("Missing");
         auto wrongType = find_script_by_name<PulseSource>("Receiver");
+        const auto ambiguous = find_script_by_name<PulseSource>("Cube");
+        const auto disabled = find_script_by_name<PulseSource>("Cube", k_otherPulseId);
+        if (ambiguous || !ambiguous.try_error() || ambiguous.try_error()->operation != "Script.lookup.ambiguous" ||
+            disabled || !disabled.try_error() || disabled.try_error()->operation != "Script.lookup.inactive_or_missing")
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.lookup_instance"};
+        }
         auto lookupFailure = missing.call(&PulseSource::configure, 2u, 4.0f);
         auto directFailure = missing.configure(2u, 4.0f);
         if (missing || wrongType || !missing.try_error() || !wrongType.try_error() || lookupFailure.has_value() ||
@@ -608,8 +1120,23 @@ class PulseReceiver final : public cue::Behaviour
             throw *source.try_error();
         }
         auto cube = find_by_name("Cube");
-        if (!cube.has_value() || !get_component<cue::ScriptCamera>().has_value() ||
-            !cube.try_value()->get_component<cue::ScriptMeshRenderer>().has_value())
+        if (!cube.has_value())
+        {
+            throw *cube.try_error();
+        }
+        // 対象 Script の失敗後も呼出元へ戻り、自己と別 Entity の値をそれぞれ読める
+        const auto selfPose = get_component<cue::math::floatTransform>();
+        const auto targetPose = cube.try_value()->get_component<cue::math::floatTransform>();
+        const auto camera = get_component<cue::ScriptCamera>();
+        const auto mesh = cube.try_value()->get_component<cue::ScriptMeshRenderer>();
+        const auto missingCamera = cube.try_value()->get_component<cue::ScriptCamera>();
+        const auto missingMesh = get_component<cue::ScriptMeshRenderer>();
+        if (!selfPose.has_value() || selfPose.try_value()->position.x != 0.0f || !targetPose.has_value() ||
+            targetPose.try_value()->position.x != 4.0f || !camera.has_value() ||
+            camera.try_value()->verticalFovRadians != 0.75f || camera.try_value()->nearClip != 0.25f ||
+            camera.try_value()->farClip != 500.0f || !mesh.has_value() || mesh.try_value()->assetId != k_probeMeshId ||
+            missingCamera.has_value() || missingCamera.try_error()->operation != "World.component_missing" ||
+            missingMesh.has_value() || missingMesh.try_error()->operation != "World.component_missing")
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.components"};
         }
@@ -634,7 +1161,7 @@ class PulseReceiver final : public cue::Behaviour
         auto value = cube.try_value()->with_script<PulseSource>([](const PulseSource &a_source)
         {
             return a_source.value;
-        });
+        }, k_firstScriptId);
         if (!value.has_value() || *value.try_value() != 2)
             throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.value"};
     }
@@ -656,22 +1183,33 @@ int test_script_communication()
     g_received = 0;
     auto source = assignment(k_firstScriptId);
     source.typeId = "test.pulse";
+    auto disabledSource = assignment(k_otherPulseId);
+    disabledSource.typeId = source.typeId;
+    disabledSource.isEnabled = false;
     auto receiver = assignment(k_secondScriptId);
     receiver.typeId = "test.receiver";
-    auto prepared = prepare({source});
+    auto prepared = prepare({source, disabledSource});
     CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
     auto fixture = prepared.take_value();
     auto &world = *fixture.world;
     auto other = world.create_entity(fixture.instance, "3d01a77a-3859-4fc8-bca7-9fb6f05320aa", "Receiver");
     CUE_RUNTIME_SCRIPT_CHECK(other.has_value());
-    CUE_RUNTIME_SCRIPT_CHECK(world.add_component<CameraComponent>(*other.try_value()).has_value());
-    CUE_RUNTIME_SCRIPT_CHECK(world.add_component<MeshRendererComponent>(fixture.entity).has_value());
+    auto camera = world.add_component<CameraComponent>(*other.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(camera.has_value() &&
+                             (*camera.try_value())->set_projection({0.75f, 0.25f, 500.0f}).has_value());
+    auto mesh = world.add_component<MeshRendererComponent>(fixture.entity);
+    CUE_RUNTIME_SCRIPT_CHECK(mesh.has_value() && (*mesh.try_value())->set_mesh_id(k_probeMeshId).has_value());
     auto receiverTransform = world.add_component<TransformComponent>(*other.try_value());
     auto scripts = world.add_component<ScriptComponent>(*other.try_value());
     CUE_RUNTIME_SCRIPT_CHECK(receiverTransform.has_value() && scripts.has_value());
     CUE_RUNTIME_SCRIPT_CHECK((*scripts.try_value())->set_scripts({receiver}).has_value());
     CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value());
-    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    const auto firstUpdate = world.update(1ms);
+    if (const auto *error = firstUpdate.try_error())
+    {
+        std::fprintf(stderr, "Script communication first update: %s\n", error->operation.c_str());
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(firstUpdate.has_value());
     const auto receivedBefore = g_received;
     CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_received == receivedBefore + 2);
     auto sourceTransform = world.get_component<TransformComponent>(fixture.entity);
@@ -828,8 +1366,13 @@ int test_transform_commands()
 /// @brief GPU / Editor を起動せず SDK・C ABI・World・Scene の接続契約を検証する
 int main()
 {
+#if defined(_WIN32)
+    if (const int assets = test_asset_scene_lifetime(); assets != 0)
+        return assets;
+#endif
     for (auto test :
          {test_lifecycle, test_multiple_and_instances, test_diagnostics, test_failures, test_configurations,
+          test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix, test_input_callback,
           test_script_communication, test_transform_commands})
     {
         const int result = test();

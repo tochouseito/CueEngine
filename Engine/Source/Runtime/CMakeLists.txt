@@ -11,6 +11,12 @@ target_include_directories(Cue.Runtime PUBLIC
 )
 
 target_link_libraries(Cue.Runtime PUBLIC Cue.Runtime.Frame Cue.ECS Cue.Math Cue.Assets)
+# World は既存の JobSystem を借用し、Job の実装を公開 Header に持たない
+target_link_libraries(Cue.Runtime PRIVATE Cue.Jobs Cue.Memory)
+
+# Transform の配置を World・SceneRuntime・利用側で同じ設定に揃える
+option(CUE_ENABLE_TRANSFORM_MICRO_ARRAY "Store TransformComponent in MicroArray pages" OFF)
+target_compile_definitions(Cue.Runtime PUBLIC "$<$<BOOL:${CUE_ENABLE_TRANSFORM_MICRO_ARRAY}>:CUE_ENABLE_TRANSFORM_MICRO_ARRAY>")
 
 target_compile_features(Cue.Runtime PUBLIC cxx_std_20)
 

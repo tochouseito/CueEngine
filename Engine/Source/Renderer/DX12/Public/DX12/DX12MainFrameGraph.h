@@ -62,10 +62,12 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     /// 参照先と SwapChain は shutdown より長く生存させる。途中失敗は部分生成物を回収する
     /// configure / displayPassFactory は初回の呼出 Thread で実行し、Resize 時はその呼出 Thread で再実行する
     /// a_profiler は Graph の停止まで借用する。未指定なら Graph 内で記録先を所有する
+    /// a_progress は初回 Build 中だけ借用し、Resize 時の設定へ保持しない
     [[nodiscard]] static Result<std::unique_ptr<DX12MainFrameGraph>> create(const DX12ResourceContext &a_resources,
                                                                             DX12SwapChain &a_swapChain,
                                                                             DX12MainFrameGraphConfig a_config = {},
-                                                                            Profiler *a_profiler = nullptr);
+                                                                            Profiler *a_profiler = nullptr,
+                                                                            const frameGraphBuildProgress &a_progress = {});
 
     /// @brief GPU 完了後に資源を解放する
     ~DX12MainFrameGraph() override;
@@ -125,7 +127,8 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     /// @brief 初回は CPU 系列を登録し、Resize では既存 Handle の履歴を共有して Graph を再生成する
     [[nodiscard]] static Result<std::unique_ptr<DX12MainFrameGraph>> create_internal(
         const DX12ResourceContext &a_resources, DX12SwapChain &a_swapChain, DX12MainFrameGraphConfig a_config,
-        Profiler *a_profiler, ProfileMetric a_recordTimings = {}, ProfileMetric a_frameWaitTimings = {});
+        Profiler *a_profiler, ProfileMetric a_recordTimings = {}, ProfileMetric a_frameWaitTimings = {},
+        const frameGraphBuildProgress &a_progress = {});
 
     /// @brief 全 Pass が Graphics の場合は単一 Queue に記録して提出する
     [[nodiscard]] Result<bool> execute_graphics(std::uint32_t a_frameIndex, ICommandPool &a_commandPool,

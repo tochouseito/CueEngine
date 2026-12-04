@@ -240,6 +240,11 @@ Result<ProjectCreation> create_project(IFileSystem &a_files, const Path &a_templ
 {
     try
     {
+        const auto scriptMode = project_script_mode_id(a_desc.scriptMode);
+        if (scriptMode.empty())
+        {
+            return Result<ProjectCreation>::failure({ErrorCategory::InvalidArgument, "ProjectCreate.scriptMode"});
+        }
         // 名前・保存先・Version を先に検証し、UUID Callback も File 作成より前に完了する
         if (!a_desc.directory.is_absolute() || !is_normal_directory_path(a_desc.directory) ||
             a_desc.directory.parent().utf8() == a_desc.directory.utf8() || !valid_names(a_desc) ||
@@ -315,7 +320,8 @@ Result<ProjectCreation> create_project(IFileSystem &a_files, const Path &a_templ
              "formatVersion=2\nprojectId=" + ids[0] + "\nname=" + a_desc.name +
                  "\napplicationName=" + a_desc.applicationName +
                  "\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Main.cuescene\ngameTarget=CueGame_" +
-                 a_desc.applicationName + "\nengineVersion=" + a_desc.engineVersion + "\n"});
+                 a_desc.applicationName + "\nengineVersion=" + a_desc.engineVersion +
+                 "\nscriptMode=" + std::string(scriptMode) + "\n"});
         // 同じ親の Staging を所有 Marker で予約し、固定の通常 File だけを CreateNew で作る
         auto staging = a_desc.directory.parent().join(".cue-create-" + ids[5]);
         auto projectFile = a_desc.directory.join(a_desc.applicationName + ".cueproj");

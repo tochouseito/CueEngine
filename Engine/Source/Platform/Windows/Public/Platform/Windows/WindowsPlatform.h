@@ -70,6 +70,14 @@ struct WindowsThreadServices final
 /// Hostが一意所有し、Workerを停止・joinしてから破棄する。生成失敗では部分生成物を公開しない
 [[nodiscard]] Result<WindowsThreadServices> create_windows_thread_services();
 
+/// @brief 専用 Worker の起動に使う Factory を生成する。時計と Frame 用の待機点を作らない
+/// Factory の所有者は start の完了まで維持し、生成された Thread は別に所有する
+[[nodiscard]] Result<std::unique_ptr<ThreadFactory>> create_windows_thread_factory();
+
+/// @brief 独立した作業 Queue のための待機点を生成する
+/// 全利用 Thread を join してから Owner が破棄する。失敗時は待機点を公開しない
+[[nodiscard]] Result<std::unique_ptr<Waiter>> create_windows_waiter();
+
 /// @brief Windows用WindowSystemを生成して呼出側へ一意所有権を渡す
 ///
 /// 返却したSystemとWindowは呼出Threadで操作・破棄し、Windowを先に破棄する

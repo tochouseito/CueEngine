@@ -1,28 +1,114 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <optional>
+#include <ranges>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <ECS/ECSManager.h>
+#include <Foundation/Result.h>
 #include <Foundation/ScopedFlag.h>
 #include <Runtime/WorldHandle.h>
 #include <Runtime/WorldSystem.h>
 
 namespace cue
 {
+/// @brief const 指定で読み取り借用できる Component 型
+template <typename T>
+concept WorldComponent = !std::is_volatile_v<T> && ecs::ComponentType<std::remove_const_t<T>>;
+
+class World;
+class JobSystem;
+class MemoryAllocator;
+namespace detail
+{
+class WorldQuerySystemBase;
+struct WorldQueryTimingAccess;
+}
+template <WorldComponent... T> class WorldQuerySystem;
+
+/// @brief World を借用せずに構造変更を記録する。1 バッファには同時に 1 Thread だけがアクセスする
+/// Worker 終了後に Owner Thread へ渡す。Handle は非所有、生成に使う文字列はバッファが所有する
+class WorldCommandBuffer final
+{
+  public:
+    /// @brief 空のコマンドバッファを作る
+    WorldCommandBuffer() = default;
+    /// @brief コマンドの所有権を移す。記録と移動は並行させない
+    WorldCommandBuffer(WorldCommandBuffer &&) noexcept = default;
+    /// @brief 旧コマンドを破棄して新しいコマンドの所有権を移す
+    WorldCommandBuffer &operator=(WorldCommandBuffer &&) noexcept = default;
+    WorldCommandBuffer(const WorldCommandBuffer &) = delete;
+    WorldCommandBuffer &operator=(const WorldCommandBuffer &) = delete;
+
+    /// @brief Entity と既定値の Component 群の生成を記録する。Handle は確定後に Object ID から取得する
+    template <ecs::ComponentType... T>
+    [[nodiscard]] Result<void> create_entity(SceneInstanceHandle a_instance, std::string_view a_objectId,
+                                             std::string_view a_name);
+    /// @brief Entity の破棄を記録する。Handle は確定までは非公開化しない
+    [[nodiscard]] Result<void> destroy_entity(EntityHandle a_entity);
+    /// @brief Component の追加を記録する。確定時に既定値で初期化する
+    template <ecs::ComponentType T> [[nodiscard]] Result<void> add_component(EntityHandle a_entity);
+    /// @brief Component の削除を記録する。Multi 型は対象 Entity の全要素を削除する
+    template <ecs::ComponentType T> [[nodiscard]] Result<void> remove_component(EntityHandle a_entity);
+
+  private:
+    friend class World;
+    using componentOperation = Result<void> (*)(World &, EntityHandle);
+    struct InitialComponent final
+    {
+        std::size_t (*type)();
+        componentOperation add;
+    };
+    struct CreateEntity final
+    {
+        SceneInstanceHandle instance;
+        std::string objectId;
+        std::string name;
+        std::vector<InitialComponent> components;
+    };
+    struct DestroyEntity final
+    {
+        EntityHandle entity;
+    };
+    struct DestroyInstance final
+    {
+        SceneInstanceHandle instance;
+    };
+    struct ChangeComponent final
+    {
+        EntityHandle entity;
+        componentOperation apply;
+    };
+    using command = std::variant<CreateEntity, DestroyEntity, DestroyInstance, ChangeComponent>;
+
+    /// @brief 末尾へ所有コマンドを置く。確保失敗時はそれまでの予約を保持する
+    [[nodiscard]] Result<void> record(command a_command);
+    /// @brief 確定中だけ呼ばれる Component 追加を既存 API に委譲する
+    template <ecs::ComponentType T> [[nodiscard]] static Result<void> apply_add(World &a_world, EntityHandle a_entity);
+    /// @brief 確定中だけ呼ばれる Component 削除を既存 API に委譲する
+    template <ecs::ComponentType T> [[nodiscard]] static Result<void> apply_remove(World &a_world,
+                                                                                EntityHandle a_entity);
+
+    std::vector<command> m_commands;
+};
+
 /// @brief ECS・Instance・世代付き Entity を所有する実行空間。生成 Thread を Owner とする
 /// 全操作と破棄を Owner Thread で直列化する。Initialize / Update / Shutdown の再入は禁止
 /// Handle は非所有。借用 Component / Span は同じ Pool の構造変更・確定・World 破棄で失効する
@@ -42,10 +128,13 @@ class World final
         /// @brief 外部から World 識別子を指定して構築させない
         ConstructionKey() = default;
     };
-    /// @brief Factory が発行した識別子と Owner を固定する。利用側は create を呼ぶ
-    explicit World(ConstructionKey, std::uint64_t a_id);
+    /// @brief Factory が発行した識別子と Owner を固定し、World と ECS の CPU 確保を所有する
+    explicit World(ConstructionKey, std::uint64_t a_id, std::unique_ptr<MemoryAllocator> a_allocator);
     /// @brief Process 内で再利用しない World 識別子を確保し、Owner Thread に空の World を作る
     [[nodiscard]] static Result<std::unique_ptr<World>> create();
+    /// @brief 指定した Allocator の所有権を引き継ぐ。管理バッファと ECS が同じ上限を共有する
+    /// World の停止時に新規確保を止め、World の破棄まで Allocator の寿命を保つ
+    [[nodiscard]] static Result<std::unique_ptr<World>> create(std::unique_ptr<MemoryAllocator> a_allocator);
     /// @brief 未停止なら Owner Thread で System を停止し、全所有値を破棄する
     ~World();
     World(const World &) = delete;
@@ -59,6 +148,7 @@ class World final
     /// @brief Instance の全 Entity を破棄する。更新・Query 中は非公開化して削除を予約する
     [[nodiscard]] Result<void> destroy_scene_instance(SceneInstanceHandle a_instance);
     /// @brief Instance 内で一意の Object ID と名前を所有する Entity を作る。名前の重複は許可する
+    /// 管理バッファの確保失敗では Entity を公開しない。Owner Thread の直接呼出しは再試行できる
     [[nodiscard]] Result<EntityHandle> create_entity(SceneInstanceHandle a_instance, std::string_view a_objectId,
                                                      std::string_view a_name);
     /// @brief Entity を削除する。更新・Query 中は Handle を検索から外し、実体の破棄を予約する
@@ -93,10 +183,18 @@ class World final
             return Result<T *>::failure(invalid_handle("World.add_component"));
         try
         {
-            if (ecs::ComponentID<T>() >= 256)
-                return Result<T *>::failure({ErrorCategory::InvalidArgument, "World.component_type_capacity"});
+            auto permission = check_component_access(ecs::ComponentID<T>(), true);
+            if (!permission.has_value())
+            {
+                return Result<T *>::failure(*permission.try_error());
+            }
             ScopedFlag mutation(m_isMutating);
-            return Result<T *>::success(m_ecs->add_component<T>(m_entities[a_entity.index].entity));
+            return Result<T *>::success(m_ecs->add_component<T>(m_entityStorage->slots[a_entity.index].entity));
+        }
+        catch (const Error &a_error)
+        {
+            record_failure(a_error);
+            return Result<T *>::failure(a_error);
         }
         catch (...)
         {
@@ -104,15 +202,15 @@ class World final
         }
     }
     /// @brief Handle と型を検証し Component を借用する。Multi 型では先頭要素を返す
-    template <ecs::ComponentType T> [[nodiscard]] Result<T *> get_component(EntityHandle a_entity)
+    template <WorldComponent T> [[nodiscard]] Result<T *> get_component(EntityHandle a_entity)
     {
         auto result = find_component<T>(a_entity);
         if (result.has_value() && !*result.try_value())
             return Result<T *>::failure({ErrorCategory::InvalidArgument, "World.component_missing"});
         return result;
     }
-    /// @brief 同じ Owner Thread で任意 Component を調べる。実体がない場合は成功の nullptr を返す
-    template <ecs::ComponentType T> [[nodiscard]] Result<T *> find_component(EntityHandle a_entity)
+    /// @brief Owner Thread で任意 Component を調べる。const 型は読み取り、欠損時は成功の nullptr を返す
+    template <WorldComponent T> [[nodiscard]] Result<T *> find_component(EntityHandle a_entity)
     {
         auto access = check_access();
         if (!access.has_value())
@@ -121,9 +219,13 @@ class World final
             return Result<T *>::failure(invalid_handle("World.get_component"));
         try
         {
-            if (ecs::ComponentID<T>() >= 256)
-                return Result<T *>::failure({ErrorCategory::InvalidArgument, "World.component_type_capacity"});
-            auto *component = m_ecs->get_component<T>(m_entities[a_entity.index].entity);
+            using componentType = std::remove_const_t<T>;
+            auto permission = check_component_access(ecs::ComponentID<componentType>(), !std::is_const_v<T>);
+            if (!permission.has_value())
+            {
+                return Result<T *>::failure(*permission.try_error());
+            }
+            auto *component = m_ecs->get_component<componentType>(m_entityStorage->slots[a_entity.index].entity);
             return Result<T *>::success(component);
         }
         catch (...)
@@ -132,14 +234,14 @@ class World final
         }
     }
     /// @brief Multi 型の実体配列を借用する。構造変更後に Span を保持しない
-    template <ecs::ComponentType T>
-        requires ecs::IsMultiComponent<T>::value
+    template <WorldComponent T>
+        requires ecs::IsMultiComponent<std::remove_const_t<T>>::value
     [[nodiscard]] Result<std::span<T>> get_components(EntityHandle a_entity)
     {
         auto component = get_component<T>(a_entity);
         if (!component.has_value())
             return Result<std::span<T>>::failure(*component.try_error());
-        auto *storage = m_ecs->get_all_components<T>(m_entities[a_entity.index].entity);
+        auto *storage = m_ecs->get_all_components<std::remove_const_t<T>>(m_entityStorage->slots[a_entity.index].entity);
         return Result<std::span<T>>::success(std::span<T>(*storage));
     }
     /// @brief Component を削除する。Multi 型は全要素、更新・Query 中は確定境界へ予約する
@@ -150,26 +252,32 @@ class World final
             return access;
         if (!live(a_entity))
             return Result<void>::failure(invalid_handle("World.remove_component"));
-        if (must_defer())
-            return defer(
-                [a_entity](World &a_world)
-                {
-                    if (!a_world.live(a_entity))
-                        return Result<void>::success();
-                    return a_world.remove_component<T>(a_entity);
-                });
-        auto structure = check_structure();
-        if (!structure.has_value())
-            return structure;
         try
         {
-            if (ecs::ComponentID<T>() >= 256)
-                return Result<void>::failure({ErrorCategory::InvalidArgument, "World.component_type_capacity"});
+            const bool willDefer = must_defer();
+            if (!willDefer || m_componentAccess)
+            {
+                auto permission = check_component_access(ecs::ComponentID<T>(), true);
+                if (!permission.has_value())
+                {
+                    return permission;
+                }
+            }
+            if (willDefer)
+            {
+                return enqueue(WorldCommandBuffer::command{
+                    WorldCommandBuffer::ChangeComponent{a_entity, WorldCommandBuffer::apply_remove<T>}});
+            }
+            auto structure = check_structure();
+            if (!structure.has_value())
+            {
+                return structure;
+            }
             ScopedFlag mutation(m_isMutating);
             if constexpr (ecs::IsMultiComponent<T>::value)
-                m_ecs->remove_all_components<T>(m_entities[a_entity.index].entity);
+                m_ecs->remove_all_components<T>(m_entityStorage->slots[a_entity.index].entity);
             else
-                m_ecs->remove_component<T>(m_entities[a_entity.index].entity);
+                m_ecs->remove_component<T>(m_entityStorage->slots[a_entity.index].entity);
             return Result<void>::success();
         }
         catch (...)
@@ -178,43 +286,91 @@ class World final
         }
     }
 
-    /// @brief Active な単一 Component 群を借用し、各 Entity を一度ずつ処理する
+    /// @brief Active な単一 Component 群を借用し、各 Entity を World Slot 順に一度ずつ処理する
     /// Callback は Result<void>(EntityHandle, T&...)。参照は Callback 中だけ有効、構造変更は defer を使う
-    template <ecs::ComponentType... T, typename F>
-        requires(sizeof...(T) > 0 && (!ecs::IsMultiComponent<T>::value && ...) &&
+    /// const T は読み取り、T は書き込み権限を要求する。宣言済み System の権限は走査前に検証する
+    template <WorldComponent... T, typename F>
+        requires(sizeof...(T) > 0 && (!ecs::IsMultiComponent<std::remove_const_t<T>>::value && ...) &&
                  std::is_invocable_r_v<Result<void>, F &, EntityHandle, T &...>)
     [[nodiscard]] Result<void> for_each(F &&a_callback)
+    {
+        return for_each_impl<true, T...>(std::forward<F>(a_callback));
+    }
+
+  private:
+    friend struct detail::WorldQueryTimingAccess;
+
+    /// @brief 同じ選別・更新処理で走査方式だけを切り替え、全 Slot 走査との比較にも使う
+    template <bool UseIndex, WorldComponent... T, typename F>
+    [[nodiscard]] Result<void> for_each_impl(F &&a_callback)
     {
         auto access = check_access();
         if (!access.has_value())
             return access;
         try
         {
-            if (((ecs::ComponentID<T>() >= 256) || ...))
-                return Result<void>::failure({ErrorCategory::InvalidArgument, "World.component_type_capacity"});
-            ScopedFlag iteration(m_isIterating);
-            for (std::size_t index = 0; index < m_entities.size(); ++index)
+            const std::array types{ecs::ComponentID<std::remove_const_t<T>>()...};
+            constexpr std::array writes{!std::is_const_v<T>...};
+            ecs::Archetype required;
+            for (std::size_t index = 0; index < types.size(); ++index)
             {
-                const auto &entry = m_entities[index];
-                if (entry.state != SlotState::Live || !m_ecs->is_entity_active(entry.entity))
-                    continue;
-                const auto components = std::tuple<T *...>{m_ecs->get_component<T>(entry.entity)...};
-                const bool active = std::apply([](auto *...a_values)
-                                               { return ((a_values && a_values->is_active()) && ...); }, components);
-                if (!active)
-                    continue;
-                auto result =
-                    std::apply([&](auto *...a_values)
-                               { return std::invoke(a_callback, entity_handle(index), *a_values...); }, components);
-                if (!result.has_value())
+                if (types[index] >= required.size())
                 {
-                    record_failure(*result.try_error());
-                    return result;
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "World.component_type_capacity"});
                 }
-                if (m_lifecycle == Lifecycle::Failed && m_phase != Phase::Stopping)
-                    return Result<void>::failure(*m_failure);
+                if (m_componentAccess)
+                {
+                    auto permission = check_component_access(types[index], writes[index]);
+                    if (!permission.has_value())
+                    {
+                        return permission;
+                    }
+                }
+                required.set(types[index]);
             }
-            return Result<void>::success();
+            ScopedFlag iteration(m_isIterating);
+            const auto scan = [&](const auto &a_slots) -> Result<void>
+            {
+                for (const auto index : a_slots)
+                {
+                    // 前の Callback が後続 Entity の有効状態や削除予約を変えられる
+                    const auto &entry = m_entityStorage->slots[index];
+                    if (entry.state != SlotState::Live || !m_ecs->is_entity_active(entry.entity))
+                    {
+                        continue;
+                    }
+                    const auto components =
+                        std::tuple<T *...>{m_ecs->get_component<std::remove_const_t<T>>(entry.entity)...};
+                    const bool isActive = std::apply([](auto *...a_values)
+                                                    { return ((a_values && a_values->is_active()) && ...); },
+                                                    components);
+                    if (!isActive)
+                    {
+                        continue;
+                    }
+                    auto result =
+                        std::apply([&](auto *...a_values)
+                                   { return std::invoke(a_callback, entity_handle(index), *a_values...); }, components);
+                    if (!result.has_value())
+                    {
+                        record_failure(*result.try_error());
+                        return result;
+                    }
+                    if (m_lifecycle == Lifecycle::Failed && m_phase != Phase::Stopping)
+                    {
+                        return Result<void>::failure(*m_failure);
+                    }
+                }
+                return Result<void>::success();
+            };
+            if constexpr (UseIndex)
+            {
+                if (const auto slots = query_slots(required))
+                {
+                    return scan(*slots);
+                }
+            }
+            return scan(std::views::iota(std::size_t{0}, m_entityStorage->slots.size()));
         }
         catch (...)
         {
@@ -222,20 +378,33 @@ class World final
         }
     }
 
-    /// @brief System を所有し、優先度の昇順・同順位は登録順で実行する。初期化前だけ登録可能
+  public:
+    /// @brief System と宣言を所有する。初期化前だけ登録可能、依存のない同一フェーズでは優先度と登録順を使う
     [[nodiscard]] Result<void> add_system(std::unique_ptr<WorldSystem> a_system, std::int32_t a_priority = 0);
     /// @brief 所有する Command を次の確定境界で実行する。捕捉先は実行または World 破棄まで生存させる
     /// 生成・追加は Command 内で行う。1 回の確定で最大 4096 Command、超過・Callback 失敗は終端失敗
     [[nodiscard]] Result<void> defer(std::function<Result<void>(World &)> a_command);
+    /// @brief Owner Thread で、バッファの並び順、各バッファ内の記録順で確定待ちへ移す
+    /// 成功時は各バッファを空にし、失敗時は保持する。同じ World の失効 Entity を対象とする変更は無処理
+    /// 別 World の Handle と無効な生成先は確定時にエラーになる。型付き変更も呼出元 System の権限を使う
+    [[nodiscard]] Result<void> defer_commands(std::span<WorldCommandBuffer> a_buffers);
+    /// @brief 単一バッファを Owner Thread で確定待ちへ移す
+    [[nodiscard]] Result<void> defer_commands(WorldCommandBuffer &a_buffer);
     /// @brief 初期 Entity と System を準備して一度だけ実行可能にする。失敗時は shutdown で回収する
     [[nodiscard]] Result<void> initialize();
     /// @brief System 実行後に構造変更と Transform を確定する。負の DeltaTime と再入は拒否する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime);
+    /// @brief 並列に対応した Query System を JobSystem で実行する。Worker が 0 なら直列で実行する
+    /// JobSystem は呼出中だけ借用する。Job の外の Owner Thread で呼び、全 Job を回収してから構造を確定する
+    [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, JobSystem &a_jobs);
     /// @brief 初期化を開始した System を逆順で停止し、失敗があっても全所有値を回収する
     /// Owner Thread から複数回呼べる。最初の実行失敗または停止失敗を返す
     [[nodiscard]] Result<void> shutdown();
 
   private:
+    friend class detail::WorldQuerySystemBase;
+    template <WorldComponent... T> friend class WorldQuerySystem;
+
     enum class SlotState
     {
         Free,
@@ -267,6 +436,17 @@ class World final
         std::string objectId;
         std::string name;
     };
+    struct EntityStorage final
+    {
+        /// @brief World の管理配列を同じ予算に接続する
+        explicit EntityStorage(std::pmr::memory_resource *a_resource) : slots(a_resource), entityToSlot(a_resource)
+        {
+        }
+
+        std::pmr::vector<EntitySlot> slots;
+        // ECS ID と World Slot の対応を生存期間だけ保持する
+        std::pmr::vector<std::size_t> entityToSlot;
+    };
     struct InstanceSlot final
     {
         std::uint64_t generation = 1;
@@ -274,9 +454,29 @@ class World final
         std::string sceneId;
     };
     class SystemAdapter;
+    class SystemAccessScope;
+    struct QueryWork final
+    {
+        std::size_t count = 0;
+        std::function<Result<void>(std::size_t, std::size_t, const WorldUpdateContext &, WorldCommandBuffer &,
+                                   std::stop_token)> run;
+    };
+    struct ComponentAccess final
+    {
+        ecs::Archetype reads;
+        ecs::Archetype writes;
+    };
+    using deferredOperation = std::variant<std::function<Result<void>(World &)>, WorldCommandBuffer::command>;
+    struct DeferredCommand final
+    {
+        deferredOperation operation;
+        const ComponentAccess *access = nullptr;
+    };
 
     /// @brief Thread と生存状態を検証する。停止 Callback 中は読取を許可する
     [[nodiscard]] Result<void> check_access() const;
+    /// @brief 型 ID の範囲と、現在の System の借用権限を確認する
+    [[nodiscard]] Result<void> check_component_access(std::size_t a_type, bool a_isWrite) const;
     /// @brief 借用走査・Lifecycle Callback・再入中の直接構造変更を拒否する
     [[nodiscard]] Result<void> check_structure() const;
     /// @brief 更新または Query によって実体の変更を遅延すべきか返す
@@ -287,6 +487,8 @@ class World final
     [[nodiscard]] bool live(SceneInstanceHandle a_instance) const noexcept;
     /// @brief Slot の現在世代を非所有 Handle にする
     [[nodiscard]] EntityHandle entity_handle(std::size_t a_index) const noexcept;
+    /// @brief 疎な Query の候補 Slot を昇順で返す。密な場合や一時領域の確保失敗時は全走査を選ぶ
+    [[nodiscard]] std::optional<std::vector<std::size_t>> query_slots(const ecs::Archetype &a_required) const;
     /// @brief 同じ Instance の公開 Entity を検索する
     [[nodiscard]] Result<EntityHandle> find(SceneInstanceHandle a_instance, std::string_view a_key,
                                             bool a_byName) const;
@@ -294,6 +496,18 @@ class World final
     void erase_entity(EntityHandle a_entity);
     /// @brief Instance に残る Entity を破棄して世代を進める
     void erase_instance(SceneInstanceHandle a_instance);
+    /// @brief Lifecycle Callback の前に依存を検証し、ECS へ一意の実行順位を渡す
+    [[nodiscard]] Result<void> schedule_systems();
+    /// @brief 確定した直列順の連続区間から、同時に実行できる Query System をまとめる
+    void group_query_systems();
+    /// @brief Owner が取得した参照を範囲へ分け、全 Job の回収後にコマンドを規定順へ結合する
+    [[nodiscard]] Result<void> run_query_group(std::span<SystemAdapter *const> a_systems, JobSystem &a_jobs);
+    /// @brief 更新の共通処理。JobSystem を指定された呼び出しにだけ並列経路を適用する
+    [[nodiscard]] Result<void> update_impl(std::chrono::nanoseconds a_deltaTime, JobSystem *a_jobs);
+    /// @brief Thread と World の状態を確認し、呼び出し元の権限とともに末尾へコマンドを移す
+    [[nodiscard]] Result<void> enqueue(deferredOperation a_operation);
+    /// @brief 型付きコマンドを Owner Thread の確定境界で実行する
+    [[nodiscard]] Result<void> apply_command(const WorldCommandBuffer::command &a_command);
     /// @brief 追加された予約も含めて上限内で実行し、Transform を同期する
     [[nodiscard]] Result<void> commit();
     /// @brief Scene の全生存 Transform の Dirty 行列を同期する
@@ -311,11 +525,15 @@ class World final
 
     const std::uint64_t m_id;
     const std::thread::id m_owner;
+    std::unique_ptr<MemoryAllocator> m_allocator;
+    std::optional<EntityStorage> m_entityStorage;
     std::unique_ptr<ecs::ECSManager> m_ecs;
-    std::vector<EntitySlot> m_entities;
+    static constexpr auto k_invalidSlot = (std::numeric_limits<std::size_t>::max)();
     std::vector<InstanceSlot> m_instances;
     std::vector<SystemAdapter *> m_systems;
-    std::vector<std::function<Result<void>(World &)>> m_commands;
+    std::vector<DeferredCommand> m_commands;
+    const ComponentAccess *m_componentAccess = nullptr;
+    JobSystem *m_updateJobs = nullptr;
     Lifecycle m_lifecycle = Lifecycle::Created;
     Phase m_phase = Phase::Idle;
     bool m_isIterating = false;
@@ -323,4 +541,142 @@ class World final
     WorldUpdateContext m_context{};
     std::optional<Error> m_failure;
 };
+
+namespace detail
+{
+/// @brief World が Owner 上で呼び出し、型付き Query を Job 用の範囲に変換する内部契約
+class WorldQuerySystemBase : public WorldSystem
+{
+    friend class cue::World;
+
+  private:
+    /// @brief 有効な Component の借用を集める。Job からはこの関数を呼ばない
+    [[nodiscard]] virtual Result<World::QueryWork> prepare_query(World &a_world) const = 0;
+};
+} // namespace detail
+
+/// @brief 1 Entity ごとに独立した Query System。T は書き込み、const T は読み取りを表す
+/// 更新では割り当てられた Component と専用バッファだけを借用する。外部の可変状態は共有しない
+/// initialize / shutdown は Owner Thread で実行する。構造変更コマンド用の追加権限は宣言で指定できる
+template <WorldComponent... T> class WorldQuerySystem : public detail::WorldQuerySystemBase
+{
+    static_assert(sizeof...(T) > 0 && (!ecs::IsMultiComponent<std::remove_const_t<T>>::value && ...));
+
+  public:
+    /// @brief 実行順と追加の Component 権限を所有する。Query の権限は T から導出する
+    explicit WorldQuerySystem(WorldSystemDesc a_desc = {}) : m_desc(std::move(a_desc))
+    {
+    }
+
+    /// @brief Query から導出した権限を、登録時に World へ渡す
+    [[nodiscard]] WorldSystemDesc describe() const final
+    {
+        auto desc = m_desc;
+        if (!desc.access)
+        {
+            desc.access.emplace();
+        }
+        ((std::is_const_v<T> ? desc.access->reads : desc.access->writes)
+             .push_back(ecs::ComponentID<std::remove_const_t<T>>()), ...);
+        return desc;
+    }
+
+    /// @brief 直列更新では従来の Query で同じ Callback を呼び、構造変更を確定境界へ移す
+    [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) final
+    {
+        WorldCommandBuffer commands;
+        auto updated = a_world.for_each<T...>([&](EntityHandle a_entity, T &...a_components)
+            { return update_entity(a_entity, a_context, commands, a_components...); });
+        return updated.has_value() ? a_world.defer_commands(commands) : std::move(updated);
+    }
+
+  protected:
+    /// @brief この Entity に割り当てられた参照だけを操作する。引数の参照は Callback の間だけ有効
+    /// 他の Entity の構造変更は a_commands に記録する。World API や Job の待機を行わない
+    [[nodiscard]] virtual Result<void> update_entity(EntityHandle a_entity, const WorldUpdateContext &a_context,
+                                                     WorldCommandBuffer &a_commands, T &...a_components) const = 0;
+
+  private:
+    struct Row final
+    {
+        EntityHandle entity;
+        std::tuple<T *...> components;
+    };
+
+    /// @brief Owner が従来のスロット順で借用を集める。Worker には結果の範囲だけが渡る
+    [[nodiscard]] Result<World::QueryWork> prepare_query(World &a_world) const final
+    {
+        using workResult = Result<World::QueryWork>;
+        std::vector<Row> rows;
+        auto collected = a_world.for_each<T...>([&](EntityHandle a_entity, T &...a_components)
+            {
+                rows.push_back({a_entity, {std::addressof(a_components)...}});
+                return Result<void>::success();
+            });
+        if (!collected.has_value())
+        {
+            return workResult::failure(*collected.try_error());
+        }
+        const auto count = rows.size();
+        return workResult::success({count,
+            [this, rows = std::move(rows)](std::size_t a_first, std::size_t a_end, const WorldUpdateContext &a_context,
+                                           WorldCommandBuffer &a_commands, std::stop_token a_stop) -> Result<void>
+            {
+                for (auto index = a_first; index < a_end; ++index)
+                {
+                    if (a_stop.stop_requested())
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidState, "World.query_job_stopped"});
+                    }
+                    const auto &row = rows[index];
+                    auto result = std::apply([&](T *...a_components)
+                        { return update_entity(row.entity, a_context, a_commands, *a_components...); }, row.components);
+                    if (!result.has_value())
+                    {
+                        return result;
+                    }
+                }
+                return Result<void>::success();
+            }});
+    }
+
+    const WorldSystemDesc m_desc;
+};
+
+template <ecs::ComponentType... T>
+Result<void> WorldCommandBuffer::create_entity(SceneInstanceHandle a_instance, std::string_view a_objectId,
+                                               std::string_view a_name)
+{
+    try
+    {
+        // Component ID の採番と World の照合は確定まで遅らせる
+        return record(CreateEntity{a_instance, std::string(a_objectId), std::string(a_name),
+                                   {InitialComponent{ecs::ComponentID<T>, apply_add<T>}...}});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::Fatal, "WorldCommandBuffer.create_entity.exception"});
+    }
+}
+
+template <ecs::ComponentType T> Result<void> WorldCommandBuffer::add_component(EntityHandle a_entity)
+{
+    return record(ChangeComponent{a_entity, apply_add<T>});
+}
+
+template <ecs::ComponentType T> Result<void> WorldCommandBuffer::remove_component(EntityHandle a_entity)
+{
+    return record(ChangeComponent{a_entity, apply_remove<T>});
+}
+
+template <ecs::ComponentType T> Result<void> WorldCommandBuffer::apply_add(World &a_world, EntityHandle a_entity)
+{
+    auto added = a_world.add_component<T>(a_entity);
+    return added.has_value() ? Result<void>::success() : Result<void>::failure(*added.try_error());
+}
+
+template <ecs::ComponentType T> Result<void> WorldCommandBuffer::apply_remove(World &a_world, EntityHandle a_entity)
+{
+    return a_world.remove_component<T>(a_entity);
+}
 } // namespace cue

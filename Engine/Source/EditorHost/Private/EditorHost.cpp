@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <new>
 #include <unordered_map>
 #include <utility>
@@ -20,6 +21,7 @@
 #include <EditorUi/EditorUi.h>
 #include <EngineInstallation/EngineVersion.h>
 #include <Foundation/ScopedFlag.h>
+#include <Foundation/Windows/Uuid.h>
 #include <Math/Projection.h>
 #include <ModelImport/ObjImporter.h>
 #include <Platform/Diagnostics.h>
@@ -240,6 +242,7 @@ struct EditorHost::EditingState final
     std::vector<EditorAssetFolder> assetFolders;
     std::vector<EditorMaterialChoice> materials;
     std::vector<ModelAsset> models;
+    std::shared_ptr<const ProjectTextureCache> textureCache;
     std::optional<EditorScriptRemoval> scriptRemoval;
     bool isScriptUsagePreview = false;
     bool needsAssetRefresh = true;
@@ -272,6 +275,7 @@ struct EditorHost::PreparedProject final
     std::unique_ptr<EditorApplication> application;
     std::unique_ptr<EditorScriptController> scripts;
     SceneAssets renderAssets;
+    std::shared_ptr<const ProjectTextureCache> textureCache;
     GameBuildConfiguration gameConfiguration = GameBuildConfiguration::Development;
     std::string settingsError;
     std::optional<std::string> gitHead;
@@ -287,12 +291,10 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                                                         if (m_editing && !m_editing->isDiagnosticsVisible)
                                                             return Result<void>::success();
                                                         // UI 開始前に取得した同じ計測 Snapshot で FPS と区間を表示する
-                                                        auto result = build_test_window(
+                                                        return build_test_window(
                                                             m_frameTiming, m_uiTiming, m_graphPerformance,
                                                             m_inputLatency, project(), scene(),
                                                             m_editing ? m_editing->language : EditorLanguage::English);
-                                                        return result.has_value() ? build_performance_settings_ui()
-                                                                                  : std::move(result);
                                                     }}),
       m_ownerId(std::this_thread::get_id()), m_performancePolicy(a_config.performancePolicy),
       m_project(a_config.project ? std::make_unique<Project>(std::move(*a_config.project)) : nullptr),
@@ -457,7 +459,7 @@ Result<void> EditorHost::initialize()
         if (m_scene || m_project)
         {
             EditorApplicationConfig config;
-            config.generateId = create_editor_object_id;
+            config.generateId = create_windows_uuid;
             if (m_project)
             {
                 config.contentRoot = m_project->content_directory();
@@ -602,7 +604,7 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
             return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.project_engine_version"});
         std::optional<Scene> scene;
         EditorApplicationConfig config;
-        config.generateId = create_editor_object_id;
+        config.generateId = create_windows_uuid;
         config.contentRoot = project.try_value()->content_directory();
         if (const auto *file = project.try_value()->startup_scene_file())
         {
@@ -626,7 +628,7 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
             }
         }
         auto prepared = std::make_unique<PreparedProject>();
-        auto assets = load_project_assets(files, project.try_value()->content_directory());
+        auto assets = load_project_assets(files, project.try_value()->content_directory(), &prepared->textureCache);
         if (!assets.has_value())
             return Result<void>::failure(*assets.try_error());
         prepared->renderAssets = assets.take_value();
@@ -812,6 +814,7 @@ Result<void> EditorHost::apply_project_change()
     editing.assetFolders.clear();
     editing.materials.clear();
     editing.models.clear();
+    editing.textureCache = std::move(m_pendingProject->textureCache);
     editing.needsAssetRefresh = true;
     auto settingsError = std::move(m_pendingProject->settingsError);
     m_pendingProject.reset();
@@ -1017,7 +1020,28 @@ Result<bool> EditorHost::step()
                 editing.error = refreshed.try_error()->operation;
         }
     }
-    return m_windows.step();
+    auto stepped = m_windows.step();
+    if (m_imgui)
+    {
+        auto *play = m_editing ? m_editing->play.get() : nullptr;
+        const bool isRunning = stepped.has_value() && *stepped.try_value() && play &&
+                               play->state() == PlayState::Running;
+        if (!isRunning)
+        {
+            m_imgui->set_game_input_captured(false);
+        }
+        // 最小化などで UI を描かなかった Frame でも、Win32 の Focus 喪失を子に転送する
+        const auto input = m_imgui->take_game_input();
+        if (isRunning)
+        {
+            auto queued = play->submit_input(input);
+            if (!queued.has_value())
+            {
+                m_editing->error = queued.try_error()->operation;
+            }
+        }
+    }
+    return stepped;
 }
 
 /// @brief UI の Context を公開せず、描画 Data と Capture の概要を返す
@@ -1207,7 +1231,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     auto built = m_imgui->build_frame(
         [this]() -> Result<void>
         {
-            // 旧診断 UI の操作も Modal 中に変更を要求しないよう無効化する
+            // Host 独自の UI も Modal 中に変更を要求しないよう無効化する
             ImGui::BeginDisabled(m_editing && m_editing->pendingChange.has_value());
             auto result = m_buildUi();
             ImGui::EndDisabled();
@@ -1217,6 +1241,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             const auto display = ImGui::GetIO().DisplaySize;
             EditorUiContext context;
             context.language = m_editing->language;
+            context.drawGraphicsPreferences = [this] { return build_graphics_preferences_ui(); };
             context.sceneTextureId = k_sceneViewTextureId;
             context.displayWidth = display.x;
             context.displayHeight = display.y;
@@ -1325,7 +1350,12 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             auto actions =
                 m_editing->ui->draw(m_editing->application ? &m_editing->application->document() : nullptr, context);
             if (!actions.has_value())
+            {
+                m_imgui->set_game_input_captured(false);
                 return Result<void>::failure(*actions.try_error());
+            }
+            m_imgui->set_game_input_captured(m_editing->window && m_editing->window->is_focused() &&
+                                             m_editing->ui->is_game_input_captured());
             m_editing->actions = actions.take_value();
             return Result<void>::success();
         });
@@ -1830,12 +1860,15 @@ Result<void> EditorHost::refresh_editor_assets()
         std::vector<ModelAsset> models(modelEntries.begin(), modelEntries.end());
         if (m_sceneRenderer)
         {
-            auto decoded = load_project_assets(files, *catalog.try_value());
+            // 描画側への登録も成功した時点で、次の再読込が使う Texture を切り替える
+            auto cache = m_editing->textureCache;
+            auto decoded = load_project_assets(files, *catalog.try_value(), &cache);
             if (!decoded.has_value())
                 return Result<void>::failure(*decoded.try_error());
             auto updated = m_sceneRenderer->set_assets(decoded.try_value()->meshes, decoded.try_value()->materials);
             if (!updated.has_value())
                 return updated;
+            m_editing->textureCache = std::move(cache);
         }
         m_editing->materials = std::move(materials);
         m_editing->models = std::move(models);
@@ -2196,7 +2229,7 @@ Result<void> EditorHost::apply_editor_actions()
             {
                 if (!m_project || !can_open_project())
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.import_busy"});
-                auto id = create_editor_object_id();
+                auto id = create_windows_uuid();
                 if (!id.has_value())
                     return Result<void>::failure(*id.try_error());
                 auto imported = import_texture(*m_windows.file_system(), m_project->content_directory(),
@@ -2212,7 +2245,7 @@ Result<void> EditorHost::apply_editor_actions()
                 if (!m_project || !can_open_project())
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.import_busy"});
                 auto imported = import_obj_model(*m_windows.file_system(), m_project->content_directory(),
-                                                 action.assetPath, create_editor_object_id);
+                                                 action.assetPath, create_windows_uuid);
                 if (!imported.has_value())
                     return Result<void>::failure(*imported.try_error());
                 editing.needsAssetRefresh = true;
@@ -2416,7 +2449,7 @@ Result<void> EditorHost::apply_editor_actions()
                                                    { return a_type.typeId == action.scriptTypeId; });
                     if (type == types.end())
                         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
-                    auto id = create_editor_object_id();
+                    auto id = create_windows_uuid();
                     if (!id.has_value())
                         return Result<void>::failure(*id.try_error());
                     ScriptDescriptor script;
@@ -2424,8 +2457,12 @@ Result<void> EditorHost::apply_editor_actions()
                     script.typeId = type->typeId;
                     script.schemaVersion = type->schemaVersion;
                     for (const auto &property : type->properties)
-                        script.properties.push_back(
-                            {property.propertyId, property.kind, property.defaultNumber, property.defaultBoolean});
+                    {
+                        if (property.access.isPersistent)
+                        {
+                            script.properties.push_back(property.default_value());
+                        }
+                    }
                     scripts.push_back(std::move(script));
                 }
                 else
@@ -2440,13 +2477,23 @@ Result<void> EditorHost::apply_editor_actions()
                         script->isEnabled = action.isEnabled;
                     else
                     {
-                        const auto property = std::find_if(
-                            script->properties.begin(), script->properties.end(), [&](const auto &a_property)
-                            { return a_property.propertyId == action.property.propertyId; });
-                        if (property == script->properties.end())
-                            script->properties.push_back(action.property);
-                        else
-                            *property = action.property;
+                        if (!editing.play)
+                        {
+                            return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.script.types"});
+                        }
+                        const auto &types = editing.play->types();
+                        const auto type =
+                            std::find_if(types.begin(), types.end(),
+                                         [&](const auto &a_type) { return a_type.typeId == script->typeId; });
+                        if (type == types.end())
+                        {
+                            return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
+                        }
+                        auto edited = apply_script_property_edit(*script, *type, action.property);
+                        if (!edited.has_value())
+                        {
+                            return edited;
+                        }
                     }
                 }
                 return app->set_scripts(action.objectId, std::move(scripts));
@@ -2615,7 +2662,7 @@ bool EditorHost::has_pending_performance_settings() const noexcept
 }
 
 /// @brief 性能設定の編集値と実行値を分離し、Apply によって変更境界へ要求する
-Result<void> EditorHost::build_performance_settings_ui()
+Result<void> EditorHost::build_graphics_preferences_ui()
 {
     auto applied = m_windows.performance_settings();
     if (!applied.has_value())
@@ -2630,223 +2677,218 @@ Result<void> EditorHost::build_performance_settings_ui()
     const auto language = m_editing ? m_editing->language : EditorLanguage::English;
     const auto text = [language](const char *a_english, const char *a_japanese)
     { return editor_text(language, a_english, a_japanese); };
-    ImGui::Begin(text("Test", "診断###Test"));
-    if (ImGui::CollapsingHeader(text("Performance settings", "パフォーマンス設定###Performance settings")))
+    auto &settings = *m_settingsDraft;
+    auto &frame = settings.frame;
+    auto &gpu = settings.gpu;
+    auto &present = settings.presentation;
+    const bool isPending = m_windows.has_pending_performance_settings();
+    ImGui::Text(text("Active request: %u FPS / buffering %u", "現在の要求値: %u FPS / バッファリング %u"),
+                applied.try_value()->frame.maxFps, applied.try_value()->gpu.resourceFrameCount);
+    ImGui::Text(text("Derived: workers %s / CPU slots %u / update lead %u",
+                     "要求から算出: ワーカー %s / CPU 枠 %u / 更新先行数 %u"),
+                applied.try_value()->frame.useWorkerThreads ? "ON" : "OFF",
+                applied.try_value()->frame.maxFramesInFlight, update_lead_frames(applied.try_value()->frame));
+    ImGui::Text(text("Unfinished GPU limit: %u", "GPU 未完了フレーム上限: %u"),
+                applied.try_value()->gpu.maxFramesInFlight);
+    ImGui::TextUnformatted(isPending ? text("Applying at frame boundary...", "フレーム境界での適用を待機中...")
+                                     : text("Ready", "準備完了"));
+    // 要求値と実際に採用された同期条件を別々に表示する
+    auto status = m_windows.performance_settings_status();
+    if (status.has_value())
     {
-        auto &settings = *m_settingsDraft;
-        auto &frame = settings.frame;
-        auto &gpu = settings.gpu;
-        auto &present = settings.presentation;
-        const bool isPending = m_windows.has_pending_performance_settings();
-        ImGui::Text(text("Active request: %u FPS / buffering %u", "現在の要求値: %u FPS / バッファリング %u"),
-                    applied.try_value()->frame.maxFps, applied.try_value()->gpu.resourceFrameCount);
-        ImGui::Text(text("Derived: workers %s / CPU slots %u / update lead %u",
-                         "要求から算出: ワーカー %s / CPU 枠 %u / 更新先行数 %u"),
-                    applied.try_value()->frame.useWorkerThreads ? "ON" : "OFF",
-                    applied.try_value()->frame.maxFramesInFlight, update_lead_frames(applied.try_value()->frame));
-        ImGui::Text(text("Unfinished GPU limit: %u", "GPU 未完了フレーム上限: %u"),
-                    applied.try_value()->gpu.maxFramesInFlight);
-        ImGui::TextUnformatted(isPending ? text("Applying at frame boundary...", "フレーム境界での適用を待機中...")
-                                         : text("Ready", "準備完了"));
-        // 要求値と実際に採用された同期条件を別々に表示する
-        auto status = m_windows.performance_settings_status();
-        if (status.has_value())
+        const auto &requested = status.try_value()->requested.frame;
+        const auto &effective = status.try_value()->effective.frame;
+        ImGui::Text(text("Effective: workers %s / CPU slots %u / update lead %u",
+                         "実行中: ワーカー %s / CPU 枠 %u / 更新先行数 %u"),
+                    effective.useWorkerThreads ? "ON" : "OFF", effective.maxFramesInFlight,
+                    effective.maxUpdateLeadFrames.value_or(0));
+        ImGui::Text(
+            text("Spin requested: %.3f us / effective: %.3f us", "スピン待機の要求値: %.3f us / 適用値: %.3f us"),
+            std::chrono::duration<double, std::micro>(requested.spinDuration).count(),
+            std::chrono::duration<double, std::micro>(effective.spinDuration).count());
+        ImGui::Text(text("Prediction slack requested: %.3f us / effective: %.3f us",
+                         "表示予測の余裕時間の要求値: %.3f us / 適用値: %.3f us"),
+                    std::chrono::duration<double, std::micro>(requested.predictionSlack).count(),
+                    std::chrono::duration<double, std::micro>(effective.predictionSlack).count());
+        const auto &queued = status.try_value()->effective.presentation.maxQueuedFrames;
+        if (queued)
         {
-            const auto &requested = status.try_value()->requested.frame;
-            const auto &effective = status.try_value()->effective.frame;
-            ImGui::Text(text("Effective: workers %s / CPU slots %u / update lead %u",
-                             "実行中: ワーカー %s / CPU 枠 %u / 更新先行数 %u"),
-                        effective.useWorkerThreads ? "ON" : "OFF", effective.maxFramesInFlight,
-                        effective.maxUpdateLeadFrames.value_or(0));
             ImGui::Text(
-                text("Spin requested: %.3f us / effective: %.3f us", "スピン待機の要求値: %.3f us / 適用値: %.3f us"),
-                std::chrono::duration<double, std::micro>(requested.spinDuration).count(),
-                std::chrono::duration<double, std::micro>(effective.spinDuration).count());
-            ImGui::Text(text("Prediction slack requested: %.3f us / effective: %.3f us",
-                             "表示予測の余裕時間の要求値: %.3f us / 適用値: %.3f us"),
-                        std::chrono::duration<double, std::micro>(requested.predictionSlack).count(),
-                        std::chrono::duration<double, std::micro>(effective.predictionSlack).count());
-            const auto &queued = status.try_value()->effective.presentation.maxQueuedFrames;
-            if (queued)
-            {
-                ImGui::Text(
-                    text("Display queue requested: %u / effective: %u", "表示キュー上限の要求値: %u / 適用値: %u"),
-                    status.try_value()->requested.presentation.maxQueuedFrames, *queued);
-            }
-            else
-            {
-                ImGui::Text(text("Display queue requested: %u / effective: inactive (Waitable OFF)",
-                                 "表示キュー上限の要求値: %u / 適用なし（待機可能な表示が無効）"),
-                            status.try_value()->requested.presentation.maxQueuedFrames);
-            }
-            const char *modes[] = {text("Fixed period", "固定間隔"), text("Presentation ready", "表示準備待ち"),
-                                   text("Display prediction", "表示時刻を予測")};
-            ImGui::Text(text("Sync requested: %s / effective: %s", "同期の要求値: %s / 適用値: %s"),
-                        modes[static_cast<int>(status.try_value()->requested.frame.syncMode)],
-                        modes[static_cast<int>(status.try_value()->effective.frame.syncMode)]);
-            if (status.try_value()->syncFallback != FrameSyncFallback::None)
-            {
-                ImGui::TextUnformatted(
-                    status.try_value()->syncFallback == FrameSyncFallback::DisplayTimingUnavailable
-                        ? text("Fallback: prediction needs VSync and fresh DXGI statistics",
-                               "表示時刻の予測には VSync と最新の DXGI "
-                               "統計が必要なため、代替の同期方法を使用しています。")
-                        : text("Fallback: waitable presentation unavailable",
-                               "待機可能な表示を利用できないため、代替の同期方法を使用しています。"));
-            }
-            if (status.try_value()->requested.presentation.isTearingAllowed &&
-                !status.try_value()->effective.presentation.isTearingAllowed)
-            {
-                ImGui::TextUnformatted(text("Tearing requested but unsupported by DXGI",
-                                            "ティアリングを許可する要求は DXGI でサポートされていません。"));
-            }
-        }
-        ImGui::BeginDisabled(isPending || !m_performancePolicy.usersMayEdit);
-        // Preset は編集値へ反映し、実行構成の変更は Apply まで保留する
-        if (ImGui::Button(text("Balanced", "バランス###Balanced")))
-        {
-            settings = performance_preset(PerformancePreset::Balanced);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(text("Low latency", "低遅延###Low latency")))
-        {
-            settings = performance_preset(PerformancePreset::LowLatency);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(text("Throughput", "スループット###Throughput")))
-        {
-            settings = performance_preset(PerformancePreset::Throughput);
-        }
-        // Policy を越える入力は要求時にも検証する。Widget の値だけを信用しない
-        auto slider = [](const char *a_label, std::uint32_t &a_value, int a_min, int a_max)
-        {
-            int value = static_cast<int>(a_value);
-            if (ImGui::SliderInt(a_label, &value, a_min, a_max))
-            {
-                a_value = static_cast<std::uint32_t>(value);
-                return true;
-            }
-            return false;
-        };
-        slider(text("FPS limit (0: unlimited)", "FPS 上限（0 で無制限）###FPS limit (0: unlimited)"), frame.maxFps,
-               m_performancePolicy.allowsUnlimitedFps ? 0 : 1, static_cast<int>(m_performancePolicy.maxFps));
-        // 一つの枠数から CPU / GPU 容量、Worker と先行数を同時に更新する
-        // CPU・GPU・先行数の Policy が許す共通の枠数上限を求める
-        const auto maxBuffering = (std::min)({8u, m_performancePolicy.maxCpuFrames, m_performancePolicy.maxGpuFrames,
-                                              (std::min)(m_performancePolicy.maxUpdateLeadFrames, 7u) + 1});
-        auto buffering = gpu.resourceFrameCount;
-        ImGui::BeginDisabled(maxBuffering == 0);
-        if (slider(text("Buffering (frames)", "バッファリング（フレーム数）###Buffering (frames)"), buffering, 1,
-                   static_cast<int>((std::max)(maxBuffering, 1u))))
-        {
-            // Buffering 変更から CPU Snapshot・Worker・Update 先行数を一括導出する
-            auto edited = set_frame_buffering(settings, buffering);
-            if (!edited.has_value())
-            {
-                m_settingsError = edited.try_error()->operation;
-            }
-        }
-        ImGui::EndDisabled();
-        ImGui::Text(text("%s buffering: workers %s / CPU slots %u / update lead %u",
-                         "%sバッファリング: ワーカー %s / CPU 枠 %u / 更新先行数 %u"),
-                    buffering == 1   ? text("Single", "シングル")
-                    : buffering == 2 ? text("Double", "ダブル")
-                    : buffering == 3 ? text("Triple", "トリプル")
-                                     : text("Multi-frame", "複数フレームの"),
-                    frame.useWorkerThreads ? "ON" : "OFF", frame.maxFramesInFlight, update_lead_frames(frame));
-        slider(text("Unfinished GPU frames", "GPU 未完了フレーム上限###Unfinished GPU frames"), gpu.maxFramesInFlight,
-               1, static_cast<int>(gpu.resourceFrameCount));
-        slider(text("SwapChain buffers", "スワップチェーンのバッファー数###SwapChain buffers"), present.bufferCount, 2,
-               static_cast<int>(m_performancePolicy.maxSwapChainBuffers));
-        ImGui::Checkbox(text("Waitable presentation", "待機可能な表示###Waitable presentation"),
-                        &present.isWaitableEnabled);
-        ImGui::BeginDisabled(!performance_settings_controls(settings).canEditQueuedPresents);
-        slider(text("Queued presents", "表示キュー上限###Queued presents"), present.maxQueuedFrames, 1,
-               static_cast<int>(m_performancePolicy.maxQueuedFrames));
-        ImGui::EndDisabled();
-        if (!present.isWaitableEnabled)
-        {
-            ImGui::TextWrapped(text("Queued presents requires Waitable presentation; the request is retained",
-                                    "表示キュー上限の適用には、待機可能な表示が必要です。要求値は保持されます。"));
-        }
-        // VSync を有効にすると両立できない Tearing を解除する
-        if (ImGui::Checkbox("VSync", &present.isVSyncEnabled) && present.isVSyncEnabled)
-        {
-            present.isTearingAllowed = false;
-        }
-        // Tearing を有効にすると VSync を解除する
-        if (ImGui::Checkbox(text("Allow tearing", "ティアリングを許可###Allow tearing"), &present.isTearingAllowed) &&
-            present.isTearingAllowed)
-        {
-            present.isVSyncEnabled = false;
-        }
-        ImGui::BeginDisabled(!performance_settings_controls(settings).canEditWaitMode);
-        int wait = static_cast<int>(frame.waitMode);
-        if (ImGui::Combo(text("Wait method", "待機方法###Wait method"), &wait,
-                         text("Sleep\0Sleep + short spin\0", "スリープ\0スリープ＋短いスピン待機\0")))
-        {
-            frame.waitMode = static_cast<FrameWaitMode>(wait);
-        }
-        ImGui::EndDisabled();
-        // FPS 無制限では時間制限用の待機設定を未適用として表示する
-        if (frame.maxFps == 0)
-        {
-            ImGui::TextWrapped(text("FPS wait method is inactive with an unlimited FPS request",
-                                    "FPS が無制限のときは FPS 制限の待機方法を適用しません。"));
-        }
-        ImGui::BeginDisabled(!performance_settings_controls(settings).canEditSpin);
-        int spin = static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(frame.spinDuration).count());
-        if (ImGui::SliderInt(text("Spin (us)", "スピン待機（us）###Spin (us)"), &spin, 0, 5000))
-        {
-            frame.spinDuration = std::chrono::microseconds(spin);
-        }
-        ImGui::EndDisabled();
-        if (!performance_settings_controls(settings).canEditSpin)
-        {
-            ImGui::TextWrapped(
-                text("Spin requires an FPS limit and Sleep + short spin; the request is retained",
-                     "スピン待機の適用には、FPS 上限と「スリープ＋短いスピン待機」が必要です。要求値は保持されます。"));
+                text("Display queue requested: %u / effective: %u", "表示キュー上限の要求値: %u / 適用値: %u"),
+                status.try_value()->requested.presentation.maxQueuedFrames, *queued);
         }
         else
         {
-            ImGui::TextWrapped(text("Spin is capped at 1/8 of the FPS period in both thread modes",
-                                    "スピン待機の上限は、どのスレッド構成でも FPS 間隔の 1/8 です。"));
+            ImGui::Text(text("Display queue requested: %u / effective: inactive (Waitable OFF)",
+                             "表示キュー上限の要求値: %u / 適用なし（待機可能な表示が無効）"),
+                        status.try_value()->requested.presentation.maxQueuedFrames);
         }
-        int sync = static_cast<int>(frame.syncMode);
-        if (ImGui::Combo(text("Synchronization", "同期方法###Synchronization"), &sync,
-                         text("Fixed period\0Presentation ready\0Display prediction\0",
-                              "固定間隔\0表示準備待ち\0表示時刻を予測\0")))
+        const char *modes[] = {text("Fixed period", "固定間隔"), text("Presentation ready", "表示準備待ち"),
+                               text("Display prediction", "表示時刻を予測")};
+        ImGui::Text(text("Sync requested: %s / effective: %s", "同期の要求値: %s / 適用値: %s"),
+                    modes[static_cast<int>(status.try_value()->requested.frame.syncMode)],
+                    modes[static_cast<int>(status.try_value()->effective.frame.syncMode)]);
+        if (status.try_value()->syncFallback != FrameSyncFallback::None)
         {
-            frame.syncMode = static_cast<FrameSyncMode>(sync);
+            ImGui::TextUnformatted(
+                status.try_value()->syncFallback == FrameSyncFallback::DisplayTimingUnavailable
+                    ? text("Fallback: prediction needs VSync and fresh DXGI statistics",
+                           "表示時刻の予測には VSync と最新の DXGI "
+                           "統計が必要なため、代替の同期方法を使用しています。")
+                    : text("Fallback: waitable presentation unavailable",
+                           "待機可能な表示を利用できないため、代替の同期方法を使用しています。"));
         }
-        ImGui::BeginDisabled(!performance_settings_controls(settings).canEditPredictionSlack);
-        int slack =
-            static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(frame.predictionSlack).count());
-        if (ImGui::SliderInt(text("Prediction slack (us)", "表示予測の余裕時間（us）###Prediction slack (us)"), &slack,
-                             0, 100000))
+        if (status.try_value()->requested.presentation.isTearingAllowed &&
+            !status.try_value()->effective.presentation.isTearingAllowed)
         {
-            frame.predictionSlack = std::chrono::microseconds(slack);
-        }
-        ImGui::EndDisabled();
-        if (!performance_settings_controls(settings).canEditPredictionSlack)
-        {
-            ImGui::TextWrapped(
-                text("Prediction slack requires Display prediction, Waitable and VSync; the request is retained",
-                     "余裕時間の適用には、表示時刻の予測、待機可能な表示、VSync が必要です。要求値は保持されます。"));
-        }
-        // 編集値を検証し、次の安全な Main 境界での適用を要求する
-        if (ImGui::Button(text("Apply", "適用###Apply")))
-        {
-            auto requested = request_performance_settings(settings);
-            m_settingsError = requested.has_value() ? std::string{} : requested.try_error()->operation;
-        }
-        ImGui::EndDisabled();
-        if (!m_settingsError.empty())
-        {
-            ImGui::Text(text("Settings error: %s", "設定エラー: %s"), m_settingsError.c_str());
+            ImGui::TextUnformatted(text("Tearing requested but unsupported by DXGI",
+                                        "ティアリングを許可する要求は DXGI でサポートされていません。"));
         }
     }
-    ImGui::End();
+    ImGui::BeginDisabled(isPending || !m_performancePolicy.usersMayEdit);
+    // Preset は編集値へ反映し、実行構成の変更は Apply まで保留する
+    if (ImGui::Button(text("Balanced", "バランス###Balanced")))
+    {
+        settings = performance_preset(PerformancePreset::Balanced);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(text("Low latency", "低遅延###Low latency")))
+    {
+        settings = performance_preset(PerformancePreset::LowLatency);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(text("Throughput", "スループット###Throughput")))
+    {
+        settings = performance_preset(PerformancePreset::Throughput);
+    }
+    // Policy を越える入力は要求時にも検証する。Widget の値だけを信用しない
+    auto slider = [](const char *a_label, std::uint32_t &a_value, int a_min, int a_max)
+    {
+        int value = static_cast<int>(a_value);
+        if (ImGui::SliderInt(a_label, &value, a_min, a_max))
+        {
+            a_value = static_cast<std::uint32_t>(value);
+            return true;
+        }
+        return false;
+    };
+    slider(text("FPS limit (0: unlimited)", "FPS 上限（0 で無制限）###FPS limit (0: unlimited)"), frame.maxFps,
+           m_performancePolicy.allowsUnlimitedFps ? 0 : 1, static_cast<int>(m_performancePolicy.maxFps));
+    // 一つの枠数から CPU / GPU 容量、Worker と先行数を同時に更新する
+    // CPU・GPU・先行数の Policy が許す共通の枠数上限を求める
+    const auto maxBuffering = (std::min)({8u, m_performancePolicy.maxCpuFrames, m_performancePolicy.maxGpuFrames,
+                                          (std::min)(m_performancePolicy.maxUpdateLeadFrames, 7u) + 1});
+    auto buffering = gpu.resourceFrameCount;
+    ImGui::BeginDisabled(maxBuffering == 0);
+    if (slider(text("Buffering (frames)", "バッファリング（フレーム数）###Buffering (frames)"), buffering, 1,
+               static_cast<int>((std::max)(maxBuffering, 1u))))
+    {
+        // Buffering 変更から CPU Snapshot・Worker・Update 先行数を一括導出する
+        auto edited = set_frame_buffering(settings, buffering);
+        if (!edited.has_value())
+        {
+            m_settingsError = edited.try_error()->operation;
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::Text(text("%s buffering: workers %s / CPU slots %u / update lead %u",
+                     "%sバッファリング: ワーカー %s / CPU 枠 %u / 更新先行数 %u"),
+                buffering == 1   ? text("Single", "シングル")
+                : buffering == 2 ? text("Double", "ダブル")
+                : buffering == 3 ? text("Triple", "トリプル")
+                                 : text("Multi-frame", "複数フレームの"),
+                frame.useWorkerThreads ? "ON" : "OFF", frame.maxFramesInFlight, update_lead_frames(frame));
+    slider(text("Unfinished GPU frames", "GPU 未完了フレーム上限###Unfinished GPU frames"), gpu.maxFramesInFlight,
+           1, static_cast<int>(gpu.resourceFrameCount));
+    slider(text("SwapChain buffers", "スワップチェーンのバッファー数###SwapChain buffers"), present.bufferCount, 2,
+           static_cast<int>(m_performancePolicy.maxSwapChainBuffers));
+    ImGui::Checkbox(text("Waitable presentation", "待機可能な表示###Waitable presentation"),
+                    &present.isWaitableEnabled);
+    ImGui::BeginDisabled(!performance_settings_controls(settings).canEditQueuedPresents);
+    slider(text("Queued presents", "表示キュー上限###Queued presents"), present.maxQueuedFrames, 1,
+           static_cast<int>(m_performancePolicy.maxQueuedFrames));
+    ImGui::EndDisabled();
+    if (!present.isWaitableEnabled)
+    {
+        ImGui::TextWrapped(text("Queued presents requires Waitable presentation; the request is retained",
+                                "表示キュー上限の適用には、待機可能な表示が必要です。要求値は保持されます。"));
+    }
+    // VSync を有効にすると両立できない Tearing を解除する
+    if (ImGui::Checkbox("VSync", &present.isVSyncEnabled) && present.isVSyncEnabled)
+    {
+        present.isTearingAllowed = false;
+    }
+    // Tearing を有効にすると VSync を解除する
+    if (ImGui::Checkbox(text("Allow tearing", "ティアリングを許可###Allow tearing"), &present.isTearingAllowed) &&
+        present.isTearingAllowed)
+    {
+        present.isVSyncEnabled = false;
+    }
+    ImGui::BeginDisabled(!performance_settings_controls(settings).canEditWaitMode);
+    int wait = static_cast<int>(frame.waitMode);
+    if (ImGui::Combo(text("Wait method", "待機方法###Wait method"), &wait,
+                     text("Sleep\0Sleep + short spin\0", "スリープ\0スリープ＋短いスピン待機\0")))
+    {
+        frame.waitMode = static_cast<FrameWaitMode>(wait);
+    }
+    ImGui::EndDisabled();
+    // FPS 無制限では時間制限用の待機設定を未適用として表示する
+    if (frame.maxFps == 0)
+    {
+        ImGui::TextWrapped(text("FPS wait method is inactive with an unlimited FPS request",
+                                "FPS が無制限のときは FPS 制限の待機方法を適用しません。"));
+    }
+    ImGui::BeginDisabled(!performance_settings_controls(settings).canEditSpin);
+    int spin = static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(frame.spinDuration).count());
+    if (ImGui::SliderInt(text("Spin (us)", "スピン待機（us）###Spin (us)"), &spin, 0, 5000))
+    {
+        frame.spinDuration = std::chrono::microseconds(spin);
+    }
+    ImGui::EndDisabled();
+    if (!performance_settings_controls(settings).canEditSpin)
+    {
+        ImGui::TextWrapped(
+            text("Spin requires an FPS limit and Sleep + short spin; the request is retained",
+                 "スピン待機の適用には、FPS 上限と「スリープ＋短いスピン待機」が必要です。要求値は保持されます。"));
+    }
+    else
+    {
+        ImGui::TextWrapped(text("Spin is capped at 1/8 of the FPS period in both thread modes",
+                                "スピン待機の上限は、どのスレッド構成でも FPS 間隔の 1/8 です。"));
+    }
+    int sync = static_cast<int>(frame.syncMode);
+    if (ImGui::Combo(text("Synchronization", "同期方法###Synchronization"), &sync,
+                     text("Fixed period\0Presentation ready\0Display prediction\0",
+                          "固定間隔\0表示準備待ち\0表示時刻を予測\0")))
+    {
+        frame.syncMode = static_cast<FrameSyncMode>(sync);
+    }
+    ImGui::BeginDisabled(!performance_settings_controls(settings).canEditPredictionSlack);
+    int slack =
+        static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(frame.predictionSlack).count());
+    if (ImGui::SliderInt(text("Prediction slack (us)", "表示予測の余裕時間（us）###Prediction slack (us)"), &slack,
+                         0, 100000))
+    {
+        frame.predictionSlack = std::chrono::microseconds(slack);
+    }
+    ImGui::EndDisabled();
+    if (!performance_settings_controls(settings).canEditPredictionSlack)
+    {
+        ImGui::TextWrapped(
+            text("Prediction slack requires Display prediction, Waitable and VSync; the request is retained",
+                 "余裕時間の適用には、表示時刻の予測、待機可能な表示、VSync が必要です。要求値は保持されます。"));
+    }
+    // 編集値を検証し、次の安全な Main 境界での適用を要求する
+    if (ImGui::Button(text("Apply", "適用###Apply")))
+    {
+        auto requested = request_performance_settings(settings);
+        m_settingsError = requested.has_value() ? std::string{} : requested.try_error()->operation;
+    }
+    ImGui::EndDisabled();
+    if (!m_settingsError.empty())
+    {
+        ImGui::Text(text("Settings error: %s", "設定エラー: %s"), m_settingsError.c_str());
+    }
     return Result<void>::success();
 }
 /// @brief ユーザーの FPS / 表示設定と独立した開発者の更新設定を下位 Host へ渡す

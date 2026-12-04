@@ -5,6 +5,7 @@ add_library(Cue.WindowsHost STATIC
     Private/PerformanceSettings.cpp
     Private/ProjectSceneAssets.cpp
     Private/ProductSceneAssets.cpp
+    Private/SceneAssetValues.cpp
 )
 
 target_include_directories(Cue.WindowsHost PUBLIC
@@ -13,9 +14,10 @@ target_include_directories(Cue.WindowsHost PUBLIC
 
 target_link_libraries(Cue.WindowsHost
     # 公開 Header の Platform、Frame と抽象 Graph 構築契約を利用側へ伝える
-    PUBLIC Cue.Platform Cue.Runtime.Frame Cue.Renderer.Passes Cue.Renderer.RHI Cue.Renderer.SceneRender Cue.Profiler
+    PUBLIC Cue.Platform Cue.Jobs Cue.Runtime.Frame Cue.Renderer.Passes Cue.Renderer.RHI Cue.Renderer.SceneRender Cue.Profiler
     # Win32 と DX12 の実装は Host 内部の依存に留める
-    PRIVATE Cue.Assets Cue.Platform.Windows Cue.Renderer.DX12 Cue.Runtime Cue.Logging windowscodecs ole32
+    PRIVATE Cue.Assets Cue.Scene Cue.Foundation.Windows Cue.Platform.Windows Cue.Renderer.DX12 Cue.Runtime Cue.Logging
+        windowscodecs ole32
 )
 
 target_compile_features(Cue.WindowsHost PUBLIC cxx_std_20)

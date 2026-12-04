@@ -243,45 +243,45 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
             if (ImGui::MenuItem(a_context.text("Exit", "終了###Exit")))
                 request(EditorActionKind::Exit);
         }
-        if (ImGui::BeginMenu(a_context.text("Edit", "編集###Edit"),
-                             a_document && a_context.isProjectOpen && !a_context.isPlaying))
+        if (ImGui::BeginMenu(a_context.text("Edit", "編集###Edit")))
         {
             MenuScope menu;
-            if (ImGui::MenuItem(a_context.text("Undo", "元に戻す###Undo"), "Ctrl+Z", false, a_document->can_undo()))
+            // 環境設定は Project 未選択でも開けるため、Scene に依存する操作だけを無効化する
+            const bool canEditScene = a_document && a_context.isProjectOpen && !a_context.isPlaying;
+            if (ImGui::MenuItem(a_context.text("Undo", "元に戻す###Undo"), "Ctrl+Z", false,
+                                canEditScene && a_document->can_undo()))
+            {
                 request(EditorActionKind::Undo);
-            if (ImGui::MenuItem(a_context.text("Redo", "やり直す###Redo"), "Ctrl+Y", false, a_document->can_redo()))
+            }
+            if (ImGui::MenuItem(a_context.text("Redo", "やり直す###Redo"), "Ctrl+Y", false,
+                                canEditScene && a_document->can_redo()))
+            {
                 request(EditorActionKind::Redo);
+            }
             ImGui::Separator();
             if (ImGui::MenuItem(a_context.text("Add Cube", "キューブを追加###Add Cube"), nullptr, false,
-                                a_isInputEnabled))
+                                canEditScene && a_isInputEnabled))
+            {
                 request(EditorActionKind::AddCube);
+            }
             if (ImGui::MenuItem(a_context.text("New Script...", "スクリプトを作成...###New Script..."), nullptr, false,
-                                a_isInputEnabled && can_create_editor_script(a_context)))
+                                canEditScene && a_isInputEnabled && can_create_editor_script(a_context)))
+            {
                 request_script_creation(a_state, a_actions);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem(a_context.text("Preferences...", "環境設定...###Preferences..."), nullptr, false,
+                                a_isInputEnabled && !a_context.isBuildConfirmationRequested))
+            {
+                a_state.isPreferencesVisible = true;
+                a_state.shouldFocusPreferences = true;
+            }
         }
         if (ImGui::BeginMenu(a_context.text("View", "表示###View")))
         {
             MenuScope menu;
             if (ImGui::MenuItem(a_context.text("Diagnostics", "診断###Diagnostics")))
                 request(EditorActionKind::ToggleDiagnostics);
-            if (ImGui::BeginMenu(a_context.text("Language", "言語###Language"), a_isInputEnabled))
-            {
-                MenuScope languageMenu;
-                // 言語名は各言語の表記で固定し、切り替え先を選び直せるようにする
-                constexpr std::array languages{EditorLanguage::English, EditorLanguage::Japanese};
-                for (const auto language : languages)
-                {
-                    const bool isSelected = language == a_context.language;
-                    if (ImGui::MenuItem(editor_text(language, "English", "日本語"), nullptr, isSelected) && !isSelected)
-                    {
-                        finish_transform_input(a_state, a_actions);
-                        EditorAction action;
-                        action.kind = EditorActionKind::SetLanguage;
-                        action.language = language;
-                        a_actions.push_back(std::move(action));
-                    }
-                }
-            }
             if (ImGui::MenuItem(a_context.text("Asset Browser", "アセットブラウザー###Asset Browser"), nullptr,
                                 a_state.isAssetBrowserVisible && a_context.hasAssetBrowser, a_context.hasAssetBrowser))
             {

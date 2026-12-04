@@ -1,143 +1,212 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <variant>
 
 #include <imgui_internal.h>
+
+#include <Scene/TransformMetadata.h>
 
 namespace cue
 {
 namespace
 {
+struct TransformFieldStyle
+{
+    std::string_view label;
+    float speed;
+};
+
+/// @brief 表示名と Drag の感度を保存用の Field ID から引く
+[[nodiscard]] TransformFieldStyle transform_field_style(std::string_view a_id, const EditorUiContext &a_context)
+{
+    if (a_id == k_transformPositionId)
+    {
+        return {a_context.text("Position", "位置"), 0.01f};
+    }
+    if (a_id == k_transformRotationId)
+    {
+        return {a_context.text("Rotation (degrees)", "回転（度）"), 0.5f};
+    }
+    if (a_id == k_transformScaleId)
+    {
+        return {a_context.text("Scale", "スケール"), 0.01f};
+    }
+    return {a_id, 0.01f};
+}
+
+/// @brief 入力中の角度を上書きしないよう、正本の同期時だけ Quaternion を Euler 度表示に変換する
+void synchronize_rotation_input(const math::floatTransform &a_transform, math::float3 &a_degrees)
+{
+    const auto field = std::ranges::find_if(k_transformFields, [](const TransformFieldMetadata &a_field)
+                                           { return a_field.property.id == k_transformRotationId; });
+    if (field == k_transformFields.end())
+    {
+        return;
+    }
+    const auto value = field->read(a_transform);
+    if (const auto *quaternion = std::get_if<math::floatQuaternion>(&value))
+    {
+        const auto euler = math::euler_xyz(*quaternion);
+        if (const auto *radians = euler.try_value())
+        {
+            a_degrees = {math::radians_to_degrees(radians->x), math::radians_to_degrees(radians->y),
+                         math::radians_to_degrees(radians->z)};
+        }
+    }
+}
+
+struct TransformFieldInput
+{
+    math::float3 values;
+    ImGuiID id;
+    bool changed;
+    bool activated;
+    bool deactivated;
+};
+
+/// @brief Authoring と Play が同じ Field の表示と ImGui の操作境界を使う
+[[nodiscard]] TransformFieldInput read_transform_input(const TransformFieldMetadata &a_field,
+                                                       const EditorUiContext &a_context,
+                                                       const math::floatTransform &a_transform,
+                                                       const math::float3 &a_rotationDegrees, const char *a_inputLabel)
+{
+    const auto id = a_field.property.id;
+    const auto style = transform_field_style(id, a_context);
+    const auto fieldValue = a_field.read(a_transform);
+    const auto *vector = std::get_if<math::float3>(&fieldValue);
+    const auto &displayed = vector ? *vector : a_rotationDegrees;
+    float values[] = {displayed.x, displayed.y, displayed.z};
+    ImGui::PushID(id.data(), id.data() + id.size());
+    ImGui::TextUnformatted(style.label.data(), style.label.data() + style.label.size());
+    ImGui::SetNextItemWidth(-1);
+    // 数値入力中の有効値も Draft へ反映し、Enter 前の Close でも未保存状態を検出できるようにする
+    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
+    const bool changed = ImGui::DragFloat3(a_inputLabel, values, style.speed, 0, 0, "%.3f");
+    ImGui::PopItemFlag();
+    const TransformFieldInput input{{values[0], values[1], values[2]}, ImGui::GetItemID(), changed,
+                                    ImGui::IsItemActivated(), ImGui::IsItemDeactivated()};
+    ImGui::PopID();
+    return input;
+}
+
+/// @brief 回転だけを Euler 度から Quaternion に戻し、登録された型付き Writer を通す
+[[nodiscard]] bool write_transform_input(const TransformFieldMetadata &a_field, math::floatTransform &a_transform,
+                                         const math::float3 &a_values)
+{
+    if (a_field.property.kind == PropertyValueKind::Quaternion)
+    {
+        const math::float3 radians{math::degrees_to_radians(a_values.x), math::degrees_to_radians(a_values.y),
+                                   math::degrees_to_radians(a_values.z)};
+        auto rotation = math::rotation_euler_xyz(radians);
+        return rotation.has_value() && a_field.write(a_transform, transformFieldValue{rotation.take_value()});
+    }
+    return a_field.write(a_transform, transformFieldValue{a_values});
+}
+
 /// @brief 選択と Revision が変わった時だけ正本から表示 Buffer を作り直す
 void synchronize_input(const SceneDocument &a_document, EditorUiState &a_state, const SceneObjectDescriptor *a_object)
 {
     const auto selected = a_document.selected_object_id();
     if (!a_state.needsSync && a_state.selectedId == selected &&
         (a_state.hasEdit || a_state.sourceRevision == a_document.revision()))
+    {
         return;
+    }
     if (a_state.selectedId != selected)
+    {
         a_state.hasInvalidRotationInput = false;
+    }
     a_state.selectedId = selected;
     a_state.sourceRevision = a_document.revision();
     a_state.hasTransform = a_object && a_object->transform.has_value();
     a_state.needsSync = false;
     if (!a_state.hasTransform)
-        return;
-    a_state.transform = *a_object->transform;
-    auto euler = math::euler_xyz(a_state.transform.rotation);
-    if (euler.has_value())
     {
-        const auto &radians = *euler.try_value();
-        a_state.rotationDegrees = {math::radians_to_degrees(radians.x), math::radians_to_degrees(radians.y),
-                                   math::radians_to_degrees(radians.z)};
+        return;
     }
+    a_state.transform = *a_object->transform;
+    synchronize_rotation_input(a_state.transform, a_state.rotationDegrees);
 }
 
 /// @brief 1 回の Drag / 数値入力を Begin → Preview → Commit の要求へ変換する
-Result<void> edit_transform_field(EditorUiState &a_state, std::vector<EditorAction> &a_actions, const char *a_label,
-                                  int a_field, math::float3 &a_values, float a_speed, bool a_isCancelling)
+void edit_transform_field(EditorUiState &a_state, std::vector<EditorAction> &a_actions, const EditorUiContext &a_context,
+                          const TransformFieldMetadata &a_field, int a_fieldIndex, bool a_isCancelling)
 {
-    float values[] = {a_values.x, a_values.y, a_values.z};
-    ImGui::PushID(a_field);
-    ImGui::TextUnformatted(a_label);
-    ImGui::SetNextItemWidth(-1);
-    // 数値入力中の有効値も Draft へ反映し、Enter 前の Close でも未保存状態を検出できるようにする
-    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
-    const bool changed = ImGui::DragFloat3("##Value", values, a_speed, 0, 0, "%.3f");
-    ImGui::PopItemFlag();
-    const bool activated = ImGui::IsItemActivated();
-    const bool deactivated = ImGui::IsItemDeactivated();
-    const ImGuiID inputId = ImGui::GetItemID();
-    ImGui::PopID();
+    const auto input = read_transform_input(a_field, a_context, a_state.transform, a_state.rotationDegrees, "##Value");
     // Widget 自身には Escape の復元と Deactivate を完了させ、外部操作は Cancel だけにまとめる
     if (a_isCancelling)
-        return Result<void>::success();
-    if (activated || (changed && !a_state.hasEdit))
+    {
+        return;
+    }
+    if (input.activated || (input.changed && !a_state.hasEdit))
     {
         finish_transform_input(a_state, a_actions);
         emit_editor_action(a_actions, EditorActionKind::BeginTransformEdit, a_state.selectedId);
         a_state.hasEdit = true;
-        a_state.activeField = a_field;
-        a_state.activeInputId = inputId;
+        a_state.activeField = a_fieldIndex;
+        a_state.activeInputId = input.id;
         a_state.needsSync = false;
     }
-    if (changed)
+    if (input.changed)
     {
-        const auto previous = a_values;
-        a_values = {values[0], values[1], values[2]};
-        bool canPreview = true;
-        if (a_field == 1)
+        const bool canPreview = write_transform_input(a_field, a_state.transform, input.values);
+        if (a_field.property.kind == PropertyValueKind::Quaternion)
         {
-            const math::float3 radians = {math::degrees_to_radians(a_values.x), math::degrees_to_radians(a_values.y),
-                                          math::degrees_to_radians(a_values.z)};
-            auto rotation = math::rotation_euler_xyz(radians);
-            a_state.hasInvalidRotationInput = !rotation.has_value();
-            if (rotation.has_value())
-                a_state.transform.rotation = rotation.take_value();
-            else
+            a_state.hasInvalidRotationInput = !canPreview;
+            // 不正な回転入力では直前の有効な角度を保持する
+            if (canPreview)
             {
-                // 不正な回転入力は直前の有効な姿勢を保持する。Editor 全体の停止理由にしない
-                a_values = previous;
-                canPreview = false;
+                a_state.rotationDegrees = input.values;
             }
         }
         if (canPreview)
+        {
             emit_editor_action(a_actions, EditorActionKind::PreviewTransform, a_state.selectedId, a_state.transform);
+        }
     }
-    if (a_state.hasEdit && a_state.activeField == a_field && deactivated)
+    if (a_state.hasEdit && a_state.activeField == a_fieldIndex && input.deactivated)
+    {
         finish_transform_input(a_state, a_actions);
-    return Result<void>::success();
+    }
 }
 
 /// @brief Play の入力だけを更新し、Authoring Transaction を開始せず確定境界への要求を返す
 void edit_play_transform_field(EditorUiState::PlayTransformInput &a_input, std::vector<EditorAction> &a_actions,
-                               const char *a_label, int a_field, math::float3 &a_values, float a_speed,
-                               bool a_isCancelling)
+                               const EditorUiContext &a_context, const TransformFieldMetadata &a_field,
+                               int a_fieldIndex, bool a_isCancelling)
 {
-    float values[] = {a_values.x, a_values.y, a_values.z};
-    ImGui::PushID(a_field);
-    ImGui::TextUnformatted(a_label);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
-    const bool changed = ImGui::DragFloat3("##PlayValue", values, a_speed, 0, 0, "%.3f");
-    ImGui::PopItemFlag();
-    const bool activated = ImGui::IsItemActivated();
-    const bool deactivated = ImGui::IsItemDeactivated();
-    const ImGuiID inputId = ImGui::GetItemID();
-    ImGui::PopID();
+    const auto input = read_transform_input(a_field, a_context, a_input.transform, a_input.rotationDegrees,
+                                            "##PlayValue");
     if (a_isCancelling)
+    {
         return;
-    if (activated || (changed && !a_input.hasEdit))
+    }
+    if (input.activated || (input.changed && !a_input.hasEdit))
     {
         a_input.initial = a_input.transform;
         a_input.hasEdit = true;
-        a_input.activeField = a_field;
-        a_input.activeInputId = inputId;
+        a_input.activeField = a_fieldIndex;
+        a_input.activeInputId = input.id;
     }
-    if (changed)
+    if (input.changed)
     {
-        const auto previous = a_input.transform;
-        const auto previousValues = a_values;
-        a_values = {values[0], values[1], values[2]};
-        bool isValid = true;
-        if (a_field == 1)
+        auto next = a_input.transform;
+        if (write_transform_input(a_field, next, input.values) && next.to_matrix().has_value())
         {
-            auto rotation = math::rotation_euler_xyz(math::float3{math::degrees_to_radians(a_values.x),
-                                                                  math::degrees_to_radians(a_values.y),
-                                                                  math::degrees_to_radians(a_values.z)});
-            isValid = rotation.has_value();
-            if (isValid)
-                a_input.transform.rotation = rotation.take_value();
-        }
-        if (isValid && a_input.transform.to_matrix().has_value())
-            emit_editor_action(a_actions, EditorActionKind::SetPlayTransform, a_input.objectId, a_input.transform);
-        else
-        {
-            a_input.transform = previous;
-            a_values = previousValues;
+            // 検証済みの入力だけを表示 Buffer と Play World へ反映する
+            a_input.transform = next;
+            if (a_field.property.kind == PropertyValueKind::Quaternion)
+            {
+                a_input.rotationDegrees = input.values;
+            }
+            emit_editor_action(a_actions, EditorActionKind::SetPlayTransform, a_input.objectId, next);
         }
     }
-    if (a_input.hasEdit && a_input.activeField == a_field && deactivated)
+    if (a_input.hasEdit && a_input.activeField == a_fieldIndex && input.deactivated)
     {
         a_input.hasEdit = false;
         a_input.activeField = -1;
@@ -154,37 +223,32 @@ void draw_play_transform(const SceneObjectDescriptor &a_object, const EditorUiCo
     {
         // 旧 Session / 選択の Scalar を新しい Object へ持ち越さない
         if (input.activeInputId && ImGui::GetActiveID() == input.activeInputId)
+        {
             ImGui::ClearActiveID();
+        }
         input = {};
         input.session = a_context.playSessionId;
         input.objectId = a_object.objectId;
     }
     if (!a_object.transform)
+    {
         return;
+    }
     if (!input.hasEdit)
     {
         input.transform = *a_object.transform;
-        auto euler = math::euler_xyz(input.transform.rotation);
-        if (euler.has_value())
-        {
-            const auto &radians = *euler.try_value();
-            input.rotationDegrees = {math::radians_to_degrees(radians.x), math::radians_to_degrees(radians.y),
-                                     math::radians_to_degrees(radians.z)};
-        }
+        synchronize_rotation_input(input.transform, input.rotationDegrees);
     }
     const bool cancelInput = !a_context.isPlayBusy && input.hasEdit && input.activeInputId &&
                              ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, input.activeInputId);
     ImGui::PushID("PlayTransform");
     const auto session = std::to_string(a_context.playSessionId);
     ImGui::PushID(session.c_str());
+    for (std::size_t index = 0; index < k_transformFields.size(); ++index)
     {
-        EditorDisabledScope disabled(a_context.isPlayBusy);
-        edit_play_transform_field(input, a_actions, a_context.text("Position", "位置"), 0, input.transform.position,
-                                  0.01f, cancelInput);
-        edit_play_transform_field(input, a_actions, a_context.text("Rotation (degrees)", "回転（度）"), 1,
-                                  input.rotationDegrees, 0.5f, cancelInput);
-        edit_play_transform_field(input, a_actions, a_context.text("Scale", "スケール"), 2, input.transform.scale,
-                                  0.01f, cancelInput);
+        const auto &field = k_transformFields[index];
+        const EditorDisabledScope disabled(a_context.isPlayBusy || !field.property.access.isEditable);
+        edit_play_transform_field(input, a_actions, a_context, field, static_cast<int>(index), cancelInput);
     }
     ImGui::PopID();
     ImGui::PopID();
@@ -313,22 +377,17 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
                              ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, a_state.activeInputId);
     if (a_state.hasTransform)
     {
-        EditorDisabledScope disabled(a_context.isPlaying);
-        auto position = edit_transform_field(a_state, a_actions, a_context.text("Position", "位置"), 0,
-                                             a_state.transform.position, 0.01f, cancelInput);
-        if (!position.has_value())
-            return position;
-        auto rotation = edit_transform_field(a_state, a_actions, a_context.text("Rotation (degrees)", "回転（度）"), 1,
-                                             a_state.rotationDegrees, 0.5f, cancelInput);
-        if (!rotation.has_value())
-            return rotation;
-        if (a_state.hasInvalidRotationInput)
-            ImGui::TextWrapped(a_context.text("Enter finite rotation values. The last valid rotation is kept.",
-                                              "有限の回転値を入力してください。直前の有効値を保持しています。"));
-        auto scale = edit_transform_field(a_state, a_actions, a_context.text("Scale", "スケール"), 2,
-                                          a_state.transform.scale, 0.01f, cancelInput);
-        if (!scale.has_value())
-            return scale;
+        for (std::size_t index = 0; index < k_transformFields.size(); ++index)
+        {
+            const auto &field = k_transformFields[index];
+            const EditorDisabledScope disabled(!field.property.access.can_edit_saved_value());
+            edit_transform_field(a_state, a_actions, a_context, field, static_cast<int>(index), cancelInput);
+            if (field.property.kind == PropertyValueKind::Quaternion && a_state.hasInvalidRotationInput)
+            {
+                ImGui::TextWrapped(a_context.text("Enter finite rotation values. The last valid rotation is kept.",
+                                                  "有限の回転値を入力してください。直前の有効値を保持しています。"));
+            }
+        }
         ImGui::Spacing();
         ImGui::TextDisabled(a_context.text("Drag to edit. Double-click for a value.",
                                            "ドラッグで調整し、ダブルクリックで値を入力できます。"));

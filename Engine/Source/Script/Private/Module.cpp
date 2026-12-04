@@ -166,7 +166,8 @@ struct ScriptModule::State final
         if (a_type >= state.registrations.size() || a_index >= state.registrations[a_type].descriptor.properties.size())
             return invalid_status("Script.property_info.index");
         const auto &property = state.registrations[a_type].descriptor.properties[a_index];
-        *a_info = {borrow(property.propertyId), borrow(property.displayName), default_value(property)};
+        *a_info = {borrow(property.propertyId), borrow(property.displayName), default_value(property),
+                   property.access.isEditable ? 1u : 0u, property.access.isPersistent ? 1u : 0u};
         return {};
     }
     /// @brief ID と型を検証した後だけ SDK の Setter を実行する
@@ -177,7 +178,8 @@ struct ScriptModule::State final
             a_instance.hasFailed)
             return invalid_status("Script.set_property.arguments");
         const std::string_view id{a_id.data, a_id.size};
-        const auto &properties = a_state.registrations[a_instance.typeIndex].descriptor.properties;
+        const auto &registration = a_state.registrations[a_instance.typeIndex];
+        const auto &properties = registration.descriptor.properties;
         const auto found = std::find_if(properties.begin(), properties.end(),
                                         [&](const auto &a_property) { return a_property.propertyId == id; });
         if (found == properties.end() || static_cast<std::uint32_t>(found->kind) != a_value.kind)
@@ -187,7 +189,15 @@ struct ScriptModule::State final
         value.kind = found->kind;
         value.number = a_value.number;
         value.boolean = a_value.boolean != 0;
-        return invoke(a_instance, [&]() { return a_instance.behaviour->set_property(id, value); });
+        return invoke(a_instance, [&]()
+                      {
+                          if (!registration.setters.empty())
+                          {
+                              const auto index = static_cast<std::size_t>(found - properties.begin());
+                              return registration.setters[index](*a_instance.behaviour, value);
+                          }
+                          return a_instance.behaviour->set_property(id, value);
+                      });
     }
     /// @brief Factory と既定値の適用が全て成功してから Token を公開する
     static CueScriptStatus CUE_SCRIPT_CALL create(void *a_context, std::uint32_t a_type,
@@ -392,6 +402,14 @@ Result<std::unique_ptr<ScriptModule>> ScriptModule::create(std::vector<ScriptReg
             if (!registration.create || !typeIds.insert(type.typeId).second)
                 return Result<std::unique_ptr<ScriptModule>>::failure(
                     {ErrorCategory::InvalidArgument, "ScriptModule.type"});
+            if (!registration.setters.empty() &&
+                (registration.setters.size() != type.properties.size() ||
+                 std::any_of(registration.setters.begin(), registration.setters.end(),
+                             [](const auto &a_setter) { return !a_setter; })))
+            {
+                return Result<std::unique_ptr<ScriptModule>>::failure(
+                    {ErrorCategory::InvalidArgument, "ScriptModule.property_bindings"});
+            }
         }
         auto state = std::make_unique<State>();
         state->registrations = std::move(a_registrations);

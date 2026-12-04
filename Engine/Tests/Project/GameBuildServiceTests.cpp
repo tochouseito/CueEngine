@@ -277,9 +277,32 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(wait(*service, cue::GameBuildState::Failed));
         CHECK(!service->launch().has_value());
     }
-    CHECK(write(files, mode, "success"));
+    CHECK(write(files, mode, "packed-wrong-scene"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation == "GameBuild.package_scene_identity");
+    CHECK(write(files, mode, "packed-scene-missing"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation.starts_with("AssetPack.scene_missing:"));
+    CHECK(write(files, mode, "packed"));
     CHECK(service->start(*project.try_value(), target).has_value());
     CHECK(wait(*service, cue::GameBuildState::Succeeded));
+    auto copiedScene = files.exists(path(service->status().outputDirectory.join("Content/Scenes/Start.cuescene")));
+    CHECK(copiedScene.has_value() && !*copiedScene.try_value());
+    CHECK(write(files, mode, "packed-cooked-missing"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation == "GameBuild.cooked_shaders_missing");
+    CHECK(write(files, mode, "packed-cooked-corrupt"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation.starts_with("AssetPack.shader_bytecode:"));
+    CHECK(write(files, mode, "packed-cooked"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Succeeded));
+    auto compiler = files.exists(path(service->status().outputDirectory.join("dxcompiler.dll")));
+    CHECK(compiler.has_value() && !*compiler.try_value());
     // 完了後に失われた Marker を、前回の成功状態だけで起動しない
     CHECK(files.remove(path(service->status().outputDirectory.join("GamePackage.cuepackage"))).has_value());
     CHECK(!service->launch().has_value());

@@ -36,6 +36,14 @@ std::string replace(std::string_view a_before, std::string_view a_after)
     text.replace(text.find(a_before), a_before.size(), a_after);
     return text;
 }
+/// @brief 同じ起動条件を Scene Asset ID を指定する V2 設定で作る
+std::string packed_config()
+{
+    auto text = replace("startupScene=Content/Scenes/Main.cuescene",
+                        "startupSceneAssetId=8d94c2b1-9b6a-435c-ade7-c01f473c3951");
+    text.replace(0, std::string_view("formatVersion=1").size(), "formatVersion=2");
+    return text;
+}
 /// @brief 検証 Fixture の小さい File を抽象 FileSystem で書く
 bool write(cue::IFileSystem &a_files, const cue::Path &a_file, std::string_view a_text)
 {
@@ -53,6 +61,21 @@ int test_parse()
     CHECK(config.has_value());
     CHECK(config.try_value()->windowTitle == "回転 Cube" &&
           config.try_value()->startupScene.utf8() == "Content/Scenes/Main.cuescene");
+    auto packed = cue::parse_game_startup(packed_config());
+    CHECK(packed.has_value() && packed.try_value()->startupScene.utf8().empty() &&
+          packed.try_value()->startupSceneAssetId == "8d94c2b1-9b6a-435c-ade7-c01f473c3951");
+    CHECK(config.try_value()->streamingMaxQueued == 256 &&
+          packed.try_value()->streamingCpuCacheBytes == 64u * 1024u * 1024u &&
+          packed.try_value()->streamingGpuTextureBytes == 256ull * 1024ull * 1024ull);
+    const auto streaming = cue::parse_game_startup(packed_config() +
+        "streamingMaxQueued=3\nstreamingCpuCacheMiB=16\nstreamingGpuTextureMiB=0\n");
+    CHECK(streaming.has_value() && streaming.try_value()->streamingMaxQueued == 3 &&
+          streaming.try_value()->streamingCpuCacheBytes == 16u * 1024u * 1024u &&
+          streaming.try_value()->streamingGpuTextureBytes == 0);
+    CHECK(!cue::parse_game_startup(packed_config() + "startupScene=Content/Scenes/Main.cuescene\n").has_value());
+    auto invalidId = packed_config();
+    invalidId.replace(invalidId.find("8d94c2b1"), 8, "not-a-uuid");
+    CHECK(!cue::parse_game_startup(invalidId).has_value());
     auto other = cue::parse_game_startup(replace("platform=Windows", "platform=OtherPlatform"));
     CHECK(other.has_value() && other.try_value()->platform == "OtherPlatform");
     CHECK(cue::parse_game_startup(replace("targetFramesPerSecond=60", "targetFramesPerSecond=0")).has_value());
@@ -60,6 +83,9 @@ int test_parse()
          {std::string{},
           std::string(k_config) + "unexpected=true\n",
           std::string(k_config) + "windowWidth=12\n",
+          packed_config() + "streamingMaxQueued=0\n",
+          packed_config() + "streamingCpuCacheMiB=-1\n",
+          packed_config() + "streamingGpuTextureMiB=65537\n",
           replace("formatVersion=1", "formatVersion=2"),
           replace("projectId=7f533c49-d416-47ea-98c1-026822b1e6ed", "projectId=bad"),
           replace("windowWidth=1280", "windowWidth=0"),
@@ -151,6 +177,19 @@ int test_files()
     CHECK(files.rename(marker, path(moved.join("GamePackage.cuepackage"))).has_value());
     CHECK(files.rename(path(fixture.root.join("Content")), path(moved.join("Content"))).has_value());
     CHECK(cue::load_game_startup(files, moved).has_value());
+
+    // V2 の設定は、パックの配置を検証し、外部 Scene を必要としない
+    const auto movedConfig = path(moved.join("GameStartup.cueapp"));
+    const auto movedScene = path(moved.join("Content/Scenes/Main.cuescene"));
+    const auto pack = path(moved.join("Content/Assets.cuepak"));
+    CHECK(write(files, movedConfig, packed_config()) && files.remove(movedScene).has_value());
+    const auto missing = cue::load_game_startup(files, moved);
+    CHECK(!missing.has_value() && missing.try_error()->operation == "GameStartup.asset_pack_missing");
+    CHECK(write(files, pack, "The pack loader validates contents separately"));
+    CHECK(cue::load_game_startup(files, moved).has_value());
+    StartupProbe packedProbe(files);
+    packedProbe.isContentLink = true;
+    CHECK(!cue::load_game_startup(packedProbe, moved).has_value());
     return 0;
 }
 } // namespace

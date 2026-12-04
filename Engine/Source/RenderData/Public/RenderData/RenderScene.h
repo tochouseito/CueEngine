@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -9,6 +10,8 @@
 
 namespace cue
 {
+struct TextureResource;
+
 /// @brief 描画 Frame が所有する Camera の値。Aspect は描画先の寸法から決める
 struct RenderCameraData final
 {
@@ -18,12 +21,13 @@ struct RenderCameraData final
     float farClip = 1000.0f;
 };
 
-/// @brief World の Component を参照せず、行列と永続 Mesh / Material ID を独立して保持する
+/// @brief 行列と Mesh / Material ID、実行時に指定した CPU Texture の所有参照を保持する
 struct RenderObjectData final
 {
     math::float4x4 world;
     std::string meshId;
     std::optional<std::string> materialId;
+    std::shared_ptr<const TextureResource> textureOverride;
 };
 
 /// @brief 更新側から描画側へ Move する所有値。Entity / Component / Window の Pointer は持たない

@@ -1,14 +1,15 @@
-# Windows 固有の文字変換とプロセス引数の規則を Foundation に置く
+# Windows 固有の文字変換・プロセス引数・UUID 生成を Foundation に置く
 add_library(Cue.Foundation.Windows STATIC
     Private/CommandLine.cpp
     Private/UtfConversion.cpp
+    Private/Uuid.cpp
 )
 
 target_include_directories(Cue.Foundation.Windows PUBLIC
     Public
 )
 
-target_link_libraries(Cue.Foundation.Windows PUBLIC Cue.Foundation)
+target_link_libraries(Cue.Foundation.Windows PUBLIC Cue.Foundation PRIVATE ole32)
 
 target_compile_features(Cue.Foundation.Windows PUBLIC cxx_std_20)
 

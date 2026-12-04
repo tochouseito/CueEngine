@@ -8,43 +8,83 @@ namespace
 class RotateCubeBehaviour final : public cue::Behaviour
 {
   public:
-    /// @brief 公開 Schema の設定を受け取る。変更途中の実行 Instance を黙って継続しない
-    [[nodiscard]] cue::Result<void> set_property(std::string_view a_id,
-                                                 const cue::ScriptPropertyValue &a_value) override
+    /// @brief 保存済み Scene と同じ ID を使い、設定とメンバーを結び付ける
+    [[nodiscard]] static cue::ScriptRegistration registration();
+
+    /// @brief Space で戻る位置を、Scene から読み込んだ値で覚える
+    void start() override
     {
-        if (a_id == "speed" && a_value.kind == cue::ScriptPropertyKind::Number && std::isfinite(a_value.number) &&
-            std::abs(a_value.number) <= 36000.0)
+        auto initial = transform.get();
+        if (!initial.has_value())
         {
-            m_speedDegrees = static_cast<float>(a_value.number);
-            return cue::Result<void>::success();
+            throw *initial.try_error();
         }
-        if (a_id == "isRotating" && a_value.kind == cue::ScriptPropertyKind::Boolean)
-        {
-            m_isRotating = a_value.boolean;
-            return cue::Result<void>::success();
-        }
-        return cue::Result<void>::failure({cue::ErrorCategory::InvalidArgument, "RotateCube.property"});
+        m_spawn = initial.try_value()->position;
     }
-    /// @brief 時間差に比例して回転し、暗黙操作の失敗は Module の Callback 境界へ伝える
+
+    /// @brief WASD で移動し、Space の押下で初期位置へ戻す。回転は既存の設定に従う
     void update() override
     {
-        if (!m_isRotating)
-            return;
-        transform.rotate.y += m_speedDegrees * delta_time_seconds();
+        auto state = input();
+        if (!state.has_value())
+        {
+            throw *state.try_error();
+        }
+        const auto &keys = *state.try_value();
+        if (keys.was_pressed(cue::GameKey::Space))
+        {
+            auto pose = transform.get();
+            if (!pose.has_value())
+            {
+                throw *pose.try_error();
+            }
+            pose.try_value()->position = m_spawn;
+            auto reset = transform.set(*pose.try_value());
+            if (!reset.has_value())
+            {
+                throw *reset.try_error();
+            }
+        }
+        else
+        {
+            const auto x = static_cast<float>(keys.is_down(cue::GameKey::D)) - keys.is_down(cue::GameKey::A);
+            const auto y = static_cast<float>(keys.is_down(cue::GameKey::W)) - keys.is_down(cue::GameKey::S);
+            if (x != 0 || y != 0)
+            {
+                const auto directionScale = (x != 0 && y != 0) ? 0.70710678f : 1.0f;
+                const auto step = 1.5f * directionScale * delta_time_seconds();
+                auto moved = transform.translate(x * step, y * step);
+                if (!moved.has_value())
+                {
+                    throw *moved.try_error();
+                }
+            }
+        }
+        if (m_isRotating)
+        {
+            const auto speed = m_isReversed ? -m_speedDegreesPerSecond : m_speedDegreesPerSecond;
+            transform.rotate.y += speed * delta_time_seconds();
+        }
     }
 
   private:
-    float m_speedDegrees = 90;
-    bool m_isRotating = true;
+    cue::math::float3 m_spawn;
+    float m_speedDegreesPerSecond = 0;
+    bool m_isRotating = false;
+    bool m_isReversed = false;
 };
+
+cue::ScriptRegistration RotateCubeBehaviour::registration()
+{
+    return cue::make_script_registration<RotateCubeBehaviour>(
+        "sample.RotateCube", "Rotate Cube", 2,
+        {cue::bind_script_property("speed", "Rotation speed (degrees/sec)", &RotateCubeBehaviour::m_speedDegreesPerSecond,
+                                   90.0f, [](double a_speed) { return std::abs(a_speed) <= 36000.0; }),
+         cue::bind_script_property("isRotating", "Rotate", &RotateCubeBehaviour::m_isRotating, true),
+         cue::bind_script_property("reverse", "Reverse", &RotateCubeBehaviour::m_isReversed, false)});
+}
 
 } // namespace
 
 // 共通 Module 入口から呼ぶ、この Script の型登録を定義する
-CUE_DEFINE_SCRIPT(RotateCubeBehaviour,
-                  cue::make_script_registration<RotateCubeBehaviour>(
-                      {"sample.RotateCube",
-                       "Rotate Cube",
-                       1,
-                       {{"speed", "Speed (degrees/sec)", cue::ScriptPropertyKind::Number, 90, false},
-                        {"isRotating", "Rotate", cue::ScriptPropertyKind::Boolean, 0, true}}}))
+CUE_DEFINE_SCRIPT(RotateCubeBehaviour, RotateCubeBehaviour::registration())

@@ -77,6 +77,16 @@ class Behaviour
     {
         return m_callback ? m_callback->update.tick : 0;
     }
+    /// @brief 現在の更新で使うゲーム入力を所有値で取得する
+    /// 開始・停止のコールバックでは押下や移動のない状態を返す
+    [[nodiscard]] Result<GameInputFrame> input() const
+    {
+        if (!m_callback)
+        {
+            return Result<GameInputFrame>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.input();
+    }
     /// @brief 自分の Component を Callback 中に所有値として取得する
     template <typename T> [[nodiscard]] Result<T> get_component() const
     {
@@ -94,6 +104,57 @@ class Behaviour
             return Result<GameObject>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
         }
         return m_callback->object.find_by_name(a_name);
+    }
+    /// @brief 現在の Scene に Asset の非同期要求を登録する。参照 ID は次の Callback でも利用できる
+    [[nodiscard]] Result<CueScriptAssetRequest> request_asset(std::string_view a_id, ScriptAssetKind a_kind) const
+    {
+        if (!m_callback)
+            return Result<CueScriptAssetRequest>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.request_asset(a_id, a_kind);
+    }
+    /// @brief 現在の Scene が後で使う Asset を通常要求より低い優先度で先読みする
+    [[nodiscard]] Result<CueScriptAssetRequest> prefetch_asset(std::string_view a_id, ScriptAssetKind a_kind) const
+    {
+        if (!m_callback)
+        {
+            return Result<CueScriptAssetRequest>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.prefetch_asset(a_id, a_kind);
+    }
+    /// @brief 所属 Scene の Asset が CPU 上で利用可能か、失敗・取消を含めて待機せず確認する
+    [[nodiscard]] Result<ScriptAssetStatus> asset_status(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<ScriptAssetStatus>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.asset_status(a_request);
+    }
+    /// @brief 所属 Scene の要求を取り消す。他の要求が同じ Asset を待っている場合は読込を続ける
+    [[nodiscard]] Result<void> cancel_asset(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.cancel_asset(a_request);
+    }
+    /// @brief 所属 Scene が保有する参照を解放する。解放しなかった参照は Scene の破棄時に回収する
+    [[nodiscard]] Result<void> release_asset(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.release_asset(a_request);
+    }
+    /// @brief CPU 読込済みの Texture を自身へ適用し、描画は GPU 転送の完了を待って切り替える
+    [[nodiscard]] Result<void> set_base_color_texture(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.set_base_color_texture(a_request);
+    }
+    /// @brief 自身の Texture 指定を外して元の Material へ戻す
+    [[nodiscard]] Result<void> clear_base_color_texture() const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.clear_base_color_texture();
     }
     /// @brief 同じ Scene Instance の Object 名で起動済みの T を解決する
     /// Owner Thread の現在の Callback 中だけ利用する。同じ型の割当が複数ある場合は ID を指定する

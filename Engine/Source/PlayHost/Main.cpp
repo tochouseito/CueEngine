@@ -297,6 +297,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     bool shouldStop = false;
     std::uint64_t ticks = 0;
     std::optional<std::uint64_t> pendingView;
+    cue::GameInputState gameInput;
     // IPC は World の更新中に適用せず、Owner Thread 上の次の更新前で確定する
     const auto processCommands = [&]() -> cue::Result<void>
     {
@@ -315,6 +316,16 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 if (!a_options.isEmbedded || pendingView)
                     return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Play.view.request"});
                 pendingView = command.requestId;
+                continue;
+            }
+            if (command.kind == cue::PlayCommand::Kind::Input)
+            {
+                if (!a_options.isEmbedded)
+                {
+                    return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Play.input.embedded"});
+                }
+                // 同一 Tick の前に届いた押下 / 解放をまとめ、押されている状態だけは次 Tick へ残す
+                gameInput.merge(command.input);
                 continue;
             }
             if (command.kind == cue::PlayCommand::Kind::SetTransform)
@@ -366,7 +377,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         auto registered = controller.register_callbacks(
             [&](std::uint64_t, std::stop_token)
             {
-                auto updated = session->update(std::chrono::nanoseconds(16'666'667));
+                auto updated = session->update(std::chrono::nanoseconds(16'666'667), gameInput.take_frame());
                 if (updated.has_value())
                     ++ticks;
                 return updated;

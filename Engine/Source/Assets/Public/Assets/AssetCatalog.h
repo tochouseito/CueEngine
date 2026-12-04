@@ -7,7 +7,9 @@
 #include <string_view>
 #include <vector>
 
+#include <Assets/AssetId.h>
 #include <Assets/ModelAsset.h>
+#include <Assets/TextureData.h>
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
 #include <Foundation/Uuid.h>
@@ -15,19 +17,6 @@
 namespace cue
 {
 class IFileSystem;
-
-enum class AssetKind
-{
-    Texture,
-    Material,
-    Model
-};
-
-enum class TextureColorSpace
-{
-    Srgb,
-    Linear
-};
 
 /// @brief 同じ永続 ID をプロジェクト索引と製品パック索引に使う
 [[nodiscard]] inline bool is_valid_asset_id(std::string_view a_text) noexcept
@@ -41,6 +30,8 @@ struct TextureAsset final
     std::string assetId;
     Path source;
     TextureColorSpace colorSpace = TextureColorSpace::Srgb;
+    // Scene から参照されない場合も、製品 App の実行時読込みに使えるよう Cook の対象に加える
+    bool isPackageRequested = false;
 };
 
 /// @brief .cuemat の Material 定義と参照テクスチャの永続 ID
@@ -64,6 +55,9 @@ class AssetCatalog final
     /// 外部 Link をたどらず、FileSystem は呼出中だけ借用する。失敗時に部分索引を公開しない
     [[nodiscard]] static Result<AssetCatalog> load(IFileSystem &a_files, const Path &a_contentRoot);
 
+    /// @brief 期待する種類の Project Asset または組み込み Asset を解決できるか検証する
+    [[nodiscard]] Result<void> lookup(const AssetId &a_id) const;
+
     /// @brief 種類を照合して Texture を借用する。無効 ID・欠落・型違いを区別する
     [[nodiscard]] Result<const TextureAsset *> texture(std::string_view a_assetId) const;
     /// @brief 種類を照合して Material を借用する。無効 ID・欠落・型違いを区別する
@@ -86,7 +80,7 @@ class AssetCatalog final
     std::vector<ModelAsset> m_models;
 };
 
-/// @brief Content 内の既存 PNG を登録する。再 Import では既存 ID と色空間を再利用する
+/// @brief Content 内の既存 PNG を登録する。再 Import では既存 ID と Metadata の設定を再利用する
 /// Root と PNG は絶対 Path で指定し、FileSystem は呼出中だけ借用する
 /// 新規 Metadata は書込み成功後に公開する。既存 Metadata を置換しない
 /// 同じ Content の書込み操作は呼出側で直列化する

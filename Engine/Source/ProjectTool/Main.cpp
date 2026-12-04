@@ -4,14 +4,9 @@
 #include <string>
 #include <string_view>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-
-#include <objbase.h>
-
 #include <EngineInstallation/EngineInstallation.h>
 #include <Foundation/Windows/UtfConversion.h>
+#include <Foundation/Windows/Uuid.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Project/Project.h>
 #include <ProjectTools/ProjectCreator.h>
@@ -53,21 +48,6 @@ void respond(bool a_success, const cue::ProjectCreation &a_created, std::string_
                       "}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
     std::fflush(stdout);
-}
-
-/// @brief UUID の生成だけを Windows に委譲し、共通作成処理へ所有 UTF-8 値を渡す
-cue::Result<std::string> generate_id()
-{
-    GUID guid{};
-    const auto status = CoCreateGuid(&guid);
-    if (FAILED(status))
-        return cue::Result<std::string>::failure(
-            {cue::ErrorCategory::PlatformFailure, "ProjectTool.CoCreateGuid", status});
-    char text[37]{};
-    std::snprintf(text, sizeof(text), "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", guid.Data1, guid.Data2,
-                  guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3], guid.Data4[4], guid.Data4[5],
-                  guid.Data4[6], guid.Data4[7]);
-    return cue::Result<std::string>::success(text);
 }
 
 /// @brief 既知の Flag を一度ずつ読み、Path も Shell を介さない個別引数として受け取る
@@ -146,11 +126,20 @@ int wmain(int a_count, wchar_t **a_arguments)
                     "Validated");
             return 0;
         }
-        if (command != L"create" || values.size() != 5 || !values.contains("--directory") ||
+        const auto scriptModeArgument = values.find("--script-mode");
+        const bool hasExplicitScriptMode = scriptModeArgument != values.end();
+        if (command != L"create" || values.size() != (hasExplicitScriptMode ? 6u : 5u) || !values.contains("--directory") ||
             !values.contains("--name") || !values.contains("--application-name") || !values.contains("--template") ||
             !values.contains("--engine-version"))
         {
             respond(false, {}, "ProjectTool.arguments");
+            return 1;
+        }
+        const auto scriptMode = hasExplicitScriptMode ? cue::parse_project_script_mode(scriptModeArgument->second)
+                                                       : std::optional{cue::ProjectScriptMode::NativeCpp};
+        if (!scriptMode)
+        {
+            respond(false, {}, "ProjectTool.script_mode");
             return 1;
         }
         auto directory = cue::Path::create(values["--directory"]);
@@ -164,8 +153,9 @@ int wmain(int a_count, wchar_t **a_arguments)
         }
         cue::ProjectCreateDesc descriptor{
             directory.take_value(), values["--name"], values["--application-name"], values["--engine-version"],
-            values["--template"] == "RotateCube" ? cue::ProjectTemplate::RotateCube : cue::ProjectTemplate::Empty3D};
-        auto result = cue::create_project(*files, *templates.try_value(), descriptor, generate_id);
+            values["--template"] == "RotateCube" ? cue::ProjectTemplate::RotateCube : cue::ProjectTemplate::Empty3D,
+            *scriptMode};
+        auto result = cue::create_project(*files, *templates.try_value(), descriptor, cue::create_windows_uuid);
         if (!result.has_value())
         {
             respond(false, {}, result.try_error()->operation);

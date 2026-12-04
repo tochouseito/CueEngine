@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 3, 4);
+    append(a_bytes, 4, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -56,8 +57,8 @@ std::uint64_t integer(const std::vector<std::uint8_t> &a_bytes, std::size_t a_of
     return value;
 }
 
-/// @brief 親の取得要求を期限付きで受け、その Request ID を不正 Payload の応答に使う
-std::uint64_t wait_view(HANDLE a_pipe)
+/// @brief 親の指定 Command を期限付きで受け、旧世代の子へ新しい入力が来ていないかも検査できる
+std::optional<std::uint64_t> wait_command(HANDLE a_pipe, std::uint32_t a_kind, bool a_rejectInput = false)
 {
     const auto deadline = GetTickCount64() + 5000;
     std::vector<std::uint8_t> bytes;
@@ -65,30 +66,37 @@ std::uint64_t wait_view(HANDLE a_pipe)
     {
         DWORD available = 0;
         if (!PeekNamedPipe(a_pipe, nullptr, 0, nullptr, &available, nullptr))
-            return 0;
+            return std::nullopt;
         if (available)
         {
             const auto previous = bytes.size();
             if (previous + available > 5 * 1024 * 1024)
-                return 0;
+                return std::nullopt;
             bytes.resize(previous + available);
             DWORD received = 0;
             if (!ReadFile(a_pipe, bytes.data() + previous, available, &received, nullptr))
-                return 0;
+                return std::nullopt;
             bytes.resize(previous + received);
             while (bytes.size() >= 32)
             {
                 const auto length = integer(bytes, 12, 4);
                 if (bytes.size() - 32 < length)
                     break;
-                if (integer(bytes, 8, 4) == 5)
+                const auto kind = integer(bytes, 8, 4);
+                if (a_rejectInput && kind == 7)
+                {
+                    return std::nullopt;
+                }
+                if (kind == a_kind)
+                {
                     return integer(bytes, 24, 8);
+                }
                 bytes.erase(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(32 + length));
             }
         }
         Sleep(1);
     }
-    return 0;
+    return std::nullopt;
 }
 } // namespace
 
@@ -137,6 +145,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 append(payload, 0, 8);
                 append(payload, 0, 4);
                 text(payload, std::string(240, 'P'));
+                append(payload, property == 31 ? 0 : 1, 4);
+                append(payload, property == 30 ? 0 : 1, 4);
             }
         }
         message(bytes, 101, static_cast<std::uint32_t>(payload.size()), session);
@@ -147,6 +157,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         message(bytes, 101, 4, session);
         append(bytes, 0, 4);
         message(bytes, 102, 0, session);
+        if (module.find(L"legacy-input") != std::wstring::npos)
+        {
+            DWORD written = 0;
+            const bool hasSent = WriteFile(pipe, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                                 written == bytes.size();
+            const bool hasStopped = hasSent && wait_command(pipe, 2, true).has_value();
+            CloseHandle(pipe);
+            return hasStopped ? 0 : 1;
+        }
         if (module.find(L"bad-view-") != std::wstring::npos)
         {
             DWORD written = 0;
@@ -157,8 +176,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 return 1;
             }
             bytes.clear();
-            const auto request = wait_view(pipe);
-            if (!request)
+            const auto request = wait_command(pipe, 5);
+            if (!request || !*request)
             {
                 CloseHandle(pipe);
                 return 1;
@@ -184,7 +203,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             }
             append(payload, 0, 4);
             message(bytes, 106, static_cast<std::uint32_t>(payload.size()), session,
-                    module.find(L"request") != std::wstring::npos ? request + 1 : request);
+                    module.find(L"request") != std::wstring::npos ? *request + 1 : *request);
             bytes.insert(bytes.end(), payload.begin(), payload.end());
         }
         else if (module.find(L"bad-transform-ack") != std::wstring::npos)
