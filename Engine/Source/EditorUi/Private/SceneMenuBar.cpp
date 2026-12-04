@@ -47,14 +47,13 @@ class ConfigurationComboScope final
 
 /// @brief Host が所有する Game 構成を表示し、変更を所有 Action だけで要求する
 void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEnabled, EditorUiState &a_state,
-                             std::vector<EditorAction> &a_actions)
+                             std::vector<EditorAction> &a_actions, float a_width)
 {
     const bool canSelect = a_isInputEnabled && a_context.isProjectOpen && a_context.script.canSelectConfiguration &&
                            !a_context.isPlaying && !a_context.isPlayBusy && !a_context.script.isBusy &&
                            !a_context.build.isBuilding && !a_context.build.isApplicationRunning;
     EditorDisabledScope disabled(!canSelect);
-    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Development").x + ImGui::GetFrameHeight() +
-                            ImGui::GetStyle().FramePadding.x * 2);
+    ImGui::SetNextItemWidth(a_width);
     const auto current = game_build_configuration_name(a_context.script.configuration);
     if (!ImGui::BeginCombo("##GameConfiguration",
                            current.empty() ? a_context.text("Select configuration", "構成を選択") : current.data()))
@@ -81,12 +80,12 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
             ImGui::SetItemDefaultFocus();
     }
 }
-/// @brief Play の Button を一つの操作として維持し、Icon の色だけを指定する
-[[nodiscard]] bool draw_play_button(std::string_view a_icon, const char *a_label, const char *a_id)
+/// @brief Play の Button に塗りつぶした三角形を描く
+[[nodiscard]] bool draw_play_button(const std::string &a_visibleLabel, const char *a_text, const char *a_id)
 {
     constexpr ImVec4 k_playIconColor{0.38f, 0.82f, 0.47f, 1.0f};
-    const auto label = a_label ? editor_icon_label(a_icon, a_label) : std::string(a_icon);
-    const auto labelSize = ImGui::CalcTextSize(label.c_str());
+    constexpr auto k_icon = editor_icon::k_play;
+    const auto labelSize = ImGui::CalcTextSize(a_visibleLabel.c_str());
     const auto padding = ImGui::GetStyle().FramePadding;
     const bool wasPressed = ImGui::Button(a_id, {labelSize.x + padding.x * 2, labelSize.y + padding.y * 2});
     if (ImGui::IsItemVisible())
@@ -94,14 +93,20 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
         const auto rowMin = ImGui::GetItemRectMin();
         const auto rowMax = ImGui::GetItemRectMax();
         const ImVec2 position{rowMin.x + padding.x, rowMin.y + padding.y};
+        // Icon Font の字幅を使い、塗りつぶし後も Button の幅と Label の位置を維持する
+        const float iconWidth = ImGui::CalcTextSize(k_icon.data(), k_icon.data() + k_icon.size()).x;
+        const ImVec2 center{position.x + iconWidth * 0.5f, position.y + labelSize.y * 0.5f};
+        const float halfWidth = (std::min)(iconWidth * 0.42f, labelSize.y * 0.29f);
+        const float halfHeight = labelSize.y * 0.34f;
         auto *drawList = ImGui::GetWindowDrawList();
-        // Button の色と入力処理は ImGui に任せ、Label と Icon は別々の色で重ねる
         drawList->PushClipRect(rowMin, rowMax, true);
-        drawList->AddText(position, ImGui::GetColorU32(k_playIconColor), a_icon.data(), a_icon.data() + a_icon.size());
-        if (a_label)
+        drawList->AddTriangleFilled({center.x - halfWidth, center.y - halfHeight},
+                                    {center.x + halfWidth, center.y},
+                                    {center.x - halfWidth, center.y + halfHeight}, ImGui::GetColorU32(k_playIconColor));
+        if (a_text)
         {
-            const auto prefix = ImGui::CalcTextSize(label.data(), label.data() + a_icon.size() + 1);
-            drawList->AddText({position.x + prefix.x, position.y}, ImGui::GetColorU32(ImGuiCol_Text), a_label);
+            const auto prefix = ImGui::CalcTextSize(a_visibleLabel.data(), a_visibleLabel.data() + k_icon.size() + 1);
+            drawList->AddText({position.x + prefix.x, position.y}, ImGui::GetColorU32(ImGuiCol_Text), a_text);
         }
         drawList->PopClipRect();
     }
@@ -137,21 +142,24 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
 
     const bool hasProject = a_document && a_context.isProjectOpen;
     const bool isCompact = a_context.displayWidth < ImGui::GetFrameHeight() * 28;
+    const auto visibleLabel = [isCompact](std::string_view a_icon, const char *a_title)
+    {
+        return isCompact ? std::string(a_icon) : editor_icon_label(a_icon, a_title);
+    };
     // 表示言語と幅を変更しても Button の操作 ID が変わらないようにする
-    const auto button = [&](std::string_view a_icon, const char *a_label, const char *a_id,
+    const auto button = [&](std::string a_label, const char *a_title, const char *a_id,
                             EditorActionKind a_kind, bool a_isEnabled, const char *a_tooltip = nullptr)
     {
         EditorDisabledScope disabled(!a_isInputEnabled || !a_isEnabled);
         bool wasPressed = false;
         if (a_kind == EditorActionKind::Play)
         {
-            wasPressed = draw_play_button(a_icon, isCompact ? nullptr : a_label, a_id);
+            wasPressed = draw_play_button(a_label, isCompact ? nullptr : a_title, a_id);
         }
         else
         {
-            auto label = isCompact ? std::string(a_icon) : editor_icon_label(a_icon, a_label);
-            label += a_id;
-            wasPressed = ImGui::Button(label.c_str());
+            a_label += a_id;
+            wasPressed = ImGui::Button(a_label.c_str());
         }
         if (wasPressed)
         {
@@ -159,29 +167,41 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
             emit_editor_action(a_actions, a_kind);
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("%s", a_tooltip ? a_tooltip : a_label);
+            ImGui::SetTooltip("%s", a_tooltip ? a_tooltip : a_title);
     };
-    button(editor_icon::k_save, a_context.text("Save", "保存"), "###ToolbarSave", EditorActionKind::SaveScene,
+    const auto *saveTitle = a_context.text("Save", "保存");
+    button(visibleLabel(editor_icon::k_save, saveTitle), saveTitle, "###ToolbarSave", EditorActionKind::SaveScene,
            hasProject && !a_context.isPlaying && !a_context.build.isBuilding,
            a_context.text("Save Scene (Ctrl+S)", "シーンを保存 (Ctrl+S)"));
 
-    ImGui::SameLine(0, ImGui::GetStyle().ItemSpacing.x * 3);
-    if (a_context.isPlaying)
-        button(editor_icon::k_stop, a_context.text("Stop", "停止"), "###ToolbarPlayback", EditorActionKind::Stop,
-               a_context.canStop);
-    else
-        button(editor_icon::k_play, a_context.text("Play", "再生"), "###ToolbarPlayback", EditorActionKind::Play,
-               hasProject && a_context.canPlay && !a_context.isPlayBusy,
-               a_context.script.isBuildRequired
-                   ? a_context.text("Build Scripts for the selected Game configuration before Play.",
-                                    "再生する前に、選択したゲーム構成のスクリプトをビルドしてください。")
-                   : nullptr);
+    const auto *playbackTitle = a_context.isPlaying ? a_context.text("Stop", "停止") : a_context.text("Play", "再生");
+    const auto *debugTitle = a_context.text("Debug Play", "デバッグ再生");
+    auto playbackLabel = visibleLabel(a_context.isPlaying ? editor_icon::k_stop : editor_icon::k_play, playbackTitle);
+    auto debugLabel = visibleLabel(editor_icon::k_debug, debugTitle);
+    const auto &style = ImGui::GetStyle();
+    const float buttonWidth = ImGui::CalcTextSize(playbackLabel.c_str()).x + ImGui::CalcTextSize(debugLabel.c_str()).x +
+                              style.FramePadding.x * 4 + style.ItemSpacing.x * 2;
+    const float comboWidth = ImGui::CalcTextSize("Development").x + ImGui::GetFrameHeight() + style.FramePadding.x * 2;
     ImGui::SameLine();
-    button(editor_icon::k_debug, a_context.text("Debug Play", "デバッグ再生"), "###ToolbarDebugPlay",
-           EditorActionKind::DebugPlay, hasProject && !a_context.isPlaying && !a_context.isPlayBusy &&
-                                            a_context.script.canDebugPlay);
+    // 保存 Button との余白を確保し、狭い場合は構成 Combo の表示幅を縮める
+    const float availableComboWidth = std::clamp(ImGui::GetContentRegionAvail().x - buttonWidth,
+                                                ImGui::GetFrameHeight(), comboWidth);
+    const float groupStart = (ImGui::GetWindowWidth() - buttonWidth - availableComboWidth) * 0.5f;
+    ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), groupStart));
+
+    const auto *playTooltip = !a_context.isPlaying && a_context.script.isBuildRequired
+                                  ? a_context.text("Build Scripts for the selected Game configuration before Play.",
+                                                   "再生する前に、選択したゲーム構成のスクリプトをビルドしてください。")
+                                  : nullptr;
+    button(std::move(playbackLabel), playbackTitle, "###ToolbarPlayback",
+           a_context.isPlaying ? EditorActionKind::Stop : EditorActionKind::Play,
+           a_context.isPlaying ? a_context.canStop : hasProject && a_context.canPlay && !a_context.isPlayBusy,
+           playTooltip);
     ImGui::SameLine();
-    draw_game_configuration(a_context, a_isInputEnabled, a_state, a_actions);
+    button(std::move(debugLabel), debugTitle, "###ToolbarDebugPlay", EditorActionKind::DebugPlay,
+           hasProject && !a_context.isPlaying && !a_context.isPlayBusy && a_context.script.canDebugPlay);
+    ImGui::SameLine();
+    draw_game_configuration(a_context, a_isInputEnabled, a_state, a_actions, availableComboWidth);
 
     if (hasProject && a_context.script.isBuildRequired && !isCompact)
     {
@@ -190,18 +210,6 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
         ImGui::TextDisabled("%s", a_context.text("Build required", "ビルドが必要です"));
         ImGui::SetItemTooltip("%s", a_context.text("Build the selected configuration with Script > Build Scripts.",
                                                     "「スクリプト」→「スクリプトをビルド」で、選択した構成をビルドします。"));
-    }
-
-    // 狭い Window では Scene 名より操作 Button を優先する
-    ImGui::SameLine(0, ImGui::GetStyle().ItemSpacing.x * 3);
-    auto scene = hasProject ? a_document->scene().descriptor().name
-                            : std::string(a_context.text("No project open", "プロジェクト未選択"));
-    if (hasProject && a_document->is_dirty())
-        scene += " *";
-    if (ImGui::CalcTextSize(scene.c_str()).x <= ImGui::GetContentRegionAvail().x)
-    {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(scene.c_str());
     }
 }
 

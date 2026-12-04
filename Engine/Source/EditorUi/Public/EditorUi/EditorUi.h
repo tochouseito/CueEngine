@@ -31,6 +31,8 @@ enum class EditorActionKind
     SaveSceneAs,
     AddCube,
     DeleteObject,
+    RenameObject,
+    ReparentObject,
     SelectObject,
     BeginTransformEdit,
     PreviewTransform,
@@ -94,6 +96,9 @@ struct EditorAction final
     Path assetPath;
     // 空は既定 Material へ戻す
     std::string materialAssetId;
+    std::string objectName;
+    // 空は Scene のルートへ移動する
+    std::string parentObjectId;
 };
 
 /// @brief Build の表示用 Snapshot。View / Span は draw の間だけ Host から借用する

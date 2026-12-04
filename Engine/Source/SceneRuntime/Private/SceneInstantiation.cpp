@@ -9,7 +9,6 @@
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
-#include <Runtime/Components/PrefabParentComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Prefab.h>
@@ -57,12 +56,12 @@ class InstanceRollback final
     bool m_released = false;
 };
 /// @brief 検証済み Object を生成し、親参照も解決してから Instance を返す
-Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_world,
-                                                std::span<const std::optional<std::size_t>> a_parents)
+Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_world)
 {
     try
     {
         const auto &descriptor = a_scene.descriptor();
+        const auto parents = a_scene.parents();
         // 型容量の検証は Instance を生成する前に行い、非対応を途中で発見しない
         bool needsTransform = false;
         bool needsCamera = false;
@@ -75,11 +74,6 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             needsMesh = needsMesh || object.mesh.has_value();
             needsMaterial = needsMaterial || object.material.has_value();
         }
-        if (!a_parents.empty() && ecs::ComponentID<PrefabParentComponent>() >= 256)
-        {
-            return Result<SceneInstanceHandle>::failure(
-                {ErrorCategory::InvalidArgument, "PrefabInstantiation.component_capacity"});
-        }
         if ((needsTransform && ecs::ComponentID<TransformComponent>() >= 256) ||
             (needsCamera && ecs::ComponentID<CameraComponent>() >= 256) ||
             (needsMesh && ecs::ComponentID<MeshRendererComponent>() >= 256) ||
@@ -87,7 +81,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             return Result<SceneInstanceHandle>::failure(
                 {ErrorCategory::InvalidArgument, "SceneInstantiation.component_capacity"});
         std::vector<EntityHandle> handles;
-        if (!a_parents.empty())
+        if (!parents.empty())
         {
             handles.reserve(descriptor.objects.size());
         }
@@ -100,7 +94,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             auto entity = a_world.create_entity(*instance.try_value(), object.objectId, object.name);
             if (!entity.has_value())
                 return Result<SceneInstanceHandle>::failure(*entity.try_error());
-            if (!a_parents.empty())
+            if (!parents.empty())
             {
                 handles.push_back(*entity.try_value());
             }
@@ -147,18 +141,17 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 return Result<SceneInstanceHandle>::failure(*active.try_error());
         }
         // 親が定義順で後方でも、生成済みのこの Instance 内の Handle に結び付けられる
-        for (std::size_t index = 0; index < a_parents.size(); ++index)
+        for (std::size_t index = 0; index < parents.size(); ++index)
         {
-            if (!a_parents[index])
+            if (!parents[index])
             {
                 continue;
             }
-            auto component = a_world.add_component<PrefabParentComponent>(handles[index]);
-            if (!component.has_value())
+            auto linked = a_world.set_parent(handles[index], handles[*parents[index]]);
+            if (!linked.has_value())
             {
-                return Result<SceneInstanceHandle>::failure(*component.try_error());
+                return Result<SceneInstanceHandle>::failure(*linked.try_error());
             }
-            (*component.try_value())->parent = handles[*a_parents[index]];
         }
         rollback.release();
         return instance;
@@ -201,7 +194,7 @@ Result<Scene> prepare_prefab(const Prefab &a_prefab, std::span<const PrefabTrans
 
 Result<SceneInstanceHandle> instantiate_scene(const Scene &a_scene, World &a_world)
 {
-    return instantiate_objects(a_scene, a_world, {});
+    return instantiate_objects(a_scene, a_world);
 }
 
 Result<SceneInstanceHandle> instantiate_prefab(const Prefab &a_prefab, World &a_world,
@@ -209,14 +202,14 @@ Result<SceneInstanceHandle> instantiate_prefab(const Prefab &a_prefab, World &a_
 {
     if (a_overrides.empty())
     {
-        return instantiate_objects(a_prefab.objects(), a_world, a_prefab.parents());
+        return instantiate_objects(a_prefab.objects(), a_world);
     }
     auto prepared = prepare_prefab(a_prefab, a_overrides);
     if (!prepared.has_value())
     {
         return Result<SceneInstanceHandle>::failure(*prepared.try_error());
     }
-    return instantiate_objects(*prepared.try_value(), a_world, a_prefab.parents());
+    return instantiate_objects(*prepared.try_value(), a_world);
 }
 
 Result<void> defer_prefab(const Prefab &a_prefab, World &a_world,
@@ -230,11 +223,9 @@ Result<void> defer_prefab(const Prefab &a_prefab, World &a_world,
     }
     try
     {
-        const auto parents = a_prefab.parents();
-        return a_world.defer([objects = prepared.take_value(), links = std::vector(parents.begin(), parents.end()),
-                              onCreated = std::move(a_onCreated)](World &a_runtime) -> Result<void>
+        return a_world.defer([objects = prepared.take_value(), onCreated = std::move(a_onCreated)](World &a_runtime) -> Result<void>
         {
-            auto instance = instantiate_objects(objects, a_runtime, links);
+            auto instance = instantiate_objects(objects, a_runtime);
             if (!instance.has_value())
             {
                 return Result<void>::failure(*instance.try_error());

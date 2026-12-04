@@ -137,21 +137,60 @@ Result<SceneRenderSnapshot> EditorApplication::preview_snapshot()
     const ScopedFlag mutation(m_isMutating);
     return extract_render_scene(*m_world);
 }
-Result<math::floatTransform> EditorApplication::read_preview_transform(std::string_view a_objectId) const
+Result<const TransformComponent *> EditorApplication::find_preview_transform(std::string_view a_objectId) const
 {
+    using transformResult = Result<const TransformComponent *>;
     auto access = check_access();
     if (!access.has_value())
-        return Result<math::floatTransform>::failure(*access.try_error());
+    {
+        return transformResult::failure(*access.try_error());
+    }
     if (!m_world || !m_instance)
-        return Result<math::floatTransform>::failure(operation_error("Editor.preview.missing"));
+    {
+        return transformResult::failure(operation_error("Editor.preview.missing"));
+    }
     auto entity = m_world->find_by_id(*m_instance, a_objectId);
     if (!entity.has_value())
-        return Result<math::floatTransform>::failure(*entity.try_error());
-    auto transform = m_world->get_component<TransformComponent>(*entity.try_value());
-    if (!transform.has_value())
-        return Result<math::floatTransform>::failure(*transform.try_error());
-    return Result<math::floatTransform>::success((*transform.try_value())->local());
+    {
+        return transformResult::failure(*entity.try_error());
+    }
+    return m_world->get_component<const TransformComponent>(*entity.try_value());
 }
+
+Result<math::floatTransform> EditorApplication::read_preview_transform(std::string_view a_objectId) const
+{
+    auto transform = find_preview_transform(a_objectId);
+    return transform.has_value() ? Result<math::floatTransform>::success((*transform.try_value())->local())
+                                 : Result<math::floatTransform>::failure(*transform.try_error());
+}
+
+Result<math::floatTransform> EditorApplication::read_preview_world_pose(std::string_view a_objectId) const
+{
+    auto transform = find_preview_transform(a_objectId);
+    return transform.has_value() ? Result<math::floatTransform>::success((*transform.try_value())->world_pose())
+                                 : Result<math::floatTransform>::failure(*transform.try_error());
+}
+
+Result<math::float4x4> EditorApplication::preview_world_matrix(std::size_t a_index) const
+{
+    using matrixResult = Result<math::float4x4>;
+    const auto &scene = m_document->scene();
+    const auto &objects = scene.descriptor().objects;
+    const auto parents = scene.parents();
+    // Transform のない Object は同期処理と同様に祖先の座標系を継承する
+    while (a_index < objects.size())
+    {
+        if (objects[a_index].transform)
+        {
+            auto transform = find_preview_transform(objects[a_index].objectId);
+            return transform.has_value() ? matrixResult::success((*transform.try_value())->world_matrix())
+                                         : matrixResult::failure(*transform.try_error());
+        }
+        a_index = parents.empty() ? objects.size() : parents[a_index].value_or(objects.size());
+    }
+    return matrixResult::success(math::float4x4{});
+}
+
 std::optional<SceneInstanceHandle> EditorApplication::preview_instance() const noexcept
 {
     return std::this_thread::get_id() == m_owner && !m_isStopped ? m_instance : std::nullopt;
@@ -475,6 +514,157 @@ Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, 
     }
 }
 
+Result<void> EditorApplication::apply_object_edit(SceneDescriptor a_descriptor, std::size_t a_index)
+{
+    SceneDocument::Command command;
+    command.kind = SceneDocument::CommandKind::EditObject;
+    command.object = m_document->m_scene.descriptor().objects[a_index];
+    command.objectAfter = a_descriptor.objects[a_index];
+    command.formatBefore = a_descriptor.formatVersion;
+    command.selectedBefore = m_document->m_selected;
+    command.selectedAfter = m_document->m_selected;
+    auto applied = apply_scene_structure(std::move(a_descriptor));
+    if (!applied.has_value())
+    {
+        return applied;
+    }
+    command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+    m_document->append_command(std::move(command));
+    return Result<void>::success();
+}
+
+Result<void> EditorApplication::rename_object(std::string_view a_objectId, std::string_view a_name)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.rename_object.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.rename_object.id"});
+        }
+        auto &object = descriptor.objects[index];
+        if (object.name == a_name)
+        {
+            return Result<void>::success();
+        }
+        const auto collides = [&](std::string_view a_candidate)
+        {
+            return std::ranges::any_of(descriptor.objects, [&](const SceneObjectDescriptor &a_other)
+            {
+                return &a_other != &object && a_other.name == a_candidate;
+            });
+        };
+        std::string name(a_name);
+        if (collides(name))
+        {
+            // 連番付きの名前を入れ直しても接尾辞を二重にしない
+            const auto suffixStart = a_name.rfind('(');
+            if (suffixStart != std::string_view::npos && suffixStart > 0 && a_name.ends_with(')') &&
+                suffixStart + 2 < a_name.size() &&
+                a_name.substr(suffixStart + 1, a_name.size() - suffixStart - 2).find_first_not_of("0123456789") ==
+                    std::string_view::npos)
+            {
+                a_name = a_name.substr(0, suffixStart);
+            }
+            for (std::size_t suffix = 1; collides(name); ++suffix)
+            {
+                name = std::string(a_name) + '(' + std::to_string(suffix) + ')';
+            }
+        }
+        if (object.name == name)
+        {
+            return Result<void>::success();
+        }
+        object.name = std::move(name);
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.rename_object.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.rename_object.callback"});
+    }
+}
+
+Result<void> EditorApplication::reparent_object(std::string_view a_objectId, std::string_view a_parentId)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.reparent_object.editing"));
+    }
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto count = descriptor.objects.size();
+        const auto index = find_object(descriptor, a_objectId);
+        const auto parent = a_parentId.empty() ? count : find_object(descriptor, a_parentId);
+        if (index == count || (!a_parentId.empty() && parent == count))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.reparent_object.id"});
+        }
+        const auto parents = m_document->m_scene.parents();
+        if ((parents.empty() ? count : parents[index].value_or(count)) == parent)
+        {
+            return Result<void>::success();
+        }
+        for (auto ancestor = parent; ancestor != count;
+             ancestor = parents.empty() ? count : parents[ancestor].value_or(count))
+        {
+            if (ancestor == index)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.reparent_object.cycle"});
+            }
+        }
+
+        const auto oldWorld = preview_world_matrix(index);
+        if (!oldWorld.has_value())
+        {
+            return Result<void>::failure(*oldWorld.try_error());
+        }
+        const auto parentWorld = preview_world_matrix(parent);
+        if (!parentWorld.has_value())
+        {
+            return Result<void>::failure(*parentWorld.try_error());
+        }
+        auto local = math::rebase_transform(*oldWorld.try_value(), *parentWorld.try_value());
+        if (!local.has_value())
+        {
+            return Result<void>::failure(*local.try_error());
+        }
+        auto &object = descriptor.objects[index];
+        object.transform = local.take_value();
+        object.parentObjectId = parent == count ? std::nullopt : std::optional{descriptor.objects[parent].objectId};
+        const ScopedFlag mutation(m_isMutating);
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.reparent_object.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.reparent_object.callback"});
+    }
+}
+
 Result<void> EditorApplication::delete_object(std::string_view a_objectId)
 {
     auto access = check_access();
@@ -490,15 +680,37 @@ Result<void> EditorApplication::delete_object(std::string_view a_objectId)
         if (index == descriptor.objects.size())
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.delete_object.id"});
 
-        // 元の位置・Component・Script の割当も Undo で復元できるよう保存する
+        // 元の並びと子孫の定義を一度に復元できるよう、削除する行をまとめて記録する
         SceneDocument::Command command;
         command.kind = SceneDocument::CommandKind::DeleteObject;
-        command.object = std::move(descriptor.objects[index]);
-        command.objectIndex = index;
         command.selectedBefore = m_document->m_selected;
-        if (command.object.objectId != command.selectedBefore)
-            command.selectedAfter = command.selectedBefore;
-        descriptor.objects.erase(descriptor.objects.begin() + index);
+        command.selectedAfter = command.selectedBefore;
+        const auto count = descriptor.objects.size();
+        const auto parents = m_document->m_scene.parents();
+        std::vector<SceneObjectDescriptor> remaining;
+        remaining.reserve(count);
+        for (std::size_t member = 0; member < count; ++member)
+        {
+            auto ancestor = member;
+            while (ancestor != count && ancestor != index)
+            {
+                ancestor = parents.empty() ? count : parents[ancestor].value_or(count);
+            }
+            auto &removed = descriptor.objects[member];
+            if (ancestor == index)
+            {
+                if (removed.objectId == command.selectedAfter)
+                {
+                    command.selectedAfter.clear();
+                }
+                command.removedObjects.emplace_back(member, std::move(removed));
+            }
+            else
+            {
+                remaining.push_back(std::move(removed));
+            }
+        }
+        descriptor.objects = std::move(remaining);
 
         auto applied = apply_scene_structure(std::move(descriptor));
         if (!applied.has_value())
@@ -854,7 +1066,44 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
     else
     {
         auto descriptor = m_document->m_scene.descriptor();
-        if (command.kind == SceneDocument::CommandKind::Scripts || command.kind == SceneDocument::CommandKind::Material)
+        if (command.kind == SceneDocument::CommandKind::DeleteObject)
+        {
+            if (a_isRedo)
+            {
+                for (auto removed = command.removedObjects.rbegin(); removed != command.removedObjects.rend(); ++removed)
+                {
+                    if (removed->first >= descriptor.objects.size() ||
+                        descriptor.objects[removed->first].objectId != removed->second.objectId)
+                    {
+                        return Result<void>::failure(operation_error("Editor.history.object_missing"));
+                    }
+                    descriptor.objects.erase(descriptor.objects.begin() + removed->first);
+                }
+            }
+            else
+            {
+                for (const auto &[position, object] : command.removedObjects)
+                {
+                    if (position > descriptor.objects.size())
+                    {
+                        return Result<void>::failure(operation_error("Editor.history.object_index"));
+                    }
+                    descriptor.objects.insert(descriptor.objects.begin() + position, object);
+                }
+            }
+        }
+        else if (command.kind == SceneDocument::CommandKind::EditObject)
+        {
+            const auto object = find_object(descriptor, command.object.objectId);
+            if (object == descriptor.objects.size())
+            {
+                return Result<void>::failure(operation_error("Editor.history.object_missing"));
+            }
+            descriptor.objects[object] = a_isRedo ? command.objectAfter : command.object;
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
+        else if (command.kind == SceneDocument::CommandKind::Scripts ||
+                 command.kind == SceneDocument::CommandKind::Material)
         {
             const auto object = find_object(descriptor, command.object.objectId);
             if (object == descriptor.objects.size())
@@ -866,7 +1115,7 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             // 最初の Script / Material 追加を Undo する場合は保存基準の形式まで戻す
             descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
         }
-        else if (command.kind == SceneDocument::CommandKind::DeleteObject ? !a_isRedo : a_isRedo)
+        else if (a_isRedo)
         {
             if (command.objectIndex > descriptor.objects.size())
                 return Result<void>::failure(operation_error("Editor.history.object_index"));

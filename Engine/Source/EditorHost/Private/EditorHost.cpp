@@ -1299,16 +1299,22 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.playScene = m_editing->playScene ? &*m_editing->playScene : nullptr;
             }
             context.sceneViewCamera = m_editing->sceneViewCamera;
-            const auto *cameraScene = context.playScene;
-            if (!cameraScene && m_editing->application)
-                cameraScene = &m_editing->application->document().scene().descriptor();
-            if (cameraScene)
-                for (const auto &object : cameraScene->objects)
+            if (m_editing->application && !context.isPlaying && !context.sceneViewCamera)
+            {
+                const auto &objects = m_editing->application->document().scene().descriptor().objects;
+                for (const auto &object : objects)
+                {
                     if (object.isActive && object.camera && object.transform)
                     {
-                        context.sceneCameraTransform = *object.transform;
+                        const auto pose = m_editing->application->read_preview_world_pose(object.objectId);
+                        if (pose.has_value())
+                        {
+                            context.sceneCameraTransform = *pose.try_value();
+                        }
                         break;
                     }
+                }
+            }
             if (m_gameBuildService)
             {
                 const auto &status = m_gameBuildService->status();
@@ -2570,6 +2576,10 @@ Result<void> EditorHost::apply_editor_actions()
             }
             case EditorActionKind::DeleteObject:
                 return app->delete_object(action.objectId);
+            case EditorActionKind::RenameObject:
+                return app->rename_object(action.objectId, action.objectName);
+            case EditorActionKind::ReparentObject:
+                return app->reparent_object(action.objectId, action.parentObjectId);
             case EditorActionKind::SelectObject:
                 return app->select_object(action.objectId);
             case EditorActionKind::BeginTransformEdit:

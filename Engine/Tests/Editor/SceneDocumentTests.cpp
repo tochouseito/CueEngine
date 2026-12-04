@@ -127,6 +127,61 @@ int main()
     }
     CUE_DOCUMENT_CHECK(undos == SceneDocument::k_historyLimit);
     CUE_DOCUMENT_CHECK(editor_object(*app, cubeId).transform->position.x == 22);
+
+    // 名前と親は永続 ID で追跡し、最初の親追加の Undo では形式と保存基準が戻る
+    const auto parentId = editor_value(app->add_cube());
+    value.position.x = 10;
+    value.scale.x = 0;
+    CUE_DOCUMENT_CHECK(app->set_transform(parentId, value).has_value());
+    const auto beforeSingularReparent = app->document().revision();
+    CUE_DOCUMENT_CHECK(!app->reparent_object(cubeId, parentId).has_value());
+    CUE_DOCUMENT_CHECK(app->document().revision() == beforeSingularReparent &&
+                       !editor_object(*app, cubeId).parentObjectId);
+    value.scale.x = 1;
+    CUE_DOCUMENT_CHECK(app->set_transform(parentId, value).has_value());
+    CUE_DOCUMENT_CHECK(app->save_scene(files, saveFile).has_value());
+    CUE_DOCUMENT_CHECK(app->reparent_object(cubeId, parentId).has_value());
+    CUE_DOCUMENT_CHECK(app->document().scene().descriptor().formatVersion == 4);
+    CUE_DOCUMENT_CHECK(editor_object(*app, cubeId).transform->position.x == 12);
+    CUE_DOCUMENT_CHECK(editor_value(app->read_preview_world_pose(cubeId)).position.x == 22);
+    CUE_DOCUMENT_CHECK(app->undo().has_value() && !app->document().is_dirty());
+    CUE_DOCUMENT_CHECK(!editor_object(*app, cubeId).parentObjectId);
+    CUE_DOCUMENT_CHECK(app->redo().has_value() && editor_object(*app, cubeId).parentObjectId == parentId);
+    CUE_DOCUMENT_CHECK(!app->reparent_object(parentId, cubeId).has_value());
+    CUE_DOCUMENT_CHECK(app->rename_object(cubeId, "Child Cube").has_value());
+    CUE_DOCUMENT_CHECK(app->undo().has_value() && editor_object(*app, cubeId).name != "Child Cube");
+    CUE_DOCUMENT_CHECK(app->redo().has_value() && editor_object(*app, cubeId).name == "Child Cube");
+
+    // 親の変更が孫の Camera まで届き、親子を消しても Undo で定義順と選択が戻る
+    const auto cameraId = app->document().scene().descriptor().objects.front().objectId;
+    CUE_DOCUMENT_CHECK(editor_object(*app, cameraId).camera.has_value());
+    const auto cameraPose = editor_value(app->read_preview_world_pose(cameraId));
+    CUE_DOCUMENT_CHECK(app->reparent_object(cameraId, cubeId).has_value());
+    value.position.x = 13;
+    CUE_DOCUMENT_CHECK(app->set_transform(parentId, value).has_value());
+    CUE_DOCUMENT_CHECK(editor_value(app->read_preview_world_pose(cubeId)).position.x == 25);
+    CUE_DOCUMENT_CHECK(editor_value(app->read_preview_world_pose(cameraId)).position.x == cameraPose.position.x + 3);
+    const auto snapshot = editor_value(app->preview_snapshot());
+    CUE_DOCUMENT_CHECK(snapshot.camera && snapshot.camera->view.values[3][0] == -cameraPose.position.x - 3);
+    CUE_DOCUMENT_CHECK(app->select_object(cameraId).has_value());
+    const auto hierarchyText = editor_value(app->document().scene().serialize());
+    CUE_DOCUMENT_CHECK(app->delete_object(parentId).has_value() && app->document().selected_object_id().empty());
+    CUE_DOCUMENT_CHECK(app->document().scene().descriptor().objects.empty());
+    CUE_DOCUMENT_CHECK(app->undo().has_value() && app->document().selected_object_id() == cameraId);
+    CUE_DOCUMENT_CHECK(editor_value(app->document().scene().serialize()) == hierarchyText);
+    CUE_DOCUMENT_CHECK(app->redo().has_value() && app->document().scene().descriptor().objects.empty());
+    CUE_DOCUMENT_CHECK(app->undo().has_value());
+
+    CUE_DOCUMENT_CHECK(app->save_scene(files, saveFile).has_value());
+    CUE_DOCUMENT_CHECK(app->open_scene(files, saveFile).has_value());
+    CUE_DOCUMENT_CHECK(editor_value(app->document().scene().serialize()) == hierarchyText);
+    CUE_DOCUMENT_CHECK(editor_object(*app, cubeId).name == "Child Cube");
+    CUE_DOCUMENT_CHECK(editor_object(*app, cameraId).parentObjectId == cubeId);
+    CUE_DOCUMENT_CHECK(editor_value(app->read_preview_world_pose(cameraId)).position.x == cameraPose.position.x + 3);
+    CUE_DOCUMENT_CHECK(app->reparent_object(cubeId, {}).has_value());
+    CUE_DOCUMENT_CHECK(!editor_object(*app, cubeId).parentObjectId);
+    CUE_DOCUMENT_CHECK(editor_object(*app, cubeId).transform->position.x == 25);
+    CUE_DOCUMENT_CHECK(app->undo().has_value() && !app->document().is_dirty());
     CUE_DOCUMENT_CHECK(app->shutdown().has_value());
     return 0;
 }

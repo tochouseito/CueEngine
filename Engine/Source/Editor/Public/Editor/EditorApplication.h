@@ -16,6 +16,7 @@
 namespace cue
 {
 class World;
+class TransformComponent;
 
 /// @brief Host が与える配置と ID 発行サービス。Native API は公開しない
 struct EditorApplicationConfig final
@@ -64,6 +65,8 @@ class EditorApplication final
     [[nodiscard]] Result<SceneRenderSnapshot> preview_snapshot();
     /// @brief 永続 Object ID の現在の Preview 姿勢を複写する。停止・別 Thread・未存在は拒否する
     [[nodiscard]] Result<math::floatTransform> read_preview_transform(std::string_view a_objectId) const;
+    /// @brief 現在の Preview からワールド位置・回転を値で返す。Owner Thread 専用
+    [[nodiscard]] Result<math::floatTransform> read_preview_world_pose(std::string_view a_objectId) const;
     /// @brief 現在の Preview Instance を Owner Thread へ返す
     [[nodiscard]] std::optional<SceneInstanceHandle> preview_instance() const noexcept;
     /// @brief Camera を持つ未保存 Scene へ切り替える。未保存確認は Host の責務
@@ -78,8 +81,12 @@ class EditorApplication final
     /// @brief 登録済み Mesh と既定 Material を持つ Object を一回の Undo 操作で追加する
     [[nodiscard]] Result<std::string> add_mesh_object(std::string_view a_name, std::string_view a_meshId,
                                                      std::string_view a_materialId = {});
-    /// @brief 永続 ID の Object を一回の Undo 操作で削除する。候補の失敗では正本と履歴を維持する
+    /// @brief 永続 ID の Object と子孫を一回の Undo 操作で削除する
     [[nodiscard]] Result<void> delete_object(std::string_view a_objectId);
+    /// @brief 永続 ID を維持して表示名を変更する。候補の失敗では正本と履歴を維持する
+    [[nodiscard]] Result<void> rename_object(std::string_view a_objectId, std::string_view a_name);
+    /// @brief ワールド行列を保つ Local を求めた上で親を変更する。空の親 ID はルート
+    [[nodiscard]] Result<void> reparent_object(std::string_view a_objectId, std::string_view a_parentId);
     /// @brief 永続 Object ID で選択する。空文字列は選択解除
     [[nodiscard]] Result<void> select_object(std::string_view a_objectId);
     /// @brief 一回の Transform 操作として確定する。失敗時は Data と履歴を維持する
@@ -119,6 +126,12 @@ class EditorApplication final
     void replace_preview(PreparedPreview a_preview) noexcept;
     /// @brief 構造変更後の Scene と Preview を準備し、両方が成功した後に公開する
     [[nodiscard]] Result<void> apply_scene_structure(SceneDescriptor a_descriptor);
+    /// @brief Preview の同じ Object にある Transform を呼出中だけ借用する
+    [[nodiscard]] Result<const TransformComponent *> find_preview_transform(std::string_view a_objectId) const;
+    /// @brief Transform を持たない Object では最も近い祖先の行列を返す
+    [[nodiscard]] Result<math::float4x4> preview_world_matrix(std::size_t a_index) const;
+    /// @brief 検証・Preview の生成に成功した Object 変更だけを履歴へ積む
+    [[nodiscard]] Result<void> apply_object_edit(SceneDescriptor a_descriptor, std::size_t a_index);
     /// @brief 検証済み Scene の一つの Transform を既存 Preview へ適用する
     [[nodiscard]] Result<void> apply_preview_transform(std::string_view a_id, const math::floatTransform &a_value);
     /// @brief 生成サービスから Scene / Object に使える UUID を取得する

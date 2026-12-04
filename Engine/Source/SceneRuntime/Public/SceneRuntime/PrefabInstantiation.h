@@ -21,7 +21,7 @@ struct PrefabTransformOverride final
 };
 
 /// @brief 事前に読んだ Prefab を独立した Instance として生成する。World の Owner Thread 専用
-/// 同じ Object ID は別 Instance へ分離される。PrefabParentComponent は新しい Instance 内だけを指す
+/// 同じ Object ID は別 Instance へ分離される。World の親参照は新しい Instance 内だけを指す
 /// 引数は呼出中だけ借用する。上書きが無効なら World を変更せず、途中失敗では部分 Instance を回収する
 [[nodiscard]] Result<SceneInstanceHandle> instantiate_prefab(const Prefab &a_prefab, World &a_world,
     std::span<const PrefabTransformOverride> a_overrides = {});

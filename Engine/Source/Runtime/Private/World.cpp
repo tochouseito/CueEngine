@@ -472,6 +472,10 @@ Result<EntityHandle> World::create_entity(SceneInstanceHandle a_instance, std::s
         entity.state = SlotState::Live;
         entityToSlot[entity.entity] = index;
         slots[index] = std::move(entity);
+        if (m_entityStorage->parentCount != 0)
+        {
+            m_entityStorage->isHierarchyDirty = true;
+        }
         return Result<EntityHandle>::success(entity_handle(index));
     }
     catch (...)
@@ -492,7 +496,30 @@ void World::erase_entity(EntityHandle a_entity)
     // 実体の破棄中の再入からも非公開とする
     entry.state = SlotState::Retiring;
     m_ecs->remove_entity(entry.entity);
-    m_entityStorage->entityToSlot[entry.entity] = k_invalidSlot;
+
+    // Entity 単体の破棄では子をルートに戻す。Instance 全体の破棄では全 Link が順に消える
+    auto &storage = *m_entityStorage;
+    if (storage.parentCount != 0)
+    {
+        if (live(entry.instance))
+        {
+            for (auto &slot : storage.slots)
+            {
+                if (slot.parent == a_entity)
+                {
+                    slot.parent = {};
+                    --storage.parentCount;
+                }
+            }
+        }
+        if (entry.parent != EntityHandle{})
+        {
+            entry.parent = {};
+            --storage.parentCount;
+        }
+        storage.isHierarchyDirty = true;
+    }
+    storage.entityToSlot[entry.entity] = k_invalidSlot;
     entry.objectId.clear();
     entry.name.clear();
     entry.instance = {};
@@ -672,6 +699,58 @@ Result<std::vector<EntityHandle>> World::entities() const
     {
         return Result<std::vector<EntityHandle>>::failure({ErrorCategory::Fatal, "World.entities.exception"});
     }
+}
+
+Result<void> World::set_parent(EntityHandle a_child, EntityHandle a_parent)
+{
+    auto structure = check_structure();
+    if (!structure.has_value())
+    {
+        return structure;
+    }
+    if (!live(a_child) || (a_parent != EntityHandle{} && !live(a_parent)))
+    {
+        return Result<void>::failure(invalid_handle("World.set_parent"));
+    }
+    auto &storage = *m_entityStorage;
+    auto &child = storage.slots[a_child.index];
+    if (a_parent != EntityHandle{} && storage.slots[a_parent.index].instance != child.instance)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "World.set_parent.instance"});
+    }
+    if (child.parent == a_parent)
+    {
+        return Result<void>::success();
+    }
+    for (auto ancestor = a_parent; live(ancestor); ancestor = storage.slots[ancestor.index].parent)
+    {
+        if (ancestor == a_child)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "World.set_parent.cycle"});
+        }
+    }
+
+    storage.parentCount -= child.parent != EntityHandle{};
+    storage.parentCount += a_parent != EntityHandle{};
+    child.parent = a_parent;
+    storage.isHierarchyDirty = true;
+    return Result<void>::success();
+}
+
+Result<std::optional<EntityHandle>> World::parent(EntityHandle a_child) const
+{
+    using parentResult = Result<std::optional<EntityHandle>>;
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return parentResult::failure(*access.try_error());
+    }
+    if (!live(a_child))
+    {
+        return parentResult::failure(invalid_handle("World.parent"));
+    }
+    const auto parent = m_entityStorage->slots[a_child.index].parent;
+    return parentResult::success(live(parent) ? std::optional{parent} : std::nullopt);
 }
 
 Result<bool> World::is_active(EntityHandle a_entity) const
@@ -1201,23 +1280,97 @@ Result<void> World::apply_command(const WorldCommandBuffer::command &a_command)
         }, a_command);
 }
 
+void World::rebuild_hierarchy_order()
+{
+    auto &storage = *m_entityStorage;
+    auto &order = storage.hierarchyOrder;
+    order.clear();
+    order.reserve(storage.slots.size());
+    std::pmr::vector<bool> visited(storage.slots.size(), false, order.get_allocator().resource());
+    for (std::size_t index = 0; index < storage.slots.size(); ++index)
+    {
+        if (storage.slots[index].state != SlotState::Live || visited[index])
+        {
+            continue;
+        }
+        const auto start = order.size();
+        auto current = index;
+        // 一つの経路を逆順に追加する。すでに追加した祖先は走査し直さない
+        while (!visited[current])
+        {
+            visited[current] = true;
+            order.push_back(current);
+            const auto parent = storage.slots[current].parent;
+            if (!live(parent))
+            {
+                break;
+            }
+            current = parent.index;
+        }
+        std::reverse(order.begin() + start, order.end());
+    }
+}
+
 Result<void> World::synchronize_transforms()
 {
     // 未使用の型を Archetype の Bit で照会しない。型 ID が上限外でも Pool がなければ同期不要
     auto *pool = m_ecs->get_component_pool<TransformComponent>();
     if (!pool)
-        return Result<void>::success();
-    for (const auto &entry : m_entityStorage->slots)
     {
-        if (entry.state != SlotState::Live)
-            continue;
-        auto *transform = pool->get_component(entry.entity);
-        if (!transform)
-            continue;
-        auto result = transform->synchronize();
-        if (!result.has_value())
-            return result;
+        return Result<void>::success();
     }
+
+    auto &storage = *m_entityStorage;
+    const bool isHierarchyDirty = storage.isHierarchyDirty;
+    if (storage.parentCount == 0)
+    {
+        // 親参照を持たない World は従来の順次走査で更新する
+        for (const auto &entry : storage.slots)
+        {
+            if (entry.state != SlotState::Live)
+            {
+                continue;
+            }
+            if (auto *transform = pool->get_component(entry.entity))
+            {
+                auto result = transform->synchronize(nullptr, isHierarchyDirty);
+                if (!result.has_value())
+                {
+                    return result;
+                }
+            }
+        }
+        storage.isHierarchyDirty = false;
+        return Result<void>::success();
+    }
+
+    if (isHierarchyDirty)
+    {
+        rebuild_hierarchy_order();
+    }
+    for (const auto index : storage.hierarchyOrder)
+    {
+        auto &entry = storage.slots[index];
+        auto *transform = pool->get_component(entry.entity);
+        const auto *parent = live(entry.parent) ? &storage.slots[entry.parent.index] : nullptr;
+        const auto inheritedSource = parent ? parent->transformSource : k_invalidSlot;
+        const auto source = transform ? index : inheritedSource;
+        // Transform を持たない中間 Object は祖先の座標系をそのまま渡す
+        entry.isWorldChanged = isHierarchyDirty || entry.transformSource != source ||
+                               (parent && parent->isWorldChanged) || (transform && transform->is_dirty());
+        entry.transformSource = source;
+        if (transform && entry.isWorldChanged)
+        {
+            const auto *parentTransform =
+                inheritedSource == k_invalidSlot ? nullptr : pool->get_component(storage.slots[inheritedSource].entity);
+            auto result = transform->synchronize(parentTransform, true);
+            if (!result.has_value())
+            {
+                return result;
+            }
+        }
+    }
+    storage.isHierarchyDirty = false;
     return Result<void>::success();
 }
 

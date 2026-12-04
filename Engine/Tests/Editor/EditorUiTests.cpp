@@ -60,6 +60,18 @@ bool has_texture(ImTextureID a_texture)
     return false;
 }
 
+/// @brief Hierarchy の最下部付近まで交互色が描かれているか確認する
+bool has_hierarchy_bottom_stripe(const ImGuiWindow &a_window)
+{
+    const auto alternate = ImGui::GetColorU32(ImGuiCol_TableRowBgAlt);
+    const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2;
+    const float bottomRows = a_window.InnerClipRect.Max.y - rowHeight * 2;
+    const auto &vertices = a_window.DrawList->VtxBuffer;
+    return std::any_of(vertices.begin(), vertices.end(), [alternate, bottomRows](const ImDrawVert &a_vertex) {
+        return a_vertex.col == alternate && a_vertex.pos.y >= bottomRows;
+    });
+}
+
 /// @brief Scene / World / Document が存在しなくても開く要求だけを構築できることを確認する
 int test_unselected_editor()
 {
@@ -94,6 +106,8 @@ int test_unselected_editor()
         const auto *panel = ImGui::FindWindowByName(name);
         CUE_EDITOR_UI_CHECK(panel && panel->Active);
     }
+    const auto *emptyHierarchy = ImGui::FindWindowByName("Hierarchy###Objects##EditorObjects");
+    CUE_EDITOR_UI_CHECK(emptyHierarchy && has_hierarchy_bottom_stripe(*emptyHierarchy));
     io.AddKeyEvent(ImGuiMod_Ctrl, true);
     io.AddKeyEvent(ImGuiMod_Shift, true);
     io.AddKeyEvent(ImGuiKey_O, true);
@@ -257,7 +271,7 @@ int test_asset_browser_ui()
     auto played = frame(editorUi, document, display);
     CUE_EDITOR_UI_CHECK(played.has_value() && played.try_value()->size() == 1 &&
                         played.try_value()->front().kind == cue::EditorActionKind::Play);
-    // 緑の頂点は Play Icon の一文字分だけで、Label や他の Button は同じ色にしない
+    // Play の三角形の内側だけに、不透明な緑の頂点が三つあることを確認する
     const auto playIconColor = ImGui::GetColorU32(ImVec4{0.38f, 0.82f, 0.47f, 1.0f});
     const auto countPlayIconVertices = [toolbar, playIconColor] {
         const auto &vertices = toolbar->DrawList->VtxBuffer;
@@ -265,7 +279,7 @@ int test_asset_browser_ui()
             return a_vertex.col == playIconColor;
         });
     };
-    CUE_EDITOR_UI_CHECK(countPlayIconVertices() == 4);
+    CUE_EDITOR_UI_CHECK(countPlayIconVertices() == 3);
     display.isPlaying = true;
     display.canStop = true;
     ImGui::ActivateItemByID(ImHashStr("ToolbarPlayback", 0, toolbar->ID));
@@ -274,6 +288,17 @@ int test_asset_browser_ui()
                         stopped.try_value()->front().kind == cue::EditorActionKind::Stop);
     CUE_EDITOR_UI_CHECK(countPlayIconVertices() == 0);
     display.isPlaying = false;
+
+    // 標準幅でツールバーの中央をクリックすると、再生操作の中央側にある Debug Play を実行する
+    display.script.canDebugPlay = true;
+    io.AddMousePosEvent(toolbar->Pos.x + toolbar->Size.x * 0.5f, toolbar->Pos.y + toolbar->Size.y * 0.5f);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto debugPlay = frame(editorUi, document, display);
+    CUE_EDITOR_UI_CHECK(debugPlay.has_value() && debugPlay.try_value()->size() == 1 &&
+                        debugPlay.try_value()->front().kind == cue::EditorActionKind::DebugPlay);
 
     // Scene の行から、背景用の操作ではなく対象 Scene を開く要求を返す
     const auto *grid = ImGui::TableFindByID(ImHashStr("AssetGrid", 0, right->ID));
@@ -580,19 +605,39 @@ int main()
     ui->reset();
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
 
-    // 選択中の Cube と別の行を右クリックし、行の ID を削除要求に含める
     const auto *hierarchy = ImGui::FindWindowByName("Hierarchy###Objects##EditorObjects");
     CUE_EDITOR_UI_CHECK(hierarchy != nullptr);
-    // 交互色と選択色の両方が実際の描画 Data に含まれることを確かめる
+    // 少数の Object でも下端まで交互色が続き、背景だけでは Scroll 範囲が増えない
+    CUE_EDITOR_UI_CHECK(has_hierarchy_bottom_stripe(*hierarchy) && hierarchy->ScrollMax.y == 0);
     const auto &vertices = hierarchy->DrawList->VtxBuffer;
-    const auto alternate = ImGui::GetColorU32(ImGuiCol_TableRowBgAlt);
     const auto selection = ImGui::GetColorU32(ImGuiCol_Header);
-    CUE_EDITOR_UI_CHECK(std::any_of(vertices.begin(), vertices.end(), [alternate](const auto &a_vertex) {
-        return a_vertex.col == alternate;
-    }));
     CUE_EDITOR_UI_CHECK(std::any_of(vertices.begin(), vertices.end(), [selection](const auto &a_vertex) {
         return a_vertex.col == selection;
     }));
+    // Camera と Cube の行は、先頭の Glyph と Component の Glyph を別の色で描く
+    const auto objectIcon = ImGui::GetColorU32(IM_COL32(255, 159, 67, 255));
+    const auto componentIcon = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    CUE_EDITOR_UI_CHECK(std::count_if(vertices.begin(), vertices.end(), [objectIcon](const auto &a_vertex) {
+        return a_vertex.col == objectIcon;
+    }) == 8);
+    CUE_EDITOR_UI_CHECK(std::count_if(vertices.begin(), vertices.end(), [componentIcon](const auto &a_vertex) {
+        return a_vertex.col == componentIcon;
+    }) == 16);
+
+    // 背景に Row を描いた空白でも、Hierarchy 全体の右クリック Menu が開く
+    io.AddMousePosEvent(hierarchy->InnerClipRect.GetCenter().x, hierarchy->InnerClipRect.GetCenter().y);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(!popupStack.empty() && popupStack.back().Window && popupStack.back().Window->Active);
+    ImGui::ActivateItemByID(ImHashStr("Add Cube", 0, popupStack.back().Window->ID));
+    const auto addFromBackground = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(addFromBackground.has_value() && addFromBackground.try_value()->size() == 1 &&
+                        addFromBackground.try_value()->front().kind == cue::EditorActionKind::AddCube);
+
+    // 選択中の Cube と別の行を右クリックし、行の ID を削除要求に含める
     const auto firstRow = hierarchy->DC.CursorStartPos;
     io.AddMousePosEvent(firstRow.x + 8, firstRow.y + ImGui::GetTextLineHeight() * 0.5f);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
@@ -609,6 +654,60 @@ int main()
     CUE_EDITOR_UI_CHECK(deleteAction.kind == cue::EditorActionKind::DeleteObject &&
                         deleteAction.objectId == objects.front().objectId);
     CUE_EDITOR_UI_CHECK(objects.size() == beforeCount + 1 && application->document().selected_object_id() == *cube.try_value());
+
+    // ダブルクリックは同じ行で名前入力を開き、Enter だけが変更要求を返す
+    CUE_EDITOR_UI_CHECK(application->select_object(objects.front().objectId).has_value());
+    io.AddMousePosEvent(firstRow.x + 58, firstRow.y + ImGui::GetTextLineHeight() * 0.5f);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    for (int click = 0; click < 2; ++click)
+    {
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    }
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddInputCharactersUTF8("Renamed Camera");
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    const auto renamed = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(renamed.has_value() && renamed.try_value()->size() == 1);
+    const auto &renameAction = renamed.try_value()->front();
+    CUE_EDITOR_UI_CHECK(renameAction.kind == cue::EditorActionKind::RenameObject &&
+                        renameAction.objectId == objects.front().objectId && renameAction.objectName == "Renamed Camera");
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+
+    // 子の行は展開中だけ選択でき、折り畳みでは同じ座標が空白のままになる
+    const std::string cameraId = objects.front().objectId;
+    CUE_EDITOR_UI_CHECK(application->reparent_object(*cube.try_value(), cameraId).has_value());
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f;
+    const float childRowY = firstRow.y + rowHeight + ImGui::GetTextLineHeight() * 0.5f;
+    io.AddMousePosEvent(firstRow.x + 70, childRowY);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    auto selectedChild = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(selectedChild.has_value() && selectedChild.try_value()->size() == 1 &&
+                        selectedChild.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
+                        selectedChild.try_value()->front().objectId == *cube.try_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMousePosEvent(firstRow.x + 7, firstRow.y + ImGui::GetTextLineHeight() * 0.5f);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMousePosEvent(firstRow.x + 70, childRowY);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    const auto collapsed = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(collapsed.has_value() && collapsed.try_value()->empty());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(application->undo().has_value());
+    CUE_EDITOR_UI_CHECK(application->select_object(*cube.try_value()).has_value());
 
     io.AddKeyEvent(ImGuiMod_Ctrl, true);
     io.AddKeyEvent(ImGuiKey_S, true);

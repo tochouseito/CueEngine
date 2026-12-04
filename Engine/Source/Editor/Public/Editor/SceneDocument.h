@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <Scene/Scene.h>
@@ -57,6 +58,7 @@ class SceneDocument final
     {
         AddObject,
         DeleteObject,
+        EditObject,
         Transform,
         Scripts,
         Material,
@@ -65,6 +67,8 @@ class SceneDocument final
     {
         CommandKind kind = CommandKind::Transform;
         SceneObjectDescriptor object;
+        SceneObjectDescriptor objectAfter;
+        std::vector<std::pair<std::size_t, SceneObjectDescriptor>> removedObjects;
         std::size_t objectIndex = 0;
         math::floatTransform before;
         math::floatTransform after;

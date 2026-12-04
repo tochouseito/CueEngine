@@ -77,6 +77,17 @@ struct EditorUiState
     bool isPreferencesVisible = false;
     bool shouldFocusPreferences = false;
     bool hasScriptRemovalPopup = false;
+    /// @brief Scene の切り替えや再読込で破棄する Hierarchy の一時入力
+    struct HierarchyInput
+    {
+        const SceneDocument *document = nullptr;
+        std::uint64_t revision = 0;
+        std::string renameId;
+        std::array<char, 257> name{};
+        bool shouldFocusName = false;
+        bool isRenamedNodeOpen = false;
+        std::string deleteId;
+    } hierarchy;
     /// @brief Play 専用の入力 Buffer。Session / 選択の変更で破棄し、Document の編集 Transaction と共有しない
     struct PlayTransformInput
     {
@@ -204,8 +215,8 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
                          std::vector<EditorAction> &a_actions, bool a_isInputEnabled);
 /// @brief Edit と Asset Browser で共有する Script 名入力を開始する
 void request_script_creation(EditorUiState &a_state, std::vector<EditorAction> &a_actions);
-/// @brief Object 一覧を表示し、選択と行メニューの要求を構築する
-void draw_object_list(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+/// @brief Hierarchy を描き、Document があれば Object の選択と操作要求を構築する
+void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state,
                       std::vector<EditorAction> &a_actions);
 /// @brief 選択 Object の Transform 入力を所有 Buffer で編集する
 [[nodiscard]] Result<void> draw_transform_inspector(const SceneDocument &a_document, const EditorUiContext &a_context,

@@ -279,9 +279,63 @@ template <typename... T> void append_values(std::string &a_text, std::string_vie
     }
     a_text += '\n';
 }
+/// @brief Scene と Prefab に共通の親索引を生成し、欠落と循環を検証する
+Result<std::vector<std::optional<std::size_t>>> resolve_parents(const SceneDescriptor &a_descriptor)
+{
+    using parentResult = Result<std::vector<std::optional<std::size_t>>>;
+    const auto &objects = a_descriptor.objects;
+    if (std::ranges::none_of(objects, [](const auto &a_object) { return a_object.parentObjectId.has_value(); }))
+    {
+        return parentResult::success({});
+    }
+    std::unordered_map<std::string_view, std::size_t> byId;
+    byId.reserve(objects.size());
+    for (std::size_t index = 0; index < objects.size(); ++index)
+    {
+        byId.emplace(objects[index].objectId, index);
+    }
+    std::vector<std::optional<std::size_t>> parents(objects.size());
+    for (std::size_t index = 0; index < objects.size(); ++index)
+    {
+        const auto &parentId = objects[index].parentObjectId;
+        if (!parentId)
+        {
+            continue;
+        }
+        const auto parent = byId.find(*parentId);
+        if (parent == byId.end())
+        {
+            return parentResult::failure({ErrorCategory::InvalidArgument,
+                                          "Scene.parent_missing:" + *parentId});
+        }
+        parents[index] = parent->second;
+    }
+    // 深い親参照でも呼出 Stack を消費せず、確定済みの経路は再走査しない
+    enum class Visit { New, Visiting, Complete };
+    std::vector<Visit> states(objects.size(), Visit::New);
+    for (std::size_t index = 0; index < objects.size(); ++index)
+    {
+        auto node = std::optional{index};
+        while (node && states[*node] == Visit::New)
+        {
+            states[*node] = Visit::Visiting;
+            node = parents[*node];
+        }
+        if (node && states[*node] == Visit::Visiting)
+        {
+            return parentResult::failure({ErrorCategory::InvalidArgument, "Scene.parent_cycle"});
+        }
+        for (node = index; node && states[*node] == Visit::Visiting; node = parents[*node])
+        {
+            states[*node] = Visit::Complete;
+        }
+    }
+    return parentResult::success(std::move(parents));
+}
 } // namespace
 
-Scene::Scene(SceneDescriptor a_descriptor) : m_descriptor(std::move(a_descriptor))
+Scene::Scene(SceneDescriptor a_descriptor, std::vector<std::optional<std::size_t>> a_parents)
+    : m_descriptor(std::move(a_descriptor)), m_parents(std::move(a_parents))
 {
 }
 
@@ -289,7 +343,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 {
     try
     {
-        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > 3) ||
+        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > 4) ||
             !is_valid_uuid_text(a_descriptor.sceneId) || !valid_name(a_descriptor.name) ||
             a_descriptor.objects.size() > k_maxObjects)
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
@@ -323,7 +377,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             {
                 if (!object.mesh || !is_valid_asset_id(object.material->assetId))
                     return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.material_asset"});
-                a_descriptor.formatVersion = 3;
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, 3u);
             }
             if (object.scripts.size() > k_maxScriptsPerObject)
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.script_limit"});
@@ -340,7 +394,16 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             if (!object.scripts.empty() && a_descriptor.formatVersion == 1)
                 a_descriptor.formatVersion = 2;
         }
-        return Result<Scene>::success(Scene(std::move(a_descriptor)));
+        auto parents = resolve_parents(a_descriptor);
+        if (!parents.has_value())
+        {
+            return Result<Scene>::failure(*parents.try_error());
+        }
+        if (!parents.try_value()->empty())
+        {
+            a_descriptor.formatVersion = 4;
+        }
+        return Result<Scene>::success(Scene(std::move(a_descriptor), parents.take_value()));
     }
     catch (const std::bad_alloc &)
     {
@@ -350,14 +413,8 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 
 namespace
 {
-struct ParentReference final
-{
-    std::string_view child;
-    std::string_view parent;
-};
-
-/// @brief Scene と Prefab で共通の Object 保存データを読み、Prefab の親 ID だけを別に取る
-Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<ParentReference> *a_parents = nullptr)
+/// @brief Scene と Prefab のヘッダーを区別し、Object と親参照を共通の定義に読む
+Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab = false)
 {
     using parseResult = Result<SceneDescriptor>;
     try
@@ -367,7 +424,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<Paren
         if (a_text.starts_with("\xef\xbb\xbf"))
             a_text.remove_prefix(3);
         SceneDescriptor descriptor;
-        const auto &headerKeys = a_parents ? k_prefabKeys : k_sceneKeys;
+        const auto &headerKeys = a_isPrefab ? k_prefabKeys : k_sceneKeys;
         std::array<std::string_view, k_sceneKeys.size()> header{};
         std::array<std::string_view, k_objectKeys.size()> object{};
         std::array<std::string_view, k_transformKeys.size()> transform{};
@@ -375,12 +432,14 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<Paren
         std::string_view objectId;
         std::string_view parentId;
         bool hasScripts = false;
+        bool hasParents = false;
         const auto finish = [&]
         {
             auto finished = finish_object(descriptor, objectId, object, transform, scripts);
             if (finished.has_value() && !parentId.empty())
             {
-                a_parents->push_back({objectId, parentId});
+                descriptor.objects.back().parentObjectId.emplace(parentId);
+                hasParents = true;
                 parentId = {};
             }
             return finished;
@@ -431,18 +490,18 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<Paren
                     continue;
                 }
             }
-            if (a_parents && !objectId.empty() && key == "parent")
+            if (!objectId.empty() && key == "parent")
             {
                 if (!parentId.empty() || !is_valid_uuid_text(value))
                 {
-                    return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.parent_id"});
+                    return parseResult::failure({ErrorCategory::InvalidArgument, a_isPrefab ? "Prefab.parent_id" : "Scene.parent_id"});
                 }
                 parentId = value;
                 continue;
             }
             if (!objectId.empty() && key.starts_with("script."))
             {
-                if (a_parents)
+                if (a_isPrefab)
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
                 }
@@ -466,7 +525,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<Paren
                     {ErrorCategory::InvalidArgument, "Scene.missing:" + std::string(headerKeys[index])});
         const bool hasMaterials = std::ranges::any_of(descriptor.objects, [](const SceneObjectDescriptor &a_object)
                                                        { return a_object.material.has_value(); });
-        if (a_parents)
+        if (a_isPrefab)
         {
             if (header[0] != "1" || descriptor.objects.empty())
             {
@@ -476,8 +535,9 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, std::vector<Paren
         }
         else
         {
-            if ((header[0] != "1" && header[0] != "2" && header[0] != "3") || (header[0] == "1" && hasScripts) ||
-                (header[0] != "3" && hasMaterials))
+            if ((header[0] != "1" && header[0] != "2" && header[0] != "3" && header[0] != "4") ||
+                (header[0] == "1" && hasScripts) || ((header[0] == "1" || header[0] == "2") && hasMaterials) ||
+                (header[0] != "4" && hasParents))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -500,75 +560,28 @@ Result<Scene> Scene::parse(std::string_view a_text)
     return parsed.has_value() ? create(parsed.take_value()) : Result<Scene>::failure(*parsed.try_error());
 }
 
-Prefab::Prefab(Scene a_objects, std::vector<std::optional<std::size_t>> a_parents)
-    : m_objects(std::move(a_objects)), m_parents(std::move(a_parents))
+Prefab::Prefab(Scene a_objects) : m_objects(std::move(a_objects))
 {
 }
 
 Result<Prefab> Prefab::parse(std::string_view a_text)
 {
-    using prefabResult = Result<Prefab>;
-    try
+    auto parsed = parse_objects(a_text, true);
+    if (!parsed.has_value())
     {
-        std::vector<ParentReference> references;
-        auto parsed = parse_objects(a_text, &references);
-        if (!parsed.has_value())
-        {
-            return prefabResult::failure(*parsed.try_error());
-        }
-        auto scene = Scene::create(parsed.take_value());
-        if (!scene.has_value())
-        {
-            return prefabResult::failure(*scene.try_error());
-        }
-        if (references.empty())
-        {
-            return prefabResult::success(Prefab(scene.take_value(), {}));
-        }
-        const auto &objects = scene.try_value()->descriptor().objects;
-        std::unordered_map<std::string_view, std::size_t> byId;
-        byId.reserve(objects.size());
-        for (std::size_t index = 0; index < objects.size(); ++index)
-        {
-            byId.emplace(objects[index].objectId, index);
-        }
-        std::vector<std::optional<std::size_t>> parents(objects.size());
-        for (const auto &link : references)
-        {
-            const auto parent = byId.find(link.parent);
-            if (parent == byId.end())
-            {
-                return prefabResult::failure({ErrorCategory::InvalidArgument,
-                                              "Prefab.parent_missing:" + std::string(link.parent)});
-            }
-            parents[byId.at(link.child)] = parent->second;
-        }
-        // 深い親参照でも呼出 Stack を消費せず、確定済みの経路は再走査しない
-        enum class Visit { New, Visiting, Complete };
-        std::vector<Visit> states(objects.size(), Visit::New);
-        for (std::size_t index = 0; index < objects.size(); ++index)
-        {
-            auto node = std::optional{index};
-            while (node && states[*node] == Visit::New)
-            {
-                states[*node] = Visit::Visiting;
-                node = parents[*node];
-            }
-            if (node && states[*node] == Visit::Visiting)
-            {
-                return prefabResult::failure({ErrorCategory::InvalidArgument, "Prefab.parent_cycle"});
-            }
-            for (node = index; node && states[*node] == Visit::Visiting; node = parents[*node])
-            {
-                states[*node] = Visit::Complete;
-            }
-        }
-        return prefabResult::success(Prefab(scene.take_value(), std::move(parents)));
+        return Result<Prefab>::failure(*parsed.try_error());
     }
-    catch (const std::bad_alloc &)
+    auto scene = Scene::create(parsed.take_value());
+    if (!scene.has_value())
     {
-        return prefabResult::failure({ErrorCategory::PlatformFailure, "Prefab.parse.allocation"});
+        auto error = *scene.try_error();
+        if (error.operation.starts_with("Scene.parent_"))
+        {
+            error.operation.replace(0, 5, "Prefab");
+        }
+        return Result<Prefab>::failure(std::move(error));
     }
+    return Result<Prefab>::success(Prefab(scene.take_value()));
 }
 
 const Scene &Prefab::objects() const noexcept
@@ -577,6 +590,11 @@ const Scene &Prefab::objects() const noexcept
 }
 
 std::span<const std::optional<std::size_t>> Prefab::parents() const noexcept
+{
+    return m_objects.parents();
+}
+
+std::span<const std::optional<std::size_t>> Scene::parents() const noexcept
 {
     return m_parents;
 }
@@ -728,6 +746,10 @@ Result<std::string> Scene::serialize() const
         {
             text += "\n[object " + object.objectId + "]\nname=" + object.name +
                     "\nactive=" + (object.isActive ? "true\n" : "false\n");
+            if (object.parentObjectId)
+            {
+                text += "parent=" + *object.parentObjectId + '\n';
+            }
             if (object.transform)
             {
                 for (const auto &field : k_transformFields)

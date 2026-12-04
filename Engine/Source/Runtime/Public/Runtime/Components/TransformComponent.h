@@ -34,6 +34,11 @@ class TransformComponent final : public ecs::IComponentTag
     {
         return m_world;
     }
+    /// @brief 同期済みのワールド位置と回転を値で返す。View に Scale を持ち込まない
+    [[nodiscard]] math::floatTransform world_pose() const noexcept
+    {
+        return {{m_world.values[3][0], m_world.values[3][1], m_world.values[3][2]}, m_worldRotation};
+    }
     /// @brief 次の World 同期で行列を更新する必要があるか返す
     [[nodiscard]] bool is_dirty() const noexcept
     {
@@ -44,20 +49,48 @@ class TransformComponent final : public ecs::IComponentTag
     friend class World;
 
     /// @brief Local から行列を更新する。計算失敗では既存行列を変更しない
-    [[nodiscard]] Result<void> synchronize()
+    [[nodiscard]] Result<void> synchronize(const TransformComponent *a_parent = nullptr, bool a_parentChanged = false)
     {
-        if (!m_isDirty)
+        if (!m_isDirty && !a_parentChanged)
+        {
             return Result<void>::success();
+        }
         auto matrix = m_local.to_matrix();
         if (!matrix.has_value())
+        {
             return Result<void>::failure(*matrix.try_error());
-        m_world = *matrix.try_value();
+        }
+        auto world = matrix.take_value();
+        auto rotation = m_local.rotation;
+        if (a_parent)
+        {
+            world = world * a_parent->m_world;
+            if (!math::is_finite(world))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Transform.world_matrix"});
+            }
+            // View 用の回転は非均一 Scale で歪んだ行列から抽出しない
+            auto parentRotation = math::normalize(a_parent->m_worldRotation);
+            auto localRotation = math::normalize(rotation);
+            if (!parentRotation.has_value())
+            {
+                return Result<void>::failure(*parentRotation.try_error());
+            }
+            if (!localRotation.has_value())
+            {
+                return Result<void>::failure(*localRotation.try_error());
+            }
+            rotation = *parentRotation.try_value() * *localRotation.try_value();
+        }
+        m_world = world;
+        m_worldRotation = rotation;
         m_isDirty = false;
         return Result<void>::success();
     }
 
     math::floatTransform m_local{};
     math::float4x4 m_world{};
+    math::floatQuaternion m_worldRotation{};
     bool m_isDirty = true;
 };
 } // namespace cue

@@ -578,7 +578,7 @@ $packMagic = 'CUEPACK2'
 if ($PackStartupScene)
 {
     if ($sceneId -cnotmatch $idPattern -or $sceneId -ceq '00000000-0000-0000-0000-000000000000' -or
-        $sceneVersion -cnotin @('1', '2', '3'))
+        $sceneVersion -cnotin @('1', '2', '3', '4'))
     {
         throw "Startup Scene ID or format version is invalid: $StartupScene"
     }

@@ -13,7 +13,6 @@
 #include <Assets/BuiltinMesh.h>
 #include <Assets/PrefabData.h>
 #include <Runtime/Components/MeshRendererComponent.h>
-#include <Runtime/Components/PrefabParentComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <SceneRuntime/PrefabInstantiation.h>
@@ -87,17 +86,22 @@ bool verify_instances(const Prefab &a_prefab)
     const auto parentA = world.find_by_id(*first.try_value(), k_parent);
     const auto parentB = world.find_by_id(second, k_parent);
     CHECK(childA.has_value() && childB.has_value() && parentA.has_value() && parentB.has_value());
-    const auto linkA = world.get_component<const PrefabParentComponent>(*childA.try_value());
-    const auto linkB = world.get_component<const PrefabParentComponent>(*childB.try_value());
-    CHECK(linkA.has_value() && linkB.has_value() && (*linkA.try_value())->parent == *parentA.try_value() &&
-          (*linkB.try_value())->parent == *parentB.try_value());
+    const auto linkA = world.parent(*childA.try_value());
+    const auto linkB = world.parent(*childB.try_value());
+    CHECK(linkA.has_value() && linkB.has_value() && *linkA.try_value() == *parentA.try_value() &&
+          *linkB.try_value() == *parentB.try_value());
+    CHECK(!world.set_parent(*childA.try_value(), *parentB.try_value()).has_value());
+    CHECK(!world.set_parent(*parentA.try_value(), *childA.try_value()).has_value());
     const auto other = world.get_component<const TransformComponent>(*parentB.try_value());
     const auto adjusted = world.get_component<TransformComponent>(*parentA.try_value());
+    const auto childTransform = world.get_component<const TransformComponent>(*childA.try_value());
     CHECK(other.has_value() && adjusted.has_value() && (*other.try_value())->world_matrix().values[3][0] == 1 &&
           (*adjusted.try_value())->world_matrix().values[3][0] == 30);
+    CHECK(childTransform.has_value() && (*childTransform.try_value())->world_matrix().values[3][0] == 32);
     transform.position.x = 40;
     CHECK((*adjusted.try_value())->set_local(transform).has_value() && world.update(1ms).has_value() &&
-          (*other.try_value())->world_matrix().values[3][0] == 1);
+          (*other.try_value())->world_matrix().values[3][0] == 1 &&
+          (*childTransform.try_value())->world_matrix().values[3][0] == 42);
 
     transform.position.x = std::numeric_limits<float>::quiet_NaN();
     const std::array invalid{PrefabTransformOverride{k_parent, transform}};
@@ -107,6 +111,14 @@ bool verify_instances(const Prefab &a_prefab)
     CHECK(world.destroy_scene_instance(*first.try_value()).has_value());
     const auto alive = world.is_alive(*parentB.try_value());
     CHECK(alive.has_value() && *alive.try_value());
+    CHECK(world.destroy_entity(*parentB.try_value()).has_value());
+    const auto replacement = world.create_entity(second, k_parent, "Replacement");
+    CHECK(replacement.has_value() && *replacement.try_value() != *parentB.try_value());
+    CHECK(world.update(1ms).has_value());
+    const auto detached = world.parent(*childB.try_value());
+    const auto detachedTransform = world.get_component<const TransformComponent>(*childB.try_value());
+    CHECK(detached.has_value() && !*detached.try_value());
+    CHECK(detachedTransform.has_value() && (*detachedTransform.try_value())->world_matrix().values[3][0] == 2);
     return world.shutdown().has_value();
 }
 
@@ -139,19 +151,18 @@ bool verify_invalid_definitions()
 }
 
 /// @brief Object を生成した後の親リンク設定に失敗した場合の回収を観測する
-class RejectParentLinks final : public WorldSystem
+class RejectPrefabComponent final : public WorldSystem
 {
   public:
     /// @brief 失敗する更新と停止まで定義と観測値を借用する
-    RejectParentLinks(const Prefab &a_prefab, bool &a_isRolledBack)
+    RejectPrefabComponent(const Prefab &a_prefab, bool &a_isRolledBack)
         : m_prefab(a_prefab), m_isRolledBack(a_isRolledBack)
     {
     }
-    /// @brief Object の生成と既知の値設定を通し、親リンクだけは書き込みを許可しない
+    /// @brief Object と Transform の生成後、宣言外の Mesh Component 書き込みで中断する
     WorldSystemDesc describe() const override
     {
-        return {.access = WorldSystemAccess{.writes = WorldSystemAccess::types<TransformComponent,
-                                                                               MeshRendererComponent>()}};
+        return {.access = WorldSystemAccess{.writes = WorldSystemAccess::types<TransformComponent>()}};
     }
     /// @brief 確定まで生成を遅らせる
     Result<void> update(World &a_world, const WorldUpdateContext &) override
@@ -180,7 +191,7 @@ bool verify_rollback(const Prefab &a_prefab)
     auto &world = **created.try_value();
     const auto scene = world.create_scene_instance("Existing");
     CHECK(scene.has_value() && world.create_entity(*scene.try_value(), "keep", "Keep").has_value());
-    CHECK(world.add_system(std::make_unique<RejectParentLinks>(a_prefab, rolledBack)).has_value() &&
+    CHECK(world.add_system(std::make_unique<RejectPrefabComponent>(a_prefab, rolledBack)).has_value() &&
           world.initialize().has_value());
     const auto failed = world.update(1ms);
     CHECK(!failed.has_value() && failed.try_error()->operation == "World.system_write_not_declared");

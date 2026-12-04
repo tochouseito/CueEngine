@@ -159,22 +159,15 @@ void draw_editor_dockspace(const EditorUiContext &a_context, EditorUiState &a_st
     }
     ImGui::DockSpace(dockId, {0, 0}, ImGuiDockNodeFlags_None);
 }
-/// @brief Document がない起動状態を表示し、内部用の Scene や World を生成しない
-void draw_empty_project_panels(const EditorUiContext &a_context)
+/// @brief Document がない起動状態でも Inspector を表示する
+void draw_empty_inspector(const EditorUiContext &a_context)
 {
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
     const float height = (std::max)(a_context.displayHeight, 1.0f);
     const float top = editor_panel_top();
     const float panelHeight = (std::max)(height - (top - viewport->Pos.y) - 32, 64.0f);
-    const float leftWidth = (std::min)(240.0f, width * 0.22f);
     const float rightWidth = (std::min)(300.0f, width * 0.27f);
-    set_initial_panel(viewport->WorkPos.x, top, leftWidth, panelHeight);
-    {
-        PanelScope panel(hierarchy_panel_title(a_context), ImGuiWindowFlags_NoCollapse);
-        if (panel.is_visible())
-            ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
-    }
     set_initial_panel(viewport->WorkPos.x + width - rightWidth, top, rightWidth, panelHeight);
     {
         PanelScope panel(a_context.text("Inspector##EditorInspector", "インスペクター###Inspector##EditorInspector"),
@@ -464,7 +457,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             {
                 // 未選択の起動 Shell は表示だけを維持し、仮 Document を編集対象として公開しない
                 EditorDisabledScope noProject(!context.isProjectOpen);
-                draw_object_list(*a_document, context, *m_state, actions);
+                draw_object_list(a_document, context, *m_state, actions);
                 auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
                 if (!inspector.has_value())
                     return Result<std::vector<EditorAction>>::failure(*inspector.try_error());
@@ -472,7 +465,8 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             }
             else
             {
-                draw_empty_project_panels(context);
+                draw_object_list(nullptr, context, *m_state, actions);
+                draw_empty_inspector(context);
                 (void)draw_scene_view(context, actions);
             }
             draw_asset_browser(context, *m_state, actions);
@@ -527,6 +521,7 @@ void EditorUi::reset() noexcept
     m_state->needsSync = true;
     m_state->hasInvalidRotationInput = false;
     m_state->playTransform = {};
+    m_state->hierarchy = {};
     m_state->wasPlaying = false;
     m_state->isGameInputCaptured = false;
     m_state->shouldCloseScriptCreationPopup |= m_state->isScriptCreationRequested;

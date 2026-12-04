@@ -32,7 +32,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world)
                 }
                 try
                 {
-                    auto view = math::view_from_transform(a_transform.local());
+                    auto view = math::view_from_transform(a_transform.world_pose());
                     if (!view.has_value())
                         validationError = *view.try_error();
                     else

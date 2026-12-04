@@ -165,6 +165,11 @@ class World final
     [[nodiscard]] Result<bool> is_active(EntityHandle a_entity) const;
     /// @brief 生存中の Entity が属する Scene Instance の世代付き Handle を返す
     [[nodiscard]] Result<SceneInstanceHandle> scene_instance(EntityHandle a_entity) const;
+    /// @brief 同じ Instance 内で親を変更する。空 Handle はルート。既存の Local は維持する
+    /// Owner Thread の構造変更境界専用。行列は次の World 同期で更新し、検証失敗では親を維持する
+    [[nodiscard]] Result<void> set_parent(EntityHandle a_child, EntityHandle a_parent);
+    /// @brief 生存する親の非所有 Handle を返す。ルートでは空
+    [[nodiscard]] Result<std::optional<EntityHandle>> parent(EntityHandle a_child) const;
     /// @brief Owner Thread 上で World 識別・世代・生存を検証する
     [[nodiscard]] Result<bool> is_alive(EntityHandle a_entity) const;
     /// @brief Instance の World 識別・世代・生存を検証する
@@ -435,17 +440,24 @@ class World final
         SceneInstanceHandle instance{};
         std::string objectId;
         std::string name;
+        EntityHandle parent{};
+        std::size_t transformSource = k_invalidSlot;
+        bool isWorldChanged = false;
     };
     struct EntityStorage final
     {
         /// @brief World の管理配列を同じ予算に接続する
-        explicit EntityStorage(std::pmr::memory_resource *a_resource) : slots(a_resource), entityToSlot(a_resource)
+        explicit EntityStorage(std::pmr::memory_resource *a_resource)
+            : slots(a_resource), entityToSlot(a_resource), hierarchyOrder(a_resource)
         {
         }
 
         std::pmr::vector<EntitySlot> slots;
         // ECS ID と World Slot の対応を生存期間だけ保持する
         std::pmr::vector<std::size_t> entityToSlot;
+        std::pmr::vector<std::size_t> hierarchyOrder;
+        std::size_t parentCount = 0;
+        bool isHierarchyDirty = false;
     };
     struct InstanceSlot final
     {
@@ -512,6 +524,8 @@ class World final
     [[nodiscard]] Result<void> commit();
     /// @brief Scene の全生存 Transform の Dirty 行列を同期する
     [[nodiscard]] Result<void> synchronize_transforms();
+    /// @brief 親を子より前に同期できる順に生存 Slot を並べ直す
+    void rebuild_hierarchy_order();
     /// @brief 最初の終端失敗を保持する。Owner Thread 専用
     void record_failure(Error a_error);
     /// @brief 無効 Handle の失敗を構築する

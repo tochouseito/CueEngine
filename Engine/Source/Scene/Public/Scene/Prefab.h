@@ -5,7 +5,6 @@
 #include <span>
 #include <stop_token>
 #include <string_view>
-#include <vector>
 
 #include <Foundation/Result.h>
 #include <Scene/Scene.h>
@@ -38,10 +37,9 @@ class Prefab final
     [[nodiscard]] std::span<const std::optional<std::size_t>> parents() const noexcept;
 
   private:
-    /// @brief 共通 Component と検証済みリンクの所有権を受け取る
-    Prefab(Scene a_objects, std::vector<std::optional<std::size_t>> a_parents);
+    /// @brief 共通の Object 定義と検証済みリンクの所有権を受け取る
+    explicit Prefab(Scene a_objects);
 
     Scene m_objects;
-    std::vector<std::optional<std::size_t>> m_parents;
 };
 } // namespace cue

@@ -50,9 +50,10 @@ struct SceneObjectDescriptor final
     std::optional<SceneMeshDescriptor> mesh;
     std::vector<ScriptDescriptor> scripts;
     std::optional<SceneMaterialDescriptor> material;
+    std::optional<std::string> parentObjectId;
 };
 
-/// @brief .cuescene の所有データ。Script があれば v2 以上、Material を含める場合は v3 にする
+/// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4 以上で保存する
 struct SceneDescriptor final
 {
     std::uint32_t formatVersion = 1;
@@ -71,7 +72,7 @@ class Scene final
 
     /// @brief 全 ID・名前・既知 Component を検証して所有値を受け取る。失敗では部分 Scene を公開しない
     [[nodiscard]] static Result<Scene> create(SceneDescriptor a_descriptor);
-    /// @brief UTF-8 の .cuescene v1〜v3 を解釈し、入力から独立した所有値を返す
+    /// @brief UTF-8 の .cuescene v1〜v4 を解釈し、入力から独立した所有値を返す
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);
     /// @brief .cuescene を抽象 FileSystem から上限付きで読む。CWD を変えず、FileSystem は呼出中だけ借用する
     [[nodiscard]] static Result<Scene> load(IFileSystem &a_files, const Path &a_file);
@@ -86,10 +87,13 @@ class Scene final
     [[nodiscard]] Result<std::string> serialize() const;
     /// @brief Scene が所有する永続設定を読み取り専用で借用する
     [[nodiscard]] const SceneDescriptor &descriptor() const noexcept;
+    /// @brief Object の定義順で、検証済みの親の位置を借用する。親参照がない Scene では空
+    [[nodiscard]] std::span<const std::optional<std::size_t>> parents() const noexcept;
 
   private:
     /// @brief 検証後の所有データだけを受け取る
-    explicit Scene(SceneDescriptor a_descriptor);
+    Scene(SceneDescriptor a_descriptor, std::vector<std::optional<std::size_t>> a_parents);
     SceneDescriptor m_descriptor;
+    std::vector<std::optional<std::size_t>> m_parents;
 };
 } // namespace cue

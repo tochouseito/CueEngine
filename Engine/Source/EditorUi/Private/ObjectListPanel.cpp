@@ -1,11 +1,182 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
 
 namespace cue
 {
+namespace
+{
+/// @brief 空白の背景だけを Row と同じ色・高さで描き、Scroll 範囲と入力領域を増やさない
+void draw_empty_rows(ImVec2 a_origin, float a_width, std::size_t a_rowIndex)
+{
+    const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2;
+    auto *drawList = ImGui::GetWindowDrawList();
+    const auto clipMin = drawList->GetClipRectMin();
+    const auto clipMax = drawList->GetClipRectMax();
+    const float right = (std::min)(a_origin.x + a_width, clipMax.x);
+    const float left = (std::max)(a_origin.x, clipMin.x);
+    if (right <= left || rowHeight <= 0)
+    {
+        return;
+    }
+
+    // 削除や Scroll の直後に空白の先頭が表示外でも、見える行から描画する
+    const float skippedRows = std::floor((std::max)(clipMin.y - a_origin.y, 0.0f) / rowHeight);
+    auto rowIndex = a_rowIndex + static_cast<std::size_t>(skippedRows);
+    const ImU32 colors[]{ImGui::GetColorU32(ImGuiCol_TableRowBg), ImGui::GetColorU32(ImGuiCol_TableRowBgAlt)};
+    for (float top = a_origin.y + skippedRows * rowHeight; top < clipMax.y; top += rowHeight, ++rowIndex)
+    {
+        drawList->AddRectFilled({left, (std::max)(top, clipMin.y)}, {right, (std::min)(top + rowHeight, clipMax.y)},
+                                colors[rowIndex % 2]);
+    }
+}
+constexpr char k_hierarchyDragType[] = "CUE_HIERARCHY_OBJECT";
+constexpr char k_deleteHierarchyPopup[] = "###DeleteHierarchy";
+constexpr auto k_objectIconColor = IM_COL32(255, 159, 67, 255);
+
+/// @brief TreeNode の操作領域を保ったまま、Object と Component の Glyph を別々に描く
+const char *draw_object_label(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context, ImVec2 a_position)
+{
+    auto *drawList = ImGui::GetWindowDrawList();
+    const float lineHeight = ImGui::GetTextLineHeight();
+    const auto itemMin = ImGui::GetItemRectMin();
+    const auto itemMax = ImGui::GetItemRectMax();
+    a_position.x += ImGui::GetTreeNodeToLabelSpacing();
+    a_position.y = (itemMin.y + itemMax.y - lineHeight) * 0.5f;
+    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    const bool isHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal);
+    const auto draw = [&](std::string_view a_text, ImU32 a_color)
+    {
+        const auto *end = a_text.data() + a_text.size();
+        drawList->AddText(a_position, a_color, a_text.data(), end);
+        a_position.x += ImGui::CalcTextSize(a_text.data(), end).x;
+    };
+
+    draw(a_object.camera ? editor_icon::k_camera : editor_icon::k_object, ImGui::GetColorU32(k_objectIconColor));
+    a_position.x += spacing;
+    draw(a_object.name, ImGui::GetColorU32(ImGuiCol_Text));
+    const char *tooltip = nullptr;
+    const auto componentColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const auto component = [&](bool a_present, std::string_view a_glyph, const char *a_name)
+    {
+        if (a_present)
+        {
+            a_position.x += spacing;
+            const auto start = a_position;
+            draw(a_glyph, componentColor);
+            if (isHovered && ImGui::IsMouseHoveringRect(start, {a_position.x, start.y + lineHeight}))
+            {
+                tooltip = a_name;
+            }
+        }
+    };
+    component(a_object.transform.has_value(), "\uE89F", a_context.text("Transform", "トランスフォーム"));
+    component(a_object.camera.has_value(), editor_icon::k_camera, a_context.text("Camera", "カメラ"));
+    component(a_object.mesh.has_value(), "\uE9FE", a_context.text("Mesh Renderer", "メッシュレンダラー"));
+    component(a_object.material.has_value(), "\uE421", a_context.text("Material", "マテリアル"));
+    component(!a_object.scripts.empty(), editor_icon::k_script, a_context.text("Scripts", "スクリプト"));
+    return tooltip;
+}
+
+/// @brief 親変更を現在の Transform 編集の後へ並べる
+void request_reparent(EditorUiState &a_state, std::vector<EditorAction> &a_actions, std::string_view a_child,
+                      std::string_view a_parent)
+{
+    finish_transform_input(a_state, a_actions);
+    emit_editor_action(a_actions, EditorActionKind::ReparentObject, a_child);
+    a_actions.back().parentObjectId = a_parent;
+}
+
+/// @brief 同じ Object を落とした操作を除き、ドロップを親変更の要求にする
+void accept_parent_drop(EditorUiState &a_state, std::vector<EditorAction> &a_actions, std::string_view a_parent)
+{
+    if (ImGui::BeginDragDropTarget())
+    {
+        const auto *payload = ImGui::AcceptDragDropPayload(k_hierarchyDragType);
+        if (payload && payload->IsDelivery() && payload->DataSize == 36)
+        {
+            const std::string_view child(static_cast<const char *>(payload->Data), payload->DataSize);
+            if (child != a_parent)
+            {
+                request_reparent(a_state, a_actions, child, a_parent);
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+}
+
+/// @brief 同じ行に名前の一時入力を置き、Enter で一度だけ変更を要求する
+void draw_name_input(const SceneObjectDescriptor &a_object, EditorUiState &a_state,
+                     std::vector<EditorAction> &a_actions)
+{
+    auto &input = a_state.hierarchy;
+    if (input.shouldFocusName)
+    {
+        ImGui::SetKeyboardFocusHere();
+        input.shouldFocusName = false;
+    }
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputText("##ObjectName", input.name.data(), input.name.size(),
+                         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll))
+    {
+        if (a_object.name != input.name.data())
+        {
+            finish_transform_input(a_state, a_actions);
+            emit_editor_action(a_actions, EditorActionKind::RenameObject, a_object.objectId);
+            a_actions.back().objectName = input.name.data();
+        }
+        input.renameId.clear();
+    }
+    else if (ImGui::IsItemDeactivated() || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        input.renameId.clear();
+    }
+}
+
+/// @brief 親を消すときだけ子孫を含むことを示し、同じ Scene の要求を一度だけ送る
+void draw_delete_confirmation(const EditorUiContext &a_context, EditorUiState &a_state,
+                              std::vector<EditorAction> &a_actions, bool a_shouldOpen)
+{
+    const auto *title = a_context.text("Delete object and children###DeleteHierarchy",
+                                       "オブジェクトと子を削除###DeleteHierarchy");
+    if (a_shouldOpen)
+    {
+        ImGui::OpenPopup(k_deleteHierarchyPopup);
+    }
+    if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        EditorPopupScope popup;
+        auto &id = a_state.hierarchy.deleteId;
+        if (id.empty())
+        {
+            ImGui::CloseCurrentPopup();
+            return;
+        }
+        ImGui::TextUnformatted(a_context.text("Delete this object and all of its children?",
+                                             "このオブジェクトとすべての子を削除しますか？"));
+        const bool confirmed = ImGui::Button(a_context.text("Delete", "削除###Delete"));
+        ImGui::SameLine();
+        if (confirmed)
+        {
+            finish_transform_input(a_state, a_actions);
+            emit_editor_action(a_actions, EditorActionKind::DeleteObject, id);
+        }
+        if (ImGui::Button(a_context.text("Cancel", "キャンセル###Cancel")) || confirmed ||
+            ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+        {
+            id.clear();
+            ImGui::CloseCurrentPopup();
+        }
+    }
+}
+
+} // namespace
+
 /// @brief Hierarchy の行を表示し、選択や削除を EditorAction に変換する
-void draw_object_list(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state,
                       std::vector<EditorAction> &a_actions)
 {
     const auto *viewport = ImGui::GetMainViewport();
@@ -20,18 +191,35 @@ void draw_object_list(const SceneDocument &a_document, const EditorUiContext &a_
     {
         return;
     }
-    if (!a_context.isProjectOpen)
+    auto &input = a_state.hierarchy;
+    const auto revision = a_document ? a_document->revision() : 0;
+    const bool canEdit = !a_context.isPlaying && !a_context.isPlayBusy;
+    if (input.document != a_document || input.revision != revision || !canEdit)
     {
+        input = {};
+        input.document = a_document;
+        input.revision = revision;
+    }
+    auto blankStart = ImGui::GetCursorScreenPos();
+    const float contentWidth = ImGui::GetContentRegionAvail().x;
+    if (!a_document || !a_context.isProjectOpen)
+    {
+        input.deleteId.clear();
+        draw_delete_confirmation(a_context, a_state, a_actions, false);
+        draw_empty_rows(blankStart, contentWidth, 0);
         ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
         return;
     }
-    const auto selected = a_document.selected_object_id();
-    const bool canEdit = !a_context.isPlaying && !a_context.isPlayBusy;
+    const auto selected = a_document->selected_object_id();
     // 行の背景には Theme の交互色を使い、選択と Hover はその上に Selectable で描く
     constexpr auto k_rowTableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings |
                                      ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_NoPadInnerX;
-    const auto &objects = a_document.scene().descriptor().objects;
-    if (!objects.empty() && ImGui::BeginTable("HierarchyRows", 1, k_rowTableFlags))
+    const auto &scene = a_document->scene();
+    const auto &objects = scene.descriptor().objects;
+    std::size_t visibleRows = 0;
+    bool shouldConfirmDelete = false;
+    const bool hasTable = !objects.empty() && ImGui::BeginTable("HierarchyRows", 1, k_rowTableFlags);
+    if (hasTable)
     {
         struct TableScope final
         {
@@ -42,44 +230,156 @@ void draw_object_list(const SceneDocument &a_document, const EditorUiContext &a_
             }
         } table;
 
-        // 多数の Object を並べても、Label の確保を行ごとに繰り返さない
-        std::string label;
-        for (const auto &object : objects)
+        // 子と兄弟の位置を定義順に記録し、深い Scene も明示 Stack で表示する
+        const auto parents = scene.parents();
+        const auto count = objects.size();
+        std::vector<std::size_t> firstChild(count + 1, count);
+        std::vector<std::size_t> nextSibling(count, count);
+        for (std::size_t index = count; index-- > 0;)
         {
-            ImGui::TableNextColumn();
-            label.assign(object.camera ? editor_icon::k_camera : editor_icon::k_object);
-            label += ' ';
-            label += object.name;
-            label += "###HierarchyObject";
-            ImGui::PushID(object.objectId.c_str());
-            const bool wasSelected = selected == object.objectId;
-            bool requestedSelect =
-                ImGui::Selectable(label.c_str(), wasSelected, ImGuiSelectableFlags_SpanAllColumns) && !wasSelected;
-            bool requestedDelete = false;
-            if (ImGui::BeginPopupContextItem())
+            const auto parent = parents.empty() ? count : parents[index].value_or(count);
+            nextSibling[index] = firstChild[parent];
+            firstChild[parent] = index;
+        }
+        struct Entry final
+        {
+            std::size_t index;
+            std::size_t depth;
+        };
+        std::vector<Entry> pending{{firstChild[count], 0}};
+        while (!pending.empty())
+        {
+            const auto [index, depth] = pending.back();
+            pending.pop_back();
+            if (nextSibling[index] != count)
             {
-                EditorPopupScope popup;
-                ImGui::SeparatorText(object.name.c_str());
-                if (ImGui::MenuItem(a_context.text("Select", "選択###Select"), nullptr, false, !wasSelected))
+                pending.push_back({nextSibling[index], depth});
+            }
+            const auto &object = objects[index];
+            const bool hasChildren = firstChild[index] != count;
+            ImGui::TableNextColumn();
+            ++visibleRows;
+            ImGui::PushID(object.objectId.c_str());
+            const float indent = ImGui::GetStyle().IndentSpacing * static_cast<float>(depth);
+            if (depth != 0)
+            {
+                ImGui::Indent(indent);
+            }
+
+            if (input.renameId == object.objectId)
+            {
+                draw_name_input(object, a_state, a_actions);
+                // 入力中も現在の展開状態と子の表示を維持する
+                if (hasChildren && input.isRenamedNodeOpen)
                 {
-                    requestedSelect = true;
+                    pending.push_back({firstChild[index], depth + 1});
                 }
-                ImGui::Separator();
-                requestedDelete = ImGui::MenuItem(a_context.text("Delete", "削除###Delete"), nullptr, false, canEdit);
+            }
+            else
+            {
+                const bool wasSelected = selected == object.objectId;
+                constexpr auto k_nodeFlags = ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_OpenOnArrow |
+                                             ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_DefaultOpen;
+                const auto flags = k_nodeFlags | (hasChildren ? 0 : ImGuiTreeNodeFlags_Leaf) |
+                                   (wasSelected ? ImGuiTreeNodeFlags_Selected : 0);
+                const auto labelOrigin = ImGui::GetCursorScreenPos();
+                const bool isOpen = ImGui::TreeNodeEx("##HierarchyObject", flags);
+                const auto *tooltip =
+                    ImGui::IsItemVisible() ? draw_object_label(object, a_context, labelOrigin) : nullptr;
+                if (isOpen && hasChildren)
+                {
+                    pending.push_back({firstChild[index], depth + 1});
+                }
+                bool requestedSelect = ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen() && !wasSelected;
+                const bool doubleClicked = ImGui::IsItemHovered() && !ImGui::IsItemToggledOpen() &&
+                                           ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                bool requestedRename = canEdit && doubleClicked;
+                bool requestedDelete = false;
+                if (ImGui::BeginPopupContextItem())
+                {
+                    EditorPopupScope popup;
+                    ImGui::SeparatorText(object.name.c_str());
+                    requestedSelect |= ImGui::MenuItem(a_context.text("Select", "選択###Select"),
+                                                       nullptr, false, !wasSelected);
+                    requestedRename |= ImGui::MenuItem(a_context.text("Rename", "名前を変更###Rename"),
+                                                       nullptr, false, canEdit);
+                    if (object.parentObjectId &&
+                        ImGui::MenuItem(a_context.text("Move to Root", "ルートへ移動###MoveToRoot"),
+                                        nullptr, false, canEdit))
+                    {
+                        request_reparent(a_state, a_actions, object.objectId, {});
+                    }
+                    ImGui::Separator();
+                    requestedDelete =
+                        ImGui::MenuItem(a_context.text("Delete", "削除###Delete"), nullptr, false, canEdit);
+                }
+                if (canEdit && ImGui::BeginDragDropSource())
+                {
+                    ImGui::SetDragDropPayload(k_hierarchyDragType, object.objectId.data(), object.objectId.size());
+                    ImGui::TextUnformatted(object.name.c_str());
+                    ImGui::EndDragDropSource();
+                }
+                if (canEdit)
+                {
+                    accept_parent_drop(a_state, a_actions, object.objectId);
+                }
+                if (requestedDelete)
+                {
+                    if (hasChildren)
+                    {
+                        input.deleteId = object.objectId;
+                        shouldConfirmDelete = true;
+                    }
+                    else
+                    {
+                        finish_transform_input(a_state, a_actions);
+                        emit_editor_action(a_actions, EditorActionKind::DeleteObject, object.objectId);
+                    }
+                }
+                else
+                {
+                    if (requestedSelect || (requestedRename && !wasSelected))
+                    {
+                        finish_transform_input(a_state, a_actions);
+                        emit_editor_action(a_actions, EditorActionKind::SelectObject, object.objectId);
+                    }
+                    if (requestedRename)
+                    {
+                        input.renameId = object.objectId;
+                        input.name.fill(0);
+                        std::memcpy(input.name.data(), object.name.data(), object.name.size());
+                        input.shouldFocusName = true;
+                        input.isRenamedNodeOpen = isOpen;
+                    }
+                }
+                if (tooltip)
+                {
+                    ImGui::SetTooltip("%s", tooltip);
+                }
+            }
+            if (depth != 0)
+            {
+                ImGui::Unindent(indent);
             }
             ImGui::PopID();
-            if (requestedDelete)
-            {
-                finish_transform_input(a_state, a_actions);
-                emit_editor_action(a_actions, EditorActionKind::DeleteObject, object.objectId);
-            }
-            else if (requestedSelect)
-            {
-                finish_transform_input(a_state, a_actions);
-                emit_editor_action(a_actions, EditorActionKind::SelectObject, object.objectId);
-            }
+        }
+
+        const auto *payload = ImGui::GetDragDropPayload();
+        if (canEdit && payload && payload->IsDataType(k_hierarchyDragType))
+        {
+            ImGui::TableNextColumn();
+            ++visibleRows;
+            ImGui::Selectable(a_context.text("Drop to move to root", "ここにドロップしてルートへ移動###RootDrop"));
+            accept_parent_drop(a_state, a_actions, {});
         }
     }
+    if (hasTable)
+    {
+        // Table が確定した高さを使い、Object 行の終わりから交互色をつなげる
+        blankStart.y = ImGui::GetItemRectMax().y;
+    }
+    draw_empty_rows(blankStart, contentWidth, visibleRows);
+    draw_delete_confirmation(a_context, a_state, a_actions, shouldConfirmDelete);
     if (ImGui::BeginPopupContextWindow("HierarchyActions",
                                        ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems))
     {
