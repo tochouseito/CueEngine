@@ -478,7 +478,7 @@ int test_scene_gizmos()
                                                           display.displayWidth / display.displayHeight, 0.1f, 1000.0f);
     CUE_EDITOR_UI_CHECK(view.has_value() && projection.has_value());
     display.sceneViewDebugCamera = cue::EditorSceneViewCamera{*view.try_value(), *projection.try_value()};
-    display.sceneViewSelection = cue::EditorSceneViewSelection{objectId, "Cube"};
+    display.sceneViewSelection = cue::EditorSceneViewSelection{objectId};
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     auto *sceneView = ImGui::FindWindowByName("Scene View##EditorSceneView");
@@ -605,7 +605,7 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(dragged.has_value() && dragged.try_value()->empty());
 
     const auto &camera = app->document().scene().descriptor().objects.front();
-    const cue::EditorSceneViewCameraMarker markers[] = {{ {}, camera.objectId, std::array<cue::math::float3, 8>{
+    cue::EditorSceneViewCameraMarker markers[] = {{ {}, camera.objectId, std::array<cue::math::float3, 8>{
         cue::math::float3{-0.9f, -0.45f, 0}, {0.9f, -0.45f, 0}, {0.9f, 0.45f, 0}, {-0.9f, 0.45f, 0},
         {-1.6f, -0.8f, -2}, {1.6f, -0.8f, -2}, {1.6f, 0.8f, -2}, {-1.6f, 0.8f, -2}} }};
     display.sceneViewCameraMarkers = markers;
@@ -644,6 +644,32 @@ int test_scene_gizmos()
     const auto insideFrustum = frame(*ui, app->document(), display);
     CUE_EDITOR_UI_CHECK(insideFrustum.has_value() && insideFrustum.try_value()->size() == 1 &&
                         insideFrustum.try_value()->front().kind == cue::EditorActionKind::PickSceneObject);
+
+    // Camera を 180 度ロールすると上方向マーカーも反対側へ移り、三角形の内側から選べる
+    const auto pickUpMarker = [&](float a_worldY)
+    {
+        const auto clip = cue::math::float4{0.0f, a_worldY, -2.0f, 1.0f} * *view.try_value() * *projection.try_value();
+        const float y = cameraImage.Min.y + (0.5f - clip.y / (2.0f * clip.w)) * cameraImage.GetHeight();
+        io.AddMousePosEvent(iconPoint.x, y);
+        if (!frame(*ui, app->document(), display).has_value())
+        {
+            return false;
+        }
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        const auto pressed = frame(*ui, app->document(), display);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        const auto released = frame(*ui, app->document(), display);
+        return pressed.has_value() && pressed.try_value()->empty() && released.has_value() &&
+               released.try_value()->size() == 1 && released.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
+               released.try_value()->front().objectId == camera.objectId;
+    };
+    CUE_EDITOR_UI_CHECK(pickUpMarker(1.0f));
+    for (auto &corner : *markers[0].frustumCorners)
+    {
+        corner.x = -corner.x;
+        corner.y = -corner.y;
+    }
+    CUE_EDITOR_UI_CHECK(pickUpMarker(-1.0f));
 
     // Overlay は画像の上に留まり、押下後に外へ出ても Camera 操作や Pick に入力が漏れない
     CUE_EDITOR_UI_CHECK(cameraImage.Contains(toolbar->Rect().Min) &&

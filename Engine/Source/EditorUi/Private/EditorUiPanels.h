@@ -41,7 +41,6 @@ inline constexpr std::string_view k_script = "\uE86F";
 inline constexpr std::string_view k_scene = "\uE413";
 inline constexpr std::string_view k_camera = "\uE04B";
 inline constexpr std::string_view k_object = "\uE1BD";
-inline constexpr std::string_view k_refresh = "\uE5D5";
 inline constexpr std::string_view k_log = "\uE8EF";
 } // namespace editor_icon
 

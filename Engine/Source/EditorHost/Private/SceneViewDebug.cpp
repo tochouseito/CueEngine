@@ -274,7 +274,7 @@ std::optional<SceneViewDebugObject> scene_view_debug_object(
         }
     }
     const auto &object = a_scene.objects[a_index];
-    return SceneViewDebugObject{{object.objectId, object.name, world, parentWorld, *object.transform, rotation}, &object};
+    return SceneViewDebugObject{{object.objectId, world, parentWorld, *object.transform, rotation}, &object};
 }
 
 std::optional<SceneViewDebugObject> scene_view_selected_object(

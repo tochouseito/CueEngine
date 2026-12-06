@@ -49,7 +49,7 @@ bool verify_selected_mesh()
     CHECK(scene.has_value());
     const auto &value = *scene.try_value();
     auto selected = scene_view_selected_object(value.descriptor(), value.parents(), child.objectId);
-    CHECK(selected && selected->selection.name == "Child");
+    CHECK(selected && selected->selection.objectId == child.objectId);
     const auto &world = selected->selection.world;
     CHECK(math::nearly_equal(world.values[3][0], 3.0f) && math::nearly_equal(world.values[3][1], 4.0f));
 

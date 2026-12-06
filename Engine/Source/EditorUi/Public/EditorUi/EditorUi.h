@@ -154,11 +154,10 @@ struct EditorSceneViewCamera final
     math::float4x4 projection;
 };
 
-/// @brief 選択中 Object の表示・編集用の値。文字列は draw の間だけ Host から借用する
+/// @brief 選択中 Object のギズモ表示・編集用の値。Object ID は draw の間だけ Host から借用する
 struct EditorSceneViewSelection final
 {
     std::string_view objectId;
-    std::string_view name;
     math::float4x4 world;
     math::float4x4 parentWorld;
     math::floatTransform local;

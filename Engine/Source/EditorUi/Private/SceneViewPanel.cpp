@@ -145,13 +145,13 @@ bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId
             a_min.y + (0.5f - 0.5f * a_clip.y / a_clip.w) * (a_max.y - a_min.y)};
 }
 
-/// @brief Texture に表示した Camera の Clip 座標から、画像内の Screen 座標を求める
+/// @brief World の点を投影する。画像端で切り取って描く図形は左右上下の範囲外も許容する
 [[nodiscard]] std::optional<ImVec2> project_overlay(const math::float3 &a_world, const math::float4x4 &a_viewProjection,
-                                                  ImVec2 a_min, ImVec2 a_max)
+                                                   ImVec2 a_min, ImVec2 a_max, bool a_clipToImage = true)
 {
     const auto clip = math::float4{a_world.x, a_world.y, a_world.z, 1.0f} * a_viewProjection;
     if (!math::is_finite(clip) || clip.w <= 0.0001f || clip.z < 0.0f || clip.z > clip.w ||
-        std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w)
+        (a_clipToImage && (std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w)))
     {
         return std::nullopt;
     }
@@ -438,7 +438,38 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     return dx * dx + dy * dy;
 }
 
-/// @brief 選択名と Camera 原点を重ね、原点または視錐台の線に近い場合だけ Camera を選択候補にする
+/// @brief Far 面の上辺から Camera の上方向へ伸びる三角マーカーを投影する
+[[nodiscard]] std::optional<std::array<ImVec2, 3>> project_camera_up_marker(
+    const std::array<math::float3, 8> &a_corners, const math::float4x4 &a_viewProjection, ImVec2 a_min, ImVec2 a_max)
+{
+    const auto halfRight = (a_corners[6] - a_corners[7]) * 0.5f;
+    const auto halfUp = (a_corners[7] - a_corners[4]) * 0.5f;
+    const float halfWidth = math::length(halfRight);
+    if (halfWidth <= 0.0f)
+    {
+        return std::nullopt;
+    }
+    // 過去 Engine の比率で Far 面の上辺中央に付け、Camera をロールすると一緒に回る
+    const auto center = a_corners[7] + halfRight;
+    const auto halfBase = halfRight * (0.38f * (std::min)(1.0f, math::length(halfUp) / halfWidth));
+    const auto left = project_overlay(center - halfBase, a_viewProjection, a_min, a_max, false);
+    const auto right = project_overlay(center + halfBase, a_viewProjection, a_min, a_max, false);
+    const auto apex = project_overlay(center + halfUp * 0.52f, a_viewProjection, a_min, a_max, false);
+    if (!left || !right || !apex)
+    {
+        return std::nullopt;
+    }
+    const float winding = (apex->x - left->x) * (right->y - left->y) -
+                          (apex->y - left->y) * (right->x - left->x);
+    if (!std::isfinite(winding) || std::abs(winding) < 1.0f)
+    {
+        return std::nullopt;
+    }
+    // ImGui の塗りつぶしと縁のアンチエイリアスが表裏どちらからも同じになる順序で渡す
+    return winding > 0.0f ? std::array{*left, *apex, *right} : std::array{*right, *apex, *left};
+}
+
+/// @brief Camera の原点と上方向を重ね、マーカーまたは視錐台の線から Camera を選べるようにする
 [[nodiscard]] std::string_view draw_scene_markers(const EditorUiContext &a_context, ImDrawList &a_drawList,
                                                  ImVec2 a_min, ImVec2 a_max, bool a_allowPick)
 {
@@ -446,17 +477,18 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     const auto viewProjection = camera.view * camera.projection;
     const auto mouse = ImGui::GetIO().MousePos;
     std::string_view originHit;
+    std::string_view upMarkerHit;
     std::string_view edgeHit;
     float nearestEdgeSquared = 4.0f * 4.0f;
     for (const auto &marker : a_context.sceneViewCameraMarkers)
     {
+        const bool isSelected = a_context.sceneViewSelection &&
+                                a_context.sceneViewSelection->objectId == marker.objectId;
+        const auto color = isSelected ? IM_COL32(255, 158, 43, 255) : IM_COL32(115, 201, 255, 255);
         if (const auto point = project_overlay(marker.position, viewProjection, a_min, a_max))
         {
-            const bool isSelected = a_context.sceneViewSelection &&
-                                    a_context.sceneViewSelection->objectId == marker.objectId;
             a_drawList.AddCircleFilled(*point, 4.5f, IM_COL32(15, 20, 28, 230));
-            a_drawList.AddCircleFilled(*point, 3.0f, isSelected ? IM_COL32(255, 158, 43, 255)
-                                                             : IM_COL32(115, 201, 255, 255));
+            a_drawList.AddCircleFilled(*point, 3.0f, color);
             const float dx = mouse.x - point->x;
             const float dy = mouse.y - point->y;
             if (a_allowPick && dx * dx + dy * dy <= 6.0f * 6.0f)
@@ -464,11 +496,24 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
                 originHit = marker.objectId;
             }
         }
-        if (!a_allowPick || !marker.frustumCorners)
+        if (!marker.frustumCorners)
         {
             continue;
         }
         const auto &corners = *marker.frustumCorners;
+        if (const auto triangle = project_camera_up_marker(corners, viewProjection, a_min, a_max))
+        {
+            const auto &[left, apex, right] = *triangle;
+            a_drawList.AddTriangleFilled(left, apex, right, color);
+            if (a_allowPick && ImTriangleContainsPoint(left, apex, right, mouse))
+            {
+                upMarkerHit = marker.objectId;
+            }
+        }
+        if (!a_allowPick)
+        {
+            continue;
+        }
         const auto checkEdge = [&](const math::float3 &a_start, const math::float3 &a_end)
         {
             if (const auto edge = project_camera_edge(a_start, a_end, viewProjection, a_min, a_max))
@@ -490,22 +535,11 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
             checkEdge(marker.position, corners[index]);
         }
     }
-    if (a_context.sceneViewSelection && !a_context.sceneViewSelection->name.empty())
+    if (!originHit.empty())
     {
-        const auto &selection = *a_context.sceneViewSelection;
-        const auto &translation = selection.world.values[3];
-        if (const auto point = project_overlay({translation[0], translation[1], translation[2]}, viewProjection,
-                                               a_min, a_max))
-        {
-            const auto name = selection.name;
-            const ImVec2 size = ImGui::CalcTextSize(name.data(), name.data() + name.size());
-            const ImVec2 anchor{point->x + 12.0f, point->y - size.y - 8.0f};
-            a_drawList.AddRectFilled({anchor.x - 4.0f, anchor.y - 1.0f}, {anchor.x + size.x + 4.0f, anchor.y + size.y},
-                                     IM_COL32(15, 20, 28, 225), 3.0f);
-            a_drawList.AddText(anchor, IM_COL32(255, 220, 135, 255), name.data(), name.data() + name.size());
-        }
+        return originHit;
     }
-    return originHit.empty() ? edgeHit : originHit;
+    return upMarkerHit.empty() ? edgeHit : upMarkerHit;
 }
 
 /// @brief 実際の操作は Camera 操作も抑止し、ハンドルの Hover は選択だけを抑止する

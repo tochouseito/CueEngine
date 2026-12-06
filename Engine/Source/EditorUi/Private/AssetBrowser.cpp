@@ -379,11 +379,6 @@ void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state
     PanelScope panel(a_context.text("Assets###EditorAssets", "アセット###EditorAssets"));
     if (!panel.is_visible())
         return;
-    const auto refresh = editor_icon_label(editor_icon::k_refresh,
-                                           a_context.text("Refresh###RefreshAssets", "更新###RefreshAssets"));
-    if (ImGui::SmallButton(refresh.c_str()))
-        emit_editor_action(a_actions, EditorActionKind::RefreshAssets);
-    ImGui::SameLine();
     if (ImGui::RadioButton(a_context.text("Tiles###AssetGridMode", "タイル###AssetGridMode"), !a_state.isAssetListVisible))
         a_state.isAssetListVisible = false;
     ImGui::SameLine();
