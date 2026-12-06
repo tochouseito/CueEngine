@@ -561,6 +561,7 @@ void EditorUi::reset() noexcept
     m_state->shouldReleaseGizmo |= !m_state->gizmoObjectId.empty();
     m_state->gizmoObjectId.clear();
     m_state->gizmoActiveId = 0;
+    m_state->scenePick = {};
     m_state->playTransform = {};
     m_state->hierarchy = {};
     m_state->wasPlaying = false;

@@ -313,10 +313,6 @@ void draw_play_transform(const SceneObjectDescriptor &a_object, const EditorUiCo
         input.activeField = -1;
         input.activeInputId = 0;
     }
-    ImGui::TextDisabled(a_context.text("Play instance only. Changes are not saved.",
-                                       "変更は再生中のインスタンスだけに適用され、保存されません。"));
-    ImGui::TextDisabled(
-        a_context.text("Escape restores the value before this edit.", "Esc キーで編集前の値に戻します。"));
 }
 /// @brief 追加と割り当て変更で同じ Material 操作を使う。空の ID は既定 Material に戻す
 void request_material(std::vector<EditorAction> &a_actions, std::string_view a_objectId,
@@ -492,18 +488,13 @@ void draw_authoring_transform(const EditorUiContext &a_context, EditorUiState &a
                                               "有限の回転値を入力してください。直前の有効値を保持しています。"));
         }
     }
-    ImGui::Spacing();
-    ImGui::TextDisabled(a_context.text("Drag to edit. Double-click for a value.",
-                                      "ドラッグで調整し、ダブルクリックで値を入力できます。"));
-    ImGui::TextDisabled(
-        a_context.text("Escape cancels the current edit.", "Esc キーで編集中の変更を取り消します。"));
     if (cancelInput)
     {
         finish_transform_input(a_state, a_actions, EditorActionKind::CancelTransformEdit);
     }
 }
 
-/// @brief 非表示になる Scalar の操作を閉じ、次の Tab へ編集中の状態を持ち越さない
+/// @brief Transform を閉じるとき、非表示になる Scalar の編集を確定する
 void finish_hidden_transform(EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
     const auto inputId = a_state.wasPlaying ? a_state.playTransform.activeInputId : a_state.activeInputId;
@@ -521,39 +512,30 @@ void finish_hidden_transform(EditorUiState &a_state, std::vector<EditorAction> &
     }
 }
 
-/// @brief 選択 Object の Component を切り替え、幅の狭い Inspector では Tab を横に送れるようにする
-void draw_component_tabs(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                         const SceneDocument &a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+/// @brief 選択 Object の Component を縦に並べ、見出しごとに独立して開閉できるようにする
+void draw_component_sections(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             const SceneDocument &a_document, EditorUiState &a_state,
+                             std::vector<EditorAction> &a_actions)
 {
-    if (!ImGui::BeginTabBar("##InspectorComponents", ImGuiTabBarFlags_FittingPolicyScroll))
+    const auto drawSection = [](bool a_isPresent, const char *a_label, const auto &a_draw, bool *a_keep = nullptr)
     {
-        finish_hidden_transform(a_state, a_actions);
-        return;
-    }
-    struct TabBarScope final
-    {
-        /// @brief Action 確保失敗でも Tab Bar の Stack を復元する
-        ~TabBarScope() { ImGui::EndTabBar(); }
-    } tabs;
-    const auto drawTab = [](bool a_isPresent, const char *a_label, const auto &a_draw, bool *a_open = nullptr)
-    {
-        if (!a_isPresent || !ImGui::BeginTabItem(a_label, a_open, ImGuiTabItemFlags_NoCloseWithMiddleMouseButton))
+        if (!a_isPresent || !ImGui::CollapsingHeader(a_label, a_keep, ImGuiTreeNodeFlags_DefaultOpen) ||
+            (a_keep && !*a_keep))
         {
             return false;
         }
-        struct TabScope final
+        // 見出しを ID の親にし、常に複数の Component が表示されても入力欄が競合しないようにする
+        ImGui::PushOverrideID(ImGui::GetItemID());
+        struct SectionIdScope final
         {
-            /// @brief 描画中の早期終了でも Tab の Stack を復元する
-            ~TabScope() { ImGui::EndTabItem(); }
-        } tab;
-        if (!a_open || *a_open)
-        {
-            a_draw();
-        }
+            /// @brief 描画中に例外が出ても ID Stack を復元する
+            ~SectionIdScope() { ImGui::PopID(); }
+        } sectionId;
+        a_draw();
         return true;
     };
 
-    const bool isTransformVisible = drawTab(true,
+    const bool isTransformVisible = drawSection(true,
         a_context.text("Transform###InspectorTransform", "トランスフォーム###InspectorTransform"), [&]
         {
             if (a_context.isPlaying)
@@ -576,7 +558,7 @@ void draw_component_tabs(const SceneObjectDescriptor &a_object, const EditorUiCo
         a_actions.back().component = a_kind;
     };
     bool keepMesh = true;
-    drawTab(a_object.mesh.has_value(), a_context.text("Mesh###InspectorMesh", "メッシュ###InspectorMesh"), [&]
+    drawSection(a_object.mesh.has_value(), a_context.text("Mesh###InspectorMesh", "メッシュ###InspectorMesh"), [&]
     {
         const auto &id = a_object.mesh->assetId;
         ImGui::TextUnformatted(id == k_cubeMeshId ? a_context.text("Cube", "キューブ") : id.c_str());
@@ -586,7 +568,7 @@ void draw_component_tabs(const SceneObjectDescriptor &a_object, const EditorUiCo
         remove(EditorComponentKind::Mesh);
     }
     bool keepCamera = true;
-    drawTab(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
+    drawSection(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
     {
         ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
     }, canRemove ? &keepCamera : nullptr);
@@ -595,14 +577,15 @@ void draw_component_tabs(const SceneObjectDescriptor &a_object, const EditorUiCo
         remove(EditorComponentKind::Camera);
     }
     bool keepMaterial = true;
-    drawTab(a_object.material.has_value(), a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
+    drawSection(a_object.material.has_value(),
+        a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
         [&] { draw_material_inspector(a_object, a_context, a_actions, a_document.is_transform_editing()); },
         canRemove && a_context.canManageAssets ? &keepMaterial : nullptr);
     if (!keepMaterial)
     {
         request_material(a_actions, a_object.objectId, {});
     }
-    drawTab(!a_object.scripts.empty(), a_context.text("Scripts###InspectorScripts", "スクリプト###InspectorScripts"),
+    drawSection(!a_object.scripts.empty(), a_context.text("Scripts###InspectorScripts", "スクリプト###InspectorScripts"),
         [&] { draw_script_inspector(a_object, a_context, a_actions); });
 }
 } // namespace
@@ -664,7 +647,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
         return Result<void>::success();
     }
     draw_object_name(a_document, *object, a_context, a_state, a_actions);
-    draw_component_tabs(*object, a_context, a_document, a_state, a_actions);
+    draw_component_sections(*object, a_context, a_document, a_state, a_actions);
     draw_add_component(*object, *descriptor, a_context, a_document.is_transform_editing(), a_actions);
     return Result<void>::success();
 }

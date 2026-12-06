@@ -325,11 +325,8 @@ int main()
     CUE_SCRIPT_UI_CHECK(test_script_creation(*ui, app->document(), display) == 0);
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_SCRIPT_UI_CHECK(inspector && inspector->Active);
-    const auto scriptsTabId = ImHashStr("###InspectorScripts", 0, inspector->GetID("##InspectorComponents"));
-    ImGui::ActivateItemByID(scriptsTabId);
-    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
-    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
-    const auto authoringSeed = ImHashStr("0", 0, ImHashStr("AuthoringScripts", 0, scriptsTabId));
+    const auto scriptsHeader = inspector->GetID("###InspectorScripts");
+    const auto authoringSeed = ImHashStr("0", 0, ImHashStr("AuthoringScripts", 0, scriptsHeader));
     const auto scriptSeed = ImHashStr(script.instanceId.c_str(), 0, authoringSeed);
     ImGui::ActivateItemByID(ImHashStr("##Enabled", 0, scriptSeed));
     auto enabled = frame(*ui, app->document(), display);
@@ -378,7 +375,7 @@ int main()
     display.playScene = &playScene;
     CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
     // Play 中は Script の構造操作を拒否するが、登録済み Property は通信要求へ変換する
-    const auto playSeed = ImHashStr("123", 0, ImHashStr("PlayScripts", 0, scriptsTabId));
+    const auto playSeed = ImHashStr("123", 0, ImHashStr("PlayScripts", 0, scriptsHeader));
     const auto playScriptSeed = ImHashStr(script.instanceId.c_str(), 0, playSeed);
     ImGui::ActivateItemByID(ImHashStr("##Enabled", 0, playScriptSeed));
     auto blocked = frame(*ui, app->document(), display);

@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <new>
 #include <utility>
 
+#include <Assets/BuiltinMesh.h>
 #include <Assets/MeshData.h>
 #include <Math/Projection.h>
 
@@ -18,6 +20,8 @@ constexpr math::float4 k_yColor{0.30f, 0.82f, 0.34f, 1};
 constexpr math::float4 k_zColor{0.28f, 0.55f, 1.0f, 1};
 constexpr math::float4 k_selectionColor{1.0f, 0.62f, 0.17f, 1};
 constexpr math::float4 k_cameraColor{0.45f, 0.79f, 1.0f, 1};
+constexpr math::float3 k_cubeMin{-0.5f, -0.5f, -0.5f};
+constexpr math::float3 k_cubeMax{0.5f, 0.5f, 0.5f};
 constexpr std::array<std::pair<std::size_t, std::size_t>, 12> k_boxEdges = {{
     {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
 }};
@@ -123,8 +127,6 @@ void add_bounds(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject
                 std::span<const SceneViewMeshBounds> a_bounds)
 {
     const auto &id = a_selected.object->mesh->assetId;
-    constexpr math::float3 k_cubeMin{-0.5f, -0.5f, -0.5f};
-    constexpr math::float3 k_cubeMax{0.5f, 0.5f, 0.5f};
     const auto found = std::ranges::find(a_bounds, id, &SceneViewMeshBounds::assetId);
     if (found == a_bounds.end() && id != k_cubeMeshId)
     {
@@ -135,6 +137,97 @@ void add_bounds(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject
     add_box(a_lines, {{{low.x, low.y, low.z}, {high.x, low.y, low.z}, {high.x, high.y, low.z}, {low.x, high.y, low.z},
                        {low.x, low.y, high.z}, {high.x, low.y, high.z}, {high.x, high.y, high.z}, {low.x, high.y, high.z}}},
             a_selected.selection.world, k_selectionColor);
+}
+
+/// @brief Near から Far までを [0, 1] で表す。Local へ変換しても同じ比率で手前の面を比較する
+struct PickRay final
+{
+    math::double3 origin;
+    math::double3 direction;
+};
+
+/// @brief 描画の行列値を保ったまま、逆変換と交差判定を倍精度で行う
+[[nodiscard]] math::double4x4 to_double(const math::float4x4 &a_matrix) noexcept
+{
+    math::double4x4 result;
+    for (std::size_t row = 0; row < 4; ++row)
+    {
+        std::ranges::copy(a_matrix.values[row], result.values[row].begin());
+    }
+    return result;
+}
+
+/// @brief Local Bounds と交差する距離の範囲を軸ごとに狭め、手前に当たらない Mesh を除く
+[[nodiscard]] bool intersects_bounds(const PickRay &a_ray, math::float3 a_minimum, math::float3 a_maximum,
+                                     double a_limit) noexcept
+{
+    double entry = 0;
+    double exit = a_limit;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+    {
+        const double origin = a_ray.origin[axis];
+        const double direction = a_ray.direction[axis];
+        if (direction == 0)
+        {
+            if (origin < a_minimum[axis] || origin > a_maximum[axis])
+            {
+                return false;
+            }
+            continue;
+        }
+        const double first = (a_minimum[axis] - origin) / direction;
+        const double second = (a_maximum[axis] - origin) / direction;
+        entry = (std::max)(entry, (std::min)(first, second));
+        exit = (std::min)(exit, (std::max)(first, second));
+        if (entry > exit)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// @brief Möller–Trumbore で最前面の三角形を探す。鏡映を含めて描画と同じ表面だけを選択する
+template <class Index>
+[[nodiscard]] double closest_triangle(const PickRay &a_ray, std::span<const math::float3> a_positions,
+                                      std::span<const Index> a_indices, double a_winding, double a_limit) noexcept
+{
+    double closest = a_limit;
+    const auto vertex = [&](std::size_t a_index)
+    {
+        const auto value = a_positions[a_indices[a_index]];
+        return math::double3{value.x, value.y, value.z};
+    };
+    for (std::size_t index = 0; index < a_indices.size(); index += 3)
+    {
+        const auto start = vertex(index);
+        const auto edge1 = vertex(index + 1) - start;
+        const auto edge2 = vertex(index + 2) - start;
+        const auto perpendicular = math::cross(a_ray.direction, edge2);
+        const double determinant = math::dot(edge1, perpendicular);
+        if (determinant * a_winding <= 0)
+        {
+            continue;
+        }
+        const auto offset = a_ray.origin - start;
+        const double u = math::dot(offset, perpendicular) / determinant;
+        if (u < 0 || u > 1)
+        {
+            continue;
+        }
+        const auto otherPerpendicular = math::cross(offset, edge1);
+        const double v = math::dot(a_ray.direction, otherPerpendicular) / determinant;
+        if (v < 0 || u + v > 1)
+        {
+            continue;
+        }
+        const double distance = math::dot(edge2, otherPerpendicular) / determinant;
+        if (distance >= 0 && distance <= 1 && distance < closest)
+        {
+            closest = distance;
+        }
+    }
+    return closest;
 }
 } // namespace
 
@@ -214,7 +307,7 @@ std::vector<SceneViewMeshBounds> collect_scene_view_bounds(std::span<const Scene
             low = {(std::min)(low.x, point.x), (std::min)(low.y, point.y), (std::min)(low.z, point.z)};
             high = {(std::max)(high.x, point.x), (std::max)(high.y, point.y), (std::max)(high.z, point.z)};
         }
-        bounds.push_back({mesh.assetId, low, high});
+        bounds.push_back({mesh.assetId, low, high, mesh.mesh});
     }
     return bounds;
 }
@@ -229,6 +322,96 @@ std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTr
         return std::nullopt;
     }
     return EditorSceneViewCamera{view.take_value(), projection.take_value()};
+}
+
+std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot &a_frame,
+                                                       const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
+                                                       std::span<const SceneViewMeshBounds> a_bounds)
+{
+    if (a_frame.objects.size() != a_frame.objectIds.size() || !math::is_finite(a_ndc) ||
+        std::abs(a_ndc.x) > 1 || std::abs(a_ndc.y) > 1)
+    {
+        return std::nullopt;
+    }
+    // D3D の Depth 範囲で画像上の位置を逆投影し、描画できる距離の範囲だけを探す
+    const auto inverseCamera = math::inverse(to_double(a_camera.view) * to_double(a_camera.projection));
+    if (!inverseCamera.has_value())
+    {
+        return std::nullopt;
+    }
+    const auto nearPoint = math::transform_point(math::double3{a_ndc.x, a_ndc.y, 0}, *inverseCamera.try_value());
+    const auto farPoint = math::transform_point(math::double3{a_ndc.x, a_ndc.y, 1}, *inverseCamera.try_value());
+    if (!nearPoint.has_value() || !farPoint.has_value())
+    {
+        return std::nullopt;
+    }
+    const PickRay worldRay{*nearPoint.try_value(), *farPoint.try_value() - *nearPoint.try_value()};
+    std::string_view selected;
+    double closest = std::numeric_limits<double>::infinity();
+    for (std::size_t index = 0; index < a_frame.objects.size(); ++index)
+    {
+        const auto &object = a_frame.objects[index];
+        const MeshData *mesh = nullptr;
+        auto minimum = k_cubeMin;
+        auto maximum = k_cubeMax;
+        if (object.meshId == k_cubeMeshId)
+        {
+            // Renderer と同じ組み込み Geometry を使用する
+            static const auto cube = create_cube_mesh();
+            mesh = cube.try_value();
+        }
+        else
+        {
+            const auto found = std::ranges::find(a_bounds, object.meshId, &SceneViewMeshBounds::assetId);
+            if (found != a_bounds.end())
+            {
+                mesh = found->mesh.get();
+                minimum = found->minimum;
+                maximum = found->maximum;
+            }
+        }
+        if (!mesh || a_frame.objectIds[index].empty())
+        {
+            continue;
+        }
+
+        // 合成済み World 行列を使い、親の非均一 Scale による変形と負 Scale の表裏反転を含める
+        auto basis = to_double(object.world);
+        const auto translation = basis.values[3];
+        basis.values[3] = {0, 0, 0, 1};
+        const auto inverseBasis = math::inverse(basis);
+        if (!inverseBasis.has_value())
+        {
+            continue;
+        }
+        const auto origin = math::transform_point(
+            worldRay.origin - math::double3{translation[0], translation[1], translation[2]}, *inverseBasis.try_value());
+        const auto direction = math::transform_direction(worldRay.direction, *inverseBasis.try_value());
+        if (!origin.has_value() || !direction.has_value())
+        {
+            continue;
+        }
+        const PickRay localRay{*origin.try_value(), *direction.try_value()};
+        if (!intersects_bounds(localRay, minimum, maximum, (std::min)(closest, 1.0)))
+        {
+            continue;
+        }
+        const auto &x = basis.values[0];
+        const auto &y = basis.values[1];
+        const auto &z = basis.values[2];
+        const double winding = math::dot(math::cross(math::double3{x[0], x[1], x[2]},
+                                                     math::double3{y[0], y[1], y[2]}),
+                                         math::double3{z[0], z[1], z[2]}) < 0 ? -1 : 1;
+        const double hit = mesh->index_format() == MeshIndexFormat::Uint16
+            ? closest_triangle(localRay, mesh->positions(), mesh->indices16(), winding, closest)
+            : closest_triangle(localRay, mesh->positions(), mesh->indices32(), winding, closest);
+        if (hit < closest)
+        {
+            closest = hit;
+            selected = a_frame.objectIds[index];
+        }
+    }
+    return selected;
 }
 
 Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRenderSnapshot &a_frame,

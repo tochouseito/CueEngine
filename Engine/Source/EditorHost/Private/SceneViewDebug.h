@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include <EditorUi/EditorUi.h>
+#include <Math/Vector2.h>
 #include <Scene/Scene.h>
 #include <SceneRender/SceneRenderer.h>
 
@@ -20,12 +22,13 @@ struct SceneViewDebugObject final
     const SceneObjectDescriptor *object = nullptr;
 };
 
-/// @brief 描画登録済み Geometry の Local Bounds。GPU や Asset の生 Pointer は保持しない
+/// @brief 描画登録済み Geometry の Local Bounds と、クリック判定で使う読み取り専用の CPU Geometry
 struct SceneViewMeshBounds final
 {
     std::string assetId;
     math::float3 minimum;
     math::float3 maximum;
+    std::shared_ptr<const MeshData> mesh;
 };
 
 /// @brief Scene と同じ親順序から、非均一 Scale と独立した回転を含む表示用の姿勢を作る
@@ -42,6 +45,11 @@ struct SceneViewMeshBounds final
 /// @brief 編集 Camera の描画と ImGui の座標変換で同じ行列を使う
 [[nodiscard]] std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTransform &a_pose,
                                                                         float a_aspect);
+
+/// @brief クリック位置の手前に見える Mesh の ID を返す。空の ID は背景、nullopt は無効な描画入力
+[[nodiscard]] std::optional<std::string_view> pick_scene_view_object(
+    const SceneRenderSnapshot &a_frame, const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
+    std::span<const SceneViewMeshBounds> a_bounds);
 
 /// @brief 編集 Camera の近傍に床と軸を描き、選択 Object のガイドと輪郭対象を同じ Frame へ加える
 [[nodiscard]] Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRenderSnapshot &a_frame,

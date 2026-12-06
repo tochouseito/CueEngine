@@ -1253,12 +1253,13 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     traceStatistics.finish();
     EditorViewVisibility viewVisibility;
     math::floatTransform sceneCameraPose{{0, 0, 3}};
+    std::optional<EditorSceneViewCamera> sceneViewCamera;
     const auto viewSize = m_editing && m_editing->window ? m_editing->window->client_size() : WindowSize{1280, 720};
     const float viewAspect = static_cast<float>((std::max)(viewSize.width, 1u)) /
                              static_cast<float>((std::max)(viewSize.height, 1u));
     // 子 Process の失敗は編集用 World に伝播させず、ImGui の Lock 外で回収する
     auto built = m_imgui->build_frame(
-        [this, &viewVisibility, &sceneCameraPose, viewAspect]() -> Result<void>
+        [this, &viewVisibility, &sceneCameraPose, &sceneViewCamera, viewAspect]() -> Result<void>
         {
             // Host 独自の UI も Modal 中に変更を要求しないよう無効化する
             ImGui::BeginDisabled(m_editing && m_editing->pendingChange.has_value());
@@ -1366,10 +1367,11 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             }
             context.sceneViewCamera = m_editing->sceneViewCamera;
             context.sceneCameraTransform = sceneCameraPose;
-            std::vector<math::float3> cameraMarkers;
+            std::vector<EditorSceneViewCameraMarker> cameraMarkers;
             if (context.isSceneViewEnabled && m_editing->application)
             {
-                context.sceneViewDebugCamera = scene_view_debug_camera(sceneCameraPose, viewAspect);
+                sceneViewCamera = scene_view_debug_camera(sceneCameraPose, viewAspect);
+                context.sceneViewDebugCamera = sceneViewCamera;
                 const auto &document = m_editing->application->document();
                 const auto *scene = context.isPlaying ? context.playScene : &document.scene().descriptor();
                 if (scene && context.sceneViewDebugCamera)
@@ -1389,7 +1391,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                             if (camera)
                             {
                                 const auto &position = camera->selection.world.values[3];
-                                cameraMarkers.push_back({position[0], position[1], position[2]});
+                                cameraMarkers.push_back({{position[0], position[1], position[2]},
+                                                         camera->selection.objectId});
                             }
                         }
                     }
@@ -1450,13 +1453,15 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     if (!built.has_value())
         return built;
     // Panel の借用と ImGui Lock が解放されてから、編集正本と Preview を確定する
-    auto applied = apply_editor_actions();
+    std::optional<math::float2> scenePickNdc;
+    auto applied = apply_editor_actions(scenePickNdc);
     if (!applied.has_value())
         return applied;
     if (m_sceneRenderer)
     {
         SceneRenderSnapshot frameScene;
         SceneRenderViews views;
+        bool hasFrameScene = false;
         if (m_hasSceneView)
         {
             views.isPrimaryVisible = viewVisibility.isSceneVisible;
@@ -1469,16 +1474,21 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         {
             // ゲーム Code を親へ持ち込まず、検証済みの独立値を既存 SceneRenderer に渡す
             if (const auto *view = play_view_snapshot())
+            {
                 frameScene = view->render;
+                hasFrameScene = true;
+            }
         }
         else if (has_preview())
         {
             // Project 選択後だけ World を同期する。未選択 Frame は Camera / Mesh のない所有値を渡す
-            auto snapshot = m_editing->application->preview_snapshot(viewVisibility.isSceneVisible &&
-                                                                    viewVisibility.showSceneGizmos);
+            const bool includeObjectIds = viewVisibility.isSceneVisible &&
+                                          (viewVisibility.showSceneGizmos || scenePickNdc.has_value());
+            auto snapshot = m_editing->application->preview_snapshot(includeObjectIds);
             if (!snapshot.has_value())
                 return Result<void>::failure(*snapshot.try_error());
             frameScene = snapshot.take_value();
+            hasFrameScene = true;
         }
         if (m_hasSceneView && views.isPrimaryVisible && m_editing)
         {
@@ -1505,6 +1515,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 if (!stopped.has_value())
                     m_editing->error += ": " + stopped.try_error()->operation;
                 frameScene = {};
+                hasFrameScene = false;
             }
         }
         // 欠落した制作時の参照を表示しながら、残りの Scene と Inspector の操作を維持する
@@ -1540,9 +1551,25 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         if (views.primaryCamera && m_editing && m_editing->application)
         {
             views.isWireframe = viewVisibility.isSceneWireframe;
+            auto &app = *m_editing->application;
+            if (scenePickNdc && sceneViewCamera && hasFrameScene && !m_editing->pendingChange && !m_pendingProject &&
+                !app.document().is_transform_editing())
+            {
+                // 欠落 Mesh を除いた描画入力を使い、ImGui の Lock 外で全 Panel 共通の選択へ反映する
+                const auto selected = pick_scene_view_object(frameScene, *sceneViewCamera, *scenePickNdc,
+                                                              m_editing->meshBounds);
+                if (selected)
+                {
+                    const auto selection = app.select_object(*selected);
+                    if (const auto *error = selection.try_error())
+                    {
+                        m_editing->error = error->operation;
+                    }
+                }
+            }
             if (viewVisibility.showSceneGizmos)
             {
-                const auto &document = m_editing->application->document();
+                const auto &document = app.document();
                 const auto *scene = isPlayActive ? (m_editing->playScene ? &*m_editing->playScene : nullptr)
                                                  : &document.scene().descriptor();
                 const auto parents = isPlayActive
@@ -2311,7 +2338,7 @@ void EditorHost::poll_play()
 }
 
 /// @brief UI の所有値要求を Main 上で順に処理し、回復可能な操作失敗は通知に留める
-Result<void> EditorHost::apply_editor_actions()
+Result<void> EditorHost::apply_editor_actions(std::optional<math::float2> &a_scenePickNdc)
 {
     if (!m_editing)
         return Result<void>::success();
@@ -2346,6 +2373,7 @@ Result<void> EditorHost::apply_editor_actions()
                 action.kind != EditorActionKind::SetPlayTransform &&
                 action.kind != EditorActionKind::SetSceneViewCamera &&
                 action.kind != EditorActionKind::SetScriptProperty && action.kind != EditorActionKind::SelectObject &&
+                action.kind != EditorActionKind::PickSceneObject &&
                 action.kind != EditorActionKind::ToggleDiagnostics && action.kind != EditorActionKind::Exit &&
                 action.kind != EditorActionKind::OpenIde && action.kind != EditorActionKind::OpenScriptSource &&
                 action.kind != EditorActionKind::CancelScriptOperation &&
@@ -2714,6 +2742,10 @@ Result<void> EditorHost::apply_editor_actions()
                 return app->reparent_object(action.objectId, action.parentObjectId);
             case EditorActionKind::SelectObject:
                 return app->select_object(action.objectId);
+            case EditorActionKind::PickSceneObject:
+                // 画面座標だけを受け取り、描画対象を確定した後で Mesh と照合する
+                a_scenePickNdc = action.scenePickNdc;
+                return Result<void>::success();
             case EditorActionKind::BeginTransformEdit:
                 return app->begin_transform_edit(action.objectId);
             case EditorActionKind::PreviewTransform:

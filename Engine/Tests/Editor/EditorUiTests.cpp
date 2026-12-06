@@ -51,6 +51,13 @@ cue::Result<std::vector<cue::EditorAction>> empty_frame(cue::EditorUi &a_ui, con
     return result;
 }
 
+/// @brief 名前入力と Transform 見出しの直後にある Scalar の中央を返す
+float transform_field_y(const ImGuiWindow &a_inspector, int a_fieldIndex)
+{
+    return a_inspector.DC.CursorStartPos.y + (2 + a_fieldIndex) * ImGui::GetFrameHeightWithSpacing() +
+           ImGui::GetFrameHeight() * 0.5f;
+}
+
 /// @brief Inspector の追加 Popup が編集対象 ID を保持し、Play 準備中は開かないことを確認する
 int test_add_component_ui()
 {
@@ -97,22 +104,29 @@ int test_add_component_ui()
     CUE_EDITOR_UI_CHECK(app->add_component(action.objectId, action.component).has_value());
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
-    const auto tabsId = inspector->GetID("##InspectorComponents");
-    auto *tabs = context->TabBars.GetByKey(tabsId);
-    CUE_EDITOR_UI_CHECK(tabs != nullptr);
-    const auto *transformTab = ImGui::TabBarFindTabByID(tabs, ImHashStr("###InspectorTransform", 0, tabsId));
-    const auto *meshTab = ImGui::TabBarFindTabByID(tabs, ImHashStr("###InspectorMesh", 0, tabsId));
-    CUE_EDITOR_UI_CHECK(transformTab && (transformTab->Flags & ImGuiTabItemFlags_NoCloseButton));
-    CUE_EDITOR_UI_CHECK(meshTab && !(meshTab->Flags & ImGuiTabItemFlags_NoCloseButton));
+    const auto transformHeader = inspector->GetID("###InspectorTransform");
+    const auto meshHeader = inspector->GetID("###InspectorMesh");
+    // Transform と Mesh の開閉を別々に切り替え、両方を同時に開けることを確認する
+    ImGui::ActivateItemByID(transformHeader);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(inspector->StateStorage.GetInt(transformHeader, -1) == 0);
+    ImGui::ActivateItemByID(meshHeader);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(inspector->StateStorage.GetInt(meshHeader, -1) == 0);
+    ImGui::ActivateItemByID(transformHeader);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(inspector->StateStorage.GetInt(transformHeader, -1) == 1 &&
+                        inspector->StateStorage.GetInt(meshHeader, -1) == 0);
+    ImGui::ActivateItemByID(meshHeader);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(inspector->StateStorage.GetInt(transformHeader, -1) == 1 &&
+                        inspector->StateStorage.GetInt(meshHeader, -1) == 1);
 
-    // Tab の × から選択 Object の Mesh だけを削除する要求を送る
-    const float closeX = tabs->BarRect.Min.x + meshTab->Offset + meshTab->Width - tabs->ScrollingAnim -
-                         ImGui::GetStyle().FramePadding.x - ImGui::GetFontSize() * 0.5f;
-    io.AddMousePosEvent(closeX, tabs->BarRect.GetCenter().y);
-    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
-    io.AddMouseButtonEvent(0, true);
-    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
-    io.AddMouseButtonEvent(0, false);
+    // 必須の Transform には × がなく、Mesh の × だけが削除要求を送る
+    ImGui::ActivateItemByID(ImHashStr("#CLOSE", 0, transformHeader));
+    const auto kept = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(kept.has_value() && kept.try_value()->empty());
+    ImGui::ActivateItemByID(ImHashStr("#CLOSE", 0, meshHeader));
     const auto removed = frame(*ui, app->document(), display);
     CUE_EDITOR_UI_CHECK(removed.has_value() && removed.try_value()->size() == 1);
     const auto &removeAction = removed.try_value()->front();
@@ -534,6 +548,67 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ui->view_visibility().isSceneWireframe);
     ImGui::ActivateItemByID(sceneView->GetID("###SceneGizmos"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && !ui->view_visibility().showSceneGizmos);
+
+    // 画像の Clip / Aspect で決まった実際の四角形を使用し、Toolbar にはクリックしない
+    const auto imageBounds = [&]
+    {
+        ImRect bounds{ImVec2{FLT_MAX, FLT_MAX}, ImVec2{-FLT_MAX, -FLT_MAX}};
+        const auto &drawList = *sceneView->DrawList;
+        for (const auto &command : drawList.CmdBuffer)
+        {
+            if (command.GetTexID() == static_cast<ImTextureID>(display.sceneTextureId))
+            {
+                for (unsigned index = 0; index < command.ElemCount; ++index)
+                {
+                    bounds.Add(drawList.VtxBuffer[command.VtxOffset + drawList.IdxBuffer[command.IdxOffset + index]].pos);
+                }
+            }
+        }
+        return bounds;
+    };
+    const auto meshImage = imageBounds();
+    CUE_EDITOR_UI_CHECK(meshImage.GetWidth() > 60.0f && meshImage.GetHeight() > 60.0f);
+    const ImVec2 meshPoint{meshImage.Min.x + meshImage.GetWidth() * 0.25f,
+                           meshImage.Min.y + meshImage.GetHeight() * 0.25f};
+    io.AddMousePosEvent(meshPoint.x, meshPoint.y);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    const auto pressed = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(pressed.has_value() && pressed.try_value()->empty());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto picked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(picked.has_value() && picked.try_value()->size() == 1);
+    const auto &pick = picked.try_value()->front();
+    CUE_EDITOR_UI_CHECK(pick.kind == cue::EditorActionKind::PickSceneObject &&
+                        cue::math::nearly_equal(pick.scenePickNdc.x, -0.5f, 0.02f) &&
+                        cue::math::nearly_equal(pick.scenePickNdc.y, 0.5f, 0.02f));
+
+    // 閾値を超えてから押下位置へ戻っても選択しない
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMousePosEvent(meshPoint.x + 30.0f, meshPoint.y);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMousePosEvent(meshPoint.x, meshPoint.y);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto dragged = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(dragged.has_value() && dragged.try_value()->empty());
+
+    const auto &camera = app->document().scene().descriptor().objects.front();
+    const cue::EditorSceneViewCameraMarker markers[] = {{{}, camera.objectId}};
+    display.sceneViewCameraMarkers = markers;
+    display.sceneViewSelection.reset();
+    ImGui::ActivateItemByID(sceneView->GetID("###SceneGizmos"));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ui->view_visibility().showSceneGizmos);
+    const auto iconPoint = imageBounds().GetCenter();
+    io.AddMousePosEvent(iconPoint.x, iconPoint.y);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto cameraPicked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(cameraPicked.has_value() && cameraPicked.try_value()->size() == 1 &&
+                        cameraPicked.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
+                        cameraPicked.try_value()->front().objectId == camera.objectId);
     return 0;
 }
 
@@ -581,9 +656,7 @@ int test_play_view_ui()
     // Live 値から始まる Scalar を編集し、Document の Begin / Preview / Commit を一件も発行しない
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_EDITOR_UI_CHECK(inspector != nullptr);
-    const auto *tabs = context->TabBars.GetByKey(inspector->GetID("##InspectorComponents"));
-    CUE_EDITOR_UI_CHECK(tabs != nullptr);
-    const float positionY = tabs->BarRect.Max.y + ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeight() * 0.5f;
+    const float positionY = transform_field_y(*inspector, 0);
     const auto advance = [&]()
     {
         auto result = frame(*ui, application->document(), display);
@@ -1058,10 +1131,7 @@ int main()
     };
     const auto selectRotationInput = [&]
     {
-        const auto *tabs = context->TabBars.GetByKey(inspector->GetID("##InspectorComponents"));
-        CUE_EDITOR_UI_CHECK(tabs != nullptr);
-        const float rotationY = tabs->BarRect.Max.y + ImGui::GetStyle().ItemSpacing.y +
-                                ImGui::GetFrameHeightWithSpacing() + ImGui::GetFrameHeight() * 0.5f;
+        const float rotationY = transform_field_y(*inspector, 1);
         io.AddMousePosEvent(inspector->WorkRect.GetCenter().x, rotationY);
         CUE_EDITOR_UI_CHECK(advance());
         io.AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -1144,16 +1214,15 @@ int main()
                         saved.find("transform.worldMatrix") == std::string::npos &&
                         saved.find("transform.dirty") == std::string::npos);
 
-    // Transform Tab を離れた後に編集 Transaction が残らず、最後の有効値を Undo できる
+    // Transform を折りたたんだ後に編集 Transaction が残らず、最後の有効値を Undo できる
     CUE_EDITOR_UI_CHECK(selectRotationInput() == 0);
     io.AddInputCharactersUTF8("45");
     CUE_EDITOR_UI_CHECK(advance() && application->document().is_transform_editing());
-    const auto tabBarId = inspector->GetID("##InspectorComponents");
-    const auto meshTabId = ImHashStr("###InspectorMesh", 0, tabBarId);
-    ImGui::ActivateItemByID(meshTabId);
+    const auto transformHeader = inspector->GetID("###InspectorTransform");
+    ImGui::ActivateItemByID(transformHeader);
     CUE_EDITOR_UI_CHECK(advance() && advance());
-    const auto *tabs = context->TabBars.GetByKey(tabBarId);
-    CUE_EDITOR_UI_CHECK(tabs && tabs->SelectedTabId == meshTabId && !application->document().is_transform_editing());
+    CUE_EDITOR_UI_CHECK(inspector->StateStorage.GetInt(transformHeader, -1) == 0 &&
+                        !application->document().is_transform_editing());
     CUE_EDITOR_UI_CHECK(application->document().scene().descriptor().objects.back().transform->rotation !=
                         committedRotation);
     CUE_EDITOR_UI_CHECK(application->undo().has_value());

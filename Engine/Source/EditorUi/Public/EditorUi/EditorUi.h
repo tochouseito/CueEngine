@@ -13,6 +13,7 @@
 #include <EditorUi/EditorLanguage.h>
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
+#include <Math/Vector2.h>
 #include <ProjectBuild/BuildTarget.h>
 #include <ScriptData/ScriptData.h>
 
@@ -78,6 +79,7 @@ enum class EditorActionKind
     AddAssetModel,
     AddComponent,
     RemoveComponent,
+    PickSceneObject,
 };
 
 /// @brief UI の借用が終わった後に適用できる所有値の操作要求
@@ -102,6 +104,8 @@ struct EditorAction final
     // 空は Scene のルートへ移動する
     std::string parentObjectId;
     EditorComponentKind component{};
+    // 左下 (-1, -1)・右上 (1, 1) を基準とする Scene View の画像内座標
+    math::float2 scenePickNdc;
 };
 
 /// @brief Build の表示用 Snapshot。View / Span は draw の間だけ Host から借用する
@@ -160,6 +164,13 @@ struct EditorSceneViewSelection final
     math::floatQuaternion worldRotation;
 };
 
+/// @brief Scene View の Camera アイコン。Object ID は draw の間だけ借用する
+struct EditorSceneViewCameraMarker final
+{
+    math::float3 position;
+    std::string_view objectId;
+};
+
 /// @brief Host が UI の構築中だけ渡す表示値。Texture ID は Native Descriptor ではなく論理参照
 struct EditorUiContext final
 {
@@ -178,7 +189,7 @@ struct EditorUiContext final
     math::floatTransform sceneCameraTransform{{0, 0, 3}};
     std::optional<EditorSceneViewCamera> sceneViewDebugCamera;
     std::optional<EditorSceneViewSelection> sceneViewSelection;
-    std::span<const math::float3> sceneViewCameraMarkers;
+    std::span<const EditorSceneViewCameraMarker> sceneViewCameraMarkers;
     // true の間は背景操作を抑止し、未保存確認の選択を一度だけ返す
     bool isUnsavedConfirmationRequested = false;
     // Metadata は別 Process から受け取った所有値を draw 中だけ借用する

@@ -12,6 +12,7 @@
 #include <EditorHost/ImGuiManager.h>
 #include <EditorHost/ScriptStatus.h>
 #include <EditorIde/IdeService.h>
+#include <Math/Vector2.h>
 #include <Project/Project.h>
 #include <ProjectBuild/GameBuildService.h>
 #include <RenderData/RenderScene.h>
@@ -239,7 +240,7 @@ class EditorHost final
     [[nodiscard]] Result<void> build_ui(std::uint64_t a_frameIndex, std::stop_token a_stopToken);
 
     /// @brief UI の借用を終えた後、所有値の編集要求を順に確定する
-    [[nodiscard]] Result<void> apply_editor_actions();
+    [[nodiscard]] Result<void> apply_editor_actions(std::optional<math::float2> &a_scenePickNdc);
     /// @brief Project の二つの公開 Root から Asset Browser 用 Snapshot を更新する
     [[nodiscard]] Result<void> refresh_editor_assets();
     /// @brief 確認済み Script を Project から削除し、選択構成の DLL を再構築する

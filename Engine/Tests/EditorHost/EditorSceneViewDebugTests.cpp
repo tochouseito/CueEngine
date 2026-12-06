@@ -2,7 +2,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdint>
+#include <memory>
+#include <span>
 #include <utility>
+#include <vector>
+
+#include <Assets/MeshData.h>
 
 namespace
 {
@@ -71,10 +77,63 @@ bool verify_camera_aspect()
     CHECK(!scene_view_debug_camera({}, 0));
     return true;
 }
+
+/// @brief 重なった Mesh は座標順や登録順によらず最前面を選び、背景では選択を解除する
+bool verify_scene_picking()
+{
+    const auto camera = scene_view_debug_camera({}, 2.0f);
+    CHECK(camera);
+    SceneRenderSnapshot frame;
+    const auto farCube = math::floatTransform{{0, 0, -8}}.to_matrix();
+    const auto nearCube = math::floatTransform{{0, 0, -3}, {}, {0.5f, 2, 1}}.to_matrix();
+    const auto behindCamera = math::floatTransform{{0, 0, 3}}.to_matrix();
+    const auto singular = math::floatTransform{{0, 0, -1}, {}, {1, 1, 0}}.to_matrix();
+    CHECK(farCube.has_value() && nearCube.has_value() && behindCamera.has_value() && singular.has_value());
+    frame.objects = {{*farCube.try_value(), std::string(k_cubeMeshId)},
+                     {*nearCube.try_value(), std::string(k_cubeMeshId)},
+                     {*behindCamera.try_value(), std::string(k_cubeMeshId)},
+                     {*singular.try_value(), std::string(k_cubeMeshId)}};
+    frame.objectIds = {"far", "near", "behind", "singular"};
+    CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "near");
+    std::ranges::reverse(frame.objects);
+    std::ranges::reverse(frame.objectIds);
+    CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "near");
+    CHECK(pick_scene_view_object(frame, *camera, {0.95f, 0.95f}, {}) == "");
+    CHECK(!pick_scene_view_object(frame, *camera, {1.01f, 0}, {}));
+    frame.objectIds.pop_back();
+    CHECK(!pick_scene_view_object(frame, *camera, {}, {}));
+    return true;
+}
+
+/// @brief 32 bit Index の Mesh の空白、裏面、負 Scale による表裏反転を判定する
+bool verify_scene_triangle_picking()
+{
+    const auto camera = scene_view_debug_camera({}, 1.0f);
+    CHECK(camera);
+    MeshDescriptor triangle;
+    triangle.positions = {{-1, -1, 0}, {1, -1, 0}, {-1, 1, 0}};
+    triangle.indices = std::vector<std::uint32_t>{0, 1, 2};
+    auto mesh = MeshData::create(std::move(triangle));
+    CHECK(mesh.has_value());
+    const SceneMeshDesc asset{"triangle", std::make_shared<MeshData>(mesh.take_value())};
+    const auto bounds = collect_scene_view_bounds(std::span{&asset, 1});
+    const auto world = math::floatTransform{{0, 0, -3}}.to_matrix();
+    const auto mirrored = math::floatTransform{{0, 0, -3}, {}, {-1, 1, 1}}.to_matrix();
+    CHECK(world.has_value() && mirrored.has_value());
+    SceneRenderSnapshot frame;
+    frame.objects = {{*world.try_value(), asset.assetId}};
+    frame.objectIds = {"front"};
+    CHECK(pick_scene_view_object(frame, *camera, {-0.25f, -0.25f}, bounds) == "front");
+    CHECK(pick_scene_view_object(frame, *camera, {0.25f, 0.25f}, bounds) == "");
+    frame.objects[0].world = *mirrored.try_value();
+    CHECK(pick_scene_view_object(frame, *camera, {0.25f, -0.25f}, bounds) == "");
+    return true;
+}
 } // namespace
 
 /// @brief 描画準備を Window なしで検証する
 int main()
 {
-    return verify_selected_mesh() && verify_camera_aspect() ? 0 : 1;
+    return verify_selected_mesh() && verify_camera_aspect() && verify_scene_picking() && verify_scene_triangle_picking()
+        ? 0 : 1;
 }

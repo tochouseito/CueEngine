@@ -237,8 +237,5 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
         ImGui::TextWrapped(a_context.text(
             "No script types loaded. Use Script > Reload Script Types.",
             "スクリプト型がありません。「スクリプト」→「スクリプト型を再読み込み」を実行してください。"));
-    else
-        ImGui::TextDisabled(
-            a_context.text("Press Enter to apply a numeric value.", "Enter キーで入力した値を適用します。"));
 }
 } // namespace cue
