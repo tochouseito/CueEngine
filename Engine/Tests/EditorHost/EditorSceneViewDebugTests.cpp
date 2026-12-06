@@ -58,7 +58,8 @@ bool verify_selected_mesh()
     frame.objects.push_back({world, std::string(k_cubeMeshId)});
     frame.objectIds = {parent.objectId, child.objectId};
     SceneRenderViews views;
-    auto built = build_scene_view_debug(views, frame, selected, {}, {3, 2, 5}, 2);
+    auto built = build_scene_view_debug(views, frame, {&value.descriptor(), value.parents(), child.objectId},
+                                       {}, {3, 2, 5}, 2);
     CHECK(built.has_value() && views.outlinedObject == 1);
     CHECK(views.debugLines.size() == 203 + 3 + 12);
     CHECK(std::ranges::any_of(views.debugLines, [](const SceneDebugLine &a_line)
@@ -75,6 +76,39 @@ bool verify_camera_aspect()
     CHECK(camera && camera->view.values[3][1] == -2.0f);
     CHECK(math::nearly_equal(camera->projection.values[0][0] * 2.0f, camera->projection.values[1][1]));
     CHECK(!scene_view_debug_camera({}, 0));
+    return true;
+}
+
+/// @brief 非選択時も視錐台を表示し、選択色と Camera の Scale に依存しない投影寸法を確認する
+bool verify_camera_frustum()
+{
+    SceneDescriptor scene;
+    SceneObjectDescriptor camera;
+    camera.objectId = "camera";
+    camera.name = "Camera";
+    camera.transform->position = {3, 2, 1};
+    camera.transform->scale = {2, 3, 4};
+    camera.camera.emplace();
+    camera.camera->verticalFovRadians = math::degrees_to_radians(90.0f);
+    camera.camera->nearClip = 0.5f;
+    camera.camera->farClip = 1000.0f;
+    scene.objects.push_back(camera);
+    const auto object = scene_view_debug_object(scene, {}, 0);
+    CHECK(object);
+    const auto marker = scene_view_camera_marker(*object, 2.0f);
+    CHECK(marker.objectId == camera.objectId && marker.position == camera.transform->position && marker.frustumCorners);
+    const auto &corners = *marker.frustumCorners;
+    CHECK(math::nearly_equal(corners[0].x, 2.0f) && math::nearly_equal(corners[0].y, 1.5f) &&
+          math::nearly_equal(corners[0].z, 0.5f));
+    CHECK(math::nearly_equal(corners[4].x, -7.0f) && math::nearly_equal(corners[4].z, -4.0f));
+
+    SceneRenderViews unselected;
+    SceneRenderViews selected;
+    CHECK(build_scene_view_debug(unselected, {}, {&scene, {}, {}}, {}, {}, 2.0f).has_value());
+    CHECK(build_scene_view_debug(selected, {}, {&scene, {}, camera.objectId}, {}, {}, 2.0f).has_value());
+    CHECK(unselected.debugLines.size() == 203 + 16 && selected.debugLines.size() == 203 + 3 + 16);
+    CHECK(unselected.debugLines.back().start == marker.position && unselected.debugLines.back().end == corners[3]);
+    CHECK(unselected.debugLines.back().color != selected.debugLines.back().color);
     return true;
 }
 
@@ -134,6 +168,7 @@ bool verify_scene_triangle_picking()
 /// @brief 描画準備を Window なしで検証する
 int main()
 {
-    return verify_selected_mesh() && verify_camera_aspect() && verify_scene_picking() && verify_scene_triangle_picking()
+    return verify_selected_mesh() && verify_camera_aspect() && verify_camera_frustum() && verify_scene_picking() &&
+                   verify_scene_triangle_picking()
         ? 0 : 1;
 }

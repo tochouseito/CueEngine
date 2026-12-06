@@ -22,6 +22,14 @@ struct SceneViewDebugObject final
     const SceneObjectDescriptor *object = nullptr;
 };
 
+/// @brief 同じ Scene Snapshot から Camera と選択対象のガイドを作るための借用値
+struct SceneViewDebugScene final
+{
+    const SceneDescriptor *scene = nullptr;
+    std::span<const std::optional<std::size_t>> parents;
+    std::string_view selectedObjectId;
+};
+
 /// @brief 描画登録済み Geometry の Local Bounds と、クリック判定で使う読み取り専用の CPU Geometry
 struct SceneViewMeshBounds final
 {
@@ -39,6 +47,10 @@ struct SceneViewMeshBounds final
 [[nodiscard]] std::optional<SceneViewDebugObject> scene_view_selected_object(
     const SceneDescriptor &a_scene, std::span<const std::optional<std::size_t>> a_parents, std::string_view a_id);
 
+/// @brief Camera Component を持つ Object から、表示とクリックが共有する視錐台の頂点を求める
+[[nodiscard]] EditorSceneViewCameraMarker scene_view_camera_marker(const SceneViewDebugObject &a_camera,
+                                                                    float a_aspect);
+
 /// @brief Asset 登録時の CPU Geometry から Bounds を一度だけ計算する
 [[nodiscard]] std::vector<SceneViewMeshBounds> collect_scene_view_bounds(std::span<const SceneMeshDesc> a_meshes);
 
@@ -51,9 +63,9 @@ struct SceneViewMeshBounds final
     const SceneRenderSnapshot &a_frame, const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
     std::span<const SceneViewMeshBounds> a_bounds);
 
-/// @brief 編集 Camera の近傍に床と軸を描き、選択 Object のガイドと輪郭対象を同じ Frame へ加える
+/// @brief 床、Scene の Camera 視錐台、選択 Object のガイドを同じ Frame へ加える
 [[nodiscard]] Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRenderSnapshot &a_frame,
-                                                 const std::optional<SceneViewDebugObject> &a_selected,
+                                                 const SceneViewDebugScene &a_scene,
                                                  std::span<const SceneViewMeshBounds> a_bounds,
                                                  const math::float3 &a_cameraPosition, float a_aspect);
 } // namespace cue

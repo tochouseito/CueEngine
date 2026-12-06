@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -164,11 +165,13 @@ struct EditorSceneViewSelection final
     math::floatQuaternion worldRotation;
 };
 
-/// @brief Scene View の Camera アイコン。Object ID は draw の間だけ借用する
+/// @brief Scene View の Camera 原点・視錐台。Object ID は draw の間だけ借用する
 struct EditorSceneViewCameraMarker final
 {
     math::float3 position;
     std::string_view objectId;
+    // Near の左下、右下、右上、左上に続けて Far を同じ順で並べる
+    std::optional<std::array<math::float3, 8>> frustumCorners;
 };
 
 /// @brief Host が UI の構築中だけ渡す表示値。Texture ID は Native Descriptor ではなく論理参照

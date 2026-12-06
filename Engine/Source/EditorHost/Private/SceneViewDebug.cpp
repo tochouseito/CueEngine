@@ -25,6 +25,8 @@ constexpr math::float3 k_cubeMax{0.5f, 0.5f, 0.5f};
 constexpr std::array<std::pair<std::size_t, std::size_t>, 12> k_boxEdges = {{
     {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
 }};
+constexpr std::size_t k_frustumLineCount = k_boxEdges.size() + 4;
+constexpr float k_cameraPreviewDepth = 5.0f;
 
 /// @brief 異常な Overlay 値だけを除き、Scene の描画入力を無効にしない
 void add_line(std::vector<SceneDebugLine> &a_lines, math::float3 a_start, math::float3 a_end, math::float4 a_color)
@@ -99,27 +101,23 @@ void add_box(std::vector<SceneDebugLine> &a_lines, const std::array<math::float3
     }
 }
 
-/// @brief Game View の実際の透視設定を、Camera の Scale に依存しない視錐台として描く
-void add_frustum(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject &a_selected, float a_aspect)
+/// @brief Near と Far の枠をつなぎ、Near の四隅を原点まで伸ばして Camera の向きを示す
+void add_frustum(std::vector<SceneDebugLine> &a_lines, const EditorSceneViewCameraMarker &a_marker,
+                 math::float4 a_color)
 {
-    const auto &camera = *a_selected.object->camera;
-    const auto &selection = a_selected.selection;
-    const auto pose = math::floatTransform{position_of(selection.world), selection.worldRotation};
-    auto world = pose.to_matrix();
-    if (!world.has_value())
+    if (!a_marker.frustumCorners)
     {
         return;
     }
-    const float slope = std::tan(camera.verticalFovRadians * 0.5f);
-    const float nearY = slope * camera.nearClip;
-    const float nearX = nearY * a_aspect;
-    const float farY = slope * camera.farClip;
-    const float farX = farY * a_aspect;
-    const float nearZ = -camera.nearClip;
-    const float farZ = -camera.farClip;
-    add_box(a_lines, {{{-nearX, -nearY, nearZ}, {nearX, -nearY, nearZ}, {nearX, nearY, nearZ}, {-nearX, nearY, nearZ},
-                       {-farX, -farY, farZ}, {farX, -farY, farZ}, {farX, farY, farZ}, {-farX, farY, farZ}}},
-            *world.try_value(), k_cameraColor);
+    const auto &corners = *a_marker.frustumCorners;
+    for (const auto &[start, end] : k_boxEdges)
+    {
+        add_line(a_lines, corners[start], corners[end], a_color);
+    }
+    for (const auto &corner : std::span{corners}.first<4>())
+    {
+        add_line(a_lines, a_marker.position, corner, a_color);
+    }
 }
 
 /// @brief 描画登録済みの Local 範囲を姿勢のある箱として描く
@@ -290,6 +288,43 @@ std::optional<SceneViewDebugObject> scene_view_selected_object(
     return scene_view_debug_object(a_scene, a_parents, static_cast<std::size_t>(object - a_scene.objects.begin()));
 }
 
+EditorSceneViewCameraMarker scene_view_camera_marker(const SceneViewDebugObject &a_camera, float a_aspect)
+{
+    const auto &selection = a_camera.selection;
+    EditorSceneViewCameraMarker marker{position_of(selection.world), selection.objectId};
+    const auto &camera = *a_camera.object->camera;
+    const auto pose = math::floatTransform{marker.position, selection.worldRotation};
+    const auto world = pose.to_matrix();
+    if (!world.has_value())
+    {
+        return marker;
+    }
+    // FOV と Near は Camera の値を使う。Far が遠いときは表示用の奥行きだけを短くする
+    const float depth = (std::min)(camera.farClip, (std::max)(k_cameraPreviewDepth, camera.nearClip * 2.0f));
+    const float slope = std::tan(camera.verticalFovRadians * 0.5f);
+    const float nearY = slope * camera.nearClip;
+    const float nearX = nearY * a_aspect;
+    const float farY = slope * depth;
+    const float farX = farY * a_aspect;
+    const float nearZ = -camera.nearClip;
+    const float farZ = -depth;
+    std::array<math::float3, 8> corners{{
+        {-nearX, -nearY, nearZ}, {nearX, -nearY, nearZ}, {nearX, nearY, nearZ}, {-nearX, nearY, nearZ},
+        {-farX, -farY, farZ}, {farX, -farY, farZ}, {farX, farY, farZ}, {-farX, farY, farZ},
+    }};
+    for (auto &corner : corners)
+    {
+        const auto point = math::transform_point(corner, *world.try_value());
+        if (!point.has_value())
+        {
+            return marker;
+        }
+        corner = *point.try_value();
+    }
+    marker.frustumCorners = corners;
+    return marker;
+}
+
 std::vector<SceneViewMeshBounds> collect_scene_view_bounds(std::span<const SceneMeshDesc> a_meshes)
 {
     std::vector<SceneViewMeshBounds> bounds;
@@ -415,40 +450,64 @@ std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot
 }
 
 Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRenderSnapshot &a_frame,
-                                   const std::optional<SceneViewDebugObject> &a_selected,
+                                   const SceneViewDebugScene &a_scene,
                                    std::span<const SceneViewMeshBounds> a_bounds, const math::float3 &a_cameraPosition,
                                    float a_aspect)
 {
     try
     {
-        a_views.debugLines.reserve(230);
+        a_views.debugLines.reserve(240);
+        add_grid(a_views.debugLines, a_cameraPosition);
+        if (!a_scene.scene)
+        {
+            return Result<void>::success();
+        }
+        const auto &scene = *a_scene.scene;
+        const auto selected = scene_view_selected_object(scene, a_scene.parents, a_scene.selectedObjectId);
+        if (selected)
+        {
+            add_axes(a_views.debugLines, selected->selection, a_cameraPosition);
+            if (selected->object->mesh)
+            {
+                add_bounds(a_views.debugLines, *selected, a_bounds);
+                if (selected->object->isActive)
+                {
+                    const auto drawn = std::ranges::find(a_frame.objectIds, selected->selection.objectId);
+                    if (drawn != a_frame.objectIds.end())
+                    {
+                        a_views.outlinedObject = static_cast<std::size_t>(drawn - a_frame.objectIds.begin());
+                    }
+                }
+            }
+        }
+        // Camera が多くても選択中の視錐台を最後に描けるよう、その分の線数を先に確保する
+        const bool hasSelectedCamera = selected && selected->object->camera.has_value();
+        const auto cameraLineLimit = k_maxSceneDebugLines - (hasSelectedCamera ? k_frustumLineCount : 0);
+        for (std::size_t index = 0; index < scene.objects.size(); ++index)
+        {
+            if (a_views.debugLines.size() + k_frustumLineCount > cameraLineLimit)
+            {
+                break;
+            }
+            const auto &object = scene.objects[index];
+            if (!object.camera || (selected && selected->object == &object))
+            {
+                continue;
+            }
+            const auto camera = scene_view_debug_object(scene, a_scene.parents, index);
+            if (camera)
+            {
+                add_frustum(a_views.debugLines, scene_view_camera_marker(*camera, a_aspect), k_cameraColor);
+            }
+        }
+        if (hasSelectedCamera)
+        {
+            add_frustum(a_views.debugLines, scene_view_camera_marker(*selected, a_aspect), k_selectionColor);
+        }
     }
     catch (const std::bad_alloc &)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "EditorSceneView.debug_lines"});
-    }
-    add_grid(a_views.debugLines, a_cameraPosition);
-    if (!a_selected)
-    {
-        return Result<void>::success();
-    }
-    const auto &selected = *a_selected;
-    add_axes(a_views.debugLines, selected.selection, a_cameraPosition);
-    if (selected.object->camera)
-    {
-        add_frustum(a_views.debugLines, selected, a_aspect);
-    }
-    if (selected.object->mesh)
-    {
-        add_bounds(a_views.debugLines, selected, a_bounds);
-        if (selected.object->isActive)
-        {
-            const auto drawn = std::ranges::find(a_frame.objectIds, selected.selection.objectId);
-            if (drawn != a_frame.objectIds.end())
-            {
-                a_views.outlinedObject = static_cast<std::size_t>(drawn - a_frame.objectIds.begin());
-            }
-        }
     }
     return Result<void>::success();
 }

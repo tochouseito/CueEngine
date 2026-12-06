@@ -483,6 +483,17 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     auto *sceneView = ImGui::FindWindowByName("Scene View##EditorSceneView");
     CUE_EDITOR_UI_CHECK(sceneView != nullptr);
+    ImGuiWindow *toolbar = nullptr;
+    const auto toolbarId = sceneView->GetID("SceneViewTools");
+    for (auto *window : context->Windows)
+    {
+        if (window->ParentWindow == sceneView && window->ChildId == toolbarId)
+        {
+            toolbar = window;
+            break;
+        }
+    }
+    CUE_EDITOR_UI_CHECK(toolbar != nullptr);
 
     // 実際に描かれた X 軸の線をクリックするため、固定された画面サイズや位置を前提にしない
     ImRect axisBounds{ImVec2{FLT_MAX, FLT_MAX}, ImVec2{-FLT_MAX, -FLT_MAX}};
@@ -544,9 +555,9 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(app->undo().has_value() &&
                         app->document().scene().descriptor().objects.back().transform->position == cue::math::float3{});
 
-    ImGui::ActivateItemByID(sceneView->GetID("###SceneWireframe"));
+    ImGui::ActivateItemByID(toolbar->GetID("###SceneWireframe"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ui->view_visibility().isSceneWireframe);
-    ImGui::ActivateItemByID(sceneView->GetID("###SceneGizmos"));
+    ImGui::ActivateItemByID(toolbar->GetID("###SceneGizmos"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && !ui->view_visibility().showSceneGizmos);
 
     // 画像の Clip / Aspect で決まった実際の四角形を使用し、Toolbar にはクリックしない
@@ -594,10 +605,12 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(dragged.has_value() && dragged.try_value()->empty());
 
     const auto &camera = app->document().scene().descriptor().objects.front();
-    const cue::EditorSceneViewCameraMarker markers[] = {{{}, camera.objectId}};
+    const cue::EditorSceneViewCameraMarker markers[] = {{ {}, camera.objectId, std::array<cue::math::float3, 8>{
+        cue::math::float3{-0.9f, -0.45f, 0}, {0.9f, -0.45f, 0}, {0.9f, 0.45f, 0}, {-0.9f, 0.45f, 0},
+        {-1.6f, -0.8f, -2}, {1.6f, -0.8f, -2}, {1.6f, 0.8f, -2}, {-1.6f, 0.8f, -2}} }};
     display.sceneViewCameraMarkers = markers;
     display.sceneViewSelection.reset();
-    ImGui::ActivateItemByID(sceneView->GetID("###SceneGizmos"));
+    ImGui::ActivateItemByID(toolbar->GetID("###SceneGizmos"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ui->view_visibility().showSceneGizmos);
     const auto iconPoint = imageBounds().GetCenter();
     io.AddMousePosEvent(iconPoint.x, iconPoint.y);
@@ -609,6 +622,66 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(cameraPicked.has_value() && cameraPicked.try_value()->size() == 1 &&
                         cameraPicked.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
                         cameraPicked.try_value()->front().objectId == camera.objectId);
+
+    // 視錐台の線は選べるが、線から離れた内部はメッシュの選択に使える
+    const auto cameraImage = imageBounds();
+    const auto clipEdge = cue::math::float4{0.0f, -0.45f, 0.0f, 1.0f} * *view.try_value() * *projection.try_value();
+    const float edgeY = cameraImage.Min.y + (0.5f - clipEdge.y / (2.0f * clipEdge.w)) * cameraImage.GetHeight();
+    io.AddMousePosEvent(iconPoint.x, edgeY);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto edgePicked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(edgePicked.has_value() && edgePicked.try_value()->size() == 1 &&
+                        edgePicked.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
+                        edgePicked.try_value()->front().objectId == camera.objectId);
+    io.AddMousePosEvent(iconPoint.x, iconPoint.y + cameraImage.GetHeight() * 0.09f);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto insideFrustum = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(insideFrustum.has_value() && insideFrustum.try_value()->size() == 1 &&
+                        insideFrustum.try_value()->front().kind == cue::EditorActionKind::PickSceneObject);
+
+    // Overlay は画像の上に留まり、押下後に外へ出ても Camera 操作や Pick に入力が漏れない
+    CUE_EDITOR_UI_CHECK(cameraImage.Contains(toolbar->Rect().Min) &&
+                        toolbar->Rect().Max.x <= cameraImage.Max.x && toolbar->Rect().Max.y <= cameraImage.Max.y);
+    const auto toolPoint = toolbar->Rect().GetCenter();
+    io.AddMousePosEvent(toolPoint.x, toolPoint.y);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto expectNoAction = [&]
+    {
+        const auto result = frame(*ui, app->document(), display);
+        return result.has_value() && result.try_value()->empty();
+    };
+    io.AddMouseWheelEvent(0.0f, 1.0f);
+    CUE_EDITOR_UI_CHECK(expectNoAction());
+    for (const auto button : {ImGuiMouseButton_Right, ImGuiMouseButton_Middle, ImGuiMouseButton_Left})
+    {
+        io.AddMousePosEvent(toolPoint.x, toolPoint.y);
+        CUE_EDITOR_UI_CHECK(expectNoAction());
+        io.AddMouseButtonEvent(button, true);
+        CUE_EDITOR_UI_CHECK(expectNoAction());
+        io.AddMousePosEvent(iconPoint.x, iconPoint.y);
+        CUE_EDITOR_UI_CHECK(expectNoAction());
+        io.AddMouseButtonEvent(button, false);
+        CUE_EDITOR_UI_CHECK(expectNoAction());
+    }
+    const ImVec2 checkbox{toolbar->Pos.x + 12.0f, toolbar->Pos.y + 11.0f};
+    io.AddMousePosEvent(checkbox.x, checkbox.y);
+    CUE_EDITOR_UI_CHECK(expectNoAction());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(expectNoAction());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    CUE_EDITOR_UI_CHECK(expectNoAction() && !ui->view_visibility().showSceneGizmos);
+
+    ImGui::SetWindowSize(sceneView, {100.0f, 145.0f});
+    CUE_EDITOR_UI_CHECK(expectNoAction());
+    const auto narrow = imageBounds();
+    CUE_EDITOR_UI_CHECK(narrow.Contains(toolbar->Rect().Min) && toolbar->Rect().Max.x <= narrow.Max.x &&
+                        toolbar->Rect().Max.y <= narrow.Max.y);
     return 0;
 }
 

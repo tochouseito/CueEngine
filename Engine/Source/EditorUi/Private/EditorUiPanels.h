@@ -81,6 +81,7 @@ struct EditorUiState
     ImGuiID gizmoActiveId = 0;
     math::float3 gizmoStartScale;
     bool shouldReleaseGizmo = false;
+    std::array<bool, 3> sceneToolbarMouseCapture{};
     /// @brief 画像への押下を保持し、解放時に同じ Camera アイコンかメッシュを選ぶ
     struct ScenePickInput
     {

@@ -1390,9 +1390,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                             const auto camera = scene_view_debug_object(*scene, parents, index);
                             if (camera)
                             {
-                                const auto &position = camera->selection.world.values[3];
-                                cameraMarkers.push_back({{position[0], position[1], position[2]},
-                                                         camera->selection.objectId});
+                                cameraMarkers.push_back(scene_view_camera_marker(*camera, viewAspect));
                             }
                         }
                     }
@@ -1574,10 +1572,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                                                  : &document.scene().descriptor();
                 const auto parents = isPlayActive
                     ? std::span<const std::optional<std::size_t>>(m_editing->playParents) : document.scene().parents();
-                const auto selected = scene
-                    ? scene_view_selected_object(*scene, parents, document.selected_object_id())
-                    : std::nullopt;
-                auto debug = build_scene_view_debug(views, frameScene, selected, m_editing->meshBounds,
+                const SceneViewDebugScene debugScene{scene, parents, document.selected_object_id()};
+                auto debug = build_scene_view_debug(views, frameScene, debugScene, m_editing->meshBounds,
                                                     sceneCameraPose.position, viewAspect);
                 if (!debug.has_value())
                 {
