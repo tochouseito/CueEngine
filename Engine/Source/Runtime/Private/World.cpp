@@ -653,6 +653,20 @@ Result<EntityHandle> World::find_by_name(SceneInstanceHandle a_instance, std::st
     return find(a_instance, a_name, true);
 }
 
+Result<std::string_view> World::object_id(EntityHandle a_entity) const
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return Result<std::string_view>::failure(*access.try_error());
+    }
+    if (!live(a_entity))
+    {
+        return Result<std::string_view>::failure(invalid_handle("World.object_id"));
+    }
+    return Result<std::string_view>::success(m_entityStorage->slots[a_entity.index].objectId);
+}
+
 Result<std::vector<EntityHandle>> World::entities(SceneInstanceHandle a_instance) const
 {
     auto access = check_access();

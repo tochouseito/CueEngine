@@ -35,6 +35,8 @@ struct SceneRenderSnapshot final
 {
     std::optional<RenderCameraData> camera;
     std::vector<RenderObjectData> objects;
+    // Editor が要求した Frame だけ、objects と同じ順で Scene 内の永続 ID を保持する
+    std::vector<std::string> objectIds;
 };
 
 } // namespace cue

@@ -1,9 +1,15 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <numbers>
+#include <optional>
 #include <string>
+
+#include <imgui_internal.h>
+#include <ImGuizmo.h>
 
 #include <Math/Quaternion.h>
 
@@ -128,30 +134,351 @@ bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId
     ImGui::Image(ImTextureRef(static_cast<ImTextureID>(a_textureId)), size);
     return ImGui::IsItemVisible();
 }
+
+/// @brief Texture に表示した Camera の Clip 座標から、画像内の Screen 座標を求める
+[[nodiscard]] std::optional<ImVec2> project_overlay(const math::float3 &a_world, const math::float4x4 &a_viewProjection,
+                                                  ImVec2 a_min, ImVec2 a_max)
+{
+    const auto clip = math::float4{a_world.x, a_world.y, a_world.z, 1.0f} * a_viewProjection;
+    if (!math::is_finite(clip) || clip.w <= 0.0001f || clip.z < 0.0f || clip.z > clip.w ||
+        std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w)
+    {
+        return std::nullopt;
+    }
+    return ImVec2{a_min.x + (0.5f + 0.5f * clip.x / clip.w) * (a_max.x - a_min.x),
+                  a_min.y + (0.5f - 0.5f * clip.y / clip.w) * (a_max.y - a_min.y)};
+}
+
+/// @brief ImGuizmo に渡す 16 Float を、Engine の行列の行順に連続領域へ並べる
+[[nodiscard]] std::array<float, 16> gizmo_matrix_values(const math::float4x4 &a_matrix)
+{
+    std::array<float, 16> result{};
+    for (std::size_t row = 0; row < a_matrix.values.size(); ++row)
+    {
+        std::ranges::copy(a_matrix.values[row], result.data() + row * 4);
+    }
+    return result;
+}
+
+/// @brief 混在 Scale の親子階層でも、操作で使った成分だけを保存用 Local TRS に戻す
+[[nodiscard]] std::optional<math::floatTransform> apply_gizmo_matrix(
+    const EditorSceneViewSelection &a_selection, const EditorUiState &a_state, const std::array<float, 16> &a_matrix)
+{
+    using Mode = EditorUiState::SceneGizmoMode;
+    auto local = a_selection.local;
+    if (a_state.sceneGizmoMode == Mode::Translate)
+    {
+        auto parentBasis = a_selection.parentWorld;
+        const auto &parentPosition = parentBasis.values[3];
+        const math::float4 offset{a_matrix[12] - parentPosition[0], a_matrix[13] - parentPosition[1],
+                                  a_matrix[14] - parentPosition[2], 0.0f};
+        parentBasis.values[3] = {0.0f, 0.0f, 0.0f, 1.0f};
+        const auto inverse = math::inverse(parentBasis);
+        if (!inverse.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto position = offset * *inverse.try_value();
+        local.position = {position.x, position.y, position.z};
+    }
+    else if (a_state.sceneGizmoMode == Mode::Rotate)
+    {
+        math::float4x4 world = {};
+        for (std::size_t row = 0; row < world.values.size(); ++row)
+        {
+            std::copy_n(a_matrix.data() + row * 4, 4, world.values[row].begin());
+        }
+        const auto rotated = math::decompose_transform(world);
+        const auto oldLocalRotation = math::normalize(a_selection.local.rotation);
+        if (!rotated.has_value() || !oldLocalRotation.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto parent = a_selection.worldRotation * math::conjugate(*oldLocalRotation.try_value());
+        auto rotation = math::normalize(math::conjugate(parent) * rotated.try_value()->rotation);
+        if (!rotation.has_value())
+        {
+            return std::nullopt;
+        }
+        local.rotation = rotation.take_value();
+    }
+    else
+    {
+        // Gizmo の単位 Scale から求めた倍率を Drag 開始時の符号付き Local Scale に掛ける
+        local.scale = {a_state.gizmoStartScale.x * std::hypot(a_matrix[0], a_matrix[1], a_matrix[2]),
+                       a_state.gizmoStartScale.y * std::hypot(a_matrix[4], a_matrix[5], a_matrix[6]),
+                       a_state.gizmoStartScale.z * std::hypot(a_matrix[8], a_matrix[9], a_matrix[10])};
+    }
+    return local.to_matrix().has_value() ? std::optional{local} : std::nullopt;
+}
+
+/// @brief Scene View の表示切替と、選択中 Object に適用する操作を選ぶ
+void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a_state)
+{
+    using Mode = EditorUiState::SceneGizmoMode;
+    ImGui::Checkbox(a_context.text("Gizmos###SceneGizmos", "ギズモ###SceneGizmos"), &a_state.showSceneGizmos);
+    ImGui::SameLine();
+    ImGui::Checkbox(a_context.text("Wireframe###SceneWireframe", "ワイヤーフレーム###SceneWireframe"),
+                    &a_state.isSceneWireframe);
+    if (!a_state.showSceneGizmos || !a_context.sceneViewSelection || a_context.isPlaying)
+    {
+        return;
+    }
+    const EditorDisabledScope disabled(a_context.isPlayBusy || !a_state.gizmoObjectId.empty());
+    const auto modeButton = [&](const char *a_label, Mode a_mode, const char *a_shortcut)
+    {
+        if (ImGui::RadioButton(a_label, a_state.sceneGizmoMode == a_mode))
+        {
+            a_state.sceneGizmoMode = a_mode;
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        {
+            ImGui::SetTooltip("%s", a_shortcut);
+        }
+    };
+    modeButton(a_context.text("Move###GizmoMove", "移動###GizmoMove"), Mode::Translate, "W");
+    ImGui::SameLine();
+    modeButton(a_context.text("Rotate###GizmoRotate", "回転###GizmoRotate"), Mode::Rotate, "E");
+    ImGui::SameLine();
+    modeButton(a_context.text("Scale###GizmoScale", "拡縮###GizmoScale"), Mode::Scale, "R");
+
+    // ImGuizmo の Scale は常に Local 軸に沿う。移動・回転へ戻すと直前の設定を使う
+    const bool isScaling = a_state.sceneGizmoMode == Mode::Scale;
+    const EditorDisabledScope localOnly(isScaling);
+    if (ImGui::RadioButton("World", !isScaling && !a_state.isSceneGizmoLocal))
+    {
+        a_state.isSceneGizmoLocal = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Local", isScaling || a_state.isSceneGizmoLocal))
+    {
+        a_state.isSceneGizmoLocal = true;
+    }
+}
+
+/// @brief Hierarchy の選択名と Camera の位置を Scene View 上へ表示する
+void draw_scene_markers(const EditorUiContext &a_context, ImDrawList &a_drawList, ImVec2 a_min, ImVec2 a_max)
+{
+    const auto &camera = *a_context.sceneViewDebugCamera;
+    const auto viewProjection = camera.view * camera.projection;
+    for (const auto &position : a_context.sceneViewCameraMarkers)
+    {
+        if (const auto point = project_overlay(position, viewProjection, a_min, a_max))
+        {
+            const auto icon = editor_icon::k_camera;
+            const ImVec2 size = ImGui::CalcTextSize(icon.data(), icon.data() + icon.size());
+            const ImVec2 anchor{point->x - size.x * 0.5f, point->y - size.y * 0.5f};
+            a_drawList.AddRectFilled({anchor.x - 2.0f, anchor.y - 1.0f}, {anchor.x + size.x + 2.0f, anchor.y + size.y},
+                                     IM_COL32(15, 20, 28, 205), 3.0f);
+            a_drawList.AddText(anchor, IM_COL32(129, 217, 247, 255), icon.data(), icon.data() + icon.size());
+        }
+    }
+    if (a_context.sceneViewSelection && !a_context.sceneViewSelection->name.empty())
+    {
+        const auto &selection = *a_context.sceneViewSelection;
+        const auto &translation = selection.world.values[3];
+        if (const auto point = project_overlay({translation[0], translation[1], translation[2]}, viewProjection,
+                                               a_min, a_max))
+        {
+            const auto name = selection.name;
+            const ImVec2 size = ImGui::CalcTextSize(name.data(), name.data() + name.size());
+            const ImVec2 anchor{point->x + 12.0f, point->y - size.y - 8.0f};
+            a_drawList.AddRectFilled({anchor.x - 4.0f, anchor.y - 1.0f}, {anchor.x + size.x + 4.0f, anchor.y + size.y},
+                                     IM_COL32(15, 20, 28, 225), 3.0f);
+            a_drawList.AddText(anchor, IM_COL32(255, 220, 135, 255), name.data(), name.data() + name.size());
+        }
+    }
+}
+
+/// @brief ImGuizmo の操作期間を一回の Begin / Preview / Commit にまとめる
+[[nodiscard]] bool manipulate_scene_object(const EditorUiContext &a_context, EditorUiState &a_state,
+                                           std::vector<EditorAction> &a_actions, ImDrawList &a_drawList,
+                                           ImVec2 a_min, ImVec2 a_max)
+{
+    if (!a_context.sceneViewSelection || a_context.sceneViewSelection->objectId.empty() ||
+        a_context.isPlaying || a_context.isPlayBusy)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        return false;
+    }
+    const auto &selected = *a_context.sceneViewSelection;
+    const bool isEditing = !a_state.gizmoObjectId.empty();
+    if (isEditing && selected.objectId != a_state.gizmoObjectId)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        return false;
+    }
+    if (isEditing && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CancelTransformEdit);
+        return true;
+    }
+    if (isEditing)
+    {
+        ImGui::KeepAliveID(a_state.gizmoActiveId);
+    }
+
+    using Mode = EditorUiState::SceneGizmoMode;
+    const bool isCameraMoving = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                                ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+    if (!isEditing && !isCameraMoving && ImGui::IsItemHovered() && !ImGui::IsAnyItemActive() &&
+        !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_W, false))
+        {
+            a_state.sceneGizmoMode = Mode::Translate;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_E, false))
+        {
+            a_state.sceneGizmoMode = Mode::Rotate;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+        {
+            a_state.sceneGizmoMode = Mode::Scale;
+        }
+    }
+    ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
+    if (a_state.shouldReleaseGizmo)
+    {
+        ImGuizmo::Enable(false);
+        a_state.shouldReleaseGizmo = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    }
+    const auto &position = selected.world.values[3];
+    math::floatTransform pose{{position[0], position[1], position[2]}, selected.worldRotation};
+    auto world = pose.to_matrix();
+    if (!world.has_value())
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        return false;
+    }
+    const auto &camera = *a_context.sceneViewDebugCamera;
+    // ImGuizmo は Camera 空間の +Z で深度方向を判定する。投影結果は同じまま基底を反転する
+    const auto flipZ = math::scale_matrix(math::float3{1.0f, 1.0f, -1.0f});
+    const auto view = gizmo_matrix_values(camera.view * flipZ);
+    const auto projection = gizmo_matrix_values(flipZ * camera.projection);
+    auto model = gizmo_matrix_values(*world.try_value());
+    const bool isImageClick = !ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsItemHovered();
+    ImGuizmo::Enable(isEditing || (!a_state.shouldReleaseGizmo && !a_state.hasEdit &&
+                                  !ImGui::IsAnyItemActive() && !isCameraMoving && isImageClick));
+    ImGuizmo::SetOrthographic(false);
+    ImGuizmo::SetDrawlist(&a_drawList);
+    ImGuizmo::SetRect(a_min.x, a_min.y, a_max.x - a_min.x, a_max.y - a_min.y);
+    ImGuizmo::PushID(selected.objectId.data(), selected.objectId.data() + selected.objectId.size());
+    struct GizmoIdScope final
+    {
+        /// @brief Action 確保の失敗でも ImGuizmo の ID Stack を復元する
+        ~GizmoIdScope() { ImGuizmo::PopID(); }
+    } gizmoId;
+    const auto operation = a_state.sceneGizmoMode == Mode::Translate ? ImGuizmo::TRANSLATE
+                           : a_state.sceneGizmoMode == Mode::Rotate  ? ImGuizmo::ROTATE
+                                                                   : ImGuizmo::SCALE;
+    const auto mode = a_state.isSceneGizmoLocal ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
+    const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data());
+    // Widget は別 Window で Mouse Release を処理しない場合があるため、UI 側でも確定を判定する
+    const bool isUsing = ImGuizmo::IsUsing() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    if (!isEditing && (isUsing || changed))
+    {
+        emit_editor_action(a_actions, EditorActionKind::BeginTransformEdit, selected.objectId);
+        a_state.gizmoObjectId = selected.objectId;
+        a_state.gizmoStartScale = selected.local.scale;
+        // Image と ImGuizmo 自体は Active ID を取らないため、未 Dock の Window が Drag されないようにする
+        a_state.gizmoActiveId = ImGui::GetID("##SceneGizmoDrag");
+        ImGui::SetActiveID(a_state.gizmoActiveId, ImGui::GetCurrentWindow());
+        ImGui::KeepAliveID(a_state.gizmoActiveId);
+    }
+    if (changed && !a_state.gizmoObjectId.empty())
+    {
+        if (const auto local = apply_gizmo_matrix(selected, a_state, model))
+        {
+            emit_editor_action(a_actions, EditorActionKind::PreviewTransform, selected.objectId, *local);
+        }
+    }
+    if (!isUsing)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+    }
+    return isUsing || isEditing || changed;
+}
 } // namespace
 
-bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
+void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind)
 {
+    if (a_state.gizmoObjectId.empty())
+    {
+        return;
+    }
+    emit_editor_action(a_actions, a_kind, a_state.gizmoObjectId);
+    a_state.gizmoObjectId.clear();
+    if (ImGui::GetActiveID() == a_state.gizmoActiveId)
+    {
+        ImGui::ClearActiveID();
+    }
+    a_state.gizmoActiveId = 0;
+    a_state.shouldReleaseGizmo = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    a_state.needsSync = true;
+    ImGuizmo::Enable(false);
+}
+
+bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
+                     bool a_isInputBlocked)
+{
+    a_isInputBlocked = a_isInputBlocked || a_context.isBuildConfirmationRequested;
     set_view_panel_position(a_context, false);
     PanelScope panel(a_context.text("Scene View##EditorSceneView", "シーンビュー###Scene View##EditorSceneView"),
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
     if (!panel.is_visible())
     {
+        if (!a_isInputBlocked)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        }
         return false;
     }
     if (!a_context.isProjectOpen)
     {
+        if (!a_isInputBlocked)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        }
         ImGui::TextUnformatted(a_context.text("Open a project from File > Open Project...",
                                               "「ファイル」→「プロジェクトを開く...」から開いてください。"));
         return false;
     }
     if (!a_context.isSceneViewEnabled || a_context.sceneTextureId == 0)
     {
+        if (!a_isInputBlocked)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        }
         ImGui::TextUnformatted(a_context.text("Scene View unavailable.", "シーンビューを利用できません。"));
         return false;
     }
+    draw_scene_gizmo_toolbar(a_context, a_state);
     const bool isVisible = draw_view_image(a_context, a_context.sceneTextureId);
-    if (isVisible)
+    bool isGizmoUsing = false;
+    if (isVisible && a_state.showSceneGizmos && a_context.sceneViewDebugCamera)
+    {
+        const auto min = ImGui::GetItemRectMin();
+        const auto max = ImGui::GetItemRectMax();
+        auto &drawList = *ImGui::GetWindowDrawList();
+        drawList.PushClipRect(min, max, true);
+        struct ClipScope final
+        {
+            ImDrawList &drawList;
+            /// @brief Action 確保の失敗でも Scene View の Clip を復元する
+            ~ClipScope() { drawList.PopClipRect(); }
+        } clip{drawList};
+        draw_scene_markers(a_context, drawList, min, max);
+        if (!a_isInputBlocked)
+        {
+            isGizmoUsing = manipulate_scene_object(a_context, a_state, a_actions, drawList, min, max);
+        }
+    }
+    else if (!a_isInputBlocked)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+    }
+    if (isVisible && !a_isInputBlocked && !isGizmoUsing && ImGui::IsItemHovered())
     {
         navigate_scene_view(a_context, a_actions);
     }

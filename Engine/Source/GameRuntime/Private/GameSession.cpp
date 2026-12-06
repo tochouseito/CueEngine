@@ -96,13 +96,13 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
     return Result<void>::success();
 }
 
-Result<SceneRenderSnapshot> GameSession::snapshot()
+Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
 {
     auto access = check_running();
     if (!access.has_value())
         return Result<SceneRenderSnapshot>::failure(*access.try_error());
     ScopedFlag busy(m_isBusy);
-    auto snapshot = extract_render_scene(*m_world);
+    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds);
     if (!snapshot.has_value())
         m_failure = *snapshot.try_error();
     return snapshot;

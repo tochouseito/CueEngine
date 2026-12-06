@@ -45,7 +45,8 @@ struct SceneObjectDescriptor final
     std::string objectId;
     std::string name;
     bool isActive = true;
-    std::optional<math::floatTransform> transform;
+    // Scene::create は旧データの空値も既定 Transform に補完する
+    std::optional<math::floatTransform> transform{math::floatTransform{}};
     std::optional<SceneCameraDescriptor> camera;
     std::optional<SceneMeshDescriptor> mesh;
     std::vector<ScriptDescriptor> scripts;
@@ -70,7 +71,7 @@ class Scene final
     static constexpr std::size_t k_maxFileBytes = 4 * 1024 * 1024;
     static constexpr std::size_t k_maxObjects = 4096;
 
-    /// @brief 全 ID・名前・既知 Component を検証して所有値を受け取る。失敗では部分 Scene を公開しない
+    /// @brief 不足する Transform を補い、全 ID・名前・Component を検証する。失敗では部分 Scene を公開しない
     [[nodiscard]] static Result<Scene> create(SceneDescriptor a_descriptor);
     /// @brief UTF-8 の .cuescene v1〜v4 を解釈し、入力から独立した所有値を返す
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);

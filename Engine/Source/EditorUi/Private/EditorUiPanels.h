@@ -71,6 +71,16 @@ struct EditorUiState
     bool isAssetBrowserVisible = true;
     bool hasInitializedLayout = false;
     EditorViewVisibility viewVisibility;
+    enum class SceneGizmoMode { Translate, Rotate, Scale };
+    bool showSceneGizmos = true;
+    bool isSceneWireframe = false;
+    bool isSceneGizmoLocal = false;
+    SceneGizmoMode sceneGizmoMode = SceneGizmoMode::Translate;
+    // ImGuizmo の Drag は Inspector の Scalar 入力と同じ Document Transaction を使う
+    std::string gizmoObjectId;
+    ImGuiID gizmoActiveId = 0;
+    math::float3 gizmoStartScale;
+    bool shouldReleaseGizmo = false;
     bool wasGameViewPlaying = false;
     bool isGameInputCaptured = false;
     bool shouldResetLayout = false;
@@ -108,7 +118,6 @@ struct EditorUiState
     math::float3 rotationDegrees;
     int activeField = -1;
     ImGuiID activeInputId = 0;
-    bool hasTransform = false;
     bool hasEdit = false;
     bool needsSync = true;
     bool hasInvalidRotationInput = false;
@@ -232,7 +241,10 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
 void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              std::vector<EditorAction> &a_actions);
 /// @brief 編集用 Camera の画像を表示し、実際に画像が見えているか返す
-[[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
+[[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state,
+                                   std::vector<EditorAction> &a_actions, bool a_isInputBlocked);
+/// @brief ImGuizmo が所有する編集を確定または取り消し、Mouse Release まで新しい操作を抑止する
+void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind);
 /// @brief Game Camera の画像を表示し、画像の可視性と Play 入力の取得状態を返す
 [[nodiscard]] bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, bool &a_inputCaptured);
 /// @brief 保存状態と回復可能な操作エラーを表示する

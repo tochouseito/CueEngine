@@ -77,8 +77,17 @@ int test_values()
     if (!plain.has_value())
         return __LINE__;
     auto plainText = plain.try_value()->serialize();
-    if (!plainText.has_value() || plainText.try_value()->find("transform.") != std::string::npos)
+    if (!plainText.has_value() || plainText.try_value()->find("transform.position=0,0,0") == std::string::npos ||
+        plainText.try_value()->find("transform.rotation=0,0,0,1") == std::string::npos ||
+        plainText.try_value()->find("transform.scale=1,1,1") == std::string::npos)
         return __LINE__;
+    auto legacy = cue::Scene::parse(cue::tests::scene_replaced(
+        "transform.position=1,2,3\ntransform.rotation=0,0,0,1\ntransform.scale=2,3,4\n", ""));
+    if (!legacy.has_value() || !legacy.try_value()->descriptor().objects[0].transform ||
+        legacy.try_value()->descriptor().objects[0].transform->position != cue::math::float3{})
+    {
+        return __LINE__;
+    }
     values.objects.clear();
     return cue::Scene::create(std::move(values)).has_value() ? 0 : __LINE__;
 }

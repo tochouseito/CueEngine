@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 4, 4);
+    append(a_bytes, 5, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -192,7 +192,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             real(payload, 0.1f);
             real(payload, 1000.0f);
             const bool badMaterial = module.find(L"material") != std::wstring::npos;
-            append(payload, module.find(L"count") != std::wstring::npos ? 4097 : badMaterial ? 1 : 0, 4);
+            append(payload, module.find(L"bad-view-count") != std::wstring::npos ? 4097 : badMaterial ? 1 : 0, 4);
             if (badMaterial)
             {
                 for (unsigned row = 0; row < 4; ++row)
@@ -200,6 +200,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                         real(payload, row == column ? 1.0f : 0.0f);
                 text(payload, "cue://engine/mesh/cube");
                 text(payload, "invalid-material-id");
+            }
+            const bool hasWrongIdCount = module.find(L"id-count") != std::wstring::npos;
+            append(payload, hasWrongIdCount ? 1 : 0, 4);
+            if (hasWrongIdCount)
+            {
+                text(payload, "9a00d731-7759-424c-9ade-fd086d624551");
             }
             append(payload, 0, 4);
             message(bytes, 106, static_cast<std::uint32_t>(payload.size()), session,

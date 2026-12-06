@@ -43,28 +43,28 @@ static int test_add_components()
     auto app = created.take_value();
     CUE_EDITOR_CHECK(app->select_object(meshId).has_value());
 
-    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::CubeMesh).has_value());
-    CUE_EDITOR_CHECK(!app->document().can_undo() && !editor_object(*app, meshId).transform);
+    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Mesh).has_value());
+    CUE_EDITOR_CHECK(!app->document().can_undo() && editor_object(*app, meshId).transform);
     CUE_EDITOR_CHECK(app->add_component(cameraId, EditorComponentKind::Camera).has_value());
     CUE_EDITOR_CHECK(editor_object(*app, cameraId).camera && editor_object(*app, cameraId).transform);
 
     const auto revision = app->document().revision();
     const auto instance = app->preview_instance();
-    CUE_EDITOR_CHECK(!app->add_component(cameraId, EditorComponentKind::Transform).has_value());
+    CUE_EDITOR_CHECK(!app->add_component(cameraId, EditorComponentKind::Camera).has_value());
     CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Camera).has_value());
     failWorld = true;
-    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::CubeMesh).has_value());
+    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Mesh).has_value());
     failWorld = false;
     CUE_EDITOR_CHECK(app->document().revision() == revision && app->preview_instance() == instance &&
-                     !editor_object(*app, meshId).transform && !editor_object(*app, meshId).camera);
+                     editor_object(*app, meshId).transform && !editor_object(*app, meshId).camera);
 
-    CUE_EDITOR_CHECK(app->add_component(meshId, EditorComponentKind::CubeMesh).has_value());
+    CUE_EDITOR_CHECK(app->add_component(meshId, EditorComponentKind::Mesh).has_value());
     CUE_EDITOR_CHECK(app->document().selected_object_id() == meshId);
     auto preview = app->preview_snapshot();
     CUE_EDITOR_CHECK(preview.has_value() && preview.try_value()->camera && preview.try_value()->objects.size() == 1 &&
                      preview.try_value()->objects.front().meshId == k_cubeMeshId);
     CUE_EDITOR_CHECK(app->undo().has_value() && !editor_object(*app, meshId).mesh &&
-                     !editor_object(*app, meshId).transform);
+                     editor_object(*app, meshId).transform);
     CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, meshId).mesh &&
                      editor_object(*app, meshId).transform);
 
@@ -76,6 +76,21 @@ static int test_add_components()
     const auto &objects = loaded.try_value()->descriptor().objects;
     CUE_EDITOR_CHECK(objects.size() == 2 && objects[0].camera && objects[0].transform && objects[1].mesh &&
                      objects[1].transform);
+
+    constexpr auto material = "10000000-0000-4000-8000-000000000004";
+    CUE_EDITOR_CHECK(app->set_material(meshId, material).has_value());
+    auto blockedCamera = app->remove_component(cameraId, EditorComponentKind::Camera);
+    CUE_EDITOR_CHECK(!blockedCamera.has_value() && blockedCamera.try_error()->operation == "Editor.preview.camera_count");
+    CUE_EDITOR_CHECK(editor_object(*app, cameraId).camera);
+    CUE_EDITOR_CHECK(app->remove_component(meshId, EditorComponentKind::Mesh).has_value());
+    CUE_EDITOR_CHECK(!editor_object(*app, meshId).mesh && !editor_object(*app, meshId).material &&
+                     editor_object(*app, meshId).transform);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, meshId).mesh && editor_object(*app, meshId).material &&
+                     editor_object(*app, meshId).material->assetId == material);
+    CUE_EDITOR_CHECK(app->redo().has_value() && !editor_object(*app, meshId).mesh);
+    CUE_EDITOR_CHECK(app->remove_component(cameraId, EditorComponentKind::Camera).has_value());
+    CUE_EDITOR_CHECK(!editor_object(*app, cameraId).camera && editor_object(*app, cameraId).transform);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, cameraId).camera);
     return 0;
 }
 

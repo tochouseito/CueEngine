@@ -7,6 +7,7 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <ImGuizmo.h>
 
 #include <Editor/SceneDocument.h>
 
@@ -462,6 +463,13 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         const bool focusGameView = context.isPlaying && !m_state->wasGameViewPlaying && !isInputBlocked;
         m_state->wasGameViewPlaying = context.isPlaying;
         bool hasGameViewFocus = false;
+        if (m_state->showSceneGizmos && context.isSceneViewEnabled && context.sceneViewDebugCamera &&
+            context.sceneViewSelection && !context.isPlaying)
+        {
+            // 当たり判定の所有状態を Frame ごとに更新する。描画先は Scene View 側で指定し直す
+            ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
+            ImGuizmo::BeginFrame();
+        }
         ImGui::BeginDisabled(isInputBlocked);
         struct DisabledScope final
         {
@@ -488,7 +496,9 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
                 draw_object_list(nullptr, context, *m_state, actions);
                 draw_empty_inspector(context);
             }
-            m_state->viewVisibility.isSceneVisible = draw_scene_view(context, actions);
+            m_state->viewVisibility.isSceneVisible = draw_scene_view(context, *m_state, actions, isInputBlocked);
+            m_state->viewVisibility.showSceneGizmos = m_state->showSceneGizmos;
+            m_state->viewVisibility.isSceneWireframe = m_state->isSceneWireframe;
             if (context.gameTextureId != 0)
             {
                 m_state->viewVisibility.isGameVisible = draw_game_view(context, focusGameView, hasGameViewFocus);
@@ -518,7 +528,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         // Menu や新規 Modal が同一 Frame に開いた場合も、ゲームへ操作を転送しない
         m_state->isGameInputCaptured =
             hasGameViewFocus && !isInputBlocked && !context.isBuildConfirmationRequested &&
-            !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
+            m_state->gizmoObjectId.empty() && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
             !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         return Result<std::vector<EditorAction>>::success(std::move(actions));
     }
@@ -543,12 +553,14 @@ void EditorUi::reset() noexcept
     if (!m_state)
         return;
     m_state->selectedId.clear();
-    m_state->hasTransform = false;
     m_state->hasEdit = false;
     m_state->activeField = -1;
     m_state->activeInputId = 0;
     m_state->needsSync = true;
     m_state->hasInvalidRotationInput = false;
+    m_state->shouldReleaseGizmo |= !m_state->gizmoObjectId.empty();
+    m_state->gizmoObjectId.clear();
+    m_state->gizmoActiveId = 0;
     m_state->playTransform = {};
     m_state->hierarchy = {};
     m_state->wasPlaying = false;
@@ -574,12 +586,14 @@ void emit_editor_action(std::vector<EditorAction> &a_actions, EditorActionKind a
 
 void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind)
 {
-    if (!a_state.hasEdit)
-        return;
-    emit_editor_action(a_actions, a_kind, a_state.selectedId);
-    a_state.hasEdit = false;
-    a_state.activeField = -1;
-    a_state.activeInputId = 0;
-    a_state.needsSync = true;
+    if (a_state.hasEdit)
+    {
+        emit_editor_action(a_actions, a_kind, a_state.selectedId);
+        a_state.hasEdit = false;
+        a_state.activeField = -1;
+        a_state.activeInputId = 0;
+        a_state.needsSync = true;
+    }
+    finish_scene_gizmo(a_state, a_actions, a_kind);
 }
 } // namespace cue

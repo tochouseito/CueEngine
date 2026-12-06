@@ -104,6 +104,8 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_view_snapshot() != nullptr; }));
     CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Running);
     CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objects.size() == 1);
+    CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objectIds.size() == 1 &&
+                       host.play_view_snapshot()->render.objectIds.front() == k_cubeId);
 
     if (a_mode == 6)
     {
@@ -178,6 +180,7 @@ int test_protocol(const cue::Path &a_fixture)
     for (const auto &[name, expected] :
          {std::pair{"bad-view-nan.dll", "Play.view_protocol"},
           std::pair{"bad-view-count.dll", "Play.view_protocol"},
+          std::pair{"bad-view-id-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-material.dll", "Play.view_protocol"},
           std::pair{"bad-view-request.dll", "Play.message_protocol"},
           std::pair{"bad-transform-ack.dll", "Play.transform_ack_protocol"}})

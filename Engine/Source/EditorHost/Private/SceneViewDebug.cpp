@@ -1,0 +1,272 @@
+#include "SceneViewDebug.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <new>
+#include <utility>
+
+#include <Assets/MeshData.h>
+#include <Math/Projection.h>
+
+namespace cue
+{
+namespace
+{
+constexpr math::float4 k_xColor{0.94f, 0.25f, 0.24f, 1};
+constexpr math::float4 k_yColor{0.30f, 0.82f, 0.34f, 1};
+constexpr math::float4 k_zColor{0.28f, 0.55f, 1.0f, 1};
+constexpr math::float4 k_selectionColor{1.0f, 0.62f, 0.17f, 1};
+constexpr math::float4 k_cameraColor{0.45f, 0.79f, 1.0f, 1};
+constexpr std::array<std::pair<std::size_t, std::size_t>, 12> k_boxEdges = {{
+    {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
+}};
+
+/// @brief 異常な Overlay 値だけを除き、Scene の描画入力を無効にしない
+void add_line(std::vector<SceneDebugLine> &a_lines, math::float3 a_start, math::float3 a_end, math::float4 a_color)
+{
+    if (math::is_finite(a_start) && math::is_finite(a_end))
+    {
+        a_lines.push_back({a_start, a_end, a_color});
+    }
+}
+
+/// @brief 画面の手前で不足しないよう、編集 Camera を中心に必要な固定数の目盛りを作る
+void add_grid(std::vector<SceneDebugLine> &a_lines, const math::float3 &a_camera)
+{
+    constexpr int k_extent = 50;
+    constexpr int k_majorStep = 10;
+    constexpr math::float4 k_minorColor{0.23f, 0.26f, 0.29f, 0.55f};
+    constexpr math::float4 k_majorColor{0.38f, 0.42f, 0.47f, 0.75f};
+    const float centerX = std::floor(a_camera.x / k_majorStep) * k_majorStep;
+    const float centerZ = std::floor(a_camera.z / k_majorStep) * k_majorStep;
+    for (int offset = -k_extent; offset <= k_extent; ++offset)
+    {
+        const float x = centerX + static_cast<float>(offset);
+        const float z = centerZ + static_cast<float>(offset);
+        const auto color = offset % k_majorStep == 0 ? k_majorColor : k_minorColor;
+        add_line(a_lines, {centerX - k_extent, 0, z}, {centerX + k_extent, 0, z}, z == 0 ? k_xColor : color);
+        add_line(a_lines, {x, 0, centerZ - k_extent}, {x, 0, centerZ + k_extent}, x == 0 ? k_zColor : color);
+    }
+    add_line(a_lines, {}, {0, 3, 0}, k_yColor);
+}
+
+/// @brief 行列の平行移動を、Camera と同じワールド空間の位置として取得する
+[[nodiscard]] math::float3 position_of(const math::float4x4 &a_matrix) noexcept
+{
+    return {a_matrix.values[3][0], a_matrix.values[3][1], a_matrix.values[3][2]};
+}
+
+/// @brief 非均一 Scale があっても、軸の長さを視点との距離に合わせて正規化する
+void add_axes(std::vector<SceneDebugLine> &a_lines, const EditorSceneViewSelection &a_selected,
+              const math::float3 &a_camera)
+{
+    const auto origin = position_of(a_selected.world);
+    const float length = std::clamp(math::length(origin - a_camera) * 0.13f, 0.25f, 5.0f);
+    constexpr std::array directions = {math::float3{1, 0, 0}, math::float3{0, 1, 0}, math::float3{0, 0, 1}};
+    constexpr std::array colors = {k_xColor, k_yColor, k_zColor};
+    for (std::size_t index = 0; index < directions.size(); ++index)
+    {
+        auto axis = math::rotate(a_selected.worldRotation, directions[index]);
+        if (const auto *value = axis.try_value())
+        {
+            add_line(a_lines, origin, origin + *value * length, colors[index]);
+        }
+    }
+}
+
+/// @brief 8 頂点の Local 箱を変換し、境界や視錐台を共通の 12 本の線で描く
+void add_box(std::vector<SceneDebugLine> &a_lines, const std::array<math::float3, 8> &a_local,
+             const math::float4x4 &a_world, math::float4 a_color)
+{
+    std::array<math::float3, 8> world;
+    for (std::size_t index = 0; index < world.size(); ++index)
+    {
+        auto point = math::transform_point(a_local[index], a_world);
+        if (!point.has_value())
+        {
+            return;
+        }
+        world[index] = point.take_value();
+    }
+    for (const auto &[start, end] : k_boxEdges)
+    {
+        add_line(a_lines, world[start], world[end], a_color);
+    }
+}
+
+/// @brief Game View の実際の透視設定を、Camera の Scale に依存しない視錐台として描く
+void add_frustum(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject &a_selected, float a_aspect)
+{
+    const auto &camera = *a_selected.object->camera;
+    const auto &selection = a_selected.selection;
+    const auto pose = math::floatTransform{position_of(selection.world), selection.worldRotation};
+    auto world = pose.to_matrix();
+    if (!world.has_value())
+    {
+        return;
+    }
+    const float slope = std::tan(camera.verticalFovRadians * 0.5f);
+    const float nearY = slope * camera.nearClip;
+    const float nearX = nearY * a_aspect;
+    const float farY = slope * camera.farClip;
+    const float farX = farY * a_aspect;
+    const float nearZ = -camera.nearClip;
+    const float farZ = -camera.farClip;
+    add_box(a_lines, {{{-nearX, -nearY, nearZ}, {nearX, -nearY, nearZ}, {nearX, nearY, nearZ}, {-nearX, nearY, nearZ},
+                       {-farX, -farY, farZ}, {farX, -farY, farZ}, {farX, farY, farZ}, {-farX, farY, farZ}}},
+            *world.try_value(), k_cameraColor);
+}
+
+/// @brief 描画登録済みの Local 範囲を姿勢のある箱として描く
+void add_bounds(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject &a_selected,
+                std::span<const SceneViewMeshBounds> a_bounds)
+{
+    const auto &id = a_selected.object->mesh->assetId;
+    constexpr math::float3 k_cubeMin{-0.5f, -0.5f, -0.5f};
+    constexpr math::float3 k_cubeMax{0.5f, 0.5f, 0.5f};
+    const auto found = std::ranges::find(a_bounds, id, &SceneViewMeshBounds::assetId);
+    if (found == a_bounds.end() && id != k_cubeMeshId)
+    {
+        return;
+    }
+    const auto low = found != a_bounds.end() ? found->minimum : k_cubeMin;
+    const auto high = found != a_bounds.end() ? found->maximum : k_cubeMax;
+    add_box(a_lines, {{{low.x, low.y, low.z}, {high.x, low.y, low.z}, {high.x, high.y, low.z}, {low.x, high.y, low.z},
+                       {low.x, low.y, high.z}, {high.x, low.y, high.z}, {high.x, high.y, high.z}, {low.x, high.y, high.z}}},
+            a_selected.selection.world, k_selectionColor);
+}
+} // namespace
+
+std::optional<SceneViewDebugObject> scene_view_debug_object(
+    const SceneDescriptor &a_scene, std::span<const std::optional<std::size_t>> a_parents, std::size_t a_index)
+{
+    // 選択と Camera の祖先だけを辿り、表示する Snapshot の Local を Runtime と同じ順で合成する
+    if (!a_parents.empty() && a_parents.size() != a_scene.objects.size())
+    {
+        return std::nullopt;
+    }
+    std::array<std::size_t, Scene::k_maxObjects> chain;
+    std::size_t count = 0;
+    auto index = std::optional{a_index};
+    while (index)
+    {
+        if (*index >= a_scene.objects.size() || count == chain.size())
+        {
+            return std::nullopt;
+        }
+        chain[count++] = *index;
+        index = a_parents.empty() ? std::nullopt : a_parents[*index];
+    }
+    math::float4x4 world;
+    math::float4x4 parentWorld;
+    math::floatQuaternion rotation;
+    while (count != 0)
+    {
+        const auto &local = a_scene.objects[chain[--count]].transform;
+        if (!local)
+        {
+            return std::nullopt;
+        }
+        auto matrix = local->to_matrix();
+        auto orientation = math::normalize(rotation * local->rotation);
+        if (!matrix.has_value() || !orientation.has_value())
+        {
+            return std::nullopt;
+        }
+        parentWorld = world;
+        world = *matrix.try_value() * parentWorld;
+        rotation = orientation.take_value();
+        if (!math::is_finite(world))
+        {
+            return std::nullopt;
+        }
+    }
+    const auto &object = a_scene.objects[a_index];
+    return SceneViewDebugObject{{object.objectId, object.name, world, parentWorld, *object.transform, rotation}, &object};
+}
+
+std::optional<SceneViewDebugObject> scene_view_selected_object(
+    const SceneDescriptor &a_scene, std::span<const std::optional<std::size_t>> a_parents, std::string_view a_id)
+{
+    const auto object = std::ranges::find(a_scene.objects, a_id, &SceneObjectDescriptor::objectId);
+    if (object == a_scene.objects.end())
+    {
+        return std::nullopt;
+    }
+    return scene_view_debug_object(a_scene, a_parents, static_cast<std::size_t>(object - a_scene.objects.begin()));
+}
+
+std::vector<SceneViewMeshBounds> collect_scene_view_bounds(std::span<const SceneMeshDesc> a_meshes)
+{
+    std::vector<SceneViewMeshBounds> bounds;
+    bounds.reserve(a_meshes.size());
+    for (const auto &mesh : a_meshes)
+    {
+        if (!mesh.mesh || mesh.mesh->positions().empty())
+        {
+            continue;
+        }
+        auto low = mesh.mesh->positions().front();
+        auto high = low;
+        for (const auto &point : mesh.mesh->positions())
+        {
+            low = {(std::min)(low.x, point.x), (std::min)(low.y, point.y), (std::min)(low.z, point.z)};
+            high = {(std::max)(high.x, point.x), (std::max)(high.y, point.y), (std::max)(high.z, point.z)};
+        }
+        bounds.push_back({mesh.assetId, low, high});
+    }
+    return bounds;
+}
+
+std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTransform &a_pose, float a_aspect)
+{
+    auto view = math::view_from_transform(a_pose);
+    const RenderCameraData defaults;
+    auto projection = math::perspective_rh_zo(defaults.verticalFovRadians, a_aspect, defaults.nearClip, defaults.farClip);
+    if (!view.has_value() || !projection.has_value())
+    {
+        return std::nullopt;
+    }
+    return EditorSceneViewCamera{view.take_value(), projection.take_value()};
+}
+
+Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRenderSnapshot &a_frame,
+                                   const std::optional<SceneViewDebugObject> &a_selected,
+                                   std::span<const SceneViewMeshBounds> a_bounds, const math::float3 &a_cameraPosition,
+                                   float a_aspect)
+{
+    try
+    {
+        a_views.debugLines.reserve(230);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "EditorSceneView.debug_lines"});
+    }
+    add_grid(a_views.debugLines, a_cameraPosition);
+    if (!a_selected)
+    {
+        return Result<void>::success();
+    }
+    const auto &selected = *a_selected;
+    add_axes(a_views.debugLines, selected.selection, a_cameraPosition);
+    if (selected.object->camera)
+    {
+        add_frustum(a_views.debugLines, selected, a_aspect);
+    }
+    if (selected.object->mesh)
+    {
+        add_bounds(a_views.debugLines, selected, a_bounds);
+        if (selected.object->isActive)
+        {
+            const auto drawn = std::ranges::find(a_frame.objectIds, selected.selection.objectId);
+            if (drawn != a_frame.objectIds.end())
+            {
+                a_views.outlinedObject = static_cast<std::size_t>(drawn - a_frame.objectIds.begin());
+            }
+        }
+    }
+    return Result<void>::success();
+}
+} // namespace cue

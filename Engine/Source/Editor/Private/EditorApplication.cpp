@@ -129,13 +129,13 @@ bool EditorApplication::has_preview() const noexcept
 {
     return std::this_thread::get_id() == m_owner && !m_isStopped && !m_isMutating && m_world != nullptr;
 }
-Result<SceneRenderSnapshot> EditorApplication::preview_snapshot()
+Result<SceneRenderSnapshot> EditorApplication::preview_snapshot(bool a_includeObjectIds)
 {
     auto synchronized = synchronize_preview();
     if (!synchronized.has_value())
         return Result<SceneRenderSnapshot>::failure(*synchronized.try_error());
     const ScopedFlag mutation(m_isMutating);
-    return extract_render_scene(*m_world);
+    return extract_render_scene(*m_world, a_includeObjectIds);
 }
 Result<const TransformComponent *> EditorApplication::find_preview_transform(std::string_view a_objectId) const
 {
@@ -864,13 +864,7 @@ Result<void> EditorApplication::add_component(std::string_view a_objectId, Edito
         { return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.duplicate"}); };
         switch (a_kind)
         {
-        case EditorComponentKind::Transform:
-            if (object.transform)
-            {
-                return duplicate();
-            }
-            break;
-        case EditorComponentKind::CubeMesh:
+        case EditorComponentKind::Mesh:
             if (object.mesh)
             {
                 return duplicate();
@@ -888,11 +882,6 @@ Result<void> EditorApplication::add_component(std::string_view a_objectId, Edito
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.kind"});
         }
 
-        // Camera と Mesh が必要とする Transform も同じ候補に入れ、一度に検証・記録する
-        if (!object.transform)
-        {
-            object.transform.emplace();
-        }
         return apply_object_edit(std::move(descriptor), index);
     }
     catch (const std::bad_alloc &)
@@ -902,6 +891,62 @@ Result<void> EditorApplication::add_component(std::string_view a_objectId, Edito
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.add_component.callback"});
+    }
+}
+
+Result<void> EditorApplication::remove_component(std::string_view a_objectId, EditorComponentKind a_kind)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.remove_component.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.object"});
+        }
+        auto &object = descriptor.objects[index];
+        const auto missing = []
+        { return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.missing"}); };
+        switch (a_kind)
+        {
+        case EditorComponentKind::Mesh:
+            if (!object.mesh)
+            {
+                return missing();
+            }
+            object.mesh.reset();
+            // Material は Mesh と一緒に外し、Undo でも一度に復元する
+            object.material.reset();
+            break;
+        case EditorComponentKind::Camera:
+            if (!object.camera)
+            {
+                return missing();
+            }
+            object.camera.reset();
+            break;
+        default:
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.kind"});
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.remove_component.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.remove_component.callback"});
     }
 }
 

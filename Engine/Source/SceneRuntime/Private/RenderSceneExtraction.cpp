@@ -12,7 +12,7 @@
 
 namespace cue
 {
-Result<SceneRenderSnapshot> extract_render_scene(World &a_world)
+Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeObjectIds)
 {
     try
     {
@@ -70,6 +70,16 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world)
                                 component && component->is_active() && !component->material_id().empty())
                                 object.materialId.emplace(component->material_id());
                             object.textureOverride = a_mesh.base_color_texture();
+                            if (a_includeObjectIds)
+                            {
+                                auto id = a_world.object_id(a_entity);
+                                if (!id.has_value())
+                                {
+                                    validationError = *id.try_error();
+                                    return Result<void>::success();
+                                }
+                                snapshot.objectIds.emplace_back(*id.try_value());
+                            }
                             snapshot.objects.push_back(std::move(object));
                         }
                     }

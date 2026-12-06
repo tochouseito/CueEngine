@@ -14,6 +14,7 @@ add_library(Cue.EditorHost STATIC
     Private/EditorPlayServices.cpp
     Private/EditorGameSettings.cpp
     Private/EditorAssetBrowser.cpp
+    Private/SceneViewDebug.cpp
     Private/EditorGitHead.cpp
     Private/EditorScriptController.cpp
     Private/ImGuiManager.cpp

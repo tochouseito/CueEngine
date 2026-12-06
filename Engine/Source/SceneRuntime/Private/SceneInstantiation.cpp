@@ -63,18 +63,16 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
         const auto &descriptor = a_scene.descriptor();
         const auto parents = a_scene.parents();
         // 型容量の検証は Instance を生成する前に行い、非対応を途中で発見しない
-        bool needsTransform = false;
         bool needsCamera = false;
         bool needsMesh = false;
         bool needsMaterial = false;
         for (const auto &object : descriptor.objects)
         {
-            needsTransform = needsTransform || object.transform.has_value();
             needsCamera = needsCamera || object.camera.has_value();
             needsMesh = needsMesh || object.mesh.has_value();
             needsMaterial = needsMaterial || object.material.has_value();
         }
-        if ((needsTransform && ecs::ComponentID<TransformComponent>() >= 256) ||
+        if ((!descriptor.objects.empty() && ecs::ComponentID<TransformComponent>() >= 256) ||
             (needsCamera && ecs::ComponentID<CameraComponent>() >= 256) ||
             (needsMesh && ecs::ComponentID<MeshRendererComponent>() >= 256) ||
             (needsMaterial && ecs::ComponentID<MaterialComponent>() >= 256))
@@ -98,14 +96,16 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             {
                 handles.push_back(*entity.try_value());
             }
-            if (object.transform)
+            // Scene と Prefab の検証時に補完済みの Transform を全 Object に生成する
+            auto transform = a_world.add_component<TransformComponent>(*entity.try_value());
+            if (!transform.has_value())
             {
-                auto component = a_world.add_component<TransformComponent>(*entity.try_value());
-                if (!component.has_value())
-                    return Result<SceneInstanceHandle>::failure(*component.try_error());
-                auto assigned = (*component.try_value())->set_local(*object.transform);
-                if (!assigned.has_value())
-                    return Result<SceneInstanceHandle>::failure(*assigned.try_error());
+                return Result<SceneInstanceHandle>::failure(*transform.try_error());
+            }
+            auto local = (*transform.try_value())->set_local(*object.transform);
+            if (!local.has_value())
+            {
+                return Result<SceneInstanceHandle>::failure(*local.try_error());
             }
             if (object.camera)
             {

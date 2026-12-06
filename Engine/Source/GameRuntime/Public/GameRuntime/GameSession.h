@@ -46,7 +46,7 @@ class GameSession final
     /// @brief 外部の時間入力で Script と Transform を更新する。FPS 制御は Host が担当する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input = {});
     /// @brief 描画側へ渡せる独立した値を抽出する。World / Component の借用を含めない
-    [[nodiscard]] Result<SceneRenderSnapshot> snapshot();
+    [[nodiscard]] Result<SceneRenderSnapshot> snapshot(bool a_includeObjectIds = false);
     /// @brief 実行 Scene 内の Object / Script を指定し、次の更新前境界で設定を反映する
     /// 未存在 Object は拒否し、Setter の失敗では以後の実行を止める
     [[nodiscard]] Result<void> set_property(std::string_view a_objectId, std::string_view a_instanceId,

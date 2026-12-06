@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <new>
 #include <unordered_map>
@@ -35,6 +36,7 @@
 #include "EditorPlayServices.h"
 #include "EditorScriptController.h"
 #include "EditorWindowsServices.h"
+#include "SceneViewDebug.h"
 
 namespace cue
 {
@@ -243,6 +245,7 @@ struct EditorHost::EditingState final
     std::vector<EditorAssetFolder> assetFolders;
     std::vector<EditorMaterialChoice> materials;
     std::vector<ModelAsset> models;
+    std::vector<SceneViewMeshBounds> meshBounds;
     std::shared_ptr<const ProjectTextureCache> textureCache;
     std::optional<EditorScriptRemoval> scriptRemoval;
     bool isScriptUsagePreview = false;
@@ -251,6 +254,7 @@ struct EditorHost::EditingState final
     std::unique_ptr<PlayClient> play;
     // Play 時点の Scene 設定を保持し、実行中の変更を編集正本へ混ぜない
     std::optional<SceneDescriptor> playScene;
+    std::vector<std::optional<std::size_t>> playParents;
     std::unordered_map<std::string, std::size_t> playObjectIndices;
     std::optional<std::uint64_t> appliedViewTick;
     // Editor の Camera だけを上書きし、編集用 / 実行用 World の Camera は変更しない
@@ -276,6 +280,7 @@ struct EditorHost::PreparedProject final
     std::unique_ptr<EditorApplication> application;
     std::unique_ptr<EditorScriptController> scripts;
     SceneAssets renderAssets;
+    std::vector<SceneViewMeshBounds> meshBounds;
     std::shared_ptr<const ProjectTextureCache> textureCache;
     GameBuildConfiguration gameConfiguration = GameBuildConfiguration::Development;
     std::string settingsError;
@@ -423,7 +428,7 @@ MainFrameGraphConfig EditorHost::prepare_graph(MainFrameGraphConfig a_config)
         }
         if (!m_sceneRenderer)
             return Result<void>::success();
-        return m_sceneRenderer->add_passes(a_graph, {m_hasSceneView, clearsPrimary});
+        return m_sceneRenderer->add_passes(a_graph, {m_hasSceneView, clearsPrimary, m_hasSceneView});
     };
     // 表示 Pass が未指定のときだけ Editor の ImGuiPass を注入する
     if (m_hasSceneView)
@@ -640,6 +645,10 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
         if (!assets.has_value())
             return Result<void>::failure(*assets.try_error());
         prepared->renderAssets = assets.take_value();
+        if (m_sceneRenderer)
+        {
+            prepared->meshBounds = collect_scene_view_bounds(prepared->renderAssets.meshes);
+        }
         prepared->isGitReload = a_isGitReload;
         if (gitHead.has_value())
             prepared->gitHead = gitHead.take_value();
@@ -737,9 +746,15 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
             auto prepared = prepare_play();
             if (!prepared.has_value())
                 return prepared;
+            auto candidate = a_scene.descriptor();
+            const auto parents = a_scene.parents();
+            std::vector<std::optional<std::size_t>> playParents(parents.begin(), parents.end());
             auto started = m_editing->play->start_debug(a_scene);
             if (started.has_value())
-                m_editing->playScene = a_scene.descriptor();
+            {
+                m_editing->playScene = std::move(candidate);
+                m_editing->playParents = std::move(playParents);
+            }
             return started;
         };
         auto directory = m_windows.file_system()->executable_directory();
@@ -822,6 +837,7 @@ Result<void> EditorHost::apply_project_change()
     editing.assetFolders.clear();
     editing.materials.clear();
     editing.models.clear();
+    editing.meshBounds = std::move(m_pendingProject->meshBounds);
     editing.textureCache = std::move(m_pendingProject->textureCache);
     editing.needsAssetRefresh = true;
     auto settingsError = std::move(m_pendingProject->settingsError);
@@ -1236,10 +1252,13 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     m_uiTiming = uiTiming.take_value();
     traceStatistics.finish();
     EditorViewVisibility viewVisibility;
-    math::floatTransform sceneCameraOrigin{{0, 0, 3}};
+    math::floatTransform sceneCameraPose{{0, 0, 3}};
+    const auto viewSize = m_editing && m_editing->window ? m_editing->window->client_size() : WindowSize{1280, 720};
+    const float viewAspect = static_cast<float>((std::max)(viewSize.width, 1u)) /
+                             static_cast<float>((std::max)(viewSize.height, 1u));
     // 子 Process の失敗は編集用 World に伝播させず、ImGui の Lock 外で回収する
     auto built = m_imgui->build_frame(
-        [this, &viewVisibility, &sceneCameraOrigin]() -> Result<void>
+        [this, &viewVisibility, &sceneCameraPose, viewAspect]() -> Result<void>
         {
             // Host 独自の UI も Modal 中に変更を要求しないよう無効化する
             ImGui::BeginDisabled(m_editing && m_editing->pendingChange.has_value());
@@ -1309,8 +1328,11 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.playSessionId = m_editing->play->session_id();
                 context.playScene = m_editing->playScene ? &*m_editing->playScene : nullptr;
             }
-            context.sceneViewCamera = m_editing->sceneViewCamera;
-            if (m_editing->application)
+            if (m_editing->sceneViewCamera)
+            {
+                sceneCameraPose = *m_editing->sceneViewCamera;
+            }
+            else if (context.isSceneViewEnabled && m_editing->application)
             {
                 const auto &objects = m_editing->application->document().scene().descriptor().objects;
                 for (const auto &object : objects)
@@ -1320,13 +1342,60 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                         const auto pose = m_editing->application->read_preview_world_pose(object.objectId);
                         if (pose.has_value())
                         {
-                            sceneCameraOrigin = *pose.try_value();
+                            sceneCameraPose = *pose.try_value();
                         }
                         break;
                     }
                 }
+                // 初回だけ Game Camera を基準にし、以後の Camera 編集が Scene View の操作視点を動かさない
+                if (std::abs(sceneCameraPose.position.y) < 0.01f)
+                {
+                    sceneCameraPose.position.y += 1.5f;
+                    const auto setback = math::rotate(sceneCameraPose.rotation, math::float3{0, 0, 2});
+                    if (const auto *offset = setback.try_value())
+                    {
+                        sceneCameraPose.position = sceneCameraPose.position + *offset;
+                    }
+                    const auto pitch = math::rotation_euler_xyz(math::float3{math::degrees_to_radians(-20.0f), 0, 0});
+                    if (const auto *rotation = pitch.try_value())
+                    {
+                        sceneCameraPose.rotation = sceneCameraPose.rotation * *rotation;
+                    }
+                }
+                m_editing->sceneViewCamera = sceneCameraPose;
             }
-            context.sceneCameraTransform = sceneCameraOrigin;
+            context.sceneViewCamera = m_editing->sceneViewCamera;
+            context.sceneCameraTransform = sceneCameraPose;
+            std::vector<math::float3> cameraMarkers;
+            if (context.isSceneViewEnabled && m_editing->application)
+            {
+                context.sceneViewDebugCamera = scene_view_debug_camera(sceneCameraPose, viewAspect);
+                const auto &document = m_editing->application->document();
+                const auto *scene = context.isPlaying ? context.playScene : &document.scene().descriptor();
+                if (scene && context.sceneViewDebugCamera)
+                {
+                    const auto parents = context.isPlaying
+                        ? std::span<const std::optional<std::size_t>>(m_editing->playParents) : document.scene().parents();
+                    auto selected = scene_view_selected_object(*scene, parents, document.selected_object_id());
+                    if (selected)
+                    {
+                        context.sceneViewSelection = selected->selection;
+                    }
+                    for (std::size_t index = 0; index < scene->objects.size(); ++index)
+                    {
+                        if (scene->objects[index].camera)
+                        {
+                            const auto camera = scene_view_debug_object(*scene, parents, index);
+                            if (camera)
+                            {
+                                const auto &position = camera->selection.world.values[3];
+                                cameraMarkers.push_back({position[0], position[1], position[2]});
+                            }
+                        }
+                    }
+                    context.sceneViewCameraMarkers = cameraMarkers;
+                }
+            }
             if (m_gameBuildService)
             {
                 const auto &status = m_gameBuildService->status();
@@ -1405,15 +1474,16 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         else if (has_preview())
         {
             // Project 選択後だけ World を同期する。未選択 Frame は Camera / Mesh のない所有値を渡す
-            auto snapshot = preview_snapshot();
+            auto snapshot = m_editing->application->preview_snapshot(viewVisibility.isSceneVisible &&
+                                                                    viewVisibility.showSceneGizmos);
             if (!snapshot.has_value())
                 return Result<void>::failure(*snapshot.try_error());
             frameScene = snapshot.take_value();
         }
         if (m_hasSceneView && views.isPrimaryVisible && m_editing)
         {
-            // Play 側の Camera と分離し、編集時の基準姿勢または View 内の操作で視点を決める
-            auto view = math::view_from_transform(m_editing->sceneViewCamera.value_or(sceneCameraOrigin));
+            // UI と同じ Frame の姿勢を使用し、操作後の Camera は次の Frame に反映する
+            auto view = math::view_from_transform(sceneCameraPose);
             if (!view.has_value())
                 return Result<void>::failure(*view.try_error());
             views.primaryCamera = RenderCameraData{view.take_value()};
@@ -1440,15 +1510,23 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         // 欠落した制作時の参照を表示しながら、残りの Scene と Inspector の操作を維持する
         if (m_editing)
         {
+            const bool hasObjectIds = !frameScene.objectIds.empty();
+            std::size_t source = 0;
             std::erase_if(frameScene.objects, [&](const RenderObjectData &a_object)
             {
+                const auto index = source++;
                 if (a_object.meshId == k_cubeMeshId ||
                     std::ranges::find(m_editing->models, a_object.meshId, &ModelAsset::assetId) !=
                         m_editing->models.end())
                     return false;
                 m_editing->error = "EditorAssets.model_missing:" + a_object.meshId;
+                if (hasObjectIds)
+                {
+                    frameScene.objectIds[index].clear();
+                }
                 return true;
             });
+            std::erase(frameScene.objectIds, "");
             for (auto &object : frameScene.objects)
             {
                 if (object.materialId && std::ranges::none_of(m_editing->materials, [&](const auto &a_material)
@@ -1456,6 +1534,27 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 {
                     m_editing->error = "EditorAssets.material_missing:" + *object.materialId;
                     object.materialId.reset();
+                }
+            }
+        }
+        if (views.primaryCamera && m_editing && m_editing->application)
+        {
+            views.isWireframe = viewVisibility.isSceneWireframe;
+            if (viewVisibility.showSceneGizmos)
+            {
+                const auto &document = m_editing->application->document();
+                const auto *scene = isPlayActive ? (m_editing->playScene ? &*m_editing->playScene : nullptr)
+                                                 : &document.scene().descriptor();
+                const auto parents = isPlayActive
+                    ? std::span<const std::optional<std::size_t>>(m_editing->playParents) : document.scene().parents();
+                const auto selected = scene
+                    ? scene_view_selected_object(*scene, parents, document.selected_object_id())
+                    : std::nullopt;
+                auto debug = build_scene_view_debug(views, frameScene, selected, m_editing->meshBounds,
+                                                    sceneCameraPose.position, viewAspect);
+                if (!debug.has_value())
+                {
+                    return debug;
                 }
             }
         }
@@ -1893,10 +1992,12 @@ Result<void> EditorHost::refresh_editor_assets()
             auto decoded = load_project_assets(files, *catalog.try_value(), &cache);
             if (!decoded.has_value())
                 return Result<void>::failure(*decoded.try_error());
+            auto bounds = collect_scene_view_bounds(decoded.try_value()->meshes);
             auto updated = m_sceneRenderer->set_assets(decoded.try_value()->meshes, decoded.try_value()->materials);
             if (!updated.has_value())
                 return updated;
             m_editing->textureCache = std::move(cache);
+            m_editing->meshBounds = std::move(bounds);
         }
         m_editing->materials = std::move(materials);
         m_editing->models = std::move(models);
@@ -2060,11 +2161,15 @@ Result<void> EditorHost::start_play()
     auto prepared = prepare_play();
     if (!prepared.has_value())
         return prepared;
-    auto candidate = m_editing->application->document().scene().descriptor();
-    auto started = m_editing->play->start(m_editing->application->document().scene());
+    const auto &scene = m_editing->application->document().scene();
+    auto candidate = scene.descriptor();
+    const auto parents = scene.parents();
+    std::vector<std::optional<std::size_t>> playParents(parents.begin(), parents.end());
+    auto started = m_editing->play->start(scene);
     if (started.has_value())
     {
         m_editing->playScene = std::move(candidate);
+        m_editing->playParents = std::move(playParents);
         m_editing->error.clear();
         m_editing->ui->reset();
     }
@@ -2588,11 +2693,14 @@ Result<void> EditorHost::apply_editor_actions()
                 return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
             }
             case EditorActionKind::AddComponent:
+            case EditorActionKind::RemoveComponent:
                 if (editing.play && editing.play->state() == PlayState::Describing)
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.edit_locked"});
                 }
-                return app->add_component(action.objectId, action.component);
+                return action.kind == EditorActionKind::AddComponent
+                           ? app->add_component(action.objectId, action.component)
+                           : app->remove_component(action.objectId, action.component);
             case EditorActionKind::AddCube:
             {
                 auto added = app->add_cube();
@@ -2630,7 +2738,8 @@ Result<void> EditorHost::apply_editor_actions()
             if (result.try_error()->category == ErrorCategory::Fatal)
                 return result;
             editing.error = result.try_error()->operation;
-            if (action.kind == EditorActionKind::DeleteObject && editing.error == "Editor.preview.camera_count")
+            if ((action.kind == EditorActionKind::DeleteObject || action.kind == EditorActionKind::RemoveComponent) &&
+                editing.error == "Editor.preview.camera_count")
                 editing.error = editor_text(editing.language, "A scene with renderable objects needs an active camera.",
                                             "描画対象があるシーンには有効なカメラが必要です。");
             editing.notice.clear();

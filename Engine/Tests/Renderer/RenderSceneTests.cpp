@@ -63,12 +63,16 @@ bool verify_extraction()
     CHECK(instance.has_value() && world->initialize().has_value());
     auto snapshot = cue::extract_render_scene(*world);
     CHECK(snapshot.has_value() && snapshot.try_value()->camera && snapshot.try_value()->objects.size() == 1);
+    CHECK(snapshot.try_value()->objectIds.empty());
     CHECK(snapshot.try_value()->objects[0].meshId == cue::k_cubeMeshId &&
           snapshot.try_value()->objects[0].world == cue::math::float4x4::identity());
     auto origin = cue::math::transform_point(cue::math::float3{}, snapshot.try_value()->camera->view);
     CHECK(origin.has_value() && origin.try_value()->z == -3);
     CHECK(snapshot.try_value()->camera->nearClip == 0.1f);
     auto independent = snapshot.take_value();
+    auto editorSnapshot = cue::extract_render_scene(*world, true);
+    CHECK(editorSnapshot.has_value() && editorSnapshot.try_value()->objectIds.size() == 1 &&
+          editorSnapshot.try_value()->objectIds.front() == cube.objectId);
 
     auto cubeEntity = world->find_by_id(*instance.try_value(), cube.objectId);
     auto cameraEntity = world->find_by_id(*instance.try_value(), camera.objectId);

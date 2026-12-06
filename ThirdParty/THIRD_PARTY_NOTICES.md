@@ -68,6 +68,15 @@ Font の帰属表記は固定 ImGui Tag に一致する。MIT 全文は ProggyCl
 
 `misc/fonts/` の追加 Font や第三者の ImGui 拡張を将来配布する場合は、上表の範囲に含めず個別に License を確認する。
 
+### ImGuizmo
+
+- 出自: [CedricGuillemet/ImGuizmo](https://github.com/CedricGuillemet/ImGuizmo/tree/1.10)
+- vcpkg Port: `imguizmo` Version `1.10`、同じ Registry baseline を使用
+- 上流 Commit: `b796ac3b861afc6e91ca74e4611effd9c9527367`
+- License: MIT、全文は [Licenses/ImGuizmo-MIT.txt](Licenses/ImGuizmo-MIT.txt)
+
+Editor の Scene View に静的 Link する。配布用 Editor と SDK に Copyright と許諾文を同梱する。
+
 ### Editor の追加 Font
 
 旧 CueEngine の未改変 TTF を `Fonts/` に保持する。取得元 Commit、Font Version と SHA-256 は

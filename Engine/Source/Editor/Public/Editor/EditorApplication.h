@@ -18,11 +18,10 @@ namespace cue
 class World;
 class TransformComponent;
 
-/// @brief Asset や Script 型を指定せずに追加できる Scene Component
+/// @brief Editor が追加・削除できる Scene Component
 enum class EditorComponentKind
 {
-    Transform,
-    CubeMesh,
+    Mesh,
     Camera,
 };
 
@@ -70,7 +69,7 @@ class EditorApplication final
     /// @brief Owner Thread の停止前だけ Preview の存在を返す。World の借用は公開しない
     [[nodiscard]] bool has_preview() const noexcept;
     /// @brief Preview を同期し、描画側へ独立した所有値を返す。Owner Thread で直列に呼ぶ
-    [[nodiscard]] Result<SceneRenderSnapshot> preview_snapshot();
+    [[nodiscard]] Result<SceneRenderSnapshot> preview_snapshot(bool a_includeObjectIds = false);
     /// @brief 永続 Object ID の現在の Preview 姿勢を複写する。停止・別 Thread・未存在は拒否する
     [[nodiscard]] Result<math::floatTransform> read_preview_transform(std::string_view a_objectId) const;
     /// @brief 現在の Preview からワールド位置・回転を値で返す。Owner Thread 専用
@@ -97,9 +96,12 @@ class EditorApplication final
     [[nodiscard]] Result<void> reparent_object(std::string_view a_objectId, std::string_view a_parentId);
     /// @brief 永続 Object ID で選択する。空文字列は選択解除
     [[nodiscard]] Result<void> select_object(std::string_view a_objectId);
-    /// @brief 既存 Object へ既定の Component を追加し、不足する Transform も同じ Undo 操作で補う
+    /// @brief 既存 Object へ既定の Component を一回の Undo 操作で追加する。Mesh の既定は Cube
     /// Owner Thread 専用。重複、Transform Draft 中、候補の検証失敗では正本と履歴を維持する
     [[nodiscard]] Result<void> add_component(std::string_view a_objectId, EditorComponentKind a_kind);
+    /// @brief Mesh または Camera を一回の Undo 操作で外す。Mesh に割り当てた Material も同時に外す
+    /// Owner Thread 専用。候補の検証・Preview 生成失敗時は正本と履歴を維持する
+    [[nodiscard]] Result<void> remove_component(std::string_view a_objectId, EditorComponentKind a_kind);
     /// @brief 一回の Transform 操作として確定する。失敗時は Data と履歴を維持する
     [[nodiscard]] Result<void> set_transform(std::string_view a_objectId, const math::floatTransform &a_transform);
     /// @brief Mesh Object の Material を一回の Undo 操作として確定する。空文字列で割り当てを解除する

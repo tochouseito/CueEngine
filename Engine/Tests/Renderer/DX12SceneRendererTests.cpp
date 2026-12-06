@@ -118,6 +118,29 @@ struct Capture final
              std::to_integer<unsigned char>(bytes[2]), std::to_integer<unsigned char>(bytes[3])});
     }
 
+    /// @brief Readback の RowPitch を考慮し、指定色に一致する実画素を数える
+    template <typename Predicate> cue::Result<std::size_t> count_pixels(Predicate a_matches) const
+    {
+        std::vector<std::byte> bytes(static_cast<std::size_t>(byteSize));
+        auto read = readback->read(0, bytes);
+        if (!read.has_value())
+        {
+            return cue::Result<std::size_t>::failure(*read.try_error());
+        }
+        std::size_t count = 0;
+        for (std::uint32_t y = 0; y < height; ++y)
+        {
+            for (std::uint32_t x = 0; x < width; ++x)
+            {
+                const auto offset = static_cast<std::size_t>(y) * footprint.Footprint.RowPitch + x * 4;
+                count += a_matches(std::to_integer<unsigned char>(bytes[offset]),
+                                   std::to_integer<unsigned char>(bytes[offset + 1]),
+                                   std::to_integer<unsigned char>(bytes[offset + 2]));
+            }
+        }
+        return cue::Result<std::size_t>::success(count);
+    }
+
     /// @brief Depth の中心値を読み、前面が描画されたかを Color と独立して調べる
     cue::Result<float> center_depth() const
     {
@@ -738,7 +761,7 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     dualConfig.clearColor = {0.02f, 0.03f, 0.04f, 1.0f};
     dualConfig.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle)
     {
-        auto added = renderer->add_passes(a_graph, {true, false});
+        auto added = renderer->add_passes(a_graph, {true, false, true});
         if (!added.has_value())
         {
             return added;
@@ -791,6 +814,40 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     const auto resizedGame = secondary.center();
     CHECK(resizedScene.has_value() && *resizedScene.try_value() == *scenePixel.try_value());
     CHECK(resizedGame.has_value() && *resizedGame.try_value() == *gamePixel.try_value());
+
+    // 選択輪郭と線が主 View にだけ現れ、Mesh の手前以外の線や Depth を変えないことを実画素で検証する
+    const auto matchesMesh = [](unsigned char a_r, unsigned char a_g, unsigned char a_b)
+    { return a_r > 180 && a_g < 80 && a_b < 80; };
+    const auto solidPixels = capture.count_pixels(matchesMesh);
+    const auto solidDepth = capture.center_depth();
+    cue::SceneRenderViews debugViews{true, true, sideView};
+    debugViews.outlinedObject = 0;
+    debugViews.debugLines = {{{0.0f, -1.0f, -1.0f}, {0.0f, -1.0f, 1.0f}, {0.05f, 1.0f, 0.1f, 1.0f}},
+                             {{-1.0f, 0.0f, -0.15f}, {-1.0f, 0.0f, 0.15f}, {1.0f, 0.0f, 1.0f, 1.0f}}};
+    CHECK(renderer->publish_frame(25, base, debugViews).has_value() && record(25));
+    const auto linePixels = capture.count_pixels([](unsigned char a_r, unsigned char a_g, unsigned char a_b)
+    { return a_r < 20 && a_g > 248 && a_b > 20 && a_b < 32; });
+    const auto hiddenPixels = capture.count_pixels([](unsigned char a_r, unsigned char a_g, unsigned char a_b)
+    { return a_r > 248 && a_g < 12 && a_b > 248; });
+    const auto outlinePixels = capture.count_pixels([](unsigned char a_r, unsigned char a_g, unsigned char a_b)
+    { return a_r > 248 && a_g > 160 && a_g < 172 && a_b > 24 && a_b < 37; });
+    const auto debugGamePixel = secondary.center();
+    const auto debugDepth = capture.center_depth();
+    CHECK(linePixels.has_value() && *linePixels.try_value() > 0);
+    CHECK(hiddenPixels.has_value() && *hiddenPixels.try_value() == 0);
+    CHECK(outlinePixels.has_value() && *outlinePixels.try_value() > 0);
+    CHECK(debugGamePixel.has_value() && *debugGamePixel.try_value() == *gamePixel.try_value());
+    CHECK(solidDepth.has_value() && debugDepth.has_value() && *solidDepth.try_value() == *debugDepth.try_value());
+
+    debugViews.outlinedObject.reset();
+    debugViews.debugLines.clear();
+    debugViews.isWireframe = true;
+    CHECK(renderer->publish_frame(26, base, std::move(debugViews)).has_value() && record(26));
+    const auto wireframePixels = capture.count_pixels(matchesMesh);
+    const auto wireframeGame = secondary.center();
+    CHECK(solidPixels.has_value() && wireframePixels.has_value() && *wireframePixels.try_value() > 0 &&
+          *wireframePixels.try_value() < *solidPixels.try_value() / 2);
+    CHECK(wireframeGame.has_value() && *wireframeGame.try_value() == *gamePixel.try_value());
     CHECK(verify_debug_messages(*device->device()));
     CHECK(graph->shutdown().has_value());
     graph.reset();

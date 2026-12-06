@@ -348,18 +348,20 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             a_descriptor.objects.size() > k_maxObjects)
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
         std::unordered_set<std::string_view> ids;
-        for (const auto &object : a_descriptor.objects)
+        for (auto &object : a_descriptor.objects)
         {
             if (!is_valid_uuid_text(object.objectId) || !valid_name(object.name) || !ids.insert(object.objectId).second)
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.object_identity"});
-            if (object.transform)
+            // Transform が丸ごと省略された旧 Scene / Prefab では単位姿勢を使う
+            if (!object.transform)
             {
-                auto matrix = object.transform->to_matrix();
-                if (!matrix.has_value())
-                    return Result<Scene>::failure(*matrix.try_error());
+                object.transform.emplace();
             }
-            if ((object.camera || object.mesh) && !object.transform)
-                return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.render_transform_required"});
+            auto matrix = object.transform->to_matrix();
+            if (!matrix.has_value())
+            {
+                return Result<Scene>::failure(*matrix.try_error());
+            }
             if (object.camera)
             {
                 const auto &camera = *object.camera;

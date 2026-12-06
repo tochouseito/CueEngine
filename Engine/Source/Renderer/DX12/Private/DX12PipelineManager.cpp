@@ -159,6 +159,8 @@ std::string graphics_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &a_desc, const
     key.append(a_desc.RasterizerState.FrontCounterClockwise != 0);
     key.append(a_desc.BlendState.RenderTarget[0].BlendEnable != 0);
     key.append(a_desc.DepthStencilState.DepthEnable != 0);
+    key.append(static_cast<std::uint32_t>(a_desc.DepthStencilState.DepthWriteMask));
+    key.append(static_cast<std::uint32_t>(a_desc.DepthStencilState.DepthFunc));
     key.append(static_cast<std::uint32_t>(a_desc.DSVFormat));
     key.append(a_desc.InputLayout.NumElements);
     for (UINT index = 0; index < a_desc.InputLayout.NumElements; ++index)
@@ -655,8 +657,9 @@ Result<PipelineStateHandle> DX12PipelineManager::create_graphics_pipeline(Graphi
         native.RasterizerState.FrontCounterClockwise = a_desc.isFrontCounterClockwise;
         native.DepthStencilState.DepthEnable = a_desc.isDepthEnabled;
         native.DepthStencilState.DepthWriteMask =
-            a_desc.isDepthEnabled ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-        native.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+            a_desc.isDepthEnabled && a_desc.isDepthWriteEnabled ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        native.DepthStencilState.DepthFunc =
+            a_desc.isDepthEqualAccepted ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_LESS;
         native.DepthStencilState.StencilEnable = false;
         native.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
                                               D3D12_COMPARISON_FUNC_ALWAYS};

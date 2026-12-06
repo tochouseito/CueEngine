@@ -177,9 +177,8 @@ void synchronize_input(const SceneDocument &a_document, EditorUiState &a_state, 
     }
     a_state.selectedId = selected;
     a_state.sourceRevision = a_document.revision();
-    a_state.hasTransform = a_object && a_object->transform.has_value();
     a_state.needsSync = false;
-    if (!a_state.hasTransform)
+    if (!a_object || !a_object->transform)
     {
         return;
     }
@@ -424,16 +423,12 @@ void draw_add_component(const SceneObjectDescriptor &a_object, const SceneDescri
         emit_editor_action(a_actions, EditorActionKind::AddComponent, a_object.objectId);
         a_actions.back().component = a_kind;
     };
-    if (!a_object.transform && ImGui::MenuItem(a_context.text("Transform", "トランスフォーム")))
-    {
-        request(EditorComponentKind::Transform);
-    }
     if (!a_object.mesh)
     {
         const bool needsCamera = a_object.isActive && !hasActiveCamera;
         if (ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）"), nullptr, false, !needsCamera))
         {
-            request(EditorComponentKind::CubeMesh);
+            request(EditorComponentKind::Mesh);
         }
         if (needsCamera && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
@@ -472,6 +467,143 @@ void draw_add_component(const SceneObjectDescriptor &a_object, const SceneDescri
         const MenuScope menu;
         draw_script_type_choices(a_object, a_context, a_actions);
     }
+    if (a_context.scriptTypes.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        ImGui::SetTooltip("%s", a_context.text("Use Script > Build Scripts to load script types.",
+                                               "「スクリプト」→「スクリプトをビルド」で型を読み込みます。"));
+    }
+}
+
+/// @brief 表示中の Transform だけを編集し、Escape は編集中の操作を取り消す
+void draw_authoring_transform(const EditorUiContext &a_context, EditorUiState &a_state,
+                              std::vector<EditorAction> &a_actions)
+{
+    // InputText の所有権を変更せず、実 Scalar と同じ Owner として Escape を観測する
+    const bool cancelInput = a_state.hasEdit && a_state.activeInputId != 0 &&
+                             ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, a_state.activeInputId);
+    for (std::size_t index = 0; index < k_transformFields.size(); ++index)
+    {
+        const auto &field = k_transformFields[index];
+        const EditorDisabledScope disabled(!field.property.access.can_edit_saved_value());
+        edit_transform_field(a_state, a_actions, a_context, field, static_cast<int>(index), cancelInput);
+        if (field.property.kind == PropertyValueKind::Quaternion && a_state.hasInvalidRotationInput)
+        {
+            ImGui::TextWrapped(a_context.text("Enter finite rotation values. The last valid rotation is kept.",
+                                              "有限の回転値を入力してください。直前の有効値を保持しています。"));
+        }
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled(a_context.text("Drag to edit. Double-click for a value.",
+                                      "ドラッグで調整し、ダブルクリックで値を入力できます。"));
+    ImGui::TextDisabled(
+        a_context.text("Escape cancels the current edit.", "Esc キーで編集中の変更を取り消します。"));
+    if (cancelInput)
+    {
+        finish_transform_input(a_state, a_actions, EditorActionKind::CancelTransformEdit);
+    }
+}
+
+/// @brief 非表示になる Scalar の操作を閉じ、次の Tab へ編集中の状態を持ち越さない
+void finish_hidden_transform(EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+{
+    const auto inputId = a_state.wasPlaying ? a_state.playTransform.activeInputId : a_state.activeInputId;
+    if (inputId && ImGui::GetActiveID() == inputId)
+    {
+        ImGui::ClearActiveID();
+    }
+    // Play の値は入力時に送信済み。Authoring の Draft は他の Component の操作より先に確定する
+    a_state.playTransform.hasEdit = false;
+    a_state.playTransform.activeField = -1;
+    a_state.playTransform.activeInputId = 0;
+    if (a_state.hasEdit)
+    {
+        finish_transform_input(a_state, a_actions);
+    }
+}
+
+/// @brief 選択 Object の Component を切り替え、幅の狭い Inspector では Tab を横に送れるようにする
+void draw_component_tabs(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                         const SceneDocument &a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+{
+    if (!ImGui::BeginTabBar("##InspectorComponents", ImGuiTabBarFlags_FittingPolicyScroll))
+    {
+        finish_hidden_transform(a_state, a_actions);
+        return;
+    }
+    struct TabBarScope final
+    {
+        /// @brief Action 確保失敗でも Tab Bar の Stack を復元する
+        ~TabBarScope() { ImGui::EndTabBar(); }
+    } tabs;
+    const auto drawTab = [](bool a_isPresent, const char *a_label, const auto &a_draw, bool *a_open = nullptr)
+    {
+        if (!a_isPresent || !ImGui::BeginTabItem(a_label, a_open, ImGuiTabItemFlags_NoCloseWithMiddleMouseButton))
+        {
+            return false;
+        }
+        struct TabScope final
+        {
+            /// @brief 描画中の早期終了でも Tab の Stack を復元する
+            ~TabScope() { ImGui::EndTabItem(); }
+        } tab;
+        if (!a_open || *a_open)
+        {
+            a_draw();
+        }
+        return true;
+    };
+
+    const bool isTransformVisible = drawTab(true,
+        a_context.text("Transform###InspectorTransform", "トランスフォーム###InspectorTransform"), [&]
+        {
+            if (a_context.isPlaying)
+            {
+                draw_play_transform(a_object, a_context, a_state, a_actions);
+            }
+            else
+            {
+                draw_authoring_transform(a_context, a_state, a_actions);
+            }
+        });
+    if (!isTransformVisible)
+    {
+        finish_hidden_transform(a_state, a_actions);
+    }
+    const bool canRemove = !a_context.isPlaying && !a_context.isPlayBusy && !a_document.is_transform_editing();
+    const auto remove = [&](EditorComponentKind a_kind)
+    {
+        emit_editor_action(a_actions, EditorActionKind::RemoveComponent, a_object.objectId);
+        a_actions.back().component = a_kind;
+    };
+    bool keepMesh = true;
+    drawTab(a_object.mesh.has_value(), a_context.text("Mesh###InspectorMesh", "メッシュ###InspectorMesh"), [&]
+    {
+        const auto &id = a_object.mesh->assetId;
+        ImGui::TextUnformatted(id == k_cubeMeshId ? a_context.text("Cube", "キューブ") : id.c_str());
+    }, canRemove ? &keepMesh : nullptr);
+    if (!keepMesh)
+    {
+        remove(EditorComponentKind::Mesh);
+    }
+    bool keepCamera = true;
+    drawTab(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
+    {
+        ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
+    }, canRemove ? &keepCamera : nullptr);
+    if (!keepCamera)
+    {
+        remove(EditorComponentKind::Camera);
+    }
+    bool keepMaterial = true;
+    drawTab(a_object.material.has_value(), a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
+        [&] { draw_material_inspector(a_object, a_context, a_actions, a_document.is_transform_editing()); },
+        canRemove && a_context.canManageAssets ? &keepMaterial : nullptr);
+    if (!keepMaterial)
+    {
+        request_material(a_actions, a_object.objectId, {});
+    }
+    drawTab(!a_object.scripts.empty(), a_context.text("Scripts###InspectorScripts", "スクリプト###InspectorScripts"),
+        [&] { draw_script_inspector(a_object, a_context, a_actions); });
 }
 } // namespace
 
@@ -515,64 +647,24 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
     PanelScope panel(a_context.text("Inspector##EditorInspector", "インスペクター###Inspector##EditorInspector"),
                      ImGuiWindowFlags_NoCollapse);
     if (!panel.is_visible())
+    {
+        finish_hidden_transform(a_state, a_actions);
         return Result<void>::success();
+    }
     if (!a_context.isProjectOpen)
     {
+        finish_hidden_transform(a_state, a_actions);
         ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
         return Result<void>::success();
     }
     if (!object)
     {
+        finish_hidden_transform(a_state, a_actions);
         ImGui::TextUnformatted(a_context.text("Select an object.", "オブジェクトを選択してください。"));
         return Result<void>::success();
     }
     draw_object_name(a_document, *object, a_context, a_state, a_actions);
-    ImGui::Separator();
-    if (a_context.isPlaying)
-    {
-        draw_play_transform(*object, a_context, a_state, a_actions);
-        draw_material_inspector(*object, a_context, a_actions, false);
-        draw_script_inspector(*object, a_context, a_actions);
-        draw_add_component(*object, *descriptor, a_context, false, a_actions);
-        return Result<void>::success();
-    }
-    // InputText の所有権を変更せず、実 Scalar と同じ Owner として Escape を観測する
-    // 内部 API 依存は入力 Panel に限定する。追従条件は Module の README に記載する
-    const bool cancelInput = a_state.hasEdit && a_state.activeInputId != 0 &&
-                             ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, a_state.activeInputId);
-    if (a_state.hasTransform)
-    {
-        for (std::size_t index = 0; index < k_transformFields.size(); ++index)
-        {
-            const auto &field = k_transformFields[index];
-            const EditorDisabledScope disabled(!field.property.access.can_edit_saved_value());
-            edit_transform_field(a_state, a_actions, a_context, field, static_cast<int>(index), cancelInput);
-            if (field.property.kind == PropertyValueKind::Quaternion && a_state.hasInvalidRotationInput)
-            {
-                ImGui::TextWrapped(a_context.text("Enter finite rotation values. The last valid rotation is kept.",
-                                                  "有限の回転値を入力してください。直前の有効値を保持しています。"));
-            }
-        }
-        ImGui::Spacing();
-        ImGui::TextDisabled(a_context.text("Drag to edit. Double-click for a value.",
-                                           "ドラッグで調整し、ダブルクリックで値を入力できます。"));
-        ImGui::TextDisabled(
-            a_context.text("Escape cancels the current edit.", "Esc キーで編集中の変更を取り消します。"));
-    }
-    if (object->mesh)
-    {
-        ImGui::Separator();
-        ImGui::TextUnformatted(a_context.text("Mesh: Cube", "メッシュ（キューブ）"));
-        draw_material_inspector(*object, a_context, a_actions, a_document.is_transform_editing());
-    }
-    if (object->camera)
-    {
-        ImGui::Separator();
-        ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
-    }
-    if (cancelInput)
-        finish_transform_input(a_state, a_actions, EditorActionKind::CancelTransformEdit);
-    draw_script_inspector(*object, a_context, a_actions);
+    draw_component_tabs(*object, a_context, a_document, a_state, a_actions);
     draw_add_component(*object, *descriptor, a_context, a_document.is_transform_editing(), a_actions);
     return Result<void>::success();
 }

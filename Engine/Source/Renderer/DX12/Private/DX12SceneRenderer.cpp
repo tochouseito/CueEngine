@@ -24,6 +24,7 @@
 #include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Math/Projection.h>
+#include <Math/VectorOperations.h>
 #include <Platform/Diagnostics.h>
 #include <RHI/MeshPool.h>
 
@@ -70,6 +71,7 @@ struct IndirectDraw final
 };
 static_assert(sizeof(Candidate) == 12 && sizeof(MeshRange) == 12 && sizeof(Page) == 12 && sizeof(Batch) == 12);
 static_assert(sizeof(IndirectDraw) == 24 && offsetof(IndirectDraw, arguments) == 4);
+static_assert(sizeof(SceneDebugLine) == 40 && offsetof(SceneDebugLine, color) == 24);
 
 /// @brief Project Mesh の Pool Handle を複数の公開世代で共有する
 /// Backend が Pool を所有し、記録済み GPU Frame の Lease は退役後も転送・描画完了まで有効
@@ -232,6 +234,12 @@ struct DrawPage final
     std::uint32_t meshLeaseIndex;
 };
 
+struct SelectedMesh final
+{
+    std::uint32_t leaseIndex;
+    matrixRecord worldViewProjection;
+};
+
 /// @brief GPU 枠の完了まで Upload と Page の借用を保持する
 struct MeshFrame final
 {
@@ -239,6 +247,7 @@ struct MeshFrame final
     std::vector<meshLease> meshes;
     std::vector<DrawPage> pages;
     std::shared_ptr<const dx12::SceneMaterialSet> materials;
+    std::optional<SelectedMesh> selected;
     std::uint32_t candidateCount = 0;
     std::uint32_t groupCount = 0;
 };
@@ -375,6 +384,7 @@ class MeshUploadPass final : public FrameGraphPass
         frame.meshes.clear();
         frame.pages.clear();
         frame.materials.reset();
+        frame.selected.reset();
         frame.candidateCount = 0;
         frame.groupCount = 0;
         const auto &scene = *m_graph->scene;
@@ -430,8 +440,9 @@ class MeshUploadPass final : public FrameGraphPass
                 transforms[view].reserve(snapshot.objects.size());
             }
         }
-        for (const auto &object : snapshot.objects)
+        for (std::size_t objectIndex = 0; objectIndex < snapshot.objects.size(); ++objectIndex)
         {
+            const auto &object = snapshot.objects[objectIndex];
             auto [entry, inserted] = resolved.try_emplace(object.meshId);
             if (inserted)
             {
@@ -482,6 +493,10 @@ class MeshUploadPass final : public FrameGraphPass
                     }
                 }
                 transforms[view].push_back(packed);
+                if (view == 0 && m_graph->options.enablePrimaryDebug && scene.active->views.outlinedObject == objectIndex)
+                {
+                    frame.selected = SelectedMesh{meshIndex, packed};
+                }
             }
             candidates.push_back({static_cast<std::uint32_t>(candidates.size()), group->second, materialId});
         }
@@ -811,6 +826,18 @@ class MeshPass final : public FrameGraphPass
         pipeline.inputElements = {{"POSITION", 0, 0, 0, VertexElementFormat::Float3},
                                   {"NORMAL", 0, 1, 0, VertexElementFormat::Float3},
                                   {"TEXCOORD", 0, 2, 0, VertexElementFormat::Float2}};
+        if (m_view == 0 && m_graph->options.enablePrimaryDebug)
+        {
+            auto wireframe = pipeline;
+            wireframe.name = "SceneDebug.Wireframe";
+            wireframe.isWireframe = true;
+            auto created = a_builder.create_graphics_pipeline(std::move(wireframe));
+            if (!created.has_value())
+            {
+                return Result<void>::failure(*created.try_error());
+            }
+            m_wireframe = created.take_value();
+        }
         auto created = a_builder.create_graphics_pipeline(std::move(pipeline));
         if (!created.has_value())
             return Result<void>::failure(*created.try_error());
@@ -869,7 +896,9 @@ class MeshPass final : public FrameGraphPass
         if (!native)
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshPass.context"});
         const auto &frame = m_graph->frames[a_context.frame_index()];
-        auto pipeline = a_context.set_graphics_pipeline(m_pipeline);
+        const auto &views = m_graph->scene->active->views;
+        const auto pipelineHandle = m_wireframe.is_valid() && views.isWireframe ? m_wireframe : m_pipeline;
+        auto pipeline = a_context.set_graphics_pipeline(pipelineHandle);
         if (!pipeline.has_value())
             return pipeline;
         auto targets = a_context.set_render_targets(m_color, m_depth);
@@ -939,9 +968,418 @@ class MeshPass final : public FrameGraphPass
     FrameGraphResourceHandle m_color;
     FrameGraphResourceHandle m_depth;
     PipelineStateHandle m_pipeline;
+    PipelineStateHandle m_wireframe;
     GpuTextureFormat m_format = GpuTextureFormat::Rgba8Unorm;
     std::array<float, 4> m_clearColor{};
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_signature;
+};
+
+constexpr std::string_view k_selectionMask = "SceneDebug.SelectionMask";
+
+/// @brief Scene View 専用 Shader の依存と PSO を Graph に登録する
+[[nodiscard]] Result<PipelineStateHandle> create_debug_pipeline(FrameGraphBuilder &a_builder,
+                                                                GraphicsPipelineStateDesc a_pipeline,
+                                                                RootSignatureDesc a_root, const char *a_vertex,
+                                                                const char *a_pixel)
+{
+    using pipelineResult = Result<PipelineStateHandle>;
+    a_root.name = a_pipeline.name + ".Root";
+    auto root = a_builder.create_root_signature(std::move(a_root));
+    if (!root.has_value())
+    {
+        return pipelineResult::failure(*root.try_error());
+    }
+    auto vertex = a_builder.create_shader_blob(
+        {a_pipeline.name + ".VS", "Hlsl/SceneDebug.hlsl", a_vertex, ShaderStage::Vertex});
+    if (!vertex.has_value())
+    {
+        return pipelineResult::failure(*vertex.try_error());
+    }
+    auto pixel = a_builder.create_shader_blob(
+        {a_pipeline.name + ".PS", "Hlsl/SceneDebug.hlsl", a_pixel, ShaderStage::Pixel});
+    if (!pixel.has_value())
+    {
+        return pipelineResult::failure(*pixel.try_error());
+    }
+    a_pipeline.rootSignature = root.take_value();
+    a_pipeline.vertexShader = vertex.take_value();
+    a_pipeline.pixelShader = pixel.take_value();
+    return a_builder.create_graphics_pipeline(std::move(a_pipeline));
+}
+
+/// @brief 同じ Scene Depth を使い、深度の読み取りだけを行う Pass の設定を作る
+[[nodiscard]] GraphicsPipelineStateDesc scene_debug_depth_pipeline(const char *a_name, GpuTextureFormat a_format)
+{
+    GraphicsPipelineStateDesc pipeline;
+    pipeline.name = a_name;
+    pipeline.renderTargetFormat = a_format;
+    pipeline.isDepthEnabled = true;
+    pipeline.isDepthWriteEnabled = false;
+    pipeline.isDepthEqualAccepted = true;
+    return pipeline;
+}
+
+/// @brief Graph の DSV は書込用を共有するが、各 Debug PSO は Depth Write Mask を無効にする
+[[nodiscard]] Result<void> describe_debug_depth(FrameGraphBuilder &a_builder, FrameGraphResourceHandle a_color,
+                                               FrameGraphResourceHandle a_depth)
+{
+    auto color = a_builder.use(a_color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+    if (!color.has_value())
+    {
+        return color;
+    }
+    return a_builder.use(a_depth, FrameGraphAccess::Write, FrameGraphResourceState::DepthWrite);
+}
+
+/// @brief 同じ Scene View の深度と寸法を使って Debug 描画を設定する
+[[nodiscard]] Result<void> bind_debug_depth(FrameGraphContext &a_context, PipelineStateHandle a_pipeline,
+                                           FrameGraphResourceHandle a_color, FrameGraphResourceHandle a_depth)
+{
+    auto pipeline = a_context.set_graphics_pipeline(a_pipeline);
+    if (!pipeline.has_value())
+    {
+        return pipeline;
+    }
+    auto targets = a_context.set_render_targets(a_color, a_depth);
+    if (!targets.has_value())
+    {
+        return targets;
+    }
+    return a_context.set_viewport_scissor(a_context.width(), a_context.height());
+}
+
+/// @brief 可視な選択 Mesh を同じ Scene Depth で Mask に記録する
+class SceneSelectionMaskPass final : public FrameGraphPass
+{
+  public:
+    /// @brief 対象 Mesh は通常描画と同じ GPU 枠の Lease を借用する
+    explicit SceneSelectionMaskPass(std::shared_ptr<MeshGraph> a_graph) : m_graph(std::move(a_graph))
+    {
+    }
+    /// @brief GPU Capture に輪郭用 Mask を識別できる名前を出す
+    const char *name() const noexcept override { return "SceneDebug.SelectionMask"; }
+    /// @brief Scene Depth を使うため Graphics Queue で記録する
+    QueueType type() const noexcept override { return QueueType::Graphics; }
+
+    /// @brief Scene View と同じ寸法の単一チャンネル Mask を作る
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        auto depth = a_builder.get_texture("SceneDepth");
+        if (!depth.has_value())
+        {
+            return Result<void>::failure(*depth.try_error());
+        }
+        m_depth = depth.take_value();
+        auto depthDesc = a_builder.texture_desc(m_depth);
+        if (!depthDesc.has_value())
+        {
+            return Result<void>::failure(*depthDesc.try_error());
+        }
+        GpuTexture2DDesc mask;
+        mask.width = depthDesc.try_value()->width;
+        mask.height = depthDesc.try_value()->height;
+        mask.format = GpuTextureFormat::R32Float;
+        mask.isRenderTarget = true;
+        mask.isShaderReadable = true;
+        mask.clearColor = k_clear;
+        auto target = a_builder.create_transient_texture2d(std::string{k_selectionMask}, mask);
+        if (!target.has_value())
+        {
+            return Result<void>::failure(*target.try_error());
+        }
+        m_mask = target.take_value();
+
+        RootSignatureDesc root;
+        root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 0, 0, 16}};
+        auto pipeline = scene_debug_depth_pipeline(name(), mask.format);
+        pipeline.cullMode = CullMode::Back;
+        pipeline.isFrontCounterClockwise = true;
+        pipeline.inputElements = {{"POSITION", 0, 0, 0, VertexElementFormat::Float3}};
+        auto created = create_debug_pipeline(a_builder, std::move(pipeline), std::move(root), "vs_mask", "ps_mask");
+        if (!created.has_value())
+        {
+            return Result<void>::failure(*created.try_error());
+        }
+        m_pipeline = created.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief Mask と Scene Depth の順序と State を Graph に宣言する
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        return describe_debug_depth(a_builder, m_mask, m_depth);
+    }
+
+    /// @brief 通常描画で用意した選択 Mesh の範囲を一回だけ描画する
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        const auto &frame = m_graph->frames[a_context.frame_index()];
+        if (!frame.selected)
+        {
+            return Result<void>::success();
+        }
+        auto *native = dynamic_cast<dx12::DX12FrameGraphContext *>(&a_context);
+        const auto &selected = *frame.selected;
+        const auto &range = frame.meshes[selected.leaseIndex]->draw_range();
+        const auto &position = range.vertices[0];
+        auto *positions = dynamic_cast<dx12::DX12GpuResource *>(position.resource);
+        auto *indices = dynamic_cast<dx12::DX12GpuResource *>(range.indices.resource);
+        if (!native || !positions || !indices)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "SceneDebug.mask_context"});
+        }
+        auto cleared = a_context.clear_render_target(m_mask, k_clear);
+        if (!cleared.has_value())
+        {
+            return cleared;
+        }
+        auto bound = bind_debug_depth(a_context, m_pipeline, m_mask, m_depth);
+        if (!bound.has_value())
+        {
+            return bound;
+        }
+        return native->record_external_graphics(GpuTextureFormat::R32Float, [&](ID3D12GraphicsCommandList &a_list)
+        {
+            const D3D12_VERTEX_BUFFER_VIEW vertexView{positions->resource()->GetGPUVirtualAddress(),
+                                                      position.byteSize, position.stride};
+            const D3D12_INDEX_BUFFER_VIEW indexView{
+                indices->resource()->GetGPUVirtualAddress(), range.indices.byteSize,
+                range.indexFormat == MeshIndexFormat::Uint16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
+            a_list.SetGraphicsRoot32BitConstants(0, 16, selected.worldViewProjection.data(), 0);
+            a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            a_list.IASetVertexBuffers(0, 1, &vertexView);
+            a_list.IASetIndexBuffer(&indexView);
+            a_list.DrawIndexedInstanced(range.indexCount, 1, range.firstIndex, range.baseVertex, 0);
+            return Result<void>::success();
+        });
+    }
+
+  private:
+    static constexpr std::array k_clear{0.0f, 0.0f, 0.0f, 0.0f};
+    std::shared_ptr<MeshGraph> m_graph;
+    FrameGraphResourceHandle m_depth;
+    FrameGraphResourceHandle m_mask;
+    PipelineStateHandle m_pipeline;
+};
+
+/// @brief 可視 Mask の輪郭だけを Scene View の既存色に重ねる
+class SceneSelectionOutlinePass final : public FrameGraphPass
+{
+  public:
+    /// @brief Mask の有効性判定を選択 Mesh の GPU 枠と共有する
+    explicit SceneSelectionOutlinePass(std::shared_ptr<MeshGraph> a_graph) : m_graph(std::move(a_graph))
+    {
+    }
+    /// @brief GPU Capture に輪郭の合成を識別できる名前を出す
+    const char *name() const noexcept override { return "SceneDebug.SelectionOutline"; }
+    /// @brief Scene View の色へ描画する
+    QueueType type() const noexcept override { return QueueType::Graphics; }
+
+    /// @brief Mask と Scene View の色を参照する全画面 PSO を用意する
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        auto color = a_builder.get_texture("FinalColorTexture");
+        if (!color.has_value())
+        {
+            return Result<void>::failure(*color.try_error());
+        }
+        m_color = color.take_value();
+        auto mask = a_builder.get_texture(k_selectionMask);
+        if (!mask.has_value())
+        {
+            return Result<void>::failure(*mask.try_error());
+        }
+        m_mask = mask.take_value();
+        auto desc = a_builder.texture_desc(m_color);
+        if (!desc.has_value())
+        {
+            return Result<void>::failure(*desc.try_error());
+        }
+
+        RootSignatureDesc root;
+        root.parameters = {{RootParameterType::SrvTable, ShaderVisibility::Pixel, 1}};
+        GraphicsPipelineStateDesc pipeline;
+        pipeline.name = name();
+        pipeline.renderTargetFormat = desc.try_value()->format;
+        auto created = create_debug_pipeline(a_builder, std::move(pipeline), std::move(root), "vs_outline",
+                                             "ps_outline");
+        if (!created.has_value())
+        {
+            return Result<void>::failure(*created.try_error());
+        }
+        m_pipeline = created.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief Mask 書込みから Pixel Shader の読取りに必要な遷移を Graph に委譲する
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        auto mask = a_builder.use(m_mask, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead);
+        if (!mask.has_value())
+        {
+            return mask;
+        }
+        return a_builder.use(m_color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+    }
+
+    /// @brief 同じ Frame に有効な選択 Mesh がある時だけ輪郭を重ねる
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        if (!m_graph->frames[a_context.frame_index()].selected)
+        {
+            return Result<void>::success();
+        }
+        auto pipeline = a_context.set_graphics_pipeline(m_pipeline);
+        if (!pipeline.has_value())
+        {
+            return pipeline;
+        }
+        auto target = a_context.set_render_target(m_color);
+        if (!target.has_value())
+        {
+            return target;
+        }
+        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        if (!viewport.has_value())
+        {
+            return viewport;
+        }
+        auto texture = a_context.bind_texture2d(m_mask, 0);
+        if (!texture.has_value())
+        {
+            return texture;
+        }
+        return a_context.draw_instanced(3, 1);
+    }
+
+  private:
+    std::shared_ptr<MeshGraph> m_graph;
+    FrameGraphResourceHandle m_color;
+    FrameGraphResourceHandle m_mask;
+    PipelineStateHandle m_pipeline;
+};
+
+/// @brief Editor が公開したワールド空間の線を Scene View に一括描画する
+class SceneDebugLinesPass final : public FrameGraphPass
+{
+  public:
+    /// @brief Editor の Camera と同じ Frame の線を所有 Snapshot から借用する
+    explicit SceneDebugLinesPass(std::shared_ptr<MeshGraph> a_graph) : m_graph(std::move(a_graph))
+    {
+    }
+    /// @brief GPU Capture に Scene View の補助線を識別できる名前を出す
+    const char *name() const noexcept override { return "SceneDebug.Lines"; }
+    /// @brief Scene View の Mesh と同じ Graphics Queue で記録する
+    QueueType type() const noexcept override { return QueueType::Graphics; }
+
+    /// @brief Scene View の既存 Color / Depth と線描画 PSO を用意する
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        auto color = a_builder.get_texture("FinalColorTexture");
+        if (!color.has_value())
+        {
+            return Result<void>::failure(*color.try_error());
+        }
+        m_color = color.take_value();
+        auto depth = a_builder.get_texture("SceneDepth");
+        if (!depth.has_value())
+        {
+            return Result<void>::failure(*depth.try_error());
+        }
+        m_depth = depth.take_value();
+        auto desc = a_builder.texture_desc(m_color);
+        if (!desc.has_value())
+        {
+            return Result<void>::failure(*desc.try_error());
+        }
+        m_format = desc.try_value()->format;
+
+        RootSignatureDesc root;
+        root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 0, 0, 16},
+                           {RootParameterType::ShaderResource, ShaderVisibility::Vertex, 0}};
+        auto pipeline = scene_debug_depth_pipeline(name(), m_format);
+        pipeline.topology = PrimitiveTopology::Line;
+        pipeline.isAlphaBlendEnabled = true;
+        auto created = create_debug_pipeline(a_builder, std::move(pipeline), std::move(root), "vs_lines", "ps_lines");
+        if (!created.has_value())
+        {
+            return Result<void>::failure(*created.try_error());
+        }
+        m_pipeline = created.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief Scene View の Color と Depth を同じ描画先として宣言する
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        return describe_debug_depth(a_builder, m_color, m_depth);
+    }
+
+    /// @brief GPU 完了済みの枠に線を転送して、一つの Line List を描く
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        const auto *camera = m_graph->camera(0);
+        if (!camera)
+        {
+            return Result<void>::success();
+        }
+        const auto &lines = m_graph->scene->active->views.debugLines;
+        if (lines.empty())
+        {
+            return Result<void>::success();
+        }
+        auto *native = dynamic_cast<dx12::DX12FrameGraphContext *>(&a_context);
+        if (!native || a_context.frame_index() >= m_uploads.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneDebug.lines_context"});
+        }
+        auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
+                                                  float(a_context.width()) / float(a_context.height()),
+                                                  camera->nearClip, camera->farClip);
+        if (!projection.has_value())
+        {
+            return Result<void>::failure(*projection.try_error());
+        }
+        const auto viewProjection = camera->view * *projection.try_value();
+        auto &upload = m_uploads[a_context.frame_index()];
+        if (!upload)
+        {
+            auto created = dx12::DX12GpuResource::create_buffer(
+                *m_graph->scene->resources->device.device(),
+                {k_maxSceneDebugLines * sizeof(SceneDebugLine), GpuMemoryUsage::Upload}, L"CueEngine Scene Debug Lines");
+            if (!created.has_value())
+            {
+                return Result<void>::failure(*created.try_error());
+            }
+            upload = created.take_value();
+        }
+        auto written = upload->write(0, std::as_bytes(std::span{lines}));
+        if (!written.has_value())
+        {
+            return written;
+        }
+        auto bound = bind_debug_depth(a_context, m_pipeline, m_color, m_depth);
+        if (!bound.has_value())
+        {
+            return bound;
+        }
+        return native->record_external_graphics(m_format, [&](ID3D12GraphicsCommandList &a_list)
+        {
+            a_list.SetGraphicsRoot32BitConstants(0, 16, &viewProjection.values[0][0], 0);
+            a_list.SetGraphicsRootShaderResourceView(1, upload->resource()->GetGPUVirtualAddress());
+            a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+            a_list.DrawInstanced(static_cast<UINT>(lines.size() * 2), 1, 0, 0);
+            return Result<void>::success();
+        });
+    }
+
+  private:
+    std::shared_ptr<MeshGraph> m_graph;
+    std::array<std::unique_ptr<dx12::DX12GpuResource>, k_maxFrames> m_uploads;
+    FrameGraphResourceHandle m_color;
+    FrameGraphResourceHandle m_depth;
+    PipelineStateHandle m_pipeline;
+    GpuTextureFormat m_format = GpuTextureFormat::Rgba8Unorm;
 };
 
 class SceneRenderer final : public ISceneRenderer
@@ -1037,6 +1475,18 @@ class SceneRenderer final : public ISceneRenderer
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.publish_frame"});
         try
         {
+            if (a_views.debugLines.size() > k_maxSceneDebugLines ||
+                (a_views.outlinedObject && *a_views.outlinedObject >= a_snapshot.objects.size()))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.debug_size"});
+            }
+            for (const auto &line : a_views.debugLines)
+            {
+                if (!math::is_finite(line.start) || !math::is_finite(line.end) || !math::is_finite(line.color))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.debug_line"});
+                }
+            }
             for (const auto &object : a_snapshot.objects)
             {
                 if (!math::is_finite(object.world))
@@ -1118,6 +1568,20 @@ class SceneRenderer final : public ISceneRenderer
                 {
                     return added;
                 }
+            }
+            if (a_options.enablePrimaryDebug)
+            {
+                added = a_graph.add_pass(std::make_unique<SceneSelectionMaskPass>(graph));
+                if (!added.has_value())
+                {
+                    return added;
+                }
+                added = a_graph.add_pass(std::make_unique<SceneSelectionOutlinePass>(graph));
+                if (!added.has_value())
+                {
+                    return added;
+                }
+                return a_graph.add_pass(std::make_unique<SceneDebugLinesPass>(graph));
             }
             return Result<void>::success();
         }

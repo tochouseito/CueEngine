@@ -13,6 +13,8 @@
 
 #include <Assets/TextureData.h>
 #include <FrameGraph/FrameGraph.h>
+#include <Math/Vector3.h>
+#include <Math/Vector4.h>
 #include <RenderData/RenderScene.h>
 
 namespace cue
@@ -26,12 +28,26 @@ inline constexpr std::string_view k_textureBudgetError = "SceneRenderer.texture_
 /// @brief Scene Renderer の二番目の描画結果を読む Pass と共有する資源名
 inline constexpr char k_secondaryViewColor[] = "SecondaryViewColor";
 
+/// @brief 主 View に重ねるワールド空間の線分。色は表示用 RGBA
+struct SceneDebugLine final
+{
+    math::float3 start;
+    math::float3 end;
+    math::float4 color;
+};
+
+inline constexpr std::size_t k_maxSceneDebugLines = 4096;
+
 /// @brief 同じ Snapshot から必要な描画だけを作る。補助 Camera を指定しなければ本来の Camera を使う
 struct SceneRenderViews final
 {
     bool isPrimaryVisible = true;
     bool isSecondaryVisible = false;
     std::optional<RenderCameraData> primaryCamera;
+    std::vector<SceneDebugLine> debugLines;
+    bool isWireframe = false;
+    // 同じ Frame の SceneRenderSnapshot::objects の位置
+    std::optional<std::size_t> outlinedObject;
 };
 
 /// @brief Main Graph の既定 Clear を使う構成と、ビュー内で Clear する構成を指定する
@@ -39,6 +55,7 @@ struct SceneRenderPassOptions final
 {
     bool hasSecondaryView = false;
     bool shouldClearPrimaryColor = false;
+    bool enablePrimaryDebug = false;
 };
 
 /// @brief Project の永続 Mesh ID と、その ID に登録する不変の CPU Geometry

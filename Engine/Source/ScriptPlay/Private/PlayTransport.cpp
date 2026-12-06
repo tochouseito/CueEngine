@@ -28,7 +28,7 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 4;
+constexpr std::uint32_t k_version = 5;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -544,6 +544,12 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
     if (a_snapshot.render.objects.size() > Scene::k_maxObjects || a_snapshot.transforms.size() > Scene::k_maxObjects ||
         (!a_snapshot.render.objects.empty() && !a_snapshot.render.camera))
         return false;
+    const auto &renderIds = a_snapshot.render.objectIds;
+    if ((!renderIds.empty() && renderIds.size() != a_snapshot.render.objects.size()) ||
+        !std::ranges::all_of(renderIds, [](const std::string &a_id) { return is_valid_uuid_text(a_id); }))
+    {
+        return false;
+    }
     if (const auto &camera = a_snapshot.render.camera)
     {
         if (!is_valid_affine(camera->view) ||
@@ -589,6 +595,15 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         if (!material.empty())
             object.materialId.emplace(std::move(material));
         snapshot.render.objects.push_back(std::move(object));
+    }
+    const auto objectIds = a_reader.u32();
+    if (objectIds != 0 && objectIds != objects)
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < objectIds && a_reader.valid; ++index)
+    {
+        snapshot.render.objectIds.push_back(a_reader.text(36));
     }
     const auto transforms = a_reader.u32();
     if (transforms > Scene::k_maxObjects)
@@ -1526,6 +1541,11 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.matrix(object.world);
             payload.text(object.meshId);
             payload.text(object.materialId ? std::string_view(*object.materialId) : std::string_view{});
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.objectIds.size()));
+        for (const auto &objectId : a_snapshot.render.objectIds)
+        {
+            payload.text(objectId);
         }
         payload.u32(static_cast<std::uint32_t>(a_snapshot.transforms.size()));
         for (const auto &object : a_snapshot.transforms)

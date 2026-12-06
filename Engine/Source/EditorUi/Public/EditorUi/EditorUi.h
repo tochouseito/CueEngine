@@ -77,6 +77,7 @@ enum class EditorActionKind
     ImportModel,
     AddAssetModel,
     AddComponent,
+    RemoveComponent,
 };
 
 /// @brief UI の借用が終わった後に適用できる所有値の操作要求
@@ -141,6 +142,24 @@ struct EditorScriptContext final
     bool canCreate = false;
 };
 
+/// @brief Scene View の画像と同じ Camera 行列。Main Thread の UI 構築中だけ読む
+struct EditorSceneViewCamera final
+{
+    math::float4x4 view;
+    math::float4x4 projection;
+};
+
+/// @brief 選択中 Object の表示・編集用の値。文字列は draw の間だけ Host から借用する
+struct EditorSceneViewSelection final
+{
+    std::string_view objectId;
+    std::string_view name;
+    math::float4x4 world;
+    math::float4x4 parentWorld;
+    math::floatTransform local;
+    math::floatQuaternion worldRotation;
+};
+
 /// @brief Host が UI の構築中だけ渡す表示値。Texture ID は Native Descriptor ではなく論理参照
 struct EditorUiContext final
 {
@@ -157,6 +176,9 @@ struct EditorUiContext final
     // Editor の表示 Camera だけを切り替え、保存 Scene / 実行 World の Camera は変更しない
     std::optional<math::floatTransform> sceneViewCamera;
     math::floatTransform sceneCameraTransform{{0, 0, 3}};
+    std::optional<EditorSceneViewCamera> sceneViewDebugCamera;
+    std::optional<EditorSceneViewSelection> sceneViewSelection;
+    std::span<const math::float3> sceneViewCameraMarkers;
     // true の間は背景操作を抑止し、未保存確認の選択を一度だけ返す
     bool isUnsavedConfirmationRequested = false;
     // Metadata は別 Process から受け取った所有値を draw 中だけ借用する
@@ -194,6 +216,8 @@ struct EditorViewVisibility final
 {
     bool isSceneVisible = false;
     bool isGameVisible = false;
+    bool showSceneGizmos = true;
+    bool isSceneWireframe = false;
 };
 
 /// @brief ImGui の Panel と入力中の表示値を所有する。Scene や Preview World は変更しない

@@ -122,6 +122,22 @@ bool verify_instances(const Prefab &a_prefab)
     return world.shutdown().has_value();
 }
 
+/// @brief Transform を省略した旧 Prefab の子にも単位姿勢を補う
+bool verify_default_transform()
+{
+    constexpr std::string_view childTransform = "transform.position=2,0,0\ntransform.rotation=0,0,0,1\n"
+                                                "transform.scale=1,1,1\n";
+    std::string text(k_definition);
+    const auto start = text.find(childTransform);
+    CHECK(start != std::string::npos);
+    text.erase(start, childTransform.size());
+    const auto prefab = Prefab::parse(text);
+    CHECK(prefab.has_value());
+    const auto &child = prefab.try_value()->objects().descriptor().objects.front();
+    CHECK(child.objectId == k_child && child.transform && child.transform->position == math::float3{});
+    return true;
+}
+
 /// @brief 親参照の循環、欠損と Asset Index の不整合を World を作る前に拒否する
 bool verify_invalid_definitions()
 {
@@ -248,6 +264,6 @@ int main()
 {
 #endif
     const auto prefab = Prefab::parse(k_definition);
-    return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_invalid_definitions() &&
-           verify_rollback(*prefab.try_value()) ? 0 : 1;
+    return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_default_transform() &&
+           verify_invalid_definitions() && verify_rollback(*prefab.try_value()) ? 0 : 1;
 }

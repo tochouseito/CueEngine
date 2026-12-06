@@ -325,7 +325,11 @@ int main()
     CUE_SCRIPT_UI_CHECK(test_script_creation(*ui, app->document(), display) == 0);
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_SCRIPT_UI_CHECK(inspector && inspector->Active);
-    const auto authoringSeed = ImHashStr("0", 0, ImHashStr("AuthoringScripts", 0, inspector->ID));
+    const auto scriptsTabId = ImHashStr("###InspectorScripts", 0, inspector->GetID("##InspectorComponents"));
+    ImGui::ActivateItemByID(scriptsTabId);
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto authoringSeed = ImHashStr("0", 0, ImHashStr("AuthoringScripts", 0, scriptsTabId));
     const auto scriptSeed = ImHashStr(script.instanceId.c_str(), 0, authoringSeed);
     ImGui::ActivateItemByID(ImHashStr("##Enabled", 0, scriptSeed));
     auto enabled = frame(*ui, app->document(), display);
@@ -337,6 +341,12 @@ int main()
     CUE_SCRIPT_UI_CHECK(!enabledAction.isEnabled);
     auto unchanged = app->document().scene().serialize();
     CUE_SCRIPT_UI_CHECK(unchanged.has_value() && *unchanged.try_value() == *original.try_value());
+    ImGui::ActivateItemByID(ImHashStr("Remove", 0, scriptSeed));
+    const auto removed = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(removed.has_value() && removed.try_value()->size() == 1);
+    const auto &removeAction = removed.try_value()->front();
+    CUE_SCRIPT_UI_CHECK(removeAction.kind == cue::EditorActionKind::RemoveScript &&
+                        removeAction.objectId == object.objectId && removeAction.scriptInstanceId == script.instanceId);
 
     // Source 表示は所有する型 ID だけを要求し、Scene 正本や未知型の保存値を変更しない
     display.script.canEditSource = true;
@@ -368,7 +378,7 @@ int main()
     display.playScene = &playScene;
     CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
     // Play 中は Script の構造操作を拒否するが、登録済み Property は通信要求へ変換する
-    const auto playSeed = ImHashStr("123", 0, ImHashStr("PlayScripts", 0, inspector->ID));
+    const auto playSeed = ImHashStr("123", 0, ImHashStr("PlayScripts", 0, scriptsTabId));
     const auto playScriptSeed = ImHashStr(script.instanceId.c_str(), 0, playSeed);
     ImGui::ActivateItemByID(ImHashStr("##Enabled", 0, playScriptSeed));
     auto blocked = frame(*ui, app->document(), display);

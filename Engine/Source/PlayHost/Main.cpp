@@ -162,7 +162,7 @@ int fail(cue::PlayServer &a_server, const cue::Error &a_error)
 /// @brief 更新確定後の描画値と既知 Object の姿勢を複写し、Game / World の参照を Process 外へ渡さない
 cue::Result<cue::PlayViewSnapshot> capture_view(cue::GameSession &a_session, const cue::Scene &a_scene)
 {
-    auto render = a_session.snapshot();
+    auto render = a_session.snapshot(true);
     if (!render.has_value())
         return cue::Result<cue::PlayViewSnapshot>::failure(*render.try_error());
     cue::PlayViewSnapshot view;

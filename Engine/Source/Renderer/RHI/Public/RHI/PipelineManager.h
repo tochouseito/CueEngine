@@ -182,6 +182,9 @@ struct GraphicsPipelineStateDesc final
     bool isDepthEnabled = false;
     GpuTextureFormat depthFormat = GpuTextureFormat::D32Float;
     bool isFrontCounterClockwise = false;
+    // Depth Test を有効にしたまま既存 Depth への書き込みを止める
+    bool isDepthWriteEnabled = true;
+    bool isDepthEqualAccepted = false;
 };
 
 /// @brief Compute Pipeline の依存 Handle と設定

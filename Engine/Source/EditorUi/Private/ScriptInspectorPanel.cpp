@@ -94,9 +94,6 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
                 break;
             }
     }
-    ImGui::Separator();
-    ImGui::TextUnformatted(a_context.isPlaying ? a_context.text("Scripts (Play instance)", "スクリプト（再生中）")
-                                               : a_context.text("Scripts", "スクリプト"));
     if (a_context.isPlaying)
         ImGui::TextWrapped(a_context.text("Changes affect this Play session only. Values update after confirmation.",
                                           "変更はこの再生中だけ有効です。適用が確認されると値が更新されます。"));
@@ -106,7 +103,30 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
         const auto found = std::find_if(a_context.scriptTypes.begin(), a_context.scriptTypes.end(),
                                         [&](const auto &a_type) { return a_type.typeId == script.typeId; });
         const auto *type = found == a_context.scriptTypes.end() ? nullptr : &*found;
-        ImGui::TextUnformatted(type ? type->displayName.c_str() : script.typeId.c_str());
+        const char *name = type ? type->displayName.c_str() : script.typeId.c_str();
+        const char *remove = a_context.text("Remove", "削除###Remove");
+        const auto &style = ImGui::GetStyle();
+        if (ImGui::CalcTextSize(name).x + ImGui::CalcTextSize(remove, nullptr, true).x +
+                2 * style.FramePadding.x + style.ItemSpacing.x > ImGui::GetContentRegionAvail().x)
+        {
+            draw_inspector_field_label(name);
+        }
+        else
+        {
+            ImGui::TextUnformatted(name);
+            ImGui::SameLine();
+        }
+        {
+            EditorDisabledScope disabled(a_context.isPlaying || a_context.isPlayBusy);
+            if (ImGui::SmallButton(remove))
+            {
+                EditorAction action;
+                action.kind = EditorActionKind::RemoveScript;
+                action.objectId = object->objectId;
+                action.scriptInstanceId = script.instanceId;
+                a_actions.push_back(std::move(action));
+            }
+        }
         {
             EditorDisabledScope disabled(!a_context.script.canEditSource);
             if (ImGui::SmallButton(a_context.text("Edit Source", "ソースを開く###Edit Source")))
@@ -130,15 +150,6 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
                 action.objectId = object->objectId;
                 action.scriptInstanceId = script.instanceId;
                 action.isEnabled = isLabelClicked ? !script.isEnabled : isEnabled;
-                a_actions.push_back(std::move(action));
-            }
-            ImGui::SameLine();
-            if (ImGui::SmallButton(a_context.text("Remove", "削除###Remove")))
-            {
-                EditorAction action;
-                action.kind = EditorActionKind::RemoveScript;
-                action.objectId = object->objectId;
-                action.scriptInstanceId = script.instanceId;
                 a_actions.push_back(std::move(action));
             }
         }

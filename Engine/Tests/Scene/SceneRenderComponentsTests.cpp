@@ -24,7 +24,7 @@ namespace
         }                                                                                                              \
     } while (false)
 
-/// @brief Camera / Mesh の Schema を復元し、未知・部分設定・Transform 欠落を拒否する
+/// @brief Camera / Mesh の Schema を復元し、Transform が省略された Object に単位姿勢を補う
 bool verify_components()
 {
     const std::string text =
@@ -58,20 +58,24 @@ bool verify_components()
     }
     auto noTransform = scene.try_value()->descriptor();
     noTransform.objects[0].transform.reset();
-    CHECK(!cue::Scene::create(std::move(noTransform)).has_value());
+    auto completed = cue::Scene::create(std::move(noTransform));
+    CHECK(completed.has_value() && completed.try_value()->descriptor().objects[0].transform);
     auto duplicate = text + "camera.near=1\n";
     CHECK(!cue::Scene::parse(duplicate).has_value());
 
     auto created = cue::World::create();
     CHECK(created.has_value());
     auto world = created.take_value();
-    auto instance = cue::instantiate_scene(*scene.try_value(), *world);
+    auto instance = cue::instantiate_scene(*completed.try_value(), *world);
     CHECK(instance.has_value() && world->initialize().has_value());
     auto entity = world->find_by_id(*instance.try_value(), cue::tests::k_cubeId);
     CHECK(entity.has_value());
     auto camera = world->get_component<cue::CameraComponent>(*entity.try_value());
     auto mesh = world->get_component<cue::MeshRendererComponent>(*entity.try_value());
+    auto transform = world->get_component<cue::TransformComponent>(*entity.try_value());
     CHECK(camera.has_value() && mesh.has_value());
+    CHECK(transform.has_value() && (*transform.try_value())->local().position == cue::math::float3{} &&
+          (*transform.try_value())->local().scale == (cue::math::float3{1, 1, 1}));
     CHECK((*camera.try_value())->projection().nearClip == object.camera->nearClip &&
           (*mesh.try_value())->mesh_id() == cue::k_cubeMeshId);
     CHECK(world->shutdown().has_value());

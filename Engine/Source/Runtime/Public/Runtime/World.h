@@ -157,6 +157,8 @@ class World final
     [[nodiscard]] Result<EntityHandle> find_by_id(SceneInstanceHandle a_instance, std::string_view a_objectId) const;
     /// @brief Instance 内の名前を完全一致で検索する。欠損・複数一致は失敗とする
     [[nodiscard]] Result<EntityHandle> find_by_name(SceneInstanceHandle a_instance, std::string_view a_name) const;
+    /// @brief 生存 Entity の Instance 内 ID を借用する。Owner Thread 専用で、次の構造変更まで有効
+    [[nodiscard]] Result<std::string_view> object_id(EntityHandle a_entity) const;
     /// @brief Instance の生存 Entity の Handle を所有配列へ複写する。配列は後の生存を保証しない
     [[nodiscard]] Result<std::vector<EntityHandle>> entities(SceneInstanceHandle a_instance) const;
     /// @brief 非 Active を含む全生存 Entity を所有配列へ複写する。System の寿命追跡に使う
