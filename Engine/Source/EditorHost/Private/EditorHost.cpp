@@ -1451,8 +1451,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     if (!built.has_value())
         return built;
     // Panel の借用と ImGui Lock が解放されてから、編集正本と Preview を確定する
-    std::optional<math::float2> scenePickNdc;
-    auto applied = apply_editor_actions(scenePickNdc);
+    std::optional<ScenePickRequest> scenePick;
+    auto applied = apply_editor_actions(scenePick);
     if (!applied.has_value())
         return applied;
     if (m_sceneRenderer)
@@ -1481,7 +1481,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         {
             // Project 選択後だけ World を同期する。未選択 Frame は Camera / Mesh のない所有値を渡す
             const bool includeObjectIds = viewVisibility.isSceneVisible &&
-                                          (viewVisibility.showSceneGizmos || scenePickNdc.has_value());
+                                          (viewVisibility.showSceneGizmos || scenePick.has_value());
             auto snapshot = m_editing->application->preview_snapshot(includeObjectIds);
             if (!snapshot.has_value())
                 return Result<void>::failure(*snapshot.try_error());
@@ -1550,12 +1550,12 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         {
             views.isWireframe = viewVisibility.isSceneWireframe;
             auto &app = *m_editing->application;
-            if (scenePickNdc && sceneViewCamera && hasFrameScene && !m_editing->pendingChange && !m_pendingProject &&
+            if (scenePick && sceneViewCamera && hasFrameScene && !m_editing->pendingChange && !m_pendingProject &&
                 !app.document().is_transform_editing())
             {
-                // 欠落 Mesh を除いた描画入力を使い、ImGui の Lock 外で全 Panel 共通の選択へ反映する
-                const auto selected = pick_scene_view_object(frameScene, *sceneViewCamera, *scenePickNdc,
-                                                              m_editing->meshBounds);
+                // 画面に重なった Camera ガイドより描画 Mesh を優先し、ImGui の Lock 外で選択を共有する
+                const auto selected = pick_scene_view_object(frameScene, *sceneViewCamera, scenePick->ndc,
+                                                              m_editing->meshBounds, scenePick->cameraFallbackId);
                 if (selected)
                 {
                     const auto selection = app.select_object(*selected);
@@ -2334,13 +2334,13 @@ void EditorHost::poll_play()
 }
 
 /// @brief UI の所有値要求を Main 上で順に処理し、回復可能な操作失敗は通知に留める
-Result<void> EditorHost::apply_editor_actions(std::optional<math::float2> &a_scenePickNdc)
+Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a_scenePick)
 {
     if (!m_editing)
         return Result<void>::success();
     auto &editing = *m_editing;
     auto *app = editing.application.get();
-    for (const auto &action : editing.actions)
+    for (auto &action : editing.actions)
     {
         const bool isRemovalResponse = action.kind == EditorActionKind::ConfirmScriptRemoval ||
                                        action.kind == EditorActionKind::CancelScriptRemoval;
@@ -2739,8 +2739,8 @@ Result<void> EditorHost::apply_editor_actions(std::optional<math::float2> &a_sce
             case EditorActionKind::SelectObject:
                 return app->select_object(action.objectId);
             case EditorActionKind::PickSceneObject:
-                // 画面座標だけを受け取り、描画対象を確定した後で Mesh と照合する
-                a_scenePickNdc = action.scenePickNdc;
+                // Camera ID も受け取り、描画 Mesh に当たらないクリックだけに使う
+                a_scenePick.emplace(ScenePickRequest{action.scenePickNdc, std::move(action.objectId)});
                 return Result<void>::success();
             case EditorActionKind::BeginTransformEdit:
                 return app->begin_transform_edit(action.objectId);

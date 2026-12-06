@@ -129,13 +129,28 @@ bool verify_scene_picking()
                      {*singular.try_value(), std::string(k_cubeMeshId)}};
     frame.objectIds = {"far", "near", "behind", "singular"};
     CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "near");
+    CHECK(pick_scene_view_object(frame, *camera, {}, {}, "camera") == "near");
     std::ranges::reverse(frame.objects);
     std::ranges::reverse(frame.objectIds);
     CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "near");
     CHECK(pick_scene_view_object(frame, *camera, {0.95f, 0.95f}, {}) == "");
+    CHECK(pick_scene_view_object(frame, *camera, {0.95f, 0.95f}, {}, "camera") == "camera");
     CHECK(!pick_scene_view_object(frame, *camera, {1.01f, 0}, {}));
     frame.objectIds.pop_back();
     CHECK(!pick_scene_view_object(frame, *camera, {}, {}));
+    return true;
+}
+
+/// @brief 離れた位置に移動した Scene Camera でも正面の Mesh を選べることを確認する
+bool verify_translated_camera_picking()
+{
+    const auto camera = scene_view_debug_camera({{20, 33, 125}}, 16.0f / 9.0f);
+    const auto cube = math::floatTransform{{20, 33, 122}}.to_matrix();
+    CHECK(camera && cube.has_value());
+    SceneRenderSnapshot frame;
+    frame.objects.push_back({*cube.try_value(), std::string(k_cubeMeshId)});
+    frame.objectIds.push_back("cube");
+    CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "cube");
     return true;
 }
 
@@ -169,6 +184,6 @@ bool verify_scene_triangle_picking()
 int main()
 {
     return verify_selected_mesh() && verify_camera_aspect() && verify_camera_frustum() && verify_scene_picking() &&
-                   verify_scene_triangle_picking()
+                   verify_translated_camera_picking() && verify_scene_triangle_picking()
         ? 0 : 1;
 }

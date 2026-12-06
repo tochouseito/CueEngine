@@ -81,10 +81,11 @@ struct EditorUiState
     math::float3 gizmoStartScale;
     bool shouldReleaseGizmo = false;
     std::array<bool, 3> sceneToolbarMouseCapture{};
-    /// @brief 画像への押下を保持し、解放時に同じ Camera アイコンかメッシュを選ぶ
+    /// @brief 描画画像を押した位置と Camera 候補を解放まで保持する
     struct ScenePickInput
     {
         ImGuiID activeId = 0;
+        math::float2 ndc;
         std::string cameraObjectId;
     } scenePick;
     bool wasGameViewPlaying = false;

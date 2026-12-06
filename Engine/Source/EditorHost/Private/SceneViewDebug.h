@@ -58,10 +58,10 @@ struct SceneViewMeshBounds final
 [[nodiscard]] std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTransform &a_pose,
                                                                         float a_aspect);
 
-/// @brief クリック位置の手前に見える Mesh の ID を返す。空の ID は背景、nullopt は無効な描画入力
+/// @brief 手前に見える Mesh を選び、Mesh に当たらない場合は Camera 候補を使う。nullopt は無効な描画入力
 [[nodiscard]] std::optional<std::string_view> pick_scene_view_object(
     const SceneRenderSnapshot &a_frame, const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
-    std::span<const SceneViewMeshBounds> a_bounds);
+    std::span<const SceneViewMeshBounds> a_bounds, std::string_view a_cameraFallbackId = {});
 
 /// @brief 床、Scene の Camera 視錐台、選択 Object のガイドを同じ Frame へ加える
 [[nodiscard]] Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRenderSnapshot &a_frame,

@@ -155,6 +155,38 @@ struct PickRay final
     return result;
 }
 
+/// @brief 透視投影と View の基底を個別に逆変換し、Near から Far までの World Ray を作る
+[[nodiscard]] std::optional<PickRay> make_pick_ray(const EditorSceneViewCamera &a_camera, math::float2 a_ndc)
+{
+    // ViewProjection をまとめて逆行列にすると、Camera の移動量に応じて残差が増えやすい
+    const auto inverseProjection = math::inverse(to_double(a_camera.projection));
+    auto viewBasis = to_double(a_camera.view);
+    const auto translation = viewBasis.values[3];
+    viewBasis.values[3] = {0, 0, 0, 1};
+    const auto inverseViewBasis = math::inverse(viewBasis);
+    if (!inverseProjection.has_value() || !inverseViewBasis.has_value())
+    {
+        return std::nullopt;
+    }
+    // D3D の Clip Depth [0, 1] を Camera 空間へ戻し、最後に View の平行移動を取り消す
+    const auto nearPoint = math::transform_point(math::double3{a_ndc.x, a_ndc.y, 0}, *inverseProjection.try_value());
+    const auto farPoint = math::transform_point(math::double3{a_ndc.x, a_ndc.y, 1}, *inverseProjection.try_value());
+    if (!nearPoint.has_value() || !farPoint.has_value())
+    {
+        return std::nullopt;
+    }
+    const auto origin = math::transform_direction(
+        *nearPoint.try_value() - math::double3{translation[0], translation[1], translation[2]},
+        *inverseViewBasis.try_value());
+    const auto direction = math::transform_direction(*farPoint.try_value() - *nearPoint.try_value(),
+                                                     *inverseViewBasis.try_value());
+    if (!origin.has_value() || !direction.has_value())
+    {
+        return std::nullopt;
+    }
+    return PickRay{*origin.try_value(), *direction.try_value()};
+}
+
 /// @brief Local Bounds と交差する距離の範囲を軸ごとに狭め、手前に当たらない Mesh を除く
 [[nodiscard]] bool intersects_bounds(const PickRay &a_ray, math::float3 a_minimum, math::float3 a_maximum,
                                      double a_limit) noexcept
@@ -361,27 +393,20 @@ std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTr
 
 std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot &a_frame,
                                                        const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
-                                                       std::span<const SceneViewMeshBounds> a_bounds)
+                                                       std::span<const SceneViewMeshBounds> a_bounds,
+                                                       std::string_view a_cameraFallbackId)
 {
     if (a_frame.objects.size() != a_frame.objectIds.size() || !math::is_finite(a_ndc) ||
         std::abs(a_ndc.x) > 1 || std::abs(a_ndc.y) > 1)
     {
         return std::nullopt;
     }
-    // D3D の Depth 範囲で画像上の位置を逆投影し、描画できる距離の範囲だけを探す
-    const auto inverseCamera = math::inverse(to_double(a_camera.view) * to_double(a_camera.projection));
-    if (!inverseCamera.has_value())
+    const auto worldRay = make_pick_ray(a_camera, a_ndc);
+    if (!worldRay)
     {
         return std::nullopt;
     }
-    const auto nearPoint = math::transform_point(math::double3{a_ndc.x, a_ndc.y, 0}, *inverseCamera.try_value());
-    const auto farPoint = math::transform_point(math::double3{a_ndc.x, a_ndc.y, 1}, *inverseCamera.try_value());
-    if (!nearPoint.has_value() || !farPoint.has_value())
-    {
-        return std::nullopt;
-    }
-    const PickRay worldRay{*nearPoint.try_value(), *farPoint.try_value() - *nearPoint.try_value()};
-    std::string_view selected;
+    std::string_view selected = a_cameraFallbackId;
     double closest = std::numeric_limits<double>::infinity();
     for (std::size_t index = 0; index < a_frame.objects.size(); ++index)
     {
@@ -420,8 +445,8 @@ std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot
             continue;
         }
         const auto origin = math::transform_point(
-            worldRay.origin - math::double3{translation[0], translation[1], translation[2]}, *inverseBasis.try_value());
-        const auto direction = math::transform_direction(worldRay.direction, *inverseBasis.try_value());
+            worldRay->origin - math::double3{translation[0], translation[1], translation[2]}, *inverseBasis.try_value());
+        const auto direction = math::transform_direction(worldRay->direction, *inverseBasis.try_value());
         if (!origin.has_value() || !direction.has_value())
         {
             continue;

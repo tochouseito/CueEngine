@@ -239,8 +239,15 @@ class EditorHost final
     /// @brief 採用 Frame の MainThread 段階で UI を構築し、Update 前に描画 Data を確定する
     [[nodiscard]] Result<void> build_ui(std::uint64_t a_frameIndex, std::stop_token a_stopToken);
 
+    /// @brief 描画対象の確定後に処理する Scene View の選択入力
+    struct ScenePickRequest final
+    {
+        math::float2 ndc;
+        std::string cameraFallbackId;
+    };
+
     /// @brief UI の借用を終えた後、所有値の編集要求を順に確定する
-    [[nodiscard]] Result<void> apply_editor_actions(std::optional<math::float2> &a_scenePickNdc);
+    [[nodiscard]] Result<void> apply_editor_actions(std::optional<ScenePickRequest> &a_scenePick);
     /// @brief Project の二つの公開 Root から Asset Browser 用 Snapshot を更新する
     [[nodiscard]] Result<void> refresh_editor_assets();
     /// @brief 確認済み Script を Project から削除し、選択構成の DLL を再構築する

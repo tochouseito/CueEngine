@@ -87,6 +87,7 @@ enum class EditorActionKind
 struct EditorAction final
 {
     EditorActionKind kind = EditorActionKind::SelectObject;
+    // PickSceneObject では画像上の Camera 候補を表す。候補がない場合は空
     std::string objectId;
     math::floatTransform transform;
     std::string scriptTypeId;
@@ -105,7 +106,7 @@ struct EditorAction final
     // 空は Scene のルートへ移動する
     std::string parentObjectId;
     EditorComponentKind component{};
-    // 左下 (-1, -1)・右上 (1, 1) を基準とする Scene View の画像内座標
+    // 左下 (-1, -1)・右上 (1, 1) を基準とする Scene View 画像の押下位置
     math::float2 scenePickNdc;
 };
 

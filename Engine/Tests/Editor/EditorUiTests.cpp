@@ -473,6 +473,11 @@ int test_scene_gizmos()
     cue::EditorUiContext display;
     display.sceneTextureId = 0xCE031;
     display.gameTextureId = 0xCE032;
+    auto content = cue::Path::create("/Content");
+    CUE_EDITOR_UI_CHECK(content.has_value());
+    const cue::EditorAssetFolder folders[] = {{content.take_value(), "Content"}};
+    display.hasAssetBrowser = true;
+    display.assetFolders = folders;
     const auto view = cue::math::view_from_transform(display.sceneCameraTransform);
     const auto projection = cue::math::perspective_rh_zo(cue::math::degrees_to_radians(60.0f),
                                                           display.displayWidth / display.displayHeight, 0.1f, 1000.0f);
@@ -554,6 +559,19 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(position.x > 0.0f && cue::math::nearly_equal(position.y, 0.0f));
     CUE_EDITOR_UI_CHECK(app->undo().has_value() &&
                         app->document().scene().descriptor().objects.back().transform->position == cue::math::float3{});
+    display.sceneViewSelection = cue::EditorSceneViewSelection{objectId};
+
+    // 軸の外で押し、Drag 閾値内でハンドルに近づいても、押し始めた位置の選択を返す
+    io.AddMousePosEvent(point.x, point.y + 14.0f);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    const auto pressNearAxis = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(pressNearAxis.has_value() && pressNearAxis.try_value()->empty());
+    io.AddMousePosEvent(point.x, point.y + 10.0f);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    const auto releaseOverAxis = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(releaseOverAxis.has_value() && releaseOverAxis.try_value()->size() == 1 &&
+                        releaseOverAxis.try_value()->front().kind == cue::EditorActionKind::PickSceneObject);
 
     ImGui::ActivateItemByID(toolbar->GetID("###SceneWireframe"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ui->view_visibility().isSceneWireframe);
@@ -583,14 +601,23 @@ int test_scene_gizmos()
                            meshImage.Min.y + meshImage.GetHeight() * 0.25f};
     io.AddMousePosEvent(meshPoint.x, meshPoint.y);
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+
+    // Scene View より後に描く検索欄へ入力フォーカスがあっても最初のクリックが届く
+    auto *assetWindow = ImGui::FindWindowByName("Assets###EditorAssets");
+    CUE_EDITOR_UI_CHECK(assetWindow != nullptr);
+    const auto searchId = assetWindow->GetID("##AssetSearch");
+    ImGui::ActivateItemByID(searchId);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ImGui::GetActiveID() == searchId);
+    io.AddInputCharactersUTF8("still here");
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ImGui::GetActiveID() == searchId);
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
     const auto pressed = frame(*ui, app->document(), display);
-    CUE_EDITOR_UI_CHECK(pressed.has_value() && pressed.try_value()->empty());
+    CUE_EDITOR_UI_CHECK(pressed.has_value() && pressed.try_value()->empty() && ImGui::GetActiveID() != searchId);
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     const auto picked = frame(*ui, app->document(), display);
     CUE_EDITOR_UI_CHECK(picked.has_value() && picked.try_value()->size() == 1);
     const auto &pick = picked.try_value()->front();
-    CUE_EDITOR_UI_CHECK(pick.kind == cue::EditorActionKind::PickSceneObject &&
+    CUE_EDITOR_UI_CHECK(pick.kind == cue::EditorActionKind::PickSceneObject && pick.objectId.empty() &&
                         cue::math::nearly_equal(pick.scenePickNdc.x, -0.5f, 0.02f) &&
                         cue::math::nearly_equal(pick.scenePickNdc.y, 0.5f, 0.02f));
 
@@ -620,7 +647,7 @@ int test_scene_gizmos()
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     const auto cameraPicked = frame(*ui, app->document(), display);
     CUE_EDITOR_UI_CHECK(cameraPicked.has_value() && cameraPicked.try_value()->size() == 1 &&
-                        cameraPicked.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
+                        cameraPicked.try_value()->front().kind == cue::EditorActionKind::PickSceneObject &&
                         cameraPicked.try_value()->front().objectId == camera.objectId);
 
     // 視錐台の線は選べるが、線から離れた内部はメッシュの選択に使える
@@ -631,11 +658,16 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const float edgePressY = io.MousePos.y;
+    // Camera の Hit からだけ外れる程度のずれでも、Camera 候補と座標は押下時の値を使う
+    io.AddMousePosEvent(iconPoint.x, edgeY + 5.0f);
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     const auto edgePicked = frame(*ui, app->document(), display);
     CUE_EDITOR_UI_CHECK(edgePicked.has_value() && edgePicked.try_value()->size() == 1 &&
-                        edgePicked.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
-                        edgePicked.try_value()->front().objectId == camera.objectId);
+                        edgePicked.try_value()->front().kind == cue::EditorActionKind::PickSceneObject &&
+                        edgePicked.try_value()->front().objectId == camera.objectId &&
+                        cue::math::nearly_equal(edgePicked.try_value()->front().scenePickNdc.y,
+                                                1.0f - 2.0f * (edgePressY - cameraImage.Min.y) / cameraImage.GetHeight()));
     io.AddMousePosEvent(iconPoint.x, iconPoint.y + cameraImage.GetHeight() * 0.09f);
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
@@ -643,7 +675,8 @@ int test_scene_gizmos()
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     const auto insideFrustum = frame(*ui, app->document(), display);
     CUE_EDITOR_UI_CHECK(insideFrustum.has_value() && insideFrustum.try_value()->size() == 1 &&
-                        insideFrustum.try_value()->front().kind == cue::EditorActionKind::PickSceneObject);
+                        insideFrustum.try_value()->front().kind == cue::EditorActionKind::PickSceneObject &&
+                        insideFrustum.try_value()->front().objectId.empty());
 
     // Camera を 180 度ロールすると上方向マーカーも反対側へ移り、三角形の内側から選べる
     const auto pickUpMarker = [&](float a_worldY)
@@ -660,7 +693,8 @@ int test_scene_gizmos()
         io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
         const auto released = frame(*ui, app->document(), display);
         return pressed.has_value() && pressed.try_value()->empty() && released.has_value() &&
-               released.try_value()->size() == 1 && released.try_value()->front().kind == cue::EditorActionKind::SelectObject &&
+               released.try_value()->size() == 1 &&
+               released.try_value()->front().kind == cue::EditorActionKind::PickSceneObject &&
                released.try_value()->front().objectId == camera.objectId;
     };
     CUE_EDITOR_UI_CHECK(pickUpMarker(1.0f));
