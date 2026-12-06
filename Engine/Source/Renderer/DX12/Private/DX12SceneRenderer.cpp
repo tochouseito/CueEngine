@@ -1300,6 +1300,7 @@ class SceneDebugLinesPass final : public FrameGraphPass
         auto pipeline = scene_debug_depth_pipeline(name(), m_format);
         pipeline.topology = PrimitiveTopology::Line;
         pipeline.isAlphaBlendEnabled = true;
+        pipeline.isLineAntialiasingEnabled = true;
         auto created = create_debug_pipeline(a_builder, std::move(pipeline), std::move(root), "vs_lines", "ps_lines");
         if (!created.has_value())
         {

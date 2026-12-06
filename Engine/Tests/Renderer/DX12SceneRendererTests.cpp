@@ -822,13 +822,14 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     const auto solidDepth = capture.center_depth();
     cue::SceneRenderViews debugViews{true, true, sideView};
     debugViews.outlinedObject = 0;
-    debugViews.debugLines = {{{0.0f, -1.0f, -1.0f}, {0.0f, -1.0f, 1.0f}, {0.05f, 1.0f, 0.1f, 1.0f}},
+    debugViews.debugLines = {{{0.0f, -1.0f, -1.0f}, {0.0f, -0.75f, 1.0f}, {0.05f, 1.0f, 0.1f, 1.0f}},
                              {{-1.0f, 0.0f, -0.15f}, {-1.0f, 0.0f, 0.15f}, {1.0f, 0.0f, 1.0f, 1.0f}}};
     CHECK(renderer->publish_frame(25, base, debugViews).has_value() && record(25));
+    // 斜線の縁では、背景色と完全に覆われた緑の間になる。他の描画色は緑が優勢にならない
     const auto linePixels = capture.count_pixels([](unsigned char a_r, unsigned char a_g, unsigned char a_b)
-    { return a_r < 20 && a_g > 248 && a_b > 20 && a_b < 32; });
+    { return a_r < 20 && a_g > 24 && a_g < 248 && a_g > a_b + 12; });
     const auto hiddenPixels = capture.count_pixels([](unsigned char a_r, unsigned char a_g, unsigned char a_b)
-    { return a_r > 248 && a_g < 12 && a_b > 248; });
+    { return a_r > a_g + 18 && a_b > a_g + 18; });
     const auto outlinePixels = capture.count_pixels([](unsigned char a_r, unsigned char a_g, unsigned char a_b)
     { return a_r > 248 && a_g > 160 && a_g < 172 && a_b > 24 && a_b < 37; });
     const auto debugGamePixel = secondary.center();

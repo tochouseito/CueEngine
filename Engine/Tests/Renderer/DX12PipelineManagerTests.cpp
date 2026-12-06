@@ -267,6 +267,25 @@ int run_tests()
     {
         return __LINE__;
     }
+    // 同じ Line 設定でも AA の有無で PSO を分け、AA 有効の PSO は再利用する
+    auto lineDesc = desc;
+    lineDesc.topology = PrimitiveTopology::Line;
+    lineDesc.isAlphaBlendEnabled = true;
+    const auto beforeLineAa = manager->cache_stats();
+    auto aliasedLine = manager->create_graphics_pipeline(lineDesc);
+    lineDesc.isLineAntialiasingEnabled = true;
+    auto antialiasedLine = manager->create_graphics_pipeline(lineDesc);
+    auto sharedAntialiasedLine = manager->create_graphics_pipeline(lineDesc);
+    const auto afterLineAa = manager->cache_stats();
+    if (!aliasedLine.has_value() || !antialiasedLine.has_value() || !sharedAntialiasedLine.has_value() ||
+        afterLineAa.pipelineMisses != beforeLineAa.pipelineMisses + 2 ||
+        afterLineAa.pipelineHits != beforeLineAa.pipelineHits + 1 ||
+        !manager->retire(*aliasedLine.try_value()).has_value() ||
+        !manager->retire(*antialiasedLine.try_value()).has_value() ||
+        !manager->retire(*sharedAntialiasedLine.try_value()).has_value())
+    {
+        return __LINE__;
+    }
     desc.rootSignature = foreignRootResult.take_value();
     if (manager->create_graphics_pipeline(desc).has_value())
     {

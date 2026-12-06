@@ -148,7 +148,8 @@ std::string graphics_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &a_desc, const
     {
         return {};
     }
-    PipelineKeyBuilder key('G');
+    // ライン AA 有効の Graphics PSO を区別し、従来の Graphics Key はそのまま再利用する
+    PipelineKeyBuilder key(a_desc.RasterizerState.AntialiasedLineEnable ? 'L' : 'G');
     key.append(*a_root.digest);
     key.append(*a_vs.digest);
     key.append(*a_ps.digest);
@@ -655,6 +656,8 @@ Result<PipelineStateHandle> DX12PipelineManager::create_graphics_pipeline(Graphi
                                                                               : D3D12_CULL_MODE_FRONT;
         native.RasterizerState.DepthClipEnable = true;
         native.RasterizerState.FrontCounterClockwise = a_desc.isFrontCounterClockwise;
+        native.RasterizerState.AntialiasedLineEnable =
+            a_desc.topology == PrimitiveTopology::Line && a_desc.isLineAntialiasingEnabled;
         native.DepthStencilState.DepthEnable = a_desc.isDepthEnabled;
         native.DepthStencilState.DepthWriteMask =
             a_desc.isDepthEnabled && a_desc.isDepthWriteEnabled ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;

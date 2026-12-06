@@ -185,6 +185,8 @@ struct GraphicsPipelineStateDesc final
     // Depth Test を有効にしたまま既存 Depth への書き込みを止める
     bool isDepthWriteEnabled = true;
     bool isDepthEqualAccepted = false;
+    // Line の画素カバレッジを Alpha へ反映する。境界を背景となじませるには Alpha Blend も有効にする
+    bool isLineAntialiasingEnabled = false;
 };
 
 /// @brief Compute Pipeline の依存 Handle と設定

@@ -19,6 +19,7 @@ constexpr math::float4 k_xColor{0.94f, 0.25f, 0.24f, 1};
 constexpr math::float4 k_yColor{0.30f, 0.82f, 0.34f, 1};
 constexpr math::float4 k_zColor{0.28f, 0.55f, 1.0f, 1};
 constexpr math::float4 k_selectionColor{1.0f, 0.62f, 0.17f, 1};
+constexpr math::float4 k_boundsColor{0.35f, 0.82f, 1.0f, 1};
 constexpr math::float4 k_cameraColor{0.45f, 0.79f, 1.0f, 1};
 constexpr math::float3 k_cubeMin{-0.5f, -0.5f, -0.5f};
 constexpr math::float3 k_cubeMax{0.5f, 0.5f, 0.5f};
@@ -134,7 +135,7 @@ void add_bounds(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject
     const auto high = found != a_bounds.end() ? found->maximum : k_cubeMax;
     add_box(a_lines, {{{low.x, low.y, low.z}, {high.x, low.y, low.z}, {high.x, high.y, low.z}, {low.x, high.y, low.z},
                        {low.x, low.y, high.z}, {high.x, low.y, high.z}, {high.x, high.y, high.z}, {low.x, high.y, high.z}}},
-            a_selected.selection.world, k_selectionColor);
+            a_selected.selection.world, k_boundsColor);
 }
 
 /// @brief Near から Far までを [0, 1] で表す。Local へ変換しても同じ比率で手前の面を比較する
