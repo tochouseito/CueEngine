@@ -31,7 +31,5 @@ Widget ID は Authoring / Play と Session ID で分離し、子の終了・再�
 Scene View と Game View は同じ Scene の描画値を共有し、Play 中は両方とも別 Process の実行結果を用いる。
 Scene View は編集用 Camera を使い、Game View は Scene / Play の Camera を使う。
 同じ Dock にある非選択 Tab は画像の描画を要求しない。別々に Dock すれば同時に表示できる。
-右 Mouse と WASD / QE、右 Mouse Drag、Wheel の操作は表示用 Editor Camera の要求に限定する。
-Camera 操作は SceneView の Image を Hover し、Panel に Focus がある間だけ有効にする。
-`Reset Camera` は Editor Camera を編集用の初期位置へ戻す。
+Scene View にポインターがある間、右 Mouse Drag で見回し、中 Mouse Drag で平行移動、Wheel で前後移動する。
 Play 中のゲーム入力は、Game View の画像にポインターがあり Panel に Focus がある間だけ送る。

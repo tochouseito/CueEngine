@@ -18,6 +18,14 @@ namespace cue
 class World;
 class TransformComponent;
 
+/// @brief Asset や Script 型を指定せずに追加できる Scene Component
+enum class EditorComponentKind
+{
+    Transform,
+    CubeMesh,
+    Camera,
+};
+
 /// @brief Host が与える配置と ID 発行サービス。Native API は公開しない
 struct EditorApplicationConfig final
 {
@@ -89,6 +97,9 @@ class EditorApplication final
     [[nodiscard]] Result<void> reparent_object(std::string_view a_objectId, std::string_view a_parentId);
     /// @brief 永続 Object ID で選択する。空文字列は選択解除
     [[nodiscard]] Result<void> select_object(std::string_view a_objectId);
+    /// @brief 既存 Object へ既定の Component を追加し、不足する Transform も同じ Undo 操作で補う
+    /// Owner Thread 専用。重複、Transform Draft 中、候補の検証失敗では正本と履歴を維持する
+    [[nodiscard]] Result<void> add_component(std::string_view a_objectId, EditorComponentKind a_kind);
     /// @brief 一回の Transform 操作として確定する。失敗時は Data と履歴を維持する
     [[nodiscard]] Result<void> set_transform(std::string_view a_objectId, const math::floatTransform &a_transform);
     /// @brief Mesh Object の Material を一回の Undo 操作として確定する。空文字列で割り当てを解除する

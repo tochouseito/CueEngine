@@ -60,6 +60,23 @@ void draw_property_migration(ScriptPropertyCompatibility a_compatibility, const 
 }
 } // namespace
 
+void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             std::vector<EditorAction> &a_actions)
+{
+    for (const auto &type : a_context.scriptTypes)
+    {
+        ScriptIdScope typeId(type.typeId.c_str());
+        if (ImGui::Selectable(type.displayName.c_str()))
+        {
+            EditorAction action;
+            action.kind = EditorActionKind::AddScript;
+            action.objectId = a_object.objectId;
+            action.scriptTypeId = type.typeId;
+            a_actions.push_back(std::move(action));
+        }
+    }
+}
+
 void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                            std::vector<EditorAction> &a_actions)
 {
@@ -102,14 +119,17 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
         }
         {
             EditorDisabledScope disabled(a_context.isPlaying);
+            draw_inspector_field_label(a_context.text("Enabled", "有効"));
+            const bool isLabelClicked = ImGui::IsItemClicked();
             bool isEnabled = script.isEnabled;
-            if (ImGui::Checkbox(a_context.text("Enabled", "有効###Enabled"), &isEnabled))
+            const bool changed = ImGui::Checkbox("##Enabled", &isEnabled);
+            if (changed || isLabelClicked)
             {
                 EditorAction action;
                 action.kind = EditorActionKind::SetScriptEnabled;
                 action.objectId = object->objectId;
                 action.scriptInstanceId = script.instanceId;
-                action.isEnabled = isEnabled;
+                action.isEnabled = isLabelClicked ? !script.isEnabled : isEnabled;
                 a_actions.push_back(std::move(action));
             }
             ImGui::SameLine();
@@ -157,21 +177,28 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
             const auto &property = properties[index];
             const auto *metadata = type ? type->find_property(property.propertyId) : nullptr;
             ScriptIdScope propertyId(property.propertyId.c_str());
-            ImGui::TextUnformatted(metadata ? metadata->displayName.c_str() : property.propertyId.c_str());
+            draw_inspector_field_label(metadata ? metadata->displayName : property.propertyId);
+            auto value = property;
+            bool changed = false;
+            {
+                EditorDisabledScope disabled(!isCompatible || !metadata || !metadata->can_edit() ||
+                                             a_context.isPlayBusy);
+                if (value.kind == ScriptPropertyKind::Number)
+                {
+                    ImGui::SetNextItemWidth(-1);
+                    changed =
+                        ImGui::InputDouble("##Value", &value.number, 0, 0, "%.3f", ImGuiInputTextFlags_EnterReturnsTrue);
+                }
+                else if (value.kind == ScriptPropertyKind::Boolean)
+                {
+                    changed = ImGui::Checkbox("##Value", &value.boolean);
+                }
+            }
             // 新しい Schema の未知 ID は追加された項目の可能性があるため、削除とは判定しない
             if (type && script.schemaVersion <= type->schemaVersion && index < script.properties.size())
             {
                 draw_property_migration(check_saved_script_property(metadata, property.kind), a_context);
             }
-            EditorDisabledScope disabled(!isCompatible || !metadata || !metadata->can_edit() || a_context.isPlayBusy);
-            auto value = property;
-            bool changed = false;
-            ImGui::SetNextItemWidth(-1);
-            if (value.kind == ScriptPropertyKind::Number)
-                changed =
-                    ImGui::InputDouble("##Value", &value.number, 0, 0, "%.3f", ImGuiInputTextFlags_EnterReturnsTrue);
-            else if (value.kind == ScriptPropertyKind::Boolean)
-                changed = ImGui::Checkbox("##Value", &value.boolean);
             if (changed && (value.kind != ScriptPropertyKind::Number || std::isfinite(value.number)))
             {
                 EditorAction action;
@@ -187,22 +214,12 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
     {
         EditorDisabledScope disabled(a_context.isPlaying || a_context.isPlayBusy ||
                                      object->scripts.size() >= k_maxScriptsPerObject);
-        if (ImGui::BeginCombo(a_context.text("Add Script", "スクリプトを追加###Add Script"),
-                              a_context.text("Select type...", "型を選択...")))
+        draw_inspector_field_label(a_context.text("Add Script", "スクリプトを追加"));
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##AddScript", a_context.text("Select type...", "型を選択...")))
         {
             ScriptComboScope combo;
-            for (const auto &type : a_context.scriptTypes)
-            {
-                ScriptIdScope typeId(type.typeId.c_str());
-                if (ImGui::Selectable(type.displayName.c_str()))
-                {
-                    EditorAction action;
-                    action.kind = EditorActionKind::AddScript;
-                    action.objectId = object->objectId;
-                    action.scriptTypeId = type.typeId;
-                    a_actions.push_back(std::move(action));
-                }
-            }
+            draw_script_type_choices(*object, a_context, a_actions);
         }
     }
     if (a_context.scriptTypes.empty())

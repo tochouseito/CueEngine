@@ -13,6 +13,8 @@
 #include <imgui_internal.h>
 
 #include <Editor/EditorApplication.h>
+#include <Math/Quaternion.h>
+#include <Math/Scalar.h>
 
 #include "EditorTestSupport.h"
 
@@ -45,6 +47,52 @@ cue::Result<std::vector<cue::EditorAction>> empty_frame(cue::EditorUi &a_ui, con
     auto result = a_ui.draw(nullptr, a_context);
     ImGui::Render();
     return result;
+}
+
+/// @brief Inspector の追加 Popup が編集対象 ID を保持し、Play 準備中は開かないことを確認する
+int test_add_component_ui()
+{
+    unsigned ids = 0;
+    auto created = cue::EditorApplication::create(std::nullopt, cue::tests::editor_config(ids));
+    CUE_EDITOR_UI_CHECK(created.has_value());
+    auto app = created.take_value();
+    const auto objectId = app->document().scene().descriptor().objects.front().objectId;
+    CUE_EDITOR_UI_CHECK(app->select_object(objectId).has_value());
+    auto uiResult = cue::EditorUi::create();
+    CUE_EDITOR_UI_CHECK(uiResult.has_value());
+    auto ui = uiResult.take_value();
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    cue::EditorUiContext display;
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {display.displayWidth, display.displayHeight};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    CUE_EDITOR_UI_CHECK(inspector != nullptr);
+    const auto buttonId = ImHashStr("###AddComponent", 0, inspector->GetID(objectId.c_str()));
+
+    display.isPlayBusy = true;
+    ImGui::ActivateItemByID(buttonId);
+    auto blocked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(blocked.has_value() && blocked.try_value()->empty() && context->OpenPopupStack.empty());
+
+    display.isPlayBusy = false;
+    ImGui::ActivateItemByID(buttonId);
+    auto opened = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(opened.has_value() && opened.try_value()->empty() && context->OpenPopupStack.Size == 1);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    auto *popup = context->OpenPopupStack.back().Window;
+    CUE_EDITOR_UI_CHECK(popup != nullptr);
+    ImGui::ActivateItemByID(popup->GetID("Mesh (Cube)"));
+    auto picked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(picked.has_value() && picked.try_value()->size() == 1);
+    const auto &action = picked.try_value()->front();
+    CUE_EDITOR_UI_CHECK(action.kind == cue::EditorActionKind::AddComponent && action.objectId == objectId &&
+                        action.component == cue::EditorComponentKind::CubeMesh);
+    return 0;
 }
 
 /// @brief 描画 Command が Host の論理 Texture ID を維持しているか確認する
@@ -405,8 +453,7 @@ int test_play_view_ui()
     // Live 値から始まる Scalar を編集し、Document の Begin / Preview / Commit を一件も発行しない
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_EDITOR_UI_CHECK(inspector != nullptr);
-    const float positionOffset = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() +
-                                 ImGui::GetStyle().ItemSpacing.y + 1;
+    const float positionOffset = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 1;
     const auto advance = [&]()
     {
         auto result = frame(*ui, application->document(), display);
@@ -417,7 +464,7 @@ int test_play_view_ui()
                 return false;
         return true;
     };
-    io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
+    io.AddMousePosEvent(inspector->WorkRect.GetCenter().x,
                         inspector->DC.CursorStartPos.y + positionOffset + ImGui::GetFrameHeight() * 0.5f);
     CUE_EDITOR_UI_CHECK(advance());
     io.AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -491,18 +538,47 @@ int test_play_view_ui()
     auto camera = frame(*ui, application->document(), display);
     CUE_EDITOR_UI_CHECK(camera.has_value() && camera.try_value()->size() == 1);
     CUE_EDITOR_UI_CHECK(camera.try_value()->front().kind == cue::EditorActionKind::SetSceneViewCamera);
-    CUE_EDITOR_UI_CHECK(camera.try_value()->front().transform.position.z == 2.5f);
-    display.sceneViewCamera = camera.try_value()->front().transform;
+    const auto wheelTransform = camera.try_value()->front().transform;
+    CUE_EDITOR_UI_CHECK(cue::math::nearly_equal(wheelTransform.position.z, 1.9f));
+    display.sceneViewCamera = wheelTransform;
     display.isPlaying = false;
     CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
-    io.AddMousePosEvent(view->DC.CursorStartPos.x + 35, view->DC.CursorStartPos.y + ImGui::GetFrameHeight() * 0.5f);
-    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
-    io.AddMouseButtonEvent(0, true);
-    CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
-    io.AddMouseButtonEvent(0, false);
-    auto reset = frame(*ui, application->document(), display);
-    CUE_EDITOR_UI_CHECK(reset.has_value() && reset.try_value()->size() == 1);
-    CUE_EDITOR_UI_CHECK(reset.try_value()->front().kind == cue::EditorActionKind::ResetSceneViewCamera);
+
+    // 旧 DebugCamera と同じ感度で見回し、右 Drag 中の移動は Mouse のみで決まる
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(advance());
+    io.AddKeyEvent(ImGuiKey_W, true);
+    CUE_EDITOR_UI_CHECK(advance());
+    io.AddMousePosEvent(center.x + 10, center.y + 10);
+    auto rotated = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(rotated.has_value() && rotated.try_value()->size() == 1);
+    const auto &rotationAction = rotated.try_value()->front();
+    CUE_EDITOR_UI_CHECK(rotationAction.kind == cue::EditorActionKind::SetSceneViewCamera &&
+                        rotationAction.transform.position == wheelTransform.position);
+    const auto expected = cue::math::rotation_euler_xyz(
+        cue::math::float3{cue::math::degrees_to_radians(-1.0f), cue::math::degrees_to_radians(-1.0f), 0});
+    CUE_EDITOR_UI_CHECK(expected.has_value() &&
+                        cue::math::nearly_equal(cue::math::dot(rotationAction.transform.rotation, *expected.try_value()),
+                                                1.0f));
+    io.AddKeyEvent(ImGuiKey_W, false);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(advance());
+
+    // 中 Drag の平行移動では、画像をつかむ向きに位置を変えて姿勢を保つ
+    io.AddMouseButtonEvent(ImGuiMouseButton_Middle, true);
+    CUE_EDITOR_UI_CHECK(advance());
+    io.AddMousePosEvent(center.x + 20, center.y + 20);
+    auto panned = frame(*ui, application->document(), display);
+    CUE_EDITOR_UI_CHECK(panned.has_value() && panned.try_value()->size() == 1);
+    const auto &panAction = panned.try_value()->front();
+    CUE_EDITOR_UI_CHECK(panAction.kind == cue::EditorActionKind::SetSceneViewCamera &&
+                        panAction.transform.rotation == wheelTransform.rotation);
+    CUE_EDITOR_UI_CHECK(cue::math::nearly_equal(panAction.transform.position.x, -1.0f) &&
+                        cue::math::nearly_equal(panAction.transform.position.y, 1.0f) &&
+                        panAction.transform.position.z == wheelTransform.position.z);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Middle, false);
+    CUE_EDITOR_UI_CHECK(advance());
+
     io.AddMousePosEvent(0, 0);
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
     io.AddMouseWheelEvent(0, 1);
@@ -518,6 +594,7 @@ int test_play_view_ui()
 /// @brief UI が正本を直接変えず、実入力を所有 Action と論理 Texture へ変換することを検証する
 int main()
 {
+    CUE_EDITOR_UI_CHECK(test_add_component_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_unselected_editor() == 0);
     CUE_EDITOR_UI_CHECK(test_asset_browser_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_play_view_ui() == 0);
@@ -772,7 +849,7 @@ int main()
     const auto originalName = application->document().scene().descriptor().objects.back().name;
     const auto focusName = [&]
     {
-        io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
+        io.AddMousePosEvent(inspector->WorkRect.GetCenter().x,
                             inspector->DC.CursorStartPos.y + ImGui::GetFrameHeight() * 0.5f);
         CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
         io.AddMouseButtonEvent(0, true);
@@ -849,11 +926,10 @@ int main()
         }
         return true;
     };
-    const float rotationOffset = 2 * ImGui::GetTextLineHeightWithSpacing() + 2 * ImGui::GetFrameHeightWithSpacing() +
-                                 ImGui::GetStyle().ItemSpacing.y + 1;
+    const float rotationOffset = 2 * ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 1;
     const auto selectRotationInput = [&]
     {
-        io.AddMousePosEvent(inspector->DC.CursorStartPos.x + 30,
+        io.AddMousePosEvent(inspector->WorkRect.GetCenter().x,
                             inspector->DC.CursorStartPos.y + rotationOffset + ImGui::GetFrameHeight() * 0.5f);
         CUE_EDITOR_UI_CHECK(advance());
         io.AddKeyEvent(ImGuiMod_Ctrl, true);

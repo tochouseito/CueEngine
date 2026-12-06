@@ -209,6 +209,8 @@ void emit_editor_action(std::vector<EditorAction> &a_actions, EditorActionKind a
 /// @brief 編集中の入力を一つの操作として閉じ、別操作との順序を固定する
 void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                             EditorActionKind a_kind = EditorActionKind::CommitTransformEdit);
+/// @brief Inspector の項目名を左列に収め、同じ行の右列へ次の Widget を配置する
+void draw_inspector_field_label(std::string_view a_label);
 /// @brief File / Edit と Keyboard Shortcut の要求を構築する
 void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                      const EditorUiContext &a_context, bool a_isInputEnabled);
@@ -226,6 +228,9 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
 void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                            std::vector<EditorAction> &a_actions);
+/// @brief 読込済み Script 型から選び、同じ AddScript 操作要求を作る
+void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             std::vector<EditorAction> &a_actions);
 /// @brief 編集用 Camera の画像を表示し、実際に画像が見えているか返す
 [[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
 /// @brief Game Camera の画像を表示し、画像の可視性と Play 入力の取得状態を返す

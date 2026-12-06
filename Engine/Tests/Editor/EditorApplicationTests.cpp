@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <limits>
 #include <thread>
+#include <utility>
 
 #include "EditorTestSupport.h"
 
@@ -16,11 +17,74 @@
         }                                                                                                              \
     } while (false)
 
+/// @brief Component の前提・保存・履歴・失敗時の Preview 維持を確認する
+static int test_add_components()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    constexpr auto cameraId = "10000000-0000-4000-8000-000000000001";
+    constexpr auto meshId = "10000000-0000-4000-8000-000000000002";
+    SceneDescriptor descriptor;
+    descriptor.sceneId = "10000000-0000-4000-8000-000000000003";
+    descriptor.name = "Add Components";
+    SceneObjectDescriptor camera;
+    camera.objectId = cameraId;
+    camera.name = "Camera Target";
+    SceneObjectDescriptor mesh;
+    mesh.objectId = meshId;
+    mesh.name = "Mesh Target";
+    descriptor.objects = {camera, mesh};
+    auto scene = Scene::create(std::move(descriptor));
+    CUE_EDITOR_CHECK(scene.has_value());
+    unsigned ids = 0;
+    bool failWorld = false;
+    auto created = EditorApplication::create(scene.take_value(), editor_config(ids, &failWorld));
+    CUE_EDITOR_CHECK(created.has_value());
+    auto app = created.take_value();
+    CUE_EDITOR_CHECK(app->select_object(meshId).has_value());
+
+    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::CubeMesh).has_value());
+    CUE_EDITOR_CHECK(!app->document().can_undo() && !editor_object(*app, meshId).transform);
+    CUE_EDITOR_CHECK(app->add_component(cameraId, EditorComponentKind::Camera).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, cameraId).camera && editor_object(*app, cameraId).transform);
+
+    const auto revision = app->document().revision();
+    const auto instance = app->preview_instance();
+    CUE_EDITOR_CHECK(!app->add_component(cameraId, EditorComponentKind::Transform).has_value());
+    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Camera).has_value());
+    failWorld = true;
+    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::CubeMesh).has_value());
+    failWorld = false;
+    CUE_EDITOR_CHECK(app->document().revision() == revision && app->preview_instance() == instance &&
+                     !editor_object(*app, meshId).transform && !editor_object(*app, meshId).camera);
+
+    CUE_EDITOR_CHECK(app->add_component(meshId, EditorComponentKind::CubeMesh).has_value());
+    CUE_EDITOR_CHECK(app->document().selected_object_id() == meshId);
+    auto preview = app->preview_snapshot();
+    CUE_EDITOR_CHECK(preview.has_value() && preview.try_value()->camera && preview.try_value()->objects.size() == 1 &&
+                     preview.try_value()->objects.front().meshId == k_cubeMeshId);
+    CUE_EDITOR_CHECK(app->undo().has_value() && !editor_object(*app, meshId).mesh &&
+                     !editor_object(*app, meshId).transform);
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, meshId).mesh &&
+                     editor_object(*app, meshId).transform);
+
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Components.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, file).has_value());
+    auto loaded = Scene::load(files, file);
+    CUE_EDITOR_CHECK(loaded.has_value());
+    const auto &objects = loaded.try_value()->descriptor().objects;
+    CUE_EDITOR_CHECK(objects.size() == 2 && objects[0].camera && objects[0].transform && objects[1].mesh &&
+                     objects[1].transform);
+    return 0;
+}
+
 /// @brief Scene 操作・Preview の同一性・失敗時維持と Owner Thread を検証する
 int main()
 {
     using namespace cue;
     using namespace cue::tests;
+    CUE_EDITOR_CHECK(test_add_components() == 0);
     unsigned ids = 0;
     bool failWorld = false;
     auto created = EditorApplication::create(std::nullopt, editor_config(ids, &failWorld));

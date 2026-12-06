@@ -839,6 +839,72 @@ Result<void> EditorApplication::set_transform(std::string_view a_objectId, const
     }
 }
 
+Result<void> EditorApplication::add_component(std::string_view a_objectId, EditorComponentKind a_kind)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.add_component.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.object"});
+        }
+        auto &object = descriptor.objects[index];
+        const auto duplicate = []
+        { return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.duplicate"}); };
+        switch (a_kind)
+        {
+        case EditorComponentKind::Transform:
+            if (object.transform)
+            {
+                return duplicate();
+            }
+            break;
+        case EditorComponentKind::CubeMesh:
+            if (object.mesh)
+            {
+                return duplicate();
+            }
+            object.mesh.emplace();
+            break;
+        case EditorComponentKind::Camera:
+            if (object.camera)
+            {
+                return duplicate();
+            }
+            object.camera.emplace();
+            break;
+        default:
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.kind"});
+        }
+
+        // Camera と Mesh が必要とする Transform も同じ候補に入れ、一度に検証・記録する
+        if (!object.transform)
+        {
+            object.transform.emplace();
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.add_component.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.add_component.callback"});
+    }
+}
+
 Result<void> EditorApplication::set_material(std::string_view a_objectId, std::string_view a_assetId)
 {
     auto access = check_access();
@@ -943,7 +1009,13 @@ void EditorApplication::forget_script_history(std::string_view a_typeId) noexcep
     const auto isRemoved = [a_typeId](const ScriptDescriptor &a_script) { return a_script.typeId == a_typeId; };
     for (auto &command : m_document->m_history)
     {
+        // Object 全体の履歴からも消し、別の Component 操作の Undo / Redo で型を復活させない
         std::erase_if(command.object.scripts, isRemoved);
+        std::erase_if(command.objectAfter.scripts, isRemoved);
+        for (auto &removed : command.removedObjects)
+        {
+            std::erase_if(removed.second.scripts, isRemoved);
+        }
         std::erase_if(command.scriptsBefore, isRemoved);
         std::erase_if(command.scriptsAfter, isRemoved);
     }

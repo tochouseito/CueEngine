@@ -5,14 +5,40 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 #include <imgui_internal.h>
 
+#include <Editor/EditorApplication.h>
 #include <Scene/TransformMetadata.h>
 
 namespace cue
 {
+void draw_inspector_field_label(std::string_view a_label)
+{
+    // 幅を狭めても入力欄を確保し、長い項目名は Hover で全文を確認できるようにする
+    const auto position = ImGui::GetCursorScreenPos();
+    const auto &style = ImGui::GetStyle();
+    const float labelWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.38f, 0.0f, ImGui::GetFontSize() * 12.0f);
+    ImGui::Dummy({labelWidth, ImGui::GetFrameHeight()});
+    if (!a_label.empty() && ImGui::IsItemVisible())
+    {
+        const auto *end = a_label.data() + a_label.size();
+        const float right = position.x + labelWidth;
+        const ImVec2 textPosition{position.x, position.y + style.FramePadding.y};
+        const auto textSize = ImGui::CalcTextSize(a_label.data(), end);
+        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), textPosition,
+                                  {right, position.y + ImGui::GetFrameHeight()}, right, a_label.data(), end, &textSize);
+        if (textSize.x > labelWidth &&
+            ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            ImGui::SetTooltip("%.*s", static_cast<int>(a_label.size()), a_label.data());
+        }
+    }
+    ImGui::SameLine();
+}
+
 namespace
 {
 /// @brief ImGui が保持する名前の下書きを Enter で確定し、正本へ一つの変更要求を送る
@@ -27,6 +53,7 @@ void draw_object_name(const SceneDocument &a_document, const SceneObjectDescript
     const auto access = canEdit ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_ReadOnly;
     ImGui::PushID(&a_document);
     ImGui::PushID(a_object.objectId.c_str());
+    draw_inspector_field_label(a_context.text("Name", "名前"));
     ImGui::SetNextItemWidth(-1.0f);
     const bool submitted = ImGui::InputText("##InspectorObjectName", name.data(), name.size(),
                                             access | ImGuiInputTextFlags_EnterReturnsTrue |
@@ -108,7 +135,7 @@ struct TransformFieldInput
     const auto &displayed = vector ? *vector : a_rotationDegrees;
     float values[] = {displayed.x, displayed.y, displayed.z};
     ImGui::PushID(id.data(), id.data() + id.size());
-    ImGui::TextUnformatted(style.label.data(), style.label.data() + style.label.size());
+    draw_inspector_field_label(style.label);
     ImGui::SetNextItemWidth(-1);
     // 数値入力中の有効値も Draft へ反映し、Enter 前の Close でも未保存状態を検出できるようにする
     ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
@@ -292,6 +319,33 @@ void draw_play_transform(const SceneObjectDescriptor &a_object, const EditorUiCo
     ImGui::TextDisabled(
         a_context.text("Escape restores the value before this edit.", "Esc キーで編集前の値に戻します。"));
 }
+/// @brief 追加と割り当て変更で同じ Material 操作を使う。空の ID は既定 Material に戻す
+void request_material(std::vector<EditorAction> &a_actions, std::string_view a_objectId,
+                      std::string_view a_materialId)
+{
+    EditorAction action;
+    action.kind = EditorActionKind::SetMaterial;
+    action.objectId = a_objectId;
+    action.materialAssetId = a_materialId;
+    a_actions.push_back(std::move(action));
+}
+
+/// @brief 登録済み Material を安定した ID で選ぶ。同名の Asset も個別に選択できる
+void draw_material_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                           std::vector<EditorAction> &a_actions, std::string_view a_currentId)
+{
+    for (const auto &choice : a_context.materials)
+    {
+        ImGui::PushID(choice.assetId.c_str());
+        const bool selected = ImGui::Selectable(choice.name.c_str(), choice.assetId == a_currentId);
+        ImGui::PopID();
+        if (selected && choice.assetId != a_currentId)
+        {
+            request_material(a_actions, a_object.objectId, choice.assetId);
+        }
+    }
+}
+
 /// @brief Scene の Material 参照を表示し、停止中は Project 内の登録済み Material へ変更する
 void draw_material_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              std::vector<EditorAction> &a_actions, bool a_isTransformEditing)
@@ -304,37 +358,119 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
     const char *label = id.empty() ? defaultLabel
                          : found != a_context.materials.end() ? found->name.c_str()
                          : a_context.text("Missing Material", "マテリアルが見つかりません");
-    const auto *field = a_context.text("Material", "マテリアル###Material");
+    draw_inspector_field_label(a_context.text("Material", "マテリアル"));
     if (a_context.isPlaying)
     {
-        ImGui::Text("%s: %s", a_context.text("Material", "マテリアル"), label);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextWrapped("%s", label);
         return;
     }
     const EditorDisabledScope disabled(!a_context.canManageAssets || a_isTransformEditing);
-    if (!ImGui::BeginCombo(field, label))
+    ImGui::SetNextItemWidth(-1);
+    if (!ImGui::BeginCombo("##Material", label))
+    {
         return;
+    }
     struct ComboScope final
     {
         /// @brief 操作要求の確保に失敗しても Combo Popup を閉じる
         ~ComboScope() { ImGui::EndCombo(); }
     } combo;
-    const auto select = [&](std::string_view a_id)
-    {
-        EditorAction action;
-        action.kind = EditorActionKind::SetMaterial;
-        action.objectId = a_object.objectId;
-        action.materialAssetId = a_id;
-        a_actions.push_back(std::move(action));
-    };
     if (ImGui::Selectable(defaultLabel, id.empty()) && !id.empty())
-        select({});
-    for (const auto &choice : a_context.materials)
     {
-        ImGui::PushID(choice.assetId.c_str());
-        const bool selected = ImGui::Selectable(choice.name.c_str(), choice.assetId == id);
-        ImGui::PopID();
-        if (selected && choice.assetId != id)
-            select(choice.assetId);
+        request_material(a_actions, a_object.objectId, {});
+    }
+    draw_material_choices(a_object, a_context, a_actions, id);
+}
+
+/// @brief 選択 Object の Component 候補を表示し、Host に編集要求だけを渡す
+void draw_add_component(const SceneObjectDescriptor &a_object, const SceneDescriptor &a_scene,
+                        const EditorUiContext &a_context, bool a_isTransformEditing,
+                        std::vector<EditorAction> &a_actions)
+{
+    // Object の選択が変わったときに、既に開いている Popup を別の Object に流用しない
+    struct ObjectIdScope final
+    {
+        /// @brief Button と Popup を同じ Object ID に結び付ける
+        explicit ObjectIdScope(const char *a_id) { ImGui::PushID(a_id); }
+        /// @brief 早期 Return や Action 確保失敗でも Object ID を復元する
+        ~ObjectIdScope() { ImGui::PopID(); }
+    } objectId(a_object.objectId.c_str());
+    ImGui::Spacing();
+    const bool isDisabled = a_context.isPlaying || a_context.isPlayBusy || a_isTransformEditing ||
+                            a_context.isUnsavedConfirmationRequested || a_context.isBuildConfirmationRequested;
+    const EditorDisabledScope disabled(isDisabled);
+    constexpr auto popupId = "##ComponentChoices";
+    if (ImGui::Button(a_context.text("Add Component###AddComponent", "コンポーネントを追加###AddComponent"),
+                      {-1.0f, 0.0f}))
+    {
+        ImGui::OpenPopup(popupId);
+    }
+    if (!ImGui::BeginPopup(popupId))
+    {
+        return;
+    }
+    const EditorPopupScope popup;
+    if (isDisabled)
+    {
+        ImGui::CloseCurrentPopup();
+        return;
+    }
+
+    const bool hasActiveCamera = std::ranges::any_of(a_scene.objects, [](const SceneObjectDescriptor &a_candidate)
+    { return a_candidate.isActive && a_candidate.camera.has_value(); });
+    const auto request = [&](EditorComponentKind a_kind)
+    {
+        emit_editor_action(a_actions, EditorActionKind::AddComponent, a_object.objectId);
+        a_actions.back().component = a_kind;
+    };
+    if (!a_object.transform && ImGui::MenuItem(a_context.text("Transform", "トランスフォーム")))
+    {
+        request(EditorComponentKind::Transform);
+    }
+    if (!a_object.mesh)
+    {
+        const bool needsCamera = a_object.isActive && !hasActiveCamera;
+        if (ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）"), nullptr, false, !needsCamera))
+        {
+            request(EditorComponentKind::CubeMesh);
+        }
+        if (needsCamera && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            ImGui::SetTooltip("%s", a_context.text("Add an active camera first.", "先に有効なカメラを追加してください。"));
+        }
+    }
+    if (!a_object.camera)
+    {
+        const bool hasCameraConflict = a_object.isActive && hasActiveCamera;
+        if (ImGui::MenuItem(a_context.text("Camera", "カメラ"), nullptr, false, !hasCameraConflict))
+        {
+            request(EditorComponentKind::Camera);
+        }
+        if (hasCameraConflict && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            ImGui::SetTooltip("%s", a_context.text("This scene already has an active camera.",
+                                                   "このシーンには既に有効なカメラがあります。"));
+        }
+    }
+
+    struct MenuScope final
+    {
+        /// @brief Action 確保失敗でも Submenu の Stack を戻す
+        ~MenuScope() { ImGui::EndMenu(); }
+    };
+    if (!a_object.material && ImGui::BeginMenu(a_context.text("Material", "マテリアル"),
+                                               a_object.mesh && a_context.canManageAssets &&
+                                                   !a_context.materials.empty()))
+    {
+        const MenuScope menu;
+        draw_material_choices(a_object, a_context, a_actions, {});
+    }
+    if (ImGui::BeginMenu(a_context.text("Script", "スクリプト"),
+                         !a_context.scriptTypes.empty() && a_object.scripts.size() < k_maxScriptsPerObject))
+    {
+        const MenuScope menu;
+        draw_script_type_choices(a_object, a_context, a_actions);
     }
 }
 } // namespace
@@ -397,6 +533,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
         draw_play_transform(*object, a_context, a_state, a_actions);
         draw_material_inspector(*object, a_context, a_actions, false);
         draw_script_inspector(*object, a_context, a_actions);
+        draw_add_component(*object, *descriptor, a_context, false, a_actions);
         return Result<void>::success();
     }
     // InputText の所有権を変更せず、実 Scalar と同じ Owner として Escape を観測する
@@ -436,6 +573,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
     if (cancelInput)
         finish_transform_input(a_state, a_actions, EditorActionKind::CancelTransformEdit);
     draw_script_inspector(*object, a_context, a_actions);
+    draw_add_component(*object, *descriptor, a_context, a_document.is_transform_editing(), a_actions);
     return Result<void>::success();
 }
 } // namespace cue

@@ -2240,7 +2240,6 @@ Result<void> EditorHost::apply_editor_actions()
             if (isPlaying && action.kind != EditorActionKind::Stop &&
                 action.kind != EditorActionKind::SetPlayTransform &&
                 action.kind != EditorActionKind::SetSceneViewCamera &&
-                action.kind != EditorActionKind::ResetSceneViewCamera &&
                 action.kind != EditorActionKind::SetScriptProperty && action.kind != EditorActionKind::SelectObject &&
                 action.kind != EditorActionKind::ToggleDiagnostics && action.kind != EditorActionKind::Exit &&
                 action.kind != EditorActionKind::OpenIde && action.kind != EditorActionKind::OpenScriptSource &&
@@ -2353,9 +2352,6 @@ Result<void> EditorHost::apply_editor_actions()
                 editing.sceneViewCamera = action.transform;
                 return Result<void>::success();
             }
-            case EditorActionKind::ResetSceneViewCamera:
-                editing.sceneViewCamera.reset();
-                return Result<void>::success();
             case EditorActionKind::OpenProject:
             {
                 if (!can_open_project())
@@ -2591,6 +2587,12 @@ Result<void> EditorHost::apply_editor_actions()
                 auto saved = save_editor_scene(action.kind == EditorActionKind::SaveSceneAs);
                 return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
             }
+            case EditorActionKind::AddComponent:
+                if (editing.play && editing.play->state() == PlayState::Describing)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.edit_locked"});
+                }
+                return app->add_component(action.objectId, action.component);
             case EditorActionKind::AddCube:
             {
                 auto added = app->add_cube();

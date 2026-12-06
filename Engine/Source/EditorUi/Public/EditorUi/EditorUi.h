@@ -19,6 +19,7 @@
 namespace cue
 {
 class SceneDocument;
+enum class EditorComponentKind;
 struct SceneDescriptor;
 
 /// @brief UI が要求する操作。Native Dialog / World / FileSystem の実行は Host と Editor が担当する
@@ -63,7 +64,6 @@ enum class EditorActionKind
     CancelScriptOperation,
     SetPlayTransform,
     SetSceneViewCamera,
-    ResetSceneViewCamera,
     SetGameConfiguration,
     CreateScript,
     SetLanguage,
@@ -76,6 +76,7 @@ enum class EditorActionKind
     SetMaterial,
     ImportModel,
     AddAssetModel,
+    AddComponent,
 };
 
 /// @brief UI の借用が終わった後に適用できる所有値の操作要求
@@ -99,6 +100,7 @@ struct EditorAction final
     std::string objectName;
     // 空は Scene のルートへ移動する
     std::string parentObjectId;
+    EditorComponentKind component{};
 };
 
 /// @brief Build の表示用 Snapshot。View / Span は draw の間だけ Host から借用する

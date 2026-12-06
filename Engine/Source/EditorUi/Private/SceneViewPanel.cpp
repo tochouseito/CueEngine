@@ -29,20 +29,42 @@ void draw_activity_spinner()
 /// @brief Hover 中の Camera 操作だけを所有要求へ変換し、ゲーム側の Camera / 入力は変更しない
 void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
 {
-    if (!ImGui::IsItemHovered() || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
-        ImGui::IsAnyItemActive())
+    if (!ImGui::IsWindowHovered() || ImGui::IsAnyItemActive() || (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled))
+    {
         return;
+    }
+
+    constexpr float k_mouseSensitivity = 0.1f;
+    constexpr float k_turnPerPixel = math::degrees_to_radians(k_mouseSensitivity);
+    constexpr float k_pitchLimit = math::degrees_to_radians(89.0f);
+    constexpr float k_wheelStep = 1.1f;
     const auto &io = ImGui::GetIO();
     auto camera = a_context.sceneViewCamera.value_or(a_context.sceneCameraTransform);
-    const bool isRotating = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+    // 押した Frame の差分を捨て、Drag の開始位置までの移動で Camera が跳ばないようにする
+    const bool startsDrag = ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                            ImGui::IsMouseClicked(ImGuiMouseButton_Middle);
+    const auto delta = startsDrag ? ImVec2{} : io.MouseDelta;
     bool hasChanged = false;
-    if (isRotating && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0))
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Right) && (delta.x != 0 || delta.y != 0))
     {
-        auto yaw = math::rotation_axis_angle(math::float3{0, 1, 0}, -io.MouseDelta.x * 0.003f);
-        auto pitch = math::rotation_axis_angle(math::float3{1, 0, 0}, -io.MouseDelta.y * 0.003f);
-        if (yaw.has_value() && pitch.has_value())
+        const auto forward = math::rotate(camera.rotation, math::float3{0, 0, -1});
+        if (const auto *axis = forward.try_value())
         {
-            auto rotation = math::normalize(*yaw.try_value() * camera.rotation * *pitch.try_value());
+            // 旧 DebugCamera の見回し方向を、前方が -Z の CueEngine の Camera に合わせる
+            const float horizontal = std::hypot(axis->x, axis->z);
+            const float pitch = std::clamp(std::atan2(axis->y, horizontal) - delta.y * k_turnPerPixel,
+                                           -k_pitchLimit, k_pitchLimit);
+            float yaw = std::atan2(-axis->x, -axis->z);
+            if (horizontal < 0.00001f)
+            {
+                // 真上・真下から開始するときは、Camera の右軸から水平角を復元する
+                const auto right = math::rotate(camera.rotation, math::float3{1, 0, 0});
+                if (const auto *rightAxis = right.try_value())
+                {
+                    yaw = std::atan2(-rightAxis->z, rightAxis->x);
+                }
+            }
+            auto rotation = math::rotation_euler_xyz(math::float3{pitch, yaw - delta.x * k_turnPerPixel, 0});
             if (rotation.has_value())
             {
                 camera.rotation = rotation.take_value();
@@ -50,19 +72,12 @@ void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAct
             }
         }
     }
-    math::float3 movement;
-    if (isRotating && !io.WantTextInput)
+    math::float3 movement{0, 0, -io.MouseWheel * k_wheelStep};
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Middle))
     {
-        movement.x =
-            static_cast<float>(ImGui::IsKeyDown(ImGuiKey_D)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_A));
-        movement.y =
-            static_cast<float>(ImGui::IsKeyDown(ImGuiKey_E)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_Q));
-        movement.z =
-            static_cast<float>(ImGui::IsKeyDown(ImGuiKey_S)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_W));
-        const float speed = io.KeyShift ? 8.0f : 3.0f;
-        movement = movement * (speed * std::clamp(io.DeltaTime, 0.0f, 0.1f));
+        movement.x = -delta.x * k_mouseSensitivity;
+        movement.y = delta.y * k_mouseSensitivity;
     }
-    movement.z -= io.MouseWheel * 0.5f;
     if (movement != math::float3{})
     {
         auto rotated = math::rotate(camera.rotation, movement);
@@ -73,8 +88,11 @@ void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAct
         }
     }
     if (hasChanged && camera.to_matrix().has_value())
+    {
         emit_editor_action(a_actions, EditorActionKind::SetSceneViewCamera, {}, camera);
+    }
 }
+
 /// @brief Dock されていない場合も両方の View を並べて表示できる初期位置を決める
 void set_view_panel_position(const EditorUiContext &a_context, bool a_isGameView)
 {
@@ -132,15 +150,6 @@ bool draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
         ImGui::TextUnformatted(a_context.text("Scene View unavailable.", "シーンビューを利用できません。"));
         return false;
     }
-    {
-        EditorDisabledScope disabled(!a_context.sceneViewCamera);
-        if (ImGui::SmallButton(a_context.text("Reset Camera", "カメラをリセット###Reset Camera")))
-        {
-            emit_editor_action(a_actions, EditorActionKind::ResetSceneViewCamera);
-        }
-    }
-    ImGui::TextDisabled(a_context.text("RMB + WASD/QE: move | RMB drag: look | Wheel: dolly",
-                                       "右ボタン＋WASD/QE で移動、右ドラッグで視点変更、ホイールで前後移動"));
     const bool isVisible = draw_view_image(a_context, a_context.sceneTextureId);
     if (isVisible)
     {
