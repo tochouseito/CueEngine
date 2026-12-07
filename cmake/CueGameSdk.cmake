@@ -19,8 +19,9 @@ function(cue_add_standalone_game_project a_file)
     get_filename_component(taskProjectRoot "${taskProject}" DIRECTORY)
     string(TOLOWER "${taskProjectRoot}" taskActualProjectRoot)
     string(TOLOWER "${CMAKE_SOURCE_DIR}" taskExpectedProjectRoot)
-    if(NOT taskActualProjectRoot STREQUAL taskExpectedProjectRoot)
-        message(FATAL_ERROR "The standalone Cue project must belong to the open game folder")
+    if(NOT taskExpectedProjectRoot STREQUAL taskActualProjectRoot AND
+       NOT taskExpectedProjectRoot STREQUAL "${taskActualProjectRoot}/assets")
+        message(FATAL_ERROR "Open the Cue project directory or its Assets directory")
     endif()
 
     # 既存 SDK Module の相対参照を依存の生成中だけに閉じ、ゲーム Source の Root は別に保持する

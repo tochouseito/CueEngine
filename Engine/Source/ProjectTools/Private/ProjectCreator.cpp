@@ -310,16 +310,24 @@ Result<ProjectCreation> create_project(IFileSystem &a_files, const Path &a_templ
             substitute(text, "@CAMERA_ID@", ids[2]);
             substitute(text, "@CUBE_ID@", ids[3]);
             substitute(text, "@SCRIPT_ID@", ids[4]);
-            std::string output(relative);
+            std::string output = isWorkspace ? std::string(relativeName) : "Assets/" + std::string(relativeName);
             if (output.ends_with(".in"))
+            {
                 output.resize(output.size() - 3);
+            }
+            // Project Root の入口は外部 Build に使い、IDE は同じ入口を Assets から使う
+            if (isWorkspace && relativeName != ".gitignore")
+            {
+                planned.push_back({"Assets/" + output, text});
+            }
             planned.push_back({std::move(output), std::move(text)});
         }
         planned.push_back(
             {a_desc.applicationName + ".cueproj",
              "formatVersion=2\nprojectId=" + ids[0] + "\nname=" + a_desc.name +
                  "\napplicationName=" + a_desc.applicationName +
-                 "\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Main.cuescene\ngameTarget=CueGame_" +
+                 "\nsourceRoot=Assets/Source\ncontentRoot=Assets/Content\nstartupScene=Scenes/Main.cuescene\n"
+                 "gameTarget=CueGame_" +
                  a_desc.applicationName + "\nengineVersion=" + a_desc.engineVersion +
                  "\nscriptMode=" + std::string(scriptMode) + "\n"});
         // 同じ親の Staging を所有 Marker で予約し、固定の通常 File だけを CreateNew で作る
@@ -341,7 +349,7 @@ Result<ProjectCreation> create_project(IFileSystem &a_files, const Path &a_templ
         auto existing = a_files.list_directory(*staging.try_value());
         if (!existing.has_value() || existing.try_value()->size() != 1)
             return owner.fail({ErrorCategory::InvalidState, "ProjectCreate.staging_not_empty"});
-        for (const auto *relative : {"Source", "Content", "Content/Scenes"})
+        for (const auto *relative : {"Assets", "Assets/Source", "Assets/Content", "Assets/Content/Scenes"})
         {
             auto directory = staging.try_value()->join(relative);
             if (!directory.has_value())

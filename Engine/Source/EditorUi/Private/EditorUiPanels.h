@@ -242,8 +242,8 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
 [[nodiscard]] Result<void> draw_transform_inspector(const SceneDocument &a_document, const EditorUiContext &a_context,
                                                     EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
-void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                           std::vector<EditorAction> &a_actions);
+void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<const SceneObjectDescriptor> a_objects,
+                           const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
 /// @brief 読込済み Script 型から選び、同じ AddScript 操作要求を作る
 void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              std::vector<EditorAction> &a_actions);

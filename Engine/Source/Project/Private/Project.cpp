@@ -250,10 +250,11 @@ bool is_valid_game_target(std::string_view a_name) noexcept
              name[3] <= '9');
 }
 
-Project::Project(ProjectDescriptor a_descriptor, Path a_file, Path a_source, Path a_content,
+Project::Project(ProjectDescriptor a_descriptor, Path a_file, Path a_ideWorkspace, Path a_source, Path a_content,
                  std::optional<Path> a_startupScene, std::optional<Path> a_gameCmake)
     : m_descriptor(std::move(a_descriptor)), m_file(std::move(a_file)), m_root(m_file.parent()),
-      m_source(std::move(a_source)), m_content(std::move(a_content)), m_startupScene(std::move(a_startupScene)),
+      m_ideWorkspace(std::move(a_ideWorkspace)), m_source(std::move(a_source)), m_content(std::move(a_content)),
+      m_startupScene(std::move(a_startupScene)),
       m_gameCmake(std::move(a_gameCmake))
 {
 }
@@ -341,8 +342,17 @@ Result<Project> Project::load(IFileSystem &a_files, const Path &a_file)
                 return Result<Project>::failure({ErrorCategory::InvalidArgument, "Project.gameTarget.cmake_file"});
             gameCmake = path.take_value();
         }
-        return Result<Project>::success(Project(descriptor.take_value(), file.take_value(), source.take_value(),
-                                                content.take_value(), std::move(startupScene), std::move(gameCmake)));
+        // Source の配置で判定し、従来 Project が素材用に作った Assets は IDE の Root にしない
+        auto workspace = descriptor.try_value()->sourceRoot.utf8().starts_with("Assets/")
+                             ? root.join("Assets")
+                             : Result<Path>::success(root);
+        if (!workspace.has_value())
+        {
+            return Result<Project>::failure(*workspace.try_error());
+        }
+        return Result<Project>::success(Project(descriptor.take_value(), file.take_value(), workspace.take_value(),
+                                                source.take_value(), content.take_value(), std::move(startupScene),
+                                                std::move(gameCmake)));
     }
     catch (const std::bad_alloc &)
     {
@@ -363,6 +373,11 @@ const Path &Project::file() const noexcept
 const Path &Project::root() const noexcept
 {
     return m_root;
+}
+
+const Path &Project::ide_workspace() const noexcept
+{
+    return m_ideWorkspace;
 }
 
 const Path &Project::source_directory() const noexcept

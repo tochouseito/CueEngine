@@ -1,8 +1,10 @@
 # Game SDK は ECS / Runtime / Native Platform を参照せず、C ABI を介して操作する
 add_library(Cue.Script STATIC
     Private/GameObject.cpp
+    Private/InputActionMap.cpp
     Private/Module.cpp
     Private/ScriptTransform.cpp
+    Private/WorldApi.cpp
 )
 target_include_directories(Cue.Script PUBLIC Public)
 target_link_libraries(Cue.Script PUBLIC Cue.Math Cue.ScriptData)

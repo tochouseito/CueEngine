@@ -176,6 +176,8 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
                               ? offsetof(CueScriptEngineApi, set_base_color_texture)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_7
                               ? offsetof(CueScriptEngineApi, read_input)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_8
+                              ? offsetof(CueScriptEngineApi, set_main_camera)
                               : offsetof(CueScriptEngineApi, prefetch_asset);
     g_checkedLegacyPrefix = a_api && a_api->abiVersion == g_legacyAbi && a_api->structSize == expected;
     CueScriptStatus result{};
@@ -217,6 +219,7 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
             return g_module->get_api(0, *a_api);
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
+        a_api->structSize = offsetof(CueScriptModuleApi, set_extended_property);
         if (a_version < CUE_SCRIPT_ABI_VERSION_6)
         {
             a_api->property_info = legacy_property_info;
@@ -918,7 +921,8 @@ int test_abi_negotiation()
 int test_legacy_api_prefix()
 {
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6, CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4,
+         {CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6, CUE_SCRIPT_ABI_VERSION_5,
+          CUE_SCRIPT_ABI_VERSION_4,
           CUE_SCRIPT_ABI_VERSION_3,
           CUE_SCRIPT_ABI_VERSION_2})
     {

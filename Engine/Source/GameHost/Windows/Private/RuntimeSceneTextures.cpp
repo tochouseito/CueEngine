@@ -22,6 +22,33 @@ namespace
 }
 } // namespace
 
+Result<void> RuntimeSceneTextures::replace_scene_assets(ISceneRenderer &a_renderer,
+                                                       std::span<const SceneMeshDesc> a_meshes,
+                                                       std::span<const SceneMaterialDesc> a_materials)
+{
+    if (m_pending)
+    {
+        auto ready = a_renderer.poll_material_update();
+        if (!ready.has_value())
+        {
+            return Result<void>::failure(*ready.try_error());
+        }
+        if (!*ready.try_value())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
+        }
+        m_active = std::move(*m_pending);
+        m_pending.reset();
+    }
+    auto replaced = a_renderer.set_assets(a_meshes, a_materials);
+    if (replaced.has_value())
+    {
+        m_active.clear();
+        m_rejectedIds.clear();
+    }
+    return replaced;
+}
+
 Result<void> RuntimeSceneTextures::begin_update(ISceneRenderer &a_renderer, std::span<const SceneMaterialDesc> a_base,
                                                const materials &a_desired)
 {

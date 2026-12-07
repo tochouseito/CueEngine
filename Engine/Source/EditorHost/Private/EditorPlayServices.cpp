@@ -28,10 +28,8 @@ Result<void> validate_play_file(IFileSystem &a_files, const Path &a_file, const 
 Result<void> validate_editor_play_view(const SceneRenderSnapshot &a_snapshot, float a_aspect,
                                        const RenderCameraData *a_cameraOverride)
 {
-    if (a_snapshot.objects.empty())
+    if (a_snapshot.objects.empty() || (!a_cameraOverride && !a_snapshot.camera))
         return Result<void>::success();
-    if (!a_cameraOverride && !a_snapshot.camera)
-        return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.play.camera_missing"});
     const auto &camera = a_cameraOverride ? *a_cameraOverride : *a_snapshot.camera;
     auto projection = math::perspective_rh_zo(camera.verticalFovRadians, a_aspect, camera.nearClip, camera.farClip);
     if (!projection.has_value())

@@ -167,9 +167,9 @@ std::string user_presets(const Project &a_project, const Path &a_engineRoot, con
 }
 } // namespace
 
-Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_project, const Path &a_engineRoot,
-                                    const Path &a_ideTree, const Path &a_appTree, std::string_view a_platform,
-                                    std::string_view a_architecture, const Path &a_toolchain,
+Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_project, const Path &a_workspace,
+                                    const Path &a_engineRoot, const Path &a_ideTree, const Path &a_appTree,
+                                    std::string_view a_platform, std::string_view a_architecture, const Path &a_toolchain,
                                     const Path &a_distributionPrefix)
 {
     struct PendingFile
@@ -193,17 +193,18 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
     };
     try
     {
-        if (!is_preset_path(a_project.file()) || !is_preset_path(a_engineRoot) || !is_preset_path(a_ideTree) ||
+        if ((a_workspace.utf8() != a_project.root().utf8() && a_workspace.utf8() != a_project.ide_workspace().utf8()) ||
+            !is_preset_path(a_project.file()) || !is_preset_path(a_engineRoot) || !is_preset_path(a_ideTree) ||
             !is_preset_path(a_appTree) || (!a_toolchain.is_empty() && !is_preset_path(a_toolchain)) ||
             (!a_distributionPrefix.is_empty() && !is_preset_path(a_distributionPrefix)))
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.preset_path"});
-        for (const auto &directory : {a_project.root(), a_engineRoot, a_ideTree, a_appTree})
+        for (const auto &directory : {a_workspace, a_engineRoot, a_ideTree, a_appTree})
         {
             auto valid = validate_parent_directories(a_files, directory);
             if (!valid.has_value())
                 return valid;
         }
-        auto userFile = a_project.root().join("CMakeUserPresets.json");
+        auto userFile = a_workspace.join("CMakeUserPresets.json");
         if (!userFile.has_value())
             return Result<void>::failure(*userFile.try_error());
         auto userInfo = a_files.stat(*userFile.try_value());
@@ -222,7 +223,7 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
         }
         for (const auto *name : {"CMakeLists.txt", "CMakePresets.json"})
         {
-            auto destination = a_project.root().join(name);
+            auto destination = a_workspace.join(name);
             auto source = a_engineRoot.join(std::string("Templates/GameWorkspace/") + name);
             if (!destination.has_value() || !source.has_value())
                 return Result<void>::failure(destination.has_value() ? *source.try_error() : *destination.try_error());
@@ -312,7 +313,7 @@ bool is_game_workspace_current(IFileSystem &a_files, const Project &a_project, c
         }
         return false;
     };
-    if (!setting_is("CMAKE_HOME_DIRECTORY", a_project.root().utf8()) ||
+    if (!setting_is("CMAKE_HOME_DIRECTORY", a_project.ide_workspace().utf8()) ||
         !setting_is("CMAKE_COMMAND", a_cmake.utf8()) || !setting_is("CUE_ENGINE_ROOT", a_engineRoot.utf8()) ||
         !setting_is("CUE_GAME_PROJECT", a_project.file().utf8()))
     {
@@ -327,8 +328,8 @@ bool is_game_workspace_current(IFileSystem &a_files, const Project &a_project, c
                (**info.try_value()).modifiedNanoseconds <= a_stamp;
     };
     const auto rootPrefix = a_project.root().utf8() + '/';
-    const auto shared = a_project.root().join("CMakePresets.json");
-    const auto local = a_project.root().join("CMakeUserPresets.json");
+    const auto shared = a_project.ide_workspace().join("CMakePresets.json");
+    const auto local = a_project.ide_workspace().join("CMakeUserPresets.json");
     if (!shared.has_value() || !local.has_value())
     {
         return false;

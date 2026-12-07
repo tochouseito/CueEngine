@@ -12,19 +12,33 @@
 
 namespace cue
 {
-Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeObjectIds)
+Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeObjectIds, SceneCameraSource a_camera,
+                                                std::optional<SceneInstanceHandle> a_selectionInstance)
 {
     try
     {
         SceneRenderSnapshot snapshot;
-        std::size_t cameraCount = 0;
         std::optional<Error> validationError;
         bool hasAllocationFailure = false;
         bool hasDirtyTransform = false;
-        auto cameras = a_world.for_each<TransformComponent, CameraComponent>(
-            [&](EntityHandle, TransformComponent &a_transform, CameraComponent &a_camera) -> Result<void>
+        std::optional<EntityHandle> main;
+        if (a_camera == SceneCameraSource::Main)
+        {
+            auto selected = a_world.main_camera();
+            if (!selected.has_value())
             {
-                ++cameraCount;
+                return Result<SceneRenderSnapshot>::failure(*selected.try_error());
+            }
+            main = selected.take_value();
+        }
+        auto cameras = a_world.for_each<TransformComponent, CameraComponent>(
+            [&](EntityHandle a_entity, TransformComponent &a_transform, CameraComponent &a_component) -> Result<void>
+            {
+                // Editor の初期視点用の候補は描画値だけに反映し、World の選択には触れない
+                if (snapshot.camera || (a_camera == SceneCameraSource::Main && main != a_entity))
+                {
+                    return Result<void>::success();
+                }
                 if (a_transform.is_dirty())
                 {
                     hasDirtyTransform = true;
@@ -37,7 +51,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                         validationError = *view.try_error();
                     else
                     {
-                        const auto &projection = a_camera.projection();
+                        const auto &projection = a_component.projection();
                         snapshot.camera = RenderCameraData{view.take_value(), projection.verticalFovRadians,
                                                            projection.nearClip, projection.farClip};
                     }
@@ -66,19 +80,40 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                         else
                         {
                             RenderObjectData object{a_transform.world_matrix(), std::string(a_mesh.mesh_id())};
-                            if (const auto *component = *material.try_value();
-                                component && component->is_active() && !component->material_id().empty())
+                            if (const auto overrideId = a_mesh.material_override(); !overrideId.empty())
+                            {
+                                object.materialId.emplace(overrideId);
+                            }
+                            else if (const auto *component = *material.try_value();
+                                     component && component->is_active() && !component->material_id().empty())
+                            {
                                 object.materialId.emplace(component->material_id());
+                            }
                             object.textureOverride = a_mesh.base_color_texture();
+                            object.baseColorOverride = a_mesh.base_color();
                             if (a_includeObjectIds)
                             {
-                                auto id = a_world.object_id(a_entity);
-                                if (!id.has_value())
+                                // 別 Scene の同じ UUID を Editor の編集対象へ取り違えない
+                                auto owner = a_world.scene_instance(a_entity);
+                                if (!owner.has_value())
                                 {
-                                    validationError = *id.try_error();
+                                    validationError = *owner.try_error();
                                     return Result<void>::success();
                                 }
-                                snapshot.objectIds.emplace_back(*id.try_value());
+                                if (!a_selectionInstance || *a_selectionInstance == *owner.try_value())
+                                {
+                                    auto id = a_world.object_id(a_entity);
+                                    if (!id.has_value())
+                                    {
+                                        validationError = *id.try_error();
+                                        return Result<void>::success();
+                                    }
+                                    snapshot.objectIds.emplace_back(*id.try_value());
+                                }
+                                else
+                                {
+                                    snapshot.objectIds.emplace_back();
+                                }
                             }
                             snapshot.objects.push_back(std::move(object));
                         }
@@ -100,8 +135,6 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                 {ErrorCategory::InvalidState, "RenderScene.transform_not_synchronized"});
         if (validationError)
             return Result<SceneRenderSnapshot>::failure(std::move(*validationError));
-        if ((!snapshot.objects.empty() && cameraCount != 1) || cameraCount > 1)
-            return Result<SceneRenderSnapshot>::failure({ErrorCategory::InvalidArgument, "RenderScene.camera_count"});
         return Result<SceneRenderSnapshot>::success(std::move(snapshot));
     }
     catch (const std::bad_alloc &)

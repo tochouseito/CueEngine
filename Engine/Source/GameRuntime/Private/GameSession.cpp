@@ -9,11 +9,14 @@
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 
+#include "SceneStreaming.h"
+
 namespace cue
 {
 GameSession::GameSession(CreateToken, std::unique_ptr<World> a_world, SceneInstanceHandle a_instance,
-                         ScriptSystem *a_scripts) noexcept
-    : m_owner(std::this_thread::get_id()), m_world(std::move(a_world)), m_instance(a_instance), m_scripts(a_scripts)
+                         ScriptSystem *a_scripts, std::unique_ptr<SceneStreaming> a_scenes) noexcept
+    : m_owner(std::this_thread::get_id()), m_scenes(std::move(a_scenes)), m_world(std::move(a_world)),
+      m_instance(a_instance), m_scripts(a_scripts)
 {
 }
 
@@ -32,11 +35,13 @@ GameSession::~GameSession()
 
 Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                                                          std::unique_ptr<RuntimeGameModule> a_module,
-                                                         scriptDiagnosticCallback a_report, ResourceManager *a_assets)
+                                                         scriptDiagnosticCallback a_report, ResourceManager *a_assets,
+                                                         SceneLoadingConfig a_scenes)
 {
     using SessionResult = Result<std::unique_ptr<GameSession>>;
     try
     {
+        std::unique_ptr<SceneStreaming> scenes;
         auto created = World::create();
         if (!created.has_value())
             return SessionResult::failure(*created.try_error());
@@ -44,10 +49,15 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         auto instance = instantiate_scene(a_scene, *world);
         if (!instance.has_value())
             return SessionResult::failure(*instance.try_error());
+        if (a_assets != nullptr)
+        {
+            scenes = std::make_unique<SceneStreaming>(*a_assets, *instance.try_value(), std::move(a_scenes));
+        }
         auto attached = attach_scene_scripts(a_scene, *world, *instance.try_value());
         if (!attached.has_value())
             return SessionResult::failure(*attached.try_error());
-        auto createdSystem = ScriptSystem::create(std::move(a_module), std::move(a_report), a_assets);
+        auto createdSystem = ScriptSystem::create(std::move(a_module), std::move(a_report), a_assets,
+                                                  scenes ? scenes->services() : ScriptSceneServices{});
         if (!createdSystem.has_value())
             return SessionResult::failure(*createdSystem.try_error());
         auto *scripts = createdSystem.try_value()->get();
@@ -58,7 +68,8 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         if (!initialized.has_value())
             return SessionResult::failure(*initialized.try_error());
         return SessionResult::success(
-            std::make_unique<GameSession>(CreateToken{}, std::move(world), *instance.try_value(), scripts));
+            std::make_unique<GameSession>(CreateToken{}, std::move(world), *instance.try_value(), scripts,
+                                          std::move(scenes)));
     }
     catch (...)
     {
@@ -83,6 +94,15 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
     if (!access.has_value())
         return access;
     ScopedFlag busy(m_isBusy);
+    if (m_scenes)
+    {
+        auto advanced = m_scenes->advance(*m_world, *m_scripts);
+        if (!advanced.has_value())
+        {
+            m_failure = *advanced.try_error();
+            return advanced;
+        }
+    }
     // その更新で実行される Script へ値を共有し、停止 Callback に古い押下や移動を渡さない
     m_scripts->set_input_frame(a_input);
     auto updated = m_world->update(a_deltaTime);
@@ -102,7 +122,7 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
     if (!access.has_value())
         return Result<SceneRenderSnapshot>::failure(*access.try_error());
     ScopedFlag busy(m_isBusy);
-    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds);
+    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, SceneCameraSource::Main, m_instance);
     if (!snapshot.has_value())
         m_failure = *snapshot.try_error();
     return snapshot;
@@ -139,6 +159,7 @@ Result<void> GameSession::shutdown()
     m_isStopped = true;
     m_scripts = nullptr;
     m_world.reset();
+    m_scenes.reset();
     return m_failure ? Result<void>::failure(*m_failure) : Result<void>::success();
 }
 

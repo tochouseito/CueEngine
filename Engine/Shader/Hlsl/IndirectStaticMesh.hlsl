@@ -8,6 +8,8 @@ struct Candidate
     uint transformIndex;
     uint groupIndex;
     uint materialId;
+    // StaticMesh と共有する描画候補のレコード幅を維持する
+    float4 baseColorOverride;
 };
 
 struct MeshRange

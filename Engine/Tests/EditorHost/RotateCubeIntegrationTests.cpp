@@ -49,6 +49,11 @@ template <typename T> bool succeeded(const cue::Result<T> &a_result)
 class NativeDebugIde final : public cue::IEditorIdeService
 {
   public:
+    /// @brief Debugger の接続先が Open Folder と同じ Workspace を使うことを確認する
+    explicit NativeDebugIde(const cue::Path &a_workspace) : m_workspace(a_workspace)
+    {
+    }
+
     /// @brief Folder 起動は Debug Play から要求されない
     cue::Result<void> open_folder(const cue::Path &) override
     {
@@ -62,8 +67,13 @@ class NativeDebugIde final : public cue::IEditorIdeService
     }
 
     /// @brief Editor が渡した PID に接続し、初回 Breakpoint を続行するまで完了を通知しない
-    cue::Result<void> attach_debugger(const cue::Path &, std::uint32_t a_processId, const cue::Path &) override
+    cue::Result<void> attach_debugger(const cue::Path &a_workspace, std::uint32_t a_processId,
+                                      const cue::Path &) override
     {
+        if (a_workspace.utf8() != m_workspace.utf8())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "RotateCube.debug_workspace"});
+        }
         if (!m_debugger.attach(a_processId))
         {
             return cue::Result<void>::failure(
@@ -119,6 +129,7 @@ class NativeDebugIde final : public cue::IEditorIdeService
     }
 
   private:
+    cue::Path m_workspace;
     cue::tests::DebugConnection m_debugger;
     cue::IdeStatus m_status;
 };
@@ -293,7 +304,7 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(succeeded(data));
     config.storage.dataRootOverride = data.take_value();
     config.gameBuildService = builder.take_value();
-    config.ideService = std::make_unique<NativeDebugIde>();
+    config.ideService = std::make_unique<NativeDebugIde>(project.try_value()->ide_workspace());
     config.createBackend = [](cue::IFileSystem *a_files, cue::Clock &a_clock)
     {
         auto backend = cue::dx12::DX12Backend::create(cue::dx12::AdapterSelection::Warp, {}, a_files, &a_clock);

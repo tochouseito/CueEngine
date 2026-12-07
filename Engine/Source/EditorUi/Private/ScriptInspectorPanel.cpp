@@ -1,7 +1,7 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
-#include <cmath>
+#include <array>
 #include <utility>
 
 namespace cue
@@ -58,6 +58,118 @@ void draw_property_migration(ScriptPropertyCompatibility a_compatibility, const 
         break;
     }
 }
+
+/// @brief Enum と永続参照は表示名を選択し、保存値には ID だけを記録する
+bool draw_property_choices(ScriptPropertyValue &a_value, const ScriptPropertyDescriptor *a_metadata,
+                           std::span<const SceneObjectDescriptor> a_objects, const EditorUiContext &a_context)
+{
+    const bool isEnum = a_value.kind == ScriptPropertyKind::Enum;
+    const char *none = a_context.text("None", "なし");
+    const char *name = a_value.text.empty() ? none : a_value.text.c_str();
+    if (isEnum && a_metadata)
+    {
+        const auto found = std::ranges::find(a_metadata->options, a_value.text, &ScriptPropertyOption::id);
+        if (found != a_metadata->options.end())
+        {
+            name = found->displayName.c_str();
+        }
+    }
+    else if (a_value.kind == ScriptPropertyKind::Object)
+    {
+        const auto found = std::ranges::find(a_objects, a_value.text, &SceneObjectDescriptor::objectId);
+        if (found != a_objects.end())
+        {
+            name = found->name.c_str();
+        }
+    }
+    else
+    {
+        const auto found = std::ranges::find_if(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_ref)
+        {
+            return a_ref.kind == a_value.kind && a_ref.id == a_value.text;
+        });
+        if (found != a_context.scriptReferences.end())
+        {
+            name = found->name.c_str();
+        }
+    }
+    if (!ImGui::BeginCombo("##Value", name))
+    {
+        return false;
+    }
+    ScriptComboScope combo;
+    if (!isEnum && ImGui::Selectable(none, a_value.text.empty()))
+    {
+        a_value.text.clear();
+        return true;
+    }
+    const auto select = [&](const std::string &a_id, const std::string &a_name)
+    {
+        ScriptIdScope id(a_id.c_str());
+        if (ImGui::Selectable(a_name.c_str(), a_value.text == a_id))
+        {
+            a_value.text = a_id;
+            return true;
+        }
+        return false;
+    };
+    if (isEnum && a_metadata)
+    {
+        return std::ranges::any_of(a_metadata->options, [&](const ScriptPropertyOption &a_option)
+        {
+            return select(a_option.id, a_option.displayName);
+        });
+    }
+    if (a_value.kind == ScriptPropertyKind::Object)
+    {
+        return std::ranges::any_of(a_objects, [&](const SceneObjectDescriptor &a_object)
+        {
+            return select(a_object.objectId, a_object.name);
+        });
+    }
+    return std::ranges::any_of(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_reference)
+    {
+        return a_reference.kind == a_value.kind && select(a_reference.id, a_reference.name);
+    });
+}
+
+/// @brief 保存形式に合わせ、入力が確定した項目だけを編集候補として返す
+bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescriptor *a_metadata,
+                         std::span<const SceneObjectDescriptor> a_objects, const EditorUiContext &a_context)
+{
+    ImGui::SetNextItemWidth(-1);
+    constexpr auto k_confirm = ImGuiInputTextFlags_EnterReturnsTrue;
+    switch (a_value.kind)
+    {
+    case ScriptPropertyKind::Number:
+        return ImGui::InputDouble("##Value", &a_value.number, 0, 0, "%.3f", k_confirm);
+    case ScriptPropertyKind::Boolean:
+        return ImGui::Checkbox("##Value", &a_value.boolean);
+    case ScriptPropertyKind::String:
+    {
+        std::array<char, k_maxScriptPropertyTextBytes + 1> buffer{};
+        std::copy_n(a_value.text.data(), (std::min)(a_value.text.size(), buffer.size() - 1), buffer.data());
+        if (ImGui::InputText("##Value", buffer.data(), buffer.size(), k_confirm))
+        {
+            a_value.text = buffer.data();
+            return true;
+        }
+        return false;
+    }
+    case ScriptPropertyKind::Vector2:
+    case ScriptPropertyKind::Vector3:
+    case ScriptPropertyKind::Vector4:
+        return ImGui::InputScalarN("##Value", ImGuiDataType_Float, a_value.vector.data(),
+                                  static_cast<int>(script_vector_size(a_value.kind)), nullptr, nullptr, "%.3f", k_confirm);
+    case ScriptPropertyKind::Enum:
+    case ScriptPropertyKind::Scene:
+    case ScriptPropertyKind::Prefab:
+    case ScriptPropertyKind::Asset:
+    case ScriptPropertyKind::Object:
+        return draw_property_choices(a_value, a_metadata, a_objects, a_context);
+    }
+    return false;
+}
 } // namespace
 
 void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
@@ -77,8 +189,8 @@ void draw_script_type_choices(const SceneObjectDescriptor &a_object, const Edito
     }
 }
 
-void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                           std::vector<EditorAction> &a_actions)
+void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<const SceneObjectDescriptor> a_objects,
+                           const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
 {
     // 子の終了・再起動で未確定の入力 Buffer を編集正本や別 Session へ持ち越さない
     ScriptIdScope modeId(a_context.isPlaying ? "PlayScripts" : "AuthoringScripts");
@@ -223,23 +335,14 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
             {
                 EditorDisabledScope disabled(!isCompatible || !metadata || !metadata->can_edit() ||
                                              a_context.isPlayBusy);
-                if (value.kind == ScriptPropertyKind::Number)
-                {
-                    ImGui::SetNextItemWidth(-1);
-                    changed =
-                        ImGui::InputDouble("##Value", &value.number, 0, 0, "%.3f", ImGuiInputTextFlags_EnterReturnsTrue);
-                }
-                else if (value.kind == ScriptPropertyKind::Boolean)
-                {
-                    changed = ImGui::Checkbox("##Value", &value.boolean);
-                }
+                changed = draw_property_value(value, metadata, a_objects, a_context);
             }
             // 新しい Schema の未知 ID は追加された項目の可能性があるため、削除とは判定しない
             if (type && script.schemaVersion <= type->schemaVersion && index < script.properties.size())
             {
                 draw_property_migration(check_saved_script_property(metadata, property.kind), a_context);
             }
-            if (changed && (value.kind != ScriptPropertyKind::Number || std::isfinite(value.number)))
+            if (changed && is_valid_script_property_value(value))
             {
                 EditorAction action;
                 action.kind = EditorActionKind::SetScriptProperty;

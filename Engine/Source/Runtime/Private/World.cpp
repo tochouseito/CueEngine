@@ -12,6 +12,7 @@
 #include <Foundation/Utf8.h>
 #include <Jobs/JobSystem.h>
 #include <Memory/MemoryAllocator.h>
+#include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 
 namespace cue
@@ -492,6 +493,10 @@ void World::erase_entity(EntityHandle a_entity)
     if (entry.generation != a_entity.generation ||
         (entry.state != SlotState::Live && entry.state != SlotState::Retiring))
         return;
+    if (m_mainCamera == a_entity)
+    {
+        m_mainCamera = {};
+    }
     ScopedFlag mutation(m_isMutating);
     // 実体の破棄中の再入からも非公開とする
     entry.state = SlotState::Retiring;
@@ -717,10 +722,10 @@ Result<std::vector<EntityHandle>> World::entities() const
 
 Result<void> World::set_parent(EntityHandle a_child, EntityHandle a_parent)
 {
-    auto structure = check_structure();
-    if (!structure.has_value())
+    auto access = check_access();
+    if (!access.has_value())
     {
-        return structure;
+        return access;
     }
     if (!live(a_child) || (a_parent != EntityHandle{} && !live(a_parent)))
     {
@@ -732,16 +737,26 @@ Result<void> World::set_parent(EntityHandle a_child, EntityHandle a_parent)
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "World.set_parent.instance"});
     }
-    if (child.parent == a_parent)
-    {
-        return Result<void>::success();
-    }
     for (auto ancestor = a_parent; live(ancestor); ancestor = storage.slots[ancestor.index].parent)
     {
         if (ancestor == a_child)
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "World.set_parent.cycle"});
         }
+    }
+
+    if (must_defer())
+    {
+        return defer([a_child, a_parent](World &a_world) { return a_world.set_parent(a_child, a_parent); });
+    }
+    auto structure = check_structure();
+    if (!structure.has_value())
+    {
+        return structure;
+    }
+    if (child.parent == a_parent)
+    {
+        return Result<void>::success();
     }
 
     storage.parentCount -= child.parent != EntityHandle{};
@@ -806,7 +821,84 @@ Result<void> World::set_active(EntityHandle a_entity, bool a_active)
     if (!live(a_entity))
         return Result<void>::failure(invalid_handle("World.set_active"));
     m_ecs->set_entity_active(m_entityStorage->slots[a_entity.index].entity, a_active);
+    if (!a_active && m_mainCamera == a_entity)
+    {
+        m_mainCamera = {};
+    }
     return Result<void>::success();
+}
+
+Result<bool> World::can_be_main_camera(EntityHandle a_entity)
+{
+    if (!live(a_entity))
+    {
+        return Result<bool>::success(false);
+    }
+    auto active = is_active(a_entity);
+    if (!active.has_value() || !*active.try_value())
+    {
+        return active;
+    }
+    auto camera = find_component<const CameraComponent>(a_entity);
+    if (!camera.has_value())
+    {
+        return Result<bool>::failure(*camera.try_error());
+    }
+    auto transform = find_component<const TransformComponent>(a_entity);
+    if (!transform.has_value())
+    {
+        return Result<bool>::failure(*transform.try_error());
+    }
+    return Result<bool>::success(*camera.try_value() && (*camera.try_value())->is_active() &&
+                                *transform.try_value() && (*transform.try_value())->is_active());
+}
+
+Result<void> World::set_main_camera(EntityHandle a_entity)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (a_entity != EntityHandle{})
+    {
+        auto valid = can_be_main_camera(a_entity);
+        if (!valid.has_value())
+        {
+            return Result<void>::failure(*valid.try_error());
+        }
+        if (!*valid.try_value())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "World.main_camera.invalid"});
+        }
+    }
+    m_mainCamera = a_entity;
+    return Result<void>::success();
+}
+
+Result<std::optional<EntityHandle>> World::main_camera()
+{
+    using cameraResult = Result<std::optional<EntityHandle>>;
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return cameraResult::failure(*access.try_error());
+    }
+    if (m_mainCamera == EntityHandle{})
+    {
+        return cameraResult::success(std::nullopt);
+    }
+    auto valid = can_be_main_camera(m_mainCamera);
+    if (!valid.has_value())
+    {
+        return cameraResult::failure(*valid.try_error());
+    }
+    if (!*valid.try_value())
+    {
+        m_mainCamera = {};
+        return cameraResult::success(std::nullopt);
+    }
+    return cameraResult::success(m_mainCamera);
 }
 
 Result<void> World::add_system(std::unique_ptr<WorldSystem> a_system, std::int32_t a_priority)

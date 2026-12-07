@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,13 +22,14 @@ struct RenderCameraData final
     float farClip = 1000.0f;
 };
 
-/// @brief 行列と Mesh / Material ID、実行時に指定した CPU Texture の所有参照を保持する
+/// @brief 行列、Mesh / Material ID、実行時の Base Color と CPU Texture を所有する
 struct RenderObjectData final
 {
     math::float4x4 world;
     std::string meshId;
     std::optional<std::string> materialId;
     std::shared_ptr<const TextureResource> textureOverride;
+    std::optional<std::array<float, 4>> baseColorOverride;
 };
 
 /// @brief 更新側から描画側へ Move する所有値。Entity / Component / Window の Pointer は持たない

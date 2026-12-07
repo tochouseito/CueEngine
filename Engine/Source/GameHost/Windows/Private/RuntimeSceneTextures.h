@@ -28,6 +28,10 @@ class RuntimeSceneTextures final
     using materials = std::map<std::string, Material, std::less<>>;
 
   public:
+    /// @brief Scene の描画世代を入れ替え、以前の Texture 上書きを次の Frame で組み直す
+    /// 既存の非同期転送が残る間は旧世代を保ち、呼出側が次の更新境界で再試行する
+    [[nodiscard]] Result<void> replace_scene_assets(ISceneRenderer &a_renderer, std::span<const SceneMeshDesc> a_meshes,
+                                                    std::span<const SceneMaterialDesc> a_materials);
     /// @brief Fence を待たず更新し、この Frame で上書きを採用した Object があるか返す
     /// 完了前の Object は元の Material を使用し、既に提出した Frame は旧世代を保持する
     [[nodiscard]] Result<bool> prepare_frame(ISceneRenderer &a_renderer, std::span<const SceneMaterialDesc> a_base,

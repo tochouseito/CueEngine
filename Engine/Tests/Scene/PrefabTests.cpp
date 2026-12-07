@@ -166,6 +166,25 @@ bool verify_invalid_definitions()
     return true;
 }
 
+/// @brief 新しい Prefab は Script の割当を保持し、v1 は従来の読込み契約を維持する
+bool verify_script_definition()
+{
+    auto text = std::string(k_definition);
+    text += "script.2e6e88c2-1900-4ad9-be5e-000000000004.typeId=game.Spawned\n"
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.schemaVersion=1\n"
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.enabled=true\n"
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.property.angle=vector3:0,90,0\n";
+    CHECK(!Prefab::parse(text).has_value());
+    text.replace(std::string_view("prefabVersion=").size(), 1, "2");
+    const auto prefab = Prefab::parse(text);
+    CHECK(prefab.has_value());
+    const auto &scripts = prefab.try_value()->objects().descriptor().objects.back().scripts;
+    CHECK(scripts.size() == 1 && scripts.front().typeId == "game.Spawned" && scripts.front().properties.size() == 1);
+    const auto &angle = scripts.front().properties.front();
+    CHECK(angle.kind == ScriptPropertyKind::Vector3 && angle.vector[1] == 90);
+    return true;
+}
+
 /// @brief Object を生成した後の親リンク設定に失敗した場合の回収を観測する
 class RejectPrefabComponent final : public WorldSystem
 {
@@ -265,5 +284,5 @@ int main()
 #endif
     const auto prefab = Prefab::parse(k_definition);
     return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_default_transform() &&
-           verify_invalid_definitions() && verify_rollback(*prefab.try_value()) ? 0 : 1;
+           verify_invalid_definitions() && verify_script_definition() && verify_rollback(*prefab.try_value()) ? 0 : 1;
 }

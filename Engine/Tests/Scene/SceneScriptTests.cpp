@@ -56,6 +56,34 @@ int test_schema_evolution(cue::SceneDescriptor a_scene)
     return 0;
 }
 
+/// @brief 追加 Property が旧 Scene の構造を保持して v5 へ移行し、保存・再読込できることを確認する
+int test_extended_properties(cue::SceneDescriptor a_scene)
+{
+    using namespace cue;
+    const auto objectId = a_scene.objects.front().objectId;
+    const auto sceneId = a_scene.sceneId;
+    auto &properties = a_scene.objects.front().scripts.front().properties;
+    properties.push_back({"caption", ScriptPropertyKind::String, 0, false, "  色:赤=blue  "});
+    properties.push_back({"mode", ScriptPropertyKind::Enum, 0, false, "forward"});
+    properties.push_back({"direction", ScriptPropertyKind::Vector2, 0, false, {}, {1.25f, -2.5f}});
+    properties.push_back({"offset", ScriptPropertyKind::Vector3, 0, false, {}, {0.1f, 0, -5}});
+    properties.push_back({"color", ScriptPropertyKind::Vector4, 0, false, {}, {0.1f, 0, 0.5f, 1}});
+    properties.push_back({"scene", ScriptPropertyKind::Scene, 0, false, sceneId});
+    properties.push_back({"prefab", ScriptPropertyKind::Prefab, 0, false, {}});
+    properties.push_back({"asset", ScriptPropertyKind::Asset, 0, false, "cue://engine/mesh/cube"});
+    properties.push_back({"object", ScriptPropertyKind::Object, 0, false, objectId});
+    const auto expected = properties;
+    auto updated = Scene::create(std::move(a_scene));
+    CUE_SCRIPT_SCENE_CHECK(updated.has_value());
+    auto text = updated.try_value()->serialize();
+    CUE_SCRIPT_SCENE_CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=5\n"));
+    auto parsed = Scene::parse(*text.try_value());
+    CUE_SCRIPT_SCENE_CHECK(parsed.has_value() && parsed.try_value()->descriptor().objects.front().scripts.front().properties == expected);
+    text.try_value()->replace(14, 1, "4");
+    CUE_SCRIPT_SCENE_CHECK(!Scene::parse(*text.try_value()).has_value());
+    return 0;
+}
+
 /// @brief 未解決 Script の保存、v1 互換、v2 の厳密な構文・数値検証を確認する
 int main()
 {
@@ -90,6 +118,7 @@ int main()
     auto again = parsed.try_value()->serialize();
     CUE_SCRIPT_SCENE_CHECK(again.has_value() && *again.try_value() == *text.try_value());
     CUE_SCRIPT_SCENE_CHECK(test_schema_evolution(parsed.try_value()->descriptor()) == 0);
+    CUE_SCRIPT_SCENE_CHECK(test_extended_properties(parsed.try_value()->descriptor()) == 0);
 
     // v1 は既存の内容を読み続けるが、Script のある新しい形式を誤って受け入れない
     auto oldVersion = *text.try_value();

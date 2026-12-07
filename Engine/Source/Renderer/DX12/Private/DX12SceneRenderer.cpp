@@ -45,7 +45,10 @@ struct Candidate final
     std::uint32_t transformIndex;
     std::uint32_t groupIndex;
     std::uint32_t materialId;
+    // 負の Alpha は Base Color の上書き指定がないことを示す
+    std::array<float, 4> baseColorOverride;
 };
+constexpr std::array<float, 4> k_noBaseColorOverride{0, 0, 0, -1};
 struct MeshRange final
 {
     std::uint32_t indexCount;
@@ -69,7 +72,8 @@ struct IndirectDraw final
     std::uint32_t instanceStart;
     D3D12_DRAW_INDEXED_ARGUMENTS arguments;
 };
-static_assert(sizeof(Candidate) == 12 && sizeof(MeshRange) == 12 && sizeof(Page) == 12 && sizeof(Batch) == 12);
+static_assert(sizeof(Candidate) == 28 && offsetof(Candidate, baseColorOverride) == 12);
+static_assert(sizeof(MeshRange) == 12 && sizeof(Page) == 12 && sizeof(Batch) == 12);
 static_assert(sizeof(IndirectDraw) == 24 && offsetof(IndirectDraw, arguments) == 4);
 static_assert(sizeof(SceneDebugLine) == 40 && offsetof(SceneDebugLine, color) == 24);
 
@@ -498,7 +502,8 @@ class MeshUploadPass final : public FrameGraphPass
                     frame.selected = SelectedMesh{meshIndex, packed};
                 }
             }
-            candidates.push_back({static_cast<std::uint32_t>(candidates.size()), group->second, materialId});
+            candidates.push_back({static_cast<std::uint32_t>(candidates.size()), group->second, materialId,
+                                  object.baseColorOverride.value_or(k_noBaseColorOverride)});
         }
         if (candidates.empty())
             return Result<void>::success();
@@ -1471,8 +1476,7 @@ class SceneRenderer final : public ISceneRenderer
     {
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped || !m_state->materials || !m_state->meshAssets || m_state->pending.size() >= k_maxFrames ||
-            (m_state->lastPublished && a_frame <= *m_state->lastPublished) || a_snapshot.objects.size() > k_maxDraws ||
-            (!a_snapshot.objects.empty() && !a_snapshot.camera && !a_views.primaryCamera))
+            (m_state->lastPublished && a_frame <= *m_state->lastPublished) || a_snapshot.objects.size() > k_maxDraws)
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.publish_frame"});
         try
         {
@@ -1490,7 +1494,9 @@ class SceneRenderer final : public ISceneRenderer
             }
             for (const auto &object : a_snapshot.objects)
             {
-                if (!math::is_finite(object.world))
+                if (!math::is_finite(object.world) ||
+                    (object.baseColorOverride && !std::ranges::all_of(*object.baseColorOverride, [](float a_value)
+                        { return 0.0f <= a_value && a_value <= 1.0f; })))
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.object"});
                 const bool hasMesh = object.meshId == k_cubeMeshId ? m_state->cube.is_valid()
                                                                   : m_state->meshAssets->contains(object.meshId);

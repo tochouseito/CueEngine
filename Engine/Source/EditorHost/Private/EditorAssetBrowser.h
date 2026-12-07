@@ -11,6 +11,7 @@
 
 namespace cue
 {
+class AssetCatalog;
 class IFileSystem;
 class Project;
 class SceneDocument;
@@ -37,6 +38,10 @@ struct EditorScriptRemoval final
 
 /// @brief Project の公開 Root だけを一覧にする。FileSystem は Owner Thread の呼出中だけ借用する
 [[nodiscard]] Result<std::vector<EditorAssetFolder>> scan_editor_assets(IFileSystem &a_files, const Project &a_project);
+
+/// @brief 表示済みの Content と Catalog から Script 参照の選択肢だけを作る
+[[nodiscard]] std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
+    IFileSystem &a_files, const EditorAssetFolder &a_content, const AssetCatalog &a_catalog);
 
 /// @brief 更新はせず、登録・Source・Scene の削除内容を確認用に作る
 [[nodiscard]] Result<EditorScriptRemoval> inspect_script_removal(IFileSystem &a_files, const Project &a_project,

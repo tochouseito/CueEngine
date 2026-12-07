@@ -52,7 +52,79 @@ struct ParsedScript final
     unsigned fields = 0;
 };
 
-/// @brief v2 の Script Key を所有値へ読む。型の解決は行わず、未知の Script 設定も保持する
+constexpr std::array<std::pair<ScriptPropertyKind, std::string_view>, 11> k_scriptPropertyTags{{
+    {ScriptPropertyKind::Number, "number"}, {ScriptPropertyKind::Boolean, "boolean"},
+    {ScriptPropertyKind::String, "string"}, {ScriptPropertyKind::Enum, "enum"},
+    {ScriptPropertyKind::Vector2, "vector2"}, {ScriptPropertyKind::Vector3, "vector3"},
+    {ScriptPropertyKind::Vector4, "vector4"}, {ScriptPropertyKind::Scene, "scene"},
+    {ScriptPropertyKind::Prefab, "prefab"}, {ScriptPropertyKind::Asset, "asset"},
+    {ScriptPropertyKind::Object, "object"}}};
+
+/// @brief 行の Trim と衝突しない書式から Script の値を読む。未知の型 Tag を拒否する
+bool read_script_property(ScriptPropertyValue &a_property, std::string_view a_value)
+{
+    const auto separator = a_value.find(':');
+    const auto type = std::ranges::find(k_scriptPropertyTags, a_value.substr(0, separator),
+                                        &decltype(k_scriptPropertyTags)::value_type::second);
+    if (separator == std::string_view::npos || type == k_scriptPropertyTags.end())
+    {
+        return false;
+    }
+    a_property.kind = type->first;
+    a_value.remove_prefix(separator + 1);
+    if (a_property.kind == ScriptPropertyKind::Number)
+    {
+        const auto parsed = std::from_chars(a_value.data(), a_value.data() + a_value.size(), a_property.number,
+                                            std::chars_format::general);
+        return parsed.ec == std::errc{} && parsed.ptr == a_value.data() + a_value.size();
+    }
+    if (a_property.kind == ScriptPropertyKind::Boolean)
+    {
+        a_property.boolean = a_value == "true";
+        return a_property.boolean || a_value == "false";
+    }
+    if (const auto count = script_vector_size(a_property.kind); count != 0)
+    {
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            const auto comma = a_value.find(',');
+            const auto axis = a_value.substr(0, comma);
+            const auto parsed = std::from_chars(axis.data(), axis.data() + axis.size(), a_property.vector[index],
+                                                std::chars_format::general);
+            if (parsed.ec != std::errc{} || parsed.ptr != axis.data() + axis.size() ||
+                ((comma == std::string_view::npos) != (index + 1 == count)))
+            {
+                return false;
+            }
+            a_value.remove_prefix(axis.size() + (comma != std::string_view::npos));
+        }
+        return true;
+    }
+    if (a_property.kind == ScriptPropertyKind::String)
+    {
+        if (a_value.size() % 2 != 0 || a_value.size() > k_maxScriptPropertyTextBytes * 2)
+        {
+            return false;
+        }
+        a_property.text.reserve(a_value.size() / 2);
+        while (!a_value.empty())
+        {
+            unsigned byte = 0;
+            const auto parsed = std::from_chars(a_value.data(), a_value.data() + 2, byte, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != a_value.data() + 2)
+            {
+                return false;
+            }
+            a_property.text.push_back(static_cast<char>(byte));
+            a_value.remove_prefix(2);
+        }
+        return true;
+    }
+    a_property.text = a_value;
+    return true;
+}
+
+/// @brief Script Key を所有値へ読む。型の解決は行わず、未知の Script 設定も保持する
 Result<void> store_script(std::vector<ParsedScript> &a_scripts, std::string_view a_key, std::string_view a_value)
 {
     a_key.remove_prefix(7);
@@ -100,23 +172,10 @@ Result<void> store_script(std::vector<ParsedScript> &a_scripts, std::string_view
             std::any_of(script.properties.begin(), script.properties.end(),
                         [&](const auto &a_property) { return a_property.propertyId == property.propertyId; }))
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.script_property_duplicate_or_limit"});
-        if (a_value.starts_with("number:"))
+        if (!read_script_property(property, a_value) || !is_valid_script_property_value(property))
         {
-            property.kind = ScriptPropertyKind::Number;
-            a_value.remove_prefix(7);
-            const auto parsed = std::from_chars(a_value.data(), a_value.data() + a_value.size(), property.number,
-                                                std::chars_format::general);
-            if (parsed.ec != std::errc{} || parsed.ptr != a_value.data() + a_value.size() ||
-                !std::isfinite(property.number))
-                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.script_number"});
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.script_property_value"});
         }
-        else if (a_value == "boolean:true" || a_value == "boolean:false")
-        {
-            property.kind = ScriptPropertyKind::Boolean;
-            property.boolean = a_value == "boolean:true";
-        }
-        else
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.script_property_type"});
         script.properties.push_back(std::move(property));
         return Result<void>::success();
     }
@@ -265,6 +324,60 @@ void append_number(std::string &a_text, float a_value)
     a_text.append(buffer.data(), converted.ptr);
 }
 
+/// @brief Script の値を型 Tag とともに書く。String は前後の空白を失わない UTF-8 の Hex 表現で保存する
+void append_script_property(std::string &a_text, const ScriptPropertyValue &a_value)
+{
+    const auto kind = std::ranges::find(k_scriptPropertyTags, a_value.kind,
+                                        &decltype(k_scriptPropertyTags)::value_type::first);
+    a_text += kind->second;
+    a_text += ':';
+    if (a_value.kind == ScriptPropertyKind::Number)
+    {
+        std::array<char, 64> buffer{};
+        const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), a_value.number,
+                                              std::chars_format::general, std::numeric_limits<double>::max_digits10);
+        a_text.append(buffer.data(), converted.ptr);
+    }
+    else if (a_value.kind == ScriptPropertyKind::Boolean)
+    {
+        a_text += a_value.boolean ? "true" : "false";
+    }
+    else if (const auto count = script_vector_size(a_value.kind); count != 0)
+    {
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            if (index != 0)
+            {
+                a_text += ',';
+            }
+            append_number(a_text, a_value.vector[index]);
+        }
+    }
+    else if (a_value.kind == ScriptPropertyKind::String)
+    {
+        constexpr std::string_view k_hex = "0123456789abcdef";
+        for (const unsigned char byte : a_value.text)
+        {
+            a_text += k_hex[byte >> 4];
+            a_text += k_hex[byte & 15];
+        }
+    }
+    else
+    {
+        a_text += a_value.text;
+    }
+    a_text += '\n';
+}
+
+/// @brief v5 を必要とする型が保存されているか調べる
+bool has_extended_properties(const ScriptDescriptor &a_script)
+{
+    return std::ranges::any_of(a_script.properties, [](const ScriptPropertyValue &a_property)
+    {
+        return a_property.kind != ScriptPropertyKind::Number && a_property.kind != ScriptPropertyKind::Boolean;
+    });
+}
+
 /// @brief Component の既知成分を comma 区切りで Serialize する
 template <typename... T> void append_values(std::string &a_text, std::string_view a_key, T... a_values)
 {
@@ -343,7 +456,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 {
     try
     {
-        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > 4) ||
+        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > 5) ||
             !is_valid_uuid_text(a_descriptor.sceneId) || !valid_name(a_descriptor.name) ||
             a_descriptor.objects.size() > k_maxObjects)
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
@@ -391,6 +504,10 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
                     return Result<Scene>::failure(*valid.try_error());
                 if (!is_valid_uuid_text(script.instanceId) || !scriptIds.insert(script.instanceId).second)
                     return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.script_identity"});
+                if (has_extended_properties(script))
+                {
+                    a_descriptor.formatVersion = 5;
+                }
             }
             // 新しい項目を旧 Reader が無視することを避け、Script を持つ形式を明示する
             if (!object.scripts.empty() && a_descriptor.formatVersion == 1)
@@ -403,7 +520,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
         }
         if (!parents.try_value()->empty())
         {
-            a_descriptor.formatVersion = 4;
+            a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, 4u);
         }
         return Result<Scene>::success(Scene(std::move(a_descriptor), parents.take_value()));
     }
@@ -503,7 +620,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             }
             if (!objectId.empty() && key.starts_with("script."))
             {
-                if (a_isPrefab)
+                if (a_isPrefab && header[0] != "2")
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
                 }
@@ -529,17 +646,21 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                                                        { return a_object.material.has_value(); });
         if (a_isPrefab)
         {
-            if (header[0] != "1" || descriptor.objects.empty())
+            if ((header[0] != "1" && header[0] != "2") || descriptor.objects.empty())
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
             }
-            descriptor.formatVersion = hasMaterials ? 3u : 1u;
+            descriptor.formatVersion = header[0] == "2" ? 5u : hasMaterials ? 3u : 1u;
         }
         else
         {
-            if ((header[0] != "1" && header[0] != "2" && header[0] != "3" && header[0] != "4") ||
+            const bool hasExtended = std::ranges::any_of(descriptor.objects, [](const SceneObjectDescriptor &a_object)
+            {
+                return std::ranges::any_of(a_object.scripts, has_extended_properties);
+            });
+            if ((header[0].size() != 1 || header[0].front() < '1' || header[0].front() > '5') ||
                 (header[0] == "1" && hasScripts) || ((header[0] == "1" || header[0] == "2") && hasMaterials) ||
-                (header[0] != "4" && hasParents))
+                ((header[0] != "4" && header[0] != "5") && hasParents) || (header[0] != "5" && hasExtended))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -794,19 +915,7 @@ Result<std::string> Scene::serialize() const
                 for (const auto &property : script.properties)
                 {
                     text += prefix + "property." + property.propertyId + '=';
-                    if (property.kind == ScriptPropertyKind::Boolean)
-                        text += property.boolean ? "boolean:true\n" : "boolean:false\n";
-                    else
-                    {
-                        // float へ丸めず、公開 Property の double を round-trip 可能な精度で保存する
-                        std::array<char, 64> buffer{};
-                        const auto converted =
-                            std::to_chars(buffer.data(), buffer.data() + buffer.size(), property.number,
-                                          std::chars_format::general, std::numeric_limits<double>::max_digits10);
-                        text += "number:";
-                        text.append(buffer.data(), converted.ptr);
-                        text += '\n';
-                    }
+                    append_script_property(text, property);
                 }
             }
         }

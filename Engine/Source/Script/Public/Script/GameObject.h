@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -88,6 +89,48 @@ class GameObject final
     [[nodiscard]] Result<GameObject> find_by_name(std::string_view a_name) const;
     /// @brief 指定 SceneInstance 内で名前を検索する。欠損・複数一致は失敗とする
     [[nodiscard]] Result<GameObject> find_by_name(CueScriptSceneInstance a_instance, std::string_view a_name) const;
+    /// @brief 同じ Scene Instance 内を永続 Object ID で検索する
+    [[nodiscard]] Result<GameObject> find_by_id(std::string_view a_id) const;
+    /// @brief 指定した Scene Instance 内を永続 Object ID で検索する
+    [[nodiscard]] Result<GameObject> find_by_id(CueScriptSceneInstance a_instance, std::string_view a_id) const;
+    /// @brief Callback 中に世代付きハンドルを解決する。次の Callback まで保持できるのは Handle の値だけ
+    [[nodiscard]] Result<GameObject> resolve(CueScriptEntity a_entity) const;
+    /// @brief 対象が所属する Instance を返す。同じ Scene の別の実体を識別できる
+    [[nodiscard]] Result<CueScriptSceneInstance> scene_instance() const;
+    /// @brief 対象を World の唯一の Main Camera にする。無効な指定では前の選択を維持する
+    [[nodiscard]] Result<void> set_main_camera() const;
+    /// @brief World の Main Camera 選択を解除する
+    [[nodiscard]] Result<void> clear_main_camera() const;
+    /// @brief World の選択値を返す。未選択なら空の Entity Handle を返す
+    [[nodiscard]] Result<CueScriptEntity> main_camera() const;
+    /// @brief Camera の投影設定を検証して置き換える
+    [[nodiscard]] Result<void> set_camera(const ScriptCamera &a_camera) const;
+    /// @brief Script / 描画対象として Entity の有効状態を設定する
+    [[nodiscard]] Result<void> set_active(bool a_active) const;
+    /// @brief 更新の確定境界で Entity を削除する。この呼出以降の検索対象からは外れる
+    [[nodiscard]] Result<void> destroy() const;
+    /// @brief 同じ Instance 内の親へ変更する。未指定ならルートに戻し、Local Transform を保つ
+    [[nodiscard]] Result<void> set_parent(CueScriptEntity a_parent = {}) const;
+    /// @brief 親の非所有 Handle を返す。ルートなら空の値を返す
+    [[nodiscard]] Result<CueScriptEntity> parent() const;
+    /// @brief 直近の World 同期で確定した World Transform を返す
+    [[nodiscard]] Result<math::floatTransform> world_transform() const;
+    /// @brief 個別 Object の線形 RGBA を設定する。空なら Material の値を使う
+    [[nodiscard]] Result<void> set_base_color(std::optional<std::array<float, 4>> a_color) const;
+    /// @brief 所属 Scene で読込済みの Material を対象へ割り当てる
+    [[nodiscard]] Result<void> set_material(CueScriptAssetRequest a_request) const;
+    /// @brief 別 Scene を非同期で読み込み、World の更新境界で追加する要求を返す
+    [[nodiscard]] Result<CueScriptSceneRequest> load_scene(std::string_view a_id) const;
+    /// @brief Prefab を非同期で準備し、独立した Instance として生成する要求を返す
+    [[nodiscard]] Result<CueScriptSceneRequest> spawn_prefab(std::string_view a_id) const;
+    /// @brief 要求の進行状態を待機せずに取得する。Ready の後に loaded_scene を使用できる
+    [[nodiscard]] Result<ScriptAssetStatus> scene_load_status(CueScriptSceneRequest a_request) const;
+    /// @brief 準備が完了した Scene または Prefab の実体を返す。未完了や失敗時は診断を返す
+    [[nodiscard]] Result<CueScriptSceneInstance> loaded_scene(CueScriptSceneRequest a_request) const;
+    /// @brief 公開前の要求を取消する。公開後の実体には unload_scene を使う
+    [[nodiscard]] Result<void> cancel_scene_load(CueScriptSceneRequest a_request) const;
+    /// @brief 指定 Instance を更新境界で World から外す。別 Instance の参照は保つ
+    [[nodiscard]] Result<void> unload_scene(CueScriptSceneInstance a_instance) const;
     /// @brief Host の診断窓口へ通知する。ファイル出力先を Script 側で決めない
     [[nodiscard]] Result<void> report(std::uint32_t a_severity, std::string_view a_text) const;
 
@@ -204,6 +247,10 @@ class GameObject final
     [[nodiscard]] Result<ScriptMeshRenderer> mesh_renderer() const;
     /// @brief 古い ABI の Table を超えて読まず、現在の Asset 操作の利用可否を返す
     [[nodiscard]] bool has_asset_api() const noexcept;
+    /// @brief ABI v9 の追加 Table が利用できるかを確認する
+    [[nodiscard]] bool has_world_api() const noexcept;
+    /// @brief Scene と Prefab の要求入口を共有する
+    [[nodiscard]] Result<CueScriptSceneRequest> submit_scene(std::string_view a_id, bool a_isPrefab) const;
     /// @brief Scene 所属と戻り値を検証し、選択した優先度の入口に ID を渡す
     [[nodiscard]] Result<CueScriptAssetRequest> submit_asset(std::string_view a_id, ScriptAssetKind a_kind,
                                                              bool a_isPrefetch) const;

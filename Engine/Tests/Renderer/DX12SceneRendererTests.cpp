@@ -849,6 +849,30 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     CHECK(solidPixels.has_value() && wireframePixels.has_value() && *wireframePixels.try_value() > 0 &&
           *wireframePixels.try_value() < *solidPixels.try_value() / 2);
     CHECK(wireframeGame.has_value() && *wireframeGame.try_value() == *gamePixel.try_value());
+
+    // 個別の色変更は GPU Material の転送を伴わず、元の Texture を掛け合わせる
+    CHECK(renderer->set_materials(bcMaterials).has_value());
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    auto colorOverride = mippedFrame;
+    colorOverride.objects[0].baseColorOverride = std::array{1.0f, -1.0f, 0.0f, 1.0f};
+    CHECK(!renderer->publish_frame(27, colorOverride).has_value());
+    colorOverride.objects[0].baseColorOverride = std::array{1.0f, 0.25f, 0.0f, 1.0f};
+    secondary.shouldCapture = false;
+    CHECK(draw(27, colorOverride));
+    const auto overridePixel = capture.center();
+    CHECK(overridePixel.has_value() && (*overridePixel.try_value())[0] == 0 &&
+          (*overridePixel.try_value())[1] >= 136 && (*overridePixel.try_value())[1] <= 138 &&
+          (*overridePixel.try_value())[2] == 0);
+    CHECK(check_transfer_delta(*renderer, before, 0, 0));
+
+    // 明示選択した Camera がない Frame も公開でき、描画結果には背景だけが残る
+    colorOverride.camera.reset();
+    CHECK(draw(28, colorOverride));
+    const auto noCameraCenter = capture.center();
+    const auto noCameraEdge = capture.pixel(0, 0);
+    CHECK(noCameraCenter.has_value() && noCameraEdge.has_value() &&
+          *noCameraCenter.try_value() == *noCameraEdge.try_value());
+
     CHECK(verify_debug_messages(*device->device()));
     CHECK(graph->shutdown().has_value());
     graph.reset();

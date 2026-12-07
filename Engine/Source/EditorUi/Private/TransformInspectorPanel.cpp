@@ -379,7 +379,7 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
 }
 
 /// @brief 選択 Object の Component 候補を表示し、Host に編集要求だけを渡す
-void draw_add_component(const SceneObjectDescriptor &a_object, const SceneDescriptor &a_scene,
+void draw_add_component(const SceneObjectDescriptor &a_object,
                         const EditorUiContext &a_context, bool a_isTransformEditing,
                         std::vector<EditorAction> &a_actions)
 {
@@ -412,37 +412,18 @@ void draw_add_component(const SceneObjectDescriptor &a_object, const SceneDescri
         return;
     }
 
-    const bool hasActiveCamera = std::ranges::any_of(a_scene.objects, [](const SceneObjectDescriptor &a_candidate)
-    { return a_candidate.isActive && a_candidate.camera.has_value(); });
     const auto request = [&](EditorComponentKind a_kind)
     {
         emit_editor_action(a_actions, EditorActionKind::AddComponent, a_object.objectId);
         a_actions.back().component = a_kind;
     };
-    if (!a_object.mesh)
+    if (!a_object.mesh && ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）")))
     {
-        const bool needsCamera = a_object.isActive && !hasActiveCamera;
-        if (ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）"), nullptr, false, !needsCamera))
-        {
-            request(EditorComponentKind::Mesh);
-        }
-        if (needsCamera && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        {
-            ImGui::SetTooltip("%s", a_context.text("Add an active camera first.", "先に有効なカメラを追加してください。"));
-        }
+        request(EditorComponentKind::Mesh);
     }
-    if (!a_object.camera)
+    if (!a_object.camera && ImGui::MenuItem(a_context.text("Camera", "カメラ")))
     {
-        const bool hasCameraConflict = a_object.isActive && hasActiveCamera;
-        if (ImGui::MenuItem(a_context.text("Camera", "カメラ"), nullptr, false, !hasCameraConflict))
-        {
-            request(EditorComponentKind::Camera);
-        }
-        if (hasCameraConflict && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        {
-            ImGui::SetTooltip("%s", a_context.text("This scene already has an active camera.",
-                                                   "このシーンには既に有効なカメラがあります。"));
-        }
+        request(EditorComponentKind::Camera);
     }
 
     struct MenuScope final
@@ -586,7 +567,12 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
         request_material(a_actions, a_object.objectId, {});
     }
     drawSection(!a_object.scripts.empty(), a_context.text("Scripts###InspectorScripts", "スクリプト###InspectorScripts"),
-        [&] { draw_script_inspector(a_object, a_context, a_actions); });
+        [&]
+        {
+            const auto &scene = a_context.isPlaying && a_context.playScene ? *a_context.playScene
+                                                                          : a_document.scene().descriptor();
+            draw_script_inspector(a_object, scene.objects, a_context, a_actions);
+        });
 }
 } // namespace
 
@@ -648,7 +634,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
     }
     draw_object_name(a_document, *object, a_context, a_state, a_actions);
     draw_component_sections(*object, a_context, a_document, a_state, a_actions);
-    draw_add_component(*object, *descriptor, a_context, a_document.is_transform_editing(), a_actions);
+    draw_add_component(*object, a_context, a_document.is_transform_editing(), a_actions);
     return Result<void>::success();
 }
 } // namespace cue

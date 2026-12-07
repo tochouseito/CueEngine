@@ -15,6 +15,7 @@ struct Candidate
     uint transformIndex;
     uint groupIndex;
     uint materialId;
+    float4 baseColorOverride;
 };
 
 struct MaterialRecord
@@ -41,6 +42,7 @@ struct PixelInput
     float3 color : COLOR0;
     float2 uv : TEXCOORD0;
     nointerpolation uint materialId : TEXCOORD1;
+    nointerpolation float4 baseColorOverride : TEXCOORD2;
 };
 
 // バッチの各インスタンスに対応するワールド変換と Material を参照する
@@ -52,6 +54,7 @@ PixelInput vs_main(VertexInput input, uint instanceId : SV_InstanceID)
     output.color = 0.15 + 0.75 * abs(input.normal);
     output.uv = input.uv;
     output.materialId = candidate.materialId;
+    output.baseColorOverride = candidate.baseColorOverride;
     return output;
 }
 
@@ -62,11 +65,16 @@ float3 encode_srgb(float3 color)
     return lerp(color * 12.92, 1.055 * pow(color, 1.0 / 2.4) - 0.055, step(0.0031308, color));
 }
 
-// 明示 Material の Texture が未指定なら白を掛ける。Slot 0 は従来の面色を表示する
+// 上書きは色だけを変更する。Material の Texture と既定の面色は必要に応じて引き続き使う
 float4 ps_main(PixelInput input) : SV_Target0
 {
+    const bool hasOverride = input.baseColorOverride.a >= 0.0;
     if (input.materialId == 0)
     {
+        if (hasOverride)
+        {
+            return float4(encode_srgb(input.baseColorOverride.rgb), input.baseColorOverride.a);
+        }
         return float4(input.color, 1.0);
     }
 
@@ -74,6 +82,6 @@ float4 ps_main(PixelInput input) : SV_Target0
     const float4 texel = material.textureIndex == 0
         ? float4(1, 1, 1, 1)
         : baseColorTextures[NonUniformResourceIndex(material.textureIndex)].Sample(baseColorSampler, input.uv);
-    const float4 color = material.baseColor * texel;
+    const float4 color = (hasOverride ? input.baseColorOverride : material.baseColor) * texel;
     return float4(encode_srgb(color.rgb), color.a);
 }

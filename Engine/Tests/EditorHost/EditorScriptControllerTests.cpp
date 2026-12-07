@@ -66,7 +66,7 @@ struct BuildFixture final : cue::IGameBuildService
         current.state = cue::GameBuildState::Configuring;
         if (a_purpose == cue::GameBuildPurpose::IdeProject)
         {
-            current.workspaceDirectory = a_project.root();
+            current.workspaceDirectory = a_project.ide_workspace();
         }
         return cue::Result<void>::success();
     }
@@ -176,17 +176,19 @@ int main()
     CHECK(fixture.isCreated && fixture.files);
     auto &files = *fixture.files;
     const auto projectFile = path(fixture.root.join("Game.cueproj"));
-    CHECK(write(files, path(fixture.root.join("Source/CMakeLists.txt")), "# fixture\n"));
-    CHECK(write(files, path(fixture.root.join("Source/RotateCube.cpp")), "// script fixture\n"));
-    CHECK(write(files, path(fixture.root.join("Source/ScriptSources.cueide")),
+    const auto workspace = path(fixture.root.join("Assets"));
+    CHECK(write(files, path(workspace.join("Source/CMakeLists.txt")), "# fixture\n"));
+    CHECK(write(files, path(workspace.join("Source/RotateCube.cpp")), "// script fixture\n"));
+    CHECK(write(files, path(workspace.join("Source/ScriptSources.cueide")),
                 "formatVersion=1\nscript.sample.RotateCube=RotateCube.cpp\n"));
-    CHECK(files.create_directories(path(fixture.root.join("Content"))).has_value());
+    CHECK(files.create_directories(path(workspace.join("Content"))).has_value());
     CHECK(write(files, projectFile,
                 "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=Controller\n"
-                "applicationName=Controller\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=ControllerGame\n"));
+                "applicationName=Controller\nsourceRoot=Assets/Source\ncontentRoot=Assets/Content\n"
+                "gameTarget=ControllerGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
-    const auto workspace = fixture.root;
+    CHECK(project.try_value()->ide_workspace().utf8() == workspace.utf8());
     CHECK(write(files, path(workspace.join("CMakeLists.txt")), "# fixture workspace\n"));
     BuildFixture build;
     IdeFixture ide;
@@ -234,7 +236,8 @@ int main()
     build.succeed(workspace);
     CHECK(controller.poll().has_value());
     CHECK(ide.sources == 1 && ide.current.sourceLine == 1);
-    CHECK(ide.current.source.utf8() == path(fixture.root.join("Source/RotateCube.cpp")).utf8());
+    CHECK(ide.current.workspaceDirectory.utf8() == workspace.utf8());
+    CHECK(ide.current.source.utf8() == path(workspace.join("Source/RotateCube.cpp")).utf8());
     ide.current.state = cue::IdeState::Succeeded;
     CHECK(controller.poll().has_value());
     CHECK(reloads == 0 && startsDebug == 0 && ide.attaches == 0);

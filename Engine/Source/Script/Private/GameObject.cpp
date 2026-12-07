@@ -221,7 +221,8 @@ Result<void> GameObject::report(std::uint32_t a_severity, std::string_view a_tex
 Result<GameInputFrame> GameObject::input() const
 {
     using inputResult = Result<GameInputFrame>;
-    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_7 || m_api.structSize < sizeof(CueScriptEngineApi) || !m_api.read_input)
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_7 ||
+        m_api.structSize < offsetof(CueScriptEngineApi, set_main_camera) || !m_api.read_input)
     {
         return inputResult::failure({ErrorCategory::InvalidState, "GameObject.input_api"});
     }

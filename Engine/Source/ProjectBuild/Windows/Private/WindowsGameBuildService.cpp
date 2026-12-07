@@ -407,8 +407,10 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
                 return replaceable;
             executable = file.take_value();
         }
-        // Engine を Root としていた旧 Cache は残し、Source Root が異なる新契約の Tree を使う
-        const auto treeSuffix = "WorkspaceV1/" + detail::build_path_identity(m_tools.engineRoot) + '/' +
+        // CMake の Source Root が変わる Assets 配置は、従来の生成先と分ける
+        const auto &configureRoot = a_purpose == GameBuildPurpose::App ? a_project.root() : a_project.ide_workspace();
+        const auto *workspaceVersion = configureRoot.utf8() == a_project.root().utf8() ? "WorkspaceV1/" : "WorkspaceV2/";
+        const auto treeSuffix = workspaceVersion + detail::build_path_identity(m_tools.engineRoot) + '/' +
                                 a_target.platform + '/' + a_target.architecture;
         auto ideTree = a_project.root().join("Intermediate/IDE/" + treeSuffix);
         auto appTree = a_project.root().join("Intermediate/EditorBuild/" + treeSuffix);
@@ -435,8 +437,8 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
             distributionPrefix = prefix.take_value();
         }
         auto workspace = detail::prepare_game_workspace(
-            *m_files, a_project, m_tools.engineRoot, *ideTree.try_value(), *appTree.try_value(), a_target.platform,
-            a_target.architecture, m_installation ? Path{} : m_tools.toolchainFile, distributionPrefix);
+            *m_files, a_project, configureRoot, m_tools.engineRoot, *ideTree.try_value(), *appTree.try_value(),
+            a_target.platform, a_target.architecture, m_installation ? Path{} : m_tools.toolchainFile, distributionPrefix);
         if (!workspace.has_value())
             return workspace;
         auto directory = prepare_directory(*m_files, tree);
@@ -447,10 +449,12 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         status.purpose = a_purpose;
         status.outputDirectory = output.take_value();
         status.executable = std::move(executable);
+        if (a_purpose != GameBuildPurpose::App)
+        {
+            status.workspaceDirectory = configureRoot;
+        }
         if (a_purpose == GameBuildPurpose::IdeProject)
         {
-            // 進行中の要求にも対象を明示し、Editor から同じ Project の IDE 起動を合流させる
-            status.workspaceDirectory = a_project.root();
             if (m_unconfirmedIdeTree.utf8() != tree.utf8() &&
                 detail::is_game_workspace_current(*m_files, a_project, tree, m_tools.cmakeExecutable, m_tools.engineRoot))
             {
@@ -464,12 +468,12 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         std::vector<std::string> arguments{"--preset",
                                            a_purpose == GameBuildPurpose::App ? "cue-app" : "cue-engine",
                                            "-S",
-                                           a_project.root().utf8(),
+                                           configureRoot.utf8(),
                                            "-B",
                                            tree.utf8(),
                                            "-DCUE_GAME_PROJECT=" + a_project.file().utf8()};
         auto process =
-            detail::start_build_process(m_tools.cmakeExecutable, arguments, a_project.root(), m_tools.vcpkgRoot);
+            detail::start_build_process(m_tools.cmakeExecutable, arguments, configureRoot, m_tools.vcpkgRoot);
         if (!process.has_value())
             return Result<void>::failure(*process.try_error());
         // 全準備の成功後に旧結果を切り替え、開始前の入力失敗では再利用可能な結果を保つ
@@ -658,7 +662,6 @@ Result<void> WindowsGameBuildService::poll()
         {
             if (m_status.purpose != GameBuildPurpose::App)
             {
-                m_status.workspaceDirectory = m_project->root();
                 m_unconfirmedIdeTree = {};
                 if (m_status.purpose == GameBuildPurpose::IdeProject)
                 {
@@ -676,8 +679,9 @@ Result<void> WindowsGameBuildService::poll()
                 "--target",
                 m_status.purpose == GameBuildPurpose::App ? "Cue.GameAppPackage" : "Cue.GameProjectBuild",
                 "--parallel"};
-            auto process =
-                detail::start_build_process(m_tools.cmakeExecutable, arguments, m_project->root(), m_tools.vcpkgRoot);
+            const auto &buildRoot = m_status.workspaceDirectory.is_empty() ? m_project->root()
+                                                                          : m_status.workspaceDirectory;
+            auto process = detail::start_build_process(m_tools.cmakeExecutable, arguments, buildRoot, m_tools.vcpkgRoot);
             if (!process.has_value())
                 return fail(*process.try_error());
             m_build = process.take_value();

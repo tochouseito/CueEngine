@@ -8,8 +8,10 @@
 #include <unordered_map>
 #include <utility>
 
+#include <Assets/AssetCatalog.h>
 #include <Editor/SceneDocument.h>
 #include <EditorIde/ScriptSource.h>
+#include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
 #include <Project/Project.h>
 #include <ProjectBuild/GameBuild.h>
@@ -352,7 +354,107 @@ Result<std::unique_ptr<IFile>> lock_asset_operation(IFileSystem &a_files, const 
         return Result<std::unique_ptr<IFile>>::failure(*kind.try_error());
     return a_files.open(*path.try_value(), {FileAccess::ReadWrite, FileCreation::OpenAlways, false, false, false});
 }
+/// @brief Asset header 内の永続 ID を借用する。Object の行は候補にしない
+std::string_view find_reference_id(std::string_view a_text, std::string_view a_key)
+{
+    if (a_text.starts_with("\xef\xbb\xbf"))
+    {
+        a_text.remove_prefix(3);
+    }
+    while (!a_text.empty())
+    {
+        const auto newline = a_text.find('\n');
+        const auto line = trim_line(a_text.substr(0, newline));
+        if (line.starts_with('['))
+        {
+            break;
+        }
+        const auto separator = line.find('=');
+        if (separator != std::string_view::npos && trim_line(line.substr(0, separator)) == a_key)
+        {
+            const auto id = trim_line(line.substr(separator + 1));
+            return is_valid_uuid_text(id) ? id : std::string_view{};
+        }
+        if (newline == std::string_view::npos)
+        {
+            break;
+        }
+        a_text.remove_prefix(newline + 1);
+    }
+    return {};
+}
+
+/// @brief 通常は Asset の先頭だけを読み、ヘッダーが長い場合は既存の Scene 上限まで読み直す
+std::string read_reference_id(IFileSystem &a_files, const Path &a_file, std::string_view a_key)
+{
+    std::array<std::byte, 4096> buffer{};
+    auto opened = a_files.open(a_file);
+    if (!opened.has_value())
+    {
+        return {};
+    }
+    auto count = (*opened.try_value())->read(buffer);
+    if (!count.has_value() || *count.try_value() == 0)
+    {
+        return {};
+    }
+    const std::string_view prefix(reinterpret_cast<const char *>(buffer.data()), *count.try_value());
+    const auto validPrefix = *count.try_value() == buffer.size()
+        ? prefix.substr(0, prefix.find_last_of('\n')) : prefix;
+    const auto id = find_reference_id(validPrefix, a_key);
+    if (!id.empty() || *count.try_value() != buffer.size())
+    {
+        return std::string(id);
+    }
+    opened.take_value().reset();
+    auto full = read_text(a_files, a_file, Scene::k_maxFileBytes);
+    return full.has_value() ? std::string(find_reference_id(*full.try_value(), a_key)) : std::string{};
+}
+
+/// @brief Content Tree 内の Scene と Prefab を表示名つき ID にする
+void collect_scene_choices(IFileSystem &a_files, const EditorAssetFolder &a_folder,
+                           std::vector<EditorScriptReferenceChoice> &a_choices)
+{
+    for (const auto &folder : a_folder.folders)
+    {
+        collect_scene_choices(a_files, folder, a_choices);
+    }
+    for (const auto &asset : a_folder.assets)
+    {
+        const auto extension = asset.path.extension();
+        const bool isScene = extension == ".cuescene";
+        if (!isScene && extension != ".cueprefab")
+        {
+            continue;
+        }
+        auto id = read_reference_id(a_files, asset.path, isScene ? "sceneId" : "prefabId");
+        if (!id.empty())
+        {
+            a_choices.push_back({isScene ? ScriptPropertyKind::Scene : ScriptPropertyKind::Prefab,
+                                 std::move(id), asset.name});
+        }
+    }
+}
 } // namespace
+
+std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
+    IFileSystem &a_files, const EditorAssetFolder &a_content, const AssetCatalog &a_catalog)
+{
+    std::vector<EditorScriptReferenceChoice> choices;
+    collect_scene_choices(a_files, a_content, choices);
+    const auto append = [&](const auto &a_assets)
+    {
+        for (const auto &asset : a_assets)
+        {
+            choices.push_back({ScriptPropertyKind::Asset, asset.assetId, asset.source.filename()});
+        }
+    };
+    append(a_catalog.textures());
+    append(a_catalog.materials());
+    append(a_catalog.models());
+    std::ranges::sort(choices, {}, &EditorScriptReferenceChoice::name);
+    return choices;
+}
 
 Result<std::vector<EditorAssetFolder>> scan_editor_assets(IFileSystem &a_files, const Project &a_project)
 {

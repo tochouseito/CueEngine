@@ -209,18 +209,6 @@ Result<void> EditorApplication::check_access() const
 
 Result<EditorApplication::PreparedPreview> EditorApplication::prepare_preview(const Scene &a_scene)
 {
-    // 描画対象を持つ Document は Preview 可能な Camera を要求し、旧 Document の公開状態を守る
-    std::size_t cameras = 0;
-    bool hasMesh = false;
-    for (const auto &object : a_scene.descriptor().objects)
-    {
-        if (!object.isActive)
-            continue;
-        cameras += object.camera.has_value() ? 1 : 0;
-        hasMesh = hasMesh || object.mesh.has_value();
-    }
-    if ((hasMesh && cameras != 1) || cameras > 1)
-        return Result<PreparedPreview>::failure({ErrorCategory::InvalidArgument, "Editor.preview.camera_count"});
     auto world = m_config.createWorld ? m_config.createWorld() : World::create();
     if (!world.has_value())
         return Result<PreparedPreview>::failure(*world.try_error());

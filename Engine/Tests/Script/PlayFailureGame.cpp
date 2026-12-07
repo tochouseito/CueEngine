@@ -31,6 +31,15 @@ class FailureBehaviour final : public cue::Behaviour
             throw cue::Error{cue::ErrorCategory::InvalidState, "Failure.start.context"};
         }
         m_hasStarted = true;
+        auto camera = find_by_name("Camera");
+        if (camera.has_value())
+        {
+            auto selected = camera.try_value()->set_main_camera();
+            if (!selected.has_value())
+            {
+                throw *selected.try_error();
+            }
+        }
         if (m_mode == 1)
             TerminateProcess(GetCurrentProcess(), 0xc0000005);
         if (m_mode == 2)

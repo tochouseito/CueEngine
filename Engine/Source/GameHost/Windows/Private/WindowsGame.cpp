@@ -208,14 +208,16 @@ void report_script(std::uint32_t a_severity, std::string_view a_message)
 
 /// @brief 検証済み Scene から開始 Snapshot を取得し、World の一意所有を Main へ渡す
 Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScriptGetModuleFunction a_entry,
-                                                   AppValidationMetrics &a_metrics, ResourceManager &a_resources)
+                                                   AppValidationMetrics &a_metrics, ResourceManager &a_resources,
+                                                   SceneLoadingConfig a_loading = {})
 {
     using sessionResult = Result<std::unique_ptr<GameSession>>;
     auto module = RuntimeGameModule::from_static(a_entry);
     if (!module.has_value())
         return sessionResult::failure(*module.try_error());
     a_metrics.isStaticRegistration = true;
-    auto session = GameSession::create(a_scene, module.take_value(), report_script, &a_resources);
+    auto session = GameSession::create(a_scene, module.take_value(), report_script, &a_resources,
+                                       std::move(a_loading));
     if (!session.has_value())
         return session;
     auto snapshot = (*session.try_value())->snapshot();
@@ -236,6 +238,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     std::unique_ptr<ProductPack> runtimeSource;
     std::unique_ptr<GameSession> session;
     std::unique_ptr<ISceneRenderer> renderer;
+    std::vector<SceneMaterialDesc> activeMaterials;
     RuntimeSceneTextures textures;
     WindowsGameInput input;
     dx12::DX12PipelineManager *pipelines = nullptr;
@@ -327,14 +330,27 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     config.callbacks.initializeRenderer = [&](IBackend &a_backend, std::uint32_t, std::uint32_t)
     {
         auto &assets = content->source->startupAssets;
-        auto created = create_scene_renderer(a_backend, assets.builtinCube.get(), a_startup.streamingGpuTextureBytes);
+        // 後から読み込む Scene でも固定 ID の Cube を利用できるように初期登録を維持する
+        std::optional<MeshData> fallbackCube;
+        if (!assets.builtinCube)
+        {
+            auto cube = create_cube_mesh();
+            if (!cube.has_value())
+            {
+                return Result<void>::failure(*cube.try_error());
+            }
+            fallbackCube.emplace(cube.take_value());
+        }
+        const auto *cube = assets.builtinCube ? assets.builtinCube.get() : &*fallbackCube;
+        auto created = create_scene_renderer(a_backend, cube, a_startup.streamingGpuTextureBytes);
         if (!created.has_value())
             return Result<void>::failure(*created.try_error());
         renderer = created.take_value();
         auto published = renderer->set_assets(assets.render.meshes, assets.render.materials);
         if (published.has_value())
         {
-            // Material は動的 Texture の Base Color に使う。Mesh の登録入力だけを返却する
+            // Texture 上書きは、現在公開中の Material の Base Color を参照する
+            activeMaterials = std::move(assets.render.materials);
             assets.render.meshes = {};
             assets.builtinCube.reset();
         }
@@ -361,7 +377,54 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         auto started = start_runtime_resources(*runtimeSource, jobs, a_startup);
         if (!started.has_value())
             return started;
-        auto created = start_session(content->scene, a_entry, a_metrics, *runtimeSource->resources);
+        SceneLoadingConfig loading;
+        loading.jobs = jobs;
+        if (runtimeSource->pack)
+        {
+            loading.parseScene = [&](const SceneResource &a_resource) -> Result<Scene>
+            {
+                auto id = AssetId::parse(a_resource.assetId, AssetKind::Scene);
+                if (!id.has_value())
+                {
+                    return Result<Scene>::failure(*id.try_error());
+                }
+                auto entry = runtimeSource->pack->lookup(*id.try_value());
+                if (!entry.has_value())
+                {
+                    return Result<Scene>::failure(*entry.try_error());
+                }
+                return Scene::parse_packed(a_resource.bytes(), *id.try_value(), (*entry.try_value())->dependencies);
+            };
+        }
+        loading.startupModels = std::move(runtimeSource->startupAssets.models);
+        loading.startupMaterials = std::move(runtimeSource->startupAssets.materials);
+        loading.publishAssets = [&](std::span<const std::shared_ptr<const ModelResource>> a_models,
+                                    std::span<const std::shared_ptr<const MaterialResource>> a_materials)
+        {
+            std::vector<SceneMeshDesc> meshes;
+            std::vector<SceneMaterialDesc> materials;
+            meshes.reserve(a_models.size());
+            materials.reserve(a_materials.size());
+            for (const auto &model : a_models)
+            {
+                if (model->asset.assetId != k_cubeMeshId)
+                {
+                    meshes.push_back({model->asset.assetId, model->mesh});
+                }
+            }
+            for (const auto &material : a_materials)
+            {
+                materials.push_back({material->material.assetId, material->material.baseColor, material->texture});
+            }
+            auto published = textures.replace_scene_assets(*renderer, meshes, materials);
+            if (published.has_value())
+            {
+                activeMaterials = std::move(materials);
+            }
+            return published;
+        };
+        auto created = start_session(content->scene, a_entry, a_metrics, *runtimeSource->resources,
+                                     std::move(loading));
         if (!created.has_value())
             return Result<void>::failure(*created.try_error());
         session = created.take_value();
@@ -380,8 +443,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         if (!snapshot.has_value())
             return Result<void>::failure(*snapshot.try_error());
         observe_app_snapshot(a_metrics, *snapshot.try_value());
-        auto bound = textures.prepare_frame(*renderer, runtimeSource->startupAssets.render.materials,
-                                            *snapshot.try_value());
+        auto bound = textures.prepare_frame(*renderer, activeMaterials, *snapshot.try_value());
         if (!bound.has_value())
             return Result<void>::failure(*bound.try_error());
         auto published = renderer->publish_frame(a_frame.frameIndex, snapshot.take_value());

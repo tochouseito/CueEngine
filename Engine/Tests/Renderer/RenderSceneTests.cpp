@@ -77,6 +77,12 @@ bool verify_extraction()
     auto cubeEntity = world->find_by_id(*instance.try_value(), cube.objectId);
     auto cameraEntity = world->find_by_id(*instance.try_value(), camera.objectId);
     CHECK(cubeEntity.has_value() && cameraEntity.has_value());
+    auto noMain = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Main);
+    CHECK(noMain.has_value() && !noMain.try_value()->camera && noMain.try_value()->objects.size() == 1);
+    CHECK(world->set_main_camera(*cameraEntity.try_value()).has_value());
+    CHECK(!world->set_main_camera(*cubeEntity.try_value()).has_value());
+    const auto originalMain = world->main_camera();
+    CHECK(originalMain.has_value() && *originalMain.try_value() == *cameraEntity.try_value());
     auto transform = world->get_component<cue::TransformComponent>(*cubeEntity.try_value());
     CHECK(transform.has_value());
     auto moved = (*transform.try_value())->local();
@@ -100,18 +106,24 @@ bool verify_extraction()
           independent.camera->view.values[3][0] == 0);
 
     CHECK(world->set_active(*cameraEntity.try_value(), false).has_value());
-    auto missing = cue::extract_render_scene(*world);
-    CHECK(!missing.has_value() && missing.try_error()->operation == "RenderScene.camera_count");
+    auto missing = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Main);
+    CHECK(missing.has_value() && !missing.try_value()->camera);
     CHECK(world->set_active(*cameraEntity.try_value(), true).has_value());
     auto extra = world->create_entity(*instance.try_value(), "extra-camera", "Extra Camera");
     CHECK(extra.has_value());
     CHECK(world->add_component<cue::TransformComponent>(*extra.try_value()).has_value());
     CHECK(world->add_component<cue::CameraComponent>(*extra.try_value()).has_value());
     CHECK(world->update(std::chrono::nanoseconds{1}).has_value());
-    auto duplicated = cue::extract_render_scene(*world);
-    CHECK(!duplicated.has_value() && duplicated.try_error()->operation == "RenderScene.camera_count");
+    auto duplicated = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Main);
+    CHECK(duplicated.has_value() && !duplicated.try_value()->camera);
+    CHECK(world->set_main_camera(*extra.try_value()).has_value());
+    auto selected = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Main);
+    CHECK(selected.has_value() && selected.try_value()->camera &&
+          selected.try_value()->camera->view.values[3][0] == 0);
     CHECK(world->destroy_entity(*extra.try_value()).has_value());
     CHECK(world->update(std::chrono::nanoseconds{1}).has_value());
+    const auto removedMain = world->main_camera();
+    CHECK(removedMain.has_value() && !removedMain.try_value()->has_value());
     CHECK(cue::extract_render_scene(*world).has_value());
     bool rejected = false;
     std::thread other(

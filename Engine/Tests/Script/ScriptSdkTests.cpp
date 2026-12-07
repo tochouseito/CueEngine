@@ -178,8 +178,13 @@ int test_property_binding()
 {
     struct Configurable final : cue::Behaviour
     {
+        enum class Mode { Forward, Reverse };
         float speed = 0;
         bool isEnabled = false;
+        std::string title;
+        cue::math::float3 target;
+        cue::ScriptSceneRef nextScene;
+        Mode mode = Mode::Forward;
     };
     auto speed = cue::bind_script_property("speed", "Speed", &Configurable::speed, 90.0f,
                                            [](double a_value) { return a_value <= 36000.0; });
@@ -198,8 +203,22 @@ int test_property_binding()
              .has_value() &&
         instance.speed == 90);
 
-    auto registration =
-        cue::make_script_registration<Configurable>("test.config", "Config", 1, {speed, enabled});
+    const auto title = cue::bind_script_property("title", "Title", &Configurable::title, "Test title");
+    const auto target = cue::bind_script_property("target", "Target", &Configurable::target,
+                                                  cue::math::float3{1, 2, 3});
+    const auto scene = cue::bind_script_property("nextScene", "Next Scene", &Configurable::nextScene,
+        cue::ScriptSceneRef{"3853fa64-df01-4042-904d-000000000020"});
+    const auto mode = cue::bind_script_enum("mode", "Mode", &Configurable::mode, Configurable::Mode::Reverse,
+        {{"forward", "Forward", Configurable::Mode::Forward}, {"reverse", "Reverse", Configurable::Mode::Reverse}});
+    CUE_SCRIPT_CHECK(title.setter(instance, title.descriptor.default_value()).has_value() &&
+                     instance.title == "Test title");
+    CUE_SCRIPT_CHECK(target.setter(instance, target.descriptor.default_value()).has_value() && instance.target.z == 3);
+    CUE_SCRIPT_CHECK(scene.setter(instance, scene.descriptor.default_value()).has_value() &&
+                     instance.nextScene.id == "3853fa64-df01-4042-904d-000000000020");
+    CUE_SCRIPT_CHECK(mode.setter(instance, mode.descriptor.default_value()).has_value() &&
+                     instance.mode == Configurable::Mode::Reverse);
+    auto registration = cue::make_script_registration<Configurable>("test.config", "Config", 1,
+                                                                     {speed, enabled, title, target, scene, mode});
     cue::ScriptDescriptor assignment{"b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01", "test.config"};
     CUE_SCRIPT_CHECK(cue::validate_script_binding(assignment, registration.descriptor).has_value());
     CUE_SCRIPT_CHECK(cue::validate_script_property_edit(assignment, registration.descriptor,
@@ -215,6 +234,21 @@ int test_property_binding()
     CueScriptPropertyInfo property{};
     CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 1, &property).code == 0 && property.isEditable == 0 &&
                      property.isPersistent == 0);
+    CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 5, &property).code == 0 && property.optionCount == 2 &&
+                     property.defaultValue.kind == static_cast<std::uint32_t>(cue::ScriptPropertyKind::Enum) &&
+                     std::string_view(property.data.text.data, property.data.text.size) == "reverse");
+    CueScriptPropertyOption option{};
+    CUE_SCRIPT_CHECK(api.property_option(api.context, 0, 5, 0, &option).code == 0 &&
+                     std::string_view(option.id.data, option.id.size) == "forward");
+    CueScriptInstance token{};
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0);
+    const CueScriptPropertyData validMode{{"forward", 7}, {}};
+    const CueScriptPropertyData unknownMode{{"unknown", 7}, {}};
+    CUE_SCRIPT_CHECK(api.set_extended_property(api.context, token, {"mode", 4},
+        static_cast<std::uint32_t>(cue::ScriptPropertyKind::Enum), &validMode).code == 0);
+    CUE_SCRIPT_CHECK(api.set_extended_property(api.context, token, {"mode", 4},
+        static_cast<std::uint32_t>(cue::ScriptPropertyKind::Enum), &unknownMode).code != 0);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
     return 0;
 }
 

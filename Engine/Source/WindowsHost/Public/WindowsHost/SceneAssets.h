@@ -17,6 +17,7 @@ class JobSystem;
 class MemoryAllocator;
 class ResourceManager;
 class Scene;
+class ThreadFactory;
 struct MaterialResource;
 struct ModelResource;
 struct ProjectTextureCache;
@@ -61,6 +62,11 @@ struct ProductSceneAssets final
 /// 起動 Worker での使用を終えてから、Owner Thread がその変数を設定して start_async を呼ぶ
 [[nodiscard]] Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(
     const AssetPack *a_pack, JobSystem *&a_cpuJobs);
+
+/// @brief Play Process から、Project の Scene・Prefab と描画 Asset を非同期で読む
+/// FileSystem は Manager の停止完了まで、ThreadFactory は作成中だけ借用する
+[[nodiscard]] Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
+    IFileSystem &a_files, const Path &a_contentRoot, ThreadFactory &a_factory);
 
 /// @brief Scene の直接参照と Model の既定 Material を解決し、描画入力と依存資産の所有参照を返す
 /// 起動 Worker が呼ぶ。Scene と Manager は呼出中だけ借用する。失敗時は描画側へ公開しない

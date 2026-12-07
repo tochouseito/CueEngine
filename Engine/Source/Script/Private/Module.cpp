@@ -34,17 +34,6 @@ bool valid_engine(const CueScriptEngineApi *a_api) noexcept
            a_api->get_camera && a_api->get_mesh_renderer && a_api->find_script && a_api->get_scene_instance &&
            a_api->change_transform;
 }
-/// @brief ABI Property を検証して意味のある成分だけを採用する
-bool valid_property(CueScriptPropertyValue a_value) noexcept
-{
-    return (a_value.kind == static_cast<std::uint32_t>(ScriptPropertyKind::Number) && std::isfinite(a_value.number)) ||
-           (a_value.kind == static_cast<std::uint32_t>(ScriptPropertyKind::Boolean) && a_value.boolean <= 1);
-}
-/// @brief SDK が保持する Property を C ABI の固定幅値へ変換する
-CueScriptPropertyValue default_value(const ScriptPropertyDescriptor &a_property) noexcept
-{
-    return {static_cast<std::uint32_t>(a_property.kind), a_property.defaultNumber, a_property.defaultBoolean ? 1u : 0u};
-}
 } // namespace
 
 struct ScriptModule::State final
@@ -166,37 +155,60 @@ struct ScriptModule::State final
         if (a_type >= state.registrations.size() || a_index >= state.registrations[a_type].descriptor.properties.size())
             return invalid_status("Script.property_info.index");
         const auto &property = state.registrations[a_type].descriptor.properties[a_index];
-        *a_info = {borrow(property.propertyId), borrow(property.displayName), default_value(property),
-                   property.access.isEditable ? 1u : 0u, property.access.isPersistent ? 1u : 0u};
+        *a_info = {borrow(property.propertyId), borrow(property.displayName),
+                   {static_cast<std::uint32_t>(property.kind), property.defaultNumber, property.defaultBoolean ? 1u : 0u},
+                   property.access.isEditable ? 1u : 0u, property.access.isPersistent ? 1u : 0u,
+                   {borrow(property.defaultText), {}}, static_cast<std::uint32_t>(property.options.size())};
+        std::copy(property.defaultVector.begin(), property.defaultVector.end(), a_info->data.vector);
         return {};
     }
-    /// @brief ID と型を検証した後だけ SDK の Setter を実行する
-    static CueScriptStatus assign(State &a_state, Instance &a_instance, CueScriptString a_id,
-                                  CueScriptPropertyValue a_value)
+
+    /// @brief Enum の表示名と ID を不変の Module Metadata から借用する
+    static CueScriptStatus CUE_SCRIPT_CALL property_option(void *a_context, std::uint32_t a_type,
+                                                           std::uint32_t a_property, std::uint32_t a_option,
+                                                           CueScriptPropertyOption *a_value) noexcept
     {
-        if (!a_id.data || !a_id.size || a_id.size > 128 || !valid_property(a_value) || a_instance.hasStopped ||
-            a_instance.hasFailed)
+        if (!a_context || !a_value)
+        {
+            return invalid_status("Script.property_option.arguments");
+        }
+        const auto &registrations = static_cast<State *>(a_context)->registrations;
+        if (a_type >= registrations.size() || a_property >= registrations[a_type].descriptor.properties.size())
+        {
+            return invalid_status("Script.property_option.property");
+        }
+        const auto &options = registrations[a_type].descriptor.properties[a_property].options;
+        if (a_option >= options.size())
+        {
+            return invalid_status("Script.property_option.index");
+        }
+        *a_value = {borrow(options[a_option].id), borrow(options[a_option].displayName)};
+        return {};
+    }
+
+    /// @brief ID と型を検証した後だけ SDK の Setter を実行する
+    static CueScriptStatus assign(State &a_state, Instance &a_instance, const ScriptPropertyValue &a_value)
+    {
+        if (a_instance.hasStopped || a_instance.hasFailed)
+        {
             return invalid_status("Script.set_property.arguments");
-        const std::string_view id{a_id.data, a_id.size};
+        }
         const auto &registration = a_state.registrations[a_instance.typeIndex];
         const auto &properties = registration.descriptor.properties;
         const auto found = std::find_if(properties.begin(), properties.end(),
-                                        [&](const auto &a_property) { return a_property.propertyId == id; });
-        if (found == properties.end() || static_cast<std::uint32_t>(found->kind) != a_value.kind)
+            [&](const auto &a_property) { return a_property.propertyId == a_value.propertyId; });
+        if (found == properties.end() || !script_property_accepts(*found, a_value))
+        {
             return invalid_status("Script.set_property.schema");
-        ScriptPropertyValue value{};
-        value.propertyId = id;
-        value.kind = found->kind;
-        value.number = a_value.number;
-        value.boolean = a_value.boolean != 0;
+        }
         return invoke(a_instance, [&]()
                       {
                           if (!registration.setters.empty())
                           {
                               const auto index = static_cast<std::size_t>(found - properties.begin());
-                              return registration.setters[index](*a_instance.behaviour, value);
+                              return registration.setters[index](*a_instance.behaviour, a_value);
                           }
-                          return a_instance.behaviour->set_property(id, value);
+                          return a_instance.behaviour->set_property(a_value.propertyId, a_value);
                       });
     }
     /// @brief Factory と既定値の適用が全て成功してから Token を公開する
@@ -216,7 +228,7 @@ struct ScriptModule::State final
                 return invalid_status("Script.create.null_instance");
             for (const auto &property : state.registrations[a_type].descriptor.properties)
             {
-                auto assigned = assign(state, instance, borrow(property.propertyId), default_value(property));
+                auto assigned = assign(state, instance, property.default_value());
                 if (assigned.code)
                     return assigned;
             }
@@ -236,13 +248,52 @@ struct ScriptModule::State final
     {
         try
         {
-            if (!a_context)
+            const auto kind = static_cast<ScriptPropertyKind>(a_value.kind);
+            if (!a_context || !a_id.data || !a_id.size || a_id.size > 128 ||
+                (kind != ScriptPropertyKind::Number && kind != ScriptPropertyKind::Boolean) || a_value.boolean > 1)
+            {
                 return invalid_status("Script.set_property.context");
+            }
             auto &state = *static_cast<State *>(a_context);
             const auto found = state.instances.find(a_token);
             if (found == state.instances.end())
                 return invalid_status("Script.set_property.instance");
-            return assign(state, found->second, a_id, a_value);
+            return assign(state, found->second,
+                          {std::string(a_id.data, a_id.size), kind, a_value.number, a_value.boolean != 0});
+        }
+        catch (...)
+        {
+            return script_exception_status();
+        }
+    }
+
+    /// @brief 借用された ABI 9 の追加値を検証し、Module が所有する値として Setter へ渡す
+    static CueScriptStatus CUE_SCRIPT_CALL set_extended_property(void *a_context, CueScriptInstance a_token,
+                                                                CueScriptString a_id, std::uint32_t a_kind,
+                                                                const CueScriptPropertyData *a_value) noexcept
+    {
+        try
+        {
+            const auto kind = static_cast<ScriptPropertyKind>(a_kind);
+            if (!a_context || !a_id.data || !a_id.size || a_id.size > 128 || !a_value ||
+                kind == ScriptPropertyKind::Number || kind == ScriptPropertyKind::Boolean ||
+                a_value->text.size > k_maxScriptPropertyTextBytes || (a_value->text.size && !a_value->text.data))
+            {
+                return invalid_status("Script.set_extended_property.arguments");
+            }
+            auto &state = *static_cast<State *>(a_context);
+            const auto found = state.instances.find(a_token);
+            if (found == state.instances.end())
+            {
+                return invalid_status("Script.set_property.instance");
+            }
+            ScriptPropertyValue value{std::string(a_id.data, a_id.size), kind};
+            if (a_value->text.size)
+            {
+                value.text.assign(a_value->text.data, a_value->text.size);
+            }
+            std::copy_n(a_value->vector, value.vector.size(), value.vector.begin());
+            return assign(state, found->second, value);
         }
         catch (...)
         {
@@ -440,7 +491,9 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::update,
              State::stop,
              State::destroy,
-             State::set_active};
+             State::set_active,
+             State::set_extended_property,
+             State::property_option};
     return {};
 }
 } // namespace cue

@@ -1,11 +1,15 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <Assets/AssetCatalog.h>
 #include <Assets/BuiltinMesh.h>
 #include <ECS/ECSManager.h>
 
@@ -13,7 +17,7 @@ namespace cue
 {
 struct TextureResource;
 
-/// @brief Mesh ID と実行時に指定した CPU Texture を所有する
+/// @brief Mesh ID と実行時の Base Color・Texture 上書きを所有する
 /// Owner Thread で利用する。Project の ID 解決は描画側が行う
 class MeshRendererComponent final : public ecs::IComponentTag
 {
@@ -44,6 +48,32 @@ class MeshRendererComponent final : public ecs::IComponentTag
         return m_assetId;
     }
 
+    /// @brief 描画に登録済みの Material を指定する。空なら Scene の Material 指定へ戻す
+    /// 呼出側が ID の描画登録を確認する。検証・確保に失敗した場合は旧値を維持する
+    [[nodiscard]] Result<void> set_material_override(std::string_view a_assetId)
+    {
+        if (!a_assetId.empty() && !is_valid_asset_id(a_assetId))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.material_id"});
+        }
+        try
+        {
+            std::string candidate(a_assetId);
+            m_materialOverride = std::move(candidate);
+            return Result<void>::success();
+        }
+        catch (const std::bad_alloc &)
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "MeshRendererComponent.allocation"});
+        }
+    }
+
+    /// @brief 現在の実行時 Material 指定を Component の次の変更・削除まで借用する
+    [[nodiscard]] std::string_view material_override() const noexcept
+    {
+        return m_materialOverride;
+    }
+
     /// @brief Asset 要求とは独立して Texture を保持する。空なら Material の設定に戻す
     void set_base_color_texture(std::shared_ptr<const TextureResource> a_texture) noexcept
     {
@@ -56,8 +86,28 @@ class MeshRendererComponent final : public ecs::IComponentTag
         return m_texture;
     }
 
+    /// @brief 線形 RGBA を実行時の Base Color に設定する。空なら Material の色へ戻す
+    /// Owner Thread で呼び、範囲外または非有限の入力では旧値を保つ
+    [[nodiscard]] Result<void> set_base_color(std::optional<std::array<float, 4>> a_color)
+    {
+        if (a_color && !std::ranges::all_of(*a_color, [](float a_value) { return 0.0f <= a_value && a_value <= 1.0f; }))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.base_color"});
+        }
+        m_color = a_color;
+        return Result<void>::success();
+    }
+
+    /// @brief 描画 Snapshot へ Base Color の所有値を返す
+    [[nodiscard]] std::optional<std::array<float, 4>> base_color() const noexcept
+    {
+        return m_color;
+    }
+
   private:
     std::string m_assetId{k_cubeMeshId};
+    std::string m_materialOverride;
     std::shared_ptr<const TextureResource> m_texture;
+    std::optional<std::array<float, 4>> m_color;
 };
 } // namespace cue

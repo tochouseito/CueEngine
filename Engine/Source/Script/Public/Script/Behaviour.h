@@ -105,6 +105,24 @@ class Behaviour
         }
         return m_callback->object.find_by_name(a_name);
     }
+    /// @brief 同じ Scene の永続 Object ID を解決する。Inspector の ScriptObjectRef に使える
+    [[nodiscard]] Result<GameObject> find_by_id(std::string_view a_id) const
+    {
+        if (!m_callback)
+        {
+            return Result<GameObject>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.find_by_id(a_id);
+    }
+    /// @brief 自身の Camera を World の Main Camera として選ぶ
+    [[nodiscard]] Result<void> set_main_camera() const
+    {
+        if (!m_callback)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.set_main_camera();
+    }
     /// @brief 現在の Scene に Asset の非同期要求を登録する。参照 ID は次の Callback でも利用できる
     [[nodiscard]] Result<CueScriptAssetRequest> request_asset(std::string_view a_id, ScriptAssetKind a_kind) const
     {

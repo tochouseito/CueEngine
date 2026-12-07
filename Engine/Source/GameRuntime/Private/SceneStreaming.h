@@ -1,0 +1,102 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <stop_token>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include <Assets/ResourceManager.h>
+#include <GameRuntime/GameSession.h>
+#include <Jobs/JobSystem.h>
+#include <Scene/Prefab.h>
+
+namespace cue
+{
+/// @brief Scene と Prefab の非同期要求を、World Owner の更新境界へ橋渡しする
+/// Worker は ResourceManager に任せ、World と描画資源の公開は Owner 上で直列化する
+class SceneStreaming final
+{
+  public:
+    /// @brief 起動 Instance を登録し、Session より長生きする Manager を借用する
+    SceneStreaming(ResourceManager &a_assets, SceneInstanceHandle a_startup, SceneLoadingConfig a_config);
+    /// @brief 解析 Job に終了を通知する。Job が所有する解析結果は Worker 自身が最後に返す
+    ~SceneStreaming();
+    /// @brief ScriptSystem の Callback に Scene 操作を割り当てる
+    [[nodiscard]] ScriptSceneServices services();
+    /// @brief 完了した I/O を確認し、構造公開・回収を World 更新前に確定する
+    [[nodiscard]] Result<void> advance(World &a_world, const ScriptSystem &a_scripts);
+
+  private:
+    struct AssetSet final
+    {
+        std::vector<std::shared_ptr<const ModelResource>> models;
+        std::vector<std::shared_ptr<const MaterialResource>> materials;
+    };
+
+    struct ParsedDefinition final
+    {
+        std::variant<std::monostate, Scene, Prefab> value;
+        std::vector<AssetId> dependencies;
+    };
+
+    struct ParseWork final
+    {
+        JobHandle job;
+        std::stop_source stop;
+        std::shared_ptr<ParsedDefinition> output;
+    };
+
+    struct Request final
+    {
+        ResourceRequest file;
+        ParsedDefinition definition;
+        std::optional<ParseWork> parse;
+        std::vector<ResourceRequest> dependencies;
+        std::size_t dependencyIndex = 0;
+        AssetSet assets;
+        std::optional<SceneInstanceHandle> instance;
+        std::optional<Error> error;
+        std::uint32_t status = CUE_SCRIPT_ASSET_LOADING;
+        bool willUnload = false;
+    };
+
+    /// @brief 同じファイルの I/O を共有し、別の Instance 用の要求番号を返す
+    [[nodiscard]] Result<std::uint64_t> request(std::string_view a_id, AssetKind a_kind);
+    /// @brief 読込、公開、取消の状態を待機せず返す
+    [[nodiscard]] Result<std::uint32_t> status(std::uint64_t a_ticket) const;
+    /// @brief 公開済み Instance または診断を返す
+    [[nodiscard]] Result<SceneInstanceHandle> instance(std::uint64_t a_ticket) const;
+    /// @brief 未公開要求だけを取り消し、既存 Instance の寿命は変更しない
+    [[nodiscard]] Result<void> cancel(std::uint64_t a_ticket);
+    /// @brief 対象 Instance だけを次の境界で破棄する
+    [[nodiscard]] Result<void> unload(SceneInstanceHandle a_instance);
+    /// @brief Runtime 設定で参照された Material を所属 Instance の寿命まで保持して描画へ公開する
+    [[nodiscard]] Result<void> retain_material(SceneInstanceHandle a_owner,
+                                               std::shared_ptr<const MaterialResource> a_material);
+    /// @brief CPU 読込が完了した要求を次の段階へ進め、待機中なら false を返す
+    [[nodiscard]] Result<bool> prepare(Request &a_request);
+    /// @brief 読込済み本文から World を借りずに定義と直接依存を作る
+    [[nodiscard]] static Result<ParsedDefinition> parse_definition(const resourceValue &a_resource,
+        const std::function<Result<Scene>(const SceneResource &)> &a_parseScene);
+    /// @brief 解析 Job を投入または回収し、定義を取得できたときだけ true を返す
+    [[nodiscard]] Result<bool> prepare_definition(Request &a_request);
+    /// @brief 解析済み定義を実体化し、準備済みの描画資源と同じ境界で公開する
+    [[nodiscard]] Result<void> activate(World &a_world, const ScriptSystem &a_scripts, Request &a_request);
+    /// @brief Startup と動的 Instance が共有する描画資源を重複なく公開する
+    [[nodiscard]] Result<void> publish(const Request *a_addition = nullptr, bool a_applyUnloads = false);
+    /// @brief 失敗・取消の情報だけを残し、保持していた CPU 資源を返す
+    void finish(Request &a_request, std::uint32_t a_status, std::optional<Error> a_error = {});
+
+    ResourceManager &m_assets;
+    SceneLoadingConfig m_config;
+    std::optional<SceneInstanceHandle> m_startup;
+    AssetSet m_startupAssets;
+    AssetSet m_published;
+    std::map<std::uint64_t, Request> m_requests;
+    std::uint64_t m_nextTicket = 1;
+    bool m_willUnloadStartup = false;
+};
+} // namespace cue

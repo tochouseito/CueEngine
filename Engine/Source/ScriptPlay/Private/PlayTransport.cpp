@@ -2,6 +2,7 @@
 #include <ScriptPlay/PlayServer.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -28,7 +29,7 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 5;
+constexpr std::uint32_t k_version = 6;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -171,7 +172,7 @@ struct Writer final
         u32(static_cast<std::uint32_t>(a_value.size()));
         bytes.insert(bytes.end(), a_value.begin(), a_value.end());
     }
-    /// @brief Boolean と Number の型・値を明示して書く
+    /// @brief 型ごとの値を Length 付きの固定 Protocol で書く
     void property(const ScriptPropertyValue &a_value)
     {
         text(a_value.propertyId);
@@ -180,6 +181,20 @@ struct Writer final
         std::memcpy(&bits, &a_value.number, sizeof(bits));
         u64(bits);
         u32(a_value.boolean ? 1 : 0);
+        if (a_value.kind != ScriptPropertyKind::Number && a_value.kind != ScriptPropertyKind::Boolean)
+        {
+            if (const auto count = script_vector_size(a_value.kind); count != 0)
+            {
+                for (std::size_t index = 0; index < count; ++index)
+                {
+                    real(a_value.vector[index]);
+                }
+            }
+            else
+            {
+                text(a_value.text);
+            }
+        }
     }
 };
 
@@ -292,8 +307,21 @@ struct Reader final
         std::memcpy(&value.number, &bits, sizeof(bits));
         const auto boolean = u32();
         value.boolean = boolean != 0;
-        if ((value.kind != ScriptPropertyKind::Number && value.kind != ScriptPropertyKind::Boolean) || boolean > 1 ||
-            !std::isfinite(value.number) || value.propertyId.empty())
+        if (value.kind != ScriptPropertyKind::Number && value.kind != ScriptPropertyKind::Boolean)
+        {
+            if (const auto count = script_vector_size(value.kind); count != 0)
+            {
+                for (std::size_t index = 0; index < count; ++index)
+                {
+                    value.vector[index] = real();
+                }
+            }
+            else
+            {
+                value.text = text(k_maxScriptPropertyTextBytes);
+            }
+        }
+        if (boolean > 1 || !is_valid_script_property_value(value))
             valid = false;
         return value;
     }
@@ -516,9 +544,22 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
                 return Result<std::vector<ScriptTypeDescriptor>>::failure(
                     {ErrorCategory::InvalidArgument, "Play.property_access"});
             }
-            type.properties.push_back(
-                {std::move(value.propertyId), std::move(name), value.kind, value.number, value.boolean,
-                 {editable != 0, persistent != 0}});
+            ScriptPropertyDescriptor descriptor{std::move(value.propertyId), std::move(name), value.kind, value.number,
+                value.boolean, {editable != 0, persistent != 0}, std::move(value.text), value.vector};
+            if (descriptor.kind == ScriptPropertyKind::Enum)
+            {
+                const auto count = a_reader.u32();
+                if (count > k_maxScriptPropertyOptions)
+                {
+                    return Result<std::vector<ScriptTypeDescriptor>>::failure(
+                        {ErrorCategory::InvalidArgument, "Play.property_options"});
+                }
+                for (std::uint32_t option = 0; option < count && a_reader.valid; ++option)
+                {
+                    descriptor.options.push_back({a_reader.text(128), a_reader.text(256)});
+                }
+            }
+            type.properties.push_back(std::move(descriptor));
         }
         auto validated = validate_script_type(type);
         if (!validated.has_value() || !typeIds.insert(type.typeId).second)
@@ -541,12 +582,11 @@ bool is_valid_affine(const math::float4x4 &a_matrix)
 /// @brief 更新値の数・Identity・数学的前提を確かめ、壊れた子の値を描画側へ公開しない
 bool is_valid_view(const PlayViewSnapshot &a_snapshot)
 {
-    if (a_snapshot.render.objects.size() > Scene::k_maxObjects || a_snapshot.transforms.size() > Scene::k_maxObjects ||
-        (!a_snapshot.render.objects.empty() && !a_snapshot.render.camera))
+    if (a_snapshot.render.objects.size() > Scene::k_maxObjects || a_snapshot.transforms.size() > Scene::k_maxObjects)
         return false;
     const auto &renderIds = a_snapshot.render.objectIds;
     if ((!renderIds.empty() && renderIds.size() != a_snapshot.render.objects.size()) ||
-        !std::ranges::all_of(renderIds, [](const std::string &a_id) { return is_valid_uuid_text(a_id); }))
+        !std::ranges::all_of(renderIds, [](const std::string &a_id) { return a_id.empty() || is_valid_uuid_text(a_id); }))
     {
         return false;
     }
@@ -557,9 +597,15 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
             return false;
     }
     for (const auto &object : a_snapshot.render.objects)
+    {
         if (!is_valid_affine(object.world) || !is_valid_mesh_asset_id(object.meshId) ||
-            (object.materialId && !is_valid_asset_id(*object.materialId)))
+            (object.materialId && !is_valid_asset_id(*object.materialId)) ||
+            (object.baseColorOverride && !std::ranges::all_of(*object.baseColorOverride, [](float a_value)
+                { return 0.0f <= a_value && a_value <= 1.0f; })))
+        {
             return false;
+        }
+    }
     std::unordered_set<std::string> ids;
     for (const auto &object : a_snapshot.transforms)
         if (!is_valid_uuid_text(object.objectId) || !ids.insert(object.objectId).second ||
@@ -594,6 +640,15 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         auto material = a_reader.text(36);
         if (!material.empty())
             object.materialId.emplace(std::move(material));
+        const auto hasBaseColorOverride = a_reader.u32();
+        if (hasBaseColorOverride > 1)
+        {
+            a_reader.valid = false;
+        }
+        if (hasBaseColorOverride == 1)
+        {
+            object.baseColorOverride = std::array{a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()};
+        }
         snapshot.render.objects.push_back(std::move(object));
     }
     const auto objectIds = a_reader.u32();
@@ -788,7 +843,8 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
         command += L" --headless";
     if (state.config.isEmbedded)
         command += L" --embedded";
-    if (state.config.contentRoot && !state.config.isHeadless && !a_describe)
+    // Embedded Play の子も Scene / Prefab / Asset を自身で読み込む
+    if (state.config.contentRoot && !a_describe)
     {
         auto root = utf8_to_utf16(state.config.contentRoot->utf8());
         if (!root.has_value())
@@ -1168,10 +1224,8 @@ Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std:
     if (std::this_thread::get_id() != state.owner)
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_property"});
     if (state.state != PlayState::Running || !is_valid_uuid_text(a_objectId) ||
-        !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_id(a_value.propertyId) ||
-        !std::isfinite(a_value.number) || state.pending.size() + state.pendingTransforms.size() >= 256 ||
-        !state.nextRequest ||
-        (a_value.kind != ScriptPropertyKind::Number && a_value.kind != ScriptPropertyKind::Boolean))
+        !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_property_value(a_value) ||
+        state.pending.size() + state.pendingTransforms.size() >= 256 || !state.nextRequest)
         return Result<std::uint64_t>::failure({ErrorCategory::InvalidArgument, "Play.set_property"});
     try
     {
@@ -1468,6 +1522,15 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
             payload.text(property.displayName);
             payload.u32(property.access.isEditable ? 1u : 0u);
             payload.u32(property.access.isPersistent ? 1u : 0u);
+            if (property.kind == ScriptPropertyKind::Enum)
+            {
+                payload.u32(static_cast<std::uint32_t>(property.options.size()));
+                for (const auto &option : property.options)
+                {
+                    payload.text(option.id);
+                    payload.text(option.displayName);
+                }
+            }
         }
     }
     return m_state->endpoint.queue(Message::Types, 0, payload);
@@ -1541,6 +1604,14 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.matrix(object.world);
             payload.text(object.meshId);
             payload.text(object.materialId ? std::string_view(*object.materialId) : std::string_view{});
+            payload.u32(object.baseColorOverride ? 1u : 0u);
+            if (object.baseColorOverride)
+            {
+                for (const auto channel : *object.baseColorOverride)
+                {
+                    payload.real(channel);
+                }
+            }
         }
         payload.u32(static_cast<std::uint32_t>(a_snapshot.render.objectIds.size()));
         for (const auto &objectId : a_snapshot.render.objectIds)

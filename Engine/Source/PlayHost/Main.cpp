@@ -13,9 +13,11 @@
 // Shell API は Win32 の型宣言後に Include する
 #include <shellapi.h>
 
+#include <Assets/ResourceManager.h>
 #include <EngineInstallation/EngineInstallation.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <GameRuntime/GameSession.h>
+#include <Jobs/JobSystem.h>
 #include <Platform/Diagnostics.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
@@ -280,6 +282,38 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     }
     if (!scene)
         return fail(a_server, {cue::ErrorCategory::InvalidState, "Play.scene_timeout"});
+    std::unique_ptr<cue::ThreadFactory> resourceThreads;
+    std::unique_ptr<cue::Waiter> parseWaiter;
+    std::unique_ptr<cue::JobSystem> parseJobs;
+    std::unique_ptr<cue::ResourceManager> resources;
+    if (a_options.contentRoot)
+    {
+        auto factory = cue::create_windows_thread_factory();
+        if (!factory.has_value())
+        {
+            return fail(a_server, *factory.try_error());
+        }
+        resourceThreads = factory.take_value();
+        auto waiter = cue::create_windows_waiter();
+        if (!waiter.has_value())
+        {
+            return fail(a_server, *waiter.try_error());
+        }
+        parseWaiter = waiter.take_value();
+        auto jobs = cue::JobSystem::create({.workerCount = 1}, *resourceThreads, *parseWaiter);
+        if (!jobs.has_value())
+        {
+            return fail(a_server, *jobs.try_error());
+        }
+        parseJobs = jobs.take_value();
+        auto created = cue::create_project_streaming_manager(**installationFiles.try_value(), *a_options.contentRoot,
+                                                            *resourceThreads);
+        if (!created.has_value())
+        {
+            return fail(a_server, *created.try_error());
+        }
+        resources = created.take_value();
+    }
     auto createdSession =
         cue::GameSession::create(*scene, module.take_value(),
                                  [](std::uint32_t a_severity, std::string_view a_message)
@@ -289,7 +323,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                                                         : a_severity == 2 ? cue::LogLevel::Error
                                                                           : cue::LogLevel::Fatal;
                                      cue::report_log("GameScript", std::string(a_message).c_str(), level);
-                                 });
+                                 }, resources.get(), {.jobs = parseJobs.get()});
     if (!createdSession.has_value())
         return fail(a_server, *createdSession.try_error());
     auto session = createdSession.take_value();

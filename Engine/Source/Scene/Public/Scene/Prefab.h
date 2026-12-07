@@ -15,8 +15,8 @@ class AssetId;
 class ResourceManager;
 struct PrefabResource;
 
-/// @brief .cueprefab v1 の検証済み定義を所有する。実行中の Entity や World は借用しない
-/// Transform、Camera、Mesh、Material と同一 Prefab 内の親参照を定義できる
+/// @brief .cueprefab v1 / v2 の検証済み定義を所有する。実行中の Entity や World は借用しない
+/// Transform、Camera、Mesh、Material と同一 Prefab 内の親参照を定義できる。Script の保存は v2 を使う
 class Prefab final
 {
   public:

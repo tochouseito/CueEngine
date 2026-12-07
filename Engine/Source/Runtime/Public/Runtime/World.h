@@ -34,8 +34,10 @@ template <typename T>
 concept WorldComponent = !std::is_volatile_v<T> && ecs::ComponentType<std::remove_const_t<T>>;
 
 class World;
+class CameraComponent;
 class JobSystem;
 class MemoryAllocator;
+class TransformComponent;
 namespace detail
 {
 class WorldQuerySystemBase;
@@ -168,7 +170,7 @@ class World final
     /// @brief 生存中の Entity が属する Scene Instance の世代付き Handle を返す
     [[nodiscard]] Result<SceneInstanceHandle> scene_instance(EntityHandle a_entity) const;
     /// @brief 同じ Instance 内で親を変更する。空 Handle はルート。既存の Local は維持する
-    /// Owner Thread の構造変更境界専用。行列は次の World 同期で更新し、検証失敗では親を維持する
+    /// Owner Thread 専用。更新・Query 中は変更を予約し、構造確定後の World 同期で行列を反映する
     [[nodiscard]] Result<void> set_parent(EntityHandle a_child, EntityHandle a_parent);
     /// @brief 生存する親の非所有 Handle を返す。ルートでは空
     [[nodiscard]] Result<std::optional<EntityHandle>> parent(EntityHandle a_child) const;
@@ -178,6 +180,10 @@ class World final
     [[nodiscard]] Result<bool> is_alive(SceneInstanceHandle a_instance) const;
     /// @brief 構造変更せず Entity の実行対象状態を変更する
     [[nodiscard]] Result<void> set_active(EntityHandle a_entity, bool a_active);
+    /// @brief World の表示 Camera を一つ選ぶ。空 Handle は選択解除。無効な指定では現在の選択を維持する
+    [[nodiscard]] Result<void> set_main_camera(EntityHandle a_entity);
+    /// @brief 明示選択した有効な Camera を返す。破棄や無効化の後は別の Camera を自動選択しない
+    [[nodiscard]] Result<std::optional<EntityHandle>> main_camera();
 
     /// @brief Component を追加する。単一型の再追加は既存値、Multi 型は新要素を返す
     /// System / Query 中は拒否するため defer を使う。失敗例外後は World を停止する
@@ -285,6 +291,13 @@ class World final
                 m_ecs->remove_all_components<T>(m_entityStorage->slots[a_entity.index].entity);
             else
                 m_ecs->remove_component<T>(m_entityStorage->slots[a_entity.index].entity);
+            if constexpr (std::is_same_v<T, CameraComponent> || std::is_same_v<T, TransformComponent>)
+            {
+                if (m_mainCamera == a_entity)
+                {
+                    m_mainCamera = {};
+                }
+            }
             return Result<void>::success();
         }
         catch (...)
@@ -499,6 +512,8 @@ class World final
     [[nodiscard]] bool live(EntityHandle a_entity) const noexcept;
     /// @brief Instance の World / 世代 / 生存を検証する。Owner Thread 専用
     [[nodiscard]] bool live(SceneInstanceHandle a_instance) const noexcept;
+    /// @brief Entity が有効な表示 Camera かを検証する。Component の読取権限違反も伝播する
+    [[nodiscard]] Result<bool> can_be_main_camera(EntityHandle a_entity);
     /// @brief Slot の現在世代を非所有 Handle にする
     [[nodiscard]] EntityHandle entity_handle(std::size_t a_index) const noexcept;
     /// @brief 疎な Query の候補 Slot を昇順で返す。密な場合や一時領域の確保失敗時は全走査を選ぶ
@@ -548,6 +563,7 @@ class World final
     std::vector<InstanceSlot> m_instances;
     std::vector<SystemAdapter *> m_systems;
     std::vector<DeferredCommand> m_commands;
+    EntityHandle m_mainCamera{};
     const ComponentAccess *m_componentAccess = nullptr;
     JobSystem *m_updateJobs = nullptr;
     Lifecycle m_lifecycle = Lifecycle::Created;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -30,7 +31,64 @@ enum class ScriptConfiguration : std::uint32_t
 enum class ScriptPropertyKind : std::uint32_t
 {
     Number = 1,
-    Boolean = 2
+    Boolean = 2,
+    String = 3,
+    Enum = 4,
+    Vector2 = 5,
+    Vector3 = 6,
+    Vector4 = 7,
+    Scene = 8,
+    Prefab = 9,
+    Asset = 10,
+    Object = 11
+};
+
+/// @brief ベクトルを軸数で扱う。ほかの型には軸がない
+[[nodiscard]] constexpr std::size_t script_vector_size(ScriptPropertyKind a_kind) noexcept
+{
+    switch (a_kind)
+    {
+    case ScriptPropertyKind::Vector2:
+        return 2;
+    case ScriptPropertyKind::Vector3:
+        return 3;
+    case ScriptPropertyKind::Vector4:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+/// @brief Scene の永続 ID。空の ID は未設定を表す
+struct ScriptSceneRef final
+{
+    std::string id;
+};
+
+/// @brief Prefab の永続 ID。空の ID は未設定を表す
+struct ScriptPrefabRef final
+{
+    std::string id;
+};
+
+/// @brief Texture / Material / Model の永続 ID。空の ID は未設定を表す
+struct ScriptAssetRef final
+{
+    std::string id;
+};
+
+/// @brief 所属する Scene 内の Object ID。実行時はその Scene Instance で解決する
+struct ScriptObjectRef final
+{
+    std::string id;
+};
+
+/// @brief C++ 列挙の数値に依存しない保存用 ID と Inspector 表示名
+struct ScriptPropertyOption final
+{
+    std::string id;
+    std::string displayName;
+    [[nodiscard]] bool operator==(const ScriptPropertyOption &) const = default;
 };
 
 /// @brief 永続 Property ID と型付き設定値。Runtime の Pointer / Handle を含めない
@@ -40,6 +98,8 @@ struct ScriptPropertyValue final
     ScriptPropertyKind kind = ScriptPropertyKind::Number;
     double number = 0;
     bool boolean = false;
+    std::string text;
+    std::array<float, 4> vector{};
     /// @brief 保存値を厳密比較し、編集履歴の不要な追加を防ぐ
     [[nodiscard]] bool operator==(const ScriptPropertyValue &) const = default;
 };
@@ -72,19 +132,39 @@ struct ScriptPropertyDescriptor final
     double defaultNumber = 0;
     bool defaultBoolean = false;
     ScriptPropertyAccess access{};
+    std::string defaultText;
+    std::array<float, 4> defaultVector{};
+    std::vector<ScriptPropertyOption> options;
 
     /// @brief C++ Script の保存形式・ABI 値から共通 Metadata へ対応付ける
     [[nodiscard]] PropertyMetadata metadata() const noexcept
     {
-        auto valueKind = PropertyValueKind::Invalid;
-        if (kind == ScriptPropertyKind::Number)
+        const auto valueKind = [this]
         {
-            valueKind = PropertyValueKind::Number;
-        }
-        else if (kind == ScriptPropertyKind::Boolean)
-        {
-            valueKind = PropertyValueKind::Boolean;
-        }
+            switch (kind)
+            {
+            case ScriptPropertyKind::Number:
+                return PropertyValueKind::Number;
+            case ScriptPropertyKind::Boolean:
+                return PropertyValueKind::Boolean;
+            case ScriptPropertyKind::String:
+                return PropertyValueKind::String;
+            case ScriptPropertyKind::Enum:
+                return PropertyValueKind::Enum;
+            case ScriptPropertyKind::Vector2:
+                return PropertyValueKind::Vector2;
+            case ScriptPropertyKind::Vector3:
+                return PropertyValueKind::Vector3;
+            case ScriptPropertyKind::Vector4:
+                return PropertyValueKind::Vector4;
+            case ScriptPropertyKind::Scene:
+            case ScriptPropertyKind::Prefab:
+            case ScriptPropertyKind::Asset:
+            case ScriptPropertyKind::Object:
+                return PropertyValueKind::Reference;
+            }
+            return PropertyValueKind::Invalid;
+        }();
         return {propertyId, valueKind, {access.isEditable, access.isPersistent}};
     }
 
@@ -97,7 +177,7 @@ struct ScriptPropertyDescriptor final
     /// @brief Editor と Runtime で同じ既定値を使う
     [[nodiscard]] ScriptPropertyValue default_value() const
     {
-        return {propertyId, kind, defaultNumber, defaultBoolean};
+        return {propertyId, kind, defaultNumber, defaultBoolean, defaultText, defaultVector};
     }
 };
 
@@ -131,9 +211,16 @@ enum class ScriptPropertyCompatibility
 inline constexpr std::size_t k_maxScriptsPerObject = 32;
 inline constexpr std::size_t k_maxScriptProperties = 32;
 inline constexpr std::size_t k_maxScriptTypes = 256;
+inline constexpr std::size_t k_maxScriptPropertyTextBytes = 256;
+inline constexpr std::size_t k_maxScriptPropertyOptions = 32;
 
 /// @brief Schema の識別子を検証する。Type ID だけ Namespace の dot を許可する
 [[nodiscard]] bool is_valid_script_id(std::string_view a_id, bool a_isType = false) noexcept;
+/// @brief File / IPC / 登録経路に共通する値と ID の不変条件を検証する
+[[nodiscard]] bool is_valid_script_property_value(const ScriptPropertyValue &a_value) noexcept;
+/// @brief 宣言された型と選択肢に対して値を検証する
+[[nodiscard]] bool script_property_accepts(const ScriptPropertyDescriptor &a_property,
+                                          const ScriptPropertyValue &a_value) noexcept;
 /// @brief 型の解決と独立して保存設定を検証する。Owner / Thread に依存しない
 [[nodiscard]] Result<void> validate_script(const ScriptDescriptor &a_script);
 /// @brief DLL / 外部 Metadata の容量・型・重複・既定値を検証する

@@ -4,6 +4,7 @@
 
 # PC 固有の SDK パスと Visual Studio の設定
 /CMakeUserPresets.json
+/Assets/CMakeUserPresets.json
 .vs/
 *.user
 *.suo

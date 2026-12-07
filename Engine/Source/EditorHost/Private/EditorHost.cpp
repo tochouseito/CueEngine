@@ -244,6 +244,7 @@ struct EditorHost::EditingState final
     std::optional<PendingChange> pendingChange;
     std::vector<EditorAssetFolder> assetFolders;
     std::vector<EditorMaterialChoice> materials;
+    std::vector<EditorScriptReferenceChoice> scriptReferences;
     std::vector<ModelAsset> models;
     std::vector<SceneViewMeshBounds> meshBounds;
     std::shared_ptr<const ProjectTextureCache> textureCache;
@@ -565,7 +566,7 @@ bool EditorHost::has_active_project_operations(bool a_allowWorkspaceConfigure) c
     {
         const auto &status = m_gameBuildService->status();
         const bool isAllowedWorkspace = a_allowWorkspaceConfigure && status.purpose == GameBuildPurpose::IdeProject &&
-                                        m_project && status.workspaceDirectory.utf8() == m_project->root().utf8();
+                                        m_project && status.workspaceDirectory.utf8() == m_project->ide_workspace().utf8();
         if ((status.state == GameBuildState::Configuring && !isAllowedWorkspace) ||
             status.state == GameBuildState::Building || status.isApplicationRunning)
             return true;
@@ -852,6 +853,7 @@ Result<void> EditorHost::apply_project_change()
     editing.scriptRemoval.reset();
     editing.assetFolders.clear();
     editing.materials.clear();
+    editing.scriptReferences.clear();
     editing.models.clear();
     editing.meshBounds = std::move(m_pendingProject->meshBounds);
     editing.textureCache = std::move(m_pendingProject->textureCache);
@@ -1306,6 +1308,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             context.hasAssetBrowser = m_project && context.isProjectOpen;
             context.canManageAssets = context.hasAssetBrowser && context.canOpenProject;
             context.assetFolders = m_editing->assetFolders;
+            context.scriptReferences = m_editing->scriptReferences;
             context.materials = m_editing->materials;
             const auto *removal = m_editing->scriptRemoval ? &*m_editing->scriptRemoval : nullptr;
             EditorScriptRemovalView removalView;
@@ -1512,6 +1515,11 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 return Result<void>::failure(*snapshot.try_error());
             frameScene = snapshot.take_value();
             hasFrameScene = true;
+            if (m_hasSceneView)
+            {
+                // 編集用の候補 Camera を実行用 Game View の Main Camera に流用しない
+                frameScene.camera.reset();
+            }
         }
         if (m_hasSceneView && views.isPrimaryVisible && m_editing)
         {
@@ -1546,21 +1554,28 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         {
             const bool hasObjectIds = !frameScene.objectIds.empty();
             std::size_t source = 0;
+            std::size_t retained = 0;
             std::erase_if(frameScene.objects, [&](const RenderObjectData &a_object)
             {
                 const auto index = source++;
                 if (a_object.meshId == k_cubeMeshId ||
                     std::ranges::find(m_editing->models, a_object.meshId, &ModelAsset::assetId) !=
                         m_editing->models.end())
-                    return false;
-                m_editing->error = "EditorAssets.model_missing:" + a_object.meshId;
-                if (hasObjectIds)
                 {
-                    frameScene.objectIds[index].clear();
+                    if (hasObjectIds && retained != index)
+                    {
+                        frameScene.objectIds[retained] = std::move(frameScene.objectIds[index]);
+                    }
+                    ++retained;
+                    return false;
                 }
+                m_editing->error = "EditorAssets.model_missing:" + a_object.meshId;
                 return true;
             });
-            std::erase(frameScene.objectIds, "");
+            if (hasObjectIds)
+            {
+                frameScene.objectIds.resize(retained);
+            }
             for (auto &object : frameScene.objects)
             {
                 if (object.materialId && std::ranges::none_of(m_editing->materials, [&](const auto &a_material)
@@ -2055,6 +2070,13 @@ Result<void> EditorHost::refresh_editor_assets()
             m_editing->meshBounds = std::move(bounds);
         }
         m_editing->materials = std::move(materials);
+        const auto content = std::ranges::find_if(m_editing->assetFolders, [&](const EditorAssetFolder &a_folder)
+        {
+            return a_folder.path.utf8() == m_project->content_directory().utf8();
+        });
+        m_editing->scriptReferences = content == m_editing->assetFolders.end()
+            ? std::vector<EditorScriptReferenceChoice>{}
+            : collect_script_reference_choices(files, *content, *catalog.try_value());
         m_editing->models = std::move(models);
         return Result<void>::success();
     }

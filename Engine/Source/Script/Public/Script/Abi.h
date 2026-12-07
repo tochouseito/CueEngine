@@ -10,7 +10,8 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 8u
+#define CUE_SCRIPT_ABI_VERSION 9u
+#define CUE_SCRIPT_ABI_VERSION_8 8u
 #define CUE_SCRIPT_ABI_VERSION_7 7u
 #define CUE_SCRIPT_ABI_VERSION_6 6u
 #define CUE_SCRIPT_ABI_VERSION_5 5u
@@ -60,6 +61,13 @@ extern "C"
         uint64_t world;
         uint64_t value;
     } CueScriptAssetRequest;
+
+    // Scene / Prefab 一件の要求。完了後の Instance と区別し、別 World には持ち越さない
+    typedef struct CueScriptSceneRequest
+    {
+        uint64_t world;
+        uint64_t value;
+    } CueScriptSceneRequest;
 
     // Key / Button は GameInput の値順。各 Byte は down=1, pressed=2, released=4 の組合せ
     typedef struct CueScriptInput
@@ -136,6 +144,19 @@ extern "C"
         uint32_t boolean;
     } CueScriptPropertyValue;
 
+    // ABI 9 の追加値。旧 ABI の by-value 引数は拡張しない
+    typedef struct CueScriptPropertyData
+    {
+        CueScriptString text;
+        float vector[4];
+    } CueScriptPropertyData;
+
+    typedef struct CueScriptPropertyOption
+    {
+        CueScriptString id;
+        CueScriptString displayName;
+    } CueScriptPropertyOption;
+
     typedef struct CueScriptTypeInfo
     {
         CueScriptString typeId;
@@ -152,6 +173,9 @@ extern "C"
         // ABI 6 から追加する。旧 Module はここまでの従来領域だけを書き込む
         uint32_t isEditable;
         uint32_t isPersistent;
+        // ABI 9 の Module は追加の既定値と列挙選択肢数を書き込む
+        CueScriptPropertyData data;
+        uint32_t optionCount;
     } CueScriptPropertyInfo;
 
     typedef uint64_t CueScriptInstance;
@@ -186,6 +210,25 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *prefetch_asset)(void *, CueScriptEntity, CueScriptString, uint32_t,
                                                           CueScriptAssetRequest *);
         CueScriptStatus(CUE_SCRIPT_CALL *read_input)(void *, CueScriptInput *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_main_camera)(void *, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_main_camera)(void *, CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_camera)(void *, CueScriptEntity, const CueScriptCamera *);
+        CueScriptStatus(CUE_SCRIPT_CALL *find_by_id)(void *, CueScriptSceneInstance, CueScriptString,
+                                                   CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_active)(void *, CueScriptEntity, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *destroy_entity)(void *, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_parent)(void *, CueScriptEntity, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_parent)(void *, CueScriptEntity, CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_world_transform)(void *, CueScriptEntity, CueScriptTransform *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_base_color)(void *, CueScriptEntity, const float *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_material)(void *, CueScriptEntity, CueScriptEntity, CueScriptAssetRequest);
+        CueScriptStatus(CUE_SCRIPT_CALL *request_scene)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                       CueScriptSceneRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *scene_load_status)(void *, CueScriptEntity, CueScriptSceneRequest, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *loaded_scene)(void *, CueScriptEntity, CueScriptSceneRequest,
+                                                      CueScriptSceneInstance *);
+        CueScriptStatus(CUE_SCRIPT_CALL *cancel_scene_load)(void *, CueScriptEntity, CueScriptSceneRequest);
+        CueScriptStatus(CUE_SCRIPT_CALL *unload_scene)(void *, CueScriptEntity, CueScriptSceneInstance);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -208,6 +251,10 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *stop)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
         CueScriptStatus(CUE_SCRIPT_CALL *destroy)(void *, CueScriptInstance);
         CueScriptStatus(CUE_SCRIPT_CALL *set_active)(void *, CueScriptInstance, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_extended_property)(void *, CueScriptInstance, CueScriptString, uint32_t,
+                                                                const CueScriptPropertyData *);
+        CueScriptStatus(CUE_SCRIPT_CALL *property_option)(void *, uint32_t, uint32_t, uint32_t,
+                                                          CueScriptPropertyOption *);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

@@ -12,7 +12,12 @@ enum class PropertyValueKind
     Number,
     Boolean,
     Vector3,
-    Quaternion
+    Quaternion,
+    String,
+    Enum,
+    Vector2,
+    Vector4,
+    Reference
 };
 
 /// @brief 編集可否と保存可否は独立する。保存値編集は両方が許可された場合だけ可能

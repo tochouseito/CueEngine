@@ -1,6 +1,8 @@
 #include <SceneRuntime/SceneInstantiation.h>
 
+#include <array>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -78,6 +80,21 @@ bool verify_components()
           (*transform.try_value())->local().scale == (cue::math::float3{1, 1, 1}));
     CHECK((*camera.try_value())->projection().nearClip == object.camera->nearClip &&
           (*mesh.try_value())->mesh_id() == cue::k_cubeMeshId);
+
+    // 実行中の描画設定も保存値と同じ範囲で検証し、不正な変更では現行値を残す
+    auto &view = **camera.try_value();
+    CHECK(view.set_projection({0.75f, 0.2f, 100.0f}).has_value());
+    CHECK(!view.set_projection({0.75f, 100.0f, 0.2f}).has_value() && view.projection().nearClip == 0.2f);
+    auto &renderable = **mesh.try_value();
+    const std::array color{0.25f, 0.5f, 1.0f, 1.0f};
+    CHECK(renderable.set_base_color(color).has_value());
+    CHECK(!renderable.set_base_color(std::array{1.0f, 0.0f, std::numeric_limits<float>::infinity(), 1.0f}).has_value());
+    CHECK(renderable.base_color() == color);
+    CHECK(renderable.set_base_color({}).has_value() && !renderable.base_color());
+    constexpr std::string_view materialId = "5afc3054-baa7-4024-8c94-8464e5b1d843";
+    CHECK(renderable.set_material_override(materialId).has_value());
+    CHECK(!renderable.set_material_override("invalid").has_value() && renderable.material_override() == materialId);
+    CHECK(renderable.set_material_override({}).has_value() && renderable.material_override().empty());
     CHECK(world->shutdown().has_value());
 
     // 同じ Mesh Key で Project の UUID を保存し、World でも ID を解決せず保持する

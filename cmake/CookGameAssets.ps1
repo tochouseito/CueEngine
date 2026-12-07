@@ -270,6 +270,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
     $parents = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $objectFields = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $references = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
+    $scriptAssets = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     $objectId = ''
     foreach ($sourceLine in $content.Split("`n"))
     {
@@ -316,7 +317,16 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if (-not $objectFields.Add($key)) { throw "Duplicate Prefab object field '$key': $($File.FullName)" }
         if ($key.StartsWith('script.', [StringComparison]::Ordinal))
         {
-            throw "Prefab Script Component is unsupported: $($File.FullName)"
+            if ($header['prefabVersion'] -cne '2')
+            {
+                throw "Prefab Script Component requires prefabVersion=2: $($File.FullName)"
+            }
+            if ($value.StartsWith('asset:', [StringComparison]::Ordinal))
+            {
+                $reference = $value.Substring(6)
+                if ($reference) { [void]$scriptAssets.Add($reference) }
+            }
+            continue
         }
         if ($key -ceq 'parent')
         {
@@ -329,7 +339,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cnotin @('mesh.assetId', 'material.assetId'))
         {
-            # Prefab v1 の既知キーだけを通す。Component の値は実体化と共通の C++ Parser が検証する
+            # Prefab の既知キーだけを通す。Component の値は実体化と共通の C++ Parser が検証する
             if ($key -cnotin @('name', 'active', 'transform.position', 'transform.rotation', 'transform.scale',
                               'camera.projection', 'camera.fovYRadians', 'camera.near', 'camera.far'))
             {
@@ -350,7 +360,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         $references[$value] = $kind
     }
 
-    if ($header['prefabVersion'] -cne '1' -or $header['prefabId'] -cnotmatch $idPattern -or
+    if ($header['prefabVersion'] -cnotin @('1', '2') -or $header['prefabId'] -cnotmatch $idPattern -or
         $header['prefabId'] -ceq $nilId -or -not $header.ContainsKey('name'))
     {
         throw "Invalid Prefab version, ID or name: $($File.FullName)"
@@ -386,11 +396,89 @@ function Read-CuePrefab([IO.FileInfo]$File)
         Source = $File
         TypedReferences = $references
         References = $references.Keys
+        ScriptAssets = $scriptAssets
+    }
+}
+
+# Scene 本文と、描画開始時に必要な直接依存を同じ世代から取り出す
+function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
+{
+    $bytes = Read-CueBoundedFile $File 1 $maxSceneSize 'Scene'
+    $content = $utf8.GetString($bytes)
+    if ($content.StartsWith([char]0xfeff)) { $content = $content.Substring(1) }
+    if ($content.Contains([char]0)) { throw "Invalid Scene text: $($File.FullName)" }
+    $id = $null
+    $version = $null
+    $isObject = $false
+    $references = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
+    $scriptAssets = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($sourceLine in $content.Split("`n"))
+    {
+        $line = $sourceLine.Trim($whitespace)
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        if ($line.StartsWith('['))
+        {
+            $isObject = $true
+            continue
+        }
+        $separator = $line.IndexOf('=')
+        if ($separator -lt 1) { continue }
+        $key = $line.Substring(0, $separator).Trim($whitespace)
+        $value = $line.Substring($separator + 1).Trim($whitespace)
+        if ($RequiresIdentity -and -not $isObject)
+        {
+            if ($key -ceq 'sceneId')
+            {
+                if ($null -ne $id) { throw "Duplicate Scene ID: $($File.FullName)" }
+                $id = $value
+            }
+            elseif ($key -ceq 'formatVersion')
+            {
+                if ($null -ne $version) { throw "Duplicate Scene format version: $($File.FullName)" }
+                $version = $value
+            }
+            continue
+        }
+        if ($RequiresIdentity -and $key.StartsWith('script.', [StringComparison]::Ordinal) -and
+            $value.StartsWith('asset:', [StringComparison]::Ordinal))
+        {
+            $reference = $value.Substring(6)
+            if ($reference) { [void]$scriptAssets.Add($reference) }
+        }
+        $kind = if ($key -ceq 'material.assetId') { 2 }
+                elseif ($key -ceq 'mesh.assetId' -and $value -cne 'cue://engine/mesh/cube') { 3 }
+                else { 0 }
+        if ($kind)
+        {
+            [uint32]$existing = 0
+            if ($references.TryGetValue($value, [ref]$existing) -and $existing -ne $kind)
+            {
+                throw "Scene dependency has conflicting types: $($File.FullName) -> $value"
+            }
+            $references[$value] = $kind
+        }
+    }
+    if ($RequiresIdentity -and ($id -cnotmatch $idPattern -or $id -ceq $nilId -or
+                                $version -cnotin @('1', '2', '3', '4', '5')))
+    {
+        throw "Scene ID or format version is invalid: $($File.FullName)"
+    }
+    return @{
+        AssetId = $id
+        Kind = [uint32]4
+        Scene = $bytes
+        Size = [uint64]$bytes.Length
+        Source = $File
+        TypedReferences = $references
+        References = $references.Keys
+        ScriptAssets = $scriptAssets
     }
 }
 
 # Cook を始める前に ID と型を確定し、製品内の参照先が揃うことを確認する
 $assets = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
+$startupFile = [IO.FileInfo]::new($StartupScene)
+$startup = Read-CueScene $startupFile ([bool]$PackStartupScene)
 $directories = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
 $directories.Push([IO.DirectoryInfo]::new($ContentRoot))
 while ($directories.Count -ne 0)
@@ -465,11 +553,22 @@ while ($directories.Count -ne 0)
             $asset = Read-CuePrefab $entry
             $id = $asset.AssetId
         }
+        elseif ($PackStartupScene -and $entry.Extension -ieq '.cuescene')
+        {
+            if ($entry.FullName.Equals($startupFile.FullName, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $asset = Read-CueScene $entry $true
+            $id = $asset.AssetId
+        }
         else { continue }
         if ($assets.ContainsKey($id)) { throw "Duplicate Asset ID: $id ($($entry.FullName))" }
         $assets.Add($id, $asset)
         if ($assets.Count -gt 65536) { throw 'Too many assets for a single Cue asset pack' }
     }
+}
+if ($PackStartupScene)
+{
+    if ($assets.ContainsKey($startup.AssetId)) { throw "Duplicate Asset ID for Startup Scene: $($startup.AssetId)" }
+    $assets.Add($startup.AssetId, $startup)
 }
 # 実行時読込み向けの明示指定を収録対象に加える。起動 Scene の依存情報には含めない
 $selected = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
@@ -477,82 +576,35 @@ foreach ($entry in $assets.GetEnumerator())
 {
     if ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage) { [void]$selected.Add($entry.Key) }
 }
-# 起動 Scene の直接依存を保持し、既定・明示の Material を後でまとめて解決する
+# Scene と Prefab の依存をすべて収録し、各 Scene の索引には自身の直接参照だけを保存する
 $referencedMaterials = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-$sceneReferences = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-$sceneBytes = Read-CueBoundedFile ([IO.FileInfo]::new($StartupScene)) 1 $maxSceneSize 'Startup Scene'
-$sceneText = $utf8.GetString($sceneBytes)
-# Scene::parse と同じく UTF-8 BOM を解析時だけ取り除き、Payload には元のバイト列を使う
-if ($sceneText.StartsWith([char]0xfeff)) { $sceneText = $sceneText.Substring(1) }
-if ($sceneText.Contains([char]0)) { throw "Invalid Startup Scene text: $StartupScene" }
-$sceneId = $null
-$sceneVersion = $null
-$isObject = $false
-foreach ($sourceLine in $sceneText.Split("`n"))
+$definitions = if ($PackStartupScene) { $assets.Values | Where-Object Kind -in @(4, 6) } else { $startup }
+foreach ($definition in $definitions)
 {
-    $line = $sourceLine.Trim($whitespace)
-    if (-not $line -or $line.StartsWith('#')) { continue }
-    if ($line.StartsWith('['))
+    if ($PackStartupScene) { [void]$selected.Add($definition.AssetId) }
+    $source = $definition.Source.FullName
+    foreach ($reference in $definition.TypedReferences.GetEnumerator())
     {
-        $isObject = $true
-        continue
-    }
-    $separator = $line.IndexOf('=')
-    if ($separator -lt 1) { continue }
-    $key = $line.Substring(0, $separator).Trim($whitespace)
-    $id = $line.Substring($separator + 1).Trim($whitespace)
-    if ($PackStartupScene -and -not $isObject)
-    {
-        if ($key -ceq 'sceneId')
+        $id = $reference.Key
+        if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne $reference.Value)
         {
-            if ($null -ne $sceneId) { throw "Duplicate Startup Scene ID: $StartupScene" }
-            $sceneId = $id
-        }
-        elseif ($key -ceq 'formatVersion')
-        {
-            if ($null -ne $sceneVersion) { throw "Duplicate Startup Scene format version: $StartupScene" }
-            $sceneVersion = $id
-        }
-        continue
-    }
-    if ($key -ceq 'material.assetId')
-    {
-        [void]$referencedMaterials.TryAdd($id, 'Startup Scene')
-        [void]$sceneReferences.Add($id)
-    }
-    elseif ($key -ceq 'mesh.assetId' -and $id -cne 'cue://engine/mesh/cube')
-    {
-        if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne 3)
-        {
-            throw "Startup Scene Model is missing or has the wrong type: $id"
+            $type = if ($reference.Value -eq 3) { 'Model' } else { 'Material' }
+            throw "$type is missing or has the wrong type: $source -> $id"
         }
         [void]$selected.Add($id)
-        [void]$sceneReferences.Add($id)
-        if ($assets[$id].MaterialId) { [void]$referencedMaterials.TryAdd($assets[$id].MaterialId, 'Startup Scene') }
+        $materialId = if ($reference.Value -eq 2) { $id } else { $assets[$id].MaterialId }
+        if ($materialId) { [void]$referencedMaterials.TryAdd($materialId, $source) }
     }
-}
-
-# 実行中に取得できるよう全 Prefab とその依存を収録し、起動 Scene の直接依存には加えない
-if ($PackStartupScene)
-{
-    foreach ($entry in $assets.GetEnumerator())
+    # Script の参照先は必要になった時点で取得できるよう収録し、Scene の直接依存へは加えない
+    foreach ($id in $definition.ScriptAssets)
     {
-        $prefab = $entry.Value
-        if ($prefab.Kind -ne 6) { continue }
-        [void]$selected.Add($entry.Key)
-        $source = $prefab.Source.FullName
-        foreach ($reference in $prefab.TypedReferences.GetEnumerator())
+        if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -notin @(1, 2, 3))
         {
-            $id = $reference.Key
-            if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne $reference.Value)
-            {
-                $type = if ($reference.Value -eq 3) { 'Model' } else { 'Material' }
-                throw "Prefab $type is missing or has the wrong type: $source -> $id"
-            }
-            [void]$selected.Add($id)
-            $materialId = if ($reference.Value -eq 2) { $id } else { $assets[$id].MaterialId }
-            if ($materialId) { [void]$referencedMaterials.TryAdd($materialId, "Prefab $source") }
+            throw "Script Asset is missing or has the wrong type: $source -> $id"
         }
+        [void]$selected.Add($id)
+        $materialId = if ($assets[$id].Kind -eq 2) { $id } else { $assets[$id].MaterialId }
+        if ($materialId) { [void]$referencedMaterials.TryAdd($materialId, $source) }
     }
 }
 
@@ -577,19 +629,6 @@ foreach ($reference in $referencedMaterials.GetEnumerator())
 $packMagic = 'CUEPACK2'
 if ($PackStartupScene)
 {
-    if ($sceneId -cnotmatch $idPattern -or $sceneId -ceq '00000000-0000-0000-0000-000000000000' -or
-        $sceneVersion -cnotin @('1', '2', '3', '4'))
-    {
-        throw "Startup Scene ID or format version is invalid: $StartupScene"
-    }
-    if ($assets.ContainsKey($sceneId)) { throw "Duplicate Asset ID for Startup Scene: $sceneId" }
-    $assets.Add($sceneId, @{
-        Kind = [uint32]4
-        Scene = $sceneBytes
-        Size = [uint64]$sceneBytes.Length
-        References = $sceneReferences
-    })
-    [void]$selected.Add($sceneId)
     if ($selected.Count -gt 65536) { throw 'Too many assets for a single Cue asset pack' }
     $packMagic = 'CUEPACK3'
 }
@@ -818,4 +857,4 @@ finally
     if ([IO.Directory]::Exists($workDirectory)) { [IO.Directory]::Delete($workDirectory, $false) }
     [IO.File]::Delete($temporaryPack)
 }
-if ($PackStartupScene) { [Console]::WriteLine($sceneId) }
+if ($PackStartupScene) { [Console]::WriteLine($startup.AssetId) }

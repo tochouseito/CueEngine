@@ -21,6 +21,18 @@ class World;
 /// @brief Host の診断配送先。World Owner 上で同期実行し、借用文字列を呼出し後に保持しない
 using scriptDiagnosticCallback = std::function<void(std::uint32_t, std::string_view)>;
 
+/// @brief GameSession が所有する Scene 管理を World Owner 上の Script から借りる
+struct ScriptSceneServices final
+{
+    std::function<Result<std::uint64_t>(std::string_view)> request;
+    std::function<Result<std::uint64_t>(std::string_view)> requestPrefab;
+    std::function<Result<std::uint32_t>(std::uint64_t)> status;
+    std::function<Result<SceneInstanceHandle>(std::uint64_t)> instance;
+    std::function<Result<void>(std::uint64_t)> cancel;
+    std::function<Result<void>(SceneInstanceHandle)> unload;
+    std::function<Result<void>(SceneInstanceHandle, std::shared_ptr<const struct MaterialResource>)> retainMaterial;
+};
+
 /// @brief 一 Entity の Script 設定を所有する。実行 Instance は ScriptSystem が別に管理する
 /// Owner Thread でだけ変更する。構造変更と同じ Callback 中には設定を変更しない
 class ScriptComponent final : public ecs::IComponentTag
@@ -55,9 +67,12 @@ class ScriptSystem final : public WorldSystem
     /// Asset Manager が指定された場合は System の停止と破棄まで借用する
     [[nodiscard]] static Result<std::unique_ptr<ScriptSystem>> create(std::unique_ptr<RuntimeGameModule> a_module,
                                                                       scriptDiagnosticCallback a_report = {},
-                                                                      ResourceManager *a_assets = nullptr);
+                                                                      ResourceManager *a_assets = nullptr,
+                                                                      ScriptSceneServices a_scenes = {});
     /// @brief 全割当を検証・生成する。非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
+    /// @brief 追加 Scene の Script 設定を現在の Module と照合する。失敗時は World を変更しない
+    [[nodiscard]] Result<void> validate_scene(const Scene &a_scene) const;
     /// @brief 追加・削除を照合し、有効な Script を登録順で更新する
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
     /// @brief World Owner が更新の直前に所有値を設定する。更新後は空の値に戻す

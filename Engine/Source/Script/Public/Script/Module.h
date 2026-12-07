@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include <Math/Vector2.h>
+#include <Math/Vector3.h>
+#include <Math/Vector4.h>
 #include <Script/Behaviour.h>
 
 namespace cue
@@ -91,6 +94,136 @@ template <std::derived_from<Behaviour> T, typename V>
                 }
                 static_cast<T &>(a_instance).*a_member = static_cast<V>(value);
                 return Result<void>::success();
+            }};
+}
+
+/// @brief 永続 ID を保存する参照と、値でコピーできる文字列・ベクトルをメンバーへ結び付ける
+template <std::derived_from<Behaviour> T, typename V>
+    requires(std::same_as<V, std::string> || std::same_as<V, math::float2> || std::same_as<V, math::float3> ||
+             std::same_as<V, math::float4> || std::same_as<V, ScriptSceneRef> || std::same_as<V, ScriptPrefabRef> ||
+             std::same_as<V, ScriptAssetRef> || std::same_as<V, ScriptObjectRef>)
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
+    std::type_identity_t<bool (*)(const V &)> a_validate = nullptr, ScriptPropertyAccess a_access = {})
+{
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName)};
+    descriptor.access = a_access;
+    if constexpr (std::same_as<V, std::string>)
+    {
+        descriptor.kind = ScriptPropertyKind::String;
+        descriptor.defaultText = std::move(a_default);
+    }
+    else if constexpr (std::same_as<V, math::float2>)
+    {
+        descriptor.kind = ScriptPropertyKind::Vector2;
+        descriptor.defaultVector = {a_default.x, a_default.y};
+    }
+    else if constexpr (std::same_as<V, math::float3>)
+    {
+        descriptor.kind = ScriptPropertyKind::Vector3;
+        descriptor.defaultVector = {a_default.x, a_default.y, a_default.z};
+    }
+    else if constexpr (std::same_as<V, math::float4>)
+    {
+        descriptor.kind = ScriptPropertyKind::Vector4;
+        descriptor.defaultVector = {a_default.x, a_default.y, a_default.z, a_default.w};
+    }
+    else
+    {
+        if constexpr (std::same_as<V, ScriptSceneRef>)
+        {
+            descriptor.kind = ScriptPropertyKind::Scene;
+        }
+        else if constexpr (std::same_as<V, ScriptPrefabRef>)
+        {
+            descriptor.kind = ScriptPropertyKind::Prefab;
+        }
+        else if constexpr (std::same_as<V, ScriptAssetRef>)
+        {
+            descriptor.kind = ScriptPropertyKind::Asset;
+        }
+        else
+        {
+            descriptor.kind = ScriptPropertyKind::Object;
+        }
+        descriptor.defaultText = std::move(a_default.id);
+    }
+    return {std::move(descriptor),
+            [a_member, a_validate](Behaviour &a_instance, const ScriptPropertyValue &a_value)
+            {
+                auto value = [&]() -> V
+                {
+                    if constexpr (std::same_as<V, std::string>)
+                    {
+                        return a_value.text;
+                    }
+                    else if constexpr (std::same_as<V, math::float2>)
+                    {
+                        return {a_value.vector[0], a_value.vector[1]};
+                    }
+                    else if constexpr (std::same_as<V, math::float3>)
+                    {
+                        return {a_value.vector[0], a_value.vector[1], a_value.vector[2]};
+                    }
+                    else if constexpr (std::same_as<V, math::float4>)
+                    {
+                        return {a_value.vector[0], a_value.vector[1], a_value.vector[2], a_value.vector[3]};
+                    }
+                    else
+                    {
+                        return {a_value.text};
+                    }
+                }();
+                if (!a_member || (a_validate && !a_validate(value)))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_value"});
+                }
+                static_cast<T &>(a_instance).*a_member = std::move(value);
+                return Result<void>::success();
+            }};
+}
+
+/// @brief 保存する選択肢 ID と C++ Enum 値の対応。Enum の数値を保存形式に露出しない
+template <typename E>
+    requires std::is_enum_v<E>
+struct ScriptEnumOption final
+{
+    std::string id;
+    std::string displayName;
+    E value;
+};
+
+/// @brief 列挙型を Inspector の選択肢として登録する。既定値にも選択肢の宣言が必要
+template <std::derived_from<Behaviour> T, typename E>
+    requires std::is_enum_v<E>
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_enum(
+    std::string a_id, std::string a_displayName, E T::*a_member, std::type_identity_t<E> a_default,
+    std::initializer_list<ScriptEnumOption<E>> a_options, ScriptPropertyAccess a_access = {})
+{
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName), ScriptPropertyKind::Enum};
+    descriptor.access = a_access;
+    std::vector<std::pair<std::string, E>> values;
+    for (const auto &option : a_options)
+    {
+        if (option.value == a_default && descriptor.defaultText.empty())
+        {
+            descriptor.defaultText = option.id;
+        }
+        descriptor.options.push_back({option.id, option.displayName});
+        values.emplace_back(option.id, option.value);
+    }
+    return {std::move(descriptor),
+            [a_member, values = std::move(values)](Behaviour &a_instance, const ScriptPropertyValue &a_value)
+            {
+                for (const auto &[id, value] : values)
+                {
+                    if (a_member && id == a_value.text)
+                    {
+                        static_cast<T &>(a_instance).*a_member = value;
+                        return Result<void>::success();
+                    }
+                }
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_option"});
             }};
 }
 

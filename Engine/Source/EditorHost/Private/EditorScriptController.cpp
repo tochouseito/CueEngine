@@ -33,7 +33,7 @@ bool EditorScriptController::can_join_workspace() const noexcept
 {
     const auto &build = m_build.status();
     return build.state == GameBuildState::Configuring && build.purpose == GameBuildPurpose::IdeProject &&
-           build.workspaceDirectory.utf8() == m_project.root().utf8();
+           build.workspaceDirectory.utf8() == m_project.ide_workspace().utf8();
 }
 
 Result<void> EditorScriptController::check_start(Request a_request) const
@@ -244,7 +244,7 @@ Result<void> EditorScriptController::poll()
             return Result<void>::success();
         m_ownsBuild = false;
         m_workspace = build.workspaceDirectory;
-        if (m_workspace.is_empty() || m_workspace.utf8() != m_project.root().utf8())
+        if (m_workspace.is_empty() || m_workspace.utf8() != m_project.ide_workspace().utf8())
             return fail({ErrorCategory::InvalidState, "EditorScript.workspace_mismatch"});
         if (m_queuedBuildTarget)
         {

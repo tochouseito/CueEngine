@@ -56,11 +56,19 @@ int test_templates(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_tem
     CHECK(project.has_value() && project.try_value()->descriptor().formatVersion == 2);
     CHECK(project.try_value()->descriptor().engineVersion == "0.1.0-preview.1");
     CHECK(project.try_value()->descriptor().gameTarget == "CueGame_123Game");
+    CHECK(project.try_value()->descriptor().sourceRoot.utf8() == "Assets/Source");
+    CHECK(project.try_value()->descriptor().contentRoot.utf8() == "Assets/Content");
+    CHECK(project.try_value()->ide_workspace().utf8() == path(descriptor.directory.join("Assets")).utf8());
     for (const auto *name : {"CMakeLists.txt", "CMakePresets.json", ".gitignore"})
     {
         auto rootFile = files.read_all(path(descriptor.directory.join(name)));
         auto expected = files.read_all(path(a_templates.join(std::string("GameWorkspace/") + name)));
         CHECK(rootFile.has_value() && expected.has_value() && *rootFile.try_value() == *expected.try_value());
+        if (std::string_view(name) != ".gitignore")
+        {
+            auto ideFile = files.read_all(path(project.try_value()->ide_workspace().join(name)));
+            CHECK(ideFile.has_value() && *ideFile.try_value() == *expected.try_value());
+        }
     }
     auto userPresets = files.exists(path(descriptor.directory.join("CMakeUserPresets.json")));
     CHECK(userPresets.has_value() && !*userPresets.try_value());

@@ -1,13 +1,16 @@
 #include <WindowsHost/SceneAssets.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,7 @@
 #include <Assets/AssetCatalog.h>
 #include <Assets/ResourceManager.h>
 #include <Platform/FileSystem.h>
+#include <Scene/Prefab.h>
 
 #include "SceneAssetValues.h"
 
@@ -153,6 +157,160 @@ read_project_texture(IFileSystem &a_files, const TextureAsset &a_asset, const Pr
     }
     return decoded;
 }
+
+/// @brief 改行と設定欄で有効な前後空白だけを除く
+std::string_view trim_definition_field(std::string_view a_text)
+{
+    constexpr std::string_view whitespace = " \t\r";
+    const auto first = a_text.find_first_not_of(whitespace);
+    return first == std::string_view::npos ? std::string_view{}
+                                          : a_text.substr(first, a_text.find_last_not_of(whitespace) - first + 1);
+}
+
+/// @brief Object 部分に入る前に Asset ID を探し、他のファイルの解析失敗から要求元を隔離する
+bool matches_definition(std::span<const std::byte> a_bytes, std::string_view a_key, std::string_view a_id)
+{
+    if (a_bytes.empty())
+    {
+        return false;
+    }
+    std::string_view text(reinterpret_cast<const char *>(a_bytes.data()), a_bytes.size());
+    if (text.starts_with("\xef\xbb\xbf"))
+    {
+        text.remove_prefix(3);
+    }
+    while (!text.empty())
+    {
+        const auto end = text.find('\n');
+        const auto line = trim_definition_field(text.substr(0, end));
+        if (line.starts_with('['))
+        {
+            break;
+        }
+        const auto separator = line.find('=');
+        if (separator != std::string_view::npos && trim_definition_field(line.substr(0, separator)) == a_key &&
+            trim_definition_field(line.substr(separator + 1)) == a_id)
+        {
+            return true;
+        }
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+    }
+    return false;
+}
+
+/// @brief Asset ID から Play 用の本文を見つける。親 Directory 外や Link はたどらない
+Result<std::vector<std::byte>> read_project_definition(IFileSystem &a_files, const Path &a_root,
+    const AssetId &a_id, std::stop_token a_stop)
+{
+    using bytesResult = Result<std::vector<std::byte>>;
+    const auto extension = a_id.kind() == AssetKind::Scene ? ".cuescene" : ".cueprefab";
+    const auto idField = a_id.kind() == AssetKind::Scene ? "sceneId" : "prefabId";
+    std::vector<Path> pending{a_root};
+    std::optional<std::vector<std::byte>> found;
+    while (!pending.empty() && !a_stop.stop_requested())
+    {
+        auto directory = std::move(pending.back());
+        pending.pop_back();
+        auto entries = a_files.list_directory(directory);
+        if (!entries.has_value())
+        {
+            return bytesResult::failure(*entries.try_error());
+        }
+        for (const auto &path : *entries.try_value())
+        {
+            if (a_stop.stop_requested())
+            {
+                return bytesResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});
+            }
+            if (path.utf8() == directory.utf8() || path.parent().utf8() != directory.utf8())
+            {
+                return bytesResult::failure({ErrorCategory::InvalidArgument, "ProjectStreaming.outside_root"});
+            }
+            auto info = a_files.stat(path);
+            if (!info.has_value())
+            {
+                return bytesResult::failure(*info.try_error());
+            }
+            if (!*info.try_value())
+            {
+                continue;
+            }
+            if ((*info.try_value())->type == FileType::Directory)
+            {
+                pending.push_back(path);
+            }
+            else if ((*info.try_value())->type == FileType::Regular && path.utf8().ends_with(extension))
+            {
+                auto bytes = a_files.read_all(path, Scene::k_maxFileBytes);
+                if (!bytes.has_value())
+                {
+                    return bytes;
+                }
+                if (matches_definition(*bytes.try_value(), idField, a_id.text()))
+                {
+                    if (found)
+                    {
+                        return bytesResult::failure({ErrorCategory::InvalidArgument,
+                                                     "ProjectStreaming.duplicate_id:" + a_id.text()});
+                    }
+                    found = bytes.take_value();
+                }
+            }
+        }
+    }
+    if (a_stop.stop_requested())
+    {
+        return bytesResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});
+    }
+    return found ? bytesResult::success(std::move(*found))
+                 : bytesResult::failure({ErrorCategory::InvalidArgument, "ProjectStreaming.not_found:" + a_id.text()});
+}
+
+/// @brief Play 用 Prefab の本文から、製品索引と同じ直接依存の一覧を作る
+Result<PrefabResource> read_project_prefab(IFileSystem &a_files, const Path &a_root, const AssetId &a_id,
+                                           std::stop_token a_stop)
+{
+    auto bytes = read_project_definition(a_files, a_root, a_id, a_stop);
+    if (!bytes.has_value())
+    {
+        return Result<PrefabResource>::failure(*bytes.try_error());
+    }
+    const auto &payload = *bytes.try_value();
+    auto prefab = Prefab::parse({reinterpret_cast<const char *>(payload.data()), payload.size()});
+    if (!prefab.has_value())
+    {
+        return Result<PrefabResource>::failure(*prefab.try_error());
+    }
+    std::set<AssetId> ids;
+    const auto append = [&](std::string_view a_text, AssetKind a_kind)
+    {
+        auto id = AssetId::parse(a_text, a_kind);
+        if (!id.has_value())
+        {
+            return Result<void>::failure(*id.try_error());
+        }
+        if (!id.try_value()->is_builtin())
+        {
+            ids.insert(id.take_value());
+        }
+        return Result<void>::success();
+    };
+    for (const auto &object : prefab.try_value()->objects().descriptor().objects)
+    {
+        auto model = object.mesh ? append(object.mesh->assetId, AssetKind::Model) : Result<void>::success();
+        if (!model.has_value())
+        {
+            return Result<PrefabResource>::failure(*model.try_error());
+        }
+        auto material = object.material ? append(object.material->assetId, AssetKind::Material)
+                                        : Result<void>::success();
+        if (!material.has_value())
+        {
+            return Result<PrefabResource>::failure(*material.try_error());
+        }
+    }
+    return Result<PrefabResource>::success({a_id.text(), bytes.take_value(), {ids.begin(), ids.end()}});
+}
 } // namespace
 
 Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_contentRoot,
@@ -211,6 +369,67 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
     catch (const std::bad_alloc &)
     {
         return AssetResult::failure({ErrorCategory::PlatformFailure, "SceneAssets.texture_cache_allocation"});
+    }
+}
+
+Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
+    IFileSystem &a_files, const Path &a_contentRoot, ThreadFactory &a_factory)
+{
+    using managerResult = Result<std::unique_ptr<ResourceManager>>;
+    try
+    {
+        auto catalog = AssetCatalog::load(a_files, a_contentRoot);
+        if (!catalog.has_value())
+        {
+            return managerResult::failure(*catalog.try_error());
+        }
+        auto allocator = MemoryAllocator::create();
+        if (!allocator.has_value())
+        {
+            return managerResult::failure(*allocator.try_error());
+        }
+        auto assets = std::make_shared<const AssetCatalog>(catalog.take_value());
+        const std::shared_ptr<MemoryAllocator> memory(allocator.take_value());
+        return ResourceManager::create_async({
+            [&a_files, assets](const AssetId &a_id, std::stop_token)
+            {
+                auto asset = assets->texture(a_id.text());
+                return asset.has_value() ? read_project_texture(a_files, **asset.try_value(), nullptr, nullptr)
+                                         : Result<std::shared_ptr<const TextureResource>>::failure(*asset.try_error());
+            },
+            [assets](const AssetId &a_id, std::stop_token)
+            {
+                auto asset = assets->material(a_id.text());
+                return asset.has_value() ? Result<MaterialAsset>::success(**asset.try_value())
+                                         : Result<MaterialAsset>::failure(*asset.try_error());
+            },
+            [&a_files, assets](const AssetId &a_id, std::stop_token)
+            {
+                auto asset = assets->model(a_id.text());
+                return asset.has_value() ? read_model_asset(a_files, (*asset.try_value())->source)
+                                         : Result<ModelData>::failure(*asset.try_error());
+            },
+            [&a_files, a_contentRoot, memory](const AssetId &a_id, std::stop_token a_stop)
+            {
+                auto bytes = read_project_definition(a_files, a_contentRoot, a_id, a_stop);
+                if (!bytes.has_value())
+                {
+                    return Result<MemoryBuffer>::failure(*bytes.try_error());
+                }
+                auto allocated = memory->allocate(bytes.try_value()->size());
+                if (allocated.has_value())
+                {
+                    std::ranges::copy(*bytes.try_value(), allocated.try_value()->bytes().begin());
+                }
+                return allocated;
+            },
+            [&a_files, a_contentRoot](const AssetId &a_id, std::stop_token a_stop)
+            { return read_project_prefab(a_files, a_contentRoot, a_id, a_stop); },
+        }, a_factory);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return managerResult::failure({ErrorCategory::PlatformFailure, "ProjectStreaming.allocation"});
     }
 }
 } // namespace cue

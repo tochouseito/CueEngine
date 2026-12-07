@@ -48,27 +48,32 @@ std::string read(cue::IFileSystem &a_files, const cue::Path &a_path)
 }
 
 /// @brief 作成済み Project を使い、入口の保持、SDK 切替、失敗時の新規要素回収を確認する
-int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_engineRoot)
+int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_engineRoot, bool a_useAssets)
 {
     auto &files = *a_fixture.files;
-    const auto root = path(a_fixture.root.join("ゲーム Project"));
-    CHECK(files.create_directories(path(root.join("Source"))).has_value());
-    CHECK(files.create_directories(path(root.join("Content"))).has_value());
-    CHECK(write(files, path(root.join("Source/CMakeLists.txt")), "# Workspace fixture game module\n"));
+    const auto root = path(a_fixture.root.join(a_useAssets ? "Assets Project" : "ゲーム Project"));
+    const auto workspace = a_useAssets ? path(root.join("Assets")) : root;
+    CHECK(files.create_directories(path(workspace.join("Source"))).has_value());
+    CHECK(files.create_directories(path(workspace.join("Content"))).has_value());
+    CHECK(write(files, path(workspace.join("Source/CMakeLists.txt")), "# Workspace fixture game module\n"));
     const auto projectFile = path(root.join("Game.cueproj"));
     CHECK(write(files, projectFile,
-                "formatVersion=1\nprojectId=11111111-1111-4111-8111-111111111111\nname=Game\n"
-                "applicationName=Game\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=GameModule\n"));
+                std::string("formatVersion=1\nprojectId=11111111-1111-4111-8111-111111111111\nname=Game\n"
+                            "applicationName=Game\n") +
+                    (a_useAssets ? "sourceRoot=Assets/Source\ncontentRoot=Assets/Content\n" :
+                                   "sourceRoot=Source\ncontentRoot=Content\n") +
+                    "gameTarget=GameModule\n"));
     auto loaded = cue::Project::load(files, projectFile);
     CHECK(loaded.has_value());
     const auto &project = *loaded.try_value();
+    CHECK(project.ide_workspace().utf8() == workspace.utf8());
     const auto ide = path(root.join("Intermediate/IDE/sdk/Windows/x64"));
     const auto app = path(root.join("Intermediate/EditorBuild/sdk/Windows/x64"));
-    const auto entry = path(root.join("CMakeLists.txt"));
-    const auto shared = path(root.join("CMakePresets.json"));
-    const auto user = path(root.join("CMakeUserPresets.json"));
+    const auto entry = path(workspace.join("CMakeLists.txt"));
+    const auto shared = path(workspace.join("CMakePresets.json"));
+    const auto user = path(workspace.join("CMakeUserPresets.json"));
     const auto prepare = [&](cue::IFileSystem &a_system, const cue::Path &a_sdk)
-    { return cue::detail::prepare_game_workspace(a_system, project, a_sdk, ide, app, "Windows", "x64"); };
+    { return cue::detail::prepare_game_workspace(a_system, project, workspace, a_sdk, ide, app, "Windows", "x64"); };
 
     // 三番目の新規 File に失敗しても、作成済みの入口を残さない
     cue::tests::FileSystemProbe probe(files);
@@ -95,12 +100,12 @@ int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_eng
     const auto cmake = path(root.join("cmake.exe"));
     const auto rootStamp = path(ide.join("CMakeFiles/generate.stamp"));
     const auto sourceStamp = path(root.join("Intermediate/Build/test/CMakeFiles/generate.stamp"));
-    const auto sourceCmake = path(root.join("Source/CMakeLists.txt"));
+    const auto sourceCmake = path(workspace.join("Source/CMakeLists.txt"));
     const auto current = [&]() { return cue::detail::is_game_workspace_current(files, project, ide, cmake, a_engineRoot); };
     CHECK(!current());
     CHECK(write(files, cmake, "Fixture CMake"));
     CHECK(write(files, path(ide.join("CMakeCache.txt")),
-                "CMAKE_HOME_DIRECTORY:INTERNAL=" + root.utf8() + "\nCMAKE_COMMAND:INTERNAL=" + cmake.utf8() +
+                "CMAKE_HOME_DIRECTORY:INTERNAL=" + workspace.utf8() + "\nCMAKE_COMMAND:INTERNAL=" + cmake.utf8() +
                     "\nCUE_ENGINE_ROOT:STRING=" + a_engineRoot.utf8() + "\nCUE_GAME_PROJECT:FILEPATH=" + projectFile.utf8()));
     const auto target = path(ide.join("Cue.GameProjectBuild.vcxproj"));
     CHECK(write(files, target, "Fixture target"));
@@ -162,5 +167,6 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(engine.has_value());
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated);
-    return test_workspace(fixture, *engine.try_value());
+    CHECK(test_workspace(fixture, *engine.try_value(), false) == 0);
+    return test_workspace(fixture, *engine.try_value(), true);
 }

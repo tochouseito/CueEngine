@@ -75,6 +75,8 @@ class Project final
     [[nodiscard]] const Path &file() const noexcept;
     /// @brief 設定 File の親である Project Root を借用する
     [[nodiscard]] const Path &root() const noexcept;
+    /// @brief Source を含む Assets、または従来配置の Project Root を IDE の作業 Directory として借用する
+    [[nodiscard]] const Path &ide_workspace() const noexcept;
     /// @brief Project Root を基準に解決した Source Directory を借用する
     [[nodiscard]] const Path &source_directory() const noexcept;
     /// @brief Project Root を基準に解決した Content Directory を借用する
@@ -87,12 +89,13 @@ class Project final
 
   private:
     /// @brief 全検証が成功した所有値だけで Project を構築する
-    Project(ProjectDescriptor a_descriptor, Path a_file, Path a_source, Path a_content,
+    Project(ProjectDescriptor a_descriptor, Path a_file, Path a_ideWorkspace, Path a_source, Path a_content,
             std::optional<Path> a_startupScene, std::optional<Path> a_gameCmake);
 
     ProjectDescriptor m_descriptor;
     Path m_file;
     Path m_root;
+    Path m_ideWorkspace;
     Path m_source;
     Path m_content;
     std::optional<Path> m_startupScene;

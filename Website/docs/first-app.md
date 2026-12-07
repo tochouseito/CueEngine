@@ -15,10 +15,24 @@ sidebar_position: 2
 ## Editor で Cube を追加する
 
 1. Editor で起動シーン `Main` を開きます。**Edit → Add Cube** で Cube を追加します。
-2. **Edit → New Script...** で名前を `RotateCube` として作成します。`Source/RotateCube.h` にクラス定義、`Source/RotateCube.cpp` に実装と型登録が生成されます。
-3. **Script → Open Visual Studio** でゲームのプロジェクトフォルダーを開きます。`Source/RotateCube.cpp` の `namespace game` 内にある `RotateCube::update()` を下記の実装へ置き換えて保存します。
+2. **Edit → New Script...** で名前を `RotateCube` として作成します。新規プロジェクトでは `Assets/Source` に `.h` と `.cpp` が生成されます。
+3. **Script → Open Visual Studio** を選び、`RotateCube.cpp` の `namespace game` 内にある `start()` と `update()` を置き換えます。起動時にシーンの `Camera` を探し、ゲームで使うカメラに指定します。
 
 ```cpp
+void RotateCube::start()
+{
+    auto camera = find_by_name("Camera");
+    if (!camera.has_value())
+    {
+        throw *camera.try_error();
+    }
+    auto selected = camera.try_value()->set_main_camera();
+    if (!selected.has_value())
+    {
+        throw *selected.try_error();
+    }
+}
+
 void RotateCube::update()
 {
     transform.rotate.y += 90.0f * delta_time_seconds();
@@ -29,7 +43,7 @@ void RotateCube::update()
 
 4. **Script → Build Scripts** を実行し、ビルドが終わるまで待ちます。
 5. Cube を選び、Inspector の **Add Script** で **RotateCube** を選びます。
-6. **File → Save Scene** で保存します。**Play** を押すと **Scene View** 内で Cube の回転を確認できます。確認後は **Stop** を押します。
+6. **File → Save Scene** で保存します。**Play** を押すと **Game View** で Cube の回転を確認できます。確認後は **Stop** を押します。
 
 Engine Preview 5 以降では、ゲームは別プロセスで実行しながら Editor 内に表示します。ゲームがクラッシュした場合も Play を終了し、編集中の Scene を保持します。以前の Preview では別ウィンドウで表示します。
 
@@ -37,7 +51,7 @@ Play 中も Inspector で Transform と Script の設定を変更できます。
 
 編集中の Scene View では、右マウスボタンを押しながら **WASD / QE** で移動、右ドラッグで向きを変更、ホイールで前後移動できます。**Scene camera** で Scene の Camera 表示へ戻ります。この操作で Scene に保存した Camera は変更されません。
 
-ゲーム入力に対応した SDK では、Play 中の Scene View の画像をクリックすると、マウスとキーボードの入力がゲーム側へ届きます。Script は `input()` でその更新の状態を取得でき、`is_down()`、`was_pressed()`、`was_released()` で保持・押下・解放を確認できます。リポジトリの `Samples/RotateCube` は、WASD で移動し、Space でシーンに保存した位置へ戻ります。製品Appではウィンドウにフォーカスがある間、同じ操作が使えます。
+ゲーム入力に対応した SDK では、Play 中の Game View の画像をクリックすると、マウスとキーボードの入力がゲーム側へ届きます。Script は `input()` でその更新の状態を取得でき、`is_down()`、`was_pressed()`、`was_released()` で保持・押下・解放を確認できます。リポジトリの `Samples/RotateCube` は、WASD で移動し、Space でシーンに保存した位置へ戻ります。製品Appではウィンドウにフォーカスがある間、同じ操作が使えます。
 
 :::note 起動シーン
 

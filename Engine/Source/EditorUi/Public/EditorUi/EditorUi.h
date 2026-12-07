@@ -217,6 +217,7 @@ struct EditorUiContext final
     float reservedBottomHeight = 0;
     std::span<const EditorAssetFolder> assetFolders;
     std::span<const EditorMaterialChoice> materials;
+    std::span<const EditorScriptReferenceChoice> scriptReferences;
     const EditorScriptRemovalView *scriptRemoval = nullptr;
     // GPU / Window の実装型を UI へ渡さず、Graphics Tab が表示される間だけ Host の Control を描く
     std::function<Result<void>()> drawGraphicsPreferences;

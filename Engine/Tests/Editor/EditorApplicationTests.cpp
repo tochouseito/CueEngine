@@ -43,7 +43,8 @@ static int test_add_components()
     auto app = created.take_value();
     CUE_EDITOR_CHECK(app->select_object(meshId).has_value());
 
-    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Mesh).has_value());
+    CUE_EDITOR_CHECK(app->add_component(meshId, EditorComponentKind::Mesh).has_value());
+    CUE_EDITOR_CHECK(app->undo().has_value());
     CUE_EDITOR_CHECK(!app->document().can_undo() && editor_object(*app, meshId).transform);
     CUE_EDITOR_CHECK(app->add_component(cameraId, EditorComponentKind::Camera).has_value());
     CUE_EDITOR_CHECK(editor_object(*app, cameraId).camera && editor_object(*app, cameraId).transform);
@@ -51,7 +52,6 @@ static int test_add_components()
     const auto revision = app->document().revision();
     const auto instance = app->preview_instance();
     CUE_EDITOR_CHECK(!app->add_component(cameraId, EditorComponentKind::Camera).has_value());
-    CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Camera).has_value());
     failWorld = true;
     CUE_EDITOR_CHECK(!app->add_component(meshId, EditorComponentKind::Mesh).has_value());
     failWorld = false;
@@ -79,9 +79,9 @@ static int test_add_components()
 
     constexpr auto material = "10000000-0000-4000-8000-000000000004";
     CUE_EDITOR_CHECK(app->set_material(meshId, material).has_value());
-    auto blockedCamera = app->remove_component(cameraId, EditorComponentKind::Camera);
-    CUE_EDITOR_CHECK(!blockedCamera.has_value() && blockedCamera.try_error()->operation == "Editor.preview.camera_count");
-    CUE_EDITOR_CHECK(editor_object(*app, cameraId).camera);
+    CUE_EDITOR_CHECK(app->remove_component(cameraId, EditorComponentKind::Camera).has_value());
+    CUE_EDITOR_CHECK(!editor_object(*app, cameraId).camera);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, cameraId).camera);
     CUE_EDITOR_CHECK(app->remove_component(meshId, EditorComponentKind::Mesh).has_value());
     CUE_EDITOR_CHECK(!editor_object(*app, meshId).mesh && !editor_object(*app, meshId).material &&
                      editor_object(*app, meshId).transform);
@@ -217,11 +217,11 @@ int main()
                      reopened.try_value()->descriptor().objects[2].material &&
                      reopened.try_value()->descriptor().objects[2].material->assetId == secondMaterial);
     const auto cameraId = app->document().scene().descriptor().objects.front().objectId;
+    // 編集用 View は実行時の Main Camera が存在しなくても操作できる
+    CUE_EDITOR_CHECK(app->delete_object(cameraId).has_value());
+    CUE_EDITOR_CHECK(app->undo().has_value());
     const auto deleteRevision = app->document().revision();
     const auto deleteInstance = app->preview_instance();
-    // 最後の有効な Camera や候補 World の生成失敗では削除を確定しない
-    auto deletedCamera = app->delete_object(cameraId);
-    CUE_EDITOR_CHECK(!deletedCamera.has_value() && deletedCamera.try_error()->operation == "Editor.preview.camera_count");
     failWorld = true;
     CUE_EDITOR_CHECK(!app->delete_object(first).has_value());
     failWorld = false;
@@ -255,7 +255,7 @@ int main()
     CUE_EDITOR_CHECK(!app->has_preview() && !app->add_cube().has_value() &&
                      !app->read_preview_transform(first).has_value() && !app->preview_snapshot().has_value());
 
-    // 入力サービスの欠損・不正な UUID・描画できない Camera 構成を公開しない
+    // 入力サービスの欠損と不正な UUID を拒否する。編集用 World は Camera 未配置でも開ける
     CUE_EDITOR_CHECK(!EditorApplication::create(std::nullopt).has_value());
     auto invalidConfig = editor_config(ids);
     invalidConfig.generateId = []() { return Result<std::string>::success("not-a-uuid"); };
@@ -264,6 +264,10 @@ int main()
     descriptor.objects.erase(descriptor.objects.begin());
     auto noCamera = Scene::create(std::move(descriptor));
     CUE_EDITOR_CHECK(noCamera.has_value());
-    CUE_EDITOR_CHECK(!EditorApplication::create(noCamera.take_value(), editor_config(ids)).has_value());
+    auto cameraLess = EditorApplication::create(noCamera.take_value(), editor_config(ids));
+    CUE_EDITOR_CHECK(cameraLess.has_value());
+    auto noCameraPreview = (*cameraLess.try_value())->preview_snapshot();
+    CUE_EDITOR_CHECK(noCameraPreview.has_value() && !noCameraPreview.try_value()->camera &&
+                     !noCameraPreview.try_value()->objects.empty());
     return 0;
 }

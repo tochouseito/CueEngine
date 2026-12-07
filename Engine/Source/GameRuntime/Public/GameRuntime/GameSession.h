@@ -2,23 +2,47 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <Foundation/GameInput.h>
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
 #include <Runtime/WorldHandle.h>
+#include <Scene/Scene.h>
 #include <ScriptRuntime/ScriptSystem.h>
 
 namespace cue
 {
+class JobSystem;
 class ResourceManager;
-class Scene;
+class SceneStreaming;
 class World;
+struct MaterialResource;
+struct ModelResource;
+struct SceneResource;
+
+/// @brief Scene の読込元と、生存中の全 Instance に必要な描画資源の公開先
+/// 描画資源の公開は World Owner 上で行い、参照引数は呼出中だけ借用する
+struct SceneLoadingConfig final
+{
+    // 製品は Pack 索引を含めて検証する。Job が有効なら Worker から呼ぶ
+    // Callback の捕捉先は Session と JobSystem の停止完了まで保持する
+    std::function<Result<Scene>(const SceneResource &)> parseScene;
+    // 検証済みの全資源を置き換える。失敗時は以前の描画資源を維持する
+    std::function<Result<void>(std::span<const std::shared_ptr<const ModelResource>>,
+                               std::span<const std::shared_ptr<const MaterialResource>>)> publishAssets;
+    std::vector<std::shared_ptr<const ModelResource>> startupModels;
+    std::vector<std::shared_ptr<const MaterialResource>> startupMaterials;
+    // Owner は更新中だけ借用する。Worker がない場合は本文解析だけを Owner で行う
+    JobSystem *jobs = nullptr;
+};
 
 /// @brief Play / 製品に共通する実行 World と Script を一意所有する。Window / Renderer / IPC は持たない
 /// 生成・更新・抽出・停止・破棄は生成 Thread で直列化する。実行失敗後は停止以外の実行を拒否する
@@ -31,7 +55,7 @@ class GameSession final
   public:
     /// @brief Factory が検証した実行 World を所有する
     GameSession(CreateToken, std::unique_ptr<World> a_world, SceneInstanceHandle a_instance,
-                ScriptSystem *a_scripts) noexcept;
+                ScriptSystem *a_scripts, std::unique_ptr<SceneStreaming> a_scenes) noexcept;
     /// @brief Owner Thread で未停止の Script と World を回収する
     ~GameSession();
     GameSession(const GameSession &) = delete;
@@ -42,7 +66,8 @@ class GameSession final
     [[nodiscard]] static Result<std::unique_ptr<GameSession>> create(const Scene &a_scene,
                                                                      std::unique_ptr<RuntimeGameModule> a_module,
                                                                      scriptDiagnosticCallback a_report = {},
-                                                                     ResourceManager *a_assets = nullptr);
+                                                                     ResourceManager *a_assets = nullptr,
+                                                                     SceneLoadingConfig a_scenes = {});
     /// @brief 外部の時間入力で Script と Transform を更新する。FPS 制御は Host が担当する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input = {});
     /// @brief 描画側へ渡せる独立した値を抽出する。World / Component の借用を含めない
@@ -66,6 +91,8 @@ class GameSession final
     /// @brief Thread・再入・停止・終端失敗を検証する
     [[nodiscard]] Result<void> check_running() const;
     std::thread::id m_owner;
+    // Stop Callback が呼ばれる World を先に破棄してから、Scene 要求の所有値を返す
+    std::unique_ptr<SceneStreaming> m_scenes;
     std::unique_ptr<World> m_world;
     SceneInstanceHandle m_instance;
     ScriptSystem *m_scripts = nullptr;

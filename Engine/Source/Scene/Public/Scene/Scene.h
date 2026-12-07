@@ -54,7 +54,7 @@ struct SceneObjectDescriptor final
     std::optional<std::string> parentObjectId;
 };
 
-/// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4 以上で保存する
+/// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4、追加 Property 型は v5 以上で保存する
 struct SceneDescriptor final
 {
     std::uint32_t formatVersion = 1;
@@ -73,7 +73,7 @@ class Scene final
 
     /// @brief 不足する Transform を補い、全 ID・名前・Component を検証する。失敗では部分 Scene を公開しない
     [[nodiscard]] static Result<Scene> create(SceneDescriptor a_descriptor);
-    /// @brief UTF-8 の .cuescene v1〜v4 を解釈し、入力から独立した所有値を返す
+    /// @brief UTF-8 の .cuescene v1〜v5 を解釈し、入力から独立した所有値を返す
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);
     /// @brief .cuescene を抽象 FileSystem から上限付きで読む。CWD を変えず、FileSystem は呼出中だけ借用する
     [[nodiscard]] static Result<Scene> load(IFileSystem &a_files, const Path &a_file);

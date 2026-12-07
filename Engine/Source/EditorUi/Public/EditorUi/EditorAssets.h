@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <Foundation/Path.h>
+#include <ScriptData/ScriptData.h>
 
 namespace cue
 {
@@ -43,6 +44,14 @@ struct EditorAssetFolder final
 struct EditorMaterialChoice final
 {
     std::string assetId;
+    std::string name;
+};
+
+/// @brief Script の Scene / Prefab / Asset 参照の一覧に表示する永続 ID と名前
+struct EditorScriptReferenceChoice final
+{
+    ScriptPropertyKind kind;
+    std::string id;
     std::string name;
 };
 
