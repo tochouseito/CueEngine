@@ -63,6 +63,8 @@ struct Counters final
     unsigned setters = 0;
     unsigned stoppedDeadEntity = 0;
     unsigned failAtStart = 0;
+    double lastStartedSpeed = 0.0;
+    double lastUpdatedSpeed = 0.0;
     bool shouldThrowUpdate = false;
     bool shouldReport = false;
 };
@@ -102,6 +104,7 @@ class Move final : public cue::Behaviour
     void start() override
     {
         ++g_counters.started;
+        g_counters.lastStartedSpeed = m_speed;
         if (m_hasStarted || delta_time_seconds() != 0.0f || update_tick() != 0)
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "Move.start.context"};
@@ -133,6 +136,7 @@ class Move final : public cue::Behaviour
         }
         m_lastTick = update_tick();
         ++g_counters.updated;
+        g_counters.lastUpdatedSpeed = m_speed;
         if (g_counters.shouldThrowUpdate)
             throw std::runtime_error("Move.update fixture exception");
         auto value = transform.get();
@@ -417,6 +421,31 @@ int test_multiple_and_instances()
                              world.update(1s).has_value());
     CUE_RUNTIME_SCRIPT_CHECK(g_counters.stopped == 2 && g_counters.destroyed == 2);
     CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value() && g_counters.stopped == 4 && g_counters.destroyed == 4);
+    return 0;
+}
+
+/// @brief 同じ型の割当順を逆転すると start と update の実行順も逆転することを確認する
+int test_script_order()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    auto first = assignment();
+    auto second = assignment(k_secondScriptId);
+    first.properties.push_back({"speed", ScriptPropertyKind::Number, 3, false});
+    second.properties.push_back({"speed", ScriptPropertyKind::Number, 7, false});
+    for (const auto &order : {std::vector{first, second}, std::vector{second, first}})
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+        auto prepared = prepare(order);
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        const double lastSpeed = order.back().properties.front().number;
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(g_counters.started == 2 && g_counters.lastStartedSpeed == lastSpeed);
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->update(1s).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(g_counters.updated == 2 && g_counters.lastUpdatedSpeed == lastSpeed);
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->shutdown().has_value());
+    }
     return 0;
 }
 
@@ -1371,9 +1400,9 @@ int main()
         return assets;
 #endif
     for (auto test :
-         {test_lifecycle, test_multiple_and_instances, test_diagnostics, test_failures, test_configurations,
-          test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix, test_input_callback,
-          test_script_communication, test_transform_commands})
+         {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_failures,
+          test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
+          test_input_callback, test_script_communication, test_transform_commands})
     {
         const int result = test();
         if (result)

@@ -97,17 +97,27 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
     if (a_context.isPlaying)
         ImGui::TextWrapped(a_context.text("Changes affect this Play session only. Values update after confirmation.",
                                           "変更はこの再生中だけ有効です。適用が確認されると値が更新されます。"));
-    for (const auto &script : object->scripts)
+    const bool hasMultipleScripts = object->scripts.size() > 1;
+    for (std::size_t scriptIndex = 0; scriptIndex < object->scripts.size(); ++scriptIndex)
     {
+        const auto &script = object->scripts[scriptIndex];
         ScriptIdScope scriptId(script.instanceId.c_str());
         const auto found = std::find_if(a_context.scriptTypes.begin(), a_context.scriptTypes.end(),
                                         [&](const auto &a_type) { return a_type.typeId == script.typeId; });
         const auto *type = found == a_context.scriptTypes.end() ? nullptr : &*found;
         const char *name = type ? type->displayName.c_str() : script.typeId.c_str();
         const char *remove = a_context.text("Remove", "削除###Remove");
+        const char *moveUp = a_context.text("Up###MoveScriptUp", "上へ###MoveScriptUp");
+        const char *moveDown = a_context.text("Down###MoveScriptDown", "下へ###MoveScriptDown");
         const auto &style = ImGui::GetStyle();
-        if (ImGui::CalcTextSize(name).x + ImGui::CalcTextSize(remove, nullptr, true).x +
-                2 * style.FramePadding.x + style.ItemSpacing.x > ImGui::GetContentRegionAvail().x)
+        const float buttonPadding = 2 * style.FramePadding.x + style.ItemSpacing.x;
+        float actionsWidth = ImGui::CalcTextSize(remove, nullptr, true).x + buttonPadding;
+        if (hasMultipleScripts)
+        {
+            actionsWidth += ImGui::CalcTextSize(moveUp, nullptr, true).x +
+                            ImGui::CalcTextSize(moveDown, nullptr, true).x + 2 * buttonPadding;
+        }
+        if (ImGui::CalcTextSize(name).x + actionsWidth > ImGui::GetContentRegionAvail().x)
         {
             draw_inspector_field_label(name);
         }
@@ -125,6 +135,25 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUi
                 action.objectId = object->objectId;
                 action.scriptInstanceId = script.instanceId;
                 a_actions.push_back(std::move(action));
+            }
+            if (hasMultipleScripts)
+            {
+                // 配列の添字ではなく Instance ID で移動対象を伝える
+                const auto draw_move = [&](const char *a_label, EditorActionKind a_kind, bool a_isAtBoundary)
+                {
+                    ImGui::SameLine();
+                    EditorDisabledScope atBoundary(a_isAtBoundary);
+                    if (ImGui::SmallButton(a_label))
+                    {
+                        EditorAction action;
+                        action.kind = a_kind;
+                        action.objectId = object->objectId;
+                        action.scriptInstanceId = script.instanceId;
+                        a_actions.push_back(std::move(action));
+                    }
+                };
+                draw_move(moveUp, EditorActionKind::MoveScriptUp, scriptIndex == 0);
+                draw_move(moveDown, EditorActionKind::MoveScriptDown, scriptIndex + 1 == object->scripts.size());
             }
         }
         {

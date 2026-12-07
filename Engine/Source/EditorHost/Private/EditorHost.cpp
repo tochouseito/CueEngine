@@ -2572,6 +2572,8 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             }
             case EditorActionKind::AddScript:
             case EditorActionKind::RemoveScript:
+            case EditorActionKind::MoveScriptUp:
+            case EditorActionKind::MoveScriptDown:
             case EditorActionKind::SetScriptEnabled:
             case EditorActionKind::SetScriptProperty:
             {
@@ -2626,6 +2628,17 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.instance"});
                     if (action.kind == EditorActionKind::RemoveScript)
                         scripts.erase(script);
+                    else if (action.kind == EditorActionKind::MoveScriptUp ||
+                             action.kind == EditorActionKind::MoveScriptDown)
+                    {
+                        const bool isMovingUp = action.kind == EditorActionKind::MoveScriptUp;
+                        if ((isMovingUp && script == scripts.begin()) || (!isMovingUp && script + 1 == scripts.end()))
+                        {
+                            return Result<void>::success();
+                        }
+                        // 設定と Instance ID を保持したまま実行順だけを変更する
+                        std::iter_swap(script, isMovingUp ? script - 1 : script + 1);
+                    }
                     else if (action.kind == EditorActionKind::SetScriptEnabled)
                         script->isEnabled = action.isEnabled;
                     else

@@ -7,6 +7,7 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -470,6 +471,41 @@ int main()
     auto final = app->document().scene().serialize();
     CUE_SCRIPT_UI_CHECK(final.has_value() && *final.try_value() == *original.try_value());
     CUE_SCRIPT_UI_CHECK(!playScene.objects.front().scripts.front().properties.front().boolean);
+
+    // 同じ型でも移動要求は対象 Instance を特定し、UI から直接 Scene を書き換えない
+    auto second = script;
+    second.instanceId = "44444444-4444-4444-8444-444444444444";
+    const std::vector<cue::ScriptDescriptor> scripts{script, second};
+    CUE_SCRIPT_UI_CHECK(app->set_scripts(object.objectId, scripts).has_value());
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto secondSeed = ImHashStr(second.instanceId.c_str(), 0, authoringSeed);
+    const auto moveSecondUp = ImHashStr("###MoveScriptUp", 0, secondSeed);
+    ImGui::ActivateItemByID(moveSecondUp);
+    auto moveUp = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(moveUp.has_value() && moveUp.try_value()->size() == 1);
+    const auto &upAction = moveUp.try_value()->front();
+    CUE_SCRIPT_UI_CHECK(upAction.kind == cue::EditorActionKind::MoveScriptUp && upAction.objectId == object.objectId &&
+                        upAction.scriptInstanceId == second.instanceId);
+    const auto moveFirstDown = ImHashStr("###MoveScriptDown", 0, scriptSeed);
+    ImGui::ActivateItemByID(moveFirstDown);
+    auto moveDown = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(moveDown.has_value() && moveDown.try_value()->size() == 1);
+    const auto &downAction = moveDown.try_value()->front();
+    CUE_SCRIPT_UI_CHECK(downAction.kind == cue::EditorActionKind::MoveScriptDown &&
+                        downAction.scriptInstanceId == script.instanceId);
+    const auto moveFirstUp = ImHashStr("###MoveScriptUp", 0, scriptSeed);
+    const auto moveSecondDown = ImHashStr("###MoveScriptDown", 0, secondSeed);
+    for (const auto button : {moveFirstUp, moveSecondDown})
+    {
+        ImGui::ActivateItemByID(button);
+        auto blockedMove = frame(*ui, app->document(), display);
+        CUE_SCRIPT_UI_CHECK(blockedMove.has_value() && blockedMove.try_value()->empty());
+    }
+    display.isPlayBusy = true;
+    ImGui::ActivateItemByID(moveSecondUp);
+    auto busyMove = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(busyMove.has_value() && busyMove.try_value()->empty());
+    CUE_SCRIPT_UI_CHECK(app->document().scene().descriptor().objects.front().scripts == scripts);
     CUE_SCRIPT_UI_CHECK(app->shutdown().has_value());
     return 0;
 }

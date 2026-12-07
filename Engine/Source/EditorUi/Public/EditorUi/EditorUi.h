@@ -53,6 +53,8 @@ enum class EditorActionKind
     Stop,
     AddScript,
     RemoveScript,
+    MoveScriptUp,
+    MoveScriptDown,
     SetScriptEnabled,
     SetScriptProperty,
     SetGameBuildTarget,
