@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 5, 4);
+    append(a_bytes, 6, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -200,6 +200,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                         real(payload, row == column ? 1.0f : 0.0f);
                 text(payload, "cue://engine/mesh/cube");
                 text(payload, "invalid-material-id");
+                // 色の上書き Flag まで正しく送り、Material ID だけを不正にする
+                append(payload, 0, 4);
             }
             const bool hasWrongIdCount = module.find(L"id-count") != std::wstring::npos;
             append(payload, hasWrongIdCount ? 1 : 0, 4);

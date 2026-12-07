@@ -16,14 +16,13 @@ class RotateCubeBehaviour final : public cue::Behaviour
     {
         // Scene の読込は Main Camera を選ばないため、このゲームが使用する Camera を明示する
         auto camera = find_by_name("Camera");
-        if (!camera.has_value())
+        if (camera.has_value())
         {
-            throw *camera.try_error();
-        }
-        auto selected = camera.try_value()->set_main_camera();
-        if (!selected.has_value())
-        {
-            throw *selected.try_error();
+            auto selected = camera.try_value()->set_main_camera();
+            if (!selected.has_value())
+            {
+                throw *selected.try_error();
+            }
         }
         auto initial = transform.get();
         if (!initial.has_value())

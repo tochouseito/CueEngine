@@ -42,6 +42,17 @@ class Moving final : public cue::Behaviour
     void start() override
     {
         ++g_starts;
+        // 実行用 Camera は Scene の実体化だけでは選ばれない
+        auto camera = find_by_name("Camera");
+        if (!camera.has_value())
+        {
+            throw *camera.try_error();
+        }
+        auto selected = camera.try_value()->set_main_camera();
+        if (!selected.has_value())
+        {
+            throw *selected.try_error();
+        }
     }
     /// @brief 実行例外と所有 Transform 値の読戻しを検証する
     void update() override
