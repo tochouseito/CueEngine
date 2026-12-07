@@ -295,7 +295,11 @@ class EditorHost final
     /// @brief 保存確認の有無を切り替え、同じ Project 読込経路を利用する
     [[nodiscard]] Result<void> prepare_project_change(const Path &a_projectFile, bool a_isGitReload);
     /// @brief World と独立した Build / Play / IDE の稼働だけを Owner Thread で確認する
-    [[nodiscard]] bool has_active_project_operations() const noexcept;
+    [[nodiscard]] bool has_active_project_operations(bool a_allowWorkspaceConfigure = false) const noexcept;
+    /// @brief Project を参照する要求の共通前提を検証する。対応する設定変更だけは Workspace 生成と並行できる
+    [[nodiscard]] bool can_begin_project_operation(bool a_allowWorkspaceConfigure) const noexcept;
+    /// @brief Source 一覧を変える操作は進行中の Configure が入力を読み終えてから許可する
+    [[nodiscard]] bool can_edit_script_sources() const noexcept;
     /// @brief Project の安定した所有先を借用し、まだ要求を実行しない Script 接続を作る
     [[nodiscard]] Result<std::unique_ptr<EditorScriptController>> create_script_controller(const Project &a_project,
                                                                                            bool a_useOverrides = true);

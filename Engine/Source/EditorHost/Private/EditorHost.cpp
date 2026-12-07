@@ -559,13 +559,15 @@ const Project *EditorHost::project() const noexcept
     return std::this_thread::get_id() == m_ownerId ? m_project.get() : nullptr;
 }
 
-bool EditorHost::has_active_project_operations() const noexcept
+bool EditorHost::has_active_project_operations(bool a_allowWorkspaceConfigure) const noexcept
 {
     if (m_gameBuildService)
     {
         const auto &status = m_gameBuildService->status();
-        if (status.state == GameBuildState::Configuring || status.state == GameBuildState::Building ||
-            status.isApplicationRunning)
+        const bool isAllowedWorkspace = a_allowWorkspaceConfigure && status.purpose == GameBuildPurpose::IdeProject &&
+                                        m_project && status.workspaceDirectory.utf8() == m_project->root().utf8();
+        if ((status.state == GameBuildState::Configuring && !isAllowedWorkspace) ||
+            status.state == GameBuildState::Building || status.isApplicationRunning)
             return true;
     }
     if (m_ideService && m_ideService->status().state == IdeState::Running)
@@ -583,9 +585,15 @@ bool EditorHost::has_active_project_operations() const noexcept
 
 bool EditorHost::can_open_project() const noexcept
 {
+    return can_begin_project_operation(false);
+}
+
+bool EditorHost::can_begin_project_operation(bool a_allowWorkspaceConfigure) const noexcept
+{
     return std::this_thread::get_id() == m_ownerId && !m_isClosed && !m_isInitializing && !m_isPreparingProject &&
            m_hasInitializeAttempt && m_editing && m_windows.file_system() && !m_pendingProject &&
-           !m_editing->pendingChange && !m_editing->isGitReloadPending && !has_active_project_operations();
+           !m_editing->pendingChange && !m_editing->isGitReloadPending &&
+           !has_active_project_operations(a_allowWorkspaceConfigure);
 }
 
 bool EditorHost::has_pending_project_confirmation() const noexcept
@@ -1315,7 +1323,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.script.statusText = context.text("IDE service is not configured", "IDE 連携は設定されていません");
             context.script.configuration = m_editing->gameConfiguration;
             context.script.canSelectConfiguration = can_select_game_configuration();
-            context.script.canCreate = can_select_game_configuration();
+            context.script.canCreate = can_edit_script_sources();
             context.script.isBuildRequired = has_play_configuration() && m_editing->isGameBuildRequired;
             context.build.platforms = supported_game_build_platforms();
             context.build.selectedTarget = m_editing->buildTarget;
@@ -1417,6 +1425,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 const bool isBuilding =
                     status.state == GameBuildState::Configuring || status.state == GameBuildState::Building;
                 context.build.isBuilding = isBuilding;
+                context.build.isConfiguringWorkspace = status.state == GameBuildState::Configuring &&
+                                                        status.purpose == GameBuildPurpose::IdeProject;
                 context.build.canCancel = isBuilding;
                 context.build.isApplicationRunning = status.isApplicationRunning;
                 context.build.canBuild = m_project && m_project->descriptor().gameTarget &&
@@ -1443,8 +1453,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.script.canOpenIde = !isBusy && !context.build.isApplicationRunning &&
                                             (!isBuilding || m_editing->scripts->can_join_workspace());
                 context.script.canEditSource = context.script.canOpenIde;
-                context.script.canBuild = context.script.canOpenIde && !isBuilding && !context.isPlaying &&
-                                          !context.isPlayBusy;
+                context.script.canBuild = context.script.canOpenIde && !context.isPlaying && !context.isPlayBusy;
                 context.script.canDebugPlay = context.script.canBuild;
                 context.script.canCancel = isBusy;
                 context.build.canBuild = context.build.canBuild && !isBusy;
@@ -2000,6 +2009,13 @@ GameBuildConfiguration EditorHost::game_configuration() const noexcept
 
 bool EditorHost::can_select_game_configuration() const noexcept
 {
+    // CMake は複数構成を一括生成するため、保存した選択は進行中の Configure と競合しない
+    return can_begin_project_operation(true) && m_editing->application && m_project &&
+           m_project->descriptor().gameTarget.has_value();
+}
+
+bool EditorHost::can_edit_script_sources() const noexcept
+{
     return can_open_project() && m_editing->application && m_project && m_project->descriptor().gameTarget.has_value();
 }
 
@@ -2050,7 +2066,7 @@ Result<void> EditorHost::refresh_editor_assets()
 
 Result<void> EditorHost::confirm_script_removal()
 {
-    if (!can_select_game_configuration() || !m_editing->scriptRemoval || m_editing->isScriptUsagePreview)
+    if (!can_edit_script_sources() || !m_editing->scriptRemoval || m_editing->isScriptUsagePreview)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.removal_busy"});
     auto &editing = *m_editing;
     auto &application = *editing.application;
@@ -2110,7 +2126,7 @@ Result<void> EditorHost::request_script_creation(std::string_view a_name)
 {
     if (std::this_thread::get_id() != m_ownerId)
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.create_script.owner"});
-    if (!can_select_game_configuration() || !m_windows.file_system())
+    if (!can_edit_script_sources() || !m_windows.file_system())
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.create_script.busy"});
     // 作成の確定と構成生成を分け、生成失敗後も保存した Source から再試行できるようにする
     auto notice = std::string(editor_text(m_editing->language, "Created Source/", "作成: Source/")) +
@@ -2456,7 +2472,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 return app->set_material(action.objectId, action.materialAssetId);
             case EditorActionKind::InspectScriptRemoval:
             {
-                if (!can_select_game_configuration())
+                if (!can_edit_script_sources())
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.removal_busy"});
                 auto removal =
                     inspect_script_removal(*m_windows.file_system(), *m_project, app->document(), action.scriptTypeId);

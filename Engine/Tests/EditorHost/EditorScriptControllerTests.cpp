@@ -239,9 +239,18 @@ int main()
     CHECK(controller.poll().has_value());
     CHECK(reloads == 0 && startsDebug == 0 && ide.attaches == 0);
 
-    // DLL の失敗では古い型を再読込せず、次の要求を受け付ける
+    // 自動 Configure 中の Build は選択構成を保持し、準備完了後に開始する
+    CHECK(build.start(*project.try_value(), *native.try_value(), cue::GameBuildPurpose::IdeProject).has_value());
+    const auto beforeQueuedBuild = build.starts;
+    selectedConfiguration = cue::GameBuildConfiguration::Debug;
     CHECK(controller.build_scripts().has_value());
-    CHECK(build.current.purpose == cue::GameBuildPurpose::ScriptModule);
+    CHECK(build.starts == beforeQueuedBuild && controller.status().state == cue::EditorScriptState::PreparingWorkspace);
+    selectedConfiguration = cue::GameBuildConfiguration::Development;
+    build.succeed(workspace);
+    CHECK(controller.poll().has_value() && build.starts == beforeQueuedBuild + 1);
+    CHECK(build.current.purpose == cue::GameBuildPurpose::ScriptModule &&
+          build.current.target.configuration == cue::GameBuildConfiguration::Debug);
+    // DLL の失敗では古い型を再読込せず、次の要求を受け付ける
     build.current.state = cue::GameBuildState::Failed;
     build.current.error = cue::Error{cue::ErrorCategory::PlatformFailure, "Fixture.compile"};
     CHECK(!controller.poll().has_value());

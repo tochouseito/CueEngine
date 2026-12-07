@@ -120,6 +120,7 @@ struct EditorBuildContext final
     GameBuildTarget selectedTarget;
     bool canBuild = false;
     bool isBuilding = false;
+    bool isConfiguringWorkspace = false;
     bool canCancel = false;
     bool canRun = false;
     bool isApplicationRunning = false;

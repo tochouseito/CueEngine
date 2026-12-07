@@ -51,7 +51,8 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
 {
     const bool canSelect = a_isInputEnabled && a_context.isProjectOpen && a_context.script.canSelectConfiguration &&
                            !a_context.isPlaying && !a_context.isPlayBusy && !a_context.script.isBusy &&
-                           !a_context.build.isBuilding && !a_context.build.isApplicationRunning;
+                           (!a_context.build.isBuilding || a_context.build.isConfiguringWorkspace) &&
+                           !a_context.build.isApplicationRunning;
     EditorDisabledScope disabled(!canSelect);
     ImGui::SetNextItemWidth(a_width);
     const auto current = game_build_configuration_name(a_context.script.configuration);

@@ -43,7 +43,7 @@ Result<void> EditorScriptController::check_start(Request a_request) const
     const auto &build = m_build.status();
     const bool isIdeRequest = a_request == Request::OpenFolder || a_request == Request::OpenSource;
     if (m_status.isBusy || m_ide.status().state == IdeState::Running ||
-        (build.state == GameBuildState::Configuring && !(isIdeRequest && can_join_workspace())) ||
+        (build.state == GameBuildState::Configuring && !can_join_workspace()) ||
         build.state == GameBuildState::Building || build.isApplicationRunning ||
         (!isIdeRequest && play_is_busy(m_callbacks.play ? m_callbacks.play() : nullptr)))
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorScript.busy"});
@@ -77,7 +77,8 @@ Result<void> EditorScriptController::start(Request a_request)
     const auto purpose = a_request == Request::OpenSource || a_request == Request::OpenFolder
                              ? GameBuildPurpose::IdeProject
                              : GameBuildPurpose::ScriptModule;
-    if (purpose != GameBuildPurpose::IdeProject || !can_join_workspace())
+    const bool isJoining = can_join_workspace();
+    if (!isJoining)
     {
         // 再利用の可否は Build Service が CMake の実際の生成物から判定する
         auto started = m_build.start(m_project, *target.try_value(), purpose);
@@ -90,12 +91,19 @@ Result<void> EditorScriptController::start(Request a_request)
     m_request = a_request;
     m_status.error.reset();
     m_status.processId = 0;
-    transition(purpose == GameBuildPurpose::IdeProject ? EditorScriptState::PreparingWorkspace
-                                                       : EditorScriptState::BuildingScripts,
-               purpose == GameBuildPurpose::IdeProject ? "Preparing Visual Studio workspace" : "Building game DLL",
-               purpose == GameBuildPurpose::IdeProject ? "Visual Studio のワークスペースを準備中"
-                                                       : "ゲーム DLL をビルド中",
-               true);
+    if (isJoining && purpose == GameBuildPurpose::ScriptModule)
+    {
+        m_queuedBuildTarget = target.take_value();
+    }
+    if (isJoining || purpose == GameBuildPurpose::IdeProject)
+    {
+        transition(EditorScriptState::PreparingWorkspace, "Preparing Visual Studio workspace",
+                   "Visual Studio のワークスペースを準備中", true);
+    }
+    else
+    {
+        transition(EditorScriptState::BuildingScripts, "Building game DLL", "ゲーム DLL をビルド中", true);
+    }
     return Result<void>::success();
 }
 
@@ -169,6 +177,7 @@ Result<void> EditorScriptController::cancel()
             failure = *stopped.try_error();
     }
     m_ownsBuild = false;
+    m_queuedBuildTarget.reset();
     if (m_request == Request::DebugPlay)
     {
         m_hasDebugSession = false;
@@ -237,6 +246,19 @@ Result<void> EditorScriptController::poll()
         m_workspace = build.workspaceDirectory;
         if (m_workspace.is_empty() || m_workspace.utf8() != m_project.root().utf8())
             return fail({ErrorCategory::InvalidState, "EditorScript.workspace_mismatch"});
+        if (m_queuedBuildTarget)
+        {
+            // Configure と DLL Build を同じ Project の排他で直列化する
+            auto started = m_build.start(m_project, *m_queuedBuildTarget, GameBuildPurpose::ScriptModule);
+            m_queuedBuildTarget.reset();
+            if (!started.has_value())
+            {
+                return fail(*started.try_error());
+            }
+            m_ownsBuild = true;
+            transition(EditorScriptState::BuildingScripts, "Building game DLL", "ゲーム DLL をビルド中", true);
+            return Result<void>::success();
+        }
         if (m_request == Request::DebugPlay)
             return start_debug_child();
         if (m_request == Request::BuildScripts)

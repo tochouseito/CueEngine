@@ -85,6 +85,8 @@ class EditorScriptController final
     Request m_request = Request::OpenFolder;
     Path m_workspace;
     Path m_source;
+    // Workspace の Configure 中に要求された Build は、この時点で選んだ構成を保持する
+    std::optional<GameBuildTarget> m_queuedBuildTarget;
     std::optional<Scene> m_scene;
     bool m_ownsBuild = false;
     bool m_hasDebugSession = false;

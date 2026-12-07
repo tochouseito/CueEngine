@@ -242,7 +242,6 @@ int test_switching(bool a_useWorkers)
     CHECK(host.scene()->descriptor().name == "RotateCube");
     CHECK(observedBuild->configureRequests == 1 && observedBuild->current.purpose == cue::GameBuildPurpose::IdeProject &&
           observedBuild->current.workspaceDirectory.utf8() == firstRoot.utf8());
-    observedBuild->current.state = cue::GameBuildState::Succeeded;
     const auto firstScene = host.scene()->serialize();
     CHECK(firstScene.has_value());
     // Game の構成は Scene / Project の正本と独立し、Project ごとのローカル設定として保持する
@@ -254,6 +253,8 @@ int test_switching(bool a_useWorkers)
     CHECK(!host.request_game_configuration(static_cast<cue::GameBuildConfiguration>(99)).has_value());
     CHECK(host.game_configuration() == cue::GameBuildConfiguration::Debug);
     CHECK(read(files, first) == descriptorBefore);
+    CHECK(observedBuild->current.state == cue::GameBuildState::Configuring);
+    observedBuild->current.state = cue::GameBuildState::Succeeded;
     // Source の作成は文書や製品 Target を変更せず、同名作成と不正名を拒否する
     CHECK(write(files, joined(firstRoot, "Source/CMakeLists.txt"), "cue_add_game_scripts(SwitchFixtureGame)\n"));
     CHECK(write(files, joined(firstRoot, "Source/Existing.cpp"), "// Existing script\n"));
@@ -297,6 +298,7 @@ int test_switching(bool a_useWorkers)
     for (const auto state : {cue::GameBuildState::Configuring, cue::GameBuildState::Building})
     {
         observedBuild->current.state = state;
+        observedBuild->current.purpose = cue::GameBuildPurpose::ScriptModule;
         CHECK(!host.can_open_project() && !host.request_open_project(second).has_value());
         CHECK(!host.can_select_game_configuration() &&
               !host.request_game_configuration(cue::GameBuildConfiguration::Release).has_value());
