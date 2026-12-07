@@ -198,6 +198,8 @@ struct EditorUiContext final
     std::span<const EditorSceneViewCameraMarker> sceneViewCameraMarkers;
     // true の間は背景操作を抑止し、未保存確認の選択を一度だけ返す
     bool isUnsavedConfirmationRequested = false;
+    bool hasUnsavedSceneChanges = false;
+    bool hasUnsavedInputChanges = false;
     // Metadata は別 Process から受け取った所有値を draw 中だけ借用する
     std::span<const ScriptTypeDescriptor> scriptTypes;
     bool canPlay = false;
@@ -221,6 +223,8 @@ struct EditorUiContext final
     const EditorScriptRemovalView *scriptRemoval = nullptr;
     // GPU / Window の実装型を UI へ渡さず、Graphics Tab が表示される間だけ Host の Control を描く
     std::function<Result<void>()> drawGraphicsPreferences;
+    // Project の入出力と編集中の設定は Host が所有する
+    std::function<void()> drawInputPreferences;
 
     /// @brief 表示言語だけを切り替える。ImGui の ID 付き Label には共通の ID を指定する
     [[nodiscard]] const char *text(const char *a_english, const char *a_japanese) const noexcept

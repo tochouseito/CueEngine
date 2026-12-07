@@ -12,6 +12,7 @@
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
+#include <Project/InputSettings.h>
 
 namespace cue
 {
@@ -272,5 +273,19 @@ Result<GameStartupConfig> load_game_startup(IFileSystem &a_files, const Path &a_
     {
         return Result<GameStartupConfig>::failure({ErrorCategory::PlatformFailure, "GameStartup.load.exception"});
     }
+}
+Result<InputActionMap> load_game_input_actions(IFileSystem &a_files, const Path &a_directory)
+{
+    auto path = a_directory.join(k_inputSettingsFile);
+    if (!path.has_value())
+    {
+        return Result<InputActionMap>::failure(*path.try_error());
+    }
+    auto settings = load_input_settings(a_files, *path.try_value());
+    if (!settings.has_value())
+    {
+        return Result<InputActionMap>::failure(*settings.try_error());
+    }
+    return make_input_action_map(*settings.try_value());
 }
 } // namespace cue

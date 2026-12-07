@@ -155,6 +155,7 @@ struct ScriptSystem::State final
     std::list<SceneAssetRequests> assetScopes;
     std::uint64_t nextAssetRequest = 1;
     GameInputFrame input;
+    InputActionMap inputActions;
 
     /// @brief Game Callback の間だけ World API を有効にし、例外の経路でも借用を解除する
     class CallbackScope final
@@ -207,6 +208,74 @@ struct ScriptSystem::State final
         a_output->wheelY = input.wheelY;
         a_output->isCaptured = input.isCaptured ? 1u : 0u;
         return status(0);
+    }
+    /// @brief Session の設定をその Callback の入力へ適用し、所有値だけを ABI から返す
+    static CueScriptStatus CUE_SCRIPT_CALL read_input_action(void *a_context, CueScriptString a_name,
+                                                            CueScriptInputAction *a_output) noexcept
+    {
+        try
+        {
+            if (!callback_world(a_context) || !a_name.data || a_name.size == 0 || a_name.size > 128 || !a_output)
+            {
+                return status(1, "Script.input_action.arguments");
+            }
+            auto &state = *static_cast<State *>(a_context);
+            constexpr GameInputFrame k_noInput{};
+            const auto &input = state.isUpdateCallback ? state.input : k_noInput;
+            auto read = state.inputActions.read({a_name.data, a_name.size}, input);
+            if (!read.has_value())
+            {
+                return status(*read.try_error());
+            }
+            const auto &action = *read.try_value();
+            *a_output = {action.value.x, action.value.y,
+                         (action.isDown ? k_inputDown : 0u) | (action.wasPressed ? k_inputPressed : 0u) |
+                             (action.wasReleased ? k_inputReleased : 0u)};
+            return status(0);
+        }
+        catch (...)
+        {
+            return status(3, "Script.input_action.exception");
+        }
+    }
+    /// @brief 実行中の Slot だけを変更する。型タグと値を検証してから有限幅の列挙へ変換する
+    static CueScriptStatus CUE_SCRIPT_CALL rebind_input_action(void *a_context, CueScriptString a_name,
+                                                              std::uint32_t a_slot, std::uint32_t a_kind,
+                                                              std::uint32_t a_code) noexcept
+    {
+        try
+        {
+            if (!callback_world(a_context) || !a_name.data || a_name.size == 0 || a_name.size > 128)
+            {
+                return status(1, "Script.input_action.arguments");
+            }
+            inputActionControl control;
+            if (a_kind == CUE_SCRIPT_INPUT_CONTROL_KEY && a_code < static_cast<std::uint32_t>(GameKey::Count))
+            {
+                control = static_cast<GameKey>(a_code);
+            }
+            else if (a_kind == CUE_SCRIPT_INPUT_CONTROL_MOUSE_BUTTON &&
+                     a_code < static_cast<std::uint32_t>(GameMouseButton::Count))
+            {
+                control = static_cast<GameMouseButton>(a_code);
+            }
+            else if (a_kind == CUE_SCRIPT_INPUT_CONTROL_MOUSE_AXIS &&
+                     a_code < static_cast<std::uint32_t>(GameMouseAxis::Count))
+            {
+                control = static_cast<GameMouseAxis>(a_code);
+            }
+            else
+            {
+                return status(1, "Script.input_action.control");
+            }
+            auto &state = *static_cast<State *>(a_context);
+            auto rebound = state.inputActions.rebind({a_name.data, a_name.size}, a_slot, control);
+            return rebound.has_value() ? status(0) : status(*rebound.try_error());
+        }
+        catch (...)
+        {
+            return status(3, "Script.input_action.exception");
+        }
     }
     /// @brief 削除済み・世代変更済みの Scene だけの共有参照を Owner Thread で解放する
     [[nodiscard]] Result<void> release_dead_scene_assets(World &a_world)
@@ -1293,7 +1362,8 @@ ScriptSystem::~ScriptSystem()
 }
 Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<RuntimeGameModule> a_module,
                                                            scriptDiagnosticCallback a_report,
-                                                           ResourceManager *a_assets, ScriptSceneServices a_scenes)
+                                                           ResourceManager *a_assets, ScriptSceneServices a_scenes,
+                                                           InputActionMap a_inputActions)
 {
     using SystemResult = Result<std::unique_ptr<ScriptSystem>>;
     try
@@ -1308,6 +1378,7 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         state->reportCallback = std::move(a_report);
         state->assets = a_assets;
         state->sceneServices = std::move(a_scenes);
+        state->inputActions = std::move(a_inputActions);
         const auto version = state->module->api().abiVersion;
         auto apiSize = sizeof(CueScriptEngineApi);
         if (version == CUE_SCRIPT_ABI_VERSION_2)
@@ -1328,6 +1399,10 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         {
             apiSize = offsetof(CueScriptEngineApi, set_main_camera);
         }
+        else if (version == CUE_SCRIPT_ABI_VERSION_9)
+        {
+            apiSize = offsetof(CueScriptEngineApi, read_input_action);
+        }
         state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
                          State::get_transform, State::set_transform, State::find_by_name, State::report,
                          State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
@@ -1336,7 +1411,8 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::set_main_camera, State::get_main_camera, State::set_camera, State::find_by_id,
                          State::set_active, State::destroy_entity, State::set_parent, State::get_parent,
                          State::get_world_transform, State::set_base_color, State::set_material, State::request_scene,
-                         State::scene_load_status, State::loaded_scene, State::cancel_scene_load, State::unload_scene};
+                         State::scene_load_status, State::loaded_scene, State::cancel_scene_load, State::unload_scene,
+                         State::read_input_action, State::rebind_input_action};
         return SystemResult::success(std::make_unique<ScriptSystem>(CreateToken{}, std::move(state)));
     }
     catch (...)

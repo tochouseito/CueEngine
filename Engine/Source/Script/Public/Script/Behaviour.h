@@ -11,6 +11,7 @@
 
 #include <Foundation/Result.h>
 #include <Script/GameObject.h>
+#include <Script/Require.h>
 #include <Script/ScriptTransform.h>
 #include <ScriptData/ScriptData.h>
 
@@ -62,6 +63,13 @@ class Behaviour
         }
         return Result<GameObject>::success(m_callback->object);
     }
+    /// @brief 現在の Callback で自分を操作する。Callback 外の使用は Script の失敗として扱う
+    [[nodiscard]] GameObject game_object() const { return script::require(self()); }
+    /// @brief 自分の Script の診断を Host に届ける。配送の失敗は Script 実行境界へ伝える
+    void report(std::uint32_t a_severity, std::string_view a_message) const
+    {
+        script::require(game_object().report(a_severity, a_message));
+    }
     /// @brief 現在の Script Callback の時間を返す。更新以外はゼロ
     [[nodiscard]] std::chrono::nanoseconds delta_time() const noexcept
     {
@@ -86,6 +94,57 @@ class Behaviour
             return Result<GameInputFrame>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
         }
         return m_callback->object.input();
+    }
+    /// @brief 名前付き入力を読み、設定されていない場合などに呼出側で Error を処理できるようにする
+    [[nodiscard]] Result<InputActionState> try_input_action(std::string_view a_name) const
+    {
+        if (!m_callback)
+        {
+            return Result<InputActionState>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.try_input_action(a_name);
+    }
+    /// @brief 軸と押下・解放を一度に取得し、未登録の名前は Script の失敗として扱う
+    [[nodiscard]] InputActionState input_action(std::string_view a_name) const
+    {
+        return script::require(try_input_action(a_name));
+    }
+    /// @brief 一軸の入力値を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] float input_axis(std::string_view a_name) const { return input_vector(a_name).x; }
+    /// @brief 二軸の入力値を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] math::float2 input_vector(std::string_view a_name) const
+    {
+        return input_action(a_name).value;
+    }
+    /// @brief ボタンの保持状態を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] bool input_button_down(std::string_view a_name) const
+    {
+        return input_action(a_name).isDown;
+    }
+    /// @brief 当該更新の押下を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] bool input_button_pressed(std::string_view a_name) const
+    {
+        return input_action(a_name).wasPressed;
+    }
+    /// @brief 当該更新の解放を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] bool input_button_released(std::string_view a_name) const
+    {
+        return input_action(a_name).wasReleased;
+    }
+    /// @brief Session 内の入力を変更する。設定画面から失敗を処理できるようにする
+    [[nodiscard]] Result<void> try_rebind_input(std::string_view a_name, std::size_t a_slot,
+                                               inputActionControl a_control) const
+    {
+        if (!m_callback)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.try_rebind_input(a_name, a_slot, a_control);
+    }
+    /// @brief Session 内の入力を変更し、失敗時は Script の実行境界へ伝える
+    void rebind_input(std::string_view a_name, std::size_t a_slot, inputActionControl a_control) const
+    {
+        script::require(try_rebind_input(a_name, a_slot, a_control));
     }
     /// @brief 自分の Component を Callback 中に所有値として取得する
     template <typename T> [[nodiscard]] Result<T> get_component() const

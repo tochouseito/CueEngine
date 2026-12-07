@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -10,6 +11,36 @@
 
 namespace cue
 {
+std::string detail::script_property_label(std::string_view a_id, std::string a_label)
+{
+    if (!a_label.empty())
+    {
+        return a_label;
+    }
+    // 保存 ID は ASCII の識別子。camelCase を分けて語頭だけを大文字へ変える
+    a_label.reserve(a_id.size());
+    char previous = ' ';
+    for (const char character : a_id)
+    {
+        if (character == '_' || character == '-')
+        {
+            previous = ' ';
+            continue;
+        }
+        const bool isUpper = character >= 'A' && character <= 'Z';
+        const bool wasLowerOrDigit = (previous >= 'a' && previous <= 'z') || (previous >= '0' && previous <= '9');
+        const bool startsWord = previous == ' ' || (isUpper && wasLowerOrDigit);
+        if (startsWord && !a_label.empty())
+        {
+            a_label.push_back(' ');
+        }
+        const bool isLower = character >= 'a' && character <= 'z';
+        a_label.push_back(startsWord && isLower ? static_cast<char>(character - 'a' + 'A') : character);
+        previous = character;
+    }
+    return a_label;
+}
+
 namespace
 {
 /// @brief 外部入力に使う固定長 Error を確保なしで作る

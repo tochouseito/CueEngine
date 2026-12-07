@@ -25,6 +25,7 @@ struct Engine final
 {
     CueScriptTransform transform{{1, 2, 3}, {0, 0, 0, 1}, {1, 1, 1}};
     std::uint32_t reports = 0;
+    bool failTransformRead = false;
 
     /// @brief Fake World の世代を検証する
     static CueScriptStatus CUE_SCRIPT_CALL alive(void *, CueScriptEntity a_entity, std::uint32_t *a_alive)
@@ -35,7 +36,12 @@ struct Engine final
     /// @brief Engine 側の値だけを複写し、生 Pointer を返さない
     static CueScriptStatus CUE_SCRIPT_CALL get(void *a_context, CueScriptEntity, CueScriptTransform *a_value)
     {
-        *a_value = static_cast<Engine *>(a_context)->transform;
+        const auto &engine = *static_cast<Engine *>(a_context);
+        if (engine.failTransformRead)
+        {
+            return {1, "Fixture.transform_missing"};
+        }
+        *a_value = engine.transform;
         return {};
     }
     /// @brief Script の更新結果を Fake World へ反映する
@@ -106,14 +112,11 @@ class Move final : public cue::Behaviour
         // ABI から受け取った更新番号と時間を引数なしの入口から使う
         if (update_tick() != 1)
             throw cue::Error{cue::ErrorCategory::InvalidState, "Move.update.tick"};
-        auto pose = transform.get();
-        if (const auto *error = pose.try_error())
-            throw *error;
-        pose.try_value()->position.x +=
+        cue::math::floatTransform pose{};
+        pose = transform;
+        pose.position.x +=
             static_cast<float>(m_speed * std::chrono::duration<double>(delta_time()).count());
-        auto written = transform.set(*pose.try_value());
-        if (const auto *error = written.try_error())
-            throw *error;
+        transform.set(pose);
     }
     /// @brief 停止が一度だけ実行されたことを通知する
     cue::Result<void> stop(cue::GameObject &a_self) override
@@ -131,9 +134,7 @@ class FailedStart final : public cue::Behaviour
     /// @brief 引数なしでも Transform を参照でき、部分初期化の失敗を例外境界へ伝えることを確認する
     void start() override
     {
-        auto current = transform.get();
-        if (!current.has_value())
-            throw *current.try_error();
+        static_cast<void>(transform.get());
         throw cue::Error{cue::ErrorCategory::PlatformFailure, "FailedStart.start"};
     }
     /// @brief 開始に失敗した Instance は更新対象にしない
@@ -162,6 +163,58 @@ class ImplicitStart final : public cue::Behaviour
         throw std::runtime_error("A failed start must not be updated");
     }
 };
+
+class MacroProperties final : public cue::Behaviour
+{
+  public:
+    enum class Axis { X, Y };
+    float speed = 0.0f;
+    bool isRotating = false;
+    std::string title;
+    cue::math::float2 offset;
+    cue::ScriptSceneRef scene;
+    Axis axis = Axis::Y;
+
+    /// @brief 保存 ID、既定値、表示名を登録する
+    [[nodiscard]] static cue::ScriptRegistration registration();
+};
+
+CUE_BEGIN_SCRIPT_PROPERTIES(MacroProperties, "test.macro_properties", "Macro Properties", 2)
+    CUE_PROPERTY("speed", speed, 60.0f, "Degrees per second", {-720.0, 720.0});
+    CUE_PROPERTY("rotating", isRotating, true, "Rotate");
+    CUE_PROPERTY("title", title, "Example");
+    CUE_PROPERTY("moveOffset", offset, {1.6f, 1.0f});
+    CUE_PROPERTY("nextScene", scene, {});
+    CUE_ENUM_PROPERTY("spinAxis", axis, Axis::X, {{"x", "X", Axis::X}, {"y", "Y", Axis::Y}}, "Spin axis");
+CUE_END_SCRIPT_PROPERTIES()
+
+/// @brief Macro が ID と型を保ち、範囲の比較が float への丸めより先に行われることを確認する
+int test_property_macros()
+{
+    const auto registration = MacroProperties::registration();
+    const auto &type = registration.descriptor;
+    CUE_SCRIPT_CHECK(type.typeId == "test.macro_properties" && type.schemaVersion == 2);
+    CUE_SCRIPT_CHECK(type.properties.size() == 6 && registration.setters.size() == 6);
+    CUE_SCRIPT_CHECK(cue::validate_script_type(type).has_value());
+    CUE_SCRIPT_CHECK(type.properties[1].propertyId == "rotating" && type.properties[1].displayName == "Rotate");
+    CUE_SCRIPT_CHECK(type.properties[3].propertyId == "moveOffset" && type.properties[3].displayName == "Move Offset");
+    CUE_SCRIPT_CHECK(type.properties[5].displayName == "Spin axis" && type.properties[5].options[1].id == "y");
+
+    MacroProperties instance;
+    for (std::size_t index = 0; index < type.properties.size(); ++index)
+    {
+        CUE_SCRIPT_CHECK(registration.setters[index](instance, type.properties[index].default_value()).has_value());
+    }
+    CUE_SCRIPT_CHECK(instance.speed == 60.0f && instance.isRotating && instance.title == "Example");
+    CUE_SCRIPT_CHECK(instance.offset.x == 1.6f && instance.offset.y == 1.0f && instance.scene.id.empty());
+    CUE_SCRIPT_CHECK(instance.axis == MacroProperties::Axis::X);
+    auto endpoint = type.properties.front().default_value();
+    endpoint.number = 720.0;
+    CUE_SCRIPT_CHECK(registration.setters.front()(instance, endpoint).has_value() && instance.speed == 720.0f);
+    endpoint.number = std::nextafter(720.0, 721.0);
+    CUE_SCRIPT_CHECK(!registration.setters.front()(instance, endpoint).has_value() && instance.speed == 720.0f);
+    return 0;
+}
 
 /// @brief 型 ID を安定させ、表示名と独立した Property を一つ登録する
 cue::ScriptTypeDescriptor move_type()
@@ -302,6 +355,18 @@ int test_module()
     CUE_SCRIPT_CHECK(api.update(api.context, partial, &engineApi, entity, {1000000000, 1}).code != 0);
     CUE_SCRIPT_CHECK(api.stop(api.context, partial, &engineApi, entity).code == 0 && engine.reports == 2);
     CUE_SCRIPT_CHECK(api.destroy(api.context, partial).code == 0);
+
+    // Transform の暗黙取得失敗も通常の Script エラーになり、成功時だけ World の値を書き換える
+    CueScriptInstance missingTransform = 0;
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &missingTransform).code == 0 && missingTransform != 0);
+    CUE_SCRIPT_CHECK(api.start(api.context, missingTransform, &engineApi, entity).code == 0);
+    engine.failTransformRead = true;
+    const auto failedRead = api.update(api.context, missingTransform, &engineApi, entity, {1000000000, 1});
+    CUE_SCRIPT_CHECK(failedRead.code == 1 && std::string_view(failedRead.message) == "Fixture.transform_missing");
+    CUE_SCRIPT_CHECK(engine.transform.position[0] == 3.5f);
+    CUE_SCRIPT_CHECK(api.stop(api.context, missingTransform, &engineApi, entity).code == 0 && engine.reports == 3);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, missingTransform).code == 0);
+
     auto duplicate = cue::ScriptModule::create(
         {cue::make_script_registration<Move>(move_type()), cue::make_script_registration<Move>(move_type())});
     CUE_SCRIPT_CHECK(!duplicate.has_value());
@@ -399,6 +464,11 @@ int test_module_entry()
 /// @brief Engine / GPU を起動せず SDK の ABI と所有権契約を検証する
 int main()
 {
+    const auto macros = test_property_macros();
+    if (macros != 0)
+    {
+        return macros;
+    }
     const auto binding = test_property_binding();
     if (binding != 0)
     {

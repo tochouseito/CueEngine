@@ -60,12 +60,8 @@ class Moving final : public cue::Behaviour
         if (g_shouldThrow)
             throw std::runtime_error("session fixture");
         auto pose = transform.get();
-        if (!pose.has_value())
-            throw *pose.try_error();
-        pose.try_value()->position.x += m_speed * delta_time_seconds();
-        auto written = transform.set(*pose.try_value());
-        if (!written.has_value())
-            throw *written.try_error();
+        pose.position.x += m_speed * delta_time_seconds();
+        transform.set(pose);
     }
     /// @brief World の停止と再呼出しの分離を観測する
     cue::Result<void> stop(cue::GameObject &) override

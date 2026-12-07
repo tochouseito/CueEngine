@@ -67,7 +67,8 @@ class GameSession final
                                                                      std::unique_ptr<RuntimeGameModule> a_module,
                                                                      scriptDiagnosticCallback a_report = {},
                                                                      ResourceManager *a_assets = nullptr,
-                                                                     SceneLoadingConfig a_scenes = {});
+                                                                     SceneLoadingConfig a_scenes = {},
+                                                                     InputActionMap a_inputActions = {});
     /// @brief 外部の時間入力で Script と Transform を更新する。FPS 制御は Host が担当する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input = {});
     /// @brief 描画側へ渡せる独立した値を抽出する。World / Component の借用を含めない

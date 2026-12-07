@@ -17,6 +17,7 @@
 #include <EngineInstallation/EngineInstallation.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <GameRuntime/GameSession.h>
+#include <GameRuntime/GameStartup.h>
 #include <Jobs/JobSystem.h>
 #include <Platform/Diagnostics.h>
 #include <Platform/Windows/WindowsFileSystem.h>
@@ -286,8 +287,15 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     std::unique_ptr<cue::Waiter> parseWaiter;
     std::unique_ptr<cue::JobSystem> parseJobs;
     std::unique_ptr<cue::ResourceManager> resources;
+    cue::InputActionMap inputActions;
     if (a_options.contentRoot)
     {
+        auto defaults = cue::load_game_input_actions(**installationFiles.try_value(), *a_options.contentRoot);
+        if (!defaults.has_value())
+        {
+            return fail(a_server, *defaults.try_error());
+        }
+        inputActions = defaults.take_value();
         auto factory = cue::create_windows_thread_factory();
         if (!factory.has_value())
         {
@@ -323,7 +331,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                                                         : a_severity == 2 ? cue::LogLevel::Error
                                                                           : cue::LogLevel::Fatal;
                                      cue::report_log("GameScript", std::string(a_message).c_str(), level);
-                                 }, resources.get(), {.jobs = parseJobs.get()});
+                                 }, resources.get(), {.jobs = parseJobs.get()}, std::move(inputActions));
     if (!createdSession.has_value())
         return fail(a_server, *createdSession.try_error());
     auto session = createdSession.take_value();

@@ -72,20 +72,28 @@ namespace
             a_actions.push_back(std::move(action));
         }
     }
+    struct TabItemScope final
+    {
+        /// @brief Host の描画結果にかかわらず、選択中の Tab を閉じる
+        ~TabItemScope()
+        {
+            ImGui::EndTabItem();
+        }
+    };
+    auto result = Result<void>::success();
     if (a_context.drawGraphicsPreferences &&
         ImGui::BeginTabItem(a_context.text("Graphics###PreferencesGraphics", "グラフィックス###PreferencesGraphics")))
     {
-        struct TabItemScope final
-        {
-            /// @brief Host の Control が失敗しても選択中の Tab を閉じる
-            ~TabItemScope()
-            {
-                ImGui::EndTabItem();
-            }
-        } tab;
-        return a_context.drawGraphicsPreferences();
+        TabItemScope tab;
+        result = a_context.drawGraphicsPreferences();
     }
-    return Result<void>::success();
+    if (a_context.drawInputPreferences &&
+        ImGui::BeginTabItem("Input Manager###PreferencesInputManager"))
+    {
+        TabItemScope tab;
+        a_context.drawInputPreferences();
+    }
+    return result;
 }
 
 /// @brief 標準 Panel の配置を一つの DockSpace に作り、非表示の Panel にも初回表示位置を割り当てる
@@ -249,9 +257,18 @@ void draw_unsaved_confirmation(const EditorUiContext &a_context, bool &a_wasRequ
                 ImGui::EndPopup();
             }
         } popup;
-        ImGui::TextUnformatted(a_context.text("This scene has unsaved changes.", "シーンに未保存の変更があります。"));
-        ImGui::TextUnformatted(isBuild ? a_context.text("Save before building the project startup scene?",
-                                                        "起動シーンをビルドする前に、変更を保存しますか？")
+        if (a_context.hasUnsavedSceneChanges || !a_context.hasUnsavedInputChanges)
+        {
+            ImGui::TextUnformatted(a_context.text("This scene has unsaved changes.",
+                                                   "シーンに未保存の変更があります。"));
+        }
+        if (a_context.hasUnsavedInputChanges)
+        {
+            ImGui::TextUnformatted(a_context.text("Input Manager has unsaved changes.",
+                                                   "Input Manager に未保存の変更があります。"));
+        }
+        ImGui::TextUnformatted(isBuild ? a_context.text("Save changes before building the game?",
+                                                        "ゲームをビルドする前に、変更を保存しますか？")
                                        : a_context.text("Save before continuing?", "続行する前に変更を保存しますか？"));
         if (isBuild)
             ImGui::TextUnformatted(

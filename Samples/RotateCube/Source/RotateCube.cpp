@@ -1,6 +1,5 @@
-#include <cmath>
-
 #include <Script/ModuleEntry.h>
+#include <Script/Require.h>
 
 namespace
 {
@@ -24,36 +23,19 @@ class RotateCubeBehaviour final : public cue::Behaviour
                 throw *selected.try_error();
             }
         }
-        auto initial = transform.get();
-        if (!initial.has_value())
-        {
-            throw *initial.try_error();
-        }
-        m_spawn = initial.try_value()->position;
+        const cue::math::floatTransform initial = transform;
+        m_spawn = initial.position;
     }
 
     /// @brief WASD で移動し、Space の押下で初期位置へ戻す。回転は既存の設定に従う
     void update() override
     {
-        auto state = input();
-        if (!state.has_value())
-        {
-            throw *state.try_error();
-        }
-        const auto &keys = *state.try_value();
+        const auto keys = cue::script::require(input());
         if (keys.was_pressed(cue::GameKey::Space))
         {
             auto pose = transform.get();
-            if (!pose.has_value())
-            {
-                throw *pose.try_error();
-            }
-            pose.try_value()->position = m_spawn;
-            auto reset = transform.set(*pose.try_value());
-            if (!reset.has_value())
-            {
-                throw *reset.try_error();
-            }
+            pose.position = m_spawn;
+            transform.set(pose);
         }
         else
         {
@@ -63,11 +45,7 @@ class RotateCubeBehaviour final : public cue::Behaviour
             {
                 const auto directionScale = (x != 0 && y != 0) ? 0.70710678f : 1.0f;
                 const auto step = 1.5f * directionScale * delta_time_seconds();
-                auto moved = transform.translate(x * step, y * step);
-                if (!moved.has_value())
-                {
-                    throw *moved.try_error();
-                }
+                transform.translate(x * step, y * step);
             }
         }
         if (m_isRotating)
@@ -84,15 +62,12 @@ class RotateCubeBehaviour final : public cue::Behaviour
     bool m_isReversed = false;
 };
 
-cue::ScriptRegistration RotateCubeBehaviour::registration()
-{
-    return cue::make_script_registration<RotateCubeBehaviour>(
-        "sample.RotateCube", "Rotate Cube", 2,
-        {cue::bind_script_property("speed", "Rotation speed (degrees/sec)", &RotateCubeBehaviour::m_speedDegreesPerSecond,
-                                   90.0f, [](double a_speed) { return std::abs(a_speed) <= 36000.0; }),
-         cue::bind_script_property("isRotating", "Rotate", &RotateCubeBehaviour::m_isRotating, true),
-         cue::bind_script_property("reverse", "Reverse", &RotateCubeBehaviour::m_isReversed, false)});
-}
+// 既存 Scene が参照する型 ID と項目 ID を使う
+CUE_BEGIN_SCRIPT_PROPERTIES(RotateCubeBehaviour, "sample.RotateCube", "Rotate Cube", 2)
+    CUE_PROPERTY("speed", m_speedDegreesPerSecond, 90.0f, "Rotation speed (degrees/sec)", {-36000.0, 36000.0});
+    CUE_PROPERTY("isRotating", m_isRotating, true, "Rotate");
+    CUE_PROPERTY("reverse", m_isReversed, false, "Reverse");
+CUE_END_SCRIPT_PROPERTIES()
 
 } // namespace
 

@@ -9,6 +9,7 @@
 #include <Foundation/GameInput.h>
 #include <Runtime/WorldHandle.h>
 #include <Runtime/WorldSystem.h>
+#include <Script/InputActionMap.h>
 #include <ScriptData/ScriptData.h>
 #include <ScriptRuntime/ScriptModule.h>
 
@@ -68,7 +69,8 @@ class ScriptSystem final : public WorldSystem
     [[nodiscard]] static Result<std::unique_ptr<ScriptSystem>> create(std::unique_ptr<RuntimeGameModule> a_module,
                                                                       scriptDiagnosticCallback a_report = {},
                                                                       ResourceManager *a_assets = nullptr,
-                                                                      ScriptSceneServices a_scenes = {});
+                                                                      ScriptSceneServices a_scenes = {},
+                                                                      InputActionMap a_inputActions = {});
     /// @brief 全割当を検証・生成する。非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
     /// @brief 追加 Scene の Script 設定を現在の Module と照合する。失敗時は World を変更しない

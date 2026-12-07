@@ -209,6 +209,7 @@ void report_script(std::uint32_t a_severity, std::string_view a_message)
 /// @brief 検証済み Scene から開始 Snapshot を取得し、World の一意所有を Main へ渡す
 Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScriptGetModuleFunction a_entry,
                                                    AppValidationMetrics &a_metrics, ResourceManager &a_resources,
+                                                   InputActionMap a_inputActions,
                                                    SceneLoadingConfig a_loading = {})
 {
     using sessionResult = Result<std::unique_ptr<GameSession>>;
@@ -217,7 +218,7 @@ Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScri
         return sessionResult::failure(*module.try_error());
     a_metrics.isStaticRegistration = true;
     auto session = GameSession::create(a_scene, module.take_value(), report_script, &a_resources,
-                                       std::move(a_loading));
+                                       std::move(a_loading), std::move(a_inputActions));
     if (!session.has_value())
         return session;
     auto snapshot = (*session.try_value())->snapshot();
@@ -230,7 +231,7 @@ Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScri
 /// @brief Platform Host の Frame 制御へ実行 Session と所有 Render Snapshot を接続する
 Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const GameStartupConfig &a_startup,
                         CueScriptGetModuleFunction a_entry, const AppValidationOptions &a_options,
-                        AppValidationMetrics &a_metrics)
+                        AppValidationMetrics &a_metrics, InputActionMap a_inputActions)
 {
     std::optional<StartupContent> content;
     std::chrono::steady_clock::duration assetPreparationDuration{};
@@ -424,7 +425,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             return published;
         };
         auto created = start_session(content->scene, a_entry, a_metrics, *runtimeSource->resources,
-                                     std::move(loading));
+                                     std::move(a_inputActions), std::move(loading));
         if (!created.has_value())
             return Result<void>::failure(*created.try_error());
         session = created.take_value();
@@ -559,9 +560,14 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
                 startup.try_value()->architecture != a_identity.architecture ||
                 startup.try_value()->configuration != a_identity.configuration)
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "GameApp.build_identity"});
+            auto inputActions = load_game_input_actions(**files.try_value(), *directory.try_value());
+            if (!inputActions.has_value())
+            {
+                return Result<void>::failure(*inputActions.try_error());
+            }
             if (!options.try_value()->isValidateOnly)
                 return run_frames(**files.try_value(), *directory.try_value(), *startup.try_value(), a_entry,
-                                  *options.try_value(), metrics);
+                                  *options.try_value(), metrics, inputActions.take_value());
 
             // 検証専用起動は Window を作らず、製品と同じ Pack の読込と Scene の解決を確認する
             auto content = load_startup_content(**files.try_value(), *directory.try_value(), *startup.try_value(), {});
@@ -574,7 +580,8 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
             auto started = start_runtime_resources(source, nullptr, *startup.try_value());
             if (!started.has_value())
                 return started;
-            auto session = start_session(content.try_value()->scene, a_entry, metrics, *source.resources);
+            auto session = start_session(content.try_value()->scene, a_entry, metrics, *source.resources,
+                                         inputActions.take_value());
             if (!session.has_value())
                 return Result<void>::failure(*session.try_error());
             auto stopped = (*session.try_value())->shutdown();

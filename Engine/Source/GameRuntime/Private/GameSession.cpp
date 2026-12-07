@@ -36,7 +36,7 @@ GameSession::~GameSession()
 Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                                                          std::unique_ptr<RuntimeGameModule> a_module,
                                                          scriptDiagnosticCallback a_report, ResourceManager *a_assets,
-                                                         SceneLoadingConfig a_scenes)
+                                                         SceneLoadingConfig a_scenes, InputActionMap a_inputActions)
 {
     using SessionResult = Result<std::unique_ptr<GameSession>>;
     try
@@ -57,7 +57,8 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         if (!attached.has_value())
             return SessionResult::failure(*attached.try_error());
         auto createdSystem = ScriptSystem::create(std::move(a_module), std::move(a_report), a_assets,
-                                                  scenes ? scenes->services() : ScriptSceneServices{});
+                                                  scenes ? scenes->services() : ScriptSceneServices{},
+                                                  std::move(a_inputActions));
         if (!createdSystem.has_value())
             return SessionResult::failure(*createdSystem.try_error());
         auto *scripts = createdSystem.try_value()->get();

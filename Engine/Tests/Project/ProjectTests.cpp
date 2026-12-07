@@ -1,3 +1,4 @@
+#include <Project/InputSettings.h>
 #include <Project/Project.h>
 
 #include <array>
@@ -279,6 +280,57 @@ int test_startup_scene(cue::tests::TemporaryFiles &a_fixture)
         return __LINE__;
     return 0;
 }
+/// @brief 既定値、物理入力名の往復、保存前の検証、実行時変更の分離を確認する
+int test_input_settings(cue::tests::TemporaryFiles &a_fixture)
+{
+    auto &files = *a_fixture.files;
+    const auto path = test_path(a_fixture.root.join(cue::k_inputSettingsFile));
+    auto missing = cue::load_input_settings(files, path);
+    if (!missing.has_value() || !missing.try_value()->empty())
+    {
+        return __LINE__;
+    }
+    const cue::inputSettings defaults{
+        {"R", {{cue::GameKey::R}, {cue::GameMouseButton::Middle}}},
+        {"移動", {{cue::GameKey::A, {-1.0f, 0.0f}}, {cue::GameMouseAxis::DeltaY, {0.0f, 0.3f}}}},
+        {"Space", {}},
+    };
+    if (!cue::save_input_settings(files, path, defaults).has_value() ||
+        cue::input_control_name(cue::GameKey::Space) != "Space")
+    {
+        return __LINE__;
+    }
+    auto loaded = cue::load_input_settings(files, path);
+    if (!loaded.has_value() || loaded.try_value()->size() != 3 ||
+        loaded.try_value()->at(1).bindings.at(1).contribution.y != 0.3f ||
+        !loaded.try_value()->at(2).bindings.empty())
+    {
+        return __LINE__;
+    }
+    auto actions = cue::make_input_action_map(*loaded.try_value());
+    if (!actions.has_value() || !actions.try_value()->rebind("R", 0, cue::GameKey::Enter).has_value())
+    {
+        return __LINE__;
+    }
+    auto invalid = defaults;
+    invalid[0].bindings.push_back({cue::GameKey::R});
+    auto saved = cue::save_input_settings(files, path, invalid);
+    auto original = cue::load_input_settings(files, path);
+    if (saved.has_value() || !original.has_value() ||
+        original.try_value()->at(0).bindings.at(0).control != cue::inputActionControl(cue::GameKey::R))
+    {
+        return __LINE__;
+    }
+    for (const auto malformed : {"formatVersion=2\n", "formatVersion=1\nR=R2,1,0\n",
+                                 "formatVersion=1\nR=R,1,0\nR=R,1,0\n", "formatVersion=1\nR=R,nan,0\n"})
+    {
+        if (!write_text(files, path, malformed) || cue::load_input_settings(files, path).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    return 0;
+}
 } // namespace
 
 /// @brief 実 FileSystem 上の Project 読み込み・配置移動・失敗契約を確認する
@@ -289,7 +341,7 @@ int main()
     {
         return __LINE__;
     }
-    for (const auto test : {test_loading, test_relative_path, test_failures, test_startup_scene})
+    for (const auto test : {test_loading, test_relative_path, test_failures, test_startup_scene, test_input_settings})
     {
         const auto result = test(fixture);
         if (result != 0)

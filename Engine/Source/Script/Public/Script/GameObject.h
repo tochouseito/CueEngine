@@ -17,6 +17,7 @@
 #include <Foundation/Result.h>
 #include <Script/Abi.h>
 #include <Script/Components.h>
+#include <Script/InputActionMap.h>
 #include <Script/ScriptApi.h>
 
 namespace cue
@@ -136,6 +137,11 @@ class GameObject final
 
     /// @brief 現在の Simulation 更新の入力を複写する。同じ Callback 中は繰り返して同じ状態を取得できる
     [[nodiscard]] Result<GameInputFrame> input() const;
+    /// @brief 実行 Session が所有する Action の状態を取得する。未知の名前は Error を返す
+    [[nodiscard]] Result<InputActionState> try_input_action(std::string_view a_name) const;
+    /// @brief 指定 Slot の物理入力を Session 内で置換する。Project の既定設定は書き換えない
+    [[nodiscard]] Result<void> try_rebind_input(std::string_view a_name, std::size_t a_slot,
+                                               inputActionControl a_control) const;
 
     /// @brief 現在の Script の Scene から Asset を要求し、待機せずに参照 ID を取得する
     /// 同じ Asset の読込を共有する。参照 ID は別の Callback でも所属 Scene の生存中は使える
@@ -349,6 +355,7 @@ class GameObject::ScriptReference final : public ScriptApiMethods<T, ScriptRefer
 
     /// @brief 生成された公開関数を対象の Callback Context で同期実行し、戻り値を Result にまとめる
     /// 同じ Game Module の Owner Thread 専用。対象の世代・割当・再帰上限を毎回検証する
+    /// 対象が送出した cue::Error も Result に変換し、呼出側で処理できるようにする
     template <typename Callback>
         requires std::invocable<Callback, T &>
     [[nodiscard]] auto invoke(Callback &&a_callback) const
@@ -366,10 +373,17 @@ class GameObject::ScriptReference final : public ScriptApiMethods<T, ScriptRefer
             return Output::failure({ErrorCategory::InvalidState, "ScriptReference.call.context"});
         }
         const GameObject object(caller->object.m_api, target->entity, target->access);
-        return object.with_script<T>([&](T &a_script) -> decltype(auto)
+        try
         {
-            return std::invoke(std::forward<Callback>(a_callback), a_script);
-        }, target->instanceId);
+            return object.with_script<T>([&](T &a_script) -> decltype(auto)
+            {
+                return std::invoke(std::forward<Callback>(a_callback), a_script);
+            }, target->instanceId);
+        }
+        catch (const Error &error)
+        {
+            return Output::failure(error);
+        }
     }
 
   private:

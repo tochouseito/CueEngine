@@ -4,6 +4,8 @@
 #include <type_traits>
 #include <utility>
 
+#include <Script/Require.h>
+
 namespace cue
 {
 /// @brief 公開 API の宣言がない既存 Script に空の転送基底を提供する
@@ -58,7 +60,7 @@ class ScriptApiMethods<T, Reference, std::void_t<typename T::template _cueScript
     static_assert(::std::string_view{#a_method} != "call" && ::std::string_view{#a_method} != "invoke" &&              \
                       ::std::string_view{#a_method} != "try_error",                                                    \
                   "Script API method name is reserved by ScriptReference");                                            \
-    /** @brief 公開関数を対象の Callback Context で実行し、失敗を Result で返す */                                     \
+    /** @brief 公開関数を対象の Callback Context で実行し、失敗時は cue::Error を送出する */                            \
     template <typename... Args>                                                                                        \
         requires requires(scriptType &a_script, Args &&...a_args) {                                                    \
             a_script.a_method(::std::forward<Args>(a_args)...);                                                        \
@@ -66,7 +68,7 @@ class ScriptApiMethods<T, Reference, std::void_t<typename T::template _cueScript
     [[nodiscard]] auto a_method(Args &&...a_args) const                                                                \
     {                                                                                                                  \
         /* 対象の生存と Context は共通窓口に再検証させ、実体の Pointer を持ち出さない */                               \
-        return static_cast<const _cueReference &>(*this).invoke(                                                       \
+        return ::cue::script::require(static_cast<const _cueReference &>(*this).invoke(                               \
             [&](scriptType &a_script) -> decltype(auto)                                                                \
-            { return a_script.a_method(::std::forward<Args>(a_args)...); });                                           \
+            { return a_script.a_method(::std::forward<Args>(a_args)...); }));                                         \
     }

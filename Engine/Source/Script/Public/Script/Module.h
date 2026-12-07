@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <typeinfo>
 #include <utility>
@@ -47,14 +48,26 @@ template <std::derived_from<Behaviour> T> struct ScriptPropertyBinding final
     scriptPropertySetter setter;
 };
 
-/// @brief C++ メンバーと公開項目を結び、型変換と任意の検証を終えてから代入する
+namespace detail
+{
+/// @brief 明示の Inspector 表示名を優先し、省略時は保存 ID から表示名を組み立てる
+[[nodiscard]] std::string script_property_label(std::string_view a_id, std::string a_label);
+
+/// @brief Property の Metadata と Setter を同じ順序で登録へ移す
+template <std::derived_from<Behaviour> T>
+void append_script_property(ScriptRegistration &a_registration, ScriptPropertyBinding<T> a_binding)
+{
+    a_registration.descriptor.properties.push_back(std::move(a_binding.descriptor));
+    a_registration.setters.push_back(std::move(a_binding.setter));
+}
+
+/// @brief Scalar を型変換し、検証を終えてから公開メンバーへ代入する
 /// 数値の検証には保存形式の double を渡し、float への丸めで拒否条件が変わらないようにする
-template <std::derived_from<Behaviour> T, typename V>
+template <std::derived_from<Behaviour> T, typename V, typename Validate>
     requires(std::same_as<V, bool> || std::same_as<V, float> || std::same_as<V, double>)
-[[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
-    std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
-    std::type_identity_t<bool (*)(std::conditional_t<std::same_as<V, bool>, bool, double>)> a_validate = nullptr,
-    ScriptPropertyAccess a_access = {})
+[[nodiscard]] ScriptPropertyBinding<T> bind_scalar_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, V a_default, Validate a_validate,
+    ScriptPropertyAccess a_access)
 {
     ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName)};
     descriptor.access = a_access;
@@ -88,13 +101,27 @@ template <std::derived_from<Behaviour> T, typename V>
                         return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_number_range"});
                     }
                 }
-                if (!a_member || (a_validate && !a_validate(value)))
+                if (!a_member || !a_validate(value))
                 {
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_value"});
                 }
                 static_cast<T &>(a_instance).*a_member = static_cast<V>(value);
                 return Result<void>::success();
             }};
+}
+} // namespace detail
+
+/// @brief C++ メンバーと公開項目を結び、任意の検証を終えてから代入する
+template <std::derived_from<Behaviour> T, typename V>
+    requires(std::same_as<V, bool> || std::same_as<V, float> || std::same_as<V, double>)
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
+    std::type_identity_t<bool (*)(std::conditional_t<std::same_as<V, bool>, bool, double>)> a_validate = nullptr,
+    ScriptPropertyAccess a_access = {})
+{
+    return detail::bind_scalar_script_property(std::move(a_id), std::move(a_displayName), a_member, a_default,
+                                               [a_validate](auto a_value) { return !a_validate || a_validate(a_value); },
+                                               a_access);
 }
 
 /// @brief 永続 ID を保存する参照と、値でコピーできる文字列・ベクトルをメンバーへ結び付ける
@@ -239,8 +266,7 @@ template <std::derived_from<Behaviour> T>
     registration.setters.reserve(a_properties.size());
     for (const auto &property : a_properties)
     {
-        registration.descriptor.properties.push_back(property.descriptor);
-        registration.setters.push_back(property.setter);
+        detail::append_script_property(registration, property);
     }
     return registration;
 }

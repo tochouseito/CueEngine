@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <Foundation/Path.h>
+#include <Script/InputActionMap.h>
 
 namespace cue
 {
@@ -41,4 +42,6 @@ struct GameStartupConfig final
 /// 起動設定と完成 Marker の識別が一致し、Pack または旧 Scene の配置が有効なことを確認する
 /// FileSystem は呼出中だけ借用し、戻り値は独立した所有値。起動後の外部書換えは保証しない
 [[nodiscard]] Result<GameStartupConfig> load_game_startup(IFileSystem &a_files, const Path &a_executableDirectory);
+/// @brief Play の Content または配布 App の Directory から既定割当を Session 用の所有値で取得する
+[[nodiscard]] Result<InputActionMap> load_game_input_actions(IFileSystem &a_files, const Path &a_directory);
 } // namespace cue

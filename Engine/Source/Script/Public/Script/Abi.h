@@ -10,7 +10,8 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 9u
+#define CUE_SCRIPT_ABI_VERSION 10u
+#define CUE_SCRIPT_ABI_VERSION_9 9u
 #define CUE_SCRIPT_ABI_VERSION_8 8u
 #define CUE_SCRIPT_ABI_VERSION_7 7u
 #define CUE_SCRIPT_ABI_VERSION_6 6u
@@ -80,6 +81,21 @@ extern "C"
         int32_t wheelY;
         uint32_t isCaptured;
     } CueScriptInput;
+
+    // 名前付き Action の二軸値と down / pressed / released を ABI v10 で返す
+    typedef struct CueScriptInputAction
+    {
+        float x;
+        float y;
+        uint32_t flags;
+    } CueScriptInputAction;
+
+    enum
+    {
+        CUE_SCRIPT_INPUT_CONTROL_KEY = 0,
+        CUE_SCRIPT_INPUT_CONTROL_MOUSE_BUTTON = 1,
+        CUE_SCRIPT_INPUT_CONTROL_MOUSE_AXIS = 2
+    };
 
     enum
     {
@@ -229,6 +245,8 @@ extern "C"
                                                       CueScriptSceneInstance *);
         CueScriptStatus(CUE_SCRIPT_CALL *cancel_scene_load)(void *, CueScriptEntity, CueScriptSceneRequest);
         CueScriptStatus(CUE_SCRIPT_CALL *unload_scene)(void *, CueScriptEntity, CueScriptSceneInstance);
+        CueScriptStatus(CUE_SCRIPT_CALL *read_input_action)(void *, CueScriptString, CueScriptInputAction *);
+        CueScriptStatus(CUE_SCRIPT_CALL *rebind_input_action)(void *, CueScriptString, uint32_t, uint32_t, uint32_t);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる

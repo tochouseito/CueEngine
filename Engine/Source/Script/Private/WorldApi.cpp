@@ -40,7 +40,8 @@ CueScriptString object_id(std::string_view a_id) noexcept
 
 bool GameObject::has_world_api() const noexcept
 {
-    return m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_8 && m_api.structSize >= sizeof(CueScriptEngineApi);
+    return m_api.abiVersion >= CUE_SCRIPT_ABI_VERSION_9 &&
+           m_api.structSize >= offsetof(CueScriptEngineApi, read_input_action);
 }
 
 Result<CueScriptSceneInstance> GameObject::scene_instance() const

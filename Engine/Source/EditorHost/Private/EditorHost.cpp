@@ -33,6 +33,7 @@
 #include "EditorAssetBrowser.h"
 #include "EditorGameSettings.h"
 #include "EditorGitHead.h"
+#include "EditorInputSettings.h"
 #include "EditorPlayServices.h"
 #include "EditorScriptController.h"
 #include "EditorWindowsServices.h"
@@ -231,6 +232,7 @@ struct EditorHost::EditingState final
     {
         DocumentChangeKind kind;
         std::optional<Path> file;
+        bool shouldSaveInputSettings = false;
     };
     std::unique_ptr<EditorApplication> application;
     std::unique_ptr<EditorUi> ui;
@@ -239,6 +241,7 @@ struct EditorHost::EditingState final
     std::string error;
     std::string notice;
     EditorLanguage language = EditorLanguage::English;
+    EditorInputSettings inputSettings;
     bool isCloseConfirmed = false;
     bool isDiagnosticsVisible = false;
     std::optional<PendingChange> pendingChange;
@@ -716,6 +719,7 @@ Result<void> EditorHost::confirm_open_project(ProjectOpenSaveChoice a_choice)
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.project.owner"});
     if (!has_pending_project_confirmation() || !m_pendingProject || m_isClosed || m_isPreparingProject)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.project.confirmation"});
+    const bool shouldSaveInput = m_editing->pendingChange->shouldSaveInputSettings;
     m_editing->pendingChange.reset();
     m_editing->ui->reset();
     if (a_choice == ProjectOpenSaveChoice::Cancel)
@@ -730,7 +734,7 @@ Result<void> EditorHost::confirm_open_project(ProjectOpenSaveChoice a_choice)
         auto previousCandidate = std::move(m_pendingProject);
         {
             ScopedFlag confirming(m_isPreparingProject);
-            auto saved = save_editor_scene(false);
+            auto saved = save_document_changes(shouldSaveInput);
             if (!saved.has_value() || !*saved.try_value())
                 return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
         }
@@ -845,6 +849,7 @@ Result<void> EditorHost::apply_project_change()
     const bool isGitReload = m_pendingProject->isGitReload;
     editing.gitHead = std::move(m_pendingProject->gitHead);
     editing.sceneBeforeCheckout.reset();
+    editing.inputSettings = {};
     m_project = std::move(m_pendingProject->project);
     editing.application = std::move(m_pendingProject->application);
     editing.scripts = std::move(m_pendingProject->scripts);
@@ -1296,6 +1301,18 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             EditorUiContext context;
             context.language = m_editing->language;
             context.drawGraphicsPreferences = [this] { return build_graphics_preferences_ui(); };
+            context.drawInputPreferences = [this]
+            {
+                auto *files = m_windows.file_system();
+                if (!m_project || !files)
+                {
+                    ImGui::TextUnformatted(editor_text(m_editing->language, "Open a project to edit input settings.",
+                                                       "入力設定を編集するプロジェクトを開いてください。"));
+                    return;
+                }
+                m_editing->inputSettings.draw(*files, *m_project, m_editing->language,
+                                              can_begin_project_operation(true));
+            };
             context.sceneTextureId = k_sceneViewTextureId;
             context.gameTextureId = m_hasSceneView && m_sceneRenderer ? k_gameViewTextureId : 0;
             context.displayWidth = display.x;
@@ -1320,6 +1337,9 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             }
             context.isSceneViewEnabled = context.isSceneViewEnabled && context.isProjectOpen;
             context.isUnsavedConfirmationRequested = m_editing->pendingChange.has_value();
+            context.hasUnsavedSceneChanges = m_editing->application && m_editing->application->document().is_dirty();
+            context.hasUnsavedInputChanges =
+                m_editing->pendingChange && m_editing->pendingChange->shouldSaveInputSettings;
             context.isBuildConfirmationRequested = has_pending_game_build_confirmation();
             context.script.statusText = m_editing->scriptStatusText;
             if (!m_editing->scripts && context.script.statusText.empty())
@@ -1699,10 +1719,50 @@ Result<bool> EditorHost::begin_document_change(DocumentChangeKind a_kind, std::o
         // Title Bar からの Close も UI の入力状態を確定し、取消後に古い Draft を残さない
         m_editing->ui->reset();
     }
-    if (!app.document().is_dirty())
+    const bool shouldSaveInput = (a_kind == DocumentChangeKind::Exit || a_kind == DocumentChangeKind::OpenProject ||
+                                  a_kind == DocumentChangeKind::BuildGame) &&
+                                 m_editing->inputSettings.is_dirty();
+    if (!app.document().is_dirty() && !shouldSaveInput)
         return Result<bool>::success(true);
-    m_editing->pendingChange = EditingState::PendingChange{a_kind, std::move(a_file)};
+    m_editing->pendingChange = EditingState::PendingChange{a_kind, std::move(a_file), shouldSaveInput};
     return Result<bool>::success(false);
+}
+
+Result<bool> EditorHost::save_document_changes(bool a_includeInputSettings)
+{
+    auto &editing = *m_editing;
+    if (editing.application && editing.application->document().is_dirty())
+    {
+        auto saved = save_editor_scene(false);
+        if (!saved.has_value() || !*saved.try_value())
+        {
+            return saved;
+        }
+    }
+    if (a_includeInputSettings && editing.inputSettings.is_dirty())
+    {
+        auto *files = m_windows.file_system();
+        if (!files || !m_project)
+        {
+            return Result<bool>::failure({ErrorCategory::InvalidState, "EditorInputSettings.no_project"});
+        }
+        // 外部 Checkout 後に以前の Project の入力設定を書かない
+        auto gitHead = observe_git_head();
+        if (!gitHead.has_value() && (editing.gitHead || gitHead.try_error()->operation == "EditorGit.index_locked"))
+        {
+            return Result<bool>::failure(*gitHead.try_error());
+        }
+        if (editing.isGitReloadPending)
+        {
+            return Result<bool>::failure({ErrorCategory::InvalidState, "EditorGit.reload_pending"});
+        }
+        auto saved = editing.inputSettings.save(*files, *m_project);
+        if (!saved.has_value())
+        {
+            return Result<bool>::failure(*saved.try_error());
+        }
+    }
+    return Result<bool>::success(true);
 }
 
 /// @brief 確認済みの Scene 切替または終了予約を、ImGui の借用がない地点で実行する
@@ -1888,13 +1948,14 @@ Result<void> EditorHost::confirm_game_build(GameBuildSaveChoice a_choice)
         a_choice != GameBuildSaveChoice::Cancel)
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.build.save_choice"});
     // 取消や保存失敗でも応答は消費する。後の Frame で古い Build を再開しない
+    const bool shouldSaveInput = m_editing->pendingChange->shouldSaveInputSettings;
     m_editing->pendingChange.reset();
     m_editing->ui->reset();
     if (a_choice == GameBuildSaveChoice::Cancel)
         return Result<void>::success();
     if (a_choice == GameBuildSaveChoice::Save)
     {
-        auto saved = save_editor_scene(false);
+        auto saved = save_document_changes(shouldSaveInput);
         if (!saved.has_value())
             return Result<void>::failure(*saved.try_error());
         if (!*saved.try_value())
@@ -2779,7 +2840,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                     return Result<void>::success();
                 if (action.kind == EditorActionKind::ConfirmSaveChanges)
                 {
-                    auto saved = save_editor_scene(false);
+                    auto saved = save_document_changes(pending.shouldSaveInputSettings);
                     if (!saved.has_value())
                         return Result<void>::failure(*saved.try_error());
                     if (!*saved.try_value())

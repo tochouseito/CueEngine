@@ -13,6 +13,7 @@ add_library(Cue.EditorHost STATIC
     Private/EditorWindowsServices.cpp
     Private/EditorPlayServices.cpp
     Private/EditorGameSettings.cpp
+    Private/EditorInputSettings.cpp
     Private/EditorAssetBrowser.cpp
     Private/SceneViewDebug.cpp
     Private/EditorGitHead.cpp

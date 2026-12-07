@@ -280,6 +280,8 @@ class EditorHost final
     };
     /// @brief 編集を確定し、未保存なら操作を保留する。true はそのまま実行できることを示す
     [[nodiscard]] Result<bool> begin_document_change(DocumentChangeKind a_kind, std::optional<Path> a_file = {});
+    /// @brief 保存確認で選択された変更を保存し、取消・失敗時は保留操作を続行しない
+    [[nodiscard]] Result<bool> save_document_changes(bool a_includeInputSettings);
     /// @brief 確認済みの操作を実行する。失敗時も保留要求は再利用しない
     [[nodiscard]] Result<void> execute_document_change(DocumentChangeKind a_kind, const Path *a_file);
     /// @brief 保存先の選択と保存を実行し、File が公開できたか返す

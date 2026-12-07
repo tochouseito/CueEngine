@@ -102,26 +102,22 @@ class FailureBehaviour final : public cue::Behaviour
         if (m_mode == 6 || (m_ticks > 20 && m_mode == 7))
         {
             auto pose = transform.get();
-            if (!pose.has_value())
-                throw *pose.try_error();
             if (m_mode == 6)
             {
                 auto delta = cue::math::rotation_axis_angle(cue::math::float3{0, 1, 0}, delta_time_seconds());
                 if (!delta.has_value())
                     throw *delta.try_error();
-                auto rotation = cue::math::normalize(*delta.try_value() * pose.try_value()->rotation);
+                auto rotation = cue::math::normalize(*delta.try_value() * pose.rotation);
                 if (!rotation.has_value())
                     throw *rotation.try_error();
-                pose.try_value()->rotation = rotation.take_value();
+                pose.rotation = rotation.take_value();
             }
             else
             {
                 const auto huge = (std::numeric_limits<float>::max)() * 0.9f;
-                pose.try_value()->scale = {huge, huge, huge};
+                pose.scale = {huge, huge, huge};
             }
-            auto written = transform.set(*pose.try_value());
-            if (!written.has_value())
-                throw *written.try_error();
+            transform.set(pose);
         }
     }
 

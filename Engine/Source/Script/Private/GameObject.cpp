@@ -245,6 +245,51 @@ Result<GameInputFrame> GameObject::input() const
     return inputResult::success(result);
 }
 
+Result<InputActionState> GameObject::try_input_action(std::string_view a_name) const
+{
+    using actionResult = Result<InputActionState>;
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_9 || m_api.structSize < sizeof(CueScriptEngineApi) ||
+        !m_api.read_input_action)
+    {
+        return actionResult::failure({ErrorCategory::InvalidState, "GameObject.input_action_api"});
+    }
+    if (a_name.empty() || a_name.size() > 128)
+    {
+        return actionResult::failure({ErrorCategory::InvalidArgument, "GameObject.input_action_name"});
+    }
+    CueScriptInputAction data{};
+    auto read = script_result(m_api.read_input_action(m_api.context, borrow(a_name), &data));
+    if (!read.has_value())
+    {
+        return actionResult::failure(std::move(*read.try_error()));
+    }
+    return actionResult::success({{data.x, data.y}, (data.flags & k_inputDown) != 0,
+                                  (data.flags & k_inputPressed) != 0, (data.flags & k_inputReleased) != 0});
+}
+
+Result<void> GameObject::try_rebind_input(std::string_view a_name, std::size_t a_slot,
+                                         inputActionControl a_control) const
+{
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_9 || m_api.structSize < sizeof(CueScriptEngineApi) ||
+        !m_api.rebind_input_action)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameObject.input_action_api"});
+    }
+    if (a_name.empty() || a_name.size() > 128 || a_slot > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameObject.input_action_binding"});
+    }
+    static_assert(std::same_as<std::variant_alternative_t<CUE_SCRIPT_INPUT_CONTROL_KEY, inputActionControl>, GameKey>);
+    static_assert(std::same_as<std::variant_alternative_t<CUE_SCRIPT_INPUT_CONTROL_MOUSE_BUTTON, inputActionControl>,
+                               GameMouseButton>);
+    static_assert(std::same_as<std::variant_alternative_t<CUE_SCRIPT_INPUT_CONTROL_MOUSE_AXIS, inputActionControl>,
+                               GameMouseAxis>);
+    const auto kind = static_cast<std::uint32_t>(a_control.index());
+    const auto code = std::visit([](auto a_code) { return static_cast<std::uint32_t>(a_code); }, a_control);
+    return script_result(m_api.rebind_input_action(m_api.context, borrow(a_name), static_cast<std::uint32_t>(a_slot),
+                                                    kind, code));
+}
+
 bool GameObject::has_asset_api() const noexcept
 {
     return m_api.abiVersion >= CUE_SCRIPT_ABI_VERSION_4 &&

@@ -140,13 +140,9 @@ class Move final : public cue::Behaviour
         if (g_counters.shouldThrowUpdate)
             throw std::runtime_error("Move.update fixture exception");
         auto value = transform.get();
-        if (!value.has_value())
-            throw *value.try_error();
-        value.try_value()->position.x +=
+        value.position.x +=
             static_cast<float>(m_speed * std::chrono::duration<double>(delta_time()).count());
-        auto written = transform.set(*value.try_value());
-        if (!written.has_value())
-            throw *written.try_error();
+        transform.set(value);
     }
     /// @brief 削除済み Entity でも停止が一度だけ呼ばれることを数える
     cue::Result<void> stop(cue::GameObject &a_self) override
@@ -178,6 +174,8 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
                               ? offsetof(CueScriptEngineApi, read_input)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_8
                               ? offsetof(CueScriptEngineApi, set_main_camera)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_9
+                              ? offsetof(CueScriptEngineApi, read_input_action)
                               : offsetof(CueScriptEngineApi, prefetch_asset);
     g_checkedLegacyPrefix = a_api && a_api->abiVersion == g_legacyAbi && a_api->structSize == expected;
     CueScriptStatus result{};
@@ -219,7 +217,8 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
             return g_module->get_api(0, *a_api);
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
-        a_api->structSize = offsetof(CueScriptModuleApi, set_extended_property);
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_9 ? sizeof(CueScriptModuleApi)
+                                                                 : offsetof(CueScriptModuleApi, set_extended_property);
         if (a_version < CUE_SCRIPT_ABI_VERSION_6)
         {
             a_api->property_info = legacy_property_info;
@@ -273,13 +272,14 @@ struct Fixture final
 
 /// @brief Scene の保存値を実体化し、Script の開始直前まで準備する
 cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {},
-                            cue::ResourceManager *a_assets = nullptr)
+                            cue::ResourceManager *a_assets = nullptr, cue::InputActionMap a_inputActions = {})
 {
     using namespace cue;
     auto module = RuntimeGameModule::from_static(entry);
     if (!module.has_value())
         return Result<Fixture>::failure(*module.try_error());
-    auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets);
+    auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets, {},
+                                       std::move(a_inputActions));
     auto created = World::create();
     if (!system.has_value() || !created.has_value())
         return Result<Fixture>::failure({ErrorCategory::Fatal, "Fixture.prepare"});
@@ -917,11 +917,12 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 7〜2 の Module の Metadata を従来どおり読み、対応する Engine API を渡す
+/// @brief 版 9〜2 の Module の Metadata を従来どおり読み、対応する Engine API を渡す
 int test_legacy_api_prefix()
 {
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6, CUE_SCRIPT_ABI_VERSION_5,
+         {CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6,
+          CUE_SCRIPT_ABI_VERSION_5,
           CUE_SCRIPT_ABI_VERSION_4,
           CUE_SCRIPT_ABI_VERSION_3,
           CUE_SCRIPT_ABI_VERSION_2})
@@ -947,7 +948,7 @@ class ReadGameInput final : public cue::Behaviour
     void start() override
     {
         const auto state = input();
-        if (!state.has_value() || state.try_value()->isCaptured)
+        if (!state.has_value() || state.try_value()->isCaptured || input_axis("Horizontal") != 0.0f)
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "Test.start_input"};
         }
@@ -962,15 +963,24 @@ class ReadGameInput final : public cue::Behaviour
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "Test.input_consumed"};
         }
-        if (first.try_value()->is_down(cue::GameKey::D))
+        if (try_input_action("Unassigned").has_value())
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Test.unassigned_input"};
+        }
+        if (first.try_value()->is_down(cue::GameKey::D) && input_axis("Horizontal") == 1.0f)
         {
             transform.position.x += 1.0f;
         }
-        if (first.try_value()->was_pressed(cue::GameKey::Space) &&
-            first.try_value()->was_released(cue::GameKey::Space) &&
+        if (input_button_pressed("Space") && input_button_released("Space") &&
             first.try_value()->was_pressed(cue::GameMouseButton::Left))
         {
-            transform.position.y = static_cast<float>(first.try_value()->mouseDeltaX + first.try_value()->wheelY);
+            const auto pointer = input_vector("Pointer");
+            transform.position.y = pointer.x + pointer.y;
+            rebind_input("Space", 0, cue::GameKey::Enter);
+            if (input_button_pressed("Space"))
+            {
+                throw cue::Error{cue::ErrorCategory::InvalidState, "Test.rebound_input"};
+            }
         }
     }
 };
@@ -986,7 +996,12 @@ int test_input_callback()
     auto script = assignment();
     script.typeId = "test.input";
     script.properties.clear();
-    auto prepared = prepare({script});
+    InputActionMap actions;
+    CUE_RUNTIME_SCRIPT_CHECK(actions.set_bindings("Horizontal", {{GameKey::A, {-1.0f, 0.0f}}, {GameKey::D}}).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(actions.set_bindings("Space", {{GameKey::Space}}).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(actions.set_bindings("Pointer", {{GameMouseAxis::DeltaX, {0.5f, 0.0f}},
+                                                              {GameMouseAxis::WheelY, {0.0f, 1.0f}}}).has_value());
+    auto prepared = prepare({script}, {}, nullptr, std::move(actions));
     CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
     auto fixture = prepared.take_value();
     GameInputState input;
@@ -1001,7 +1016,7 @@ int test_input_callback()
     CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value() && fixture.world->update(1ms).has_value());
     auto transform = fixture.world->get_component<TransformComponent>(fixture.entity);
     CUE_RUNTIME_SCRIPT_CHECK(transform.has_value() && (*transform.try_value())->local().position.x == 1.0f &&
-                             (*transform.try_value())->local().position.y == 123.0f);
+                             (*transform.try_value())->local().position.y == 2.5f);
     input.set_captured(false);
     fixture.scripts->set_input_frame(input.take_frame());
     CUE_RUNTIME_SCRIPT_CHECK(fixture.world->update(1ms).has_value() &&
@@ -1078,9 +1093,9 @@ class PulseSource final : public cue::Behaviour
 };
 
 static_assert(std::same_as<decltype(std::declval<cue::GameObject::ScriptReference<PulseSource> &>().set_value()),
-                           cue::Result<void>>);
+                           void>);
 static_assert(std::same_as<decltype(std::declval<cue::GameObject::ScriptReference<PulseSource> &>().checked_value()),
-                           cue::Result<unsigned>>);
+                           unsigned>);
 static_assert(!std::is_copy_constructible_v<
               PulseSource::_cueScriptApi<cue::GameObject::ScriptReference<PulseSource>>>);
 
@@ -1106,10 +1121,8 @@ class PulseReceiver final : public cue::Behaviour
             throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.lookup_instance"};
         }
         auto lookupFailure = missing.call(&PulseSource::configure, 2u, 4.0f);
-        auto directFailure = missing.configure(2u, 4.0f);
         if (missing || wrongType || !missing.try_error() || !wrongType.try_error() || lookupFailure.has_value() ||
-            lookupFailure.try_error()->operation != missing.try_error()->operation || directFailure.has_value() ||
-            directFailure.try_error()->operation != missing.try_error()->operation)
+            lookupFailure.try_error()->operation != missing.try_error()->operation)
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.lookup"};
         }
@@ -1121,32 +1134,47 @@ class PulseReceiver final : public cue::Behaviour
             {
                 throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.null_method"};
             }
-            auto configured = source.configure(2u, 0.0f);
-            if (!configured.has_value())
-            {
-                throw *configured.try_error();
-            }
+            source.configure(2u, 0.0f);
             auto owned = std::make_unique<unsigned>(3);
-            auto missingOwned = missing.set_value(std::move(owned));
-            if (missingOwned.has_value() || !owned)
+            bool rejectedMissing = false;
+            try
+            {
+                missing.set_value(std::move(owned));
+            }
+            catch (const cue::Error &error)
+            {
+                rejectedMissing = error.operation == missing.try_error()->operation;
+            }
+            if (!rejectedMissing || !owned)
+            {
                 throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.argument_lifetime"};
-            auto consumed = source.set_value(std::move(owned));
-            auto read = source.read_value();
-            if (!consumed.has_value() || owned || !read.has_value() || *read.try_value() != 3)
+            }
+            source.set_value(std::move(owned));
+            if (owned || source.read_value() != 3)
+            {
                 throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.overload"};
-            auto defaulted = source.set_value();
-            auto checked = source.checked_value();
-            auto rejectedValue = source.checked_value(true);
-            if (!defaulted.has_value() || !checked.has_value() || *checked.try_value() != 2 ||
-                rejectedValue.has_value() || rejectedValue.try_error()->operation != "PulseSource.value")
+            }
+            source.set_value();
+            auto rejectedValue = source.call(&PulseSource::checked_value, true);
+            if (source.checked_value() != 2 || rejectedValue.has_value() ||
+                rejectedValue.try_error()->operation != "PulseSource.value")
+            {
                 throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.return_value"};
-            auto moved = source.set_speed(4.0f);
-            if (!moved.has_value())
-                throw *moved.try_error();
-            auto invalidWrite = source.set_speed(std::numeric_limits<float>::infinity());
-            if (invalidWrite.has_value() ||
-                invalidWrite.try_error()->operation != "Math.Transform.to_matrix.non_finite")
+            }
+            source.set_speed(4.0f);
+            bool rejectedWrite = false;
+            try
+            {
+                source.set_speed(std::numeric_limits<float>::infinity());
+            }
+            catch (const cue::Error &error)
+            {
+                rejectedWrite = error.operation == "Math.Transform.to_matrix.non_finite";
+            }
+            if (!rejectedWrite)
+            {
                 throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.implicit_failure"};
+            }
         }
         else
         {
@@ -1292,12 +1320,10 @@ class TransformCommands final : public cue::Behaviour
             {
                 throw cue::Error{ErrorCategory::InvalidState, "TransformCommands.initial_length"};
             }
-            if (!transform.translate(1.0f).has_value() || !transform.translate(1.0f, 2.0f).has_value() ||
-                !transform.translate(1.0f, 2.0f, 3.0f).has_value() ||
-                !transform.translate(cue::math::float3{1.0f, 1.0f, 4.0f}).has_value())
-            {
-                throw cue::Error{ErrorCategory::InvalidState, "TransformCommands.translate"};
-            }
+            transform.translate(1.0f);
+            transform.translate(1.0f, 2.0f);
+            transform.translate(1.0f, 2.0f, 3.0f);
+            transform.translate(cue::math::float3{1.0f, 1.0f, 4.0f});
             auto position = transform.position.get();
             if (!position.has_value() || position.try_value()->x != 4.0f || position.try_value()->y != 5.0f ||
                 position.try_value()->z != 7.0f)
@@ -1309,19 +1335,14 @@ class TransformCommands final : public cue::Behaviour
             {
                 throw cue::Error{ErrorCategory::InvalidState, "TransformCommands.length"};
             }
-            auto rejected = transform.translate(8.0f, (std::numeric_limits<float>::infinity)());
+            auto rejected = transform.try_translate(8.0f, (std::numeric_limits<float>::infinity)());
             auto value = transform.get();
-            if (rejected.has_value() || !value.has_value() || value.try_value()->position.x != 4.0f ||
-                value.try_value()->position.y != 5.0f)
+            if (rejected.has_value() || value.position.x != 4.0f || value.position.y != 5.0f)
             {
                 throw cue::Error{ErrorCategory::InvalidState, "TransformCommands.partial_translate"};
             }
-            value.try_value()->scale.y = 3.0f;
-            auto written = transform.set(*value.try_value());
-            if (!written.has_value())
-            {
-                throw *written.try_error();
-            }
+            value.scale.y = 3.0f;
+            transform.set(value);
             transform.scale.x *= 2.0f;
 
             transform.rotate.x += 90.0f;
