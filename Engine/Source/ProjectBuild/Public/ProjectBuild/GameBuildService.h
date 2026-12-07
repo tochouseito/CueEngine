@@ -46,6 +46,7 @@ struct GameBuildStatus final
     bool isApplicationRunning = false;
     std::optional<std::uint32_t> applicationExitCode;
     GameBuildPurpose purpose = GameBuildPurpose::App;
+    // IdeProject では Configure 中から対象 Root を返し、同じ Project の IDE 要求を合流できるようにする
     Path workspaceDirectory;
     Path moduleFile;
     Path symbolsFile;

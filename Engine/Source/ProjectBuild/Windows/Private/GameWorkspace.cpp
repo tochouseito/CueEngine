@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <utility>
@@ -120,7 +121,8 @@ Result<void> write_new(IFileSystem &a_files, const Path &a_path, std::string_vie
 
 /// @brief Editor と Visual Studio が同じ SDK・構成・生成先を使うローカル Preset を作る
 std::string user_presets(const Project &a_project, const Path &a_engineRoot, const Path &a_ideTree,
-                         const Path &a_appTree, std::string_view a_platform, std::string_view a_architecture)
+                         const Path &a_appTree, std::string_view a_platform, std::string_view a_architecture,
+                         const Path &a_toolchain, const Path &a_distributionPrefix)
 {
     std::string text = "{\n    \"version\": 9,\n    \"vendor\": {\n        " + quoted(k_vendor) +
                        ": {\n            \"projectId\": " + quoted(a_project.descriptor().projectId) +
@@ -135,8 +137,15 @@ std::string user_presets(const Project &a_project, const Path &a_engineRoot, con
             ",\n                \"CUE_GAME_PROJECT\": " + quoted(a_project.file().utf8()) +
             ",\n                \"CUE_GAME_PLATFORM\": " + quoted(a_platform) +
             ",\n                \"CUE_GAME_ARCHITECTURE\": " + quoted(a_architecture) +
-            ",\n                \"CUE_GAME_BUILD_APP\": " + (a_isApp ? "true" : "false") +
-            "\n            }\n        }";
+             ",\n                \"CUE_GAME_BUILD_APP\": " + (a_isApp ? "true" : "false") +
+             ",\n                \"CMAKE_TOOLCHAIN_FILE\": " + quoted(a_toolchain.utf8()) +
+             ",\n                \"BUILD_TESTING\": false,\n                \"CUE_BUILD_PERFORMANCE_TOOLS\": false";
+        if (!a_distributionPrefix.is_empty())
+        {
+            text += ",\n                \"CMAKE_PREFIX_PATH\": " + quoted(a_distributionPrefix.utf8()) +
+                    ",\n                \"CUE_DISTRIBUTION_BUILD\": true";
+        }
+        text += "\n            }\n        }";
     };
     append("cue-engine", a_ideTree, false);
     text += ",\n";
@@ -160,7 +169,8 @@ std::string user_presets(const Project &a_project, const Path &a_engineRoot, con
 
 Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_project, const Path &a_engineRoot,
                                     const Path &a_ideTree, const Path &a_appTree, std::string_view a_platform,
-                                    std::string_view a_architecture)
+                                    std::string_view a_architecture, const Path &a_toolchain,
+                                    const Path &a_distributionPrefix)
 {
     struct PendingFile
     {
@@ -184,7 +194,8 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
     try
     {
         if (!is_preset_path(a_project.file()) || !is_preset_path(a_engineRoot) || !is_preset_path(a_ideTree) ||
-            !is_preset_path(a_appTree))
+            !is_preset_path(a_appTree) || (!a_toolchain.is_empty() && !is_preset_path(a_toolchain)) ||
+            (!a_distributionPrefix.is_empty() && !is_preset_path(a_distributionPrefix)))
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.preset_path"});
         for (const auto &directory : {a_project.root(), a_engineRoot, a_ideTree, a_appTree})
         {
@@ -229,7 +240,8 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
                 return Result<void>::failure(*text.try_error());
             pending.push_back({destination.take_value(), text.take_value()});
         }
-        auto presets = user_presets(a_project, a_engineRoot, a_ideTree, a_appTree, a_platform, a_architecture);
+        auto presets = user_presets(a_project, a_engineRoot, a_ideTree, a_appTree, a_platform, a_architecture,
+                                    a_toolchain, a_distributionPrefix);
         if (presets.size() > k_maxWorkspaceBytes)
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.preset_size"});
         if (!previous)
@@ -263,5 +275,119 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
     {
         return fail({ErrorCategory::PlatformFailure, "GameWorkspace.exception"});
     }
+}
+
+bool is_game_workspace_current(IFileSystem &a_files, const Project &a_project, const Path &a_ideTree,
+                               const Path &a_cmake, const Path &a_engineRoot)
+{
+    const auto cachePath = a_ideTree.join("CMakeCache.txt");
+    const auto listPath = a_ideTree.join("CMakeFiles/generate.stamp.list");
+    const auto projectTarget = a_ideTree.join("Cue.GameProjectBuild.vcxproj");
+    if (!cachePath.has_value() || !listPath.has_value() || !projectTarget.has_value())
+    {
+        return false;
+    }
+    const auto cache = read_text(a_files, *cachePath.try_value());
+    const auto list = read_text(a_files, *listPath.try_value());
+    const auto target = a_files.stat(*projectTarget.try_value());
+    if (!cache.has_value() || !list.has_value() || !target.has_value() || !*target.try_value() ||
+        (**target.try_value()).type != FileType::Regular)
+    {
+        return false;
+    }
+    const auto setting_is = [&](std::string_view a_key, std::string_view a_expected)
+    {
+        for (const auto &part : std::views::split(std::string_view(*cache.try_value()), '\n'))
+        {
+            std::string_view line(part.begin(), part.end());
+            if (line.ends_with('\r'))
+            {
+                line.remove_suffix(1);
+            }
+            if (line.starts_with(a_key) && line.size() > a_key.size() && line[a_key.size()] == ':')
+            {
+                const auto separator = line.find('=', a_key.size());
+                return separator != std::string_view::npos && line.substr(separator + 1) == a_expected;
+            }
+        }
+        return false;
+    };
+    if (!setting_is("CMAKE_HOME_DIRECTORY", a_project.root().utf8()) ||
+        !setting_is("CMAKE_COMMAND", a_cmake.utf8()) || !setting_is("CUE_ENGINE_ROOT", a_engineRoot.utf8()) ||
+        !setting_is("CUE_GAME_PROJECT", a_project.file().utf8()))
+    {
+        return false;
+    }
+
+    // VS Generator が各 Directory の再生成に使う依存一覧を利用し、欠損時は通常の Configure に戻す
+    const auto is_older = [&](const Path &a_file, std::int64_t a_stamp)
+    {
+        const auto info = a_files.stat(a_file);
+        return info.has_value() && *info.try_value() && (**info.try_value()).type == FileType::Regular &&
+               (**info.try_value()).modifiedNanoseconds <= a_stamp;
+    };
+    const auto rootPrefix = a_project.root().utf8() + '/';
+    const auto shared = a_project.root().join("CMakePresets.json");
+    const auto local = a_project.root().join("CMakeUserPresets.json");
+    if (!shared.has_value() || !local.has_value())
+    {
+        return false;
+    }
+    bool hasRootStamp = false;
+    for (const auto &part : std::views::split(std::string_view(*list.try_value()), '\n'))
+    {
+        std::string_view line(part.begin(), part.end());
+        if (line.ends_with('\r'))
+        {
+            line.remove_suffix(1);
+        }
+        if (line.empty())
+        {
+            continue;
+        }
+        const auto stamp = Path::create(line);
+        if (!stamp.has_value() || !stamp.try_value()->utf8().starts_with(rootPrefix) ||
+            !stamp.try_value()->utf8().ends_with("/CMakeFiles/generate.stamp"))
+        {
+            return false;
+        }
+        const auto info = a_files.stat(*stamp.try_value());
+        if (!info.has_value() || !*info.try_value() || (**info.try_value()).type != FileType::Regular)
+        {
+            return false;
+        }
+        const auto time = (**info.try_value()).modifiedNanoseconds;
+        const auto dependencyPath = stamp.try_value()->parent().join("generate.stamp.depend");
+        if (time <= 0 || !dependencyPath.has_value() || !is_older(*dependencyPath.try_value(), time) ||
+            !is_older(*shared.try_value(), time) || !is_older(*local.try_value(), time) ||
+            !is_older(a_project.file(), time) || !is_older(a_cmake, time) || !is_older(*cachePath.try_value(), time))
+        {
+            return false;
+        }
+        const auto dependencies = read_text(a_files, *dependencyPath.try_value());
+        if (!dependencies.has_value() || dependencies.try_value()->empty())
+        {
+            return false;
+        }
+        for (const auto &entry : std::views::split(std::string_view(*dependencies.try_value()), '\n'))
+        {
+            std::string_view dependency(entry.begin(), entry.end());
+            if (dependency.ends_with('\r'))
+            {
+                dependency.remove_suffix(1);
+            }
+            if (dependency.empty() || dependency.starts_with('#'))
+            {
+                continue;
+            }
+            const auto input = Path::create(dependency);
+            if (!input.has_value() || !input.try_value()->is_absolute() || !is_older(*input.try_value(), time))
+            {
+                return false;
+            }
+        }
+        hasRootStamp |= stamp.try_value()->parent().parent().utf8() == a_ideTree.utf8();
+    }
+    return hasRootStamp;
 }
 } // namespace cue::detail

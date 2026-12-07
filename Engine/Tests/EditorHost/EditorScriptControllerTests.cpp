@@ -54,7 +54,7 @@ struct BuildFixture final : cue::IGameBuildService
         return start(a_project, a_target, cue::GameBuildPurpose::App);
     }
     /// @brief IDE / Script の選択と Native 構成を保持する
-    cue::Result<void> start(const cue::Project &, const cue::GameBuildTarget &a_target,
+    cue::Result<void> start(const cue::Project &a_project, const cue::GameBuildTarget &a_target,
                             cue::GameBuildPurpose a_purpose) override
     {
         if (shouldFailStart)
@@ -64,6 +64,10 @@ struct BuildFixture final : cue::IGameBuildService
         current.target = a_target;
         current.purpose = a_purpose;
         current.state = cue::GameBuildState::Configuring;
+        if (a_purpose == cue::GameBuildPurpose::IdeProject)
+        {
+            current.workspaceDirectory = a_project.root();
+        }
         return cue::Result<void>::success();
     }
     /// @brief Build の poll は Host 所有のため、Controller から呼ばれても待機しない
@@ -207,6 +211,9 @@ int main()
         return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "Fixture.debug_start"});
     };
     cue::EditorScriptController controller(*project.try_value(), files, build, ide, std::move(callbacks));
+    auto native = cue::current_native_game_build_target();
+    CHECK(native.has_value());
+    CHECK(build.start(*project.try_value(), *native.try_value(), cue::GameBuildPurpose::IdeProject).has_value());
     CHECK(controller.open_folder().has_value());
     CHECK(build.current.purpose == cue::GameBuildPurpose::IdeProject && build.starts == 1);
     CHECK(controller.status().state == cue::EditorScriptState::PreparingWorkspace);
@@ -220,10 +227,13 @@ int main()
     CHECK(controller.poll().has_value() && !controller.status().isBusy);
     CHECK(controller.status().state == cue::EditorScriptState::Succeeded);
 
-    // 同じ Workspace を再 Configure せず、明示 Source Map の解決値を渡す
+    // Source から開く場合も現在の Workspace を検証し、成功前に Bridge を起動しない
     CHECK(!controller.open_script("unknown.Type").has_value());
     CHECK(controller.open_script("sample.RotateCube").has_value());
-    CHECK(build.starts == 1 && ide.sources == 1 && ide.current.sourceLine == 1);
+    CHECK(build.starts == 2 && ide.sources == 0);
+    build.succeed(workspace);
+    CHECK(controller.poll().has_value());
+    CHECK(ide.sources == 1 && ide.current.sourceLine == 1);
     CHECK(ide.current.source.utf8() == path(fixture.root.join("Source/RotateCube.cpp")).utf8());
     ide.current.state = cue::IdeState::Succeeded;
     CHECK(controller.poll().has_value());

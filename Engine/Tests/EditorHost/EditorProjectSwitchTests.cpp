@@ -95,6 +95,7 @@ class BuildFixture final : public cue::IGameBuildService
     /// @brief 停止要求だけを記録し、新しい Project へ Build を持ち越さない
     cue::Result<void> cancel() override
     {
+        ++cancellations;
         current.state = cue::GameBuildState::Cancelled;
         return cue::Result<void>::success();
     }
@@ -128,6 +129,7 @@ class BuildFixture final : public cue::IGameBuildService
     unsigned resets = 0;
     unsigned launches = 0;
     unsigned configureRequests = 0;
+    unsigned cancellations = 0;
     bool failReset = false;
     bool failConfigure = false;
 };
@@ -238,6 +240,9 @@ int test_switching(bool a_useWorkers)
     CHECK(step_frames(host));
     CHECK(host.project() && host.project()->file().utf8() == first.utf8() && host.scene());
     CHECK(host.scene()->descriptor().name == "RotateCube");
+    CHECK(observedBuild->configureRequests == 1 && observedBuild->current.purpose == cue::GameBuildPurpose::IdeProject &&
+          observedBuild->current.workspaceDirectory.utf8() == firstRoot.utf8());
+    observedBuild->current.state = cue::GameBuildState::Succeeded;
     const auto firstScene = host.scene()->serialize();
     CHECK(firstScene.has_value());
     // Game の構成は Scene / Project の正本と独立し、Project ごとのローカル設定として保持する
@@ -255,20 +260,20 @@ int test_switching(bool a_useWorkers)
     CHECK(write(files, joined(firstRoot, "Source/ScriptSources.cueide"),
                 "formatVersion=2\nscript.game.Existing=Existing.cpp\nregistration.game.Existing=Existing\n"));
     CHECK(host.request_script_creation("CreatedScript").has_value());
-    CHECK(observedBuild->configureRequests == 1);
+    CHECK(observedBuild->configureRequests == 2);
     CHECK(observedBuild->current.purpose == cue::GameBuildPurpose::IdeProject);
     CHECK(observedBuild->current.target.configuration == cue::GameBuildConfiguration::Debug);
     CHECK(!host.request_script_creation("DuringConfigure").has_value());
     observedBuild->current.state = cue::GameBuildState::Succeeded;
     CHECK(!host.request_script_creation("CreatedScript").has_value());
     CHECK(!host.request_script_creation("../Escape").has_value());
-    CHECK(observedBuild->configureRequests == 1);
+    CHECK(observedBuild->configureRequests == 2);
     CHECK(read(files, joined(firstRoot, "Source/CreatedScript.cpp")).find("CUE_DEFINE_SCRIPT(CreatedScript") !=
           std::string::npos);
     // 構成生成を開始できない場合にも確定した Script と登録を保持する
     observedBuild->failConfigure = true;
     CHECK(host.request_script_creation("SavedScript").has_value());
-    CHECK(observedBuild->configureRequests == 2);
+    CHECK(observedBuild->configureRequests == 3);
     CHECK(read(files, joined(firstRoot, "Source/ScriptSources.cueide")).find("script.game.SavedScript=SavedScript.cpp") !=
           std::string::npos);
     CHECK(read(files, joined(firstRoot, "Source/SavedScript.cpp")).find("CUE_DEFINE_SCRIPT(SavedScript") !=
@@ -308,14 +313,18 @@ int test_switching(bool a_useWorkers)
     CHECK(step_frames(host));
     CHECK(host.project()->file().utf8() == second.utf8() && host.scene()->descriptor().name == "Project B Scene");
     CHECK(host.game_configuration() == cue::GameBuildConfiguration::Development);
+    CHECK(observedBuild->resets >= 2 && observedBuild->configureRequests == 4 &&
+          observedBuild->current.purpose == cue::GameBuildPurpose::IdeProject &&
+          observedBuild->current.workspaceDirectory.utf8() == secondRoot.utf8());
+    observedBuild->current.state = cue::GameBuildState::Succeeded;
     CHECK(host.request_game_configuration(cue::GameBuildConfiguration::Release).has_value());
-    CHECK(observedBuild->resets >= 2 && observedBuild->current.state == cue::GameBuildState::Idle);
     CHECK(observedBuild->current.log.empty() && observedBuild->current.executable.utf8().empty());
     CHECK(!host.run_game().has_value() && observedBuild->launches == 0);
 
     CHECK(host.request_open_project(first).has_value() && step_frames(host));
     CHECK(host.project()->file().utf8() == first.utf8() && host.scene()->descriptor().name == "RotateCube");
     CHECK(host.game_configuration() == cue::GameBuildConfiguration::Debug);
+    observedBuild->current.state = cue::GameBuildState::Succeeded;
     // 同じ Project の再選択も新しい入力を読み、以前の Scene 値を再利用しない
     CHECK(write(files, joined(firstRoot, "Content/Scenes/Start.cuescene"), render_scene("Reloaded A")));
     CHECK(host.request_open_project(first).has_value() && step_frames(host));
@@ -408,7 +417,8 @@ int test_git_checkout(bool a_useWorkers)
     const auto projectFile = joined(root, "Project.cueproj");
     const auto sceneFile = joined(root, "Content/Scenes/Start.cuescene");
     const auto replacement = render_scene("Branch B Scene");
-    CHECK(make_project(files, root, "Branch A", "7f533c49-d416-47ea-98c1-026822b1e6ed", cue::tests::k_sceneText));
+    CHECK(make_project(files, root, "Branch A", "7f533c49-d416-47ea-98c1-026822b1e6ed", cue::tests::k_sceneText,
+                       false, true));
     CHECK(files.create_directories(metadata).has_value());
     CHECK(write(files, joined(root, ".git"), "gitdir: ../GitMetadata\n"));
     CHECK(write(files, head, "ref: refs/heads/branch-a\n"));
@@ -418,13 +428,19 @@ int test_git_checkout(bool a_useWorkers)
     auto *observed = probe.get();
     auto config = host_config(fixture, a_useWorkers, std::move(probe));
     config.project = project.take_value();
+    auto builder = std::make_unique<BuildFixture>();
+    auto *observedBuild = builder.get();
+    config.gameBuildService = std::move(builder);
     cue::EditorHost host(std::move(config));
     CHECK(host.initialize().has_value());
+    CHECK(observedBuild->configureRequests == 1 && observedBuild->current.purpose == cue::GameBuildPurpose::IdeProject);
+    observedBuild->current.state = cue::GameBuildState::Succeeded;
     const auto original = host.scene()->serialize();
     CHECK(original.has_value() && read(files, sceneFile) != *original.try_value());
     CHECK(host.request_open_project(projectFile).has_value() && host.has_pending_project_confirmation());
+    observedBuild->current.state = cue::GameBuildState::Configuring;
     CHECK(write(files, lock, "checkout in progress"));
-    CHECK(make_project(files, root, "Branch B", "7f533c49-d416-47ea-98c1-026822b1e6ed", replacement));
+    CHECK(make_project(files, root, "Branch B", "7f533c49-d416-47ea-98c1-026822b1e6ed", replacement, false, true));
     CHECK(write(files, head, "ref: refs/heads/branch-b\n"));
     CHECK(!host.confirm_open_project(cue::ProjectOpenSaveChoice::Save).has_value());
     CHECK(read(files, sceneFile) == replacement);
@@ -434,6 +450,8 @@ int test_git_checkout(bool a_useWorkers)
     CHECK(step_frames(host));
     CHECK(host.scene() && host.scene()->descriptor().name == "Branch B Scene");
     CHECK(host.project() && host.project()->descriptor().name == "Branch B");
+    CHECK(observedBuild->cancellations == 1 && observedBuild->configureRequests == 2 &&
+          observedBuild->current.state == cue::GameBuildState::Configuring);
     CHECK(!host.has_pending_project_confirmation() && read(files, sceneFile) == replacement);
 
     // 読み込めない切替先では旧 Scene を編集可能な状態に戻さない

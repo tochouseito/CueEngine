@@ -17,6 +17,10 @@ namespace detail
 [[nodiscard]] Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_project,
                                                   const Path &a_engineRoot, const Path &a_ideTree,
                                                   const Path &a_appTree, std::string_view a_platform,
-                                                  std::string_view a_architecture);
+                                                  std::string_view a_architecture, const Path &a_toolchain = {},
+                                                  const Path &a_distributionPrefix = {});
+/// @brief Visual Studio 生成物と入力の時刻を比較し、再利用の根拠が揃わなければ再構成を選ぶ
+[[nodiscard]] bool is_game_workspace_current(IFileSystem &a_files, const Project &a_project, const Path &a_ideTree,
+                                             const Path &a_cmake, const Path &a_engineRoot);
 } // namespace detail
 } // namespace cue

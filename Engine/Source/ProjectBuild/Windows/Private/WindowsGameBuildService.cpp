@@ -246,6 +246,8 @@ class WindowsGameBuildService final : public IGameBuildService
     GameBuildStatus m_status;
     std::optional<Project> m_project;
     Path m_tree;
+    // 取消で残った生成 Stamp は、Project の再読込後も次の Configure 成功まで利用しない
+    Path m_unconfirmedIdeTree;
     // 例外・停止失敗の最終 RAII 回収でも、Build Job を閉じてから Project の排他を解放する
     detail::BuildHandle m_lock;
     detail::BuildProcess m_build;
@@ -422,40 +424,50 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         auto lock = detail::acquire_build_lock(a_project.root());
         if (!lock.has_value())
             return Result<void>::failure(*lock.try_error());
-        auto workspace =
-            detail::prepare_game_workspace(*m_files, a_project, m_tools.engineRoot, *ideTree.try_value(),
-                                           *appTree.try_value(), a_target.platform, a_target.architecture);
+        Path distributionPrefix;
+        if (m_installation)
+        {
+            auto prefix = m_tools.engineRoot.join("ThirdParty/vcpkg_installed/x64-windows");
+            if (!prefix.has_value())
+            {
+                return Result<void>::failure(*prefix.try_error());
+            }
+            distributionPrefix = prefix.take_value();
+        }
+        auto workspace = detail::prepare_game_workspace(
+            *m_files, a_project, m_tools.engineRoot, *ideTree.try_value(), *appTree.try_value(), a_target.platform,
+            a_target.architecture, m_installation ? Path{} : m_tools.toolchainFile, distributionPrefix);
         if (!workspace.has_value())
             return workspace;
         auto directory = prepare_directory(*m_files, tree);
         if (!directory.has_value())
             return directory;
-        // Configure の Root と作業 Directory をゲーム側に揃え、Engine は SDK 依存として渡す
+        GameBuildStatus status;
+        status.target = a_target;
+        status.purpose = a_purpose;
+        status.outputDirectory = output.take_value();
+        status.executable = std::move(executable);
+        if (a_purpose == GameBuildPurpose::IdeProject)
+        {
+            // 進行中の要求にも対象を明示し、Editor から同じ Project の IDE 起動を合流させる
+            status.workspaceDirectory = a_project.root();
+            if (m_unconfirmedIdeTree.utf8() != tree.utf8() &&
+                detail::is_game_workspace_current(*m_files, a_project, tree, m_tools.cmakeExecutable, m_tools.engineRoot))
+            {
+                status.state = GameBuildState::Succeeded;
+                status.log = "[Workspace reused] " + tree.utf8() + '\n';
+                m_status = std::move(status);
+                return Result<void>::success();
+            }
+        }
+        // Visual Studio が単独で再構成する場合も、同じ Preset から SDK と依存を解決する
         std::vector<std::string> arguments{"--preset",
                                            a_purpose == GameBuildPurpose::App ? "cue-app" : "cue-engine",
                                            "-S",
                                            a_project.root().utf8(),
                                            "-B",
                                            tree.utf8(),
-                                           "-DCUE_GAME_PROJECT=" + a_project.file().utf8(),
-                                           "-DCUE_ENGINE_ROOT=" + m_tools.engineRoot.utf8(),
-                                           "-DCUE_GAME_PLATFORM=" + a_target.platform,
-                                           "-DCUE_GAME_ARCHITECTURE=" + a_target.architecture,
-                                           std::string("-DCUE_GAME_BUILD_APP=") +
-                                               (a_purpose == GameBuildPurpose::App ? "ON" : "OFF"),
-                                           "-DCMAKE_TOOLCHAIN_FILE=" + m_tools.toolchainFile.utf8(),
-                                           "-DBUILD_TESTING=OFF",
-                                           "-DCUE_BUILD_PERFORMANCE_TOOLS=OFF"};
-        if (m_installation)
-        {
-            auto prefix = m_tools.engineRoot.join("ThirdParty/vcpkg_installed/x64-windows");
-            if (!prefix.has_value())
-                return Result<void>::failure(*prefix.try_error());
-            // 配布 SDK の固定依存を使い、生成元の Toolchain / Registry を探索しない
-            arguments.push_back("-DCMAKE_TOOLCHAIN_FILE=");
-            arguments.push_back("-DCMAKE_PREFIX_PATH=" + prefix.try_value()->utf8());
-            arguments.push_back("-DCUE_DISTRIBUTION_BUILD=ON");
-        }
+                                           "-DCUE_GAME_PROJECT=" + a_project.file().utf8()};
         auto process =
             detail::start_build_process(m_tools.cmakeExecutable, arguments, a_project.root(), m_tools.vcpkgRoot);
         if (!process.has_value())
@@ -463,16 +475,16 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         // 全準備の成功後に旧結果を切り替え、開始前の入力失敗では再利用可能な結果を保つ
         m_project = a_project;
         m_tree = tree;
+        if (a_purpose != GameBuildPurpose::App)
+        {
+            m_unconfirmedIdeTree = tree;
+        }
         m_lock = lock.take_value();
         m_build = process.take_value();
         m_pendingLog.clear();
         m_isCancelRequested = false;
-        m_status = {};
-        m_status.target = a_target;
-        m_status.purpose = a_purpose;
-        m_status.outputDirectory = output.take_value();
-        m_status.executable = std::move(executable);
-        m_status.state = GameBuildState::Configuring;
+        status.state = GameBuildState::Configuring;
+        m_status = std::move(status);
         append_log("[Configure] " + m_tree.utf8() + '\n');
         return Result<void>::success();
     }
@@ -647,6 +659,7 @@ Result<void> WindowsGameBuildService::poll()
             if (m_status.purpose != GameBuildPurpose::App)
             {
                 m_status.workspaceDirectory = m_project->root();
+                m_unconfirmedIdeTree = {};
                 if (m_status.purpose == GameBuildPurpose::IdeProject)
                 {
                     m_status.state = GameBuildState::Succeeded;

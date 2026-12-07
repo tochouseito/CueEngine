@@ -49,6 +49,8 @@ class EditorScriptController final
     [[nodiscard]] Result<void> cancel();
     /// @brief Host が Build / Play を poll した後、IDE と状態遷移を非待機で進める
     [[nodiscard]] Result<void> poll();
+    /// @brief Owner Thread で現在の IDE 構成要求がこの Project のものか確認する
+    [[nodiscard]] bool can_join_workspace() const noexcept;
     /// @brief Owner Thread が次の操作まで有効な表示値を借用する
     [[nodiscard]] const EditorScriptStatus &status() const noexcept;
     /// @brief 現在の状態文を指定言語で返す。次の操作まで借用できる
@@ -63,7 +65,7 @@ class EditorScriptController final
         DebugPlay
     };
     /// @brief 所有・再入・既存の Build / IDE と Play の前提を確認する
-    [[nodiscard]] Result<void> check_start(bool a_allowPlay) const;
+    [[nodiscard]] Result<void> check_start(Request a_request) const;
     /// @brief 未完要求を部分公開せず、Native 対象の Build を開始する
     [[nodiscard]] Result<void> start(Request a_request);
     /// @brief 回復可能な要求失敗を状態へ保持し、関連する待機を取り消す

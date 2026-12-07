@@ -290,6 +290,8 @@ class EditorHost final
     [[nodiscard]] Result<void> observe_git_head();
     /// @brief 古い編集を破棄し、所有 Process の停止後に切替先の Project を公開する
     void poll_git_reload();
+    /// @brief 現在のゲーム Project の IDE 構成を非待機で準備する。呼出しは Owner Thread に限定する
+    [[nodiscard]] Result<void> prepare_script_workspace();
     /// @brief 保存確認の有無を切り替え、同じ Project 読込経路を利用する
     [[nodiscard]] Result<void> prepare_project_change(const Path &a_projectFile, bool a_isGitReload);
     /// @brief World と独立した Build / Play / IDE の稼働だけを Owner Thread で確認する

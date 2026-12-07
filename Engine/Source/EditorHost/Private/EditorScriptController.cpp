@@ -29,14 +29,23 @@ EditorScriptController::EditorScriptController(const Project &a_project, IFileSy
 {
 }
 
-Result<void> EditorScriptController::check_start(bool a_allowPlay) const
+bool EditorScriptController::can_join_workspace() const noexcept
+{
+    const auto &build = m_build.status();
+    return build.state == GameBuildState::Configuring && build.purpose == GameBuildPurpose::IdeProject &&
+           build.workspaceDirectory.utf8() == m_project.root().utf8();
+}
+
+Result<void> EditorScriptController::check_start(Request a_request) const
 {
     if (std::this_thread::get_id() != m_owner)
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorScript.owner"});
     const auto &build = m_build.status();
-    if (m_status.isBusy || m_ide.status().state == IdeState::Running || build.state == GameBuildState::Configuring ||
+    const bool isIdeRequest = a_request == Request::OpenFolder || a_request == Request::OpenSource;
+    if (m_status.isBusy || m_ide.status().state == IdeState::Running ||
+        (build.state == GameBuildState::Configuring && !(isIdeRequest && can_join_workspace())) ||
         build.state == GameBuildState::Building || build.isApplicationRunning ||
-        (!a_allowPlay && play_is_busy(m_callbacks.play ? m_callbacks.play() : nullptr)))
+        (!isIdeRequest && play_is_busy(m_callbacks.play ? m_callbacks.play() : nullptr)))
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorScript.busy"});
     if (!m_project.descriptor().gameTarget)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorScript.no_game_target"});
@@ -54,7 +63,7 @@ void EditorScriptController::transition(EditorScriptState a_state, const char *a
 
 Result<void> EditorScriptController::start(Request a_request)
 {
-    auto access = check_start(a_request == Request::OpenSource || a_request == Request::OpenFolder);
+    auto access = check_start(a_request);
     if (!access.has_value())
         return access;
     auto target = current_native_game_build_target();
@@ -65,30 +74,18 @@ Result<void> EditorScriptController::start(Request a_request)
     auto valid = validate_game_build_target(*target.try_value());
     if (!valid.has_value())
         return valid;
-    // Source を開く操作は、既に確認した Workspace を再利用し、毎回 Configure しない
-    if (a_request == Request::OpenSource && !m_workspace.is_empty())
-    {
-        auto info = m_files.stat(m_workspace);
-        if (info.has_value() && *info.try_value() && (**info.try_value()).type == FileType::Directory &&
-            m_workspace.utf8() == m_project.root().utf8())
-        {
-            auto opened = m_ide.open_source(m_workspace, m_source, 1);
-            if (!opened.has_value())
-                return opened;
-            m_request = a_request;
-            m_status.error.reset();
-            transition(EditorScriptState::OpeningIde, "Opening script source", "スクリプトのソースを開いています",
-                       true);
-            return Result<void>::success();
-        }
-        m_workspace = {};
-    }
     const auto purpose = a_request == Request::OpenSource || a_request == Request::OpenFolder
                              ? GameBuildPurpose::IdeProject
                              : GameBuildPurpose::ScriptModule;
-    auto started = m_build.start(m_project, *target.try_value(), purpose);
-    if (!started.has_value())
-        return started;
+    if (purpose != GameBuildPurpose::IdeProject || !can_join_workspace())
+    {
+        // 再利用の可否は Build Service が CMake の実際の生成物から判定する
+        auto started = m_build.start(m_project, *target.try_value(), purpose);
+        if (!started.has_value())
+        {
+            return started;
+        }
+    }
     m_ownsBuild = true;
     m_request = a_request;
     m_status.error.reset();
@@ -109,7 +106,7 @@ Result<void> EditorScriptController::open_folder()
 
 Result<void> EditorScriptController::open_script(std::string_view a_typeId)
 {
-    auto access = check_start(true);
+    auto access = check_start(Request::OpenSource);
     if (!access.has_value())
         return access;
     auto source = resolve_script_source(m_files, m_project, a_typeId);
@@ -126,7 +123,7 @@ Result<void> EditorScriptController::build_scripts()
 
 Result<void> EditorScriptController::debug_play(const Scene &a_scene)
 {
-    auto access = check_start(false);
+    auto access = check_start(Request::DebugPlay);
     if (!access.has_value())
         return access;
     // UI / Document の借用を Build 中へ持ち越さない

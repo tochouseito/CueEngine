@@ -1,9 +1,11 @@
 #include "GameWorkspace.h"
 
+#include <chrono>
 #include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include <Foundation/Windows/UtfConversion.h>
 #include <Project/Project.h>
@@ -88,6 +90,30 @@ int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_eng
     CHECK(originalUser.find("\"CUE_GAME_BUILD_APP\": true") != std::string::npos);
     CHECK(originalUser.find("\"CUE_GAME_BUILD_APP\": false") != std::string::npos);
     CHECK(originalUser.find("\"cue-app\"") != std::string::npos);
+
+    // VS の同じ生成先を開くとき、子 Directory の依存変更も再構成を要求する
+    const auto cmake = path(root.join("cmake.exe"));
+    const auto rootStamp = path(ide.join("CMakeFiles/generate.stamp"));
+    const auto sourceStamp = path(root.join("Intermediate/Build/test/CMakeFiles/generate.stamp"));
+    const auto sourceCmake = path(root.join("Source/CMakeLists.txt"));
+    const auto current = [&]() { return cue::detail::is_game_workspace_current(files, project, ide, cmake, a_engineRoot); };
+    CHECK(!current());
+    CHECK(write(files, cmake, "Fixture CMake"));
+    CHECK(write(files, path(ide.join("CMakeCache.txt")),
+                "CMAKE_HOME_DIRECTORY:INTERNAL=" + root.utf8() + "\nCMAKE_COMMAND:INTERNAL=" + cmake.utf8() +
+                    "\nCUE_ENGINE_ROOT:STRING=" + a_engineRoot.utf8() + "\nCUE_GAME_PROJECT:FILEPATH=" + projectFile.utf8()));
+    const auto target = path(ide.join("Cue.GameProjectBuild.vcxproj"));
+    CHECK(write(files, target, "Fixture target"));
+    CHECK(write(files, path(ide.join("CMakeFiles/generate.stamp.list")),
+                rootStamp.utf8() + "\n" + sourceStamp.utf8() + "\n"));
+    CHECK(write(files, path(rootStamp.parent().join("generate.stamp.depend")), entry.utf8() + "\n"));
+    CHECK(write(files, path(sourceStamp.parent().join("generate.stamp.depend")), sourceCmake.utf8() + "\n"));
+    CHECK(write(files, rootStamp, "Generated") && write(files, sourceStamp, "Generated"));
+    CHECK(current());
+    CHECK(files.remove(target).has_value() && !current());
+    CHECK(write(files, target, "Fixture target") && current());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(write(files, sourceCmake, "# Changed source list\n") && !current());
     CHECK(originalUser.find("cue-player") == std::string::npos);
     CHECK(prepare(files, a_engineRoot).has_value() && read(files, user) == originalUser);
 

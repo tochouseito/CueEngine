@@ -543,6 +543,14 @@ Result<void> EditorHost::initialize()
         if (!prepared.has_value())
             m_editing->error = prepared.try_error()->operation;
     }
+    if (windows.has_value() && m_editing)
+    {
+        auto workspace = prepare_script_workspace();
+        if (!workspace.has_value())
+        {
+            m_editing->error = workspace.try_error()->operation;
+        }
+    }
     return windows;
 }
 
@@ -870,6 +878,12 @@ Result<void> EditorHost::apply_project_change()
             prepared = editing.play->describe();
         if (!prepared.has_value())
             editing.error = prepared.try_error()->operation;
+    }
+    // 切替先が公開され、旧 Project の Process と排他が回収された後でだけ開始する
+    auto workspace = prepare_script_workspace();
+    if (!workspace.has_value())
+    {
+        editing.error = workspace.try_error()->operation;
     }
     return Result<void>::success();
 }
@@ -1426,9 +1440,11 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                     m_gameBuildService && (m_gameBuildService->status().state == GameBuildState::Configuring ||
                                            m_gameBuildService->status().state == GameBuildState::Building);
                 context.script.isBusy = isBusy;
-                context.script.canOpenIde = !isBusy && !isBuilding && !context.build.isApplicationRunning;
+                context.script.canOpenIde = !isBusy && !context.build.isApplicationRunning &&
+                                            (!isBuilding || m_editing->scripts->can_join_workspace());
                 context.script.canEditSource = context.script.canOpenIde;
-                context.script.canBuild = context.script.canOpenIde && !context.isPlaying && !context.isPlayBusy;
+                context.script.canBuild = context.script.canOpenIde && !isBuilding && !context.isPlaying &&
+                                          !context.isPlayBusy;
                 context.script.canDebugPlay = context.script.canBuild;
                 context.script.canCancel = isBusy;
                 context.build.canBuild = context.build.canBuild && !isBusy;
@@ -2119,19 +2135,29 @@ Result<void> EditorHost::request_script_creation(std::string_view a_name)
                                        "スクリプトを保存しました。CMake の構成は利用できません。");
         return Result<void>::success();
     }
-    auto target = current_native_game_build_target();
-    if (target.has_value())
-        target.try_value()->configuration = m_editing->gameConfiguration;
     // Script 用 Workspace を再生成し、Inspector へ型を反映する DLL Build は既存操作へ委ねる
-    auto configured = target.has_value()
-                          ? m_gameBuildService->start(*m_project, *target.try_value(), GameBuildPurpose::IdeProject)
-                          : Result<void>::failure(*target.try_error());
+    auto configured = prepare_script_workspace();
     if (!configured.has_value())
         m_editing->error =
             std::string(editor_text(m_editing->language, "Script saved. CMake configuration could not start: ",
                                     "スクリプトを保存しました。CMake の構成を開始できませんでした: ")) +
             configured.try_error()->operation;
     return Result<void>::success();
+}
+
+Result<void> EditorHost::prepare_script_workspace()
+{
+    if (!m_gameBuildService || !m_project || !m_project->descriptor().gameTarget)
+    {
+        return Result<void>::success();
+    }
+    auto target = current_native_game_build_target();
+    if (!target.has_value())
+    {
+        return Result<void>::failure(*target.try_error());
+    }
+    target.try_value()->configuration = m_editing->gameConfiguration;
+    return m_gameBuildService->start(*m_project, *target.try_value(), GameBuildPurpose::IdeProject);
 }
 
 Result<void> EditorHost::request_game_configuration(GameBuildConfiguration a_configuration)
