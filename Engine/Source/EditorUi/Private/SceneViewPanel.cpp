@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
@@ -469,13 +470,20 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     return winding > 0.0f ? std::array{*left, *apex, *right} : std::array{*right, *apex, *left};
 }
 
-/// @brief Camera の原点と上方向を重ね、マーカーまたは視錐台の線から Camera を選べるようにする
+/// @brief Camera の原点にアイコンを重ね、アイコンや視錐台から Camera を選べるようにする
 [[nodiscard]] std::string_view draw_scene_markers(const EditorUiContext &a_context, ImDrawList &a_drawList,
                                                  ImVec2 a_min, ImVec2 a_max, bool a_allowPick)
 {
     const auto &camera = *a_context.sceneViewDebugCamera;
     const auto viewProjection = camera.view * camera.projection;
     const auto mouse = ImGui::GetIO().MousePos;
+    // Hierarchy と同じ Glyph を使い、Camera までの距離にかかわらず画面上の大きさを揃える
+    constexpr auto k_icon = editor_icon::k_camera;
+    const auto *iconEnd = k_icon.data() + k_icon.size();
+    auto *font = ImGui::GetFont();
+    const float iconSize = ImGui::GetFontSize() * 1.35f;
+    const auto iconExtent = font->CalcTextSizeA(iconSize, FLT_MAX, 0.0f, k_icon.data(), iconEnd);
+    const float badgeRadius = (std::max)(iconExtent.x, iconExtent.y) * 0.5f + 3.0f;
     std::string_view originHit;
     std::string_view upMarkerHit;
     std::string_view edgeHit;
@@ -487,11 +495,12 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
         const auto color = isSelected ? IM_COL32(255, 158, 43, 255) : IM_COL32(115, 201, 255, 255);
         if (const auto point = project_overlay(marker.position, viewProjection, a_min, a_max))
         {
-            a_drawList.AddCircleFilled(*point, 4.5f, IM_COL32(15, 20, 28, 230));
-            a_drawList.AddCircleFilled(*point, 3.0f, color);
+            const ImVec2 iconPosition{point->x - iconExtent.x * 0.5f, point->y - iconExtent.y * 0.5f};
+            a_drawList.AddCircleFilled(*point, badgeRadius, IM_COL32(15, 20, 28, 230));
+            a_drawList.AddText(font, iconSize, iconPosition, color, k_icon.data(), iconEnd);
             const float dx = mouse.x - point->x;
             const float dy = mouse.y - point->y;
-            if (a_allowPick && dx * dx + dy * dy <= 6.0f * 6.0f)
+            if (a_allowPick && dx * dx + dy * dy <= badgeRadius * badgeRadius)
             {
                 originHit = marker.objectId;
             }

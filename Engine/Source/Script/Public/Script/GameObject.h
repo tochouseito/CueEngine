@@ -19,6 +19,7 @@
 #include <Script/Components.h>
 #include <Script/InputActionMap.h>
 #include <Script/ScriptApi.h>
+#include <ScriptData/ScriptData.h>
 
 namespace cue
 {
@@ -26,14 +27,14 @@ class Behaviour;
 class GameObjectRef;
 class ScriptModule;
 class ScriptTransform;
-
-/// @brief Script が製品 Pack から要求できる CPU Asset の型を指定する
-enum class ScriptAssetKind : std::uint32_t
+namespace detail
 {
-    Texture = CUE_SCRIPT_ASSET_TEXTURE,
-    Material = CUE_SCRIPT_ASSET_MATERIAL,
-    Model = CUE_SCRIPT_ASSET_MODEL,
-};
+class ScriptTableAccess;
+}
+
+static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Texture) == CUE_SCRIPT_ASSET_TEXTURE);
+static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Material) == CUE_SCRIPT_ASSET_MATERIAL);
+static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Model) == CUE_SCRIPT_ASSET_MODEL);
 
 /// @brief CPU Asset の読込状態。Ready の値は GPU へ転送済みとは限らない
 enum class ScriptAssetStatus : std::uint32_t
@@ -189,6 +190,7 @@ class GameObject final
     friend class GameObjectRef;
     friend class ScriptModule;
     friend class ScriptTransform;
+    friend class detail::ScriptTableAccess;
     static constexpr std::size_t k_maxCallDepth = 32;
 
     /// @brief World の時間と更新番号を同期呼出に引き継ぐ。開始・停止はゼロ
@@ -224,6 +226,7 @@ class GameObject final
         const UpdateContext update;
 
       private:
+        friend class GameObjectRef;
         Behaviour &m_script;
         CallbackScope *m_previousScript;
         CallbackScope *m_previousModule;

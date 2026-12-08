@@ -8,11 +8,14 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/AssetId.h>
+#include <Assets/DataTable.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/PrefabData.h>
 #include <Assets/TextureData.h>
@@ -77,6 +80,7 @@ struct AsyncResourceLoaders final
     std::function<Result<ModelData>(const AssetId &, std::stop_token)> readModel;
     std::function<Result<MemoryBuffer>(const AssetId &, std::stop_token)> readScene;
     std::function<Result<PrefabResource>(const AssetId &, std::stop_token)> readPrefab;
+    std::function<Result<std::vector<std::pair<std::string, DataTable>>>(std::stop_token)> readTables;
 };
 
 /// @brief 一利用者から見た読込の進行状態
@@ -215,6 +219,12 @@ class ResourceManager final
     /// @brief Prefab の本文と依存索引を共有する。World の生成は呼出側で行う
     [[nodiscard]] Result<std::shared_ptr<const PrefabResource>> load_prefab(const AssetId &a_id,
                                                                            std::stop_token a_stop = {});
+
+    /// @brief Script 開始前に全 Table を読み込み、検証後に読み取り専用の集合として公開する
+    /// 呼出側は初回公開を他の Table 操作と直列化する。失敗時は公開せず再試行できる
+    [[nodiscard]] Result<void> preload_tables(std::stop_token a_stop = {});
+    /// @brief 起動時に確定した Table を ID で借用する。借用先は Manager の破棄まで保持する
+    [[nodiscard]] const DataTable *find_table(std::string_view a_assetId) const noexcept;
 
     /// @brief Scene・Prefab・Model・Material・Texture の読込を待たずに要求し、一利用者分の参照を返す
     /// 複数 Thread から要求できる。失敗・全利用者の取消後は次の要求で再試行する

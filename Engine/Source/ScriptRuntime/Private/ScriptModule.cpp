@@ -125,6 +125,10 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
                 ScriptPropertyDescriptor descriptor{propertyId.take_value(), propertyName.take_value(),
                     static_cast<ScriptPropertyKind>(property.defaultValue.kind), property.defaultValue.number,
                     property.defaultValue.boolean != 0, access};
+                if (version > CUE_SCRIPT_ABI_VERSION_12)
+                {
+                    descriptor.assetKind = static_cast<ScriptAssetKind>(property.assetKind);
+                }
                 if (supportsExtendedProperties)
                 {
                     if (property.data.text.size > k_maxScriptPropertyTextBytes ||

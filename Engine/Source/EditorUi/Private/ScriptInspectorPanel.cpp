@@ -8,22 +8,6 @@ namespace cue
 {
 namespace
 {
-/// @brief 借用中の Script / Property の ID を ImGui の Scope に対応させる
-class ScriptIdScope final
-{
-  public:
-    /// @brief 正本の安定した識別子から Widget ID を作る
-    explicit ScriptIdScope(const char *a_id)
-    {
-        ImGui::PushID(a_id);
-    }
-    /// @brief 例外でも ID の Stack を解放する
-    ~ScriptIdScope()
-    {
-        ImGui::PopID();
-    }
-};
-
 /// @brief 操作要求の所有文字列の確保失敗でも Combo の Popup を閉じる
 class ScriptComboScope final
 {
@@ -59,83 +43,34 @@ void draw_property_migration(ScriptPropertyCompatibility a_compatibility, const 
     }
 }
 
-/// @brief Enum と永続参照は表示名を選択し、保存値には ID だけを記録する
-bool draw_property_choices(ScriptPropertyValue &a_value, const ScriptPropertyDescriptor *a_metadata,
-                           std::span<const SceneObjectDescriptor> a_objects, const EditorUiContext &a_context)
+/// @brief Enum の表示名と保存 ID の対応を使い、宣言された選択肢だけを編集する
+bool draw_enum_choices(ScriptPropertyValue &a_value, const ScriptPropertyDescriptor *a_metadata)
 {
-    const bool isEnum = a_value.kind == ScriptPropertyKind::Enum;
-    const char *none = a_context.text("None", "なし");
-    const char *name = a_value.text.empty() ? none : a_value.text.c_str();
-    if (isEnum && a_metadata)
-    {
-        const auto found = std::ranges::find(a_metadata->options, a_value.text, &ScriptPropertyOption::id);
-        if (found != a_metadata->options.end())
-        {
-            name = found->displayName.c_str();
-        }
-    }
-    else if (a_value.kind == ScriptPropertyKind::Object)
-    {
-        const auto found = std::ranges::find(a_objects, a_value.text, &SceneObjectDescriptor::objectId);
-        if (found != a_objects.end())
-        {
-            name = found->name.c_str();
-        }
-    }
-    else
-    {
-        const auto found = std::ranges::find_if(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_ref)
-        {
-            return a_ref.kind == a_value.kind && a_ref.id == a_value.text;
-        });
-        if (found != a_context.scriptReferences.end())
-        {
-            name = found->name.c_str();
-        }
-    }
-    if (!ImGui::BeginCombo("##Value", name))
+    const auto options = a_metadata ? std::span<const ScriptPropertyOption>(a_metadata->options)
+                                    : std::span<const ScriptPropertyOption>{};
+    const auto found = std::ranges::find(options, a_value.text, &ScriptPropertyOption::id);
+    const auto *label = found == options.end() ? a_value.text.c_str() : found->displayName.c_str();
+    if (!ImGui::BeginCombo("##Value", label))
     {
         return false;
     }
     ScriptComboScope combo;
-    if (!isEnum && ImGui::Selectable(none, a_value.text.empty()))
+    return std::ranges::any_of(options, [&](const ScriptPropertyOption &a_option)
     {
-        a_value.text.clear();
-        return true;
-    }
-    const auto select = [&](const std::string &a_id, const std::string &a_name)
-    {
-        ScriptIdScope id(a_id.c_str());
-        if (ImGui::Selectable(a_name.c_str(), a_value.text == a_id))
+        EditorIdScope id(a_option.id.c_str());
+        if (ImGui::Selectable(a_option.displayName.c_str(), a_value.text == a_option.id) && a_value.text != a_option.id)
         {
-            a_value.text = a_id;
+            a_value.text = a_option.id;
             return true;
         }
         return false;
-    };
-    if (isEnum && a_metadata)
-    {
-        return std::ranges::any_of(a_metadata->options, [&](const ScriptPropertyOption &a_option)
-        {
-            return select(a_option.id, a_option.displayName);
-        });
-    }
-    if (a_value.kind == ScriptPropertyKind::Object)
-    {
-        return std::ranges::any_of(a_objects, [&](const SceneObjectDescriptor &a_object)
-        {
-            return select(a_object.objectId, a_object.name);
-        });
-    }
-    return std::ranges::any_of(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_reference)
-    {
-        return a_reference.kind == a_value.kind && select(a_reference.id, a_reference.name);
     });
 }
 
 /// @brief 保存形式に合わせ、入力が確定した項目だけを編集候補として返す
 bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescriptor *a_metadata,
-                         std::span<const SceneObjectDescriptor> a_objects, const EditorUiContext &a_context)
+                         std::span<const SceneObjectDescriptor> a_objects, const EditorUiContext &a_context,
+                         EditorUiState &a_state, bool a_canEdit)
 {
     ImGui::SetNextItemWidth(-1);
     constexpr auto k_confirm = ImGuiInputTextFlags_EnterReturnsTrue;
@@ -162,22 +97,134 @@ bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescr
         return ImGui::InputScalarN("##Value", ImGuiDataType_Float, a_value.vector.data(),
                                   static_cast<int>(script_vector_size(a_value.kind)), nullptr, nullptr, "%.3f", k_confirm);
     case ScriptPropertyKind::Enum:
+        return draw_enum_choices(a_value, a_metadata);
     case ScriptPropertyKind::Scene:
     case ScriptPropertyKind::Prefab:
     case ScriptPropertyKind::Asset:
     case ScriptPropertyKind::Object:
-        return draw_property_choices(a_value, a_metadata, a_objects, a_context);
+        return draw_inspector_reference("##Value", a_context.text("None", "なし"), a_value,
+            a_metadata ? a_metadata->assetKind : ScriptAssetKind::Any, a_objects, a_context, a_state, a_canEdit);
     }
     return false;
 }
 } // namespace
+
+bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
+                             ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
+                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit)
+{
+    const auto matches = [&](const EditorScriptReferenceChoice &a_choice)
+    {
+        return a_choice.kind == a_value.kind && (a_kind == ScriptAssetKind::Any || a_kind == a_choice.assetKind);
+    };
+    const bool isObject = a_value.kind == ScriptPropertyKind::Object;
+    const char *label = a_value.text.empty() ? a_empty : a_value.text.c_str();
+    if (isObject)
+    {
+        const auto found = std::ranges::find(a_objects, a_value.text, &SceneObjectDescriptor::objectId);
+        if (found != a_objects.end())
+        {
+            label = found->name.c_str();
+        }
+    }
+    else
+    {
+        const auto found = std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
+        {
+            return matches(a_choice) && a_choice.id == a_value.text;
+        });
+        if (found != a_context.scriptReferences.end())
+        {
+            label = found->name.c_str();
+        }
+    }
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo(a_widget, label))
+    {
+        ScriptComboScope combo;
+        if (ImGui::IsWindowAppearing())
+        {
+            a_state.referenceSearch.fill(0);
+        }
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##ReferenceSearch", a_context.text("Search by name", "名前で検索"),
+                                a_state.referenceSearch.data(), a_state.referenceSearch.size());
+        if (ImGui::Selectable(a_empty, a_value.text.empty()) && !a_value.text.empty())
+        {
+            a_value.text.clear();
+            return true;
+        }
+        const std::string_view query(a_state.referenceSearch.data());
+        const auto select = [&](const std::string &a_id, const std::string &a_name)
+        {
+            if (!matches_editor_name(a_name, query))
+            {
+                return false;
+            }
+            EditorIdScope id(a_id.c_str());
+            if (ImGui::Selectable(a_name.c_str(), a_value.text == a_id) && a_value.text != a_id)
+            {
+                a_value.text = a_id;
+                return true;
+            }
+            return false;
+        };
+        if (isObject)
+        {
+            return std::ranges::any_of(a_objects, [&](const SceneObjectDescriptor &a_object)
+            { return select(a_object.objectId, a_object.name); });
+        }
+        return std::ranges::any_of(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_choice)
+        { return matches(a_choice) && select(a_choice.id, a_choice.name); });
+    }
+
+    // Drop の前に現 Scene / Catalog の候補を引き直し、型違いには受入表示も出さない
+    const auto *drag = ImGui::GetDragDropPayload();
+    if (!a_canEdit || (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) || !drag || drag->DataSize <= 0 ||
+        !drag->IsDataType(isObject ? k_hierarchyDragType : k_assetReferenceDragType))
+    {
+        return false;
+    }
+    const std::string_view payload(static_cast<const char *>(drag->Data), static_cast<std::size_t>(drag->DataSize));
+    const std::string *id = nullptr;
+    if (isObject)
+    {
+        const auto found = std::ranges::find(a_objects, payload, &SceneObjectDescriptor::objectId);
+        if (found != a_objects.end())
+        {
+            id = &found->objectId;
+        }
+    }
+    else
+    {
+        const auto found = std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
+        { return matches(a_choice) && a_choice.path.utf8() == payload; });
+        if (found != a_context.scriptReferences.end())
+        {
+            id = &found->id;
+        }
+    }
+    if (id && ImGui::BeginDragDropTarget())
+    {
+        const auto *accepted = ImGui::AcceptDragDropPayload(isObject ? k_hierarchyDragType : k_assetReferenceDragType);
+        // Delivery 後に ImGui が Payload を破棄するため、End の前に結果だけを取り出す
+        const bool delivered = accepted && accepted->IsDelivery();
+        ImGui::EndDragDropTarget();
+        if (delivered && a_value.text != *id)
+        {
+            a_value.text = *id;
+            return true;
+        }
+    }
+    return false;
+}
 
 void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              std::vector<EditorAction> &a_actions)
 {
     for (const auto &type : a_context.scriptTypes)
     {
-        ScriptIdScope typeId(type.typeId.c_str());
+        EditorIdScope typeId(type.typeId.c_str());
         if (ImGui::Selectable(type.displayName.c_str()))
         {
             EditorAction action;
@@ -189,13 +236,45 @@ void draw_script_type_choices(const SceneObjectDescriptor &a_object, const Edito
     }
 }
 
+EditorValueOperation draw_inspector_value_menu(const EditorUiContext &a_context, bool a_canEdit, bool a_canPaste)
+{
+    {
+        EditorDisabledScope disabled(!a_canEdit);
+        if (ImGui::SmallButton("...##ComponentValues"))
+        {
+            ImGui::OpenPopup("##ComponentValuesMenu");
+        }
+    }
+    if (!ImGui::BeginPopup("##ComponentValuesMenu"))
+    {
+        return EditorValueOperation::None;
+    }
+    EditorPopupScope popup;
+    if (ImGui::MenuItem(a_context.text("Reset Values", "値をリセット###Reset Values"), nullptr, false, a_canEdit))
+    {
+        return EditorValueOperation::Reset;
+    }
+    if (ImGui::MenuItem(a_context.text("Copy Values", "値をコピー###Copy Values"), nullptr, false, a_canEdit))
+    {
+        return EditorValueOperation::Copy;
+    }
+    if (ImGui::MenuItem(a_context.text("Paste Values", "値を貼り付け###Paste Values"), nullptr, false,
+                        a_canEdit && a_canPaste))
+    {
+        return EditorValueOperation::Paste;
+    }
+    return EditorValueOperation::None;
+}
+
 void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<const SceneObjectDescriptor> a_objects,
-                           const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
+                           const EditorUiContext &a_context, EditorUiState &a_state,
+                           std::vector<EditorAction> &a_actions, bool a_canEditValues)
 {
     // 子の終了・再起動で未確定の入力 Buffer を編集正本や別 Session へ持ち越さない
-    ScriptIdScope modeId(a_context.isPlaying ? "PlayScripts" : "AuthoringScripts");
+    EditorIdScope objectId(a_object.objectId.c_str());
+    EditorIdScope modeId(a_context.isPlaying ? "PlayScripts" : "AuthoringScripts");
     const auto sessionId = std::to_string(a_context.isPlaying ? a_context.playSessionId : 0);
-    ScriptIdScope sessionScope(sessionId.c_str());
+    EditorIdScope sessionScope(sessionId.c_str());
     const SceneObjectDescriptor *object = &a_object;
     if (a_context.isPlaying && a_context.playScene)
     {
@@ -213,17 +292,19 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
     for (std::size_t scriptIndex = 0; scriptIndex < object->scripts.size(); ++scriptIndex)
     {
         const auto &script = object->scripts[scriptIndex];
-        ScriptIdScope scriptId(script.instanceId.c_str());
+        EditorIdScope scriptId(script.instanceId.c_str());
         const auto found = std::find_if(a_context.scriptTypes.begin(), a_context.scriptTypes.end(),
                                         [&](const auto &a_type) { return a_type.typeId == script.typeId; });
         const auto *type = found == a_context.scriptTypes.end() ? nullptr : &*found;
+        const bool isCompatible = type && validate_script_binding(script, *type).has_value();
         const char *name = type ? type->displayName.c_str() : script.typeId.c_str();
         const char *remove = a_context.text("Remove", "削除###Remove");
         const char *moveUp = a_context.text("Up###MoveScriptUp", "上へ###MoveScriptUp");
         const char *moveDown = a_context.text("Down###MoveScriptDown", "下へ###MoveScriptDown");
         const auto &style = ImGui::GetStyle();
         const float buttonPadding = 2 * style.FramePadding.x + style.ItemSpacing.x;
-        float actionsWidth = ImGui::CalcTextSize(remove, nullptr, true).x + buttonPadding;
+        float actionsWidth = ImGui::CalcTextSize(remove, nullptr, true).x + ImGui::CalcTextSize("...").x +
+                             2 * buttonPadding;
         if (hasMultipleScripts)
         {
             actionsWidth += ImGui::CalcTextSize(moveUp, nullptr, true).x +
@@ -239,6 +320,41 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
             ImGui::SameLine();
         }
         {
+            const auto *copied = a_state.componentClipboard
+                ? std::get_if<EditorScriptValues>(&*a_state.componentClipboard) : nullptr;
+            const bool canEditValues = a_canEditValues && isCompatible;
+            const bool canPaste = copied && copied->typeId == script.typeId && !copied->properties.empty();
+            const auto operation = draw_inspector_value_menu(a_context, canEditValues, canPaste);
+            if (operation == EditorValueOperation::Copy)
+            {
+                EditorScriptValues values{script.typeId, {}};
+                for (const auto &metadata : type->properties)
+                {
+                    if (metadata.can_edit())
+                    {
+                        const auto property = std::ranges::find(script.properties, metadata.propertyId,
+                                                                &ScriptPropertyValue::propertyId);
+                        values.properties.push_back(property == script.properties.end() ? metadata.default_value()
+                                                                                       : *property);
+                    }
+                }
+                a_state.componentClipboard = std::move(values);
+            }
+            else if (operation == EditorValueOperation::Reset || operation == EditorValueOperation::Paste)
+            {
+                EditorAction action;
+                action.kind = operation == EditorValueOperation::Reset ? EditorActionKind::ResetScriptValues
+                                                                       : EditorActionKind::PasteScriptValues;
+                action.objectId = object->objectId;
+                action.scriptInstanceId = script.instanceId;
+                action.scriptTypeId = script.typeId;
+                if (operation == EditorValueOperation::Paste)
+                {
+                    action.scriptValues = copied->properties;
+                }
+                a_actions.push_back(std::move(action));
+            }
+            ImGui::SameLine();
             EditorDisabledScope disabled(a_context.isPlaying || a_context.isPlayBusy);
             if (ImGui::SmallButton(remove))
             {
@@ -294,7 +410,6 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
                 a_actions.push_back(std::move(action));
             }
         }
-        const bool isCompatible = type && validate_script_binding(script, *type).has_value();
         if (!type)
         {
             ImGui::TextWrapped("%s", a_context.text("Script type unavailable. Saved settings are preserved.",
@@ -328,14 +443,15 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
         {
             const auto &property = properties[index];
             const auto *metadata = type ? type->find_property(property.propertyId) : nullptr;
-            ScriptIdScope propertyId(property.propertyId.c_str());
+            EditorIdScope propertyId(property.propertyId.c_str());
             draw_inspector_field_label(metadata ? metadata->displayName : property.propertyId);
             auto value = property;
             bool changed = false;
             {
-                EditorDisabledScope disabled(!isCompatible || !metadata || !metadata->can_edit() ||
-                                             a_context.isPlayBusy);
-                changed = draw_property_value(value, metadata, a_objects, a_context);
+                const bool canEdit = isCompatible && metadata && metadata->can_edit() && !a_context.isPlayBusy &&
+                                     (a_context.isPlaying || a_canEditValues);
+                EditorDisabledScope disabled(!canEdit);
+                changed = draw_property_value(value, metadata, a_objects, a_context, a_state, canEdit);
             }
             // 新しい Schema の未知 ID は追加された項目の可能性があるため、削除とは判定しない
             if (type && script.schemaVersion <= type->schemaVersion && index < script.properties.size())

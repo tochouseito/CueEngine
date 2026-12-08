@@ -131,6 +131,10 @@ Result<EditorAssetFolder> scan_folder(IFileSystem &a_files, const Path &a_path,
                 kind = EditorAssetKind::ModelSource;
             else if (a_isContent && has_asset_extension(extension, ".cuemodel"))
                 kind = EditorAssetKind::Model;
+            else if (a_isContent && has_asset_extension(extension, ".csv"))
+                kind = EditorAssetKind::TableSource;
+            else if (a_isContent && has_asset_extension(extension, ".cuetable"))
+                kind = EditorAssetKind::DataTable;
             folder.assets.push_back({path, path.filename(), kind});
         }
     }
@@ -431,7 +435,7 @@ void collect_scene_choices(IFileSystem &a_files, const EditorAssetFolder &a_fold
         if (!id.empty())
         {
             a_choices.push_back({isScene ? ScriptPropertyKind::Scene : ScriptPropertyKind::Prefab,
-                                 std::move(id), asset.name});
+                                 std::move(id), asset.name, ScriptAssetKind::Any, asset.path});
         }
     }
 }
@@ -442,16 +446,22 @@ std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
 {
     std::vector<EditorScriptReferenceChoice> choices;
     collect_scene_choices(a_files, a_content, choices);
-    const auto append = [&](const auto &a_assets)
+    const auto append = [&](const auto &a_assets, ScriptAssetKind a_kind)
     {
         for (const auto &asset : a_assets)
         {
-            choices.push_back({ScriptPropertyKind::Asset, asset.assetId, asset.source.filename()});
+            choices.push_back({ScriptPropertyKind::Asset, asset.assetId, asset.source.filename(), a_kind, asset.source});
         }
     };
-    append(a_catalog.textures());
-    append(a_catalog.materials());
-    append(a_catalog.models());
+    append(a_catalog.textures(), ScriptAssetKind::Texture);
+    append(a_catalog.materials(), ScriptAssetKind::Material);
+    append(a_catalog.models(), ScriptAssetKind::Model);
+    for (const auto &table : a_catalog.tables())
+    {
+        const auto kind = table.snapshot.kind == DataTableKind::Items ? ScriptAssetKind::ItemsTable
+                                                                    : ScriptAssetKind::ItemNamesTable;
+        choices.push_back({ScriptPropertyKind::Asset, table.assetId, table.source.stem(), kind, table.definition});
+    }
     std::ranges::sort(choices, {}, &EditorScriptReferenceChoice::name);
     return choices;
 }

@@ -5,12 +5,14 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
 
 #include <Foundation/Result.h>
 #include <Script/AsyncRequests.h>
+#include <Script/DataTable.h>
 #include <Script/GameObject.h>
 #include <Script/GameObjectRef.h>
 #include <Script/Require.h>
@@ -285,15 +287,45 @@ class Behaviour
     [[nodiscard]] ScriptAssetRequest request_asset_async(const ScriptAssetRef &a_ref, ScriptAssetKind a_kind,
                                                         scriptAssetReady a_ready = {}, scriptAsyncError a_failed = {})
     {
-        return m_asyncRequests.request_asset(game_object(), a_ref, a_kind, std::move(a_ready), std::move(a_failed),
+        return m_asyncRequests.request_asset(game_object(), a_ref.id, a_kind, std::move(a_ready), std::move(a_failed),
                                              false);
     }
     /// @brief 通常の要求より低い優先度で Asset を先読みし、結果を同じ更新経路で受け取る
     [[nodiscard]] ScriptAssetRequest prefetch_asset_async(const ScriptAssetRef &a_ref, ScriptAssetKind a_kind,
                                                          scriptAssetReady a_ready = {}, scriptAsyncError a_failed = {})
     {
-        return m_asyncRequests.request_asset(game_object(), a_ref, a_kind, std::move(a_ready), std::move(a_failed),
+        return m_asyncRequests.request_asset(game_object(), a_ref.id, a_kind, std::move(a_ready), std::move(a_failed),
                                              true);
+    }
+    /// @brief 型付き Asset を要求し、この Behaviour の Update で読込結果を借用する
+    template <ScriptAssetKind Kind>
+        requires(is_loadable_script_asset_kind(Kind))
+    [[nodiscard]] ScriptAssetRequest load_asset_async(const AssetRef<Kind> &a_ref,
+        std::type_identity_t<std::function<void(const LoadedAsset<Kind> &)>> a_ready = {},
+        scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.request_asset(game_object(), a_ref.id, Kind, adapt_asset_ready<Kind>(std::move(a_ready)),
+                                             std::move(a_failed), false);
+    }
+    /// @brief 型から読み込み種別を決め、Handle が生存している間は CPU の先読み結果を保持する
+    template <ScriptAssetKind Kind>
+        requires(is_loadable_script_asset_kind(Kind))
+    [[nodiscard]] ScriptAssetPrefetch prefetch_asset_async(const AssetRef<Kind> &a_ref,
+        std::type_identity_t<std::function<void(const LoadedAsset<Kind> &)>> a_ready = {},
+        scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.prefetch_asset(game_object(), a_ref.id, Kind, adapt_asset_ready<Kind>(std::move(a_ready)),
+                                              std::move(a_failed));
+    }
+    /// @brief 開始前に読込済みのテーブルを現在の World で検証する。ID 欠損や型違いは Error を送出する
+    template <ScriptAssetKind Kind>
+        requires(is_script_table_kind(Kind))
+    [[nodiscard]] auto open_table(const AssetRef<Kind> &a_ref) const
+    {
+        using rowType = std::conditional_t<Kind == ScriptAssetKind::ItemsTable, ItemRow, ItemNameRow>;
+        const auto object = game_object();
+        (void)script::require(detail::ScriptTableAccess::read(object, a_ref.id, Kind, {}));
+        return ScriptTable<rowType>(a_ref.id, object.handle().world);
     }
     /// @brief 同じ Scene Instance の Object 名で起動済みの T を解決する
     /// Owner Thread の現在の Callback 中だけ利用する。同じ型の割当が複数ある場合は ID を指定する
@@ -319,9 +351,21 @@ class Behaviour
 
   private:
     friend class GameObject::CallbackScope;
+    friend class GameObjectRef;
     friend class ScriptModule;
     friend class ScriptTransform;
     template <typename... Args> friend class ScriptEvent;
+
+    /// @brief 既存の要求経路から型付き Callback へ、同じ借用期間の参照を渡す
+    template <ScriptAssetKind Kind>
+    [[nodiscard]] static scriptAssetReady adapt_asset_ready(std::function<void(const LoadedAsset<Kind> &)> a_ready)
+    {
+        if (!a_ready)
+        {
+            return {};
+        }
+        return [ready = std::move(a_ready)](const ScriptLoadedAsset &a_asset) { ready(LoadedAsset<Kind>(a_asset)); };
+    }
 
     /// @brief 発行側の時間を継承し、購読側の Entity で同期通知する
     template <typename Callback> [[nodiscard]] Result<void> invoke_event(Callback &&a_callback)

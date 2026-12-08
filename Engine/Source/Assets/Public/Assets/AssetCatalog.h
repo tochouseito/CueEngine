@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <Assets/AssetId.h>
+#include <Assets/DataTable.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/TextureData.h>
 #include <Foundation/Path.h>
@@ -70,6 +71,8 @@ class AssetCatalog final
     [[nodiscard]] std::span<const MaterialAsset> materials() const noexcept;
     /// @brief ID 順の Model 一覧を借用する
     [[nodiscard]] std::span<const ModelAsset> models() const noexcept;
+    /// @brief ID 順に並んだ最後の有効な Table Import 結果を借用する
+    [[nodiscard]] std::span<const DataTableAsset> tables() const noexcept;
 
   private:
     /// @brief 検証が完了するまで空の索引を外部へ公開しない
@@ -78,6 +81,7 @@ class AssetCatalog final
     std::vector<TextureAsset> m_textures;
     std::vector<MaterialAsset> m_materials;
     std::vector<ModelAsset> m_models;
+    std::vector<DataTableAsset> m_tables;
 };
 
 /// @brief Content 内の既存 PNG を登録する。再 Import では既存 ID と Metadata の設定を再利用する

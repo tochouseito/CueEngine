@@ -77,6 +77,43 @@ struct ScriptAssetRef final
     std::string id;
 };
 
+/// @brief Script の読み込み種別。Any は既存の汎用 Inspector 項目にだけ使う
+enum class ScriptAssetKind : std::uint32_t
+{
+    Texture = 0,
+    Material = 1,
+    Model = 2,
+    Any = 3,
+    ItemsTable = 4,
+    ItemNamesTable = 5,
+};
+
+/// @brief 読み込み可能な具体的な種別を判定する
+[[nodiscard]] constexpr bool is_loadable_script_asset_kind(ScriptAssetKind a_kind) noexcept
+{
+    return a_kind == ScriptAssetKind::Texture || a_kind == ScriptAssetKind::Material ||
+           a_kind == ScriptAssetKind::Model;
+}
+
+/// @brief Scene 開始前に読み込むテーブル種別を判定する
+[[nodiscard]] constexpr bool is_script_table_kind(ScriptAssetKind a_kind) noexcept
+{
+    return a_kind == ScriptAssetKind::ItemsTable || a_kind == ScriptAssetKind::ItemNamesTable;
+}
+
+/// @brief Inspector の候補を限定する永続 ID。Scene には従来の Asset 値として保存する
+template <ScriptAssetKind Kind>
+    requires(is_loadable_script_asset_kind(Kind) || is_script_table_kind(Kind))
+struct AssetRef final
+{
+    static constexpr ScriptAssetKind assetKind = Kind;
+    std::string id;
+};
+
+using TextureRef = AssetRef<ScriptAssetKind::Texture>;
+using MaterialRef = AssetRef<ScriptAssetKind::Material>;
+using ModelRef = AssetRef<ScriptAssetKind::Model>;
+
 /// @brief 所属する Scene 内の Object ID。実行時はその Scene Instance で解決する
 struct ScriptObjectRef final
 {
@@ -135,6 +172,7 @@ struct ScriptPropertyDescriptor final
     std::string defaultText;
     std::array<float, 4> defaultVector{};
     std::vector<ScriptPropertyOption> options;
+    ScriptAssetKind assetKind = ScriptAssetKind::Any;
 
     /// @brief C++ Script の保存形式・ABI 値から共通 Metadata へ対応付ける
     [[nodiscard]] PropertyMetadata metadata() const noexcept

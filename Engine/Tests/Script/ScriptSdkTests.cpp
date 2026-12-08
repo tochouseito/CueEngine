@@ -771,6 +771,316 @@ int test_async_requests()
     g_async = {};
     return 0;
 }
+
+struct TypedAssetState final
+{
+    cue::ScriptAssetRequest first;
+    cue::ScriptAssetRequest replacement;
+    cue::ScriptAssetRequest texture;
+    cue::ScriptAssetPrefetch model;
+    std::uint64_t appliedMaterial = 0;
+    std::uint32_t releases = 0;
+    std::uint32_t failures = 0;
+    bool isReady = false;
+    bool targetIsAlive = true;
+    bool failsToLoadMaterial = false;
+    bool rejectsMaterial = false;
+};
+
+TypedAssetState g_typedAssets;
+constexpr std::string_view k_savedMaterial = "55555555-5555-4555-8555-555555555555";
+
+class TypedAssetProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief 旧 Scene の Asset 値を型付き Member に読み込む登録を作る
+    [[nodiscard]] static cue::ScriptRegistration registration();
+
+    /// @brief CPU の読込完了前に同じ Material の適用を再度要求し、旧要求を取り消す
+    void start() override
+    {
+        auto object = find_object("Cube");
+        g_typedAssets.first = object.set_material_async({"first"});
+        g_typedAssets.replacement = object.set_material_async(m_material, [](const cue::Error &a_error)
+        {
+            if (a_error.operation == "Fixture.material_apply" || a_error.operation == "GameObject.resolve.stale" ||
+                a_error.operation == "ScriptAsync.asset_load")
+            {
+                ++g_typedAssets.failures;
+            }
+        });
+        g_typedAssets.texture = load_asset_async(cue::TextureRef{"texture"}, [this](const cue::LoadedTexture &a_texture)
+        {
+            game_object_ref().set_base_color_texture(a_texture);
+        });
+        g_typedAssets.model = prefetch_asset_async(cue::ModelRef{"model"});
+    }
+
+    /// @brief 完了の配送を Module の更新入口に任せる
+    void update() override {}
+
+  private:
+    cue::MaterialRef m_material;
+};
+
+CUE_BEGIN_SCRIPT_PROPERTIES(TypedAssetProbe, "test.typed_asset", "Typed Asset", 1)
+    CUE_PROPERTY("material", m_material, {});
+CUE_END_SCRIPT_PROPERTIES()
+
+/// @brief 旧形式の保存 ID、型推論、適用失敗時の旧値、および先読みの参照寿命を検証する
+int test_typed_assets()
+{
+    Engine engine;
+    auto host = engine.api();
+    host.find_by_name = [](void *, CueScriptSceneInstance a_scene, CueScriptString, CueScriptEntity *a_entity)
+    {
+        *a_entity = {a_scene.world, 3, a_scene.generation};
+        return CueScriptStatus{};
+    };
+    host.is_alive = [](void *a_context, CueScriptEntity a_entity, std::uint32_t *a_alive)
+    {
+        if (a_entity.index == 3)
+        {
+            *a_alive = g_typedAssets.targetIsAlive ? 1u : 0u;
+            return CueScriptStatus{};
+        }
+        return Engine::alive(a_context, a_entity, a_alive);
+    };
+    host.get_active = [](void *, CueScriptEntity, std::uint32_t *a_active)
+    {
+        *a_active = 1;
+        return CueScriptStatus{};
+    };
+    host.request_asset = [](void *, CueScriptEntity a_owner, CueScriptString a_id, std::uint32_t a_kind,
+                            CueScriptAssetRequest *a_request)
+    {
+        const std::string_view id(a_id.data, a_id.size);
+        if ((id == "first" || id == k_savedMaterial) && a_kind == CUE_SCRIPT_ASSET_MATERIAL)
+        {
+            *a_request = {a_owner.world, id == "first" ? 1u : 2u};
+            return CueScriptStatus{};
+        }
+        if (id == "texture" && a_kind == CUE_SCRIPT_ASSET_TEXTURE)
+        {
+            *a_request = {a_owner.world, 3};
+            return CueScriptStatus{};
+        }
+        return CueScriptStatus{1, "Fixture.typed_asset_request"};
+    };
+    host.prefetch_asset = [](void *, CueScriptEntity a_owner, CueScriptString a_id, std::uint32_t a_kind,
+                             CueScriptAssetRequest *a_request)
+    {
+        if (a_kind != CUE_SCRIPT_ASSET_MODEL || std::string_view(a_id.data, a_id.size) != "model")
+        {
+            return CueScriptStatus{1, "Fixture.typed_prefetch"};
+        }
+        *a_request = {a_owner.world, 4};
+        return CueScriptStatus{};
+    };
+    host.asset_status = [](void *, CueScriptEntity, CueScriptAssetRequest a_request, std::uint32_t *a_status)
+    {
+        *a_status = g_typedAssets.isReady ? CUE_SCRIPT_ASSET_READY : CUE_SCRIPT_ASSET_LOADING;
+        if (g_typedAssets.isReady && g_typedAssets.failsToLoadMaterial && a_request.value == 2)
+        {
+            *a_status = CUE_SCRIPT_ASSET_FAILED;
+        }
+        return CueScriptStatus{};
+    };
+    host.cancel_asset = [](void *, CueScriptEntity, CueScriptAssetRequest) { return CueScriptStatus{}; };
+    host.release_asset = [](void *, CueScriptEntity, CueScriptAssetRequest a_request)
+    {
+        const auto released = 1u << a_request.value;
+        if (g_typedAssets.releases & released)
+        {
+            return CueScriptStatus{1, "Fixture.asset_release_twice"};
+        }
+        g_typedAssets.releases |= released;
+        return CueScriptStatus{};
+    };
+    host.set_material = [](void *, CueScriptEntity a_owner, CueScriptEntity a_target, CueScriptAssetRequest a_request)
+    {
+        if (g_typedAssets.rejectsMaterial || a_request.value != 2 || a_owner.index != 2 || a_target.index != 3)
+        {
+            return CueScriptStatus{1, "Fixture.material_apply"};
+        }
+        g_typedAssets.appliedMaterial = a_request.value;
+        return CueScriptStatus{};
+    };
+    host.set_base_color_texture = [](void *, CueScriptEntity, CueScriptEntity, CueScriptAssetRequest a_request)
+    {
+        return a_request.value == 3 ? CueScriptStatus{} : CueScriptStatus{1, "Fixture.texture_apply"};
+    };
+
+    auto created = cue::ScriptModule::create({TypedAssetProbe::registration()});
+    CUE_SCRIPT_CHECK(created.has_value());
+    auto module = created.take_value();
+    CueScriptModuleApi api{};
+    CUE_SCRIPT_CHECK(module->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0);
+    CueScriptPropertyInfo info{};
+    CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 0, &info).code == 0 && info.assetKind == CUE_SCRIPT_ASSET_MATERIAL);
+    CUE_SCRIPT_CHECK(info.defaultValue.kind == static_cast<std::uint32_t>(cue::ScriptPropertyKind::Asset));
+
+    using Status = cue::ScriptRequestStatus;
+    const CueScriptEntity entity{11, 2, 0x100000001ULL};
+    enum class MaterialCase
+    {
+        Ready,
+        LoadFailed,
+        Rejected,
+        TargetDestroyed,
+    };
+    for (const auto mode : {MaterialCase::Ready, MaterialCase::LoadFailed, MaterialCase::Rejected,
+                            MaterialCase::TargetDestroyed})
+    {
+        g_typedAssets = {};
+        g_typedAssets.failsToLoadMaterial = mode == MaterialCase::LoadFailed;
+        g_typedAssets.rejectsMaterial = mode == MaterialCase::Rejected;
+        g_typedAssets.appliedMaterial = 10;
+        CueScriptInstance instance = 0;
+        CUE_SCRIPT_CHECK(api.create(api.context, 0, &instance).code == 0);
+        const CueScriptPropertyData saved{{k_savedMaterial.data(), static_cast<std::uint32_t>(k_savedMaterial.size())},
+                                          {}};
+        CUE_SCRIPT_CHECK(api.set_extended_property(api.context, instance, {"material", 8}, info.defaultValue.kind,
+                                                   &saved).code == 0);
+        CUE_SCRIPT_CHECK(api.start(api.context, instance, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(api.enable(api.context, instance, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(api.update(api.context, instance, &host, entity, {1, 1}).code == 0);
+        CUE_SCRIPT_CHECK(g_typedAssets.appliedMaterial == 10 && g_typedAssets.first.status() == Status::Cancelled);
+        CUE_SCRIPT_CHECK(g_typedAssets.replacement.status() == Status::Loading);
+        g_typedAssets.targetIsAlive = mode != MaterialCase::TargetDestroyed;
+        g_typedAssets.isReady = true;
+        CUE_SCRIPT_CHECK(api.update(api.context, instance, &host, entity, {1, 2}).code == 0);
+        const bool isApplied = mode == MaterialCase::Ready;
+        CUE_SCRIPT_CHECK(g_typedAssets.replacement.status() == (isApplied ? Status::Ready : Status::Failed));
+        CUE_SCRIPT_CHECK(g_typedAssets.appliedMaterial == (isApplied ? 2u : 10u));
+        CUE_SCRIPT_CHECK(g_typedAssets.failures == (isApplied ? 0u : 1u));
+        CUE_SCRIPT_CHECK(g_typedAssets.texture.status() == Status::Ready && g_typedAssets.model.status() == Status::Ready);
+        CUE_SCRIPT_CHECK(g_typedAssets.releases == 0b01110);
+        if (mode == MaterialCase::Rejected)
+        {
+            g_typedAssets.model.cancel();
+            CUE_SCRIPT_CHECK(api.update(api.context, instance, &host, entity, {1, 3}).code == 0);
+            CUE_SCRIPT_CHECK(g_typedAssets.releases == 0b11110);
+        }
+        CUE_SCRIPT_CHECK(api.disable(api.context, instance, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(g_typedAssets.releases == 0b11110);
+        CUE_SCRIPT_CHECK(api.stop(api.context, instance, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(api.destroy(api.context, instance).code == 0);
+    }
+    g_typedAssets = {};
+    return 0;
+}
+
+constexpr std::string_view k_items = "71111111-1111-4111-8111-111111111111";
+constexpr std::string_view k_itemNames = "72222222-2222-4222-8222-222222222222";
+constexpr std::string_view k_swordName = "item.iron_sword.name";
+constexpr std::string_view k_nameJa = "鉄の剣";
+
+class TableProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief テーブルの ID を行型に結び、従来の Asset 値として Scene に記録する
+    [[nodiscard]] static cue::ScriptRegistration registration();
+
+    /// @brief 開始時に型と行を検証し、次の Callback 用にテーブル窓口を保持する
+    void start() override
+    {
+        m_table.emplace(open_table(m_items));
+        const auto ironSword = m_table->get("iron_sword");
+        if (ironSword.attack != 15 || ironSword.price != 300 || m_table->find("missing") ||
+            open_table(m_itemNames).get(ironSword.nameKey).ja != k_nameJa)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidArgument, "Fixture.table_row"};
+        }
+        report(0, "Fixture.table_start");
+    }
+
+    /// @brief 開始 Callback から保持した窓口で同じ World の表を読む
+    void update() override
+    {
+        if (m_table->get("iron_sword").attack != 15)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidArgument, "Fixture.table_update"};
+        }
+        report(0, "Fixture.table_update");
+    }
+
+  private:
+    cue::TableRef<cue::ItemRow> m_items;
+    cue::TableRef<cue::ItemNameRow> m_itemNames;
+    std::optional<cue::ScriptTable<cue::ItemRow>> m_table;
+};
+
+CUE_BEGIN_SCRIPT_PROPERTIES(TableProbe, "test.table", "Table", 1)
+    CUE_PROPERTY("items", m_items, {});
+    CUE_PROPERTY("itemNames", m_itemNames, {});
+CUE_END_SCRIPT_PROPERTIES()
+
+/// @brief Inspector の型情報、保存した Asset ID と ABI を介した行の型・値を検証する
+int test_tables()
+{
+    Engine engine;
+    auto host = engine.api();
+    host.read_table_row = [](void *, CueScriptString a_id, std::uint32_t a_kind, CueScriptString a_rowId,
+                             CueScriptTableRow *a_row)
+    {
+        const std::string_view id(a_id.data, a_id.size);
+        const bool isItems = a_kind == CUE_SCRIPT_TABLE_ITEMS && id == k_items;
+        const bool isNames = a_kind == CUE_SCRIPT_TABLE_ITEM_NAMES && id == k_itemNames;
+        if (!isItems && !isNames)
+        {
+            return CueScriptStatus{1, "Fixture.table_kind"};
+        }
+        *a_row = {};
+        if (a_rowId.size == 0)
+        {
+            return CueScriptStatus{};
+        }
+        const std::string_view rowId(a_rowId.data, a_rowId.size);
+        if (isItems && rowId == "iron_sword")
+        {
+            *a_row = {{k_swordName.data(), static_cast<std::uint32_t>(k_swordName.size())}, 15, 300, 1};
+        }
+        if (isNames && rowId == k_swordName)
+        {
+            *a_row = {{k_nameJa.data(), static_cast<std::uint32_t>(k_nameJa.size())}, 0, 0, 1};
+        }
+        return CueScriptStatus{};
+    };
+    auto created = cue::ScriptModule::create({TableProbe::registration()});
+    CUE_SCRIPT_CHECK(created.has_value());
+    auto module = created.take_value();
+    CueScriptModuleApi api{};
+    CUE_SCRIPT_CHECK(module->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0);
+    CueScriptPropertyInfo info{};
+    CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 0, &info).code == 0 && info.assetKind == CUE_SCRIPT_TABLE_ITEMS);
+    CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 1, &info).code == 0 &&
+                     info.assetKind == CUE_SCRIPT_TABLE_ITEM_NAMES);
+    const auto assign = [&](CueScriptInstance a_instance, CueScriptString a_property, std::string_view a_id)
+    {
+        const CueScriptPropertyData data{{a_id.data(), static_cast<std::uint32_t>(a_id.size())}, {}};
+        return api.set_extended_property(api.context, a_instance, a_property,
+                                         static_cast<std::uint32_t>(cue::ScriptPropertyKind::Asset), &data);
+    };
+    const CueScriptEntity entity{11, 2, 0x100000001ULL};
+    CueScriptInstance instance = 0;
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &instance).code == 0);
+    CUE_SCRIPT_CHECK(assign(instance, {"items", 5}, k_items).code == 0);
+    CUE_SCRIPT_CHECK(assign(instance, {"itemNames", 9}, k_itemNames).code == 0);
+    CUE_SCRIPT_CHECK(api.start(api.context, instance, &host, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.enable(api.context, instance, &host, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.update(api.context, instance, &host, entity, {1, 1}).code == 0 && engine.reports == 2);
+    CUE_SCRIPT_CHECK(api.stop(api.context, instance, &host, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, instance).code == 0);
+
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &instance).code == 0);
+    CUE_SCRIPT_CHECK(assign(instance, {"items", 5}, k_itemNames).code == 0);
+    const auto wrongKind = api.start(api.context, instance, &host, entity);
+    CUE_SCRIPT_CHECK(wrongKind.code != 0 && std::string_view(wrongKind.message) == "Fixture.table_kind");
+    CUE_SCRIPT_CHECK(api.stop(api.context, instance, &host, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, instance).code == 0);
+    return 0;
+}
 } // namespace
 
 /// @brief Engine / GPU を起動せず SDK の ABI と所有権契約を検証する
@@ -800,5 +1110,15 @@ int main()
         return callbacks;
     }
     const auto async = test_async_requests();
-    return async != 0 ? async : test_module_entry();
+    if (async != 0)
+    {
+        return async;
+    }
+    const auto assets = test_typed_assets();
+    if (assets != 0)
+    {
+        return assets;
+    }
+    const auto tables = test_tables();
+    return tables != 0 ? tables : test_module_entry();
 }

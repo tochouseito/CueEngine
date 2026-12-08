@@ -118,6 +118,8 @@ class EditorHost final
     /// @brief Project と開始 Scene の候補を検証し、保存確認または次の step での切替を予約する
     /// Owner Thread 専用。Build / Play / IDE 稼働中は拒否し、失敗時は現在の Document を維持する
     [[nodiscard]] Result<void> request_open_project(const Path &a_projectFile);
+    /// @brief 開いている Project の CSV を検証して Table を登録・更新する。Owner Thread の停止中に実行する
+    [[nodiscard]] Result<void> import_table_csv(const Path &a_csv, std::string_view a_namesAssetId = {});
     /// @brief 保留した Project 切替へ一度だけ応答する。保存失敗・取消では切替しない
     [[nodiscard]] Result<void> confirm_open_project(ProjectOpenSaveChoice a_choice);
     /// @brief 未保存確認が Project 切替の応答を待っているか返す。Owner Thread 以外では false

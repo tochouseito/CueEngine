@@ -1,5 +1,6 @@
 #include "EditorUiPanels.h"
 
+#include <algorithm>
 #include <array>
 #include <utility>
 
@@ -33,13 +34,13 @@ class MenuBarScope final
 };
 
 /// @brief 選択要求の所有値確保に失敗しても、開いた Combo の Stack を戻す
-class ConfigurationComboScope final
+class ComboScope final
 {
   public:
     /// @brief BeginCombo 成功後の Scope だけを受け持つ
-    ConfigurationComboScope() = default;
-    /// @brief 構成選択の Popup を閉じる
-    ~ConfigurationComboScope()
+    ComboScope() = default;
+    /// @brief 選択用の Popup を閉じる
+    ~ComboScope()
     {
         ImGui::EndCombo();
     }
@@ -62,7 +63,7 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
         ImGui::SetItemTooltip("%s", a_context.text("Game configuration for Play", "再生するゲームの構成"));
         return;
     }
-    ConfigurationComboScope combo;
+    ComboScope combo;
     constexpr std::array configurations{GameBuildConfiguration::Debug, GameBuildConfiguration::Development,
                                         GameBuildConfiguration::Release};
     for (const auto configuration : configurations)
@@ -81,6 +82,68 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
             ImGui::SetItemDefaultFocus();
     }
 }
+
+/// @brief 編集用の Camera を永続 ID で選ぶ。Runtime の Main Camera は Play 側が管理する
+void draw_game_view_camera(const SceneDocument *a_document, const EditorUiContext &a_context,
+                           EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canSelect, float a_width)
+{
+    const auto *scene = a_document ? &a_document->scene() : nullptr;
+    const auto *label = a_context.text("Select Main Camera", "メインカメラを選択");
+    if (scene && !a_context.gameViewCameraId.empty())
+    {
+        const auto &objects = scene->descriptor().objects;
+        const auto picked = std::ranges::find(objects, a_context.gameViewCameraId, &SceneObjectDescriptor::objectId);
+        if (picked != objects.end() && picked->camera)
+        {
+            label = picked->name.c_str();
+        }
+    }
+    EditorDisabledScope disabled(!a_canSelect);
+    ImGui::SetNextItemWidth(a_width);
+    if (!ImGui::BeginCombo("##GameViewCamera", label))
+    {
+        ImGui::SetItemTooltip("%s", a_context.text("Main camera for the stopped Game View",
+                                                   "停止中のゲームビューに使うメインカメラ"));
+        return;
+    }
+    ComboScope combo;
+    const auto select = [&](std::string_view a_objectId)
+    {
+        finish_transform_input(a_state, a_actions);
+        EditorAction action;
+        action.kind = EditorActionKind::SetGameViewCamera;
+        action.objectId = a_objectId;
+        a_actions.push_back(std::move(action));
+    };
+    if (ImGui::Selectable(a_context.text("None", "なし###NoGameViewCamera"), a_context.gameViewCameraId.empty()))
+    {
+        select({});
+    }
+    if (scene)
+    {
+        for (const auto &object : scene->descriptor().objects)
+        {
+            if (!object.camera || !object.isActive)
+            {
+                continue;
+            }
+            // 同名 Camera でも Popup の項目と選択先を永続 ID で区別する
+            ImGui::PushID(object.objectId.c_str());
+            const bool isSelected = object.objectId == a_context.gameViewCameraId;
+            const bool wasSelected = ImGui::Selectable(object.name.c_str(), isSelected);
+            if (isSelected)
+            {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::PopID();
+            if (wasSelected && !isSelected)
+            {
+                select(object.objectId);
+            }
+        }
+    }
+}
+
 /// @brief Play の Button に塗りつぶした三角形を描く
 [[nodiscard]] bool draw_play_button(const std::string &a_visibleLabel, const char *a_text, const char *a_id)
 {
@@ -184,11 +247,25 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
                               style.FramePadding.x * 4 + style.ItemSpacing.x * 2;
     const float comboWidth = ImGui::CalcTextSize("Development").x + ImGui::GetFrameHeight() + style.FramePadding.x * 2;
     ImGui::SameLine();
-    // 保存 Button との余白を確保し、狭い場合は構成 Combo の表示幅を縮める
-    const float availableComboWidth = std::clamp(ImGui::GetContentRegionAvail().x - buttonWidth,
-                                                ImGui::GetFrameHeight(), comboWidth);
+    // Play 一式は中央を基準とし、左側の Camera Combo と保存 Button が重なる場合だけずらす
+    const bool hasGameView = a_context.gameTextureId != 0;
+    const float minimumWidth = ImGui::GetFrameHeight();
+    const float cameraSpacing = hasGameView ? style.ItemSpacing.x : 0.0f;
+    const float comboSpace = ImGui::GetContentRegionAvail().x - buttonWidth - cameraSpacing;
+    const float availableComboWidth = std::clamp(comboSpace - (hasGameView ? minimumWidth : 0.0f),
+                                                minimumWidth, comboWidth);
+    const float cameraWidth = hasGameView ? std::clamp(comboSpace - availableComboWidth, minimumWidth,
+                                                       minimumWidth * 8.0f)
+                                          : 0.0f;
     const float groupStart = (ImGui::GetWindowWidth() - buttonWidth - availableComboWidth) * 0.5f;
-    ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), groupStart));
+    ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), groupStart - cameraWidth - cameraSpacing));
+    if (hasGameView)
+    {
+        draw_game_view_camera(a_document, a_context, a_state, a_actions,
+                              a_isInputEnabled && hasProject && !a_context.isPlaying && !a_context.isPlayBusy,
+                              cameraWidth);
+        ImGui::SameLine();
+    }
 
     const auto *playTooltip = !a_context.isPlaying && a_context.script.isBuildRequired
                                   ? a_context.text("Build Scripts for the selected Game configuration before Play.",

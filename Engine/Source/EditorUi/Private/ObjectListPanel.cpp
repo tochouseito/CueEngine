@@ -75,7 +75,6 @@ void draw_tree_branch(ImVec2 &a_parent, ImVec2 a_child)
     }
 }
 
-constexpr char k_hierarchyDragType[] = "CUE_HIERARCHY_OBJECT";
 constexpr char k_deleteHierarchyPopup[] = "###DeleteHierarchy";
 constexpr auto k_objectIconColor = IM_COL32(255, 159, 67, 255);
 
@@ -367,7 +366,7 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                     requestedDelete =
                         ImGui::MenuItem(a_context.text("Delete", "削除###Delete"), nullptr, false, canEdit);
                 }
-                if (canEdit && ImGui::BeginDragDropSource())
+                if (!a_context.isPlayBusy && ImGui::BeginDragDropSource())
                 {
                     ImGui::SetDragDropPayload(k_hierarchyDragType, object.objectId.data(), object.objectId.size());
                     ImGui::TextUnformatted(object.name.c_str());

@@ -8,10 +8,12 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/AssetId.h>
+#include <Assets/DataTable.h>
 #include <Assets/PrefabData.h>
 #include <Assets/ShaderData.h>
 #include <Assets/TextureData.h>
@@ -101,6 +103,8 @@ class AssetPack final
     [[nodiscard]] Result<MemoryBuffer> read_scene_buffer(const AssetId &a_id, std::stop_token a_stop) const;
     /// @brief 型付き ID の Prefab 本文を、検証済み索引の依存先とともに取得する
     [[nodiscard]] Result<PrefabResource> read_prefab(const AssetId &a_id, std::stop_token a_stop = {}) const;
+    /// @brief 起動時に使う Table を索引順に検証・復元する。借用する Pack と Allocator は完了まで維持する
+    [[nodiscard]] Result<std::vector<std::pair<std::string, DataTable>>> read_tables(std::stop_token a_stop) const;
     /// @brief 製品 Host が Cook 済み Shader を使う版かを判定する。Shader 欠損時も該当する
     [[nodiscard]] bool uses_cooked_shaders() const noexcept;
     /// @brief Cook 済み Shader をすべて検証し、重複のない Key 順の所有値を返す

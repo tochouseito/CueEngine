@@ -178,6 +178,21 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             request_asset(a_state, a_actions, EditorActionKind::OpenAssetScene, a_asset);
         if (a_asset.kind == EditorAssetKind::Script && a_context.script.canEditSource && !a_asset.isMissing)
             request_asset(a_state, a_actions, EditorActionKind::OpenScriptSource, a_asset);
+        if (a_asset.kind == EditorAssetKind::DataTable)
+        {
+            a_state.previewTable = a_asset.path;
+        }
+    }
+    if (!a_asset.isMissing && a_asset.kind != EditorAssetKind::Script && ImGui::BeginDragDropSource())
+    {
+        const auto &path = a_asset.path.utf8();
+        if (std::ranges::any_of(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_choice)
+            { return a_choice.path.utf8() == path; }))
+        {
+            ImGui::SetDragDropPayload(k_assetReferenceDragType, path.data(), path.size());
+            ImGui::TextUnformatted(a_asset.name.c_str());
+        }
+        ImGui::EndDragDropSource();
     }
     if (ImGui::BeginPopupContextItem())
     {
@@ -204,6 +219,59 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             if (ImGui::MenuItem(a_context.text("Import Texture", "テクスチャをインポート###Import Texture"),
                                 nullptr, false, a_context.canManageAssets))
                 request_asset(a_state, a_actions, EditorActionKind::ImportTexture, a_asset);
+            ImGui::Separator();
+        }
+        else if (a_asset.kind == EditorAssetKind::TableSource || a_asset.kind == EditorAssetKind::DataTable)
+        {
+            const auto table = std::ranges::find_if(a_context.dataTables, [&](const DataTableAsset &a_entry)
+            { return a_entry.definition.utf8() == a_asset.path.utf8() || a_entry.source.utf8() == a_asset.path.utf8(); });
+            const bool isRegistered = table != a_context.dataTables.end();
+            const auto &source = isRegistered ? table->source : a_asset.path;
+            /// 選択した名前表だけを永続 ID で Host へ渡す
+            const auto requestImport = [&](std::string_view a_namesId)
+            {
+                EditorAction action;
+                action.kind = EditorActionKind::ImportDataTable;
+                action.assetPath = source;
+                action.tableNamesAssetId = a_namesId;
+                a_actions.push_back(std::move(action));
+                if (isRegistered)
+                {
+                    a_state.previewTable = table->definition;
+                }
+            };
+            if (ImGui::MenuItem(isRegistered ? a_context.text("Reimport Table", "テーブルを再取り込み")
+                                           : a_context.text("Import CSV as Table", "CSVをテーブルとして取り込み"),
+                                nullptr, false, a_context.canManageAssets))
+            {
+                requestImport({});
+            }
+            if ((!isRegistered || table->snapshot.kind == DataTableKind::Items) &&
+                ImGui::BeginMenu(a_context.text("Choose Japanese Name Table", "日本語名テーブルを指定"),
+                                 a_context.canManageAssets))
+            {
+                struct MenuScope final
+                {
+                    /// @brief 選択を転送するときに例外が出てもメニューを閉じる
+                    ~MenuScope() { ImGui::EndMenu(); }
+                } menu;
+                for (const auto &names : a_context.dataTables)
+                {
+                    if (names.snapshot.kind == DataTableKind::ItemNames)
+                    {
+                        EditorIdScope id(names.assetId.c_str());
+                        const auto name = names.source.stem();
+                        if (ImGui::MenuItem(name.c_str()))
+                        {
+                            requestImport(names.assetId);
+                        }
+                    }
+                }
+            }
+            if (isRegistered && ImGui::MenuItem(a_context.text("Preview Table", "テーブルをプレビュー")))
+            {
+                a_state.previewTable = table->definition;
+            }
             ImGui::Separator();
         }
         else if (a_asset.kind == EditorAssetKind::ModelSource)
@@ -261,15 +329,6 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
     }
 }
 
-/// @brief 英字の大文字小文字を無視し、UTF-8 の日本語を含む名前も部分一致で検索する
-bool matches_asset_name(std::string_view a_name, std::string_view a_query) noexcept
-{
-    return a_query.empty() || !std::ranges::search(a_name, a_query, [](char a_left, char a_right)
-    {
-        return ImToUpper(a_left) == ImToUpper(a_right);
-    }).empty();
-}
-
 /// @brief Folder 直下の検索結果を描き、表示対象が一つでもあるか返す
 bool draw_assets(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                  const EditorAssetFolder &a_selected)
@@ -300,7 +359,7 @@ bool draw_assets(const EditorUiContext &a_context, EditorUiState &a_state, std::
     bool hasEntries = false;
     for (const auto &folder : a_selected.folders)
     {
-        if (!matches_asset_name(folder.name, query))
+        if (!matches_editor_name(folder.name, query))
             continue;
         hasEntries = true;
         ImGui::TableNextColumn();
@@ -317,7 +376,7 @@ bool draw_assets(const EditorUiContext &a_context, EditorUiState &a_state, std::
     }
     for (const auto &asset : a_selected.assets)
     {
-        if (!matches_asset_name(asset.name, query))
+        if (!matches_editor_name(asset.name, query))
             continue;
         hasEntries = true;
         ImGui::TableNextColumn();
@@ -352,12 +411,84 @@ std::string asset_location(std::span<const EditorAssetFolder> a_roots, const Edi
     }
     return a_selected.name;
 }
+/// @brief 取り込みに成功した世代の読み取り専用データを表示する
+void draw_table_preview(const EditorUiContext &a_context, EditorUiState &a_state)
+{
+    if (a_state.previewTable.is_empty())
+    {
+        return;
+    }
+    const auto table = std::ranges::find_if(a_context.dataTables, [&](const DataTableAsset &a_entry)
+    { return a_entry.definition.utf8() == a_state.previewTable.utf8(); });
+    if (table == a_context.dataTables.end())
+    {
+        a_state.previewTable = {};
+        return;
+    }
+    bool isOpen = true;
+    ImGui::SetNextWindowSize({520, 340}, ImGuiCond_FirstUseEver);
+    PanelScope panel(a_context.text("Table Preview###DataTablePreview", "テーブルプレビュー###DataTablePreview"),
+                     ImGuiWindowFlags_None, &isOpen);
+    if (!isOpen)
+    {
+        a_state.previewTable = {};
+    }
+    if (!panel.is_visible() || !isOpen)
+    {
+        return;
+    }
+    const auto &rows = table->snapshot.rows;
+    const bool isItems = table->snapshot.kind == DataTableKind::Items;
+    ImGui::TextUnformatted(table->source.filename().c_str());
+    if (!ImGui::BeginTable("##DataTableRows", isItems ? 4 : 2,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY))
+    {
+        return;
+    }
+    struct TableScope final
+    {
+        /// @brief 途中の例外でも Table の状態を復元する
+        ~TableScope() { ImGui::EndTable(); }
+    } scope;
+    ImGui::TableSetupColumn(isItems ? "id" : "key");
+    ImGui::TableSetupColumn(isItems ? "name_key" : "ja");
+    if (isItems)
+    {
+        ImGui::TableSetupColumn("attack");
+        ImGui::TableSetupColumn("price");
+    }
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableHeadersRow();
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(rows.size()));
+    while (clipper.Step())
+    {
+        for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+        {
+            const auto &row = rows[static_cast<std::size_t>(index)];
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(row.id.c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(row.text.c_str());
+            if (isItems)
+            {
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("%d", row.attack);
+                ImGui::TableSetColumnIndex(3);
+                ImGui::Text("%d", row.price);
+            }
+        }
+    }
+}
 } // namespace
 
 void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
     if (!a_context.hasAssetBrowser || !a_state.isAssetBrowserVisible)
         return;
+
+    draw_table_preview(a_context, a_state);
 
     const auto *viewport = ImGui::GetMainViewport();
     const auto folderWidth = (std::min)(240.0f, a_context.displayWidth * 0.25f);

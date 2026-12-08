@@ -163,6 +163,12 @@ int main()
     CUE_DOCUMENT_CHECK(editor_value(app->read_preview_world_pose(cameraId)).position.x == cameraPose.position.x + 3);
     const auto snapshot = editor_value(app->preview_snapshot());
     CUE_DOCUMENT_CHECK(snapshot.camera && snapshot.camera->view.values[3][0] == -cameraPose.position.x - 3);
+    CUE_DOCUMENT_CHECK(!editor_value(app->preview_snapshot(false, EditorPreviewCamera::GameView)).camera);
+    CUE_DOCUMENT_CHECK(app->select_game_view_camera(cameraId).has_value());
+    CUE_DOCUMENT_CHECK(app->game_view_camera_id() == cameraId);
+    const auto gameView = editor_value(app->preview_snapshot(false, EditorPreviewCamera::GameView));
+    CUE_DOCUMENT_CHECK(gameView.camera && gameView.camera->view == snapshot.camera->view);
+    CUE_DOCUMENT_CHECK(!app->select_game_view_camera(cubeId).has_value() && app->game_view_camera_id() == cameraId);
     CUE_DOCUMENT_CHECK(app->select_object(cameraId).has_value());
     const auto hierarchyText = editor_value(app->document().scene().serialize());
     CUE_DOCUMENT_CHECK(app->delete_object(parentId).has_value() && app->document().selected_object_id().empty());
@@ -182,6 +188,22 @@ int main()
     CUE_DOCUMENT_CHECK(!editor_object(*app, cubeId).parentObjectId);
     CUE_DOCUMENT_CHECK(editor_object(*app, cubeId).transform->position.x == 25);
     CUE_DOCUMENT_CHECK(app->undo().has_value() && !app->document().is_dirty());
+
+    // 別 Camera を選んだときは既定候補に戻さず、選択中の設定とワールド姿勢を使う
+    const auto secondCameraId = editor_value(app->add_cube());
+    CUE_DOCUMENT_CHECK(app->add_component(secondCameraId, EditorComponentKind::Camera).has_value());
+    math::floatTransform secondCamera;
+    secondCamera.position = {5, 0, 8};
+    CUE_DOCUMENT_CHECK(app->set_transform(secondCameraId, secondCamera).has_value());
+    CUE_DOCUMENT_CHECK(app->save_scene(files, saveFile).has_value() && !app->document().is_dirty());
+    CUE_DOCUMENT_CHECK(app->select_game_view_camera(secondCameraId).has_value() && !app->document().is_dirty());
+    const auto secondView = editor_value(app->preview_snapshot(false, EditorPreviewCamera::GameView));
+    CUE_DOCUMENT_CHECK(secondView.camera && secondView.camera->view.values[3][0] == -5);
+    CUE_DOCUMENT_CHECK(app->delete_object(secondCameraId).has_value());
+    CUE_DOCUMENT_CHECK(!editor_value(app->preview_snapshot(false, EditorPreviewCamera::GameView)).camera);
+    CUE_DOCUMENT_CHECK(app->game_view_camera_id().empty() && editor_value(app->preview_snapshot()).camera.has_value());
+    CUE_DOCUMENT_CHECK(app->select_game_view_camera(cameraId).has_value() && app->open_scene(files, saveFile).has_value());
+    CUE_DOCUMENT_CHECK(app->game_view_camera_id().empty());
     CUE_DOCUMENT_CHECK(app->shutdown().has_value());
     return 0;
 }

@@ -425,6 +425,21 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
             },
             [&a_files, a_contentRoot](const AssetId &a_id, std::stop_token a_stop)
             { return read_project_prefab(a_files, a_contentRoot, a_id, a_stop); },
+            [assets](std::stop_token a_stop) -> Result<std::vector<std::pair<std::string, DataTable>>>
+            {
+                using tableResult = Result<std::vector<std::pair<std::string, DataTable>>>;
+                std::vector<std::pair<std::string, DataTable>> tables;
+                tables.reserve(assets->tables().size());
+                for (const auto &asset : assets->tables())
+                {
+                    if (a_stop.stop_requested())
+                    {
+                        return tableResult::failure({ErrorCategory::InvalidState, "ProjectStreaming.cancelled"});
+                    }
+                    tables.emplace_back(asset.assetId, asset.snapshot);
+                }
+                return tableResult::success(std::move(tables));
+            },
         }, a_factory);
     }
     catch (const std::bad_alloc &)

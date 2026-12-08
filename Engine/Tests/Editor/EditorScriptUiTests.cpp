@@ -327,7 +327,8 @@ int main()
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_SCRIPT_UI_CHECK(inspector && inspector->Active);
     const auto scriptsHeader = inspector->GetID("###InspectorScripts");
-    const auto authoringSeed = ImHashStr("0", 0, ImHashStr("AuthoringScripts", 0, scriptsHeader));
+    const auto objectSeed = ImHashStr(object.objectId.c_str(), 0, scriptsHeader);
+    const auto authoringSeed = ImHashStr("0", 0, ImHashStr("AuthoringScripts", 0, objectSeed));
     const auto scriptSeed = ImHashStr(script.instanceId.c_str(), 0, authoringSeed);
     ImGui::ActivateItemByID(ImHashStr("##Enabled", 0, scriptSeed));
     auto enabled = frame(*ui, app->document(), display);
@@ -367,8 +368,130 @@ int main()
     type.properties.push_back({"reverse", "Reverse", cue::ScriptPropertyKind::Boolean, 0, false});
     type.properties.push_back({"speed", "Rotation speed", cue::ScriptPropertyKind::Number, 1, false});
     type.properties.push_back({"added", "Added", cue::ScriptPropertyKind::Boolean, 0, true});
+    cue::ScriptPropertyDescriptor material{"material", "Material", cue::ScriptPropertyKind::Asset};
+    material.assetKind = cue::ScriptAssetKind::Material;
+    type.properties.push_back(std::move(material));
+    cue::ScriptPropertyDescriptor itemTable{"items", "Items", cue::ScriptPropertyKind::Asset};
+    itemTable.assetKind = cue::ScriptAssetKind::ItemsTable;
+    type.properties.push_back(std::move(itemTable));
     std::vector types{type};
     display.scriptTypes = types;
+    auto materialPath = cue::Path::create("/Content/Fixture.cuemat");
+    auto texturePath = cue::Path::create("/Content/Fixture.png");
+    CUE_SCRIPT_UI_CHECK(materialPath.has_value() && texturePath.has_value());
+    const std::array references{
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, "55555555-5555-4555-8555-555555555555",
+                                         "Fixture Material", cue::ScriptAssetKind::Material, materialPath.take_value()},
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, "66666666-6666-4666-8666-666666666666",
+                                         "Fixture Texture", cue::ScriptAssetKind::Texture, texturePath.take_value()},
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, "77777777-7777-4777-8777-777777777777",
+                                         "Other Material", cue::ScriptAssetKind::Material},
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, "88888888-8888-4888-8888-888888888888",
+                                         "Item Master", cue::ScriptAssetKind::ItemsTable},
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, "99999999-9999-4999-8999-999999999999",
+                                         "Japanese Names", cue::ScriptAssetKind::ItemNamesTable}};
+    display.scriptReferences = references;
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto materialField = ImHashStr("##Value", 0, ImHashStr("material", 0, scriptSeed));
+    ImGui::ActivateItemByID(materialField);
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    auto materialChoices = ui->draw(app->document(), display);
+    const std::string_view choices = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    const bool hasTypedChoices = choices.find(references[0].name) != std::string_view::npos &&
+                                 choices.find(references[1].name) == std::string_view::npos;
+    ImGui::LogFinish();
+    ImGui::Render();
+    CUE_SCRIPT_UI_CHECK(materialChoices.has_value() && materialChoices.try_value()->empty() && hasTypedChoices);
+    auto *materialCombo = ImGui::FindWindowByName("##Combo_00");
+    CUE_SCRIPT_UI_CHECK(materialCombo && materialCombo->Active);
+    ImGui::ActivateItemByID(materialCombo->GetID("##ReferenceSearch"));
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddInputCharactersUTF8("fIXTURE");
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    auto searched = ui->draw(app->document(), display);
+    const std::string_view filtered = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    const bool hasMatchingName = filtered.find(references[0].name) != std::string_view::npos &&
+                                 filtered.find(references[1].name) == std::string_view::npos &&
+                                 filtered.find(references[2].name) == std::string_view::npos;
+    ImGui::LogFinish();
+    ImGui::Render();
+    CUE_SCRIPT_UI_CHECK(searched.has_value() && searched.try_value()->empty() && hasMatchingName);
+    const auto materialSeed = ImHashStr(references[0].id.c_str(), 0, materialCombo->ID);
+    ImGui::ActivateItemByID(ImHashStr(references[0].name.c_str(), 0, materialSeed));
+    auto chosenMaterial = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(chosenMaterial.has_value() && chosenMaterial.try_value()->size() == 1);
+    const auto &assetAction = chosenMaterial.try_value()->front();
+    CUE_SCRIPT_UI_CHECK(assetAction.kind == cue::EditorActionKind::SetScriptProperty &&
+                        assetAction.property.kind == cue::ScriptPropertyKind::Asset &&
+                        assetAction.property.text == references[0].id);
+
+    // Native Window を使わずに実 DnD の Preview と Delivery を進め、型違いの Path を拒否する
+    const auto drag = [&](const cue::Path &a_path)
+    {
+        ImGui::NewFrame();
+        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceExtern | ImGuiDragDropFlags_SourceNoPreviewTooltip))
+        {
+            const auto &path = a_path.utf8();
+            ImGui::SetDragDropPayload("CUE_ASSET_REFERENCE", path.data(), path.size());
+            ImGui::EndDragDropSource();
+        }
+        auto actions = ui->draw(app->document(), display);
+        ImGui::Render();
+        return actions;
+    };
+    io.AddMousePosEvent(5.0f, 5.0f);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_SCRIPT_UI_CHECK(drag(references[0].path).has_value());
+    const auto clip = inspector->InnerClipRect;
+    const float x = clip.Max.x - 28.0f;
+    float hitY = 0.0f;
+    for (float y = clip.Min.y + 2.0f; y < clip.Max.y; y += 5.0f)
+    {
+        io.AddMousePosEvent(x, y);
+        auto preview = drag(references[0].path);
+        CUE_SCRIPT_UI_CHECK(preview.has_value() && preview.try_value()->empty());
+        if (ImGui::GetCurrentContext()->DragDropAcceptIdCurr == materialField)
+        {
+            hitY = y;
+            break;
+        }
+    }
+    CUE_SCRIPT_UI_CHECK(hitY > 0.0f);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    auto droppedMaterial = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(droppedMaterial.has_value() && droppedMaterial.try_value()->size() == 1 &&
+                        droppedMaterial.try_value()->front().kind == cue::EditorActionKind::SetScriptProperty &&
+                        droppedMaterial.try_value()->front().property.text == references[0].id);
+    io.AddMousePosEvent(5.0f, 5.0f);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_SCRIPT_UI_CHECK(drag(references[1].path).has_value());
+    io.AddMousePosEvent(x, hitY);
+    CUE_SCRIPT_UI_CHECK(drag(references[1].path).has_value());
+    CUE_SCRIPT_UI_CHECK(ImGui::GetCurrentContext()->DragDropAcceptIdCurr != materialField);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    auto droppedTexture = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(droppedTexture.has_value() && droppedTexture.try_value()->empty());
+    io.AddMousePosEvent(5.0f, 5.0f);
+    ImGui::ActivateItemByID(ImHashStr("##Value", 0, ImHashStr("items", 0, scriptSeed)));
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    auto itemChoices = ui->draw(app->document(), display);
+    const std::string_view itemOptions = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    const bool hasItemTable = itemOptions.find(references[3].name) != std::string_view::npos &&
+                              itemOptions.find(references[4].name) == std::string_view::npos;
+    ImGui::LogFinish();
+    ImGui::Render();
+    CUE_SCRIPT_UI_CHECK(itemChoices.has_value() && itemChoices.try_value()->empty() && hasItemTable);
+    const auto *itemCombo = ImGui::FindWindowByName("##Combo_00");
+    CUE_SCRIPT_UI_CHECK(itemCombo && itemCombo->Active);
+    const auto itemSeed = ImHashStr(references[3].id.c_str(), 0, itemCombo->ID);
+    ImGui::ActivateItemByID(ImHashStr(references[3].name.c_str(), 0, itemSeed));
+    auto assignedItemTable = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(assignedItemTable.has_value() && assignedItemTable.try_value()->size() == 1 &&
+                        assignedItemTable.try_value()->front().property.propertyId == "items" &&
+                        assignedItemTable.try_value()->front().property.text == references[3].id);
     display.canPlay = true;
     display.isPlaying = true;
     display.playSessionId = 123;
@@ -376,7 +499,7 @@ int main()
     display.playScene = &playScene;
     CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
     // Play 中は Script の構造操作を拒否するが、登録済み Property は通信要求へ変換する
-    const auto playSeed = ImHashStr("123", 0, ImHashStr("PlayScripts", 0, scriptsHeader));
+    const auto playSeed = ImHashStr("123", 0, ImHashStr("PlayScripts", 0, objectSeed));
     const auto playScriptSeed = ImHashStr(script.instanceId.c_str(), 0, playSeed);
     ImGui::ActivateItemByID(ImHashStr("##Enabled", 0, playScriptSeed));
     auto blocked = frame(*ui, app->document(), display);

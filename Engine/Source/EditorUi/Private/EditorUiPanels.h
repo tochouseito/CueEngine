@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <imgui.h>
@@ -14,6 +16,39 @@
 
 namespace cue
 {
+inline constexpr char k_hierarchyDragType[] = "CUE_HIERARCHY_OBJECT";
+inline constexpr char k_assetReferenceDragType[] = "CUE_ASSET_REFERENCE";
+
+/// @brief 借用中の永続 ID を Widget の親にし、対象を切り替えたときに Popup を共有しない
+class EditorIdScope final
+{
+  public:
+    /// @brief 現在描いている項目の ID を積む
+    explicit EditorIdScope(const char *a_id) { ImGui::PushID(a_id); }
+    /// @brief 操作値の確保に失敗しても親 ID に戻す
+    ~EditorIdScope() { ImGui::PopID(); }
+};
+
+/// @brief 大文字小文字を無視する ASCII 検索と、UTF-8 の部分一致を各 Picker で共有する
+[[nodiscard]] inline bool matches_editor_name(std::string_view a_name, std::string_view a_query) noexcept
+{
+    const auto lower = [](char a_value)
+    {
+        return a_value >= 'A' && a_value <= 'Z' ? a_value + ('a' - 'A') : a_value;
+    };
+    return a_query.empty() || !std::ranges::search(a_name, a_query, [&](char a_left, char a_right)
+    {
+        return lower(a_left) == lower(a_right);
+    }).empty();
+}
+
+/// @brief Script Instance の設定だけを複写し、割当 ID や実行順は Clipboard に入れない
+struct EditorScriptValues final
+{
+    std::string typeId;
+    std::vector<ScriptPropertyValue> properties;
+};
+
 /// @brief 操作 Button と上下の余白に必要な高さを返す
 [[nodiscard]] inline float editor_toolbar_height()
 {
@@ -65,7 +100,11 @@ struct EditorUiState
     // Window の位置は ImGui に任せ、閲覧先とファイル選択は Path で保持する
     Path assetFolder;
     Path selectedAsset;
+    Path previewTable;
     std::array<char, 256> assetSearch{};
+    std::array<char, 256> referenceSearch{};
+    std::string clipboardProject;
+    std::optional<std::variant<editorComponentValues, EditorScriptValues>> componentClipboard;
     bool isAssetListVisible = false;
     bool isAssetBrowserVisible = true;
     bool hasInitializedLayout = false;
@@ -227,6 +266,13 @@ void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a
                             EditorActionKind a_kind = EditorActionKind::CommitTransformEdit);
 /// @brief Inspector の項目名を左列に収め、同じ行の右列へ次の Widget を配置する
 void draw_inspector_field_label(std::string_view a_label);
+enum class EditorValueOperation { None, Reset, Copy, Paste };
+/// @brief Component メニューから一度だけ値操作を返す
+EditorValueOperation draw_inspector_value_menu(const EditorUiContext &a_context, bool a_canEdit, bool a_canPaste);
+/// @brief 名前検索と型検証済み Drop を共有し、選択が変わったときだけ永続 ID を更新する
+[[nodiscard]] bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
+                                             ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
+                                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit);
 /// @brief File / Edit と Keyboard Shortcut の要求を構築する
 void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                      const EditorUiContext &a_context, bool a_isInputEnabled);
@@ -243,7 +289,8 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                                                     EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
 void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<const SceneObjectDescriptor> a_objects,
-                           const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
+                           const EditorUiContext &a_context, EditorUiState &a_state,
+                           std::vector<EditorAction> &a_actions, bool a_canEditValues);
 /// @brief 読込済み Script 型から選び、同じ AddScript 操作要求を作る
 void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              std::vector<EditorAction> &a_actions);

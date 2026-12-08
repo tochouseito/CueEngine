@@ -128,7 +128,9 @@ template <std::derived_from<Behaviour> T, typename V>
 template <std::derived_from<Behaviour> T, typename V>
     requires(std::same_as<V, std::string> || std::same_as<V, math::float2> || std::same_as<V, math::float3> ||
              std::same_as<V, math::float4> || std::same_as<V, ScriptSceneRef> || std::same_as<V, ScriptPrefabRef> ||
-             std::same_as<V, ScriptAssetRef> || std::same_as<V, ScriptObjectRef>)
+             std::same_as<V, ScriptAssetRef> || std::same_as<V, ScriptObjectRef> ||
+             std::same_as<V, TextureRef> || std::same_as<V, MaterialRef> || std::same_as<V, ModelRef> ||
+             std::same_as<V, TableRef<ItemRow>> || std::same_as<V, TableRef<ItemNameRow>>)
 [[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
     std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
     std::type_identity_t<bool (*)(const V &)> a_validate = nullptr, ScriptPropertyAccess a_access = {})
@@ -168,6 +170,11 @@ template <std::derived_from<Behaviour> T, typename V>
         else if constexpr (std::same_as<V, ScriptAssetRef>)
         {
             descriptor.kind = ScriptPropertyKind::Asset;
+        }
+        else if constexpr (requires { V::assetKind; })
+        {
+            descriptor.kind = ScriptPropertyKind::Asset;
+            descriptor.assetKind = V::assetKind;
         }
         else
         {

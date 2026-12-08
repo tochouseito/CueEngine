@@ -451,6 +451,11 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
     try
     {
         auto context = a_context;
+        if (context.projectFile != m_state->clipboardProject)
+        {
+            m_state->clipboardProject = context.projectFile;
+            m_state->componentClipboard.reset();
+        }
         if (!a_document)
         {
             // 呼出側の表示値が残っていても、Document のない Frame では編集要求を生成しない

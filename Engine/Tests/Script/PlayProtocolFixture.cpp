@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 6, 4);
+    append(a_bytes, 7, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);

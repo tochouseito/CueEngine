@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include <Assets/DataTable.h>
+#include <Editor/EditorApplication.h>
 #include <EditorUi/EditorAssets.h>
 #include <EditorUi/EditorLanguage.h>
 #include <Foundation/Result.h>
@@ -20,10 +22,6 @@
 
 namespace cue
 {
-class SceneDocument;
-enum class EditorComponentKind;
-struct SceneDescriptor;
-
 /// @brief UI が要求する操作。Native Dialog / World / FileSystem の実行は Host と Editor が担当する
 enum class EditorActionKind
 {
@@ -68,6 +66,7 @@ enum class EditorActionKind
     CancelScriptOperation,
     SetPlayTransform,
     SetSceneViewCamera,
+    SetGameViewCamera,
     SetGameConfiguration,
     CreateScript,
     SetLanguage,
@@ -77,11 +76,15 @@ enum class EditorActionKind
     ConfirmScriptRemoval,
     CancelScriptRemoval,
     ImportTexture,
+    ImportDataTable,
     SetMaterial,
     ImportModel,
     AddAssetModel,
     AddComponent,
     RemoveComponent,
+    SetComponentValues,
+    ResetScriptValues,
+    PasteScriptValues,
     PickSceneObject,
 };
 
@@ -102,12 +105,15 @@ struct EditorAction final
     std::string scriptName;
     EditorLanguage language = EditorLanguage::English;
     Path assetPath;
+    std::string tableNamesAssetId;
     // 空は既定 Material へ戻す
     std::string materialAssetId;
     std::string objectName;
     // 空は Scene のルートへ移動する
     std::string parentObjectId;
     EditorComponentKind component{};
+    editorComponentValues componentValues;
+    std::vector<ScriptPropertyValue> scriptValues;
     // 左下 (-1, -1)・右上 (1, 1) を基準とする Scene View 画像の押下位置
     math::float2 scenePickNdc;
 };
@@ -192,6 +198,8 @@ struct EditorUiContext final
     bool isSceneViewEnabled = true;
     // Editor の表示 Camera だけを切り替え、保存 Scene / 実行 World の Camera は変更しない
     std::optional<math::floatTransform> sceneViewCamera;
+    // 停止中の Game View が使う Camera。draw の間だけ借用する
+    std::string_view gameViewCameraId;
     math::floatTransform sceneCameraTransform{{0, 0, 3}};
     std::optional<EditorSceneViewCamera> sceneViewDebugCamera;
     std::optional<EditorSceneViewSelection> sceneViewSelection;
@@ -216,10 +224,13 @@ struct EditorUiContext final
     EditorLanguage language = EditorLanguage::English;
     bool hasAssetBrowser = false;
     bool canManageAssets = false;
+    // Clipboard の Asset ID を他の Project へ誤適用しないようにする
+    std::string_view projectFile;
     float reservedBottomHeight = 0;
     std::span<const EditorAssetFolder> assetFolders;
     std::span<const EditorMaterialChoice> materials;
     std::span<const EditorScriptReferenceChoice> scriptReferences;
+    std::span<const DataTableAsset> dataTables;
     const EditorScriptRemovalView *scriptRemoval = nullptr;
     // GPU / Window の実装型を UI へ渡さず、Graphics Tab が表示される間だけ Host の Control を描く
     std::function<Result<void>()> drawGraphicsPreferences;

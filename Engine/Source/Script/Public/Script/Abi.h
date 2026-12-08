@@ -10,7 +10,9 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 12u
+#define CUE_SCRIPT_ABI_VERSION 14u
+#define CUE_SCRIPT_ABI_VERSION_13 13u
+#define CUE_SCRIPT_ABI_VERSION_12 12u
 #define CUE_SCRIPT_ABI_VERSION_11 11u
 #define CUE_SCRIPT_ABI_VERSION_10 10u
 #define CUE_SCRIPT_ABI_VERSION_9 9u
@@ -110,6 +112,21 @@ extern "C"
         CUE_SCRIPT_ASSET_CANCELLED = 3
     };
 
+    enum
+    {
+        CUE_SCRIPT_TABLE_ITEMS = 4,
+        CUE_SCRIPT_TABLE_ITEM_NAMES = 5
+    };
+
+    // ABI 14 の読込結果。text は現在の Game Session から借用する。found=0 の場合、行は返さない
+    typedef struct CueScriptTableRow
+    {
+        CueScriptString text;
+        int32_t attack;
+        int32_t price;
+        uint32_t found;
+    } CueScriptTableRow;
+
     typedef struct CueScriptTransform
     {
         float position[3];
@@ -194,6 +211,8 @@ extern "C"
         // ABI 9 の Module は追加の既定値と列挙選択肢数を書き込む
         CueScriptPropertyData data;
         uint32_t optionCount;
+        // ABI 13 で追加する。Asset の候補を絞る種別で、3 は汎用の Asset 参照
+        uint32_t assetKind;
     } CueScriptPropertyInfo;
 
     typedef uint64_t CueScriptInstance;
@@ -251,6 +270,9 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *rebind_input_action)(void *, CueScriptString, uint32_t, uint32_t, uint32_t);
         // ABI 12 の Object 状態取得。古い Module はここまでの Table を借用する
         CueScriptStatus(CUE_SCRIPT_CALL *get_active)(void *, CueScriptEntity, uint32_t *);
+        // ABI 14 のテーブル照会。行 ID が空の場合はテーブル ID と種別だけを検証する
+        CueScriptStatus(CUE_SCRIPT_CALL *read_table_row)(void *, CueScriptString, uint32_t, CueScriptString,
+                                                         CueScriptTableRow *);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる

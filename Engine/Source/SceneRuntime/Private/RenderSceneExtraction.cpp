@@ -13,7 +13,8 @@
 namespace cue
 {
 Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeObjectIds, SceneCameraSource a_camera,
-                                                std::optional<SceneInstanceHandle> a_selectionInstance)
+                                                std::optional<SceneInstanceHandle> a_selectionInstance,
+                                                std::optional<EntityHandle> a_selectedCamera)
 {
     try
     {
@@ -21,7 +22,6 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         std::optional<Error> validationError;
         bool hasAllocationFailure = false;
         bool hasDirtyTransform = false;
-        std::optional<EntityHandle> main;
         if (a_camera == SceneCameraSource::Main)
         {
             auto selected = a_world.main_camera();
@@ -29,13 +29,13 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
             {
                 return Result<SceneRenderSnapshot>::failure(*selected.try_error());
             }
-            main = selected.take_value();
+            a_selectedCamera = selected.take_value();
         }
         auto cameras = a_world.for_each<TransformComponent, CameraComponent>(
             [&](EntityHandle a_entity, TransformComponent &a_transform, CameraComponent &a_component) -> Result<void>
             {
-                // Editor の初期視点用の候補は描画値だけに反映し、World の選択には触れない
-                if (snapshot.camera || (a_camera == SceneCameraSource::Main && main != a_entity))
+                // Editor の候補選択と Runtime の Main Camera を同じ描画値へ変換する
+                if (snapshot.camera || (a_camera != SceneCameraSource::Preview && a_selectedCamera != a_entity))
                 {
                     return Result<void>::success();
                 }

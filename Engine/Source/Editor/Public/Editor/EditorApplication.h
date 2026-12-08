@@ -3,9 +3,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include <Editor/SceneDocument.h>
@@ -23,6 +25,17 @@ enum class EditorComponentKind
 {
     Mesh,
     Camera,
+};
+
+// Material の空 ID は既定の描画設定を表す
+using editorComponentValues = std::variant<math::floatTransform, SceneMeshDescriptor, SceneCameraDescriptor,
+                                            SceneMaterialDescriptor>;
+
+/// @brief Preview Snapshot へ渡す Camera の選択元
+enum class EditorPreviewCamera
+{
+    FirstActive,
+    GameView,
 };
 
 /// @brief Host が与える配置と ID 発行サービス。Native API は公開しない
@@ -69,7 +82,13 @@ class EditorApplication final
     /// @brief Owner Thread の停止前だけ Preview の存在を返す。World の借用は公開しない
     [[nodiscard]] bool has_preview() const noexcept;
     /// @brief Preview を同期し、描画側へ独立した所有値を返す。Owner Thread で直列に呼ぶ
-    [[nodiscard]] Result<SceneRenderSnapshot> preview_snapshot(bool a_includeObjectIds = false);
+    [[nodiscard]] Result<SceneRenderSnapshot> preview_snapshot(
+        bool a_includeObjectIds = false, EditorPreviewCamera a_camera = EditorPreviewCamera::FirstActive);
+    /// @brief 停止中の Game View に使う有効な Camera を選ぶ。空 ID で選択を解除する
+    /// Owner Thread 専用。無効な選択では以前の値を維持し、Scene の変更履歴は使わない
+    [[nodiscard]] Result<void> select_game_view_camera(std::string_view a_objectId);
+    /// @brief UI が構築中だけ借用する Camera の永続 ID。空は未選択を表す
+    [[nodiscard]] std::string_view game_view_camera_id() const noexcept;
     /// @brief 永続 Object ID の現在の Preview 姿勢を複写する。停止・別 Thread・未存在は拒否する
     [[nodiscard]] Result<math::floatTransform> read_preview_transform(std::string_view a_objectId) const;
     /// @brief 現在の Preview からワールド位置・回転を値で返す。Owner Thread 専用
@@ -102,6 +121,8 @@ class EditorApplication final
     /// @brief Mesh または Camera を一回の Undo 操作で外す。Mesh に割り当てた Material も同時に外す
     /// Owner Thread 専用。候補の検証・Preview 生成失敗時は正本と履歴を維持する
     [[nodiscard]] Result<void> remove_component(std::string_view a_objectId, EditorComponentKind a_kind);
+    /// @brief 一つの Component の設定を既存 Object に適用し、一回の Undo 操作として確定する
+    [[nodiscard]] Result<void> set_component_values(std::string_view a_objectId, const editorComponentValues &a_values);
     /// @brief 一回の Transform 操作として確定する。失敗時は Data と履歴を維持する
     [[nodiscard]] Result<void> set_transform(std::string_view a_objectId, const math::floatTransform &a_transform);
     /// @brief Mesh Object の Material を一回の Undo 操作として確定する。空文字列で割り当てを解除する
@@ -110,6 +131,11 @@ class EditorApplication final
     /// @brief Script の割当・設定を一回の Undo 操作で置き換える。未解決型も保存し、Preview では実行しない
     /// 候補の検証・Preview 生成失敗では正本・履歴を維持する。Transform Draft 中は拒否する
     [[nodiscard]] Result<void> set_scripts(std::string_view a_objectId, std::vector<ScriptDescriptor> a_scripts);
+    /// @brief 指定 Script の編集可能な値を一度に確定する。未指定は既定値へ戻す
+    /// 同じ Owner Thread 上で実行し、失敗時は割当・履歴を維持する
+    [[nodiscard]] Result<void> set_script_values(std::string_view a_objectId, std::string_view a_instanceId,
+                                                const ScriptTypeDescriptor &a_type,
+                                                std::optional<std::span<const ScriptPropertyValue>> a_values);
     /// @brief Project から削除済みの Script 型を Undo / Redo の値から除く。Owner Thread でのみ呼ぶ
     void forget_script_history(std::string_view a_typeId) noexcept;
     /// @brief Transform 編集の開始値を保持する。二重開始は拒否する
@@ -163,6 +189,7 @@ class EditorApplication final
     std::unique_ptr<SceneDocument> m_document;
     std::unique_ptr<World> m_world;
     std::optional<SceneInstanceHandle> m_instance;
+    std::string m_gameViewCameraId;
     bool m_isStopped = false;
     bool m_isMutating = false;
 };

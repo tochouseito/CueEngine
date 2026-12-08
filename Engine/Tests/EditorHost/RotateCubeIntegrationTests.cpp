@@ -4,11 +4,13 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 
+#include <Assets/DataTable.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Editor/EditorApplication.h>
@@ -23,6 +25,8 @@ namespace
 {
 using namespace std::chrono_literals;
 constexpr float k_editedX = 0.25f;
+constexpr std::string_view k_itemsId = "a88ba95e-8404-4a94-bcba-bc254148d401";
+constexpr std::string_view k_namesId = "a88ba95e-8404-4a94-bcba-bc254148d402";
 
 #define CHECK(...)                                                                                                     \
     do                                                                                                                 \
@@ -191,8 +195,8 @@ const cue::math::floatTransform *find_transform(const cue::PlayViewSnapshot &a_s
     return found == a_snapshot.transforms.end() ? nullptr : &found->transform;
 }
 
-/// @brief 別の更新 Tick で Cube の回転が進み、保存した位置は保持されることを確認する
-bool observe_rotation(cue::EditorHost &a_host, std::string_view a_id, bool a_isDebug)
+/// @brief 別の更新 Tick で Cube の回転が進み、想定する位置は保持されることを確認する
+bool observe_rotation(cue::EditorHost &a_host, std::string_view a_id, bool a_isDebug, float a_expectedX)
 {
     if (!wait_editor(a_host, [&]
                      {
@@ -209,8 +213,9 @@ bool observe_rotation(cue::EditorHost &a_host, std::string_view a_id, bool a_isD
     const auto *initial = a_host.play_view_snapshot();
     const auto tick = initial->tick;
     const auto start = *find_transform(*initial, a_id);
-    if (start.position.x != k_editedX)
+    if (start.position.x != a_expectedX)
     {
+        std::fprintf(stderr, "Cube position X: expected %.3f, got %.3f\n", a_expectedX, start.position.x);
         return false;
     }
     return wait_editor(a_host, [&]
@@ -232,8 +237,8 @@ bool observe_rotation(cue::EditorHost &a_host, std::string_view a_id, bool a_isD
                        });
 }
 
-/// @brief Inspector と同じ Transform 編集・保存を行い、再読込する Scene に目印を残す
-std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project)
+/// @brief Inspector と同じ編集経路で Transform とテーブル参照を割り当て、Scene に保存する
+std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, bool a_testTables)
 {
     const auto *sceneFile = a_project.startup_scene_file();
     if (!sceneFile)
@@ -253,6 +258,7 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project)
     }
     const auto id = cube->objectId;
     auto transform = *cube->transform;
+    auto scripts = cube->scripts;
     transform.position.x = k_editedX;
     cue::EditorApplicationConfig config;
     config.contentRoot = a_project.content_directory();
@@ -264,9 +270,21 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project)
     }
     auto &editor = **app.try_value();
     if (!succeeded(editor.select_object(id)) || !succeeded(editor.begin_transform_edit(id)) ||
-        !succeeded(editor.preview_transform(transform)) || !succeeded(editor.commit_transform_edit()) ||
-        !editor.document().is_dirty() || !succeeded(editor.save_scene(a_files, *sceneFile)) ||
-        editor.document().is_dirty())
+        !succeeded(editor.preview_transform(transform)) || !succeeded(editor.commit_transform_edit()))
+    {
+        return {};
+    }
+    if (a_testTables)
+    {
+        auto &properties = scripts.front().properties;
+        properties.push_back({"items", cue::ScriptPropertyKind::Asset, 0, false, std::string(k_itemsId)});
+        properties.push_back({"names", cue::ScriptPropertyKind::Asset, 0, false, std::string(k_namesId)});
+        if (!succeeded(editor.set_scripts(id, std::move(scripts))))
+        {
+            return {};
+        }
+    }
+    if (!editor.document().is_dirty() || !succeeded(editor.save_scene(a_files, *sceneFile)) || editor.document().is_dirty())
     {
         return {};
     }
@@ -277,14 +295,26 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project)
 /// @brief Project の実 DLL・Debug Play・製品 Package まで Editor の公開入口から実行する
 int wmain(int a_count, wchar_t **a_arguments)
 {
-    CHECK(a_count == 6);
+    const bool testTables = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--tables";
+    CHECK(a_count == 6 || testTables);
     const auto projectFile = argument_path(a_arguments[1]);
     CHECK(projectFile.is_absolute());
     auto files = cue::create_windows_file_system();
     CHECK(succeeded(files));
     auto project = cue::Project::load(**files.try_value(), projectFile);
     CHECK(succeeded(project) && project.try_value()->descriptor().scriptMode == cue::ProjectScriptMode::NativeCpp);
-    const auto id = edit_cube(**files.try_value(), *project.try_value());
+    auto &fileSystem = **files.try_value();
+    const auto &contentRoot = project.try_value()->content_directory();
+    const auto itemsCsv = contentRoot.join("Data/Items.csv");
+    if (testTables)
+    {
+        // 最初の取り込みで登録した ID を、Inspector の参照と再取り込みで共有する
+        const auto namesCsv = contentRoot.join("Data/ItemNames.csv");
+        CHECK(succeeded(itemsCsv) && succeeded(namesCsv));
+        CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *namesCsv.try_value(), k_namesId)));
+        CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *itemsCsv.try_value(), k_itemsId, k_namesId)));
+    }
+    const auto id = edit_cube(fileSystem, *project.try_value(), testTables);
     CHECK(!id.empty());
 
     auto builder = cue::create_windows_game_build_service(
@@ -326,12 +356,23 @@ int wmain(int a_count, wchar_t **a_arguments)
                           const auto *status = host.script_status();
                           return status && status->state == cue::EditorScriptState::Succeeded;
                       }, 240s));
-    CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false));
-    CHECK(succeeded(host.stop_play()) && wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }));
+    const auto waitStopped = [&] { return wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }); };
+    CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, testTables ? 0.12f : k_editedX));
+    CHECK(succeeded(host.stop_play()) && waitStopped());
     std::puts("Editor Play rotation passed");
+    if (testTables)
+    {
+        constexpr std::string_view updatedItems = "id,name_key,attack,price\niron_sword,item.iron_sword.name,15,300\n";
+        const auto contents = std::as_bytes(std::span{updatedItems.data(), updatedItems.size()});
+        CHECK(succeeded(fileSystem.replace_file(*itemsCsv.try_value(), contents)));
+        CHECK(succeeded(host.import_table_csv(*itemsCsv.try_value())));
+        CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, 0.15f));
+        CHECK(succeeded(host.stop_play()) && waitStopped());
+        std::puts("Editor Play table reimport passed: 12 -> 15 with Japanese name");
+    }
 
-    CHECK(succeeded(host.debug_play()) && observe_rotation(host, id, true));
-    CHECK(succeeded(host.stop_play()) && wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }));
+    CHECK(succeeded(host.debug_play()) && observe_rotation(host, id, true, testTables ? 0.15f : k_editedX));
+    CHECK(succeeded(host.stop_play()) && waitStopped());
     const auto afterPlay = host.read_preview_transform(id);
     CHECK(succeeded(afterPlay) && afterPlay.try_value()->position == saved.try_value()->position &&
           afterPlay.try_value()->rotation == saved.try_value()->rotation &&

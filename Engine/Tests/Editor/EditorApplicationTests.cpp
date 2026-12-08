@@ -1,5 +1,6 @@
 #include <Editor/EditorApplication.h>
 
+#include <array>
 #include <cstdio>
 #include <limits>
 #include <thread>
@@ -94,12 +95,73 @@ static int test_add_components()
     return 0;
 }
 
+/// @brief Component の値だけを対象にし、Script の一括操作と失敗を同じ履歴境界で検証する
+static int test_component_values()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    constexpr auto objectId = "20000000-0000-4000-8000-000000000001";
+    constexpr auto firstId = "20000000-0000-4000-8000-000000000002";
+    constexpr auto secondId = "20000000-0000-4000-8000-000000000003";
+    constexpr auto materialId = "20000000-0000-4000-8000-000000000004";
+    SceneDescriptor scene;
+    scene.sceneId = "20000000-0000-4000-8000-000000000005";
+    scene.name = "Component values";
+    SceneObjectDescriptor object;
+    object.objectId = objectId;
+    object.name = "Cube";
+    object.camera.emplace();
+    object.mesh.emplace();
+    object.material.emplace(SceneMaterialDescriptor{materialId});
+    const ScriptTypeDescriptor type{"test.Values", "Values", 1,
+        {{"speed", "Speed", ScriptPropertyKind::Number, 2}, {"enabled", "Enabled", ScriptPropertyKind::Boolean}}};
+    const ScriptDescriptor first{firstId, type.typeId, 1, false, {{"speed", ScriptPropertyKind::Number, 4}}};
+    const ScriptDescriptor second{secondId, type.typeId, 1, true, {{"speed", ScriptPropertyKind::Number, 8}}};
+    object.scripts = {first, second};
+    scene.objects.push_back(std::move(object));
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(editor_value(Scene::create(std::move(scene))), editor_config(ids)));
+    const auto camera = SceneCameraDescriptor{math::degrees_to_radians(50.0f), 0.25f, 200.0f};
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, camera).has_value());
+    const auto revision = app->document().revision();
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, camera).has_value() && app->document().revision() == revision);
+    CUE_EDITOR_CHECK(!app->set_component_values(objectId, SceneCameraDescriptor{1.0f, 100.0f, 10.0f}).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).camera->nearClip == 0.25f && app->document().revision() == revision);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).camera->nearClip == 0.1f);
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, objectId).camera->nearClip == 0.25f);
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, SceneMaterialDescriptor{}).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).mesh && !editor_object(*app, objectId).material);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).material->assetId == materialId);
+
+    const std::array values{first.properties.front(), ScriptPropertyValue{"enabled", ScriptPropertyKind::Boolean, 0, true}};
+    CUE_EDITOR_CHECK(app->set_script_values(objectId, secondId, type, std::span<const ScriptPropertyValue>(values)).has_value());
+    const auto &applied = editor_object(*app, objectId).scripts;
+    CUE_EDITOR_CHECK(applied.front() == first && applied.back().instanceId == secondId && applied.back().isEnabled &&
+                     applied.back().properties.front().number == 4 && applied.back().properties.back().boolean);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).scripts.back() == second);
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, objectId).scripts.back().properties.size() == 2);
+
+    auto invalid = values;
+    invalid.front().number = 10;
+    invalid.back().kind = ScriptPropertyKind::Number;
+    CUE_EDITOR_CHECK(!app->set_script_values(objectId, secondId, type,
+                                            std::span<const ScriptPropertyValue>(invalid)).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).scripts.back().properties.front().number == 4);
+    CUE_EDITOR_CHECK(app->set_script_values(objectId, secondId, type, std::nullopt).has_value());
+    const auto &reset = editor_object(*app, objectId).scripts.back();
+    CUE_EDITOR_CHECK(reset.instanceId == secondId && reset.isEnabled && reset.properties.front().number == 2 &&
+                     !reset.properties.back().boolean);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).scripts.back().properties.front().number == 4);
+    return 0;
+}
+
 /// @brief Scene 操作・Preview の同一性・失敗時維持と Owner Thread を検証する
 int main()
 {
     using namespace cue;
     using namespace cue::tests;
     CUE_EDITOR_CHECK(test_add_components() == 0);
+    CUE_EDITOR_CHECK(test_component_values() == 0);
     unsigned ids = 0;
     bool failWorld = false;
     auto created = EditorApplication::create(std::nullopt, editor_config(ids, &failWorld));

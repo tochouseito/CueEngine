@@ -23,7 +23,8 @@ namespace
 constexpr std::string_view k_legacyMagic = "CUEPACK1";
 constexpr std::string_view k_indexedMagic = "CUEPACK2";
 constexpr std::string_view k_sceneMagic = "CUEPACK3";
-constexpr std::string_view k_packMagic = "CUEPACK4";
+constexpr std::string_view k_shaderMagic = "CUEPACK4";
+constexpr std::string_view k_tableMagic = "CUEPACK5";
 constexpr std::size_t k_headerSize = 16;
 constexpr std::size_t k_assetIdSize = 36;
 constexpr std::size_t k_legacyEntrySize = 56;
@@ -39,10 +40,11 @@ constexpr std::size_t k_maxShaderKeySize = 4096;
 constexpr std::size_t k_minDxbcSize = 32;
 constexpr std::uint64_t k_maxShaderBytecodeSize = 16 * 1024 * 1024;
 constexpr std::uint64_t k_maxTotalShaderSize = 64 * 1024 * 1024;
+constexpr std::uint64_t k_maxPackedTableBytes = 64 * 1024 * 1024;
 
 /// @brief Pack Writer の型番号を読み、型ごとの読み込み容量を検証する
 std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_size, bool a_hasScene,
-                                        bool a_hasShaders) noexcept
+                                        bool a_hasShaders, bool a_hasTables) noexcept
 {
     switch (a_kind)
     {
@@ -71,6 +73,12 @@ std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_s
         if (a_hasScene && a_size != 0 && a_size <= k_maxSceneSize)
         {
             return AssetKind::Prefab;
+        }
+        break;
+    case 7:
+        if (a_hasTables && a_size != 0 && a_size <= k_maxDataTableBytes)
+        {
+            return AssetKind::Table;
         }
         break;
     }
@@ -343,11 +351,13 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     if (!headerRead.has_value())
         return indexResult::failure(*headerRead.try_error());
     const auto header = headerRead.try_value()->bytes();
-    const std::string_view magic(reinterpret_cast<const char *>(header.data()), k_packMagic.size());
+    const std::string_view magic(reinterpret_cast<const char *>(header.data()), k_tableMagic.size());
     const bool isLegacy = magic == k_legacyMagic;
     m_hasIndexedDependencies = !isLegacy;
-    m_usesCookedShaders = magic == k_packMagic;
-    const bool hasScene = magic == k_sceneMagic || m_usesCookedShaders;
+    m_usesCookedShaders = magic == k_shaderMagic;
+    const bool hasTables = magic == k_tableMagic;
+    const bool acceptsShaders = m_usesCookedShaders || hasTables;
+    const bool hasScene = magic == k_sceneMagic || acceptsShaders;
     const auto count = read_number<std::uint32_t>(header, 8);
     const auto dependencyCount = read_number<std::uint32_t>(header, 12);
     // V1 の末尾は予約値。V3 の Scene は複数の Model／Material を直接参照する
@@ -368,6 +378,7 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     m_index.reserve(count);
     std::uint32_t nextDependency = 0;
     std::uint64_t totalShaderSize = 0;
+    std::uint64_t totalTableSize = 0;
     for (std::uint32_t row = 0; row < count; ++row)
     {
         if (m_stop.stop_requested())
@@ -376,7 +387,8 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         const std::string_view assetId(reinterpret_cast<const char *>(record.data()), k_assetIdSize);
         const auto offset = read_number<std::uint64_t>(record, 40);
         const auto size = read_number<std::uint64_t>(record, 48);
-        const auto kind = read_asset_kind(read_number<std::uint32_t>(record, 36), size, hasScene, m_usesCookedShaders);
+        const auto kind = read_asset_kind(read_number<std::uint32_t>(record, 36), size, hasScene, acceptsShaders,
+                                          hasTables);
         // Pack Writer は ID 順に格納する。重複・範囲の重なり・未知の型・不正な容量を拒否する
         if (!is_valid_asset_id(assetId) || (!m_index.empty() && m_index.back().id.text() >= assetId) ||
             !kind || offset != nextOffset || size > a_fileSize - nextOffset)
@@ -387,16 +399,26 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
                 {ErrorCategory::InvalidArgument, "AssetPack.format_version:" + std::string(assetId)});
         if (*kind == AssetKind::Shader)
         {
+            m_usesCookedShaders = true;
             totalShaderSize += size;
             if (totalShaderSize > k_maxTotalShaderSize)
                 return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.shader_budget"});
+        }
+        if (*kind == AssetKind::Table)
+        {
+            totalTableSize += size;
+            if (totalTableSize > k_maxPackedTableBytes)
+            {
+                return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.table_budget"});
+            }
         }
         if (!isLegacy)
         {
             const auto dependency = read_number<std::uint32_t>(record, 60);
             const auto number = read_number<std::uint32_t>(record, 64);
             const bool hasObjects = *kind == AssetKind::Scene || *kind == AssetKind::Prefab;
-            const auto maxForEntry = hasObjects ? count : (*kind == AssetKind::Shader ? 0u : 1u);
+            const auto maxForEntry = hasObjects ? count :
+                (*kind == AssetKind::Shader || *kind == AssetKind::Table ? 0u : 1u);
             if (dependency != nextDependency || number > maxForEntry || number > dependencyCount - nextDependency ||
                 read_number<std::uint32_t>(record, 68) != 0)
                 return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_range"});
@@ -493,7 +515,7 @@ Result<void> AssetPack::load_metadata()
             return Result<void>::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
         // Scene 本文と依存の照合は、Scene の Schema が分かる Loader に委ねる
         if (entry.id.kind() == AssetKind::Scene || entry.id.kind() == AssetKind::Shader ||
-            entry.id.kind() == AssetKind::Prefab)
+            entry.id.kind() == AssetKind::Prefab || entry.id.kind() == AssetKind::Table)
             continue;
         if (entry.id.kind() == AssetKind::Model)
         {
@@ -861,6 +883,48 @@ Result<PrefabResource> AssetPack::read_prefab(const AssetId &a_id, std::stop_tok
     catch (const std::bad_alloc &)
     {
         return prefabResult::failure({ErrorCategory::PlatformFailure, "AssetPack.prefab_allocation"});
+    }
+}
+
+Result<std::vector<std::pair<std::string, DataTable>>> AssetPack::read_tables(std::stop_token a_stop) const
+{
+    using tableResult = Result<std::vector<std::pair<std::string, DataTable>>>;
+    if (!m_cursorFile && !m_asyncFile)
+    {
+        return tableResult::failure({ErrorCategory::InvalidState, "AssetPack.closed"});
+    }
+    try
+    {
+        std::vector<std::pair<std::string, DataTable>> tables;
+        for (const auto &entry : m_index)
+        {
+            if (a_stop.stop_requested())
+            {
+                return tableResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+            }
+            if (entry.id.kind() != AssetKind::Table)
+            {
+                continue;
+            }
+            const auto read = read_range(entry.offset, static_cast<std::size_t>(entry.size), a_stop);
+            if (!read.has_value())
+            {
+                return tableResult::failure(*read.try_error());
+            }
+            auto table = decode_data_table(read.try_value()->bytes());
+            if (!table.has_value())
+            {
+                auto error = std::move(*table.try_error());
+                error.operation += ":" + entry.id.text();
+                return tableResult::failure(std::move(error));
+            }
+            tables.emplace_back(entry.id.text(), table.take_value());
+        }
+        return tableResult::success(std::move(tables));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return tableResult::failure({ErrorCategory::PlatformFailure, "AssetPack.table_allocation"});
     }
 }
 

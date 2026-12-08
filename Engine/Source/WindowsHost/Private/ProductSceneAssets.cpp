@@ -61,6 +61,8 @@ Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(const A
             { return a_pack->read_scene_buffer(a_id, a_stop); },
             [a_pack](const AssetId &a_id, std::stop_token a_stop)
             { return a_pack->read_prefab(a_id, a_stop); },
+            [a_pack](std::stop_token a_stop)
+            { return a_pack->read_tables(a_stop); },
         });
     }
     catch (const std::bad_alloc &)
@@ -77,6 +79,11 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
         return assetResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});
     try
     {
+        auto tables = a_manager.preload_tables(a_stop);
+        if (!tables.has_value())
+        {
+            return assetResult::failure(std::move(*tables.try_error()));
+        }
         std::set<std::string_view> modelIds;
         std::set<std::string_view> materialIds;
         // 非 Active Object も後で有効化できるよう、Scene が持つ直接参照はすべて対象にする

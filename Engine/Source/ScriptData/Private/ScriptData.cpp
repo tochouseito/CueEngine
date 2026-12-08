@@ -108,6 +108,9 @@ Result<void> validate_script_type(const ScriptTypeDescriptor &a_type)
         if (!is_valid_script_id(field.id) || !valid_label(property.displayName) ||
             field.kind == PropertyValueKind::Invalid || !script_property_accepts(property, property.default_value()) ||
             (property.kind != ScriptPropertyKind::Enum && !property.options.empty()) ||
+            (property.assetKind != ScriptAssetKind::Any &&
+             (property.kind != ScriptPropertyKind::Asset ||
+              (!is_loadable_script_asset_kind(property.assetKind) && !is_script_table_kind(property.assetKind)))) ||
             property.options.size() > k_maxScriptPropertyOptions)
             return invalid("Script.type_property");
         for (std::size_t option = 0; option < property.options.size(); ++option)

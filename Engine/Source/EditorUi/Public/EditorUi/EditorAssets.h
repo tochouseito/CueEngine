@@ -19,6 +19,8 @@ enum class EditorAssetKind
     Material,
     ModelSource,
     Model,
+    TableSource,
+    DataTable,
 };
 
 /// @brief Asset の表示に必要な所有値。Script の Path は代表の cpp を指す
@@ -53,6 +55,8 @@ struct EditorScriptReferenceChoice final
     ScriptPropertyKind kind;
     std::string id;
     std::string name;
+    ScriptAssetKind assetKind = ScriptAssetKind::Any;
+    Path path;
 };
 
 /// @brief Host が検証した削除対象と影響範囲を Frame 中だけ借用する

@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 
+#include <Assets/DataTable.h>
 #include <Editor/EditorApplication.h>
 #include <EditorIde/ScriptSource.h>
 #include <Project/Project.h>
@@ -82,6 +83,35 @@ int main()
     CHECK(project.has_value() && project.try_value()->startup_scene_file());
     const auto &game = *project.try_value();
     const auto &sceneFile = *game.startup_scene_file();
+    // CSV の再取込を拒否した場合も、直前の正常な Snapshot と Asset ID を維持する
+    const auto namesCsv = root.join("Content/Data/ItemNames.csv");
+    const auto itemsCsv = root.join("Content/Data/Items.csv");
+    CHECK(namesCsv.has_value() && itemsCsv.has_value());
+    CHECK(write(files, root, "Content/Data/ItemNames.csv", "\xef\xbb\xbfkey,ja\r\nitems.sword,\"鉄の剣, 改\"\r\n"));
+    CHECK(write(files, root, "Content/Data/Items.csv", "id,name_key,attack,price\niron_sword,items.sword,12,300\n"));
+    auto names = import_data_table(files, game.content_directory(), *namesCsv.try_value(),
+                                   "20000000-0000-4000-8000-000000000001");
+    auto items = import_data_table(files, game.content_directory(), *itemsCsv.try_value(),
+                                   "20000000-0000-4000-8000-000000000002");
+    CHECK(names.has_value() && names.try_value()->snapshot.find("items.sword")->text == "鉄の剣, 改");
+    CHECK(items.has_value() && items.try_value()->snapshot.find("iron_sword")->attack == 12);
+    CHECK(write(files, root, "Content/Data/Items.csv", "id,name_key,attack,price\niron_sword,items.missing,15,300\n"));
+    auto rejected = import_data_table(files, game.content_directory(), *itemsCsv.try_value(), {});
+    CHECK(!rejected.has_value() && rejected.try_error()->operation.find(":2: name_key:") != std::string::npos);
+    CHECK(!cook_data_tables(files, game.content_directory()).has_value());
+    auto lastGood = read_data_table_asset(files, items.try_value()->definition);
+    CHECK(lastGood.has_value() && lastGood.try_value()->snapshot.find("iron_sword")->attack == 12);
+    CHECK(write(files, root, "Content/Data/Items.csv", "price,attack,id,name_key\n300,15,iron_sword,items.sword\n"));
+    auto updated = import_data_table(files, game.content_directory(), *itemsCsv.try_value(), {});
+    CHECK(updated.has_value() && updated.try_value()->assetId == items.try_value()->assetId &&
+          updated.try_value()->snapshot.find("iron_sword")->attack == 15);
+    auto cooked = cook_data_tables(files, game.content_directory());
+    CHECK(cooked.has_value() && cooked.try_value()->size() == 2);
+    const auto payload = std::ranges::find(*cooked.try_value(), updated.try_value()->assetId, &CookedDataTable::assetId);
+    CHECK(payload != cooked.try_value()->end());
+    auto decoded = decode_data_table(payload->payload);
+    CHECK(decoded.has_value() && decoded.try_value()->find("iron_sword")->attack == 15);
+
     auto loaded = Scene::load(files, sceneFile);
     CHECK(loaded.has_value());
     auto created = EditorApplication::create(loaded.take_value(), {sceneFile, game.content_directory()});

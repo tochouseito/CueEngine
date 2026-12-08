@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Legacy', 'NativeCpp')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Legacy', 'NativeCpp', 'NativeCppTables')][string]$Mode,
     [Parameter(Mandatory)][string]$EngineRoot,
     [Parameter(Mandatory)][string]$CMake,
     [Parameter(Mandatory)][string]$Toolchain,
@@ -18,6 +18,7 @@ $taskParent = [IO.Directory]::CreateDirectory((Join-Path $EngineRoot 'out')).Ful
 $taskRoot = Join-Path $taskParent ('r' + [Guid]::NewGuid().ToString('N').Substring(0, 7))
 New-Item -ItemType Directory -Path $taskRoot | Out-Null
 $taskProject = Join-Path $taskRoot 'Game'
+$taskTestTables = $Mode -eq 'NativeCppTables'
 
 try
 {
@@ -42,26 +43,103 @@ try
         $taskProjectFile = Join-Path $taskProject 'RotateNative.cueproj'
     }
 
+    if ($taskTestTables)
+    {
+        $taskLayout = ConvertFrom-StringData ([IO.File]::ReadAllText($taskProjectFile))
+        $taskContent = Join-Path $taskProject $taskLayout.contentRoot
+        $taskSource = Join-Path $taskProject $taskLayout.sourceRoot
+
+        # 実際の CSV を Editor と製品の両方で使い、Script の型付き参照と日本語の保持を検証する
+        $taskData = [IO.Directory]::CreateDirectory((Join-Path $taskContent 'Data')).FullName
+        [IO.File]::WriteAllText((Join-Path $taskData 'Items.csv'),
+            "id,name_key,attack,price`niron_sword,item.iron_sword.name,12,300`n")
+        [IO.File]::WriteAllText((Join-Path $taskData 'ItemNames.csv'), "key,ja`nitem.iron_sword.name,鉄の剣`n")
+        [IO.File]::WriteAllText((Join-Path $taskSource 'RotateCube.cpp'), @'
+#include <Script/ModuleEntry.h>
+
+namespace
+{
+/// @brief Inspector で指定した二つの表を Script から参照するテスト用 Behaviour
+class RotateCubeBehaviour final : public cue::Behaviour
+{
+  public:
+    /// @brief Scene が参照する設定項目を登録する
+    [[nodiscard]] static cue::ScriptRegistration registration();
+
+    /// @brief 表から取得した攻撃力を、Editor と製品のフレームで観測可能な位置へ反映する
+    void start() override
+    {
+        const auto sword = open_table(m_items).get("iron_sword");
+        const auto name = open_table(m_names).get(sword.nameKey);
+        if (name.ja != "鉄の剣" || sword.price != 300)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "RotateCube.test_table_values"};
+        }
+        transform.position.x = static_cast<float>(sword.attack) / 100.0f;
+        auto camera = find_by_name("Camera");
+        if (!camera.has_value())
+        {
+            throw *camera.try_error();
+        }
+        auto selected = camera.try_value()->set_main_camera();
+        if (!selected.has_value())
+        {
+            throw *selected.try_error();
+        }
+    }
+
+    /// @brief Script が設定した位置を保持しながら Cube を回転させる
+    void update() override
+    {
+        if (m_isRotating)
+        {
+            transform.rotate.y += m_speedDegrees * delta_time_seconds();
+        }
+    }
+
+  private:
+    cue::TableRef<cue::ItemRow> m_items;
+    cue::TableRef<cue::ItemNameRow> m_names;
+    float m_speedDegrees = 90.0f;
+    bool m_isRotating = true;
+};
+
+CUE_BEGIN_SCRIPT_PROPERTIES(RotateCubeBehaviour, "sample.RotateCube", "Rotate Cube", 1)
+    CUE_PROPERTY("speed", m_speedDegrees, 90.0f);
+    CUE_PROPERTY("isRotating", m_isRotating, true);
+    CUE_PROPERTY("items", m_items, {});
+    CUE_PROPERTY("names", m_names, {});
+CUE_END_SCRIPT_PROPERTIES()
+} // namespace
+
+CUE_DEFINE_SCRIPT(RotateCubeBehaviour, RotateCubeBehaviour::registration())
+'@)
+    }
+
     $taskDescriptor = [IO.File]::ReadAllText($taskProjectFile)
     if (($Mode -eq 'Legacy' -and ($taskDescriptor -cnotmatch '(?m)^formatVersion=1\r?$' -or
                                   $taskDescriptor -cmatch '(?m)^scriptMode=')) -or
-        ($Mode -eq 'NativeCpp' -and $taskDescriptor -cnotmatch '(?m)^scriptMode=native-cpp\r?$'))
+        ($Mode -ne 'Legacy' -and $taskDescriptor -cnotmatch '(?m)^scriptMode=native-cpp\r?$'))
     {
         throw "Unexpected script mode in $taskProjectFile"
     }
     $taskHash = (Get-FileHash -LiteralPath $taskProjectFile).Hash
 
-    & $EditorTest $taskProjectFile $EngineRoot $CMake $Toolchain $VcpkgRoot
+    $taskEditorArguments = @($taskProjectFile, $EngineRoot, $CMake, $Toolchain, $VcpkgRoot)
+    if ($taskTestTables) { $taskEditorArguments += '--tables' }
+    & $EditorTest @taskEditorArguments
     if ($LASTEXITCODE -ne 0) { throw "Editor integration failed: $LASTEXITCODE" }
 
-    # 成果物を別 CWD から実行し、Editor の編集値と回転が製品にも届くことを確認する
-    & $AppTest (Join-Path $taskProject 'Build/Windows/x64/Release/App') --rotation-only 0.25
+    # 成果物を別 CWD から実行し、製品での姿勢と CSV 再取り込み後の攻撃力を確認する
+    $taskExpectedX = if ($taskTestTables) { '0.15' } else { '0.25' }
+    & $AppTest (Join-Path $taskProject 'Build/Windows/x64/Release/App') --rotation-only $taskExpectedX
     if ($LASTEXITCODE -ne 0) { throw "Release App rotation failed: $LASTEXITCODE" }
     if ((Get-FileHash -LiteralPath $taskProjectFile).Hash -ne $taskHash)
     {
         throw 'The existing project descriptor was rewritten'
     }
     Write-Output "$Mode Release App rendered and rotated the edited Cube"
+    if ($taskTestTables) { Write-Output 'Release App table passed: 15 with Japanese name' }
 }
 catch
 {

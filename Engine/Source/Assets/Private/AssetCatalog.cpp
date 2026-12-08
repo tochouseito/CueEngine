@@ -168,6 +168,7 @@ struct CatalogEntries final
     std::vector<TextureAsset> textures;
     std::vector<MaterialAsset> materials;
     std::vector<ModelAsset> models;
+    std::vector<DataTableAsset> tables;
 };
 
 /// @brief ID 順の索引を参照し、一時文字列を確保せず検索する
@@ -248,6 +249,16 @@ Result<CatalogEntries> scan_catalog(IFileSystem &a_files, const Path &a_root)
                 values.models.push_back(model.take_value());
                 continue;
             }
+            if (has_extension(path, ".cuetable"))
+            {
+                auto table = read_data_table_asset(a_files, path);
+                if (!table.has_value())
+                {
+                    return Result<CatalogEntries>::failure(*table.try_error());
+                }
+                values.tables.push_back(table.take_value());
+                continue;
+            }
             const bool isMeta = has_extension(path, k_metaExtension);
             if (!isMeta && !has_extension(path, ".cuemat"))
             {
@@ -280,10 +291,16 @@ Result<CatalogEntries> scan_catalog(IFileSystem &a_files, const Path &a_root)
         }
     }
     if (!sort_unique_ids(values.textures) || !sort_unique_ids(values.materials) || !sort_unique_ids(values.models) ||
+        !sort_unique_ids(values.tables) ||
         std::ranges::any_of(values.materials, [&](const MaterialAsset &a_material)
         { return find_asset(values.textures, a_material.assetId) != nullptr; }) ||
         std::ranges::any_of(values.models, [&](const ModelAsset &a_model)
-        { return find_asset(values.textures, a_model.assetId) || find_asset(values.materials, a_model.assetId); }))
+        { return find_asset(values.textures, a_model.assetId) || find_asset(values.materials, a_model.assetId); }) ||
+        std::ranges::any_of(values.tables, [&](const DataTableAsset &a_table)
+        {
+            return find_asset(values.textures, a_table.assetId) || find_asset(values.materials, a_table.assetId) ||
+                   find_asset(values.models, a_table.assetId);
+        }))
     {
         return Result<CatalogEntries>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
     }
@@ -391,6 +408,12 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
         catalog.m_textures = std::move(entries.try_value()->textures);
         catalog.m_materials = std::move(entries.try_value()->materials);
         catalog.m_models = std::move(entries.try_value()->models);
+        catalog.m_tables = std::move(entries.try_value()->tables);
+        auto tablesValid = validate_data_table_links(catalog.m_tables);
+        if (!tablesValid.has_value())
+        {
+            return Result<AssetCatalog>::failure(*tablesValid.try_error());
+        }
         for (const auto &material : catalog.m_materials)
         {
             if (material.baseColorTexture)
@@ -449,6 +472,9 @@ Result<void> AssetCatalog::lookup(const AssetId &a_id) const
         return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.shader_requires_pack"});
     case AssetKind::Prefab:
         return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.prefab_requires_pack"});
+    case AssetKind::Table:
+        return find_asset(m_tables, a_id.text()) ? Result<void>::success() :
+            Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.missing_table"});
     }
     return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.asset_kind"});
 }
@@ -520,6 +546,11 @@ std::span<const MaterialAsset> AssetCatalog::materials() const noexcept
 std::span<const ModelAsset> AssetCatalog::models() const noexcept
 {
     return m_models;
+}
+
+std::span<const DataTableAsset> AssetCatalog::tables() const noexcept
+{
+    return m_tables;
 }
 
 /// @brief PNG の境界と重複 ID を検証してから新規サイドカーを公開する

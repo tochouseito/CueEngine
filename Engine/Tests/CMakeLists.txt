@@ -803,7 +803,7 @@ if(WIN32)
         set_target_properties(CueRotateCubeIntegrationTests PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
         add_dependencies(CueRotateCubeIntegrationTests CueEditorHost CueProjectTool CueGameAppProcessTests)
-        foreach(taskMode IN ITEMS Legacy NativeCpp)
+        foreach(taskMode IN ITEMS Legacy NativeCpp NativeCppTables)
             add_test(NAME Cue.RotateCube.${taskMode} COMMAND pwsh -NoProfile -NonInteractive -File
                 "${CMAKE_CURRENT_SOURCE_DIR}/EditorHost/RotateCubeIntegrationTests.ps1"
                 -Mode "${taskMode}" -EngineRoot "${PROJECT_SOURCE_DIR}" -CMake "${CMAKE_COMMAND}"

@@ -6,6 +6,7 @@
 #include <limits>
 
 #include <Script/Behaviour.h>
+#include <Script/DataTable.h>
 
 namespace cue
 {
@@ -17,6 +18,40 @@ CueScriptString borrow(std::string_view a_text) noexcept
     return {a_text.data(), static_cast<std::uint32_t>(a_text.size())};
 }
 } // namespace
+
+Result<std::optional<detail::ScriptTableRecord>> detail::ScriptTableAccess::read(
+    const GameObject &a_object, std::string_view a_assetId, ScriptAssetKind a_kind, std::string_view a_rowId)
+{
+    using TableResult = Result<std::optional<ScriptTableRecord>>;
+    auto &api = a_object.m_api;
+    if (api.abiVersion <= CUE_SCRIPT_ABI_VERSION_13 || api.structSize < sizeof(CueScriptEngineApi) ||
+        !api.read_table_row)
+    {
+        return TableResult::failure({ErrorCategory::InvalidState, "Script.table_api"});
+    }
+    if (a_assetId.empty() || a_assetId.size() > k_maxScriptPropertyTextBytes ||
+        a_rowId.size() > (std::numeric_limits<std::uint32_t>::max)() || !is_script_table_kind(a_kind))
+    {
+        return TableResult::failure({ErrorCategory::InvalidArgument, "Script.table_id"});
+    }
+
+    CueScriptTableRow row{};
+    auto read = script_result(api.read_table_row(api.context, borrow(a_assetId),
+                                               static_cast<std::uint32_t>(a_kind), borrow(a_rowId), &row));
+    if (auto *error = read.try_error())
+    {
+        return TableResult::failure(std::move(*error));
+    }
+    if (row.found == 0)
+    {
+        return TableResult::success(std::nullopt);
+    }
+    if (row.found != 1 || a_rowId.empty() || !row.text.data || row.text.size == 0)
+    {
+        return TableResult::failure({ErrorCategory::InvalidArgument, "Script.table_row_value"});
+    }
+    return TableResult::success(ScriptTableRecord{std::string(row.text.data, row.text.size), row.attack, row.price});
+}
 
 Result<void> script_result(CueScriptStatus a_status)
 {

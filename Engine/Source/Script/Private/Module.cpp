@@ -213,7 +213,8 @@ struct ScriptModule::State final
         *a_info = {borrow(property.propertyId), borrow(property.displayName),
                    {static_cast<std::uint32_t>(property.kind), property.defaultNumber, property.defaultBoolean ? 1u : 0u},
                    property.access.isEditable ? 1u : 0u, property.access.isPersistent ? 1u : 0u,
-                   {borrow(property.defaultText), {}}, static_cast<std::uint32_t>(property.options.size())};
+                   {borrow(property.defaultText), {}}, static_cast<std::uint32_t>(property.options.size()),
+                   static_cast<std::uint32_t>(property.assetKind)};
         std::copy(property.defaultVector.begin(), property.defaultVector.end(), a_info->data.vector);
         return {};
     }

@@ -116,11 +116,16 @@ if(DEFINED CUE_APP_INPUTS_SOURCE)
     cue_app_validate_path("${CUE_APP_COOK_CACHE}")
     cue_app_validate_path("${CUE_APP_SHADER_MANIFEST}")
     find_program(taskPowerShell NAMES pwsh REQUIRED)
+    set(taskTableCookerArguments)
+    if(DEFINED CUE_APP_TABLE_COOKER AND NOT CUE_APP_TABLE_COOKER STREQUAL "")
+        cue_app_validate_path("${CUE_APP_TABLE_COOKER}")
+        list(APPEND taskTableCookerArguments -DataTableCooker "${CUE_APP_TABLE_COOKER}")
+    endif()
     execute_process(COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File
         "${CMAKE_CURRENT_LIST_DIR}/CookGameAssets.ps1" -ContentRoot "${CUE_APP_CONTENT_ROOT}"
         -OutputFile "${taskCandidateAssets}" -StartupScene "${CUE_STARTUP_SCENE}" -ToolCache "${CUE_APP_COOK_CACHE}"
         -TargetPlatform "${CUE_APP_PLATFORM}" -TargetArchitecture "${CUE_APP_ARCHITECTURE}" -PackStartupScene
-        -ShaderManifest "${CUE_APP_SHADER_MANIFEST}"
+        -ShaderManifest "${CUE_APP_SHADER_MANIFEST}" ${taskTableCookerArguments}
         OUTPUT_VARIABLE taskSceneId OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 else()
     file(STRINGS "${CUE_COOKED_SCENE_ID_FILE}" taskSceneId ENCODING UTF-8)

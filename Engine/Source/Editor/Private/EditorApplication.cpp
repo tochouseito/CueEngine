@@ -129,13 +129,88 @@ bool EditorApplication::has_preview() const noexcept
 {
     return std::this_thread::get_id() == m_owner && !m_isStopped && !m_isMutating && m_world != nullptr;
 }
-Result<SceneRenderSnapshot> EditorApplication::preview_snapshot(bool a_includeObjectIds)
+Result<SceneRenderSnapshot> EditorApplication::preview_snapshot(bool a_includeObjectIds, EditorPreviewCamera a_camera)
 {
     auto synchronized = synchronize_preview();
     if (!synchronized.has_value())
         return Result<SceneRenderSnapshot>::failure(*synchronized.try_error());
     const ScopedFlag mutation(m_isMutating);
-    return extract_render_scene(*m_world, a_includeObjectIds);
+    if (a_camera == EditorPreviewCamera::FirstActive)
+    {
+        return extract_render_scene(*m_world, a_includeObjectIds);
+    }
+
+    // Scene 編集で World が再生成されても、永続 ID から現在の Entity を解決する
+    std::optional<EntityHandle> selected;
+    if (!m_gameViewCameraId.empty())
+    {
+        const auto &scene = m_document->scene().descriptor();
+        const auto index = find_object(scene, m_gameViewCameraId);
+        if (index < scene.objects.size() && scene.objects[index].camera)
+        {
+            auto entity = m_world->find_by_id(*m_instance, m_gameViewCameraId);
+            if (!entity.has_value())
+            {
+                return Result<SceneRenderSnapshot>::failure(*entity.try_error());
+            }
+            selected = entity.take_value();
+        }
+    }
+    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, SceneCameraSource::Selected, std::nullopt,
+                                         selected);
+    if (snapshot.has_value() && !snapshot.try_value()->camera)
+    {
+        m_gameViewCameraId.clear();
+    }
+    return snapshot;
+}
+
+Result<void> EditorApplication::select_game_view_camera(std::string_view a_objectId)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (a_objectId.empty())
+    {
+        m_gameViewCameraId.clear();
+        return Result<void>::success();
+    }
+    const auto &scene = m_document->scene().descriptor();
+    const auto index = find_object(scene, a_objectId);
+    if (!m_world || !m_instance || index == scene.objects.size() || !scene.objects[index].camera)
+    {
+        return Result<void>::failure(operation_error("Editor.game_view.camera_unavailable"));
+    }
+    auto entity = m_world->find_by_id(*m_instance, a_objectId);
+    if (!entity.has_value())
+    {
+        return Result<void>::failure(*entity.try_error());
+    }
+    auto active = m_world->is_active(*entity.try_value());
+    if (!active.has_value())
+    {
+        return Result<void>::failure(*active.try_error());
+    }
+    if (!*active.try_value())
+    {
+        return Result<void>::failure(operation_error("Editor.game_view.camera_unavailable"));
+    }
+    try
+    {
+        m_gameViewCameraId.assign(a_objectId);
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.game_view.camera_selection_allocation"});
+    }
+}
+
+std::string_view EditorApplication::game_view_camera_id() const noexcept
+{
+    return m_gameViewCameraId;
 }
 Result<const TransformComponent *> EditorApplication::find_preview_transform(std::string_view a_objectId) const
 {
@@ -312,6 +387,7 @@ Result<void> EditorApplication::new_scene(std::string_view a_name)
             return Result<void>::failure(*preview.try_error());
         replace_preview(preview.take_value());
         m_document = std::move(document);
+        m_gameViewCameraId.clear();
         return Result<void>::success();
     }
     catch (const std::bad_alloc &)
@@ -394,6 +470,7 @@ Result<void> EditorApplication::open_scene(IFileSystem &a_files, const Path &a_f
             return Result<void>::failure(*preview.try_error());
         replace_preview(preview.take_value());
         m_document = std::move(document);
+        m_gameViewCameraId.clear();
         return Result<void>::success();
     }
     catch (const std::bad_alloc &)
@@ -938,6 +1015,66 @@ Result<void> EditorApplication::remove_component(std::string_view a_objectId, Ed
     }
 }
 
+Result<void> EditorApplication::set_component_values(std::string_view a_objectId,
+                                                     const editorComponentValues &a_values)
+{
+    if (const auto *transform = std::get_if<math::floatTransform>(&a_values))
+    {
+        return set_transform(a_objectId, *transform);
+    }
+    if (const auto *material = std::get_if<SceneMaterialDescriptor>(&a_values))
+    {
+        return set_material(a_objectId, material->assetId);
+    }
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.component_values.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.component_values.object"});
+        }
+        auto &object = descriptor.objects[index];
+        if (const auto *mesh = std::get_if<SceneMeshDescriptor>(&a_values); mesh && object.mesh)
+        {
+            if (object.mesh->assetId == mesh->assetId)
+            {
+                return Result<void>::success();
+            }
+            object.mesh = *mesh;
+        }
+        else if (const auto *camera = std::get_if<SceneCameraDescriptor>(&a_values); camera && object.camera)
+        {
+            const auto &before = *object.camera;
+            if (camera->verticalFovRadians == before.verticalFovRadians && camera->nearClip == before.nearClip &&
+                camera->farClip == before.farClip)
+            {
+                return Result<void>::success();
+            }
+            object.camera = *camera;
+        }
+        else
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.component_values.missing"});
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.component_values.callback"});
+    }
+}
+
 Result<void> EditorApplication::set_material(std::string_view a_objectId, std::string_view a_assetId)
 {
     auto access = check_access();
@@ -1034,6 +1171,72 @@ Result<void> EditorApplication::set_scripts(std::string_view a_objectId, std::ve
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_scripts.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_script_values(std::string_view a_objectId, std::string_view a_instanceId,
+                                                  const ScriptTypeDescriptor &a_type,
+                                                  std::optional<std::span<const ScriptPropertyValue>> a_values)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.script_values.editing"));
+    }
+    try
+    {
+        const auto &descriptor = m_document->scene().descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.script_values.object"});
+        }
+        auto scripts = descriptor.objects[index].scripts;
+        const auto script = std::ranges::find(scripts, a_instanceId, &ScriptDescriptor::instanceId);
+        if (script == scripts.end())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.script_values.instance"});
+        }
+        auto binding = validate_script_binding(*script, a_type);
+        if (!binding.has_value())
+        {
+            return binding;
+        }
+        if (a_values)
+        {
+            for (const auto &value : *a_values)
+            {
+                auto applied = apply_script_property_edit(*script, a_type, value);
+                if (!applied.has_value())
+                {
+                    return applied;
+                }
+            }
+        }
+        else
+        {
+            // 参照の既定値も保存し、Asset Cook が Scene の依存を収集できるようにする
+            for (const auto &property : a_type.properties)
+            {
+                if (property.can_edit())
+                {
+                    auto applied = apply_script_property_edit(*script, a_type, property.default_value());
+                    if (!applied.has_value())
+                    {
+                        return applied;
+                    }
+                }
+            }
+        }
+        return set_scripts(a_objectId, std::move(scripts));
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.script_values.callback"});
     }
 }
 

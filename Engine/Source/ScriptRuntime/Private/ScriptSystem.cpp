@@ -15,6 +15,7 @@
 #include <tracy/Tracy.hpp>
 #endif
 
+#include <Assets/DataTable.h>
 #include <Assets/ResourceManager.h>
 #include <Foundation/Utf8.h>
 #include <Runtime/Components/CameraComponent.h>
@@ -190,6 +191,59 @@ struct ScriptSystem::State final
         if (!state || !state->callbackWorld)
             return nullptr;
         return state->callbackWorld;
+    }
+
+    /// @brief Game Session の読込済みテーブルを照会し、行の文字列を現在の ABI 呼出へ借用する
+    static CueScriptStatus CUE_SCRIPT_CALL read_table_row(void *a_context, CueScriptString a_id, std::uint32_t a_kind,
+                                                          CueScriptString a_rowId, CueScriptTableRow *a_row) noexcept
+    {
+        try
+        {
+            if (!callback_world(a_context) || !a_id.data || a_id.size == 0 ||
+                a_id.size > k_maxScriptPropertyTextBytes || (a_rowId.size != 0 && !a_rowId.data) || !a_row)
+            {
+                return status(1, "Script.table_context");
+            }
+            const auto &state = *static_cast<State *>(a_context);
+            if (!state.assets)
+            {
+                return status(1, "Script.table_unavailable");
+            }
+            DataTableKind kind;
+            switch (a_kind)
+            {
+            case CUE_SCRIPT_TABLE_ITEMS:
+                kind = DataTableKind::Items;
+                break;
+            case CUE_SCRIPT_TABLE_ITEM_NAMES:
+                kind = DataTableKind::ItemNames;
+                break;
+            default:
+                return status(1, "Script.table_kind");
+            }
+            const auto *table = state.assets->find_table({a_id.data, a_id.size});
+            if (!table)
+            {
+                return status(1, "Script.table_missing");
+            }
+            if (table->kind != kind)
+            {
+                return status(1, "Script.table_kind");
+            }
+            *a_row = {};
+            if (a_rowId.size != 0)
+            {
+                if (const auto *row = table->find({a_rowId.data, a_rowId.size}))
+                {
+                    *a_row = {text(row->text), row->attack, row->price, 1};
+                }
+            }
+            return {};
+        }
+        catch (...)
+        {
+            return status(3, "Script.table_exception");
+        }
     }
 
     /// @brief 削除を予約した Entity からも、その Callback の元の Scene に属する要求だけを回収する
@@ -1577,6 +1631,10 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         {
             apiSize = offsetof(CueScriptEngineApi, get_active);
         }
+        else if (version <= CUE_SCRIPT_ABI_VERSION_13)
+        {
+            apiSize = offsetof(CueScriptEngineApi, read_table_row);
+        }
         state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
                          State::get_transform, State::set_transform, State::find_by_name, State::report,
                          State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
@@ -1586,7 +1644,7 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::set_active, State::destroy_entity, State::set_parent, State::get_parent,
                          State::get_world_transform, State::set_base_color, State::set_material, State::request_scene,
                          State::scene_load_status, State::loaded_scene, State::cancel_scene_load, State::unload_scene,
-                         State::read_input_action, State::rebind_input_action, State::get_active};
+                         State::read_input_action, State::rebind_input_action, State::get_active, State::read_table_row};
         return SystemResult::success(std::make_unique<ScriptSystem>(CreateToken{}, std::move(state)));
     }
     catch (...)

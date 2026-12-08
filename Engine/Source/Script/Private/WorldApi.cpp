@@ -113,7 +113,7 @@ Result<void> GameObject::set_active(bool a_active) const
 Result<bool> GameObject::is_active() const
 {
     const bool hasActive = m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_11 &&
-                           m_api.structSize >= sizeof(CueScriptEngineApi);
+                           m_api.structSize >= offsetof(CueScriptEngineApi, read_table_row);
     auto result = query<std::uint32_t, &CueScriptEngineApi::get_active>(m_api, hasActive, m_entity);
     if (const auto *error = result.try_error())
     {

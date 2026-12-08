@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include <Assets/ResourceManager.h>
 #include <Foundation/ScopedFlag.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
@@ -51,6 +52,12 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
             return SessionResult::failure(*instance.try_error());
         if (a_assets != nullptr)
         {
+            // Play 側も World の初期化前に今回の Table を固定する
+            auto tables = a_assets->preload_tables();
+            if (!tables.has_value())
+            {
+                return SessionResult::failure(std::move(*tables.try_error()));
+            }
             scenes = std::make_unique<SceneStreaming>(*a_assets, *instance.try_value(), std::move(a_scenes));
         }
         auto attached = attach_scene_scripts(a_scene, *world, *instance.try_value());

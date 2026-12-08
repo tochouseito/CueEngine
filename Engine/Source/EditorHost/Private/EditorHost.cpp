@@ -248,6 +248,7 @@ struct EditorHost::EditingState final
     std::vector<EditorAssetFolder> assetFolders;
     std::vector<EditorMaterialChoice> materials;
     std::vector<EditorScriptReferenceChoice> scriptReferences;
+    std::vector<DataTableAsset> dataTables;
     std::vector<ModelAsset> models;
     std::vector<SceneViewMeshBounds> meshBounds;
     std::shared_ptr<const ProjectTextureCache> textureCache;
@@ -859,6 +860,7 @@ Result<void> EditorHost::apply_project_change()
     editing.assetFolders.clear();
     editing.materials.clear();
     editing.scriptReferences.clear();
+    editing.dataTables.clear();
     editing.models.clear();
     editing.meshBounds = std::move(m_pendingProject->meshBounds);
     editing.textureCache = std::move(m_pendingProject->textureCache);
@@ -1324,8 +1326,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             context.canOpenProject = can_open_project();
             context.hasAssetBrowser = m_project && context.isProjectOpen;
             context.canManageAssets = context.hasAssetBrowser && context.canOpenProject;
+            context.projectFile = m_project ? std::string_view(m_project->file().utf8()) : std::string_view{};
             context.assetFolders = m_editing->assetFolders;
             context.scriptReferences = m_editing->scriptReferences;
+            context.dataTables = m_editing->dataTables;
             context.materials = m_editing->materials;
             const auto *removal = m_editing->scriptRemoval ? &*m_editing->scriptRemoval : nullptr;
             EditorScriptRemovalView removalView;
@@ -1411,6 +1415,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 m_editing->sceneViewCamera = sceneCameraPose;
             }
             context.sceneViewCamera = m_editing->sceneViewCamera;
+            if (m_editing->application)
+            {
+                context.gameViewCameraId = m_editing->application->game_view_camera_id();
+            }
             context.sceneCameraTransform = sceneCameraPose;
             std::vector<EditorSceneViewCameraMarker> cameraMarkers;
             if (context.isSceneViewEnabled && m_editing->application)
@@ -1530,16 +1538,12 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             // Project 選択後だけ World を同期する。未選択 Frame は Camera / Mesh のない所有値を渡す
             const bool includeObjectIds = viewVisibility.isSceneVisible &&
                                           (viewVisibility.showSceneGizmos || scenePick.has_value());
-            auto snapshot = m_editing->application->preview_snapshot(includeObjectIds);
+            const auto camera = m_hasSceneView ? EditorPreviewCamera::GameView : EditorPreviewCamera::FirstActive;
+            auto snapshot = m_editing->application->preview_snapshot(includeObjectIds, camera);
             if (!snapshot.has_value())
                 return Result<void>::failure(*snapshot.try_error());
             frameScene = snapshot.take_value();
             hasFrameScene = true;
-            if (m_hasSceneView)
-            {
-                // 編集用の候補 Camera を実行用 Game View の Main Camera に流用しない
-                frameScene.camera.reset();
-            }
         }
         if (m_hasSceneView && views.isPrimaryVisible && m_editing)
         {
@@ -2095,6 +2099,28 @@ bool EditorHost::can_edit_script_sources() const noexcept
     return can_open_project() && m_editing->application && m_project && m_project->descriptor().gameTarget.has_value();
 }
 
+Result<void> EditorHost::import_table_csv(const Path &a_csv, std::string_view a_namesAssetId)
+{
+    if (!m_project || !can_open_project())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.table_import_busy"});
+    }
+    auto id = create_windows_uuid();
+    if (!id.has_value())
+    {
+        return Result<void>::failure(*id.try_error());
+    }
+    auto imported = import_data_table(*m_windows.file_system(), m_project->content_directory(), a_csv,
+                                      *id.try_value(), a_namesAssetId);
+    if (!imported.has_value())
+    {
+        return Result<void>::failure(*imported.try_error());
+    }
+    m_editing->needsAssetRefresh = true;
+    m_editing->notice = editor_text(m_editing->language, "Table imported.", "テーブルを取り込みました。");
+    return Result<void>::success();
+}
+
 Result<void> EditorHost::refresh_editor_assets()
 {
     m_editing->needsAssetRefresh = false;
@@ -2138,6 +2164,7 @@ Result<void> EditorHost::refresh_editor_assets()
         m_editing->scriptReferences = content == m_editing->assetFolders.end()
             ? std::vector<EditorScriptReferenceChoice>{}
             : collect_script_reference_choices(files, *content, *catalog.try_value());
+        m_editing->dataTables.assign(catalog.try_value()->tables().begin(), catalog.try_value()->tables().end());
         m_editing->models = std::move(models);
         return Result<void>::success();
     }
@@ -2521,6 +2548,8 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 editing.notice = editor_text(editing.language, "Texture registered.", "テクスチャを登録しました。");
                 return Result<void>::success();
             }
+            case EditorActionKind::ImportDataTable:
+                return import_table_csv(action.assetPath, action.tableNamesAssetId);
             case EditorActionKind::ImportModel:
             {
                 if (!m_project || !can_open_project())
@@ -2553,6 +2582,27 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                         editing.materials.end())
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.material_missing"});
                 return app->set_material(action.objectId, action.materialAssetId);
+            case EditorActionKind::SetComponentValues:
+            {
+                if (editing.play && editing.play->state() == PlayState::Describing)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.edit_locked"});
+                }
+                const auto *mesh = std::get_if<SceneMeshDescriptor>(&action.componentValues);
+                if (mesh && mesh->assetId != k_cubeMeshId &&
+                    std::ranges::find(editing.models, mesh->assetId, &ModelAsset::assetId) == editing.models.end())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.model_missing"});
+                }
+                const auto *material = std::get_if<SceneMaterialDescriptor>(&action.componentValues);
+                if (material && !material->assetId.empty() &&
+                    std::ranges::find(editing.materials, material->assetId, &EditorMaterialChoice::assetId) ==
+                        editing.materials.end())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.material_missing"});
+                }
+                return app->set_component_values(action.objectId, action.componentValues);
+            }
             case EditorActionKind::InspectScriptRemoval:
             {
                 if (!can_edit_script_sources())
@@ -2594,6 +2644,8 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             }
             case EditorActionKind::SetGameConfiguration:
                 return request_game_configuration(action.gameConfiguration);
+            case EditorActionKind::SetGameViewCamera:
+                return app->select_game_view_camera(action.objectId);
             case EditorActionKind::CreateScript:
                 return request_script_creation(action.scriptName);
             case EditorActionKind::SetPlayTransform:
@@ -2694,6 +2746,77 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                     return Result<void>::failure(std::move(error));
                 }
                 return requested;
+            }
+            case EditorActionKind::ResetScriptValues:
+            case EditorActionKind::PasteScriptValues:
+            {
+                if (!editing.play)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.script.types"});
+                }
+                if (editing.play->state() == PlayState::Describing)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.edit_locked"});
+                }
+                const auto &types = editing.play->types();
+                const auto type = std::ranges::find(types, action.scriptTypeId, &ScriptTypeDescriptor::typeId);
+                if (type == types.end())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
+                }
+                const auto &objects = app->document().scene().descriptor().objects;
+                const auto reference_error = [&](ScriptPropertyKind a_kind, std::string_view a_id,
+                                                 ScriptAssetKind a_assetKind) -> const char *
+                {
+                    if (a_id.empty())
+                    {
+                        return nullptr;
+                    }
+                    if (a_kind == ScriptPropertyKind::Object)
+                    {
+                        return std::ranges::find(objects, a_id, &SceneObjectDescriptor::objectId) == objects.end()
+                            ? "EditorHost.script.object_ref" : nullptr;
+                    }
+                    if (a_kind == ScriptPropertyKind::Asset || a_kind == ScriptPropertyKind::Scene ||
+                        a_kind == ScriptPropertyKind::Prefab)
+                    {
+                        const bool isBuiltin = a_kind == ScriptPropertyKind::Asset && a_id == k_cubeMeshId &&
+                            (a_assetKind == ScriptAssetKind::Any || a_assetKind == ScriptAssetKind::Model);
+                        const bool found = std::ranges::any_of(editing.scriptReferences, [&](const auto &a_ref)
+                        {
+                            return a_kind == a_ref.kind && a_id == a_ref.id &&
+                                   (a_assetKind == ScriptAssetKind::Any || a_assetKind == a_ref.assetKind);
+                        });
+                        if (!isBuiltin && !found)
+                        {
+                            return "EditorHost.script.asset_ref";
+                        }
+                    }
+                    return nullptr;
+                };
+                if (action.kind == EditorActionKind::ResetScriptValues)
+                {
+                    for (const auto &property : type->properties)
+                    {
+                        const auto *error = reference_error(property.kind, property.defaultText, property.assetKind);
+                        if (property.can_edit() && error)
+                        {
+                            return Result<void>::failure({ErrorCategory::InvalidArgument, error});
+                        }
+                    }
+                    return app->set_script_values(action.objectId, action.scriptInstanceId, *type, std::nullopt);
+                }
+                for (const auto &value : action.scriptValues)
+                {
+                    const auto *metadata = type->find_property(value.propertyId);
+                    const auto assetKind = metadata ? metadata->assetKind : ScriptAssetKind::Any;
+                    if (const auto *error = reference_error(value.kind, value.text, assetKind))
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, error});
+                    }
+                }
+                return app->set_script_values(action.objectId, action.scriptInstanceId, *type,
+                                              std::span<const ScriptPropertyValue>(action.scriptValues));
             }
             case EditorActionKind::AddScript:
             case EditorActionKind::RemoveScript:

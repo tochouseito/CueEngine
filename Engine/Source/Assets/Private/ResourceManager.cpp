@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <new>
@@ -223,6 +224,9 @@ struct ResourceManager::State final
     ResourceCache<ModelResource> models;
     ResourceCache<SceneResource> scenes;
     ResourceCache<PrefabResource> prefabs;
+    // Script の実行中は保持予算に関係なく同じ世代の Table を返す
+    std::map<std::string, DataTable, std::less<>> tables;
+    bool hasPreloadedTables = false;
     std::mutex cacheMutex;
     std::map<AssetId, Cached> cached;
     std::size_t maxCachedBytes = 0;
@@ -286,6 +290,51 @@ void ResourceManager::clear_cached() noexcept
 {
     const std::lock_guard lock(m_state->cacheMutex);
     m_state->cached.clear();
+}
+
+Result<void> ResourceManager::preload_tables(std::stop_token a_stop)
+{
+    if (a_stop.stop_requested())
+    {
+        return Result<void>::failure(cancelled());
+    }
+    if (m_state->hasPreloadedTables || !m_state->loaders.readTables)
+    {
+        return Result<void>::success();
+    }
+    try
+    {
+        auto loaded = m_state->loaders.readTables(a_stop);
+        if (!loaded.has_value())
+        {
+            return Result<void>::failure(std::move(*loaded.try_error()));
+        }
+        decltype(m_state->tables) candidate;
+        for (auto &[id, table] : *loaded.try_value())
+        {
+            if (!is_valid_asset_id(id) || !candidate.try_emplace(std::move(id), std::move(table)).second)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "ResourceManager.table_id"});
+            }
+        }
+        if (a_stop.stop_requested())
+        {
+            return Result<void>::failure(cancelled());
+        }
+        m_state->tables.swap(candidate);
+        m_state->hasPreloadedTables = true;
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "ResourceManager.table_allocation"});
+    }
+}
+
+const DataTable *ResourceManager::find_table(std::string_view a_assetId) const noexcept
+{
+    const auto found = m_state->tables.find(a_assetId);
+    return found == m_state->tables.end() ? nullptr : &found->second;
 }
 
 Result<std::unique_ptr<ResourceManager>> ResourceManager::create(ResourceLoaders a_loaders)

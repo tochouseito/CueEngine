@@ -5,6 +5,7 @@
 
 #include <Math/Scalar.h>
 #include <Script/AsyncRequests.h>
+#include <Script/Behaviour.h>
 #include <Script/Require.h>
 
 namespace cue
@@ -112,6 +113,20 @@ void GameObjectRef::set_material(const ScriptLoadedAsset &a_asset) const
 void GameObjectRef::clear_material() const
 {
     script::require(script::require(try_object()).set_material({}));
+    GameObject::CallbackScope::current()->m_script.m_asyncRequests.cancel_material_application(m_entity);
+}
+
+void GameObjectRef::set_material(const LoadedMaterial &a_asset) const
+{
+    set_material(a_asset.m_asset);
+}
+
+ScriptAssetRequest GameObjectRef::set_material_async(const MaterialRef &a_material, scriptAsyncError a_failed) const
+{
+    (void)script::require(try_object());
+    auto &callback = *GameObject::CallbackScope::current();
+    return callback.m_script.m_asyncRequests.apply_material(callback.object, m_entity, a_material.id,
+                                                            std::move(a_failed));
 }
 
 void GameObjectRef::set_base_color_texture(const ScriptLoadedAsset &a_asset) const
@@ -126,6 +141,11 @@ void GameObjectRef::set_base_color_texture(const ScriptLoadedAsset &a_asset) con
 void GameObjectRef::clear_base_color_texture() const
 {
     script::require(script::require(try_object()).clear_base_color_texture());
+}
+
+void GameObjectRef::set_base_color_texture(const LoadedTexture &a_asset) const
+{
+    set_base_color_texture(a_asset.m_asset);
 }
 
 CameraRef::CameraRef(Result<GameObject> a_object) : m_object(std::move(a_object))

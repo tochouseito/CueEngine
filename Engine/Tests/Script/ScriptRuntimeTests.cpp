@@ -179,7 +179,9 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_2
+    const auto expected = g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12
+                              ? offsetof(CueScriptEngineApi, read_table_row)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_2
                               ? offsetof(CueScriptEngineApi, change_transform)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_3
                               ? offsetof(CueScriptEngineApi, request_asset)
@@ -199,6 +201,10 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     {
         // 旧 Module の末尾にある入力の読み取りと再割り当ても有効なままにする
         g_checkedLegacyPrefix = a_api->read_input_action && a_api->rebind_input_action;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12)
+    {
+        g_checkedLegacyPrefix = a_api->get_active != nullptr;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -244,7 +250,7 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_disable(void *a_context, CueScriptInstanc
     return status;
 }
 
-/// @brief 旧 DLL と同じく ABI 6 で追加した Access 領域へ書き込まない
+/// @brief 旧 DLL の版で定義されていた領域だけを書き込む
 CueScriptStatus CUE_SCRIPT_CALL legacy_property_info(void *, std::uint32_t a_type, std::uint32_t a_index,
                                                     CueScriptPropertyInfo *a_output) noexcept
 {
@@ -257,6 +263,20 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_property_info(void *, std::uint32_t a_typ
         a_output->propertyId = property.propertyId;
         a_output->displayName = property.displayName;
         a_output->defaultValue = property.defaultValue;
+        if (g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_6)
+        {
+            a_output->isEditable = property.isEditable;
+            a_output->isPersistent = property.isPersistent;
+        }
+        if (g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_9)
+        {
+            a_output->data = property.data;
+            a_output->optionCount = property.optionCount;
+        }
+        if (g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_13)
+        {
+            a_output->assetKind = property.assetKind;
+        }
     }
     return status;
 }
@@ -282,10 +302,7 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         a_api->structSize = hasLifecycle                           ? sizeof(CueScriptModuleApi)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
                                                                    : offsetof(CueScriptModuleApi, set_extended_property);
-        if (a_version < CUE_SCRIPT_ABI_VERSION_6)
-        {
-            a_api->property_info = legacy_property_info;
-        }
+        a_api->property_info = legacy_property_info;
         a_api->start = legacy_start;
         a_api->update = [](void *a_context, CueScriptInstance a_instance, const CueScriptEngineApi *a_engine,
                            CueScriptEntity a_entity, CueScriptUpdateContext)
@@ -998,14 +1015,14 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 11〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 13〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10, CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8,
-          CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6, CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4,
-          CUE_SCRIPT_ABI_VERSION_3, CUE_SCRIPT_ABI_VERSION_2})
+         {CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12, CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10,
+          CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6,
+          CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4, CUE_SCRIPT_ABI_VERSION_3, CUE_SCRIPT_ABI_VERSION_2})
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
         g_legacyAbi = version;

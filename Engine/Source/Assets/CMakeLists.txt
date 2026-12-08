@@ -3,6 +3,7 @@ add_library(Cue.Assets STATIC
     Private/AssetCatalog.cpp
     Private/AssetId.cpp
     Private/AssetPack.cpp
+    Private/DataTable.cpp
     Private/MeshData.cpp
     Private/ModelAsset.cpp
     Private/ResourceManager.cpp

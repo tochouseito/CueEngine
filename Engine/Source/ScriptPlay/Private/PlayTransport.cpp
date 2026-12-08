@@ -29,7 +29,7 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 6;
+constexpr std::uint32_t k_version = 7;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -546,6 +546,10 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
             }
             ScriptPropertyDescriptor descriptor{std::move(value.propertyId), std::move(name), value.kind, value.number,
                 value.boolean, {editable != 0, persistent != 0}, std::move(value.text), value.vector};
+            if (descriptor.kind == ScriptPropertyKind::Asset)
+            {
+                descriptor.assetKind = static_cast<ScriptAssetKind>(a_reader.u32());
+            }
             if (descriptor.kind == ScriptPropertyKind::Enum)
             {
                 const auto count = a_reader.u32();
@@ -1522,6 +1526,10 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
             payload.text(property.displayName);
             payload.u32(property.access.isEditable ? 1u : 0u);
             payload.u32(property.access.isPersistent ? 1u : 0u);
+            if (property.kind == ScriptPropertyKind::Asset)
+            {
+                payload.u32(static_cast<std::uint32_t>(property.assetKind));
+            }
             if (property.kind == ScriptPropertyKind::Enum)
             {
                 payload.u32(static_cast<std::uint32_t>(property.options.size()));

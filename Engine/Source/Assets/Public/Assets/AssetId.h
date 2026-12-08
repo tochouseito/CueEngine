@@ -15,7 +15,8 @@ enum class AssetKind
     Model,
     Scene,
     Shader,
-    Prefab
+    Prefab,
+    Table
 };
 
 /// @brief 永続 ID と期待する Asset の種類を組み合わせた検索キー

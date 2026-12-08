@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -325,25 +326,9 @@ void request_material(std::vector<EditorAction> &a_actions, std::string_view a_o
     a_actions.push_back(std::move(action));
 }
 
-/// @brief 登録済み Material を安定した ID で選ぶ。同名の Asset も個別に選択できる
-void draw_material_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                           std::vector<EditorAction> &a_actions, std::string_view a_currentId)
-{
-    for (const auto &choice : a_context.materials)
-    {
-        ImGui::PushID(choice.assetId.c_str());
-        const bool selected = ImGui::Selectable(choice.name.c_str(), choice.assetId == a_currentId);
-        ImGui::PopID();
-        if (selected && choice.assetId != a_currentId)
-        {
-            request_material(a_actions, a_object.objectId, choice.assetId);
-        }
-    }
-}
-
 /// @brief Scene の Material 参照を表示し、停止中は Project 内の登録済み Material へ変更する
 void draw_material_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                             std::vector<EditorAction> &a_actions, bool a_isTransformEditing)
+                             EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
 {
     if (!a_object.mesh)
         return;
@@ -360,22 +345,14 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
         ImGui::TextWrapped("%s", label);
         return;
     }
-    const EditorDisabledScope disabled(!a_context.canManageAssets || a_isTransformEditing);
-    ImGui::SetNextItemWidth(-1);
-    if (!ImGui::BeginCombo("##Material", label))
+    const EditorDisabledScope disabled(!a_canEdit);
+    EditorIdScope objectId(a_object.objectId.c_str());
+    ScriptPropertyValue value{"material", ScriptPropertyKind::Asset, 0, false, std::string(id)};
+    if (draw_inspector_reference("##Material", defaultLabel, value, ScriptAssetKind::Material, {}, a_context,
+                                 a_state, a_canEdit))
     {
-        return;
+        request_material(a_actions, a_object.objectId, value.text);
     }
-    struct ComboScope final
-    {
-        /// @brief 操作要求の確保に失敗しても Combo Popup を閉じる
-        ~ComboScope() { ImGui::EndCombo(); }
-    } combo;
-    if (ImGui::Selectable(defaultLabel, id.empty()) && !id.empty())
-    {
-        request_material(a_actions, a_object.objectId, {});
-    }
-    draw_material_choices(a_object, a_context, a_actions, id);
 }
 
 /// @brief 選択 Object の Component 候補を表示し、Host に編集要求だけを渡す
@@ -436,7 +413,16 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
                                                    !a_context.materials.empty()))
     {
         const MenuScope menu;
-        draw_material_choices(a_object, a_context, a_actions, {});
+        for (const auto &choice : a_context.materials)
+        {
+            ImGui::PushID(choice.assetId.c_str());
+            const bool selected = ImGui::Selectable(choice.name.c_str());
+            ImGui::PopID();
+            if (selected)
+            {
+                request_material(a_actions, a_object.objectId, choice.assetId);
+            }
+        }
     }
     if (ImGui::BeginMenu(a_context.text("Script", "スクリプト"),
                          !a_context.scriptTypes.empty() && a_object.scripts.size() < k_maxScriptsPerObject))
@@ -498,10 +484,19 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
                              const SceneDocument &a_document, EditorUiState &a_state,
                              std::vector<EditorAction> &a_actions)
 {
-    const auto drawSection = [](bool a_isPresent, const char *a_label, const auto &a_draw, bool *a_keep = nullptr)
+    const bool canEdit = !a_context.isPlaying && !a_context.isPlayBusy && !a_document.is_transform_editing();
+    const auto drawSection = [&](bool a_isPresent, const char *a_label, const auto &a_draw, bool *a_keep,
+                                 const auto &a_values)
     {
-        if (!a_isPresent || !ImGui::CollapsingHeader(a_label, a_keep, ImGuiTreeNodeFlags_DefaultOpen) ||
-            (a_keep && !*a_keep))
+        if (!a_isPresent)
+        {
+            return false;
+        }
+        constexpr bool hasValueMenu = !std::is_same_v<std::decay_t<decltype(a_values)>, std::nullptr_t>;
+        const auto flags = ImGuiTreeNodeFlags_DefaultOpen | (hasValueMenu ? ImGuiTreeNodeFlags_AllowOverlap : 0);
+        const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        const bool isOpen = ImGui::CollapsingHeader(a_label, a_keep, flags);
+        if (a_keep && !*a_keep)
         {
             return false;
         }
@@ -512,8 +507,37 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
             /// @brief 描画中に例外が出ても ID Stack を復元する
             ~SectionIdScope() { ImGui::PopID(); }
         } sectionId;
-        a_draw();
-        return true;
+        if constexpr (hasValueMenu)
+        {
+            EditorIdScope objectId(a_object.objectId.c_str());
+            using Value = std::decay_t<decltype(a_values())>;
+            const auto *copied = a_state.componentClipboard
+                ? std::get_if<editorComponentValues>(&*a_state.componentClipboard) : nullptr;
+            const bool canPaste = copied && std::holds_alternative<Value>(*copied);
+            if (canEdit && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+            {
+                ImGui::OpenPopup("##ComponentValuesMenu");
+            }
+            const auto &style = ImGui::GetStyle();
+            const float width = ImGui::CalcTextSize("...").x + 2 * style.FramePadding.x;
+            ImGui::SameLine(right - width - (a_keep ? ImGui::GetFrameHeight() : 0.0f));
+            const auto operation = draw_inspector_value_menu(a_context, canEdit, canPaste);
+            if (operation == EditorValueOperation::Copy)
+            {
+                a_state.componentClipboard = editorComponentValues(a_values());
+            }
+            else if (operation == EditorValueOperation::Reset || operation == EditorValueOperation::Paste)
+            {
+                emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+                a_actions.back().componentValues = operation == EditorValueOperation::Reset
+                    ? editorComponentValues(Value{}) : *copied;
+            }
+        }
+        if (isOpen)
+        {
+            a_draw();
+        }
+        return isOpen;
     };
 
     const bool isTransformVisible = drawSection(true,
@@ -527,12 +551,12 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
             {
                 draw_authoring_transform(a_context, a_state, a_actions);
             }
-        });
+        }, nullptr, [&] { return a_object.transform.value_or(math::floatTransform{}); });
     if (!isTransformVisible)
     {
         finish_hidden_transform(a_state, a_actions);
     }
-    const bool canRemove = !a_context.isPlaying && !a_context.isPlayBusy && !a_document.is_transform_editing();
+    const bool canRemove = canEdit;
     const auto remove = [&](EditorComponentKind a_kind)
     {
         emit_editor_action(a_actions, EditorActionKind::RemoveComponent, a_object.objectId);
@@ -542,8 +566,19 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     drawSection(a_object.mesh.has_value(), a_context.text("Mesh###InspectorMesh", "メッシュ###InspectorMesh"), [&]
     {
         const auto &id = a_object.mesh->assetId;
-        ImGui::TextUnformatted(id == k_cubeMeshId ? a_context.text("Cube", "キューブ") : id.c_str());
-    }, canRemove ? &keepMesh : nullptr);
+        draw_inspector_field_label(a_context.text("Model", "モデル"));
+        const bool canEditModel = canEdit && a_context.canManageAssets;
+        EditorDisabledScope disabled(!canEditModel);
+        EditorIdScope objectId(a_object.objectId.c_str());
+        ScriptPropertyValue value{"model", ScriptPropertyKind::Asset, 0, false, id == k_cubeMeshId ? std::string{} : id};
+        if (draw_inspector_reference("##Model", a_context.text("Cube", "キューブ"), value,
+                                     ScriptAssetKind::Model, {}, a_context, a_state, canEditModel))
+        {
+            emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+            a_actions.back().componentValues = value.text.empty() ? SceneMeshDescriptor{}
+                                                                  : SceneMeshDescriptor{std::move(value.text)};
+        }
+    }, canRemove ? &keepMesh : nullptr, [&] { return *a_object.mesh; });
     if (!keepMesh)
     {
         remove(EditorComponentKind::Mesh);
@@ -552,16 +587,17 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     drawSection(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
     {
         ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
-    }, canRemove ? &keepCamera : nullptr);
+    }, canRemove ? &keepCamera : nullptr, [&] { return *a_object.camera; });
     if (!keepCamera)
     {
         remove(EditorComponentKind::Camera);
     }
     bool keepMaterial = true;
-    drawSection(a_object.material.has_value(),
+    drawSection(a_object.mesh.has_value(),
         a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
-        [&] { draw_material_inspector(a_object, a_context, a_actions, a_document.is_transform_editing()); },
-        canRemove && a_context.canManageAssets ? &keepMaterial : nullptr);
+        [&] { draw_material_inspector(a_object, a_context, a_state, a_actions, canEdit && a_context.canManageAssets); },
+        canRemove && a_context.canManageAssets && a_object.material ? &keepMaterial : nullptr,
+        [&] { return a_object.material.value_or(SceneMaterialDescriptor{}); });
     if (!keepMaterial)
     {
         request_material(a_actions, a_object.objectId, {});
@@ -571,8 +607,8 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
         {
             const auto &scene = a_context.isPlaying && a_context.playScene ? *a_context.playScene
                                                                           : a_document.scene().descriptor();
-            draw_script_inspector(a_object, scene.objects, a_context, a_actions);
-        });
+            draw_script_inspector(a_object, scene.objects, a_context, a_state, a_actions, canEdit);
+        }, nullptr, nullptr);
 }
 } // namespace
 

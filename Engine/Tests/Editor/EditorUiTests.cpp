@@ -122,6 +122,36 @@ int test_add_component_ui()
     CUE_EDITOR_UI_CHECK(inspector->StateStorage.GetInt(transformHeader, -1) == 1 &&
                         inspector->StateStorage.GetInt(meshHeader, -1) == 1);
 
+    cue::math::floatTransform moved;
+    moved.position.x = 3.0f;
+    CUE_EDITOR_UI_CHECK(app->set_transform(objectId, moved).has_value());
+    const auto transformMenu = ImHashStr("...##ComponentValues", 0, ImHashStr(objectId.c_str(), 0, transformHeader));
+    const auto chooseValueOperation = [&](const char *a_label)
+    {
+        ImGui::ActivateItemByID(transformMenu);
+        auto actions = frame(*ui, app->document(), display);
+        if (!actions.has_value() || !actions.try_value()->empty() || context->OpenPopupStack.empty() ||
+            !context->OpenPopupStack.back().Window)
+        {
+            return actions;
+        }
+        ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID(a_label));
+        return frame(*ui, app->document(), display);
+    };
+    auto copied = chooseValueOperation("Copy Values");
+    CUE_EDITOR_UI_CHECK(copied.has_value() && copied.try_value()->empty() && context->OpenPopupStack.empty());
+    auto reset = chooseValueOperation("Reset Values");
+    CUE_EDITOR_UI_CHECK(reset.has_value() && reset.try_value()->size() == 1);
+    const auto &resetAction = reset.try_value()->front();
+    CUE_EDITOR_UI_CHECK(resetAction.kind == cue::EditorActionKind::SetComponentValues && resetAction.objectId == objectId);
+    CUE_EDITOR_UI_CHECK(std::get<cue::math::floatTransform>(resetAction.componentValues).position.x == 0.0f);
+    CUE_EDITOR_UI_CHECK(app->set_component_values(resetAction.objectId, resetAction.componentValues).has_value());
+    auto pasted = chooseValueOperation("Paste Values");
+    CUE_EDITOR_UI_CHECK(pasted.has_value() && pasted.try_value()->size() == 1);
+    const auto &pasteAction = pasted.try_value()->front();
+    CUE_EDITOR_UI_CHECK(pasteAction.kind == cue::EditorActionKind::SetComponentValues && pasteAction.objectId == objectId);
+    CUE_EDITOR_UI_CHECK(std::get<cue::math::floatTransform>(pasteAction.componentValues).position.x == 3.0f);
+
     // 必須の Transform には × がなく、Mesh の × だけが削除要求を送る
     ImGui::ActivateItemByID(ImHashStr("#CLOSE", 0, transformHeader));
     const auto kept = frame(*ui, app->document(), display);
@@ -632,15 +662,14 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(dragged.has_value() && dragged.try_value()->empty());
 
     const auto &camera = app->document().scene().descriptor().objects.front();
-    cue::EditorSceneViewCameraMarker markers[] = {{ {}, camera.objectId, std::array<cue::math::float3, 8>{
-        cue::math::float3{-0.9f, -0.45f, 0}, {0.9f, -0.45f, 0}, {0.9f, 0.45f, 0}, {-0.9f, 0.45f, 0},
-        {-1.6f, -0.8f, -2}, {1.6f, -0.8f, -2}, {1.6f, 0.8f, -2}, {-1.6f, 0.8f, -2}} }};
+    cue::EditorSceneViewCameraMarker markers[] = {{{}, camera.objectId, std::nullopt}};
     display.sceneViewCameraMarkers = markers;
     display.sceneViewSelection.reset();
     ImGui::ActivateItemByID(toolbar->GetID("###SceneGizmos"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && ui->view_visibility().showSceneGizmos);
     const auto iconPoint = imageBounds().GetCenter();
-    io.AddMousePosEvent(iconPoint.x, iconPoint.y);
+    // 視錐台がなくても、中心から少し外れたアイコンの位置をクリックして選択できる
+    io.AddMousePosEvent(iconPoint.x + 8.0f, iconPoint.y);
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
@@ -649,8 +678,10 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(cameraPicked.has_value() && cameraPicked.try_value()->size() == 1 &&
                         cameraPicked.try_value()->front().kind == cue::EditorActionKind::PickSceneObject &&
                         cameraPicked.try_value()->front().objectId == camera.objectId);
-
     // 視錐台の線は選べるが、線から離れた内部はメッシュの選択に使える
+    markers[0].frustumCorners = std::array<cue::math::float3, 8>{
+        cue::math::float3{-0.9f, -0.45f, 0}, {0.9f, -0.45f, 0}, {0.9f, 0.45f, 0}, {-0.9f, 0.45f, 0},
+        {-1.6f, -0.8f, -2}, {1.6f, -0.8f, -2}, {1.6f, 0.8f, -2}, {-1.6f, 0.8f, -2}};
     const auto cameraImage = imageBounds();
     const auto clipEdge = cue::math::float4{0.0f, -0.45f, 0.0f, 1.0f} * *view.try_value() * *projection.try_value();
     const float edgeY = cameraImage.Min.y + (0.5f - clipEdge.y / (2.0f * clipEdge.w)) * cameraImage.GetHeight();

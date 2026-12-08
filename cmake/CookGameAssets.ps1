@@ -6,7 +6,8 @@ param(
     [string]$TargetPlatform = 'Windows',
     [string]$TargetArchitecture = 'x64',
     [switch]$PackStartupScene,
-    [ValidateNotNullOrEmpty()][string]$ShaderManifest)
+    [ValidateNotNullOrEmpty()][string]$ShaderManifest,
+    [ValidateNotNullOrEmpty()][string]$DataTableCooker)
 
 $ErrorActionPreference = 'Stop'
 $texconvVersion = 'may2026'
@@ -24,6 +25,8 @@ $maxIndexedDependencies = 2 * 65536
 $maxShaderKeySize = 4096
 $maxShaderBytecodeSize = 16 * 1024 * 1024
 $maxTotalShaderSize = 64 * 1024 * 1024
+$maxDataTableSize = 4 * 1024 * 1024
+$maxTotalDataTableSize = 64 * 1024 * 1024
 $textureCacheHeaderSize = 64
 
 if ($TargetPlatform -cne 'Windows' -or $TargetArchitecture -cne 'x64')
@@ -257,6 +260,59 @@ function Read-CueBoundedFile([IO.FileInfo]$File, [int]$MinimumSize, [int]$Maximu
     finally { $stream.Dispose() }
 }
 
+# Editor と同じ C++ 検証を現在の CSV に適用し、成功した Payload だけを Pack の入力にする
+function Add-CueCookedTables(
+    [Collections.Generic.SortedDictionary[string,object]]$Assets,
+    [string]$Cooker, [string]$Content, [string]$OutputDirectory)
+{
+    if (-not $Cooker -or -not [IO.Path]::IsPathFullyQualified($Cooker) -or -not [IO.File]::Exists($Cooker))
+    {
+        throw 'ProjectTool is required to cook registered data tables'
+    }
+    $directory = Join-Path $OutputDirectory ('.tables-' + [Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($directory) | Out-Null
+    try
+    {
+        $result = & $Cooker cook-tables --content ([IO.Path]::GetFullPath($Content)) --output $directory
+        if ($LASTEXITCODE -ne 0)
+        {
+            throw "Data table cook failed: $($result -join "`n")"
+        }
+        $manifest = ConvertFrom-Json -InputObject ($result -join "`n") -AsHashtable -NoEnumerate -Depth 4
+        if ($manifest -isnot [Collections.IDictionary] -or $manifest.schemaVersion -ne 1 -or
+            $manifest.success -cne $true -or $manifest.tables -isnot [Array] -or
+            $manifest.tables.Count -eq 0 -or $Assets.Count + $manifest.tables.Count -gt 65536)
+        {
+            throw 'Invalid cooked data table manifest'
+        }
+        $budget = $maxTotalDataTableSize
+        foreach ($id in $manifest.tables)
+        {
+            if ($id -isnot [string] -or $id -cnotmatch $idPattern -or $id -ceq $nilId -or $Assets.ContainsKey($id))
+            {
+                throw "Invalid or duplicate data table Asset ID: $id"
+            }
+            $file = [IO.FileInfo]::new((Join-Path $directory "$id.tablebin"))
+            $remaining = [Math]::Min($maxDataTableSize, $budget)
+            $bytes = Read-CueBoundedFile $file 1 $remaining "Data table $id"
+            $budget -= $bytes.Length
+            $Assets.Add($id, @{ Kind = [uint32]7; Table = $bytes; Size = [uint64]$bytes.Length })
+        }
+    }
+    finally
+    {
+        # 一意な直下に配置した Payload だけを対象にし、外部の Directory は削除しない
+        if (-not [IO.File]::GetAttributes($directory).HasFlag([IO.FileAttributes]::ReparsePoint))
+        {
+            foreach ($file in [IO.Directory]::EnumerateFiles($directory, '*.tablebin'))
+            {
+                [IO.File]::Delete($file)
+            }
+            [IO.Directory]::Delete($directory, $false)
+        }
+    }
+}
+
 # Prefab の識別子、親子関係、直接依存を検証したうえで、元の UTF-8 本文を保持する
 function Read-CuePrefab([IO.FileInfo]$File)
 {
@@ -479,6 +535,7 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
 $assets = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
 $startupFile = [IO.FileInfo]::new($StartupScene)
 $startup = Read-CueScene $startupFile ([bool]$PackStartupScene)
+$hasDataTables = $false
 $directories = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
 $directories.Push([IO.DirectoryInfo]::new($ContentRoot))
 while ($directories.Count -ne 0)
@@ -548,6 +605,11 @@ while ($directories.Count -ne 0)
             $asset = Read-CueModel $entry
             $id = $asset.AssetId
         }
+        elseif ($entry.Extension -ieq '.cuetable')
+        {
+            $hasDataTables = $true
+            continue
+        }
         elseif ($PackStartupScene -and $entry.Extension -ieq '.cueprefab')
         {
             $asset = Read-CuePrefab $entry
@@ -570,11 +632,23 @@ if ($PackStartupScene)
     if ($assets.ContainsKey($startup.AssetId)) { throw "Duplicate Asset ID for Startup Scene: $($startup.AssetId)" }
     $assets.Add($startup.AssetId, $startup)
 }
+$outputDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutputFile))
+if ($hasDataTables)
+{
+    if (-not $PackStartupScene)
+    {
+        throw 'Registered data tables require -PackStartupScene'
+    }
+    Add-CueCookedTables $assets $DataTableCooker $ContentRoot $outputDirectory
+}
 # 実行時読込み向けの明示指定を収録対象に加える。起動 Scene の依存情報には含めない
 $selected = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
 foreach ($entry in $assets.GetEnumerator())
 {
-    if ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage) { [void]$selected.Add($entry.Key) }
+    if ($entry.Value.Kind -eq 7 -or ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage))
+    {
+        [void]$selected.Add($entry.Key)
+    }
 }
 # Scene と Prefab の依存をすべて収録し、各 Scene の索引には自身の直接参照だけを保存する
 $referencedMaterials = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -598,7 +672,7 @@ foreach ($definition in $definitions)
     # Script の参照先は必要になった時点で取得できるよう収録し、Scene の直接依存へは加えない
     foreach ($id in $definition.ScriptAssets)
     {
-        if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -notin @(1, 2, 3))
+        if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -notin @(1, 2, 3, 7))
         {
             throw "Script Asset is missing or has the wrong type: $source -> $id"
         }
@@ -682,9 +756,12 @@ if ($ShaderManifest)
     }
     $packMagic = 'CUEPACK4'
 }
+if ($hasDataTables)
+{
+    $packMagic = 'CUEPACK5'
+}
 
 # 一意な途中生成 File だけを使い、完成した Pack を原子的に公開する
-$outputDirectory = [IO.Path]::GetDirectoryName($OutputFile)
 [IO.Directory]::CreateDirectory($outputDirectory) | Out-Null
 $nonce = [Guid]::NewGuid().ToString('N')
 $temporaryPack = Join-Path $outputDirectory ".assets-$nonce.tmp"
@@ -811,6 +888,7 @@ try
                 if ($asset.Kind -eq 2) { $writer.Write($asset.Material); continue }
                 if ($asset.Kind -eq 4) { $writer.Write($asset.Scene); continue }
                 if ($asset.Kind -eq 6) { $writer.Write($asset.Prefab); continue }
+                if ($asset.Kind -eq 7) { $writer.Write($asset.Table); continue }
                 if ($asset.Kind -eq 5)
                 {
                     $writer.Write([uint32]$asset.ShaderKey.Length)

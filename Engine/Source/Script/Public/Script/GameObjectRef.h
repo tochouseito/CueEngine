@@ -2,13 +2,12 @@
 
 #include <optional>
 
+#include <Script/AsyncRequests.h>
 #include <Script/GameObject.h>
 #include <Script/ScriptTransform.h>
 
 namespace cue
 {
-class ScriptLoadedAsset;
-
 /// @brief 世代付き Entity を現在の Script Callback で解決して操作する非所有参照
 /// World の Owner Thread 専用。破棄済みの Entity は false になり、操作時は cue::Error を送出する
 class GameObjectRef final
@@ -46,10 +45,17 @@ class GameObjectRef final
     void clear_base_color() const;
     /// @brief 読み込み完了 Callback の Material を描画対象へ適用する
     void set_material(const ScriptLoadedAsset &a_asset) const;
+    /// @brief 型付き読込結果を同じ Callback 内で描画対象へ適用する
+    void set_material(const LoadedMaterial &a_asset) const;
+    /// @brief Owner Thread で Material の読込と適用を予約する。失敗時は現在値を維持する
+    [[nodiscard]] ScriptAssetRequest set_material_async(const MaterialRef &a_material,
+                                                        scriptAsyncError a_failed = {}) const;
     /// @brief Runtime の Material 指定を外す
     void clear_material() const;
     /// @brief 読み込み完了 Callback の Texture を描画対象へ適用する
     void set_base_color_texture(const ScriptLoadedAsset &a_asset) const;
+    /// @brief 型付き読込結果を同じ Callback 内で描画対象へ適用する
+    void set_base_color_texture(const LoadedTexture &a_asset) const;
     /// @brief Runtime の Texture 指定を外す
     void clear_base_color_texture() const;
 
