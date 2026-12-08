@@ -1,18 +1,12 @@
 #include <cstdio>
 #include <map>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
-#include <utility>
-#include <vector>
 
-#include <Assets/DataTable.h>
 #include <EngineInstallation/EngineInstallation.h>
-#include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Foundation/Windows/Uuid.h>
-#include <Platform/FileSystem.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Project/Project.h>
 #include <ProjectTools/ProjectCreator.h>
@@ -52,126 +46,6 @@ void respond(bool a_success, const cue::ProjectCreation &a_created, std::string_
                       ",\"projectId\":" + quoted(a_created.projectId) + ",\"name\":" + quoted(a_created.name) +
                       ",\"engineVersion\":" + quoted(a_created.engineVersion) + ",\"message\":" + quoted(a_message) +
                       "}\n";
-    std::fwrite(json.data(), 1, json.size(), stdout);
-    std::fflush(stdout);
-}
-
-/// @brief 専用の Cook 出力を新規作成し、別の処理が先に作成した File を上書きしない
-cue::Result<void> write_table_payload(cue::IFileSystem &a_files, const cue::Path &a_path,
-                                      std::span<const std::byte> a_payload)
-{
-    auto output = a_files.open(a_path, {cue::FileAccess::Write, cue::FileCreation::CreateNew, false});
-    if (!output.has_value())
-    {
-        return cue::Result<void>::failure(*output.try_error());
-    }
-    auto file = output.take_value();
-    while (!a_payload.empty())
-    {
-        const auto written = file->write(a_payload);
-        if (!written.has_value())
-        {
-            return cue::Result<void>::failure(*written.try_error());
-        }
-        if (*written.try_value() == 0 || *written.try_value() > a_payload.size())
-        {
-            return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "ProjectTool.cook_tables.write"});
-        }
-        a_payload = a_payload.subspan(*written.try_value());
-    }
-    auto flushed = file->flush();
-    return flushed.has_value() ? file->close() : std::move(flushed);
-}
-
-/// @brief 呼出側が確保した空の作業 Directory へ検証済み Table Payload だけを書き出す
-cue::Result<std::vector<std::string>> cook_tables(cue::IFileSystem &a_files,
-                                               const std::map<std::string, std::string> &a_arguments)
-{
-    using CookResult = cue::Result<std::vector<std::string>>;
-    const auto content = a_arguments.find("--content");
-    const auto output = a_arguments.find("--output");
-    if (a_arguments.size() != 2 || content == a_arguments.end() || output == a_arguments.end())
-    {
-        return CookResult::failure({cue::ErrorCategory::InvalidArgument, "ProjectTool.cook_tables.arguments"});
-    }
-    auto root = cue::Path::create(content->second);
-    auto destination = cue::Path::create(output->second);
-    if (!root.has_value() || !root.try_value()->is_absolute() ||
-        !destination.has_value() || !destination.try_value()->is_absolute())
-    {
-        return CookResult::failure({cue::ErrorCategory::InvalidArgument, "ProjectTool.cook_tables.absolute_path"});
-    }
-
-    // 途中の Junction や Symlink も検出し、既存の作業結果・素材を上書きさせない
-    for (auto directory = *destination.try_value();;)
-    {
-        const auto info = a_files.stat(directory);
-        if (!info.has_value())
-        {
-            return CookResult::failure(*info.try_error());
-        }
-        if (!*info.try_value() || info.try_value()->value().type != cue::FileType::Directory)
-        {
-            return CookResult::failure({cue::ErrorCategory::InvalidArgument, "ProjectTool.cook_tables.directory"});
-        }
-        auto parent = directory.parent();
-        if (parent.utf8() == directory.utf8())
-        {
-            break;
-        }
-        directory = std::move(parent);
-    }
-    const auto existing = a_files.list_directory(*destination.try_value());
-    if (!existing.has_value())
-    {
-        return CookResult::failure(*existing.try_error());
-    }
-    if (!existing.try_value()->empty())
-    {
-        return CookResult::failure({cue::ErrorCategory::InvalidArgument, "ProjectTool.cook_tables.output_not_empty"});
-    }
-
-    auto tables = cue::cook_data_tables(a_files, *root.try_value());
-    if (!tables.has_value())
-    {
-        return CookResult::failure(*tables.try_error());
-    }
-    std::vector<std::string> ids;
-    ids.reserve(tables.try_value()->size());
-    for (auto &table : *tables.try_value())
-    {
-        if (!cue::is_valid_uuid_text(table.assetId) || table.payload.empty())
-        {
-            return CookResult::failure({cue::ErrorCategory::InvalidArgument, "ProjectTool.cook_tables.payload"});
-        }
-        const auto path = destination.try_value()->join(table.assetId + ".tablebin");
-        if (!path.has_value())
-        {
-            return CookResult::failure(*path.try_error());
-        }
-        const auto written = write_table_payload(a_files, *path.try_value(), table.payload);
-        if (!written.has_value())
-        {
-            return CookResult::failure(*written.try_error());
-        }
-        ids.push_back(std::move(table.assetId));
-    }
-    return CookResult::success(std::move(ids));
-}
-
-/// @brief 全 Payload の書き込み成功後、作業 Directory から読める ID を一度だけ stdout へ返す
-void respond_tables(const std::vector<std::string> &a_ids)
-{
-    std::string json = "{\"schemaVersion\":1,\"success\":true,\"tables\":[";
-    for (const auto &id : a_ids)
-    {
-        if (json.back() != '[')
-        {
-            json += ',';
-        }
-        json += quoted(id);
-    }
-    json += "]}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
     std::fflush(stdout);
 }
@@ -232,17 +106,6 @@ int wmain(int a_count, wchar_t **a_arguments)
         }
         auto &values = *arguments.try_value();
         const std::wstring_view command(a_arguments[1]);
-        if (command == L"cook-tables")
-        {
-            auto cooked = cook_tables(*files, values);
-            if (!cooked.has_value())
-            {
-                respond(false, {}, cooked.try_error()->operation);
-                return 1;
-            }
-            respond_tables(*cooked.try_value());
-            return 0;
-        }
         if (command == L"validate" && values.size() == 1 && values.contains("--project"))
         {
             auto path = cue::Path::create(values["--project"]);

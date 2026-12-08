@@ -40,7 +40,7 @@ if (-not $SkipBuild)
     {
         & cmake --preset windows-vs2026 -B $buildRoot '-DBUILD_TESTING=OFF' '-DCUE_GAME_PROJECT=' '-DCUE_DISTRIBUTION_BUILD=ON'
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Configure failed' }
-        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool --parallel
+        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool CueDataTableCooker --parallel
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Build failed' }
     }
     finally { Pop-Location }
@@ -148,11 +148,11 @@ try
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $editorDirectory $name), $false) }
     }
     Copy-CuePackageTree (Join-Path $binaries 'EngineResources') (Join-Path $editorDirectory 'EngineResources')
-    foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb'))
+    foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb', 'CueDataTableCooker.exe', 'CueDataTableCooker.pdb'))
     {
         $file = Join-Path $binaries $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $toolDirectory $name), $false) }
-        elseif ($name.EndsWith('.exe')) { throw 'ProjectTool executable is missing' }
+        elseif ($name.EndsWith('.exe')) { throw "Required tool executable is missing: $name" }
     }
 
     # 再配布一覧に属する Retail CRT のみを app-local に配置する

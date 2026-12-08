@@ -267,7 +267,7 @@ function Add-CueCookedTables(
 {
     if (-not $Cooker -or -not [IO.Path]::IsPathFullyQualified($Cooker) -or -not [IO.File]::Exists($Cooker))
     {
-        throw 'ProjectTool is required to cook registered data tables'
+        throw 'CueDataTableCooker is required to cook registered data tables'
     }
     $directory = Join-Path $OutputDirectory ('.tables-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory) | Out-Null

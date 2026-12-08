@@ -46,17 +46,15 @@ function(cue_add_standalone_game_project a_file)
     endforeach()
 
     if(CUE_GAME_BUILD_APP)
-        # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の ProjectTool を Cook に使う
+        # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の Cooker を使用する
         foreach(taskModule IN ITEMS Memory Assets ECS Platform Project Jobs Scene RenderData Profiler Logging
                 Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
             add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}" "${PROJECT_BINARY_DIR}/${taskModule}")
         endforeach()
         if(NOT EXISTS "${taskSdkRoot}/engine.cueengine")
-            foreach(taskModule IN ITEMS EngineInstallation ProjectTools ProjectTool)
-                add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}"
-                    "${PROJECT_BINARY_DIR}/${taskModule}" EXCLUDE_FROM_ALL)
-            endforeach()
+            add_subdirectory("${taskSdkRoot}/Engine/Source/Assets/Tools"
+                "${PROJECT_BINARY_DIR}/Assets/Tools" EXCLUDE_FROM_ALL)
         endif()
     endif()
 

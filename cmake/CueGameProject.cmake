@@ -391,12 +391,12 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Licenses.txt" CONTENT "${taskLicenseList}\n")
     set(taskShaderManifest "${a_binary}/AppLists/$<CONFIG>/CookedShaders.json")
     set(taskTableCookerTarget)
-    if(TARGET CueProjectTool)
-        set(taskTableCooker "$<TARGET_FILE:CueProjectTool>")
-        set(taskTableCookerTarget CueProjectTool)
+    if(TARGET CueDataTableCooker)
+        set(taskTableCooker "$<TARGET_FILE:CueDataTableCooker>")
+        set(taskTableCookerTarget CueDataTableCooker)
     else()
         get_filename_component(taskTableCooker
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Bin/Tools/CueProjectTool.exe" ABSOLUTE)
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Bin/Tools/CueDataTableCooker.exe" ABSOLUTE)
     endif()
     set(taskPackageCommand "${CMAKE_COMMAND}"
         "-DCUE_APP_SOURCE=${taskRuntime}"

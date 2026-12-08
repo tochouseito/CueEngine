@@ -34,6 +34,7 @@ endif()
 
 if(WIN32)
     add_subdirectory(ProjectTool)
+    add_subdirectory(Assets/Tools)
     # DX12 Device は WindowHost と独立して生成・検証する
     add_subdirectory(Renderer/DX12)
 
