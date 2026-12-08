@@ -59,21 +59,31 @@ GameObject::GameObject(const CueScriptEngineApi &a_api, CueScriptEntity a_entity
 {
 }
 
+thread_local GameObject::CallbackScope *GameObject::CallbackScope::s_current = nullptr;
+
+const GameObject *GameObject::current() noexcept
+{
+    const auto *callback = CallbackScope::current();
+    return callback ? &callback->object : nullptr;
+}
+
 GameObject::CallbackScope::CallbackScope(Behaviour &a_script, const GameObject &a_object,
                                          UpdateContext a_update) noexcept
     : object(a_object), update(a_update), m_script(a_script), m_previousScript(a_script.m_callback),
-      m_previousModule(a_object.m_access->callback)
+      m_previousModule(a_object.m_access->callback), m_previousOnThread(s_current)
 {
     m_script.m_entity = a_object.m_entity;
     m_script.m_scriptAccess = a_object.m_access;
     m_script.m_callback = this;
     a_object.m_access->callback = this;
+    s_current = this;
 }
 
 GameObject::CallbackScope::~CallbackScope()
 {
     m_script.m_callback = m_previousScript;
     object.m_access->callback = m_previousModule;
+    s_current = m_previousOnThread;
 }
 
 void GameObject::CallbackScope::remember(Result<void> a_result)
@@ -248,7 +258,7 @@ Result<GameInputFrame> GameObject::input() const
 Result<InputActionState> GameObject::try_input_action(std::string_view a_name) const
 {
     using actionResult = Result<InputActionState>;
-    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_9 || m_api.structSize < sizeof(CueScriptEngineApi) ||
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_9 || m_api.structSize < offsetof(CueScriptEngineApi, get_active) ||
         !m_api.read_input_action)
     {
         return actionResult::failure({ErrorCategory::InvalidState, "GameObject.input_action_api"});
@@ -270,7 +280,7 @@ Result<InputActionState> GameObject::try_input_action(std::string_view a_name) c
 Result<void> GameObject::try_rebind_input(std::string_view a_name, std::size_t a_slot,
                                          inputActionControl a_control) const
 {
-    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_9 || m_api.structSize < sizeof(CueScriptEngineApi) ||
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_9 || m_api.structSize < offsetof(CueScriptEngineApi, get_active) ||
         !m_api.rebind_input_action)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "GameObject.input_action_api"});

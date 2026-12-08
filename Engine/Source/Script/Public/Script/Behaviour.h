@@ -10,7 +10,9 @@
 #include <vector>
 
 #include <Foundation/Result.h>
+#include <Script/AsyncRequests.h>
 #include <Script/GameObject.h>
+#include <Script/GameObjectRef.h>
 #include <Script/Require.h>
 #include <Script/ScriptTransform.h>
 #include <ScriptData/ScriptData.h>
@@ -74,6 +76,8 @@ class Behaviour
     }
     /// @brief 現在の Callback で自分を操作する。Callback 外の使用は Script の失敗として扱う
     [[nodiscard]] GameObject game_object() const { return script::require(self()); }
+    /// @brief この Script の所属 Entity を、直接操作できる参照として返す
+    [[nodiscard]] GameObjectRef game_object_ref() const { return GameObjectRef(self()); }
     /// @brief 自分の Script の診断を Host に届ける。配送の失敗は Script 実行境界へ伝える
     void report(std::uint32_t a_severity, std::string_view a_message) const
     {
@@ -182,6 +186,29 @@ class Behaviour
         }
         return m_callback->object.find_by_id(a_id);
     }
+    /// @brief 所属する Scene 内の名前を解決し、存在しなければ無効な参照にする
+    [[nodiscard]] GameObjectRef find_object(std::string_view a_name) const
+    {
+        return GameObjectRef(find_by_name(a_name));
+    }
+    /// @brief Inspector が保存した Object ID を現在の Scene Instance で解決する
+    [[nodiscard]] GameObjectRef find_object(const ScriptObjectRef &a_object) const
+    {
+        return GameObjectRef(find_by_id(a_object.id));
+    }
+    /// @brief World が選択している Camera の操作窓口を返す。未選択時は無効な参照になる
+    [[nodiscard]] CameraRef main_camera() const
+    {
+        const auto object = game_object();
+        auto camera = object.main_camera();
+        if (const auto *error = camera.try_error())
+        {
+            return CameraRef(Result<GameObject>::failure(*error));
+        }
+        return CameraRef(object.resolve(camera.take_value()));
+    }
+    /// @brief 現在の World のメインカメラ選択を解除する
+    void clear_main_camera() const { script::require(game_object().clear_main_camera()); }
     /// @brief 自身の Camera を World の Main Camera として選ぶ
     [[nodiscard]] Result<void> set_main_camera() const
     {
@@ -242,6 +269,32 @@ class Behaviour
             return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
         return m_callback->object.clear_base_color_texture();
     }
+    /// @brief Scene の非同期準備と公開を要求し、完了をこの Script の Update で受け取る
+    [[nodiscard]] ScriptSceneRequest load_scene_async(const ScriptSceneRef &a_ref, scriptSceneReady a_ready,
+                                                       scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.load_scene(game_object(), a_ref, std::move(a_ready), std::move(a_failed));
+    }
+    /// @brief Prefab を独立した実体として生成し、完了をこの Script の Update で受け取る
+    [[nodiscard]] ScriptSceneRequest spawn_prefab_async(const ScriptPrefabRef &a_ref, scriptSceneReady a_ready,
+                                                        scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.spawn_prefab(game_object(), a_ref, std::move(a_ready), std::move(a_failed));
+    }
+    /// @brief Asset の CPU 読み込みを要求する。要求参照は完了通知後に Engine が回収する
+    [[nodiscard]] ScriptAssetRequest request_asset_async(const ScriptAssetRef &a_ref, ScriptAssetKind a_kind,
+                                                        scriptAssetReady a_ready = {}, scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.request_asset(game_object(), a_ref, a_kind, std::move(a_ready), std::move(a_failed),
+                                             false);
+    }
+    /// @brief 通常の要求より低い優先度で Asset を先読みし、結果を同じ更新経路で受け取る
+    [[nodiscard]] ScriptAssetRequest prefetch_asset_async(const ScriptAssetRef &a_ref, ScriptAssetKind a_kind,
+                                                         scriptAssetReady a_ready = {}, scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.request_asset(game_object(), a_ref, a_kind, std::move(a_ready), std::move(a_failed),
+                                             true);
+    }
     /// @brief 同じ Scene Instance の Object 名で起動済みの T を解決する
     /// Owner Thread の現在の Callback 中だけ利用する。同じ型の割当が複数ある場合は ID を指定する
     template <std::derived_from<Behaviour> T>
@@ -300,6 +353,7 @@ class Behaviour
     };
 
     std::vector<std::shared_ptr<EventSubscription>> m_eventSubscriptions;
+    detail::AsyncRequests m_asyncRequests;
     GameObject::ScriptAccess *m_scriptAccess = nullptr;
     GameObject::CallbackScope *m_callback = nullptr;
     CueScriptEntity m_entity{};

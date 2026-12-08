@@ -54,6 +54,17 @@ constexpr const char *k_firstScriptId = "3ce1feb2-e711-4ca3-9698-2b32e0d9637c";
 constexpr const char *k_secondScriptId = "684f8846-e5ba-45d9-90be-7cbf6f3810be";
 constexpr const char *k_objectId = "9a00d731-7759-424c-9ade-fd086d624551";
 
+// ABI 10 と 11 の Engine API はヘッダーと Context、35 個の関数ポインターを持つ
+struct LegacyEngineApiLayout final
+{
+    std::uint32_t abiVersion;
+    std::uint32_t structSize;
+    void *context;
+    decltype(CueScriptEngineApi::is_alive) functions[35];
+};
+
+static_assert(sizeof(LegacyEngineApiLayout) == offsetof(CueScriptEngineApi, get_active));
+
 struct Counters final
 {
     unsigned created = 0;
@@ -77,6 +88,7 @@ std::optional<std::uint32_t> g_configurationOverride;
 std::uint32_t g_legacyAbi = 0;
 unsigned g_legacyEnabled = 0;
 unsigned g_legacyDisabled = 0;
+unsigned g_legacySetActiveCalls = 0;
 std::uint32_t g_lastAbiRequest = 0;
 unsigned g_abiRequests = 0;
 bool g_checkedLegacyPrefix = false;
@@ -179,10 +191,15 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
                               ? offsetof(CueScriptEngineApi, set_main_camera)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_9
                               ? offsetof(CueScriptEngineApi, read_input_action)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_10
-                              ? sizeof(CueScriptEngineApi)
+                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_10
+                              ? sizeof(LegacyEngineApiLayout)
                               : offsetof(CueScriptEngineApi, prefetch_asset);
     g_checkedLegacyPrefix = a_api && a_api->abiVersion == g_legacyAbi && a_api->structSize == expected;
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_10)
+    {
+        // 旧 Module の末尾にある入力の読み取りと再割り当ても有効なままにする
+        g_checkedLegacyPrefix = a_api->read_input_action && a_api->rebind_input_action;
+    }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
     return result;
@@ -191,6 +208,7 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
 /// @brief ABI v10 以前では Lifecycle の代わりに有効状態だけを Module に渡す
 CueScriptStatus CUE_SCRIPT_CALL legacy_set_active(void *, CueScriptInstance, std::uint32_t a_active) noexcept
 {
+    ++g_legacySetActiveCalls;
     if (a_active != 0)
     {
         ++g_legacyEnabled;
@@ -200,6 +218,30 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_set_active(void *, CueScriptInstance, std
         ++g_legacyDisabled;
     }
     return {};
+}
+
+/// @brief ABI 11 の有効化 Callback が旧 Engine API の大きさで呼び出されたことを確認する
+CueScriptStatus CUE_SCRIPT_CALL legacy_enable(void *a_context, CueScriptInstance a_instance,
+                                              const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
+{
+    const auto status = legacy_start(a_context, a_instance, a_api, a_entity);
+    if (status.code == 0)
+    {
+        ++g_legacyEnabled;
+    }
+    return status;
+}
+
+/// @brief ABI 11 の無効化 Callback にも同じ旧 Engine API が渡されることを確認する
+CueScriptStatus CUE_SCRIPT_CALL legacy_disable(void *a_context, CueScriptInstance a_instance,
+                                               const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
+{
+    const auto status = legacy_start(a_context, a_instance, a_api, a_entity);
+    if (status.code == 0)
+    {
+        ++g_legacyDisabled;
+    }
+    return status;
 }
 
 /// @brief 旧 DLL と同じく ABI 6 で追加した Access 領域へ書き込まない
@@ -236,21 +278,24 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
             return g_module->get_api(0, *a_api);
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_9
-                                ? offsetof(CueScriptModuleApi, enable)
-                                : offsetof(CueScriptModuleApi, set_extended_property);
+        const bool hasLifecycle = a_version >= CUE_SCRIPT_ABI_VERSION_11;
+        a_api->structSize = hasLifecycle                           ? sizeof(CueScriptModuleApi)
+                            : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
+                                                                   : offsetof(CueScriptModuleApi, set_extended_property);
         if (a_version < CUE_SCRIPT_ABI_VERSION_6)
         {
             a_api->property_info = legacy_property_info;
         }
         a_api->start = legacy_start;
-        a_api->update = [](void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity,
-                          CueScriptUpdateContext) -> CueScriptStatus { return {}; };
-        a_api->stop = [](void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity) -> CueScriptStatus
-        { return {}; };
+        a_api->update = [](void *a_context, CueScriptInstance a_instance, const CueScriptEngineApi *a_engine,
+                           CueScriptEntity a_entity, CueScriptUpdateContext)
+        {
+            return legacy_start(a_context, a_instance, a_engine, a_entity);
+        };
+        a_api->stop = legacy_start;
         a_api->set_active = legacy_set_active;
-        a_api->enable = nullptr;
-        a_api->disable = nullptr;
+        a_api->enable = hasLifecycle ? legacy_enable : nullptr;
+        a_api->disable = hasLifecycle ? legacy_disable : nullptr;
         return status;
     }
     const auto status = g_module->get_api(a_version, *a_api);
@@ -267,6 +312,7 @@ bool reset_module()
     g_legacyAbi = 0;
     g_legacyEnabled = 0;
     g_legacyDisabled = 0;
+    g_legacySetActiveCalls = 0;
     g_lastAbiRequest = 0;
     g_abiRequests = 0;
     g_checkedLegacyPrefix = false;
@@ -299,13 +345,14 @@ struct Fixture final
 
 /// @brief Scene の保存値を実体化し、Script の開始直前まで準備する
 cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {},
-                            cue::ResourceManager *a_assets = nullptr, cue::InputActionMap a_inputActions = {})
+                            cue::ResourceManager *a_assets = nullptr, cue::InputActionMap a_inputActions = {},
+                            cue::ScriptSceneServices a_scenes = {})
 {
     using namespace cue;
     auto module = RuntimeGameModule::from_static(entry);
     if (!module.has_value())
         return Result<Fixture>::failure(*module.try_error());
-    auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets, {},
+    auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets, std::move(a_scenes),
                                        std::move(a_inputActions));
     auto created = World::create();
     if (!system.has_value() || !created.has_value())
@@ -495,6 +542,7 @@ struct AssetSceneProbe final
     bool didBind = false;
     bool shouldClear = false;
     bool shouldPrefetchBeforeLeaving = false;
+    cue::ScriptAssetRequest pendingPrefetch;
 } g_assetScenes;
 
 class LoadSceneAsset final : public cue::Behaviour
@@ -546,11 +594,8 @@ class LoadSceneAsset final : public cue::Behaviour
         }
         if (m_scene == 0 && g_assetScenes.shouldPrefetchBeforeLeaving)
         {
-            auto started = prefetch_asset(k_leavingSceneTexture, cue::ScriptAssetKind::Texture);
-            if (!started.has_value())
-            {
-                throw *started.try_error();
-            }
+            g_assetScenes.pendingPrefetch =
+                prefetch_asset_async({std::string(k_leavingSceneTexture)}, cue::ScriptAssetKind::Texture);
             g_assetScenes.shouldPrefetchBeforeLeaving = false;
         }
         ++g_assetScenes.updates.at(m_scene);
@@ -650,7 +695,7 @@ int test_asset_scene_lifetime()
     CUE_RUNTIME_SCRIPT_CHECK(current.has_value() && current.try_value()->objects.size() == 1 &&
                              !current.try_value()->objects.front().textureOverride);
 
-    // Scene A を破棄した境界で保留中の先読みを取り消し、Scene B の共有参照は保つ
+    // Scene A が残っていても Script の Entity の破棄で、その要求だけを回収する
     g_assetScenes.shouldPrefetchBeforeLeaving = true;
     CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
     const auto prefetchDeadline = std::chrono::steady_clock::now() + 3s;
@@ -659,15 +704,22 @@ int test_asset_scene_lifetime()
         std::this_thread::sleep_for(1ms);
     }
     CUE_RUNTIME_SCRIPT_CHECK(leavingStarted);
-    const auto secondUpdates = g_assetScenes.updates[1];
-    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(fixture.instance).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_assetScenes.pendingPrefetch.status() == ScriptRequestStatus::Loading);
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_entity(fixture.entity).has_value());
     CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_assetScenes.pendingPrefetch.status() == ScriptRequestStatus::Cancelled);
+    const auto sceneAlive = world.is_alive(fixture.instance);
+    CUE_RUNTIME_SCRIPT_CHECK(sceneAlive.has_value() && *sceneAlive.try_value());
     const auto cancelDeadline = std::chrono::steady_clock::now() + 3s;
     while (!leavingCancelled && std::chrono::steady_clock::now() < cancelDeadline)
     {
         std::this_thread::sleep_for(1ms);
     }
     CUE_RUNTIME_SCRIPT_CHECK(leavingCancelled);
+    // Scene A を破棄した後も、同じ Asset を持つ Scene B は共有参照を維持する
+    const auto secondUpdates = g_assetScenes.updates[1];
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(fixture.instance).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
     {
         const std::lock_guard lock(observedMutex);
         CUE_RUNTIME_SCRIPT_CHECK(!observed.expired() && g_assetScenes.states[1] == ScriptAssetStatus::Ready &&
@@ -946,22 +998,20 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 10〜2 の Metadata と Engine API の範囲を守り、有効・無効を従来の入口で通知する
+/// @brief 版 11〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_10, CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7,
-          CUE_SCRIPT_ABI_VERSION_6,
-          CUE_SCRIPT_ABI_VERSION_5,
-          CUE_SCRIPT_ABI_VERSION_4,
-          CUE_SCRIPT_ABI_VERSION_3,
-          CUE_SCRIPT_ABI_VERSION_2})
+         {CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10, CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8,
+          CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6, CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4,
+          CUE_SCRIPT_ABI_VERSION_3, CUE_SCRIPT_ABI_VERSION_2})
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
         g_legacyAbi = version;
         auto loaded = cue::RuntimeGameModule::from_static(entry);
         CUE_RUNTIME_SCRIPT_CHECK(loaded.has_value() && (*loaded.try_value())->types()[0].properties[0].can_edit());
+        CUE_RUNTIME_SCRIPT_CHECK(g_lastAbiRequest == version && g_abiRequests == CUE_SCRIPT_ABI_VERSION - version + 1);
         auto fixture = prepare({assignment()});
         CUE_RUNTIME_SCRIPT_CHECK(fixture.has_value());
         auto &world = *fixture.try_value()->world;
@@ -972,6 +1022,7 @@ int test_legacy_api_prefix()
         CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 1 && g_legacyDisabled == 1);
         CUE_RUNTIME_SCRIPT_CHECK(world.set_active(target, true).has_value() && world.update(1ms).has_value());
         CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 2 && g_legacyDisabled == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(g_legacySetActiveCalls == (version >= CUE_SCRIPT_ABI_VERSION_11 ? 0u : 3u));
         CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
     }
     g_legacyAbi = 0;
@@ -1078,11 +1129,7 @@ class PulseSource final : public cue::Behaviour
     /// @brief 設定を別 Script から直接受け取り、購読者へ通知する
     void update() override
     {
-        auto delivered = pulse.publish(value);
-        if (!delivered.has_value())
-        {
-            throw *delivered.try_error();
-        }
+        pulse.publish(value);
         transform.position.z += 1.0f;
     }
 
@@ -1370,7 +1417,7 @@ class HookPublisher final : public cue::Behaviour
     void update() override
     {
         g_hooks.steps += 'y';
-        cue::script::require(m_event.publish(1));
+        m_event.publish(1);
     }
     /// @brief 発行側がまだ on_enable を迎えていなくても購読できる
     [[nodiscard]] cue::Result<void> subscribe(cue::Behaviour &a_subscriber,
@@ -1660,6 +1707,292 @@ int test_transform_commands()
                              readFailed.try_error()->operation == "Script:World.component_missing");
     return 0;
 }
+struct AsyncDeactivationState final
+{
+    cue::ScriptSceneRequest first;
+    cue::ScriptSceneRequest second;
+    unsigned enabled = 0;
+    unsigned disabled = 0;
+    unsigned updates = 0;
+    bool disableInStart = false;
+    bool completed = false;
+} g_asyncDeactivation;
+
+class AsyncDeactivation final : public cue::Behaviour
+{
+  public:
+    /// @brief start または最初の完了通知で自身を無効化し、残る要求を停止させる
+    void start() override
+    {
+        g_asyncDeactivation.first = load_scene_async({"first"}, [this](cue::ScriptSceneInstance)
+        {
+            g_asyncDeactivation.completed = true;
+            game_object_ref().set_active(false);
+        });
+        if (g_asyncDeactivation.disableInStart)
+        {
+            game_object_ref().set_active(false);
+            return;
+        }
+        g_asyncDeactivation.second = load_scene_async({"second"}, [](cue::ScriptSceneInstance)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Fixture.async_notification_after_disable"};
+        });
+    }
+    /// @brief 開始中に無効化された場合には有効化通知が来ないことを確認する
+    void on_enable() override { ++g_asyncDeactivation.enabled; }
+    /// @brief 有効化した Instance だけに無効化通知が来ることを確認する
+    void on_disable() override { ++g_asyncDeactivation.disabled; }
+    /// @brief 完了通知が自身を無効化したフレームでは本来の Update に進まない
+    void update() override { ++g_asyncDeactivation.updates; }
+};
+
+/// @brief 有効化前と完了通知中の無効化で、後続の要求を次の Scene 公開前に取り消す
+int test_async_deactivation()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    for (const bool disableInStart : {true, false})
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+        auto module = ScriptModule::create(
+            {make_script_registration<AsyncDeactivation>({"test.async_deactivation", "Async Deactivation", 1, {}})});
+        CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+        g_module = module.take_value();
+        g_asyncDeactivation = {};
+        g_asyncDeactivation.disableInStart = disableInStart;
+        unsigned cancelled = 0;
+        ScriptSceneServices scenes;
+        scenes.request = [](std::string_view a_id) { return Result<std::uint64_t>::success(a_id == "first" ? 1 : 2); };
+        scenes.status = [disableInStart](std::uint64_t a_ticket)
+        {
+            return Result<std::uint32_t>::success(disableInStart || a_ticket == 2
+                                                      ? CUE_SCRIPT_ASSET_LOADING : CUE_SCRIPT_ASSET_READY);
+        };
+        scenes.instance = [](std::uint64_t a_ticket)
+        {
+            return Result<SceneInstanceHandle>::success({1, static_cast<std::uint32_t>(a_ticket), 1});
+        };
+        scenes.cancel = [&](std::uint64_t a_ticket)
+        {
+            if (a_ticket != (disableInStart ? 1u : 2u))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidState, "Fixture.async_unexpected_cancellation"});
+            }
+            ++cancelled;
+            return Result<void>::success();
+        };
+        auto script = assignment();
+        script.typeId = "test.async_deactivation";
+        auto prepared = prepare({script}, {}, nullptr, {}, std::move(scenes));
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        auto &world = *fixture.world;
+        CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value());
+        if (disableInStart)
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.first.status() == ScriptRequestStatus::Cancelled);
+            CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.enabled == 0 && g_asyncDeactivation.disabled == 0);
+        }
+        else
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+            CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.completed);
+            CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.first.status() == ScriptRequestStatus::Ready);
+            CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.second.status() == ScriptRequestStatus::Cancelled);
+            CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.enabled == 1 && g_asyncDeactivation.disabled == 1);
+        }
+        CUE_RUNTIME_SCRIPT_CHECK(g_asyncDeactivation.updates == 0 && cancelled == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    }
+    g_asyncDeactivation = {};
+    return 0;
+}
+
+unsigned g_objectRefUpdates = 0;
+
+/// @brief 高水準参照が各 Callback の World 正本を読み、失効を検出することを確認する
+class ReadObjectReferences final : public cue::Behaviour
+{
+  public:
+    /// @brief 検索失敗、実状態、親子同期、Camera 設定と削除後の参照を順に検証する
+    void update() override
+    {
+        using namespace cue;
+        auto parent = find_object("Parent");
+        if (!parent)
+        {
+            throw Error{ErrorCategory::InvalidState, "ObjectRef.parent_missing"};
+        }
+        if (g_objectRefUpdates == 0)
+        {
+            auto missing = find_object("Missing");
+            bool rejectedMissing = false;
+            try
+            {
+                (void)missing.is_active();
+            }
+            catch (const Error &)
+            {
+                rejectedMissing = true;
+            }
+            if (missing || missing.try_object().has_value() || !rejectedMissing)
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.missing_access"};
+            }
+
+            m_target = std::make_unique<GameObjectRef>(find_by_name("Target"));
+            if (!*m_target || !m_target->is_active())
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.initial_active"};
+            }
+            m_target->set_active(false);
+            auto value = m_target->transform.get();
+            value.position = {2.0f, 3.0f, 4.0f};
+            m_target->transform.set(value);
+            m_target->transform.translate(1.0f);
+            if (m_target->is_active() || m_target->transform.get().position != math::float3{3.0f, 3.0f, 4.0f})
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.inactive_transform"};
+            }
+            m_target->set_active(true);
+            if (!m_target->is_active())
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.reactivated"};
+            }
+            m_target->set_parent(parent);
+
+            auto cameraObject = find_object("Camera");
+            cameraObject.set_main_camera();
+            auto camera = main_camera();
+            if (!camera || std::abs(camera.vertical_fov_degrees() - 60.0f) > 1e-4f)
+            {
+                throw Error{ErrorCategory::InvalidState, "CameraRef.initial_projection"};
+            }
+            camera.set_vertical_fov_degrees(75.0f);
+            bool rejectedFov = false;
+            try
+            {
+                camera.set_vertical_fov_degrees(180.0f);
+            }
+            catch (const Error &)
+            {
+                rejectedFov = true;
+            }
+            if (!rejectedFov || std::abs(camera.vertical_fov_degrees() - 75.0f) > 1e-4f)
+            {
+                throw Error{ErrorCategory::InvalidState, "CameraRef.fov_rollback"};
+            }
+        }
+        else if (g_objectRefUpdates == 1)
+        {
+            const auto actualParent = m_target->parent();
+            if (!actualParent ||
+                script::require(actualParent.try_object()).handle().index !=
+                    script::require(parent.try_object()).handle().index ||
+                m_target->world_transform().position != math::float3{13.0f, 3.0f, 4.0f})
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.parent_synchronization"};
+            }
+            m_target->clear_parent();
+            clear_main_camera();
+            auto camera = main_camera();
+            bool rejectedCamera = false;
+            try
+            {
+                (void)camera.vertical_fov_degrees();
+            }
+            catch (const Error &)
+            {
+                rejectedCamera = true;
+            }
+            if (camera || !rejectedCamera)
+            {
+                throw Error{ErrorCategory::InvalidState, "CameraRef.cleared_access"};
+            }
+        }
+        else if (g_objectRefUpdates == 2)
+        {
+            if (m_target->parent() || m_target->world_transform().position != math::float3{3.0f, 3.0f, 4.0f})
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.clear_parent"};
+            }
+            m_target->destroy();
+            if (*m_target)
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.pending_destruction"};
+            }
+        }
+        else
+        {
+            bool rejectedDestroyed = false;
+            try
+            {
+                (void)m_target->transform.get();
+            }
+            catch (const Error &)
+            {
+                rejectedDestroyed = true;
+            }
+            if (*m_target || m_target->try_object().has_value() || !rejectedDestroyed)
+            {
+                throw Error{ErrorCategory::InvalidState, "ObjectRef.destroyed_access"};
+            }
+        }
+        ++g_objectRefUpdates;
+    }
+
+  private:
+    std::unique_ptr<cue::GameObjectRef> m_target;
+};
+
+/// @brief 実際の World と Script Module を経由し、参照操作の成功と失敗後の正本を確認する
+int test_object_references()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create(
+        {make_script_registration<ReadObjectReferences>({"test.references", "References", 1, {}})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.references";
+    auto prepared = prepare({script});
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    auto parent = world.create_entity(fixture.instance, "c07fc037-e58b-45cc-a3a3-379a6346a633", "Parent");
+    auto target = world.create_entity(fixture.instance, "143d232f-88a1-44dd-8949-0f5395b0374f", "Target");
+    auto camera = world.create_entity(fixture.instance, "17d0b5db-7742-4c4b-9338-7dcac370166f", "Camera");
+    CUE_RUNTIME_SCRIPT_CHECK(parent.has_value() && target.has_value() && camera.has_value());
+    auto parentTransform = world.add_component<TransformComponent>(*parent.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(parentTransform.has_value());
+    math::floatTransform parentValue;
+    parentValue.position.x = 10.0f;
+    CUE_RUNTIME_SCRIPT_CHECK((*parentTransform.try_value())->set_local(parentValue).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.add_component<TransformComponent>(*target.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.add_component<TransformComponent>(*camera.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.add_component<CameraComponent>(*camera.try_value()).has_value());
+    g_objectRefUpdates = 0;
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(10ms).has_value() && g_objectRefUpdates == 1);
+    auto actualCamera = world.main_camera();
+    auto cameraComponent = world.get_component<CameraComponent>(*camera.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(actualCamera.has_value() && *actualCamera.try_value() == *camera.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(cameraComponent.has_value());
+    const auto actualFov = (*cameraComponent.try_value())->projection().verticalFovRadians;
+    CUE_RUNTIME_SCRIPT_CHECK(std::abs(math::radians_to_degrees(actualFov) - 75.0f) < 1e-4f);
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(10ms).has_value() && g_objectRefUpdates == 2);
+    actualCamera = world.main_camera();
+    CUE_RUNTIME_SCRIPT_CHECK(actualCamera.has_value() && !actualCamera.try_value()->has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(10ms).has_value() && g_objectRefUpdates == 3);
+    auto alive = world.is_alive(*target.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(alive.has_value() && !*alive.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(10ms).has_value() && g_objectRefUpdates == 4);
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    return 0;
+}
 } // namespace
 
 /// @brief GPU / Editor を起動せず SDK・C ABI・World・Scene の接続契約を検証する
@@ -1673,7 +2006,7 @@ int main()
          {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
           test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,
-          test_transform_commands})
+          test_transform_commands, test_async_deactivation, test_object_references})
     {
         const int result = test();
         if (result)

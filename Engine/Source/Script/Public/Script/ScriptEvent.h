@@ -107,8 +107,14 @@ template <typename... Args> class ScriptEvent final
         });
     }
 
-    /// @brief 生存中の購読者を登録順に呼ぶ。同じ Event の再発行を拒否し、最初の失敗で終了する
-    [[nodiscard]] Result<void> publish(const Args &...a_args)
+    /// @brief 生存中の購読者を登録順に呼び、最初の失敗を Script の実行境界へ伝える
+    void publish(const Args &...a_args)
+    {
+        script::require(try_publish(a_args...));
+    }
+
+    /// @brief 発行の失敗を呼出側で扱う。同じ Event の再発行を拒否し、最初の失敗で終了する
+    [[nodiscard]] Result<void> try_publish(const Args &...a_args)
     {
         if (m_isPublishing)
         {

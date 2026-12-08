@@ -23,6 +23,7 @@
 namespace cue
 {
 class Behaviour;
+class GameObjectRef;
 class ScriptModule;
 class ScriptTransform;
 
@@ -59,6 +60,8 @@ class GameObject final
 
     /// @brief SDK の Module Adapter が検証済み API と Handle を束ねる
     GameObject(const CueScriptEngineApi &a_api, CueScriptEntity a_entity) noexcept;
+    /// @brief この Thread で実行中の Script Callback からだけ借用できる Object を返す
+    [[nodiscard]] static const GameObject *current() noexcept;
     /// @brief 保存用 Identity と異なる、Process 内の世代付き参照値を返す
     [[nodiscard]] CueScriptEntity handle() const noexcept;
     /// @brief World に照会して Handle の失効を調べる
@@ -108,6 +111,8 @@ class GameObject final
     [[nodiscard]] Result<void> set_camera(const ScriptCamera &a_camera) const;
     /// @brief Script / 描画対象として Entity の有効状態を設定する
     [[nodiscard]] Result<void> set_active(bool a_active) const;
+    /// @brief World が保持する Entity 自身の有効状態を読み取る
+    [[nodiscard]] Result<bool> is_active() const;
     /// @brief 更新の確定境界で Entity を削除する。この呼出以降の検索対象からは外れる
     [[nodiscard]] Result<void> destroy() const;
     /// @brief 同じ Instance 内の親へ変更する。未指定ならルートに戻し、Local Transform を保つ
@@ -181,6 +186,7 @@ class GameObject final
 
   private:
     friend class Behaviour;
+    friend class GameObjectRef;
     friend class ScriptModule;
     friend class ScriptTransform;
     static constexpr std::size_t k_maxCallDepth = 32;
@@ -202,6 +208,8 @@ class GameObject final
         ~CallbackScope();
         /// @brief この呼出の最初の暗黙書き込み失敗を保持する
         void remember(Result<void> a_result);
+        /// @brief 入れ子の呼出を含め、この Thread 上の最も内側の Callback を返す
+        [[nodiscard]] static CallbackScope *current() noexcept { return s_current; }
         /// @brief 明示的な失敗を優先し、成功時には記録された失敗も確認する
         template <typename T> [[nodiscard]] Result<T> finish(Result<T> a_result)
         {
@@ -219,7 +227,9 @@ class GameObject final
         Behaviour &m_script;
         CallbackScope *m_previousScript;
         CallbackScope *m_previousModule;
+        CallbackScope *m_previousOnThread;
         std::optional<Error> m_error;
+        static thread_local CallbackScope *s_current;
     };
 
     // この Table は SDK 内だけで借用する。型情報や Behaviour を C ABI へ渡さない

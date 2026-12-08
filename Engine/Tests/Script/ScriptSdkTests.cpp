@@ -225,6 +225,7 @@ struct LifecycleCounters final
     std::uint32_t received = 0;
     bool rejectsEnable = false;
     bool rejectsDisable = false;
+    bool shouldRepublish = false;
 };
 
 LifecycleCounters g_lifecycle;
@@ -264,7 +265,7 @@ class LifecycleProbe final : public cue::Behaviour
             throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.disable_context"};
         }
         ++g_lifecycle.disabled;
-        cue::script::require(m_event.publish(1.0f));
+        cue::script::require(m_event.try_publish(1.0f));
         if (g_lifecycle.rejectsDisable)
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.disable"};
@@ -273,7 +274,7 @@ class LifecycleProbe final : public cue::Behaviour
     /// @brief 有効化で登録した両方の購読入口に現在の更新から通知する
     void update() override
     {
-        cue::script::require(m_event.publish(1.0f));
+        m_event.publish(1.0f);
     }
 
   private:
@@ -283,6 +284,10 @@ class LifecycleProbe final : public cue::Behaviour
         if (update_tick() == 0)
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.event_context"};
+        }
+        if (g_lifecycle.shouldRepublish)
+        {
+            m_event.publish(1.0f);
         }
         ++g_lifecycle.received;
     }
@@ -333,6 +338,21 @@ int test_lifecycle()
     CUE_SCRIPT_CHECK(api.update(api.context, token, &engineApi, entity, {1, 3}).code != 0);
     CUE_SCRIPT_CHECK(api.disable(api.context, token, &engineApi, entity).code == 0 && g_lifecycle.disabled == 3);
     CUE_SCRIPT_CHECK(g_lifecycle.received == 4);
+    CUE_SCRIPT_CHECK(api.stop(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
+
+    // void の発行からも再入エラーを ABI 境界へ伝え、失敗した Instance の購読を回収する
+    g_lifecycle = {};
+    g_lifecycle.shouldRepublish = true;
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0 && token != 0);
+    CUE_SCRIPT_CHECK(api.start(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.enable(api.context, token, &engineApi, entity).code == 0);
+    const auto recursivePublish = api.update(api.context, token, &engineApi, entity, {1, 4});
+    CUE_SCRIPT_CHECK(recursivePublish.code != 0 &&
+                     std::string_view(recursivePublish.message) == "ScriptEvent.publish.reentrant");
+    CUE_SCRIPT_CHECK(g_lifecycle.received == 1);
+    CUE_SCRIPT_CHECK(api.disable(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(g_lifecycle.received == 1);
     CUE_SCRIPT_CHECK(api.stop(api.context, token, &engineApi, entity).code == 0);
     CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
     return 0;
@@ -583,6 +603,176 @@ int test_module_entry()
 }
 } // namespace
 
+namespace
+{
+struct AsyncBackend final
+{
+    std::uint32_t sceneStatus = CUE_SCRIPT_ASSET_LOADING;
+    std::uint32_t assetStatus = CUE_SCRIPT_ASSET_LOADING;
+    std::uint32_t releases = 0;
+    std::uint32_t cancels = 0;
+    std::uint32_t unloads = 0;
+    std::uint32_t sceneNotifications = 0;
+    std::uint32_t assetNotifications = 0;
+    bool throwInAssetCallback = false;
+    cue::ScriptSceneRequest scene;
+    cue::ScriptAssetRequest asset;
+};
+
+// 既存 Fixture と同じ Owner Thread で、読み込み状態を任意の Tick に切り替える
+AsyncBackend g_async;
+
+class AsyncProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief Scene が完了した Callback 内で次の要求を追加し、配送の再入を検証する
+    void start() override
+    {
+        g_async.scene = load_scene_async({"fixtureScene"}, [this](cue::ScriptSceneInstance a_instance)
+        {
+            if (a_instance.index() != 42 || update_tick() == 0)
+            {
+                throw cue::Error{cue::ErrorCategory::InvalidState, "Fixture.async_context"};
+            }
+            ++g_async.sceneNotifications;
+            g_async.asset = request_asset_async({"fixtureAsset"}, cue::ScriptAssetKind::Texture,
+                [](const cue::ScriptLoadedAsset &a_asset)
+                {
+                    if (a_asset.kind() != cue::ScriptAssetKind::Texture || g_async.throwInAssetCallback)
+                    {
+                        throw cue::Error{cue::ErrorCategory::InvalidState, "Fixture.async_asset_callback"};
+                    }
+                    ++g_async.assetNotifications;
+                });
+        });
+    }
+    /// @brief Module が Update の入口で完了を配送する
+    void update() override {}
+};
+
+/// @brief 通知の一回性、次の Update への分離、取消および例外後の参照回収を確認する
+int test_async_requests()
+{
+    Engine engine;
+    auto host = engine.api();
+    host.get_active = [](void *, CueScriptEntity, std::uint32_t *a_active)
+    {
+        *a_active = 1;
+        return CueScriptStatus{};
+    };
+    host.request_scene = [](void *, CueScriptEntity a_owner, CueScriptString, std::uint32_t,
+                            CueScriptSceneRequest *a_request)
+    {
+        *a_request = {a_owner.world, 1};
+        return CueScriptStatus{};
+    };
+    host.scene_load_status = [](void *, CueScriptEntity, CueScriptSceneRequest, std::uint32_t *a_status)
+    {
+        *a_status = g_async.sceneStatus;
+        return CueScriptStatus{};
+    };
+    host.loaded_scene = [](void *, CueScriptEntity a_owner, CueScriptSceneRequest, CueScriptSceneInstance *a_instance)
+    {
+        *a_instance = {a_owner.world, 42, 1};
+        return CueScriptStatus{};
+    };
+    host.cancel_scene_load = [](void *, CueScriptEntity, CueScriptSceneRequest)
+    {
+        ++g_async.cancels;
+        return CueScriptStatus{};
+    };
+    host.unload_scene = [](void *, CueScriptEntity, CueScriptSceneInstance a_instance)
+    {
+        if (a_instance.index != 42)
+        {
+            return CueScriptStatus{1, "Fixture.unexpected_scene"};
+        }
+        ++g_async.unloads;
+        return CueScriptStatus{};
+    };
+    host.request_asset = [](void *, CueScriptEntity a_owner, CueScriptString, std::uint32_t,
+                            CueScriptAssetRequest *a_request)
+    {
+        *a_request = {a_owner.world, 1};
+        return CueScriptStatus{};
+    };
+    host.asset_status = [](void *, CueScriptEntity, CueScriptAssetRequest, std::uint32_t *a_status)
+    {
+        *a_status = g_async.assetStatus;
+        return CueScriptStatus{};
+    };
+    host.cancel_asset = [](void *, CueScriptEntity, CueScriptAssetRequest)
+    {
+        return CueScriptStatus{};
+    };
+    host.release_asset = [](void *, CueScriptEntity, CueScriptAssetRequest)
+    {
+        ++g_async.releases;
+        return CueScriptStatus{};
+    };
+    auto created = cue::ScriptModule::create({cue::make_script_registration<AsyncProbe>({"test.async", "Async", 1, {}})});
+    CUE_SCRIPT_CHECK(created.has_value());
+    auto module = created.take_value();
+    CueScriptModuleApi api{};
+    CUE_SCRIPT_CHECK(module->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0);
+    const CueScriptEntity entity{11, 2, 0x100000001ULL};
+    using RequestStatus = cue::ScriptRequestStatus;
+    enum class AsyncCase
+    {
+        Complete,
+        CallbackFailure,
+        CancelAfterPublication,
+        DisableWhileLoading
+    };
+
+    for (const auto mode : {AsyncCase::Complete, AsyncCase::CallbackFailure, AsyncCase::CancelAfterPublication,
+                            AsyncCase::DisableWhileLoading})
+    {
+        g_async = {};
+        CueScriptInstance token = 0;
+        CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0);
+        CUE_SCRIPT_CHECK(api.start(api.context, token, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(api.enable(api.context, token, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(g_async.scene.status() == RequestStatus::Loading);
+        if (mode == AsyncCase::DisableWhileLoading)
+        {
+            CUE_SCRIPT_CHECK(api.disable(api.context, token, &host, entity).code == 0);
+            CUE_SCRIPT_CHECK(g_async.scene.status() == RequestStatus::Cancelled && g_async.cancels == 1);
+        }
+        else
+        {
+            g_async.sceneStatus = CUE_SCRIPT_ASSET_READY;
+            g_async.assetStatus = CUE_SCRIPT_ASSET_READY;
+            if (mode == AsyncCase::CancelAfterPublication)
+            {
+                g_async.scene.cancel();
+            }
+            CUE_SCRIPT_CHECK(api.update(api.context, token, &host, entity, {1, 1}).code == 0);
+            if (mode == AsyncCase::CancelAfterPublication)
+            {
+                // 取消要求の配送前に公開された実体は通知から除外し、World から回収する
+                CUE_SCRIPT_CHECK(g_async.scene.status() == RequestStatus::Cancelled);
+                CUE_SCRIPT_CHECK(g_async.unloads == 1 && g_async.sceneNotifications == 0);
+            }
+            else
+            {
+                CUE_SCRIPT_CHECK(g_async.scene.status() == RequestStatus::Ready);
+                CUE_SCRIPT_CHECK(g_async.sceneNotifications == 1 && g_async.asset.status() == RequestStatus::Loading);
+                g_async.throwInAssetCallback = mode == AsyncCase::CallbackFailure;
+                const auto updated = api.update(api.context, token, &host, entity, {1, 2});
+                CUE_SCRIPT_CHECK((updated.code != 0) == g_async.throwInAssetCallback);
+                CUE_SCRIPT_CHECK(g_async.releases == 1 && g_async.asset.status() == RequestStatus::Ready);
+                CUE_SCRIPT_CHECK(g_async.assetNotifications == (g_async.throwInAssetCallback ? 0 : 1));
+            }
+        }
+        CUE_SCRIPT_CHECK(api.stop(api.context, token, &host, entity).code == 0);
+        CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
+    }
+    g_async = {};
+    return 0;
+}
+} // namespace
+
 /// @brief Engine / GPU を起動せず SDK の ABI と所有権契約を検証する
 int main()
 {
@@ -605,5 +795,10 @@ int main()
     if (result != 0)
         return result;
     const auto callbacks = test_void_callbacks();
-    return callbacks != 0 ? callbacks : test_module_entry();
+    if (callbacks != 0)
+    {
+        return callbacks;
+    }
+    const auto async = test_async_requests();
+    return async != 0 ? async : test_module_entry();
 }

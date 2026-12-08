@@ -110,6 +110,23 @@ Result<void> GameObject::set_active(bool a_active) const
     return command<&CueScriptEngineApi::set_active>(m_api, has_world_api(), m_entity, a_active ? 1u : 0u);
 }
 
+Result<bool> GameObject::is_active() const
+{
+    const bool hasActive = m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_11 &&
+                           m_api.structSize >= sizeof(CueScriptEngineApi);
+    auto result = query<std::uint32_t, &CueScriptEngineApi::get_active>(m_api, hasActive, m_entity);
+    if (const auto *error = result.try_error())
+    {
+        return Result<bool>::failure(*error);
+    }
+    const auto active = result.take_value();
+    if (active > 1u)
+    {
+        return Result<bool>::failure({ErrorCategory::InvalidArgument, "GameObject.is_active.value"});
+    }
+    return Result<bool>::success(active != 0u);
+}
+
 Result<void> GameObject::destroy() const
 {
     return command<&CueScriptEngineApi::destroy_entity>(m_api, has_world_api(), m_entity);

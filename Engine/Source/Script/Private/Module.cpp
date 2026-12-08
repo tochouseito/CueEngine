@@ -138,28 +138,45 @@ struct ScriptModule::State final
         a_behaviour.m_eventSubscriptions.clear();
     }
 
+    /// @brief 診断を上書きせず、失敗した Script の非同期要求と購読を停止する
+    static void fail_callback(Instance &a_instance, const GameObject *a_object) noexcept
+    {
+        a_instance.hasFailed = true;
+        clear_subscriptions(*a_instance.behaviour);
+        if (a_object)
+        {
+            try
+            {
+                (void)a_instance.behaviour->m_asyncRequests.close(*a_object);
+            }
+            catch (...)
+            {
+                // 最初の Script 例外を ABI の診断として返す
+            }
+        }
+    }
+
     /// @brief ゲーム Callback の失敗を終端として記録し、停止以外の再実行を抑止する
-    template <typename Callback> static CueScriptStatus invoke(Instance &a_instance, Callback &&a_callback) noexcept
+    template <typename Callback>
+    static CueScriptStatus invoke(Instance &a_instance, Callback &&a_callback,
+                                  const GameObject *a_object = nullptr) noexcept
     {
         try
         {
             auto result = a_callback();
             if (result.has_value())
                 return {};
-            a_instance.hasFailed = true;
-            clear_subscriptions(*a_instance.behaviour);
+            fail_callback(a_instance, a_object);
             return script_status(*result.try_error());
         }
         catch (const Error &a_error)
         {
-            a_instance.hasFailed = true;
-            clear_subscriptions(*a_instance.behaviour);
+            fail_callback(a_instance, a_object);
             return script_status(a_error);
         }
         catch (...)
         {
-            a_instance.hasFailed = true;
-            clear_subscriptions(*a_instance.behaviour);
+            fail_callback(a_instance, a_object);
             return script_exception_status();
         }
     }
@@ -361,7 +378,7 @@ struct ScriptModule::State final
                 script.start();
                 // void の入口でも暗黙 Transform 操作の失敗を ABI の Status へ伝える
                 return callback.finish(Result<void>::success());
-            });
+            }, &object);
         }
         catch (...)
         {
@@ -388,10 +405,13 @@ struct ScriptModule::State final
             {
                 auto &script = *found->second.behaviour;
                 GameObject::CallbackScope callback(script, object, context);
-                script.update();
+                if (script.m_asyncRequests.update(object))
+                {
+                    script.update();
+                }
                 // 正常復帰だけでは成功とせず、Callback が記録した最初の失敗も回収する
                 return callback.finish(Result<void>::success());
-            });
+            }, &object);
         }
         catch (...)
         {
@@ -419,8 +439,10 @@ struct ScriptModule::State final
             {
                 auto &script = *found->second.behaviour;
                 GameObject::CallbackScope callback(script, object, {});
-                return callback.finish(script.stop(object));
-            });
+                auto released = script.m_asyncRequests.close(object);
+                auto stopped = script.stop(object);
+                return callback.finish(stopped.has_value() ? std::move(released) : std::move(stopped));
+            }, &object);
         }
         catch (...)
         {
@@ -493,13 +515,14 @@ struct ScriptModule::State final
         script.m_isActive = true;
         script.m_acceptsSubscriptions = true;
         script.m_isRegisteringForActivation = true;
+        script.m_asyncRequests.reopen();
         const GameObject object(*a_api, a_entity, &state.access);
         const auto status = invoke(instance, [&]()
         {
             GameObject::CallbackScope callback(script, object, {});
             script.on_enable();
             return callback.finish(Result<void>::success());
-        });
+        }, &object);
         script.m_isRegisteringForActivation = false;
         return status;
     }
@@ -531,18 +554,18 @@ struct ScriptModule::State final
             a_subscription->isConnected = false;
             return true;
         });
-        if (!instance.hasEnteredEnable)
-        {
-            return {};
-        }
-        instance.hasEnteredEnable = false;
+        const bool shouldNotify = std::exchange(instance.hasEnteredEnable, false);
         const GameObject object(*a_api, a_entity, &state.access);
         return invoke(instance, [&]()
         {
             GameObject::CallbackScope callback(script, object, {});
-            script.on_disable();
-            return callback.finish(Result<void>::success());
-        });
+            auto released = script.m_asyncRequests.close(object);
+            if (shouldNotify)
+            {
+                script.on_disable();
+            }
+            return callback.finish(std::move(released));
+        }, &object);
     }
 };
 

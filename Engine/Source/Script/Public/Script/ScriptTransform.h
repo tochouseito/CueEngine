@@ -9,6 +9,7 @@
 namespace cue
 {
 class Behaviour;
+class GameObjectRef;
 
 /// @brief Behaviour の Entity にある Local Transform を同期操作する窓口
 /// World の Owner Thread の Script Callback 中に利用する。ECS の Component を借用しない
@@ -142,14 +143,18 @@ class ScriptTransform final
 
   private:
     friend class Behaviour;
+    friend class GameObjectRef;
     /// @brief Behaviour ごとに窓口を生成する。Entity は Callback が決める
     explicit ScriptTransform(Behaviour &a_owner) noexcept;
+    /// @brief 別の Entity の Transform を操作する。対象の世代は操作ごとに確認する
+    explicit ScriptTransform(const GameObjectRef &a_object) noexcept;
     /// @brief 借用中の GameObject を使い、一度の呼出で変更を適用する
     [[nodiscard]] Result<void> change(const CueScriptTransformChange &a_change) const;
     /// @brief 演算子の失敗を現在の Callback の終了結果へ伝える
     void remember(Result<void> a_result) const;
 
-    Behaviour &m_owner;
+    Behaviour *m_owner = nullptr;
+    const GameObjectRef *m_object = nullptr;
 };
 
 namespace math

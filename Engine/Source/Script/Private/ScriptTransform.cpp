@@ -6,6 +6,7 @@
 #include <Math/Scalar.h>
 #include <Math/VectorOperations.h>
 #include <Script/Behaviour.h>
+#include <Script/GameObjectRef.h>
 #include <Script/Require.h>
 
 namespace cue
@@ -145,7 +146,13 @@ ScriptTransform::Rotation::Rotation(const ScriptTransform &a_transform) noexcept
 
 ScriptTransform::ScriptTransform(Behaviour &a_owner) noexcept
     : position(*this, CUE_SCRIPT_TRANSFORM_POSITION), scale(*this, CUE_SCRIPT_TRANSFORM_SCALE), rotate(*this),
-      m_owner(a_owner)
+      m_owner(&a_owner)
+{
+}
+
+ScriptTransform::ScriptTransform(const GameObjectRef &a_object) noexcept
+    : position(*this, CUE_SCRIPT_TRANSFORM_POSITION), scale(*this, CUE_SCRIPT_TRANSFORM_SCALE), rotate(*this),
+      m_object(&a_object)
 {
 }
 
@@ -161,7 +168,13 @@ ScriptTransform::operator math::floatTransform() const
 
 Result<math::floatTransform> ScriptTransform::try_get() const
 {
-    return m_owner.get_component<math::floatTransform>();
+    if (m_owner)
+    {
+        return m_owner->get_component<math::floatTransform>();
+    }
+    const auto object = m_object->try_object();
+    return object.has_value() ? object.try_value()->transform()
+                              : Result<math::floatTransform>::failure(*object.try_error());
 }
 
 void ScriptTransform::set(const math::floatTransform &a_value) const
@@ -171,7 +184,13 @@ void ScriptTransform::set(const math::floatTransform &a_value) const
 
 Result<void> ScriptTransform::try_set(const math::floatTransform &a_value) const
 {
-    const auto *callback = m_owner.m_callback;
+    if (m_object)
+    {
+        const auto object = m_object->try_object();
+        return object.has_value() ? object.try_value()->set_transform(a_value)
+                                  : Result<void>::failure(*object.try_error());
+    }
+    const auto *callback = m_owner->m_callback;
     return callback ? callback->object.set_transform(a_value) : Result<void>::failure(missing_context());
 }
 
@@ -198,7 +217,13 @@ Result<void> ScriptTransform::try_translate(math::float3 a_offset) const
 
 Result<void> ScriptTransform::change(const CueScriptTransformChange &a_change) const
 {
-    const auto *callback = m_owner.m_callback;
+    if (m_object)
+    {
+        const auto object = m_object->try_object();
+        return object.has_value() ? object.try_value()->change_transform(a_change)
+                                  : Result<void>::failure(*object.try_error());
+    }
+    const auto *callback = m_owner->m_callback;
     return callback ? callback->object.change_transform(a_change) : Result<void>::failure(missing_context());
 }
 
@@ -208,7 +233,7 @@ void ScriptTransform::remember(Result<void> a_result) const
     {
         return;
     }
-    auto *callback = m_owner.m_callback;
+    auto *callback = m_owner ? m_owner->m_callback : GameObject::CallbackScope::current();
     if (!callback)
     {
         // 初期 Property の設定など World を借用しない経路では Module 側で失敗へ変換する
