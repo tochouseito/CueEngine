@@ -1181,18 +1181,48 @@ struct ScriptSystem::State final
         }
         return Result<ScriptDescriptor>::success(std::move(resolved));
     }
-    /// @brief 停止失敗でも destroy へ進み、Token を二重に呼ばない
+    /// @brief 現行 ABI では Callback として通知する。失敗でも再通知せず後始末に進める状態を先に確定する
+    Result<void> transition_active(Record &a_record, World &a_world, bool a_isActive)
+    {
+        const auto &api = module->api();
+        if (api.abiVersion <= CUE_SCRIPT_ABI_VERSION_10)
+        {
+            auto changed = checked(api.set_active(api.context, a_record.token, a_isActive ? 1u : 0u));
+            if (changed.has_value())
+            {
+                a_record.isActive = a_isActive;
+            }
+            return changed;
+        }
+
+        a_record.isActive = a_isActive;
+        CallbackScope scope(*this, a_world);
+        const auto transition = a_isActive ? api.enable : api.disable;
+        return checked(transition(api.context, a_record.token, &engine, entity(a_record.entity)));
+    }
+
+    /// @brief 失敗しても Disable、Stop、破棄を順に試み、同じ Callback を再実行しない
     Result<void> release(Record &a_record, World &a_world)
     {
         std::optional<Error> failure;
         const auto &api = module->api();
+        if (a_record.isActive && api.abiVersion > CUE_SCRIPT_ABI_VERSION_10)
+        {
+            auto disabled = transition_active(a_record, a_world, false);
+            if (!disabled.has_value())
+            {
+                failure = std::move(*disabled.try_error());
+            }
+        }
         CallbackScope scope(*this, a_world);
         if (a_record.hasStarted && !a_record.hasStopped)
         {
             a_record.hasStopped = true;
             auto stopped = checked(api.stop(api.context, a_record.token, &engine, entity(a_record.entity)));
-            if (!stopped.has_value())
-                failure = *stopped.try_error();
+            if (!stopped.has_value() && !failure)
+            {
+                failure = std::move(*stopped.try_error());
+            }
         }
         if (a_record.token)
         {
@@ -1236,12 +1266,14 @@ struct ScriptSystem::State final
         }
         return Result<std::vector<Desired>>::success(std::move(result));
     }
-    /// @brief 型と割当 ID を照合し、既存 Instance の Property だけを更新する
+    /// @brief 割当を照合し、全 Instance の Start 成功を確定してから有効化 Callback を呼ぶ
     Result<void> reconcile(World &a_world, const std::vector<Desired> &a_desired)
     {
         const auto &api = module->api();
+        const bool hasLifecycleHooks = api.abiVersion > CUE_SCRIPT_ABI_VERSION_10;
         // ABI Token を作る前に配列を確保し、確保失敗で所有 Token を失わない
         records.reserve(records.size() + a_desired.size());
+        std::optional<Error> failure;
         for (std::size_t index = records.size(); index > 0; --index)
         {
             auto &record = records[index - 1];
@@ -1256,19 +1288,28 @@ struct ScriptSystem::State final
             {
                 auto removed = release(record, a_world);
                 records.erase(records.begin() + static_cast<std::ptrdiff_t>(index - 1));
-                if (!removed.has_value())
-                    return removed;
-            }
-            else if (record.isActive != found->isActive)
-            {
-                auto changed = checked(api.set_active(api.context, record.token, found->isActive ? 1u : 0u));
-                if (!changed.has_value())
+                if (!removed.has_value() && !failure)
                 {
-                    return changed;
+                    failure = std::move(*removed.try_error());
                 }
-                record.isActive = found->isActive;
+            }
+            else if (record.isActive != found->isActive && (!hasLifecycleHooks || !found->isActive))
+            {
+                // 現行 ABI の有効化は後段に揃え、先に無効になった購読者への配送を止める
+                auto changed = transition_active(record, a_world, found->isActive);
+                if (!changed.has_value() && !failure)
+                {
+                    failure = std::move(*changed.try_error());
+                }
             }
         }
+        if (failure)
+        {
+            return Result<void>::failure(std::move(*failure));
+        }
+
+        // ここからは先に確保した records に追加するだけなので、保留中の借用が失効しない
+        std::vector<Record *> pendingEnable;
         for (const auto &desired : a_desired)
         {
             auto record = std::find_if(records.begin(), records.end(),
@@ -1324,14 +1365,13 @@ struct ScriptSystem::State final
             }
             if (desired.isActive && !record->hasStarted)
             {
-                if (!record->isActive)
+                if (!hasLifecycleHooks && !record->isActive)
                 {
-                    auto changed = checked(api.set_active(api.context, record->token, 1u));
+                    auto changed = transition_active(*record, a_world, true);
                     if (!changed.has_value())
                     {
                         return changed;
                     }
-                    record->isActive = true;
                 }
                 record->hasStarted = true;
                 CallbackScope scope(*this, a_world);
@@ -1339,6 +1379,40 @@ struct ScriptSystem::State final
                 if (!started.has_value())
                     return started;
                 record->isReady = true;
+            }
+            if (hasLifecycleHooks && desired.isActive && !record->isActive)
+            {
+                pendingEnable.push_back(&*record);
+            }
+        }
+        for (auto *record : pendingEnable)
+        {
+            // 先行 Callback が破棄・無効化した Entity への新規通知を省く
+            if (didChangeEntities)
+            {
+                auto alive = a_world.is_alive(record->entity);
+                if (!alive.has_value())
+                {
+                    return Result<void>::failure(*alive.try_error());
+                }
+                if (!*alive.try_value())
+                {
+                    continue;
+                }
+                auto active = a_world.is_active(record->entity);
+                if (!active.has_value())
+                {
+                    return Result<void>::failure(*active.try_error());
+                }
+                if (!*active.try_value())
+                {
+                    continue;
+                }
+            }
+            auto enabled = transition_active(*record, a_world, true);
+            if (!enabled.has_value())
+            {
+                return enabled;
             }
         }
         return Result<void>::success();

@@ -30,6 +30,7 @@
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 #include <Script/Module.h>
+#include <Script/Require.h>
 #include <Script/ScriptEvent.h>
 
 #if defined(_WIN32)
@@ -74,6 +75,8 @@ Counters g_counters;
 std::unique_ptr<cue::ScriptModule> g_module;
 std::optional<std::uint32_t> g_configurationOverride;
 std::uint32_t g_legacyAbi = 0;
+unsigned g_legacyEnabled = 0;
+unsigned g_legacyDisabled = 0;
 std::uint32_t g_lastAbiRequest = 0;
 unsigned g_abiRequests = 0;
 bool g_checkedLegacyPrefix = false;
@@ -176,11 +179,27 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
                               ? offsetof(CueScriptEngineApi, set_main_camera)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_9
                               ? offsetof(CueScriptEngineApi, read_input_action)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_10
+                              ? sizeof(CueScriptEngineApi)
                               : offsetof(CueScriptEngineApi, prefetch_asset);
     g_checkedLegacyPrefix = a_api && a_api->abiVersion == g_legacyAbi && a_api->structSize == expected;
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
     return result;
+}
+
+/// @brief ABI v10 以前では Lifecycle の代わりに有効状態だけを Module に渡す
+CueScriptStatus CUE_SCRIPT_CALL legacy_set_active(void *, CueScriptInstance, std::uint32_t a_active) noexcept
+{
+    if (a_active != 0)
+    {
+        ++g_legacyEnabled;
+    }
+    else
+    {
+        ++g_legacyDisabled;
+    }
+    return {};
 }
 
 /// @brief 旧 DLL と同じく ABI 6 で追加した Access 領域へ書き込まない
@@ -217,15 +236,21 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
             return g_module->get_api(0, *a_api);
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_9 ? sizeof(CueScriptModuleApi)
-                                                                 : offsetof(CueScriptModuleApi, set_extended_property);
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_9
+                                ? offsetof(CueScriptModuleApi, enable)
+                                : offsetof(CueScriptModuleApi, set_extended_property);
         if (a_version < CUE_SCRIPT_ABI_VERSION_6)
         {
             a_api->property_info = legacy_property_info;
         }
         a_api->start = legacy_start;
+        a_api->update = [](void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity,
+                          CueScriptUpdateContext) -> CueScriptStatus { return {}; };
         a_api->stop = [](void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity) -> CueScriptStatus
         { return {}; };
+        a_api->set_active = legacy_set_active;
+        a_api->enable = nullptr;
+        a_api->disable = nullptr;
         return status;
     }
     const auto status = g_module->get_api(a_version, *a_api);
@@ -240,6 +265,8 @@ bool reset_module()
     g_module.reset();
     g_configurationOverride.reset();
     g_legacyAbi = 0;
+    g_legacyEnabled = 0;
+    g_legacyDisabled = 0;
     g_lastAbiRequest = 0;
     g_abiRequests = 0;
     g_checkedLegacyPrefix = false;
@@ -862,6 +889,8 @@ int test_invalid_module_tables()
         invalid_module_table<&CueScriptModuleApi::context, nullptr>,
         invalid_module_table<&CueScriptModuleApi::start, nullptr>,
         invalid_module_table<&CueScriptModuleApi::update, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::enable, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::disable, nullptr>,
         invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
     int unloads = 0;
     int attempted = 0;
@@ -917,11 +946,13 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 9〜2 の Module の Metadata を従来どおり読み、対応する Engine API を渡す
+/// @brief 版 10〜2 の Metadata と Engine API の範囲を守り、有効・無効を従来の入口で通知する
 int test_legacy_api_prefix()
 {
+    using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6,
+         {CUE_SCRIPT_ABI_VERSION_10, CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7,
+          CUE_SCRIPT_ABI_VERSION_6,
           CUE_SCRIPT_ABI_VERSION_5,
           CUE_SCRIPT_ABI_VERSION_4,
           CUE_SCRIPT_ABI_VERSION_3,
@@ -935,6 +966,12 @@ int test_legacy_api_prefix()
         CUE_RUNTIME_SCRIPT_CHECK(fixture.has_value());
         auto &world = *fixture.try_value()->world;
         CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && g_checkedLegacyPrefix);
+        CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 1 && g_legacyDisabled == 0);
+        const auto target = fixture.try_value()->entity;
+        CUE_RUNTIME_SCRIPT_CHECK(world.set_active(target, false).has_value() && world.update(1ms).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 1 && g_legacyDisabled == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(world.set_active(target, true).has_value() && world.update(1ms).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 2 && g_legacyDisabled == 1);
         CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
     }
     g_legacyAbi = 0;
@@ -1104,13 +1141,41 @@ class PulseReceiver final : public cue::Behaviour
   public:
     CUE_SCRIPT_API(PulseReceiver)
 
-    /// @brief 型付き Component と対象の GameObject を確認し、通知を一度だけ購読する
+    /// @brief 有効化のたびに購読を作る。Callback の借用値は外へ出さない
+    void on_enable() override
+    {
+        auto cube = find_by_name("Cube");
+        if (!cube.has_value())
+        {
+            throw *cube.try_error();
+        }
+        auto connected = cube.try_value()->with_script<PulseSource>([this](PulseSource &a_source)
+        {
+            return a_source.pulse.subscribe(*this, [this](const unsigned &a_value)
+            {
+                using namespace std::chrono_literals;
+                if (delta_time() != 1ms || std::abs(delta_time_seconds() - 0.001f) > 1e-8f)
+                {
+                    return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "PulseReceiver.delta"});
+                }
+                g_received += a_value;
+                return transform.position.y.add(static_cast<float>(a_value));
+            });
+        }, k_firstScriptId);
+        if (!connected.has_value())
+        {
+            throw *connected.try_error();
+        }
+    }
+
+    /// @brief 型付き Component と対象の GameObject を最初の更新で一度だけ確認する
     void update() override
     {
-        if (m_subscribed)
+        if (m_checkedApi)
         {
             return;
         }
+        m_checkedApi = true;
         auto missing = find_script_by_name<PulseSource>("Missing");
         auto wrongType = find_script_by_name<PulseSource>("Receiver");
         const auto ambiguous = find_script_by_name<PulseSource>("Cube");
@@ -1201,24 +1266,6 @@ class PulseReceiver final : public cue::Behaviour
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "PulseReceiver.components"};
         }
-        auto connected = cube.try_value()->with_script<PulseSource>([this](PulseSource &a_source)
-        {
-            return a_source.pulse.subscribe(*this, [this](const unsigned &a_value)
-            {
-                using namespace std::chrono_literals;
-                if (delta_time() != 1ms || std::abs(delta_time_seconds() - 0.001f) > 1e-8f)
-                {
-                    return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "PulseReceiver.delta"});
-                }
-                g_received += a_value;
-                return transform.position.y.add(static_cast<float>(a_value));
-            });
-        }, k_firstScriptId);
-        m_subscribed = connected.has_value();
-        if (!connected.has_value())
-        {
-            throw *connected.try_error();
-        }
         auto value = cube.try_value()->with_script<PulseSource>([](const PulseSource &a_source)
         {
             return a_source.value;
@@ -1228,7 +1275,7 @@ class PulseReceiver final : public cue::Behaviour
     }
 
   private:
-    bool m_subscribed = false;
+    bool m_checkedApi = false;
 };
 
 /// @brief 無効化時の配送停止と再有効化、購読者削除、型付き ABI の取得経路を確認する
@@ -1296,6 +1343,204 @@ int test_script_communication()
     CUE_RUNTIME_SCRIPT_CHECK(set_receiver({}));
     CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_received == receivedBefore + 4);
     CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    return 0;
+}
+
+struct HookProbe final
+{
+    std::string steps;
+    std::weak_ptr<int> subscription;
+    unsigned received = 0;
+    bool shouldFailEnable = false;
+    bool shouldFailDisable = false;
+};
+
+HookProbe g_hooks;
+
+class HookPublisher final : public cue::Behaviour
+{
+  public:
+    CUE_SCRIPT_API(HookPublisher, CUE_SCRIPT_METHOD(subscribe))
+
+    /// @brief 購読される前に発行者の開始を観測できるようにする
+    void start() override { g_hooks.steps += 'p'; }
+    /// @brief 発行者自身の有効化は購読者の後になる
+    void on_enable() override { g_hooks.steps += 'P'; }
+    /// @brief 最初の Update から通知を送る
+    void update() override
+    {
+        g_hooks.steps += 'y';
+        cue::script::require(m_event.publish(1));
+    }
+    /// @brief 発行側がまだ on_enable を迎えていなくても購読できる
+    [[nodiscard]] cue::Result<void> subscribe(cue::Behaviour &a_subscriber,
+                                               cue::ScriptEvent<int>::callbackType a_callback)
+    {
+        return m_event.subscribe(a_subscriber, std::move(a_callback));
+    }
+
+  private:
+    cue::ScriptEvent<int> m_event;
+};
+
+class HookListener final : public cue::Behaviour
+{
+  public:
+    /// @brief 購読処理より先に一度だけ開始したことを記録する
+    void start() override { g_hooks.steps += 'l'; }
+    /// @brief 配置順が後の発行者を取得し、有効期間に対応する購読を作る
+    void on_enable() override
+    {
+        g_hooks.steps += 'L';
+        const auto publisher = find_script_by_name<HookPublisher>("Publisher");
+        auto capture = std::make_shared<int>(0);
+        g_hooks.subscription = capture;
+        publisher.subscribe(*this, [capture = std::move(capture)](const int &a_value)
+        {
+            *capture += a_value;
+            g_hooks.received += static_cast<unsigned>(a_value);
+            return cue::Result<void>::success();
+        });
+        if (g_hooks.shouldFailEnable)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidArgument, "HookListener.enable"};
+        }
+    }
+    /// @brief 購読が解放された後で、無効化 Callback が一度だけ実行される
+    void on_disable() override
+    {
+        g_hooks.steps += 'D';
+        if (!g_hooks.subscription.expired() || g_hooks.shouldFailDisable)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidArgument, "HookListener.disable"};
+        }
+    }
+    /// @brief 有効化を終えた更新順を観測する
+    void update() override { g_hooks.steps += 'x'; }
+    /// @brief 無効化に続く終端回収を観測する
+    [[nodiscard]] cue::Result<void> stop(cue::GameObject &) override
+    {
+        g_hooks.steps += 'S';
+        return cue::Result<void>::success();
+    }
+};
+
+/// @brief Scene の前方に購読者、後方に発行者を配置する。実行中追加の場合は空の World を先に開始する
+cue::Result<Fixture> prepare_hooks(bool a_addWhileRunning)
+{
+    using namespace cue;
+    g_hooks = {};
+    auto module = ScriptModule::create(
+        {make_script_registration<HookListener>({"test.hookListener", "Listener", 1, {}}),
+         make_script_registration<HookPublisher>({"test.hookPublisher", "Publisher", 1, {}})});
+    if (!module.has_value())
+    {
+        return Result<Fixture>::failure(*module.try_error());
+    }
+    g_module = module.take_value();
+    auto prepared = prepare({});
+    if (!prepared.has_value())
+    {
+        return prepared;
+    }
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    if (a_addWhileRunning)
+    {
+        auto started = world.initialize();
+        if (!started.has_value())
+        {
+            return Result<Fixture>::failure(*started.try_error());
+        }
+    }
+    auto other = world.create_entity(fixture.instance, "07f695ee-3883-42fc-8d71-0eaf8f75495e", "Publisher");
+    if (!other.has_value())
+    {
+        return Result<Fixture>::failure(*other.try_error());
+    }
+    auto listener = assignment(k_firstScriptId);
+    listener.typeId = "test.hookListener";
+    auto publisher = assignment(k_secondScriptId);
+    publisher.typeId = "test.hookPublisher";
+    auto add = [&](EntityHandle a_entity, ScriptDescriptor a_script)
+    {
+        auto scripts = world.add_component<ScriptComponent>(a_entity);
+        return scripts.has_value() ? (*scripts.try_value())->set_scripts({std::move(a_script)})
+                                   : Result<void>::failure(*scripts.try_error());
+    };
+    auto inserted = add(fixture.entity, std::move(listener));
+    if (!inserted.has_value())
+    {
+        return Result<Fixture>::failure(*inserted.try_error());
+    }
+    inserted = add(*other.try_value(), std::move(publisher));
+    return inserted.has_value() ? Result<Fixture>::success(std::move(fixture))
+                                : Result<Fixture>::failure(*inserted.try_error());
+}
+
+/// @brief 最初と実行中の両方で開始を揃え、繰返し、無効化、削除後の購読寿命を確認する
+int test_enable_lifecycle()
+{
+    using namespace std::chrono_literals;
+    for (const bool addWhileRunning : {false, true})
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+        auto prepared = prepare_hooks(addWhileRunning);
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        auto &world = *fixture.world;
+        if (!addWhileRunning)
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && g_hooks.steps == "lpLP");
+        }
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.steps == "lpLPxy" && g_hooks.received == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.steps == "lpLPxyxy" &&
+                                 g_hooks.received == 2);
+
+        CUE_RUNTIME_SCRIPT_CHECK(world.set_active(fixture.entity, false).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && world.update(1ms).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(g_hooks.steps == "lpLPxyxyDyy" && g_hooks.received == 2 &&
+                                 g_hooks.subscription.expired());
+        CUE_RUNTIME_SCRIPT_CHECK(world.set_active(fixture.entity, true).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.steps == "lpLPxyxyDyyLxy" &&
+                                 g_hooks.received == 3 && !g_hooks.subscription.expired());
+        CUE_RUNTIME_SCRIPT_CHECK(world.destroy_entity(fixture.entity).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.steps == "lpLPxyxyDyyLxyDSy" &&
+                                 g_hooks.received == 3 && g_hooks.subscription.expired());
+        CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    }
+    return 0;
+}
+
+/// @brief Enable の途中、または Disable で失敗しても回収を一度だけ実行する
+int test_enable_failures()
+{
+    using namespace std::chrono_literals;
+    for (const bool failEnable : {false, true})
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+        auto prepared = prepare_hooks(false);
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        auto &world = *fixture.world;
+        g_hooks.shouldFailEnable = failEnable;
+        auto failed = world.initialize();
+        if (!failEnable)
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(failed.has_value() && world.set_active(fixture.entity, false).has_value());
+            g_hooks.shouldFailDisable = true;
+            failed = world.update(1ms);
+        }
+        CUE_RUNTIME_SCRIPT_CHECK(!failed.has_value() && failed.try_error()->operation ==
+            (failEnable ? "Script:HookListener.enable" : "Script:HookListener.disable"));
+        auto stopped = world.shutdown();
+        CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() &&
+                                 stopped.try_error()->operation == failed.try_error()->operation &&
+                                 g_hooks.subscription.expired() && g_hooks.received == 0);
+        CUE_RUNTIME_SCRIPT_CHECK(g_hooks.steps == (failEnable ? "lpLDS" : "lpLPDS"));
+        CUE_RUNTIME_SCRIPT_CHECK(!world.shutdown().has_value() &&
+                                 g_hooks.steps == (failEnable ? "lpLDS" : "lpLPDS"));
+    }
     return 0;
 }
 
@@ -1427,7 +1672,8 @@ int main()
     for (auto test :
          {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
-          test_input_callback, test_script_communication, test_transform_commands})
+          test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,
+          test_transform_commands})
     {
         const int result = test();
         if (result)

@@ -10,7 +10,8 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 10u
+#define CUE_SCRIPT_ABI_VERSION 11u
+#define CUE_SCRIPT_ABI_VERSION_10 10u
 #define CUE_SCRIPT_ABI_VERSION_9 9u
 #define CUE_SCRIPT_ABI_VERSION_8 8u
 #define CUE_SCRIPT_ABI_VERSION_7 7u
@@ -273,6 +274,9 @@ extern "C"
                                                                 const CueScriptPropertyData *);
         CueScriptStatus(CUE_SCRIPT_CALL *property_option)(void *, uint32_t, uint32_t, uint32_t,
                                                           CueScriptPropertyOption *);
+        // ABI 11 の Lifecycle 入口。Engine は全 Script の start が済んだ後に enable を呼ぶ
+        CueScriptStatus(CUE_SCRIPT_CALL *enable)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *disable)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

@@ -1,4 +1,5 @@
 #include <Script/ModuleEntry.h>
+#include <Script/ScriptEvent.h>
 
 #include <cmath>
 #include <cstdio>
@@ -213,6 +214,127 @@ int test_property_macros()
     CUE_SCRIPT_CHECK(registration.setters.front()(instance, endpoint).has_value() && instance.speed == 720.0f);
     endpoint.number = std::nextafter(720.0, 721.0);
     CUE_SCRIPT_CHECK(!registration.setters.front()(instance, endpoint).has_value() && instance.speed == 720.0f);
+    return 0;
+}
+
+struct LifecycleCounters final
+{
+    std::uint32_t started = 0;
+    std::uint32_t enabled = 0;
+    std::uint32_t disabled = 0;
+    std::uint32_t received = 0;
+    bool rejectsEnable = false;
+    bool rejectsDisable = false;
+};
+
+LifecycleCounters g_lifecycle;
+
+class LifecycleProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief 従来の Result 購読を開始時に一度だけ登録し、再有効化後にも通知を受け取る
+    void start() override
+    {
+        ++g_lifecycle.started;
+        cue::script::require(m_event.subscribe(*this, [](float)
+        {
+            ++g_lifecycle.received;
+            return cue::Result<void>::success();
+        }));
+    }
+    /// @brief Member 関数の登録と有効化中の World へのアクセスを確認する
+    void on_enable() override
+    {
+        if (transform.get().position.x != 1.0f || update_tick() != 0)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.enable_context"};
+        }
+        ++g_lifecycle.enabled;
+        m_event.subscribe(*this, &LifecycleProbe::receive);
+        if (g_lifecycle.rejectsEnable)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.enable"};
+        }
+    }
+    /// @brief 無効化時は先に自分への通知を取り除き、失敗しても復活させない
+    void on_disable() override
+    {
+        if (transform.get().position.x != 1.0f || update_tick() != 0)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.disable_context"};
+        }
+        ++g_lifecycle.disabled;
+        cue::script::require(m_event.publish(1.0f));
+        if (g_lifecycle.rejectsDisable)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.disable"};
+        }
+    }
+    /// @brief 有効化で登録した両方の購読入口に現在の更新から通知する
+    void update() override
+    {
+        cue::script::require(m_event.publish(1.0f));
+    }
+
+  private:
+    /// @brief 購読者の Callback が発行時の更新番号を引き継ぐことを確認する
+    void receive(float)
+    {
+        if (update_tick() == 0)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Lifecycle.event_context"};
+        }
+        ++g_lifecycle.received;
+    }
+
+    cue::ScriptEvent<float> m_event;
+};
+
+/// @brief ABI の有効化・無効化、失敗後の後始末、購読の自動回収を検証する
+int test_lifecycle()
+{
+    auto created =
+        cue::ScriptModule::create({cue::make_script_registration<LifecycleProbe>({"test.lifecycle", "Lifecycle", 1, {}})});
+    CUE_SCRIPT_CHECK(created.has_value());
+    auto module = created.take_value();
+    CueScriptModuleApi api{};
+    CUE_SCRIPT_CHECK(module->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0 && api.enable && api.disable);
+    g_lifecycle = {};
+    Engine engine;
+    const auto engineApi = engine.api();
+    const CueScriptEntity entity{11, 2, 0x100000001ULL};
+    CueScriptInstance token{};
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0 && token != 0);
+    CUE_SCRIPT_CHECK(api.enable(api.context, token, &engineApi, entity).code != 0);
+    CUE_SCRIPT_CHECK(api.start(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(g_lifecycle.started == 1 && g_lifecycle.enabled == 0);
+    CUE_SCRIPT_CHECK(api.enable(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.enable(api.context, token, &engineApi, entity).code == 0 && g_lifecycle.enabled == 1);
+    CUE_SCRIPT_CHECK(api.update(api.context, token, &engineApi, entity, {1, 1}).code == 0 && g_lifecycle.received == 2);
+    CUE_SCRIPT_CHECK(api.disable(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.disable(api.context, token, &engineApi, entity).code == 0 && g_lifecycle.disabled == 1);
+    CUE_SCRIPT_CHECK(g_lifecycle.received == 2);
+    CUE_SCRIPT_CHECK(api.enable(api.context, token, &engineApi, entity).code == 0 && g_lifecycle.enabled == 2);
+    CUE_SCRIPT_CHECK(api.update(api.context, token, &engineApi, entity, {1, 2}).code == 0 && g_lifecycle.received == 4);
+    g_lifecycle.rejectsDisable = true;
+    const auto disable = api.disable(api.context, token, &engineApi, entity);
+    CUE_SCRIPT_CHECK(disable.code != 0 && std::string_view(disable.message) == "Lifecycle.disable");
+    CUE_SCRIPT_CHECK(api.disable(api.context, token, &engineApi, entity).code == 0 && g_lifecycle.disabled == 2);
+    CUE_SCRIPT_CHECK(g_lifecycle.received == 4 && api.enable(api.context, token, &engineApi, entity).code != 0);
+    CUE_SCRIPT_CHECK(api.stop(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
+
+    g_lifecycle.rejectsEnable = true;
+    g_lifecycle.rejectsDisable = false;
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0 && token != 0);
+    CUE_SCRIPT_CHECK(api.start(api.context, token, &engineApi, entity).code == 0);
+    const auto enable = api.enable(api.context, token, &engineApi, entity);
+    CUE_SCRIPT_CHECK(enable.code != 0 && std::string_view(enable.message) == "Lifecycle.enable");
+    CUE_SCRIPT_CHECK(api.update(api.context, token, &engineApi, entity, {1, 3}).code != 0);
+    CUE_SCRIPT_CHECK(api.disable(api.context, token, &engineApi, entity).code == 0 && g_lifecycle.disabled == 3);
+    CUE_SCRIPT_CHECK(g_lifecycle.received == 4);
+    CUE_SCRIPT_CHECK(api.stop(api.context, token, &engineApi, entity).code == 0);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
     return 0;
 }
 
@@ -468,6 +590,11 @@ int main()
     if (macros != 0)
     {
         return macros;
+    }
+    const auto lifecycle = test_lifecycle();
+    if (lifecycle != 0)
+    {
+        return lifecycle;
     }
     const auto binding = test_property_binding();
     if (binding != 0)

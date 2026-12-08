@@ -71,7 +71,8 @@ class ScriptSystem final : public WorldSystem
                                                                       ResourceManager *a_assets = nullptr,
                                                                       ScriptSceneServices a_scenes = {},
                                                                       InputActionMap a_inputActions = {});
-    /// @brief 全割当を検証・生成する。非 Active / 無効な Script も型の不一致を検出する
+    /// @brief 全割当を検証・生成し、対象の start を終えてから on_enable を呼ぶ
+    /// 非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
     /// @brief 追加 Scene の Script 設定を現在の Module と照合する。失敗時は World を変更しない
     [[nodiscard]] Result<void> validate_scene(const Scene &a_scene) const;
@@ -79,8 +80,8 @@ class ScriptSystem final : public WorldSystem
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
     /// @brief World Owner が更新の直前に所有値を設定する。更新後は空の値に戻す
     void set_input_frame(const GameInputFrame &a_input) noexcept;
-    /// @brief 開始済み Script を逆順で一度だけ停止し、失敗しても全 Token の回収を試みる
-    /// Entity の削除後も呼ばれるため、stop の GameObject は既に無効な場合がある
+    /// @brief 有効な Script を無効化してから逆順で一度だけ停止し、失敗しても全 Token の回収を試みる
+    /// Entity の削除後も呼ばれるため、on_disable や stop の GameObject は既に無効な場合がある
     [[nodiscard]] Result<void> shutdown(World &a_world) override;
     /// @brief Owner の Update 前境界で設定を適用する。成功値は DLL setter も受理したことを表す
     /// Play Inspector 用。失敗後は Session を停止し、編集用 Scene へは書き戻さない

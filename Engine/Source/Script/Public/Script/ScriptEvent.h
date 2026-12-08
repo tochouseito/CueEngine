@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -9,11 +10,13 @@
 #include <vector>
 
 #include <Script/Behaviour.h>
+#include <Script/Require.h>
 
 namespace cue
 {
 /// @brief Game Module 内で Behaviour の出来事を同期通知する。World の Owner Thread 専用
-/// 発行者が Event を所有し、購読者が Callback を所有する。両者の停止・破棄時に購読は失効する
+/// 発行者が Event を所有し、購読者が Callback を所有する。どちらかの停止・破棄時に購読は失効する
+/// on_enable で登録した購読は無効化時に解除し、他の登録は再有効化まで通知を止める
 template <typename... Args> class ScriptEvent final
 {
     static_assert((std::is_object_v<Args> && ...));
@@ -51,6 +54,7 @@ template <typename... Args> class ScriptEvent final
         auto listener = std::make_shared<Listener>();
         listener->subscriber = &a_subscriber;
         listener->callback = std::move(a_callback);
+        listener->isActivationScoped = a_subscriber.m_isRegisteringForActivation;
         std::erase_if(a_subscriber.m_eventSubscriptions,
                       [](const auto &a_subscription) { return !a_subscription->isConnected; });
         a_subscriber.m_eventSubscriptions.push_back(listener);
@@ -66,6 +70,43 @@ template <typename... Args> class ScriptEvent final
         return Result<void>::success();
     }
 
+    /// @brief void Callback を購読する。登録に失敗した場合は cue::Error を送出する
+    /// Callback の実行は購読側の Context で行い、所有する Capture は購読解除時に解放する
+    template <typename Callback>
+        requires std::same_as<std::invoke_result_t<std::decay_t<Callback> &, const Args &...>, void>
+    void subscribe(Behaviour &a_subscriber, Callback &&a_callback)
+    {
+        if constexpr (std::is_pointer_v<std::decay_t<Callback>>)
+        {
+            if (!a_callback)
+            {
+                throw Error{ErrorCategory::InvalidArgument, "ScriptEvent.subscribe.callback"};
+            }
+        }
+        script::require(subscribe(a_subscriber, callbackType{
+            [callback = std::forward<Callback>(a_callback)](const Args &...a_args) mutable
+            {
+                std::invoke(callback, a_args...);
+                return Result<void>::success();
+            }}));
+    }
+
+    /// @brief 購読者の void Member を対象の寿命に紐付ける。登録の失敗は cue::Error として送出する
+    template <std::derived_from<Behaviour> T, typename Method>
+        requires std::is_member_function_pointer_v<Method> &&
+                 std::same_as<std::invoke_result_t<Method, T &, const Args &...>, void>
+    void subscribe(T &a_subscriber, Method a_method)
+    {
+        if (!a_method)
+        {
+            throw Error{ErrorCategory::InvalidArgument, "ScriptEvent.subscribe.method"};
+        }
+        subscribe(a_subscriber, [&a_subscriber, a_method](const Args &...a_args)
+        {
+            std::invoke(a_method, a_subscriber, a_args...);
+        });
+    }
+
     /// @brief 生存中の購読者を登録順に呼ぶ。同じ Event の再発行を拒否し、最初の失敗で終了する
     [[nodiscard]] Result<void> publish(const Args &...a_args)
     {
@@ -78,7 +119,8 @@ template <typename... Args> class ScriptEvent final
         const auto count = m_listeners.size();
         for (std::size_t index = 0; index < count; ++index)
         {
-            if (const auto listener = m_listeners[index].lock(); listener && listener->subscriber->m_isActive)
+            if (const auto listener = m_listeners[index].lock();
+                listener && listener->isConnected && listener->subscriber->m_isActive)
             {
                 auto result = listener->subscriber->invoke_event([&] { return listener->callback(a_args...); });
                 if (!result.has_value())

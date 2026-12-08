@@ -74,6 +74,7 @@ struct ScriptModule::State final
         std::uint32_t typeIndex = 0;
         std::unique_ptr<Behaviour> behaviour;
         bool hasStarted = false;
+        bool hasEnteredEnable = false;
         bool hasStopped = false;
         bool hasFailed = false;
     };
@@ -123,11 +124,17 @@ struct ScriptModule::State final
         return Result<Behaviour *>::success(found->second.behaviour.get());
     }
 
-    /// @brief 停止または失敗した Script への通知を直ちに失効させる
-    static void clear_subscriptions(Behaviour &a_behaviour) noexcept
+    /// @brief 無効化、停止、失敗した Script への通知と新規購読を止める
+    static void mute_subscriptions(Behaviour &a_behaviour) noexcept
     {
         a_behaviour.m_acceptsSubscriptions = false;
         a_behaviour.m_isActive = false;
+    }
+
+    /// @brief 停止・失敗時は既存の全購読を解放する
+    static void clear_subscriptions(Behaviour &a_behaviour) noexcept
+    {
+        mute_subscriptions(a_behaviour);
         a_behaviour.m_eventSubscriptions.clear();
     }
 
@@ -442,7 +449,7 @@ struct ScriptModule::State final
         }
     }
 
-    /// @brief 無効化中は購読を保持しつつ通知を止める。再有効化後に同じ購読を使う
+    /// @brief 旧 ABI の有効状態だけを更新し、既存の購読と Lifecycle 入口には触れない
     static CueScriptStatus CUE_SCRIPT_CALL set_active(void *a_context, CueScriptInstance a_token,
                                                        std::uint32_t a_active) noexcept
     {
@@ -458,6 +465,84 @@ struct ScriptModule::State final
         }
         found->second.behaviour->m_isActive = a_active != 0;
         return {};
+    }
+
+    /// @brief 開始済み Instance を有効にし、Context を借用して on_enable を一度呼ぶ
+    static CueScriptStatus CUE_SCRIPT_CALL enable(void *a_context, CueScriptInstance a_token,
+                                                   const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
+    {
+        if (!a_context || !valid_engine(a_api))
+        {
+            return invalid_status("Script.enable.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || found->second.hasStopped ||
+            found->second.hasFailed)
+        {
+            return invalid_status("Script.enable.lifecycle");
+        }
+        auto &instance = found->second;
+        if (instance.hasEnteredEnable)
+        {
+            return {};
+        }
+        // 途中で失敗した状態も on_disable で後始末できるよう、Callback の前に記録する
+        instance.hasEnteredEnable = true;
+        auto &script = *instance.behaviour;
+        script.m_isActive = true;
+        script.m_acceptsSubscriptions = true;
+        script.m_isRegisteringForActivation = true;
+        const GameObject object(*a_api, a_entity, &state.access);
+        const auto status = invoke(instance, [&]()
+        {
+            GameObject::CallbackScope callback(script, object, {});
+            script.on_enable();
+            return callback.finish(Result<void>::success());
+        });
+        script.m_isRegisteringForActivation = false;
+        return status;
+    }
+
+    /// @brief 通知を先に停止し、有効化に入った Instance の後始末を一度だけ実行する
+    static CueScriptStatus CUE_SCRIPT_CALL disable(void *a_context, CueScriptInstance a_token,
+                                                    const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
+    {
+        if (!a_context || !valid_engine(a_api))
+        {
+            return invalid_status("Script.disable.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || found->second.hasStopped)
+        {
+            return invalid_status("Script.disable.lifecycle");
+        }
+        auto &instance = found->second;
+        auto &script = *instance.behaviour;
+        mute_subscriptions(script);
+        // start や update で登録した購読は再有効化で再開し、on_enable の購読だけ取り除く
+        std::erase_if(script.m_eventSubscriptions, [](const auto &a_subscription)
+        {
+            if (!a_subscription->isActivationScoped)
+            {
+                return false;
+            }
+            a_subscription->isConnected = false;
+            return true;
+        });
+        if (!instance.hasEnteredEnable)
+        {
+            return {};
+        }
+        instance.hasEnteredEnable = false;
+        const GameObject object(*a_api, a_entity, &state.access);
+        return invoke(instance, [&]()
+        {
+            GameObject::CallbackScope callback(script, object, {});
+            script.on_disable();
+            return callback.finish(Result<void>::success());
+        });
     }
 };
 
@@ -524,7 +609,9 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::destroy,
              State::set_active,
              State::set_extended_property,
-             State::property_option};
+             State::property_option,
+             State::enable,
+             State::disable};
     return {};
 }
 } // namespace cue

@@ -36,6 +36,15 @@ class Behaviour
     virtual void start()
     {
     }
+    /// @brief 初期化の完了後と再有効化時に呼ばれ、現在の Instance へ Event を購読できる
+    /// 同じ更新で開始する対象の start は完了済み。ほかの Instance の on_enable は未実行の場合がある
+    virtual void on_enable()
+    {
+    }
+    /// @brief 有効状態から離れるときに呼ばれる。Module は通知を止め、on_enable の購読を先に解放する
+    virtual void on_disable()
+    {
+    }
     /// @brief 所属 Entity と時間を基底クラスから取得して更新する。未実装は Module 境界で失敗にする
     /// C++ 例外と暗黙 Transform 操作の失敗は Module が回収し、Session へ通知する
     virtual void update()
@@ -273,13 +282,21 @@ class Behaviour
         const GameObject object(caller->object.m_api, m_entity, m_scriptAccess);
         GameObject::CallScope depth(*m_scriptAccess->callDepth);
         GameObject::CallbackScope callback(*this, object, caller->update);
-        return callback.finish(a_callback());
+        try
+        {
+            return callback.finish(a_callback());
+        }
+        catch (const Error &error)
+        {
+            return Result<void>::failure(error);
+        }
     }
 
-    // 購読者が Callback を所有する。停止・失敗時には Module Adapter が破棄する
+    // 購読者が Callback を所有する。停止・失敗時は全て、無効化では on_enable の購読を破棄する
     struct EventSubscription
     {
         bool isConnected = true;
+        bool isActivationScoped = false;
     };
 
     std::vector<std::shared_ptr<EventSubscription>> m_eventSubscriptions;
@@ -287,6 +304,7 @@ class Behaviour
     GameObject::CallbackScope *m_callback = nullptr;
     CueScriptEntity m_entity{};
     bool m_acceptsSubscriptions = false;
+    bool m_isRegisteringForActivation = false;
     bool m_isActive = false;
 };
 } // namespace cue
