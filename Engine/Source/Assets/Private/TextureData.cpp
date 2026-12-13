@@ -5,6 +5,8 @@
 #include <cstring>
 #include <iterator>
 #include <new>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 #include <Memory/MemoryAllocator.h>
@@ -122,29 +124,93 @@ Result<void> validate_texture_data(const TextureData &a_texture)
 
 namespace
 {
-/// @brief 所有形態に関係なく DDS Header と Mip 配置を同じ条件で検証する
-[[nodiscard]] Result<TextureData> inspect_texture_dds(std::span<const std::byte> a_bytes)
+constexpr std::size_t k_legacyDdsHeaderSize = 128;
+
+struct DdsTexture final
 {
-    using R = Result<TextureData>;
-    if (a_bytes.size() <= k_ddsHeaderSize || a_bytes.size() > k_maxDdsSize ||
+    TextureData data;
+    std::size_t offset;
+};
+
+/// @brief 旧 FourCC のうち同じ Block 配置で GPU へ渡せる形式を得る
+std::optional<TextureFormat> legacy_dds_format(std::string_view a_fourCc) noexcept
+{
+    if (a_fourCc == "DXT1")
+    {
+        return TextureFormat::Bc1;
+    }
+    if (a_fourCc == "DXT3")
+    {
+        return TextureFormat::Bc2;
+    }
+    if (a_fourCc == "DXT5")
+    {
+        return TextureFormat::Bc3;
+    }
+    if (a_fourCc == "ATI1" || a_fourCc == "BC4U")
+    {
+        return TextureFormat::Bc4;
+    }
+    if (a_fourCc == "ATI2" || a_fourCc == "BC5U")
+    {
+        return TextureFormat::Bc5;
+    }
+    return std::nullopt;
+}
+
+/// @brief 所有形態に関係なく DDS Header と Mip 配置を同じ条件で検証する
+/// 色空間を指定する Editor 用入力に限り、DX10 より前の FourCC 形式も認める
+[[nodiscard]] Result<DdsTexture> inspect_texture_dds(std::span<const std::byte> a_bytes,
+                                                    std::optional<TextureColorSpace> a_sourceColorSpace = {})
+{
+    using R = Result<DdsTexture>;
+    if (a_bytes.size() <= k_legacyDdsHeaderSize || a_bytes.size() > k_maxDdsSize ||
         std::memcmp(a_bytes.data(), "DDS ", 4) != 0 || read_u32(a_bytes, 4) != 124 || read_u32(a_bytes, 76) != 32 ||
-        (read_u32(a_bytes, 80) & 4u) == 0 || std::memcmp(a_bytes.data() + 84, "DX10", 4) != 0)
+        (read_u32(a_bytes, 80) & 4u) == 0)
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "TextureDds.header"});
+    }
+    const std::string_view fourCc(reinterpret_cast<const char *>(a_bytes.data() + 84), 4);
+    const bool isDx10 = fourCc == "DX10";
+    const auto offset = isDx10 ? k_ddsHeaderSize : k_legacyDdsHeaderSize;
+    if (a_bytes.size() <= offset || (!isDx10 && !a_sourceColorSpace))
     {
         return R::failure({ErrorCategory::InvalidArgument, "TextureDds.header"});
     }
 
-    // DDS の 3 は Texture2D。Array、Cubemap、Volume は別の Resource 契約を必要とする
-    const auto encoding = std::ranges::find(k_encodings, read_u32(a_bytes, 128), &DdsEncoding::id);
-    if (encoding == std::end(k_encodings) || read_u32(a_bytes, 132) != 3 || read_u32(a_bytes, 136) != 0 ||
-        read_u32(a_bytes, 140) != 1 || read_u32(a_bytes, 24) > 1 || read_u32(a_bytes, 112) != 0)
+    // Array、Cubemap、Volume は別の Resource 契約を必要とする
+    if (read_u32(a_bytes, 24) > 1 || read_u32(a_bytes, 112) != 0)
     {
         return R::failure({ErrorCategory::InvalidArgument, "TextureDds.layout"});
     }
+    TextureData texture;
+    if (isDx10)
+    {
+        const auto encoding = std::ranges::find(k_encodings, read_u32(a_bytes, 128), &DdsEncoding::id);
+        if (encoding == std::end(k_encodings) || read_u32(a_bytes, 132) != 3 || read_u32(a_bytes, 136) != 0 ||
+            read_u32(a_bytes, 140) != 1)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "TextureDds.layout"});
+        }
+        texture.format = encoding->format;
+        texture.colorSpace = a_sourceColorSpace.value_or(encoding->colorSpace);
+    }
+    else
+    {
+        const auto format = legacy_dds_format(fourCc);
+        if (!format)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "TextureDds.format"});
+        }
+        texture.format = *format;
+        texture.colorSpace = *a_sourceColorSpace;
+    }
 
-    TextureData texture{read_u32(a_bytes, 16), read_u32(a_bytes, 12), encoding->colorSpace, {},
-                        encoding->format, (std::max)(1u, read_u32(a_bytes, 28))};
+    texture.width = read_u32(a_bytes, 16);
+    texture.height = read_u32(a_bytes, 12);
+    texture.mipCount = (std::max)(1u, read_u32(a_bytes, 28));
     const auto expected = texture_data_size(texture);
-    const auto payload = a_bytes.subspan(k_ddsHeaderSize);
+    const auto payload = a_bytes.subspan(offset);
     if (expected == 0 || expected != payload.size())
     {
         return R::failure({ErrorCategory::InvalidArgument, "TextureDds.mips"});
@@ -158,29 +224,36 @@ namespace
     {
         return R::failure({ErrorCategory::InvalidArgument, "TextureDds.pitch"});
     }
-    return R::success(std::move(texture));
+    return R::success({std::move(texture), offset});
 }
-} // namespace
 
-Result<TextureData> decode_texture_dds(std::span<const std::byte> a_bytes)
+/// @brief 所有 Buffer のない入力から形式どおりに Mip 本文だけを複写する
+Result<TextureData> copy_texture_dds(std::span<const std::byte> a_bytes,
+                                    std::optional<TextureColorSpace> a_sourceColorSpace = {})
 {
     using R = Result<TextureData>;
-    auto inspected = inspect_texture_dds(a_bytes);
+    auto inspected = inspect_texture_dds(a_bytes, a_sourceColorSpace);
     if (!inspected.has_value())
     {
-        return inspected;
+        return R::failure(*inspected.try_error());
     }
     try
     {
-        auto texture = inspected.take_value();
-        const auto payload = a_bytes.subspan(k_ddsHeaderSize);
-        texture.bytes.assign(payload.begin(), payload.end());
-        return R::success(std::move(texture));
+        auto parsed = inspected.take_value();
+        const auto payload = a_bytes.subspan(parsed.offset);
+        parsed.data.bytes.assign(payload.begin(), payload.end());
+        return R::success(std::move(parsed.data));
     }
     catch (const std::bad_alloc &)
     {
         return R::failure({ErrorCategory::PlatformFailure, "TextureDds.allocation"});
     }
+}
+} // namespace
+
+Result<TextureData> decode_texture_dds(std::span<const std::byte> a_bytes)
+{
+    return copy_texture_dds(a_bytes);
 }
 
 Result<TextureData> decode_texture_dds(MemoryBuffer a_bytes)
@@ -189,17 +262,67 @@ Result<TextureData> decode_texture_dds(MemoryBuffer a_bytes)
     auto inspected = inspect_texture_dds(a_bytes.bytes());
     if (!inspected.has_value())
     {
-        return inspected;
+        return R::failure(*inspected.try_error());
     }
     try
     {
-        auto texture = inspected.take_value();
+        auto texture = std::move(inspected.take_value().data);
         texture.ddsBytes = std::make_shared<const MemoryBuffer>(std::move(a_bytes));
         return R::success(std::move(texture));
     }
     catch (const std::bad_alloc &)
     {
         return R::failure({ErrorCategory::PlatformFailure, "TextureDds.allocation"});
+    }
+}
+
+Result<TextureData> decode_source_texture_dds(std::span<const std::byte> a_bytes, TextureColorSpace a_colorSpace)
+{
+    return copy_texture_dds(a_bytes, a_colorSpace);
+}
+
+Result<std::vector<std::byte>> cook_source_texture_dds(std::span<const std::byte> a_bytes,
+                                                       TextureColorSpace a_colorSpace)
+{
+    using CookResult = Result<std::vector<std::byte>>;
+    const auto parsed = inspect_texture_dds(a_bytes, a_colorSpace);
+    if (!parsed.has_value())
+    {
+        return CookResult::failure(*parsed.try_error());
+    }
+    const auto &texture = parsed.try_value()->data;
+    const auto encoding = std::ranges::find_if(k_encodings, [&](const DdsEncoding &a_entry)
+    {
+        return a_entry.format == texture.format && a_entry.colorSpace == texture.colorSpace;
+    });
+    if (encoding == std::end(k_encodings))
+    {
+        return CookResult::failure({ErrorCategory::InvalidArgument, "TextureDds.format"});
+    }
+    try
+    {
+        const auto payload = a_bytes.subspan(parsed.try_value()->offset);
+        std::vector<std::byte> output;
+        output.reserve(k_ddsHeaderSize + payload.size());
+        output.resize(k_ddsHeaderSize);
+        std::ranges::copy(a_bytes.first(parsed.try_value()->offset), output.begin());
+        std::memcpy(output.data() + 84, "DX10", 4);
+        const auto write = [&](std::size_t a_offset, std::uint32_t a_value)
+        {
+            for (std::size_t index = 0; index < 4; ++index)
+            {
+                output[a_offset + index] = static_cast<std::byte>((a_value >> (index * 8)) & 0xffu);
+            }
+        };
+        write(128, encoding->id);
+        write(132, 3); // Texture2D
+        write(140, 1); // Array Size
+        output.insert(output.end(), payload.begin(), payload.end());
+        return CookResult::success(std::move(output));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return CookResult::failure({ErrorCategory::PlatformFailure, "TextureDds.allocation"});
     }
 }
 } // namespace cue

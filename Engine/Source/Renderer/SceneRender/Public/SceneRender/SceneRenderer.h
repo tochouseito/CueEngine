@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -9,8 +10,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <Assets/MaterialProperties.h>
+#include <Assets/ModelAsset.h>
 #include <Assets/TextureData.h>
 #include <FrameGraph/FrameGraph.h>
 #include <Math/Vector3.h>
@@ -19,8 +23,8 @@
 
 namespace cue
 {
+class JobSystem;
 class IBackend;
-class MeshData;
 
 /// @brief GPU Texture の現行世代が設定予算を超える要求を表す診断
 inline constexpr std::string_view k_textureBudgetError = "SceneRenderer.texture_budget";
@@ -38,6 +42,28 @@ struct SceneDebugLine final
 
 inline constexpr std::size_t k_maxSceneDebugLines = 4096;
 
+/// @brief GPU のバッチ生成前に CPU で視錐台の完全に外にある Mesh を除外するか指定する
+enum class SceneFrustumCulling
+{
+    Off,
+    Cpu,
+    CpuSection,
+};
+
+/// @brief 描画候補を間接描画引数へ変換する実行先
+enum class SceneIndirectBuild
+{
+    Gpu,
+    Cpu,
+};
+
+/// @brief 個々の View が利用する点光源の評価方式
+enum class SceneLightingMode
+{
+    Forward,
+    ClusteredForward,
+};
+
 /// @brief 同じ Snapshot から必要な描画だけを作る。補助 Camera を指定しなければ本来の Camera を使う
 struct SceneRenderViews final
 {
@@ -48,6 +74,14 @@ struct SceneRenderViews final
     bool isWireframe = false;
     // 同じ Frame の SceneRenderSnapshot::objects の位置
     std::optional<std::size_t> outlinedObject;
+    // 描画中に設定が変わっても、公開時点の値を両 View が使う
+    SceneFrustumCulling frustumCulling = SceneFrustumCulling::Off;
+    SceneIndirectBuild indirectBuild = SceneIndirectBuild::Gpu;
+    SceneLightingMode lightingMode = SceneLightingMode::Forward;
+    bool useIncrementalUploads = false;
+    bool lod = false;
+    float lodBias = 0.0f;
+    bool useOcclusionCulling = false;
 };
 
 /// @brief Main Graph の既定 Clear を使う構成と、ビュー内で Clear する構成を指定する
@@ -58,12 +92,60 @@ struct SceneRenderPassOptions final
     bool enablePrimaryDebug = false;
 };
 
-/// @brief Project の永続 Mesh ID と、その ID に登録する不変の CPU Geometry
+/// @brief 一つの Geometry の Index 列で描く連続範囲と、その範囲の既定 Material
+struct SceneMeshSection final
+{
+    std::uint32_t firstIndex = 0;
+    std::uint32_t indexCount = 0;
+    std::string materialSlotId;
+    std::optional<std::string> materialAssetId;
+};
+
+/// @brief 元の ModelMesh が占める、共有 Geometry 内の連続した描画区画
+struct SceneModelMeshRange final
+{
+    std::uint32_t firstSection = 0;
+    std::uint32_t sectionCount = 0;
+    std::uint32_t firstVertex = 0;
+    std::uint32_t vertexCount = 0;
+
+    /// @brief Geometry 世代の再公開時に同じ区画構成か確認する
+    [[nodiscard]] bool operator==(const SceneModelMeshRange &) const noexcept = default;
+};
+
+/// @brief Project の永続 Mesh ID と CPU Geometry。Section が空の場合は全 Index を一度に描く
 struct SceneMeshDesc final
 {
     std::string assetId;
     std::shared_ptr<const MeshData> mesh;
+    std::vector<SceneMeshSection> sections;
+    std::vector<SceneModelMeshRange> modelMeshes;
 };
+
+/// @brief 検証済み Model の各 SubMesh を、同じ Geometry を使う描画範囲へ平坦化する
+[[nodiscard]] inline SceneMeshDesc make_scene_mesh_desc(const ModelAsset &a_model,
+                                                        std::shared_ptr<const MeshData> a_mesh)
+{
+    SceneMeshDesc result{a_model.assetId, std::move(a_mesh)};
+    result.modelMeshes.reserve(a_model.meshes.size());
+    for (const auto &mesh : a_model.meshes)
+    {
+        result.modelMeshes.push_back({static_cast<std::uint32_t>(result.sections.size()),
+                                      static_cast<std::uint32_t>(mesh.submeshes.size()),
+                                      mesh.firstVertex, mesh.vertexCount});
+        for (const auto &subMesh : mesh.submeshes)
+        {
+            const auto slot = std::ranges::find(a_model.materialSlots, subMesh.materialSlotId, &ModelMaterialSlot::id);
+            result.sections.push_back({subMesh.firstIndex, subMesh.indexCount, subMesh.materialSlotId,
+                                       slot == a_model.materialSlots.end() ? std::nullopt : slot->materialAssetId});
+        }
+    }
+    if (result.sections.empty() && result.mesh && a_model.materialAssetId)
+    {
+        result.sections.push_back({0, result.mesh->index_count(), "default", a_model.materialAssetId});
+    }
+    return result;
+}
 
 /// @brief Asset ID から GPU Material へ解決する描画入力。Texture は UUID と内容で再利用する
 struct SceneMaterialDesc final
@@ -71,6 +153,17 @@ struct SceneMaterialDesc final
     std::string assetId;
     std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::shared_ptr<const TextureResource> texture;
+    std::optional<MetallicRoughness> metallicRoughness;
+    // 線形 Texture の G に粗さ、B に金属度を格納し、それぞれの係数へ乗算する
+    std::shared_ptr<const TextureResource> metallicRoughnessTexture;
+};
+
+/// @brief 現 Texture Table の枠数と GPU 資源の合計。枠数には未指定用の予約枠も含む
+struct SceneTextureUsage final
+{
+    std::uint32_t tableSlots = 0;
+    std::uint32_t residentCount = 0;
+    std::uint64_t residentBytes = 0;
 };
 
 /// @brief Frame ID に対応する所有 Snapshot と、Graph へ注入する MeshPass の生成を管理する
@@ -95,9 +188,27 @@ class ISceneRenderer
     /// set_meshes / set_materials と同じ寿命契約を持ち、いずれかの転送に失敗すると旧世代を維持する
     [[nodiscard]] virtual Result<void> set_assets(std::span<const SceneMeshDesc> a_meshes,
                                                  std::span<const SceneMaterialDesc> a_materials) = 0;
+    /// @brief Owner Thread が任意の Mesh LOD を準備・照会し、Copy 完了後の Frame に公開する
+    /// Worker ありなら CPU 準備を待たない。false を返す間は LOD0 で描画できる
+    /// 無効時は未公開の準備を取り消す。JobSystem は準備を照会する間だけ借用する
+    [[nodiscard]] virtual Result<bool> update_mesh_lods(bool a_enabled, JobSystem *a_jobs = nullptr) = 0;
+    /// @brief Owner Thread で入力を取り込み、現在の描画を保ったまま次の世代の転送を始める
+    /// 準備は一件ずつ行う。入力の借用は呼出中だけで Material 単独更新とは交差させない
+    /// Worker を持つ JobSystem は準備の照会中に借用する。停止時は先に要求を取消して Job を回収する
+    [[nodiscard]] virtual Result<void> begin_asset_update(std::span<const SceneMeshDesc> a_meshes,
+        std::span<const SceneMaterialDesc> a_materials, JobSystem *a_jobs = nullptr) = 0;
+    /// @brief 完了を待たずに準備を進め、両方の転送が済んだ場合だけ true を返す
+    [[nodiscard]] virtual Result<bool> poll_asset_update() = 0;
+    /// @brief Owner Thread で準備済みの資源を一括公開する。既存 Frame の所有世代は変えない
+    [[nodiscard]] virtual Result<void> commit_asset_update() = 0;
+    /// @brief 未公開の資源を採用せず、提出済みの転送は完了まで Renderer 側で保持する
+    virtual void cancel_asset_update() noexcept = 0;
+    /// @brief 公開済みの Texture Table の使用量を返す。旧 Frame と転送中の世代は集計に含めない
+    [[nodiscard]] virtual SceneTextureUsage texture_usage() const = 0;
     /// @brief Owner Thread で次の Material 世代の Copy を提出する。入力の借用は呼出中だけ
     /// 同時に一件だけ準備できる。set_* と交差させず、次の世代は poll_material_update が公開する
-    [[nodiscard]] virtual Result<void> begin_material_update(std::span<const SceneMaterialDesc> a_materials) = 0;
+    [[nodiscard]] virtual Result<void> begin_material_update(std::span<const SceneMaterialDesc> a_materials,
+                                                             JobSystem *a_jobs = nullptr) = 0;
     /// @brief Owner Thread で Copy Fence を待たずに照会し、完了した新世代を次の Frame から公開する
     /// true は公開済みまたは未要求、false は転送中。失敗時は従来の世代を維持する
     [[nodiscard]] virtual Result<bool> poll_material_update() = 0;
@@ -124,12 +235,17 @@ class ISceneRenderer
 /// 呼出中 Backend を直列利用し、返された Renderer と全 MeshPass を Backend より先に停止する
 /// 両方の転送完了後に Renderer を返し、失敗時は途中の登録を停止処理で回収する
 [[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend);
+/// @brief 固定 Asset ID の Cube を作成し、GPU Texture の現行世代の予算を Byte で設定する
+/// Backend の利用と停止順は既定予算の Factory と共通
+[[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend,
+                                                                          std::uint64_t a_textureBudgetBytes);
 /// @brief 起動 Scene が取得済みの Cube Geometry と既定 Material を使い、転送完了後に Renderer を返す
 /// Geometry は呼出中だけ借用する。nullptr では Cube の GPU 資源を作らず、その ID の描画要求を拒否する
 /// 呼出中 Backend を直列利用し、返された Renderer と全 MeshPass を Backend より先に停止する
 [[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend,
                                                                           const MeshData *a_builtinCube);
 /// @brief 起動時に GPU Texture の現行世代の予算を Byte で設定する。0 は Texture を登録しない
+/// 対応 GPU と Cook 済み拡張 Shader が揃う場合は拡張 Table を使用する
 /// 旧 Frame と Copy 提出が保持する世代は完了まで残るため、移行中の実使用量は一時的に予算を超え得る
 [[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend,
                                                                           const MeshData *a_builtinCube,

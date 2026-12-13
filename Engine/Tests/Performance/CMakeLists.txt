@@ -28,8 +28,14 @@ if(WIN32)
     add_executable(CueFrameControllerTimingProbe FrameControllerTimingProbe.cpp)
     target_link_libraries(CueFrameControllerTimingProbe PRIVATE Cue.Runtime.Frame Cue.Platform.Windows user32)
 
+    add_executable(CueRenderOptimizationProbe RenderOptimizationProbe.cpp)
+    target_link_libraries(CueRenderOptimizationProbe PRIVATE Cue.Editor Cue.WindowsHost Cue.Renderer.DX12
+        Cue.Foundation.Windows Cue.Platform.Windows Cue.Profiler Cue.Project)
+    target_compile_definitions(CueRenderOptimizationProbe PRIVATE CUE_REPOSITORY_ROOT="${PROJECT_SOURCE_DIR}")
+    cue_copy_shader_runtime(CueRenderOptimizationProbe)
+
     list(APPEND taskPerformanceTargets CueM09FramePacingProbe CueSpikeTimingProbe CueSpikeEtwExport
-        CueFrameControllerTimingProbe)
+        CueFrameControllerTimingProbe CueRenderOptimizationProbe)
     if(TARGET Cue.TracyXClient)
         add_executable(CueNativeScriptTimingProbe NativeScriptTimingProbe.cpp)
         target_link_libraries(CueNativeScriptTimingProbe PRIVATE Cue.SceneRuntime Cue.ScriptRuntime.Windows

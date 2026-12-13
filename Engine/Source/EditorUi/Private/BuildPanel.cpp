@@ -1,5 +1,6 @@
 #include "EditorUiPanels.h"
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <utility>
@@ -118,6 +119,64 @@ void draw_value(const char *a_label, std::string_view a_value)
     else
         ImGui::TextUnformatted(a_value.data(), a_value.data() + a_value.size());
 }
+
+/// @brief 名前と製品用 GPU 予算を一時保持し、明示保存のときだけ Project 側へ渡す
+bool draw_app_settings(const EditorUiContext &a_context, EditorUiState &a_state,
+                       std::vector<EditorAction> &a_actions)
+{
+    const auto &build = a_context.build;
+    if (!build.appSettings)
+    {
+        return false;
+    }
+    auto &input = a_state.appSettingsInput;
+    const auto &saved = *build.appSettings;
+    if (!input.isInitialized)
+    {
+        std::ranges::copy(saved.windowTitle, input.windowTitle.begin());
+        std::ranges::copy(saved.executableName, input.executableName.begin());
+        input.gpuTextureBudgetMiB = static_cast<int>(saved.gpuTextureBudgetMiB);
+        input.isInitialized = true;
+    }
+    EditorDisabledScope disabled(!build.canEditAppSettings);
+    ImGui::SetNextItemWidth(-170);
+    ImGui::InputTextWithHint(a_context.text("Window title", "タイトルバー###WindowTitle"),
+                             build.defaultWindowTitle.data(), input.windowTitle.data(), input.windowTitle.size());
+    ImGui::SetNextItemWidth(-170);
+    ImGui::InputTextWithHint(a_context.text("Executable name", "exe名###ExecutableName"),
+                             build.defaultExecutableName.data(), input.executableName.data(),
+                             input.executableName.size());
+    ImGui::TextWrapped(a_context.text("Omit .exe. Empty fields use the project defaults.",
+                                      "exe名は拡張子を除いて入力します。空欄はプロジェクトの既定値です。"));
+    ImGui::SetNextItemWidth(-230);
+    // Save と Build の有効判定に、入力中の予算も同じ Frame から使う
+    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
+    ImGui::InputInt(a_context.text("GPU texture budget (MiB)", "GPUテクスチャ予算 (MiB)###GpuTextureBudget"),
+                    &input.gpuTextureBudgetMiB, 0);
+    ImGui::PopItemFlag();
+    const bool isBudgetValid = input.gpuTextureBudgetMiB >= 0 &&
+                               input.gpuTextureBudgetMiB <= static_cast<int>(k_maxGameAppGpuTextureMiB);
+    if (!isBudgetValid)
+    {
+        ImGui::TextWrapped(a_context.text("Enter a budget from 0 to %u MiB.",
+                                          "予算は0から%u MiBの範囲で入力してください。"),
+                           k_maxGameAppGpuTextureMiB);
+    }
+    const bool isModified = saved.windowTitle != input.windowTitle.data() ||
+                            saved.executableName != input.executableName.data() ||
+                            static_cast<int>(saved.gpuTextureBudgetMiB) != input.gpuTextureBudgetMiB;
+    EditorDisabledScope unchanged(!isModified || !isBudgetValid);
+    if (ImGui::Button(a_context.text("Save App Settings", "アプリ設定を保存###SaveAppSettings")))
+    {
+        finish_transform_input(a_state, a_actions);
+        EditorAction action;
+        action.kind = EditorActionKind::SaveGameAppSettings;
+        action.appSettings = {input.windowTitle.data(), input.executableName.data(),
+                              static_cast<std::uint32_t>(input.gpuTextureBudgetMiB)};
+        a_actions.push_back(std::move(action));
+    }
+    return isModified;
+}
 } // namespace
 
 bool has_game_build_target(const EditorBuildContext &a_build) noexcept
@@ -152,6 +211,7 @@ void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, 
         EditorDisabledScope disabled(isBusy);
         draw_target_selection(a_context, a_state, a_actions);
     }
+    const bool hasUnsavedAppSettings = draw_app_settings(a_context, a_state, a_actions);
     ImGui::Separator();
     const auto request = [&](EditorActionKind a_kind)
     {
@@ -159,7 +219,8 @@ void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, 
         emit_editor_action(a_actions, a_kind);
     };
     {
-        EditorDisabledScope disabled(!build.canBuild || isBusy || !has_game_build_target(build));
+        EditorDisabledScope disabled(!build.canBuild || isBusy || hasUnsavedAppSettings ||
+                                     !has_game_build_target(build));
         if (ImGui::Button(a_context.text("Build", "ビルド###Build"), {100, 0}))
             request(EditorActionKind::BuildGame);
     }
@@ -171,7 +232,7 @@ void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, 
     }
     ImGui::SameLine();
     {
-        EditorDisabledScope disabled(!build.canRun || isBusy);
+        EditorDisabledScope disabled(!build.canRun || isBusy || hasUnsavedAppSettings);
         if (ImGui::Button(a_context.text("Run", "起動###Run"), {100, 0}))
             request(EditorActionKind::RunGame);
     }

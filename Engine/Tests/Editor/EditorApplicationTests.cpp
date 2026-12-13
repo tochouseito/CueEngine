@@ -8,6 +8,8 @@
 
 #include "EditorTestSupport.h"
 
+#include <Scene/Prefab.h>
+
 #define CUE_EDITOR_CHECK(...)                                                                                          \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -155,6 +157,286 @@ static int test_component_values()
     return 0;
 }
 
+/// @brief Collider と剛体の一括削除を含む編集と Undo で形状および剛体が復元されることを確認する
+static int test_physics_components()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    const auto objectId = editor_value(app->add_cube());
+    CUE_EDITOR_CHECK(!app->add_component(objectId, EditorComponentKind::RigidBody).has_value());
+    CUE_EDITOR_CHECK(app->add_component(objectId, EditorComponentKind::Collider).has_value());
+    SceneColliderDescriptor collider;
+    collider.shape = SceneColliderShape::Sphere;
+    collider.radius = 2.0f;
+    collider.isTrigger = true;
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, collider).has_value());
+    const auto revision = app->document().revision();
+    auto invalid = collider;
+    invalid.radius = -0.5f;
+    CUE_EDITOR_CHECK(!app->set_component_values(objectId, invalid).has_value() &&
+                     app->document().revision() == revision);
+    CUE_EDITOR_CHECK(app->add_component(objectId, EditorComponentKind::RigidBody).has_value());
+    const SceneRigidBodyDescriptor body{SceneRigidBodyMotion::Kinematic, 3.0f, false};
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, body).has_value());
+    CUE_EDITOR_CHECK(app->remove_component(objectId, EditorComponentKind::Collider).has_value());
+    CUE_EDITOR_CHECK(!editor_object(*app, objectId).collider && !editor_object(*app, objectId).rigidBody);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).collider == collider &&
+                     editor_object(*app, objectId).rigidBody == body);
+    CUE_EDITOR_CHECK(app->redo().has_value() && !editor_object(*app, objectId).collider &&
+                     !editor_object(*app, objectId).rigidBody);
+    return 0;
+}
+
+/// @brief 照明の変更・取消・保存を Editor の操作経路で確かめ、Preview に両方の照明が渡ることを検証する
+static int test_scene_lighting()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    const auto objectId = editor_value(app->add_cube());
+    CUE_EDITOR_CHECK(app->add_component(objectId, EditorComponentKind::PointLight).has_value());
+    const ScenePointLightDescriptor point{{1.0f, 0.45f, 0.2f}, 3.0f, 6.0f};
+    const SceneAmbientLightDescriptor ambient{{0.8f, 0.9f, 1.0f}, 0.35f};
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, point).has_value());
+    CUE_EDITOR_CHECK(app->set_ambient_light(ambient).has_value());
+    const auto revision = app->document().revision();
+    CUE_EDITOR_CHECK(app->set_ambient_light(ambient).has_value() && app->document().revision() == revision);
+    auto invalid = point;
+    invalid.range = 0.0f;
+    CUE_EDITOR_CHECK(!app->set_component_values(objectId, invalid).has_value() &&
+                     app->document().revision() == revision);
+    CUE_EDITOR_CHECK(app->undo().has_value() && !app->document().scene().descriptor().ambientLight);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).pointLight == ScenePointLightDescriptor{});
+    CUE_EDITOR_CHECK(app->redo().has_value() && app->redo().has_value());
+    CUE_EDITOR_CHECK(app->remove_component(objectId, EditorComponentKind::PointLight).has_value() &&
+                     !editor_object(*app, objectId).pointLight);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).pointLight == point);
+
+    EditorMemoryFiles files;
+    const auto sceneFile = editor_value(Path::create("/Content/Scenes/Lighting.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value());
+    CUE_EDITOR_CHECK(app->open_scene(files, sceneFile).has_value() && !app->document().is_dirty());
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).pointLight == point);
+    CUE_EDITOR_CHECK(app->document().scene().descriptor().ambientLight == ambient);
+
+    // Game View の Camera が未選択でも Scene View で使う照明は取り出せる
+    auto snapshot = app->preview_snapshot(false, EditorPreviewCamera::GameView);
+    CUE_EDITOR_CHECK(snapshot.has_value() && !snapshot.try_value()->camera && snapshot.try_value()->ambientLight &&
+                     snapshot.try_value()->ambientLight->intensity == ambient.intensity &&
+                     snapshot.try_value()->pointLights.size() == 1 &&
+                     snapshot.try_value()->pointLights.front().color == point.color);
+    return 0;
+}
+
+/// @brief 音源の割り当て、削除、Undo と Redo が Scene 保存前後で同じ設定を保持する
+static int test_audio_source()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    const auto objectId = editor_value(app->add_cube());
+    CUE_EDITOR_CHECK(app->add_component(objectId, EditorComponentKind::AudioSource).has_value());
+    CUE_EDITOR_CHECK(!app->add_component(objectId, EditorComponentKind::AudioSource).has_value());
+    const SceneAudioSourceDescriptor audio{"46ca2ead-3eac-4676-902f-0f7abad92826", 0.4f, true, false};
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, audio).has_value());
+    CUE_EDITOR_CHECK(app->undo().has_value() &&
+                     editor_object(*app, objectId).audioSource == SceneAudioSourceDescriptor{});
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, objectId).audioSource == audio);
+    const auto revision = app->document().revision();
+    auto invalid = audio;
+    invalid.volume = -0.5f;
+    CUE_EDITOR_CHECK(!app->set_component_values(objectId, invalid).has_value() &&
+                     app->document().revision() == revision && editor_object(*app, objectId).audioSource == audio);
+    CUE_EDITOR_CHECK(app->remove_component(objectId, EditorComponentKind::AudioSource).has_value() &&
+                     !editor_object(*app, objectId).audioSource);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).audioSource == audio);
+
+    EditorMemoryFiles files;
+    const auto sceneFile = editor_value(Path::create("/Content/Scenes/Audio.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value());
+    CUE_EDITOR_CHECK(app->open_scene(files, sceneFile).has_value() && !app->document().is_dirty());
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).audioSource == audio);
+    return 0;
+}
+
+/// @brief Prefab の編集と保存、配置時の参照付替えを同じ Scene 操作の経路で検証する
+static int test_prefab_authoring()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    EditorMemoryFiles files;
+    const auto sceneFile = editor_value(Path::create("/Content/Scenes/Main.cuescene"));
+    const auto prefabFile = editor_value(Path::create("/Content/Enemy.cueprefab"));
+    const auto root = editor_value(app->add_cube());
+    const auto child = editor_value(app->add_cube());
+    CUE_EDITOR_CHECK(app->rename_object(root, "Enemy").has_value());
+    CUE_EDITOR_CHECK(app->reparent_object(child, root).has_value());
+    CUE_EDITOR_CHECK(app->add_component(root, EditorComponentKind::Collider).has_value());
+    ScriptDescriptor script{.instanceId = "d2e2112c-f9c6-48f4-9e08-a85bd890ae22", .typeId = "game.Targeting"};
+    script.properties.push_back({.propertyId = "target", .kind = ScriptPropertyKind::Object, .text = child});
+    CUE_EDITOR_CHECK(app->set_scripts(root, {script}).has_value());
+    CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value());
+    CUE_EDITOR_CHECK(app->create_prefab(files, prefabFile, root).has_value() && !app->document().is_dirty());
+    const auto original = files.entries.at(prefabFile.utf8()).text;
+    const auto prefab = Prefab::parse(original);
+    CUE_EDITOR_CHECK(prefab.has_value() && prefab.try_value()->objects().descriptor().objects.size() == 2);
+    CUE_EDITOR_CHECK(!app->create_prefab(files, prefabFile, root).has_value());
+    CUE_EDITOR_CHECK(files.entries.at(prefabFile.utf8()).text == original);
+
+    CUE_EDITOR_CHECK(app->place_prefab(files, prefabFile).has_value());
+    const auto &objects = app->document().scene().descriptor().objects;
+    const auto &prefabId = prefab.try_value()->objects().descriptor().sceneId;
+    CUE_EDITOR_CHECK(objects.size() == 5 && objects[3].name == "Enemy(1)" && objects[3].collider &&
+                     objects[3].objectId != root && objects[4].objectId != child &&
+                     objects[4].parentObjectId == objects[3].objectId &&
+                     objects[3].prefabSourceId == prefabId && !objects[4].prefabSourceId);
+    CUE_EDITOR_CHECK(objects[3].scripts[0].instanceId != script.instanceId &&
+                     objects[3].scripts[0].properties[0].text == objects[4].objectId);
+    const std::string placedId(app->document().selected_object_id());
+    CUE_EDITOR_CHECK(app->undo().has_value() && !app->document().is_dirty());
+    CUE_EDITOR_CHECK(app->redo().has_value() && app->document().selected_object_id() == placedId &&
+                     editor_object(*app, placedId).prefabSourceId == prefabId);
+    CUE_EDITOR_CHECK(app->place_prefab(files, prefabFile).has_value());
+    CUE_EDITOR_CHECK(app->document().scene().descriptor().objects.size() == 7 &&
+                     app->document().selected_object_id() != placedId);
+    const std::string secondPlacedId(app->document().selected_object_id());
+    auto secondTransform = *editor_object(*app, secondPlacedId).transform;
+    secondTransform.position.x = 2.0f;
+    CUE_EDITOR_CHECK(app->set_transform(secondPlacedId, secondTransform).has_value());
+    CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value());
+    const auto &sceneText = files.entries.at(sceneFile.utf8()).text;
+    CUE_EDITOR_CHECK(sceneText.starts_with("formatVersion=7\n"));
+    // 配置元を持つ Scene を旧形式として読めると、対応 Reader の判定と保存形式が食い違う
+    auto oldVersion = sceneText;
+    oldVersion[std::string_view("formatVersion=").size()] = '6';
+    CUE_EDITOR_CHECK(!Scene::parse(oldVersion).has_value());
+
+    CUE_EDITOR_CHECK(app->open_scene(files, prefabFile).has_value() && app->document().is_prefab() &&
+                     !app->document().is_dirty());
+    CUE_EDITOR_CHECK(app->rename_object(root, "Edited Enemy").has_value() &&
+                     app->save_scene(files, prefabFile).has_value() && !app->document().is_dirty());
+    const auto edited = Prefab::load(files, prefabFile);
+    CUE_EDITOR_CHECK(edited.has_value());
+    const auto &editedObjects = edited.try_value()->objects().descriptor();
+    CUE_EDITOR_CHECK(editedObjects.sceneId == prefab.try_value()->objects().descriptor().sceneId &&
+                     editedObjects.objects[0].name == "Edited Enemy");
+    CUE_EDITOR_CHECK(app->open_scene(files, sceneFile).has_value() && !app->document().is_prefab() &&
+                     editor_object(*app, root).name == "Enemy");
+    CUE_EDITOR_CHECK(!editor_object(*app, root).prefabSourceId &&
+                     editor_object(*app, placedId).prefabSourceId == prefabId &&
+                     editor_object(*app, secondPlacedId).prefabSourceId == prefabId &&
+                     editor_object(*app, placedId).transform->position.x == 0.0f &&
+                     editor_object(*app, secondPlacedId).transform->position == secondTransform.position);
+    return 0;
+}
+
+/// @brief 同一 Model の差し替えを個別に編集し、Prefab と Scene への保存後も保持する
+static int test_material_slots()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    constexpr auto modelId = "f462132f-62a8-41bf-bcf8-ad334d932ead";
+    constexpr auto slotId = "76b9622a-7c52-4dc4-a13c-57ec70b50ed4";
+    constexpr auto materialId = "4d5bfee4-b866-4123-89ac-12f17afd164b";
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    EditorMemoryFiles files;
+    const auto scenePath = editor_value(Path::create("/Content/Scenes/Slot.cuescene"));
+    const auto prefabPath = editor_value(Path::create("/Content/Slot.cueprefab"));
+    const auto first = editor_value(app->add_mesh_object("Default", modelId));
+    const auto second = editor_value(app->add_mesh_object("Override", modelId));
+    const auto matchesSlot = [&](const SceneObjectDescriptor &a_object)
+    {
+        const auto &slots = a_object.materialSlotOverrides;
+        return slots.size() == 1 && slots.front().slotId == slotId && slots.front().materialAssetId == materialId;
+    };
+    CUE_EDITOR_CHECK(app->set_material_slot(second, slotId, materialId).has_value() &&
+                     app->undo().has_value() && editor_object(*app, second).materialSlotOverrides.empty() &&
+                     app->redo().has_value() && matchesSlot(editor_object(*app, second)));
+    CUE_EDITOR_CHECK(app->save_scene(files, scenePath).has_value() &&
+                     app->create_prefab(files, prefabPath, second).has_value());
+    const auto prefab = Prefab::load(files, prefabPath);
+    CUE_EDITOR_CHECK(prefab.has_value());
+    const auto &prefabObject = prefab.try_value()->objects().descriptor().objects.front();
+    CUE_EDITOR_CHECK(matchesSlot(prefabObject) &&
+                     files.entries.at(prefabPath.utf8()).text.starts_with("prefabVersion=6\n"));
+    CUE_EDITOR_CHECK(app->open_scene(files, scenePath).has_value() &&
+                     editor_object(*app, first).materialSlotOverrides.empty() &&
+                     matchesSlot(editor_object(*app, second)));
+    CUE_EDITOR_CHECK(app->set_material_slot(second, slotId, {}).has_value() &&
+                     editor_object(*app, second).materialSlotOverrides.empty());
+    return 0;
+}
+
+/// @brief 分割 Mesh の一括配置、履歴、保存と、再取り込み時の配置保全を確認する
+static int test_model_scene_placement()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    const std::array parts{EditorMeshGroupPart{"Frame", "f462132f-62a8-41bf-bcf8-ad334d932ead"},
+                           EditorMeshGroupPart{"Panels", "76b9622a-7c52-4dc4-a13c-57ec70b50ed4"}};
+    unsigned ids = 0;
+    bool failWorld = false;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids, &failWorld)));
+    const auto original = editor_value(app->document().scene().serialize());
+    const auto revision = app->document().revision();
+
+    failWorld = true;
+    CUE_EDITOR_CHECK(!app->place_mesh_group("Building", parts).has_value());
+    CUE_EDITOR_CHECK(app->document().revision() == revision && !app->document().can_undo() &&
+                     editor_value(app->document().scene().serialize()) == original);
+    failWorld = false;
+
+    auto placed = app->place_mesh_group("Building", parts);
+    CUE_EDITOR_CHECK(placed.has_value() && *placed.try_value() && app->document().can_undo());
+    const std::string rootId(app->document().selected_object_id());
+    const auto matchesPlacement = [&]
+    {
+        const auto &objects = app->document().scene().descriptor().objects;
+        return objects.size() == 4 && objects[1].objectId == rootId && objects[1].name == "Building" &&
+               objects[1].transform && !objects[1].parentObjectId && !objects[1].mesh &&
+               objects[2].parentObjectId == rootId && objects[2].name == parts[0].name &&
+               objects[2].mesh && objects[2].mesh->assetId == parts[0].meshId &&
+               objects[3].parentObjectId == rootId && objects[3].name == parts[1].name &&
+               objects[3].mesh && objects[3].mesh->assetId == parts[1].meshId;
+    };
+    CUE_EDITOR_CHECK(matchesPlacement());
+    auto reimported = app->place_mesh_group("Building", parts);
+    CUE_EDITOR_CHECK(reimported.has_value() && !*reimported.try_value() && matchesPlacement());
+    CUE_EDITOR_CHECK(app->undo().has_value() && !app->document().can_undo() &&
+                     editor_value(app->document().scene().serialize()) == original);
+    CUE_EDITOR_CHECK(app->redo().has_value() && matchesPlacement() && app->document().selected_object_id() == rootId);
+
+    EditorMemoryFiles files;
+    const auto path = editor_value(Path::create("/Content/Scenes/Imported.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, path).has_value() && app->open_scene(files, path).has_value());
+    CUE_EDITOR_CHECK(matchesPlacement());
+
+    // 共有 Model の Node を個別編集しても、親の姿勢と二つの範囲参照を保持する
+    const std::string modelId = "66931ed0-7446-49cf-9a51-b83a05e3deb9";
+    const std::array nodes{EditorMeshGroupNode{"Facade", {}, {{2.0f, 0, 0}}, {{modelId, 0}}},
+                           EditorMeshGroupNode{"Door", 0, {{0, 0, 1.0f}}, {{modelId, 1}}}};
+    auto placedNodes = app->place_mesh_nodes("Editable Building", nodes);
+    CUE_EDITOR_CHECK(placedNodes.has_value() && *placedNodes.try_value());
+    const auto &objects = app->document().scene().descriptor().objects;
+    CUE_EDITOR_CHECK(objects.size() == 7 && objects[6].parentObjectId == objects[5].objectId);
+    const auto facadeId = objects[5].objectId;
+    const auto doorId = objects[6].objectId;
+    CUE_EDITOR_CHECK(app->set_transform(doorId, {{0, 0, 3.0f}}).has_value());
+    CUE_EDITOR_CHECK(app->save_scene(files, path).has_value() && app->open_scene(files, path).has_value());
+    const auto &reloaded = app->document().scene().descriptor().objects;
+    CUE_EDITOR_CHECK(reloaded[5].mesh->modelMeshIndex == 0 && reloaded[6].mesh->modelMeshIndex == 1);
+    CUE_EDITOR_CHECK((editor_value(app->read_preview_world_pose(facadeId)).position == math::float3{2.0f, 0, 0}));
+    CUE_EDITOR_CHECK((editor_value(app->read_preview_world_pose(doorId)).position == math::float3{2.0f, 0, 3.0f}));
+    return 0;
+}
+
 /// @brief Scene 操作・Preview の同一性・失敗時維持と Owner Thread を検証する
 int main()
 {
@@ -162,6 +444,12 @@ int main()
     using namespace cue::tests;
     CUE_EDITOR_CHECK(test_add_components() == 0);
     CUE_EDITOR_CHECK(test_component_values() == 0);
+    CUE_EDITOR_CHECK(test_physics_components() == 0);
+    CUE_EDITOR_CHECK(test_scene_lighting() == 0);
+    CUE_EDITOR_CHECK(test_audio_source() == 0);
+    CUE_EDITOR_CHECK(test_prefab_authoring() == 0);
+    CUE_EDITOR_CHECK(test_material_slots() == 0);
+    CUE_EDITOR_CHECK(test_model_scene_placement() == 0);
     unsigned ids = 0;
     bool failWorld = false;
     auto created = EditorApplication::create(std::nullopt, editor_config(ids, &failWorld));

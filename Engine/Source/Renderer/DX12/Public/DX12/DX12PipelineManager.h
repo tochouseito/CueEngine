@@ -68,6 +68,8 @@ class DX12PipelineManager final : public IPipelineManager
     [[nodiscard]] Result<RootSignatureHandle> create_root_signature(RootSignatureDesc a_desc) override;
     /// @brief Stage と Variant に対応する Bytecode を取得して Registry に保持する
     [[nodiscard]] Result<ShaderBlobHandle> create_shader_blob(ShaderCompileDesc a_desc) override;
+    /// @brief Pack に指定 Variant が含まれるか照会する。実行時の Compile や Registry の更新は行わない
+    [[nodiscard]] Result<bool> has_cooked_shader(const ShaderCompileDesc &a_desc) const;
     /// @brief Root と Shader の所属と Stage を検証して Graphics PSO を生成する
     [[nodiscard]] Result<PipelineStateHandle> create_graphics_pipeline(GraphicsPipelineStateDesc a_desc) override;
     /// @brief Root と CS の所属と Stage を検証して Compute PSO を生成する

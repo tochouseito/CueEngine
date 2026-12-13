@@ -1,14 +1,18 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <Assets/AssetId.h>
+#include <Assets/AudioClip.h>
 #include <Assets/DataTable.h>
+#include <Assets/MaterialProperties.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/TextureData.h>
 #include <Foundation/Path.h>
@@ -25,7 +29,7 @@ class IFileSystem;
     return is_valid_uuid_text(a_text);
 }
 
-/// @brief 隣接する .cuemeta から解決した PNG の所有情報
+/// @brief 隣接する .cuemeta から解決した PNG／DDS の所有情報
 struct TextureAsset final
 {
     std::string assetId;
@@ -35,6 +39,17 @@ struct TextureAsset final
     bool isPackageRequested = false;
 };
 
+/// @brief .cuesound と元音源の位置、形式、任意のループ範囲を保持する
+struct AudioAsset final
+{
+    std::string assetId;
+    Path definition;
+    Path source;
+    AudioEncoding encoding = AudioEncoding::WavPcm;
+    std::uint64_t loopStartFrame = 0;
+    std::uint64_t loopEndFrame = 0;
+};
+
 /// @brief .cuemat の Material 定義と参照テクスチャの永続 ID
 struct MaterialAsset final
 {
@@ -42,10 +57,45 @@ struct MaterialAsset final
     Path source;
     std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
     std::optional<std::string> baseColorTexture;
+    std::optional<MetallicRoughness> metallicRoughness;
+    std::optional<std::string> metallicRoughnessTexture;
 };
 
-/// @brief UTF-8 の Material v1 を検証して所有値に変換する。Texture の参照整合は索引で検証する
+/// @brief Material 定義の保存版を求め、Pack の索引と本文で同じ値を使う
+[[nodiscard]] constexpr std::uint32_t material_asset_format_version(const MaterialAsset &a_material) noexcept
+{
+    return a_material.metallicRoughnessTexture ? 3u : (a_material.metallicRoughness ? 2u : 1u);
+}
+
+/// @brief UTF-8 の Material v1–v3 を検証して所有値に変換する。Texture の参照整合は索引で検証する
 [[nodiscard]] Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_source = {});
+
+/// @brief 検証済み Material の所有値を Editor と製品 Pack に共通の UTF-8 表現へ戻す
+[[nodiscard]] std::string serialize_material_asset(const MaterialAsset &a_material);
+
+/// @brief Catalog に登録済みの Material の色を保存し、ID と Texture 参照を維持する
+/// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
+[[nodiscard]] Result<void> set_material_base_color(IFileSystem &a_files, const Path &a_contentRoot,
+                                                   const Path &a_source, const std::array<float, 4> &a_color);
+
+/// @brief Material の金属度と粗さを保存する。未指定で従来の描画方式に戻す
+/// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
+[[nodiscard]] Result<void> set_material_metallic_roughness(IFileSystem &a_files, const Path &a_contentRoot,
+                                                          const Path &a_source,
+                                                          std::optional<MetallicRoughness> a_values);
+
+/// @brief Asset 編集画面で変更した色と係数を一回の置換で保存し、ID と Texture 参照を維持する
+/// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
+[[nodiscard]] Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot,
+                                                   const Path &a_source, const std::array<float, 4> &a_color,
+                                                   std::optional<MetallicRoughness> a_values);
+
+/// @brief 色・係数・リニアの係数 Map を検証し、一回の置換で保存する。Map 未指定で参照を解除する
+/// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
+[[nodiscard]] Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot,
+                                                   const Path &a_source, const std::array<float, 4> &a_color,
+                                                   std::optional<MetallicRoughness> a_values,
+                                                   std::optional<std::string> a_metallicRoughnessTexture);
 
 /// @brief Content 内の Texture／Material／Model を同じ永続 ID 空間で管理する読み取り専用索引
 /// 参照・Span は索引の破棄、Move、代入まで借用する。公開後の読み取りは並行実行できる
@@ -65,6 +115,12 @@ class AssetCatalog final
     [[nodiscard]] Result<const MaterialAsset *> material(std::string_view a_assetId) const;
     /// @brief 種類を照合して Model を借用する。無効 ID・欠落・型違いを区別する
     [[nodiscard]] Result<const ModelAsset *> model(std::string_view a_assetId) const;
+    /// @brief 種類を照合して Audio の定義を借用する
+    [[nodiscard]] Result<const AudioAsset *> audio(std::string_view a_assetId) const;
+    /// @brief 生の音源全体を読まずに Clip を開く。返却した範囲 Reader は開いた File を所有する
+    /// FileSystem は Reader の最後の所有者より長く生存させる。複数の読込 Thread から使用できる
+    [[nodiscard]] Result<AudioClip> read_audio(IFileSystem &a_files, std::string_view a_assetId,
+                                               std::stop_token a_stop = {}) const;
     /// @brief ID 順の Texture 一覧を借用する
     [[nodiscard]] std::span<const TextureAsset> textures() const noexcept;
     /// @brief ID 順の Material 一覧を借用する
@@ -73,6 +129,8 @@ class AssetCatalog final
     [[nodiscard]] std::span<const ModelAsset> models() const noexcept;
     /// @brief ID 順に並んだ最後の有効な Table Import 結果を借用する
     [[nodiscard]] std::span<const DataTableAsset> tables() const noexcept;
+    /// @brief ID 順の Audio 定義を借用する
+    [[nodiscard]] std::span<const AudioAsset> audio_clips() const noexcept;
 
   private:
     /// @brief 検証が完了するまで空の索引を外部へ公開しない
@@ -82,13 +140,33 @@ class AssetCatalog final
     std::vector<MaterialAsset> m_materials;
     std::vector<ModelAsset> m_models;
     std::vector<DataTableAsset> m_tables;
+    std::vector<AudioAsset> m_audio;
 };
 
-/// @brief Content 内の既存 PNG を登録する。再 Import では既存 ID と Metadata の設定を再利用する
-/// Root と PNG は絶対 Path で指定し、FileSystem は呼出中だけ借用する
+/// @brief Source の拡張子から DDS か判定する。大文字小文字は区別しない
+[[nodiscard]] bool is_dds_texture_source(const Path &a_source);
+
+/// @brief Content 内の既存 PNG／DDS を登録する。再 Import では既存 ID と Metadata の設定を再利用する
+/// Root と Source は絶対 Path で指定し、FileSystem は呼出中だけ借用する
 /// 新規 Metadata は書込み成功後に公開する。既存 Metadata を置換しない
 /// 同じ Content の書込み操作は呼出側で直列化する
 [[nodiscard]] Result<TextureAsset> import_texture(IFileSystem &a_files, const Path &a_contentRoot,
                                                    const Path &a_source, std::string_view a_assetId,
                                                    TextureColorSpace a_colorSpace = TextureColorSpace::Srgb);
+
+/// @brief 登録済み Texture の色空間を置換する。Material の用途が要求する色空間は維持する
+/// 同じ Content の更新は呼出側で直列化する。失敗時は Metadata の設定を維持する
+[[nodiscard]] Result<void> set_texture_color_space(IFileSystem &a_files, const Path &a_contentRoot,
+                                                   const Path &a_source, TextureColorSpace a_colorSpace);
+
+/// @brief Content 内の WAV または Ogg を .cuesound として登録する。再 Import は既存の定義を返す
+/// Root と Source は絶対 Path を指定する。同じ Content 内の更新は呼出側で直列化する
+[[nodiscard]] Result<AudioAsset> import_audio(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                               std::string_view a_assetId, std::uint64_t a_loopStartFrame = 0,
+                                               std::uint64_t a_loopEndFrame = 0);
+
+/// @brief 同じ ID と Source の定義へループ位置を原子的に保存し、更新した所有値を返す
+/// 既に開いた Clip は元のループ範囲を保持する。FileSystem は呼出中だけ借用する
+[[nodiscard]] Result<AudioAsset> set_audio_loop(IFileSystem &a_files, const AudioAsset &a_asset,
+                                                std::uint64_t a_loopStartFrame, std::uint64_t a_loopEndFrame);
 } // namespace cue

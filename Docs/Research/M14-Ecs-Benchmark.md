@@ -15,7 +15,7 @@
 ```powershell
 . scripts/vcpkg_environment.ps1
 $env:VCPKG_ROOT = get_vcpkg_root
-$tracyRoot = (Resolve-Path ../TracyX).Path
+$tracyRoot = 'C:/Users/sinse/source/repos/TracyX'
 cmake --preset windows-vs2026 -B out/q188 -DCUE_BUILD_PERFORMANCE_TOOLS=ON `
     -DCUE_ENABLE_TRACYX=ON "-DCUE_TRACYX_SOURCE_DIR=$tracyRoot"
 cmake --build out/q188 --config Development --target CueWorldQueryTimingProbe

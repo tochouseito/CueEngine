@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -118,6 +119,8 @@ struct FrameGraphResourcePlan final
     std::string name;
     GpuResourceKind kind = GpuResourceKind::Buffer;
     GpuBufferDesc bufferDesc;
+    // 記録前に必要な Byte 数を返す。固定 Buffer には指定しない
+    std::function<std::uint64_t()> frameBufferSize;
     GpuTexture2DDesc textureDesc;
     // true の Resource は Graph 内で生成せず外部実体を借用する
     bool isImported = false;
@@ -254,6 +257,11 @@ class FrameGraphBuilder final
     /// @brief 名前を付けて一時 Buffer を登録する。Alias を禁止して固有の GPU アドレスを保持できる
     [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_buffer(std::string a_name, GpuBufferDesc a_desc,
                                                                           bool a_allowsAliasing = true);
+
+    /// @brief 再利用時に必要量まで増設できる専用 Default Buffer を登録する
+    /// Callback は記録 Thread で呼び、現在の Frame の必要量を返す。a_desc は最小容量を指定する
+    [[nodiscard]] Result<FrameGraphResourceHandle> create_growing_buffer(
+        std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize);
 
     /// @brief 二次元 Texture を論理的な一時 Resource として登録する
     [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_texture2d(GpuTexture2DDesc a_desc);

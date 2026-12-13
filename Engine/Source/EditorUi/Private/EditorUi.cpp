@@ -447,7 +447,8 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
     if (!ImGui::GetCurrentContext() || !m_state)
         return Result<std::vector<EditorAction>>::failure({ErrorCategory::InvalidState, "EditorUi.draw.context"});
     m_state->viewVisibility = {};
-    m_state->isGameInputCaptured = false;
+    m_state->gameViewPointer.reset();
+    m_state->gameViewClientRect.reset();
     try
     {
         auto context = a_context;
@@ -455,6 +456,8 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         {
             m_state->clipboardProject = context.projectFile;
             m_state->componentClipboard.reset();
+            m_state->editingAudioClip = {};
+            m_state->editingMaterial = {};
         }
         if (!a_document)
         {
@@ -484,7 +487,8 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             context.isUnsavedConfirmationRequested || wasScriptCreationRequested || context.scriptRemoval;
         const bool focusGameView = context.isPlaying && !m_state->wasGameViewPlaying && !isInputBlocked;
         m_state->wasGameViewPlaying = context.isPlaying;
-        bool hasGameViewFocus = false;
+        std::optional<math::float2> gameViewPointer;
+        std::optional<std::array<float, 4>> gameViewClientRect;
         if (m_state->showSceneGizmos && context.isSceneViewEnabled && context.sceneViewDebugCamera &&
             context.sceneViewSelection && !context.isPlaying)
         {
@@ -523,7 +527,8 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             m_state->viewVisibility.isSceneWireframe = m_state->isSceneWireframe;
             if (context.gameTextureId != 0)
             {
-                m_state->viewVisibility.isGameVisible = draw_game_view(context, focusGameView, hasGameViewFocus);
+                m_state->viewVisibility.isGameVisible =
+                    draw_game_view(context, focusGameView, gameViewPointer, gameViewClientRect);
             }
             draw_asset_browser(context, *m_state, actions);
             draw_editor_log(context, *m_state);
@@ -548,10 +553,13 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         draw_unsaved_confirmation(context, m_state->wasUnsavedConfirmationRequested, m_state->hasUnsavedResponse,
                                   m_state->shouldCloseUnsavedPopup, actions);
         // Menu や新規 Modal が同一 Frame に開いた場合も、ゲームへ操作を転送しない
-        m_state->isGameInputCaptured =
-            hasGameViewFocus && !isInputBlocked && !context.isBuildConfirmationRequested &&
+        if (!isInputBlocked && !context.isBuildConfirmationRequested &&
             m_state->gizmoObjectId.empty() && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
-            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        {
+            m_state->gameViewPointer = gameViewPointer;
+            m_state->gameViewClientRect = gameViewClientRect;
+        }
         return Result<std::vector<EditorAction>>::success(std::move(actions));
     }
     catch (const std::bad_alloc &)
@@ -562,7 +570,27 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
 
 bool EditorUi::is_game_input_captured() const noexcept
 {
-    return m_state && m_state->isGameInputCaptured;
+    return game_view_pointer().has_value();
+}
+
+std::optional<math::float2> EditorUi::game_view_pointer() const noexcept
+{
+    return m_state ? m_state->gameViewPointer : std::nullopt;
+}
+
+std::optional<math::float2> EditorUi::game_view_pointer_press(math::float2 a_clientPosition) const noexcept
+{
+    if (!m_state || !m_state->gameViewClientRect)
+    {
+        return std::nullopt;
+    }
+    const auto &[left, top, width, height] = *m_state->gameViewClientRect;
+    const math::float2 point{(a_clientPosition.x - left) / width, (a_clientPosition.y - top) / height};
+    if (!(point.x >= 0.0f && point.x < 1.0f && point.y >= 0.0f && point.y < 1.0f))
+    {
+        return std::nullopt;
+    }
+    return point;
 }
 
 EditorViewVisibility EditorUi::view_visibility() const noexcept
@@ -580,6 +608,7 @@ void EditorUi::reset() noexcept
     m_state->activeInputId = 0;
     m_state->needsSync = true;
     m_state->hasInvalidRotationInput = false;
+    m_state->appSettingsInput = {};
     m_state->shouldReleaseGizmo |= !m_state->gizmoObjectId.empty();
     m_state->gizmoObjectId.clear();
     m_state->gizmoActiveId = 0;
@@ -590,7 +619,8 @@ void EditorUi::reset() noexcept
     m_state->wasPlaying = false;
     m_state->wasGameViewPlaying = false;
     m_state->viewVisibility = {};
-    m_state->isGameInputCaptured = false;
+    m_state->gameViewPointer.reset();
+    m_state->gameViewClientRect.reset();
     m_state->shouldCloseScriptCreationPopup |= m_state->isScriptCreationRequested;
     m_state->isScriptCreationRequested = false;
     m_state->shouldOpenScriptCreationPopup = false;

@@ -9,8 +9,14 @@ set_property(GLOBAL PROPERTY CUE_GAME_Windows_HOST_TARGET Cue.GameHost.Windows)
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_MAIN_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../../Engine/Source/GameHost/Windows/Main.cpp")
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_APPLICATION_FACTORY cue_add_windows_game_application)
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_RUNTIME_FILES
+    "$<TARGET_FILE_NAME:Vorbis::vorbisfile>"
+    "$<TARGET_FILE_NAME:Vorbis::vorbis>"
+    "$<TARGET_FILE_NAME:Ogg::ogg>"
     "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime.dll>")
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_LICENSE_FILES
+    "Jolt-MIT.txt"
+    "LibVorbis-BSD-3-Clause.txt"
+    "LibOgg-BSD-3-Clause.txt"
     "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime-MIT.txt>"
     "$<$<NOT:$<CONFIG:Release>>:WinPixEventRuntime-ThirdPartyNotices.txt>")
 
@@ -56,6 +62,10 @@ function(cue_add_windows_game_application a_target a_gameStatic a_runtimeDirecto
     # 構成に応じて PIX を配置する。DXC は Cook 用 Tool として使う
     get_filename_component(taskSdkRoot "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../.." ABSOLUTE)
     add_custom_target(${a_target}.ProductRuntime
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${a_target}>"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:Vorbis::vorbisfile>" "$<TARGET_FILE:Vorbis::vorbis>" "$<TARGET_FILE:Ogg::ogg>"
+            "$<TARGET_FILE_DIR:${a_target}>"
         COMMAND "${CMAKE_COMMAND}"
             "-DCUE_PIX_CONFIGURATION=$<CONFIG>"
             "-DCUE_PIX_SOURCE=$<TARGET_FILE:Cue.WinPixEventRuntime>"

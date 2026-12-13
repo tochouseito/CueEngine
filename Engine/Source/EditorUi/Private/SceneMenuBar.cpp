@@ -46,6 +46,41 @@ class ComboScope final
     }
 };
 
+/// @brief Scene の環境光を入力し、確認された値だけを Document の編集要求にする
+void draw_scene_lighting(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+                         std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    ImGui::SetNextWindowSize({340.0f, 140.0f}, ImGuiCond_FirstUseEver);
+    const PanelScope panel(a_context.text("Scene Lighting###SceneLighting", "シーンの照明###SceneLighting"),
+                           ImGuiWindowFlags_NoDocking, &a_state.isSceneLightingVisible);
+    if (!panel.is_visible())
+    {
+        return;
+    }
+
+    const EditorDisabledScope disabled(!a_canEdit);
+    const auto &current = a_document.scene().descriptor().ambientLight;
+    bool hasOverride = current.has_value();
+    draw_inspector_field_label(a_context.text("Override Ambient", "環境光を指定"));
+    bool changed = ImGui::Checkbox("##OverrideAmbient", &hasOverride);
+    auto ambient = current.value_or(SceneAmbientLightDescriptor{});
+    if (hasOverride)
+    {
+        changed = edit_inspector_vector(a_context.text("Color (RGB)", "色（RGB）"), "##AmbientColor",
+                                        ambient.color) || changed;
+        changed = edit_inspector_scalar(a_context.text("Intensity", "強度"), "##AmbientIntensity",
+                                        ambient.intensity) || changed;
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetSceneAmbientLight);
+        if (hasOverride)
+        {
+            a_actions.back().ambientLight = ambient;
+        }
+    }
+}
+
 /// @brief Host が所有する Game 構成を表示し、変更を所有 Action だけで要求する
 void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEnabled, EditorUiState &a_state,
                              std::vector<EditorAction> &a_actions, float a_width)
@@ -319,11 +354,15 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                                 canEditScene))
                 request(EditorActionKind::OpenScene);
             ImGui::Separator();
-            if (ImGui::MenuItem(a_context.text("Save Scene", "シーンを保存###Save Scene"), "Ctrl+S", false,
+            const auto *saveLabel = a_document && a_document->is_prefab()
+                ? a_context.text("Save Prefab###Save Scene", "Prefab を保存###Save Scene")
+                : a_context.text("Save Scene", "シーンを保存###Save Scene");
+            if (ImGui::MenuItem(saveLabel, "Ctrl+S", false,
                                 canEditScene && !a_context.build.isBuilding))
                 request(EditorActionKind::SaveScene);
             if (ImGui::MenuItem(a_context.text("Save Scene As...", "名前を付けてシーンを保存...###Save Scene As..."),
-                                "Ctrl+Shift+S", false, canEditScene && !a_context.build.isBuilding))
+                                "Ctrl+Shift+S", false,
+                                canEditScene && !a_document->is_prefab() && !a_context.build.isBuilding))
                 request(EditorActionKind::SaveSceneAs);
             ImGui::Separator();
             if (ImGui::MenuItem(a_context.text("Exit", "終了###Exit")))
@@ -356,6 +395,13 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                 request_script_creation(a_state, a_actions);
             }
             ImGui::Separator();
+            if (ImGui::MenuItem(a_context.text("Scene Lighting...", "シーンの照明...###SceneLightingMenu"),
+                                nullptr, false, canEditScene && !a_document->is_prefab() && a_isInputEnabled &&
+                                    !a_context.isPlayBusy && !a_context.isBuildConfirmationRequested))
+            {
+                a_state.isSceneLightingVisible = true;
+                ImGui::SetWindowFocus("Scene Lighting###SceneLighting");
+            }
             if (ImGui::MenuItem(a_context.text("Preferences...", "環境設定...###Preferences..."), nullptr, false,
                                 a_isInputEnabled && !a_context.isBuildConfirmationRequested))
             {
@@ -452,6 +498,12 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                 request(EditorActionKind::RunGame);
         }
     }
+    if (a_state.isSceneLightingVisible && a_document && a_context.isProjectOpen && !a_document->is_prefab())
+    {
+        const bool canEdit = a_isInputEnabled && !a_context.isPlaying && !a_context.isPlayBusy &&
+                             !a_context.isBuildConfirmationRequested && !a_document->is_transform_editing();
+        draw_scene_lighting(*a_document, a_context, a_state, a_actions, canEdit);
+    }
     // Text 入力中の Ctrl+Z 等を Scene の履歴として奪わない
     if (!a_isInputEnabled || a_context.isPlaying)
         return;
@@ -466,7 +518,8 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
     }
     if (!a_document || !a_context.isProjectOpen)
         return;
-    if (!a_context.build.isBuilding && ImGui::IsKeyPressed(ImGuiKey_S, false))
+    if (!a_context.build.isBuilding && (!io.KeyShift || !a_document->is_prefab()) &&
+        ImGui::IsKeyPressed(ImGuiKey_S, false))
         request(io.KeyShift ? EditorActionKind::SaveSceneAs : EditorActionKind::SaveScene);
     if (io.WantTextInput)
         return;

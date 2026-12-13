@@ -9,12 +9,14 @@ vcpkg_from_github(
     HEAD_REF master
 )
 
-# OBJ と MTL を読み取る経路だけを有効にする
+# OBJ／MTL、GLB、静的 FBX Scene の取り込みに使う Importer を有効にする
 vcpkg_cmake_configure(
     SOURCE_PATH "${sourcePath}"
     OPTIONS
         -DASSIMP_BUILD_ALL_IMPORTERS_BY_DEFAULT=OFF
         -DASSIMP_BUILD_OBJ_IMPORTER=ON
+        -DASSIMP_BUILD_GLTF_IMPORTER=ON
+        -DASSIMP_BUILD_FBX_IMPORTER=ON
         -DASSIMP_NO_EXPORT=ON
         -DASSIMP_BUILD_ASSIMP_TOOLS=OFF
         -DASSIMP_BUILD_SAMPLES=OFF

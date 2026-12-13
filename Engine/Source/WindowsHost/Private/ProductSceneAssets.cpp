@@ -63,6 +63,8 @@ Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(const A
             { return a_pack->read_prefab(a_id, a_stop); },
             [a_pack](std::stop_token a_stop)
             { return a_pack->read_tables(a_stop); },
+            [a_pack](const AssetId &a_id, std::stop_token a_stop)
+            { return a_pack->read_audio(a_id, a_stop); },
         });
     }
     catch (const std::bad_alloc &)
@@ -93,6 +95,10 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
                 modelIds.insert(object.mesh->assetId);
             if (object.material)
                 materialIds.insert(object.material->assetId);
+            for (const auto &override : object.materialSlotOverrides)
+            {
+                materialIds.insert(override.materialAssetId);
+            }
         }
 
         ProductSceneAssets selected;
@@ -110,10 +116,17 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
             // Model の既定 Material を描画へ公開し、Scene の直接参照と同じ ID は一度にまとめる
             if (model->material)
                 materialIds.insert(model->material->material.assetId);
+            for (const auto &material : model->materials)
+            {
+                if (material)
+                {
+                    materialIds.insert(material->material.assetId);
+                }
+            }
             if (id.try_value()->is_builtin())
                 selected.builtinCube = model->mesh;
             else
-                selected.render.meshes.push_back({model->asset.assetId, model->mesh});
+                selected.render.meshes.push_back(make_scene_mesh_desc(model->asset, model->mesh));
             selected.models.push_back(std::move(model));
         }
 
@@ -129,7 +142,8 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
                 return assetResult::failure(*loaded.try_error());
             auto material = loaded.take_value();
             selected.render.materials.push_back({material->material.assetId, material->material.baseColor,
-                                                 material->texture});
+                                                 material->texture, material->material.metallicRoughness,
+                                                 material->metallicRoughnessTexture});
             selected.materials.push_back(std::move(material));
         }
         if (a_stop.stop_requested())

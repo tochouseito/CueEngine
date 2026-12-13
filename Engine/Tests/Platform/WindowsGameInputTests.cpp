@@ -28,10 +28,13 @@ int test_merge_and_capture()
     editor.set_captured(true);
     editor.set_key(cue::GameKey::W, true);
     editor.set_key(cue::GameKey::Space, true);
+    editor.set_pointer(0.25f, 0.5f);
+    editor.set_button(cue::GameMouseButton::Left, true);
     editor.add_motion(7, -4);
     play.merge(editor.take_frame());
     editor.set_key(cue::GameKey::Space, false);
     editor.set_button(cue::GameMouseButton::Right, true);
+    editor.set_pointer(0.5f, 0.75f);
     editor.add_motion(6, 3);
     editor.add_wheel(-60, cue::k_inputWheelNotch);
     play.merge(editor.take_frame());
@@ -41,10 +44,14 @@ int test_merge_and_capture()
           !first.is_down(cue::GameKey::Space));
     CHECK(first.is_down(cue::GameMouseButton::Right) && first.was_pressed(cue::GameMouseButton::Right));
     CHECK(first.mouseDeltaX == 13 && first.mouseDeltaY == -1 && first.wheelX == -60 && first.wheelY == 120);
+    CHECK(first.hasPointer && first.pointerX == 0.5f && first.pointerY == 0.75f);
+    CHECK(first.hasPointerPress && first.pointerPressX == 0.25f && first.pointerPressY == 0.5f);
 
     const auto second = play.take_frame();
     CHECK(second.is_down(cue::GameKey::W) && !second.was_pressed(cue::GameKey::W) &&
           !second.was_released(cue::GameKey::Space) && second.mouseDeltaX == 0 && second.wheelY == 0);
+    CHECK(second.hasPointer && second.pointerX == first.pointerX && second.pointerY == first.pointerY);
+    CHECK(!second.hasPointerPress);
 
     editor.set_key(cue::GameKey::A, true);
     play.merge(editor.take_frame());
@@ -55,7 +62,9 @@ int test_merge_and_capture()
     const auto after = play.take_frame();
     CHECK(after.didReset && after.isCaptured && after.is_down(cue::GameKey::D) &&
           !after.is_down(cue::GameKey::W) && !after.was_pressed(cue::GameKey::A) &&
-          !after.is_down(cue::GameMouseButton::Right));
+          !after.is_down(cue::GameMouseButton::Right) && !after.hasPointer);
+    play.set_pointer(-0.1f, 0.5f);
+    CHECK(!play.take_frame().hasPointer);
     play.add_motion((std::numeric_limits<std::int32_t>::max)(), (std::numeric_limits<std::int32_t>::min)());
     play.add_motion(10, -10);
     const auto saturated = play.take_frame();

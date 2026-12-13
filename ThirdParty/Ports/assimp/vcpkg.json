@@ -1,7 +1,8 @@
 {
     "name": "assimp",
     "version": "6.0.4",
-    "description": "Assimp with the Wavefront OBJ importer enabled",
+    "port-version": 2,
+    "description": "Assimp with the Wavefront OBJ, glTF, and FBX importers enabled",
     "homepage": "https://github.com/assimp/assimp",
     "license": "BSD-3-Clause",
     "dependencies": [

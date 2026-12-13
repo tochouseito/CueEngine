@@ -3,6 +3,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -260,8 +261,30 @@ int main()
         };
         bool simulateBusy = true;
         std::vector<std::size_t> publishedCounts;
-        config.publishAssets = [&](auto a_models, auto)
+        std::optional<std::size_t> pendingCount;
+        unsigned pollCount = 0;
+        config.prepareAssets.begin = [&](auto a_models, auto)
         {
+            check(!pendingCount, "Streaming.test.overlapping_preparation");
+            pendingCount = a_models.size();
+            return cue::Result<void>::success();
+        };
+        config.prepareAssets.poll = [&]()
+        {
+            check(pendingCount.has_value(), "Streaming.test.poll_without_begin");
+            return cue::Result<bool>::success(++pollCount >= 3);
+        };
+        config.prepareAssets.commit = [&]()
+        {
+            check(pendingCount.has_value() && pollCount == 3, "Streaming.test.commit_before_ready");
+            publishedCounts.push_back(*pendingCount);
+            pendingCount.reset();
+            return cue::Result<void>::success();
+        };
+        config.prepareAssets.cancel = [&]() { pendingCount.reset(); };
+        config.publishAssets = [&](auto a_models, auto, bool a_isUnloading)
+        {
+            check(a_isUnloading, "Streaming.test.used_sync_publication_for_load");
             if (std::exchange(simulateBusy, false))
             {
                 return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
@@ -273,6 +296,10 @@ int main()
         for (unsigned i = 0; i < 500 && !g_finished; ++i)
         {
             require(session->update(16ms));
+            if (pendingCount)
+            {
+                check(require(session->snapshot()).objects.empty(), "Streaming.test.unready_scene_visible");
+            }
             std::this_thread::sleep_for(1ms);
         }
         check(g_finished, "Streaming.test.timeout");

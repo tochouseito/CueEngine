@@ -37,10 +37,13 @@ Result<SceneAssets> load_scene_assets(ResourceManager &a_manager, std::span<cons
             if (!loaded.has_value())
                 return sceneResult::failure(std::move(*loaded.try_error()));
             auto resource = loaded.take_value();
-            if (resource->asset.materialAssetId != asset.materialAssetId)
+            if (resource->asset.materialAssetId != asset.materialAssetId || resource->asset.meshes != asset.meshes ||
+                resource->asset.materialSlots != asset.materialSlots)
+            {
                 return sceneResult::failure({ErrorCategory::InvalidState, "SceneAssets.model_changed:" + asset.assetId});
+            }
             // 同じ Geometry を保持する MeshPool が、過去 Material や Texture まで延命しないようにする
-            assets.meshes.push_back({asset.assetId, resource->mesh});
+            assets.meshes.push_back(make_scene_mesh_desc(resource->asset, resource->mesh));
             models.push_back(std::move(resource));
         }
 
@@ -55,7 +58,8 @@ Result<SceneAssets> load_scene_assets(ResourceManager &a_manager, std::span<cons
             if (!loaded.has_value())
                 return sceneResult::failure(std::move(*loaded.try_error()));
             const auto &resource = **loaded.try_value();
-            assets.materials.push_back({asset.assetId, resource.material.baseColor, resource.texture});
+            assets.materials.push_back({asset.assetId, resource.material.baseColor, resource.texture,
+                                        resource.material.metallicRoughness, resource.metallicRoughnessTexture});
         }
         if (a_stop.stop_requested())
             return sceneResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});

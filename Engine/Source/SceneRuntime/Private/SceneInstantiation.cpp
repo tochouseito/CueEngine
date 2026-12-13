@@ -9,6 +9,8 @@
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/PhysicsComponents.h>
+#include <Runtime/Components/PointLightComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Prefab.h>
@@ -18,6 +20,14 @@ namespace cue
 {
 namespace
 {
+static_assert(static_cast<unsigned>(SceneColliderShape::Box) == static_cast<unsigned>(ColliderShape::Box) &&
+              static_cast<unsigned>(SceneColliderShape::Sphere) == static_cast<unsigned>(ColliderShape::Sphere) &&
+              static_cast<unsigned>(SceneColliderShape::Capsule) == static_cast<unsigned>(ColliderShape::Capsule));
+static_assert(static_cast<unsigned>(SceneRigidBodyMotion::Static) == static_cast<unsigned>(RigidBodyMotion::Static) &&
+              static_cast<unsigned>(SceneRigidBodyMotion::Kinematic) ==
+                  static_cast<unsigned>(RigidBodyMotion::Kinematic) &&
+              static_cast<unsigned>(SceneRigidBodyMotion::Dynamic) == static_cast<unsigned>(RigidBodyMotion::Dynamic));
+
 /// @brief 実体化を中断した際、健康な World の作りかけ Instance を回収する
 class InstanceRollback final
 {
@@ -66,16 +76,25 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
         bool needsCamera = false;
         bool needsMesh = false;
         bool needsMaterial = false;
+        bool needsCollider = false;
+        bool needsRigidBody = false;
+        bool needsPointLight = false;
         for (const auto &object : descriptor.objects)
         {
             needsCamera = needsCamera || object.camera.has_value();
             needsMesh = needsMesh || object.mesh.has_value();
-            needsMaterial = needsMaterial || object.material.has_value();
+            needsMaterial = needsMaterial || object.material.has_value() || !object.materialSlotOverrides.empty();
+            needsCollider = needsCollider || object.collider.has_value();
+            needsRigidBody = needsRigidBody || object.rigidBody.has_value();
+            needsPointLight = needsPointLight || object.pointLight.has_value();
         }
         if ((!descriptor.objects.empty() && ecs::ComponentID<TransformComponent>() >= 256) ||
             (needsCamera && ecs::ComponentID<CameraComponent>() >= 256) ||
             (needsMesh && ecs::ComponentID<MeshRendererComponent>() >= 256) ||
-            (needsMaterial && ecs::ComponentID<MaterialComponent>() >= 256))
+            (needsMaterial && ecs::ComponentID<MaterialComponent>() >= 256) ||
+            (needsCollider && ecs::ComponentID<ColliderComponent>() >= 256) ||
+            (needsRigidBody && ecs::ComponentID<RigidBodyComponent>() >= 256) ||
+            (needsPointLight && ecs::ComponentID<PointLightComponent>() >= 256))
             return Result<SceneInstanceHandle>::failure(
                 {ErrorCategory::InvalidArgument, "SceneInstantiation.component_capacity"});
         std::vector<EntityHandle> handles;
@@ -123,18 +142,71 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 auto component = a_world.add_component<MeshRendererComponent>(*entity.try_value());
                 if (!component.has_value())
                     return Result<SceneInstanceHandle>::failure(*component.try_error());
-                auto assigned = (*component.try_value())->set_mesh_id(object.mesh->assetId);
+                auto assigned = (*component.try_value())->set_mesh_id(object.mesh->assetId, object.mesh->modelMeshIndex);
                 if (!assigned.has_value())
                     return Result<SceneInstanceHandle>::failure(*assigned.try_error());
             }
-            if (object.material)
+            if (object.material || !object.materialSlotOverrides.empty())
             {
                 auto component = a_world.add_component<MaterialComponent>(*entity.try_value());
                 if (!component.has_value())
                     return Result<SceneInstanceHandle>::failure(*component.try_error());
-                auto assigned = (*component.try_value())->set_material_id(object.material->assetId);
-                if (!assigned.has_value())
-                    return Result<SceneInstanceHandle>::failure(*assigned.try_error());
+                auto &value = **component.try_value();
+                if (object.material)
+                {
+                    const auto assigned = value.set_material_id(object.material->assetId);
+                    if (!assigned.has_value())
+                    {
+                        return Result<SceneInstanceHandle>::failure(*assigned.try_error());
+                    }
+                }
+                for (const auto &slot : object.materialSlotOverrides)
+                {
+                    const auto assigned = value.set_slot_override(slot.slotId, slot.materialAssetId);
+                    if (!assigned.has_value())
+                    {
+                        return Result<SceneInstanceHandle>::failure(*assigned.try_error());
+                    }
+                }
+            }
+            if (const auto &collider = object.collider)
+            {
+                auto component = a_world.add_component<ColliderComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto &value = **component.try_value();
+                value.shape = static_cast<ColliderShape>(collider->shape);
+                value.halfExtents = collider->halfExtents;
+                value.offset = collider->offset;
+                value.radius = collider->radius;
+                value.halfHeight = collider->halfHeight;
+                value.isTrigger = collider->isTrigger;
+            }
+            if (const auto &rigidBody = object.rigidBody)
+            {
+                auto component = a_world.add_component<RigidBodyComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto &value = **component.try_value();
+                value.motion = static_cast<RigidBodyMotion>(rigidBody->motion);
+                value.mass = rigidBody->mass;
+                value.useGravity = rigidBody->useGravity;
+            }
+            if (const auto &pointLight = object.pointLight)
+            {
+                auto component = a_world.add_component<PointLightComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto &value = **component.try_value();
+                value.color = pointLight->color;
+                value.intensity = pointLight->intensity;
+                value.range = pointLight->range;
             }
             auto active = a_world.set_active(*entity.try_value(), object.isActive);
             if (!active.has_value())

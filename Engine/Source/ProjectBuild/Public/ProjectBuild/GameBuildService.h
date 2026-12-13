@@ -7,6 +7,7 @@
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
 #include <ProjectBuild/BuildTarget.h>
+#include <ProjectBuild/GameAppSettings.h>
 
 namespace cue
 {
@@ -50,6 +51,7 @@ struct GameBuildStatus final
     Path workspaceDirectory;
     Path moduleFile;
     Path symbolsFile;
+    GameAppSettings appSettings;
 };
 
 /// @brief Build と製品起動を抽象化する。全操作・破棄は生成 Thread で直列化し、再入しない

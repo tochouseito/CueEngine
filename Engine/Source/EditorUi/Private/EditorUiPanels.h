@@ -75,6 +75,8 @@ inline constexpr std::string_view k_file = "\uE24D";
 inline constexpr std::string_view k_script = "\uE86F";
 inline constexpr std::string_view k_scene = "\uE413";
 inline constexpr std::string_view k_camera = "\uE04B";
+inline constexpr std::string_view k_light = "\uE0F0";
+inline constexpr std::string_view k_audio = "\uE405";
 inline constexpr std::string_view k_object = "\uE1BD";
 inline constexpr std::string_view k_log = "\uE8EF";
 } // namespace editor_icon
@@ -101,6 +103,14 @@ struct EditorUiState
     Path assetFolder;
     Path selectedAsset;
     Path previewTable;
+    Path editingMaterial;
+    std::array<float, 4> materialBaseColor{};
+    MetallicRoughness materialMetallicRoughness;
+    std::optional<std::string> metallicRoughnessTexture;
+    bool isEditingPbrMaterial = false;
+    Path editingAudioClip;
+    std::uint64_t audioLoopStartFrame = 0;
+    std::uint64_t audioLoopEndFrame = 0;
     std::array<char, 256> assetSearch{};
     std::array<char, 256> referenceSearch{};
     std::string clipboardProject;
@@ -128,12 +138,14 @@ struct EditorUiState
         std::string cameraObjectId;
     } scenePick;
     bool wasGameViewPlaying = false;
-    bool isGameInputCaptured = false;
+    std::optional<math::float2> gameViewPointer;
+    std::optional<std::array<float, 4>> gameViewClientRect;
     bool shouldResetLayout = false;
     bool isLogVisible = true;
     bool shouldFocusLog = false;
     bool isPreferencesVisible = false;
     bool shouldFocusPreferences = false;
+    bool isSceneLightingVisible = false;
     bool hasScriptRemovalPopup = false;
     /// @brief Scene の切り替えや再読込で破棄する Hierarchy の一時入力
     struct HierarchyInput
@@ -169,6 +181,14 @@ struct EditorUiState
     bool hasInvalidRotationInput = false;
     bool isBuildPanelVisible = false;
     bool shouldFocusBuildPanel = false;
+    /// @brief 保存済みの設定と独立した、ビルドパネルでの入力
+    struct AppSettingsInput
+    {
+        std::array<char, k_maxGameAppWindowTitleBytes + 1> windowTitle{};
+        std::array<char, k_maxGameAppExecutableNameBytes + 1> executableName{};
+        int gpuTextureBudgetMiB = static_cast<int>(k_defaultGameAppGpuTextureMiB);
+        bool isInitialized = false;
+    } appSettingsInput;
     bool wasPlaying = false;
     std::array<char, 65> scriptName{};
     bool isScriptCreationRequested = false;
@@ -266,13 +286,18 @@ void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a
                             EditorActionKind a_kind = EditorActionKind::CommitTransformEdit);
 /// @brief Inspector の項目名を左列に収め、同じ行の右列へ次の Widget を配置する
 void draw_inspector_field_label(std::string_view a_label);
+/// @brief 数値入力を Enter で確定し、途中の文字列で Scene を更新しない
+[[nodiscard]] bool edit_inspector_scalar(const char *a_label, const char *a_id, float &a_value);
+/// @brief 変更を確定した三成分だけを所有値として呼出側へ戻す
+[[nodiscard]] bool edit_inspector_vector(const char *a_label, const char *a_id, math::float3 &a_value);
 enum class EditorValueOperation { None, Reset, Copy, Paste };
 /// @brief Component メニューから一度だけ値操作を返す
 EditorValueOperation draw_inspector_value_menu(const EditorUiContext &a_context, bool a_canEdit, bool a_canPaste);
 /// @brief 名前検索と型検証済み Drop を共有し、選択が変わったときだけ永続 ID を更新する
 [[nodiscard]] bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
                                              ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
-                                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit);
+                                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit,
+                                             std::optional<TextureColorSpace> a_textureColorSpace = std::nullopt);
 /// @brief File / Edit と Keyboard Shortcut の要求を構築する
 void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                      const EditorUiContext &a_context, bool a_isInputEnabled);
@@ -300,7 +325,9 @@ void draw_script_type_choices(const SceneObjectDescriptor &a_object, const Edito
 /// @brief ImGuizmo が所有する編集を確定または取り消し、Mouse Release まで新しい操作を抑止する
 void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind);
 /// @brief Game Camera の画像を表示し、画像の可視性と Play 入力の取得状態を返す
-[[nodiscard]] bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, bool &a_inputCaptured);
+[[nodiscard]] bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay,
+                                  std::optional<math::float2> &a_pointer,
+                                  std::optional<std::array<float, 4>> &a_clientRect);
 /// @brief 保存状態と回復可能な操作エラーを表示する
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state);
 /// @brief Host から借用した通知・エラーを全文表示する
@@ -309,6 +336,9 @@ void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state);
 void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 独立した Window で Folder とその直下の Asset を表示する
 void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
+
+/// @brief Asset Browser と Object Inspector から同じ Material の編集用入力を開く
+void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material);
 /// @brief Host の削除予定を表示し、確定または取消を一度返す
 void draw_script_removal(const EditorUiContext &a_context, EditorUiState &a_state,
                          std::vector<EditorAction> &a_actions);

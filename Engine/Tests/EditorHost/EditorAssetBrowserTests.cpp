@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 
+#include <Assets/AssetCatalog.h>
 #include <Assets/DataTable.h>
 #include <Editor/EditorApplication.h>
 #include <EditorIde/ScriptSource.h>
@@ -72,6 +73,11 @@ int main()
     CHECK(write(files, root, "Game.cueproj", projectText));
     CHECK(write(files, root, "Content/Scenes/Main.cuescene", sceneText));
     CHECK(write(files, root, "Content/Scenes/Nested/Other.cuescene", sceneText));
+    CHECK(write(files, root, "Content/Models/Prop.GLB", "Model source"));
+    CHECK(write(files, root, "Content/Models/Legacy.OBJ", "Model source"));
+    CHECK(write(files, root, "Content/Models/Room.FBX", "Scene model source"));
+    CHECK(write(files, root, "Content/Models/Room.DDS", "Texture source"));
+    CHECK(write(files, root, "Content/Models/External.gltf", "{}"));
     CHECK(write(files, root, "Source/CMakeLists.txt", "cue_add_game_scripts(CueGame_AssetTest)\n"));
     CHECK(write(files, root, "Source/ScriptSources.cueide", catalogText));
     CHECK(write(files, root, "Source/Move.cpp", "#include \"Move.h\"\n"));
@@ -83,6 +89,20 @@ int main()
     CHECK(project.has_value() && project.try_value()->startup_scene_file());
     const auto &game = *project.try_value();
     const auto &sceneFile = *game.startup_scene_file();
+    // PCM 16-bit mono の 2 Sample Frame。実物を使い、Import がファイル種別を確認する経路も通す
+    constexpr char wav[]{
+        'R', 'I', 'F', 'F', 40, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+        0x40, 0x1f, 0, 0, static_cast<char>(0x80), 0x3e, 0, 0,
+        2, 0, 16, 0, 'd', 'a', 't', 'a', 4, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(write(files, root, "Content/Audio/Pickup.wav", std::string_view(wav, sizeof(wav))));
+    auto audioPath = root.join("Content/Audio/Pickup.wav");
+    CHECK(audioPath.has_value());
+    auto importedAudio = import_audio(files, game.content_directory(), *audioPath.try_value(),
+                                      "40000000-0000-4000-8000-000000000001");
+    CHECK(importedAudio.has_value() && importedAudio.try_value()->definition.filename() == "Pickup.cuesound");
+    auto loopedAudio = set_audio_loop(files, *importedAudio.try_value(), 1, 2);
+    CHECK(loopedAudio.has_value());
     // CSV の再取込を拒否した場合も、直前の正常な Snapshot と Asset ID を維持する
     const auto namesCsv = root.join("Content/Data/ItemNames.csv");
     const auto itemsCsv = root.join("Content/Data/Items.csv");
@@ -111,6 +131,39 @@ int main()
     CHECK(payload != cooked.try_value()->end());
     auto decoded = decode_data_table(payload->payload);
     CHECK(decoded.has_value() && decoded.try_value()->find("iron_sword")->attack == 15);
+    const auto enemiesCsv = root.join("Content/Data/Enemies.csv");
+    CHECK(enemiesCsv.has_value());
+    CHECK(write(files, root, "Content/Data/ItemNames.csv",
+                "key,ja,en\nitems.sword,鉄の剣,Iron Sword\nenemies.slime,スライム,Slime\n"));
+    auto bilingual = import_data_table(files, game.content_directory(), *namesCsv.try_value(), {});
+    CHECK(bilingual.has_value() && bilingual.try_value()->assetId == names.try_value()->assetId &&
+          bilingual.try_value()->snapshot.hasEnglish &&
+          bilingual.try_value()->snapshot.find("enemies.slime")->en == "Slime");
+    CHECK(write(files, root, "Content/Data/Enemies.csv",
+                "id,name_key,hp,attack,attack_interval_ms\nslime,enemies.slime,15,2,1000\n"));
+    auto enemies = import_data_table(files, game.content_directory(), *enemiesCsv.try_value(),
+                                     "20000000-0000-4000-8000-000000000003");
+    CHECK(enemies.has_value() && enemies.try_value()->snapshot.kind == DataTableKind::Enemies &&
+          enemies.try_value()->snapshot.find("slime")->hp == 15 &&
+          enemies.try_value()->namesAssetId == bilingual.try_value()->assetId);
+    CHECK(write(files, root, "Content/Data/Enemies.csv",
+                "attack_interval_ms,attack,name_key,id,hp\n1200,3,enemies.slime,slime,24\n"));
+    auto cookedExtended = cook_data_tables(files, game.content_directory());
+    CHECK(cookedExtended.has_value() && cookedExtended.try_value()->size() == 3);
+    const auto enemyPayload = std::ranges::find(*cookedExtended.try_value(), enemies.try_value()->assetId,
+                                               &CookedDataTable::assetId);
+    CHECK(enemyPayload != cookedExtended.try_value()->end());
+    auto decodedEnemy = decode_data_table(enemyPayload->payload);
+    CHECK(decodedEnemy.has_value());
+    const auto *slime = decodedEnemy.try_value()->find("slime");
+    CHECK(slime && slime->hp == 24 && slime->attack == 3 && slime->attackIntervalMs == 1200);
+    CHECK(write(files, root, "Content/Data/Enemies.csv",
+                "id,name_key,hp,attack,attack_interval_ms\nslime,enemies.slime,24,3,0\n"));
+    auto invalidEnemy = import_data_table(files, game.content_directory(), *enemiesCsv.try_value(), {});
+    CHECK(!invalidEnemy.has_value() &&
+          invalidEnemy.try_error()->operation.find(":2: attack_interval_ms:") != std::string::npos);
+    auto existingEnemy = read_data_table_asset(files, enemies.try_value()->definition);
+    CHECK(existingEnemy.has_value() && existingEnemy.try_value()->snapshot.find("slime")->hp == 15);
 
     auto loaded = Scene::load(files, sceneFile);
     CHECK(loaded.has_value());
@@ -120,6 +173,34 @@ int main()
 
     auto assets = scan_editor_assets(files, game);
     CHECK(assets.has_value() && assets.try_value()->size() == 2);
+    const auto &content = assets.try_value()->front();
+    const auto models = std::ranges::find(content.folders, "Models", &EditorAssetFolder::name);
+    CHECK(models != content.folders.end() && models->assets.size() == 5);
+    const auto glb = std::ranges::find(models->assets, "Prop.GLB", &EditorAsset::name);
+    const auto obj = std::ranges::find(models->assets, "Legacy.OBJ", &EditorAsset::name);
+    const auto gltf = std::ranges::find(models->assets, "External.gltf", &EditorAsset::name);
+    const auto fbx = std::ranges::find(models->assets, "Room.FBX", &EditorAsset::name);
+    const auto dds = std::ranges::find(models->assets, "Room.DDS", &EditorAsset::name);
+    CHECK(glb != models->assets.end() && glb->kind == EditorAssetKind::ModelSource);
+    CHECK(obj != models->assets.end() && obj->kind == EditorAssetKind::ModelSource);
+    CHECK(fbx != models->assets.end() && fbx->kind == EditorAssetKind::FbxModelSource);
+    CHECK(dds != models->assets.end() && dds->kind == EditorAssetKind::Texture);
+    CHECK(gltf != models->assets.end() && gltf->kind == EditorAssetKind::File);
+    const auto audioFolder = std::ranges::find(content.folders, "Audio", &EditorAssetFolder::name);
+    CHECK(audioFolder != content.folders.end() && audioFolder->assets.size() == 2);
+    const auto rawAudio = std::ranges::find(audioFolder->assets, "Pickup.wav", &EditorAsset::name);
+    const auto audioClip = std::ranges::find(audioFolder->assets, "Pickup.cuesound", &EditorAsset::name);
+    CHECK(rawAudio != audioFolder->assets.end() && rawAudio->kind == EditorAssetKind::AudioSource);
+    CHECK(audioClip != audioFolder->assets.end() && audioClip->kind == EditorAssetKind::AudioClip);
+    auto audioCatalog = AssetCatalog::load(files, game.content_directory());
+    CHECK(audioCatalog.has_value() && audioCatalog.try_value()->audio_clips().size() == 1);
+    CHECK(audioCatalog.try_value()->audio_clips().front().loopStartFrame == 1 &&
+          audioCatalog.try_value()->audio_clips().front().loopEndFrame == 2);
+    const auto references = collect_script_reference_choices(files, content, *audioCatalog.try_value());
+    const auto audioReference = std::ranges::find(references, importedAudio.try_value()->assetId,
+                                                 &EditorScriptReferenceChoice::id);
+    CHECK(audioReference != references.end() && audioReference->assetKind == ScriptAssetKind::Audio &&
+          audioReference->path.utf8() == audioClip->path.utf8());
     const auto &source = assets.try_value()->back();
     CHECK(source.assets.size() == 1 && source.assets.front().kind == EditorAssetKind::Script &&
           !source.assets.front().isMissing);

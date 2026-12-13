@@ -12,8 +12,10 @@ Result<AssetId> AssetId::parse(std::string_view a_text, AssetKind a_kind)
     using R = Result<AssetId>;
     if (a_kind != AssetKind::Texture && a_kind != AssetKind::Material && a_kind != AssetKind::Model &&
         a_kind != AssetKind::Scene && a_kind != AssetKind::Shader && a_kind != AssetKind::Prefab &&
-        a_kind != AssetKind::Table)
+        a_kind != AssetKind::Table && a_kind != AssetKind::Audio)
+    {
         return R::failure({ErrorCategory::InvalidArgument, "AssetId.kind"});
+    }
     if (a_text == k_cubeMeshId)
     {
         if (a_kind != AssetKind::Model)

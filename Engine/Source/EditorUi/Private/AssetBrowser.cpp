@@ -162,25 +162,65 @@ bool draw_asset_item(EditorUiState &a_state, const Path &a_path, std::string_vie
     return shouldOpen;
 }
 
+/// @brief Catalog の値を編集中の入力欄へ複写し、更新を Apply まで保留する
+void begin_audio_loop_edit(const EditorUiContext &a_context, EditorUiState &a_state, const Path &a_definition)
+{
+    const auto clip = std::ranges::find_if(a_context.audioClips, [&](const AudioAsset &a_clip)
+    {
+        return a_clip.definition.utf8() == a_definition.utf8();
+    });
+    if (clip != a_context.audioClips.end())
+    {
+        a_state.editingAudioClip = clip->definition;
+        a_state.audioLoopStartFrame = clip->loopStartFrame;
+        a_state.audioLoopEndFrame = clip->loopEndFrame;
+    }
+}
+
 /// @brief Scene と Script の権限を両モードで共有し、対応する既存 Action を返す
 void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                 const EditorAsset &a_asset)
 {
-    const bool isModel = a_asset.kind == EditorAssetKind::Model || a_asset.kind == EditorAssetKind::ModelSource;
+    const bool isModelSource = a_asset.kind == EditorAssetKind::ModelSource ||
+                               a_asset.kind == EditorAssetKind::FbxModelSource;
+    const bool isObject = a_asset.kind == EditorAssetKind::Model || isModelSource ||
+                          a_asset.kind == EditorAssetKind::Prefab;
+    const bool isAudio = a_asset.kind == EditorAssetKind::AudioSource || a_asset.kind == EditorAssetKind::AudioClip;
     const auto icon = a_asset.kind == EditorAssetKind::Scene    ? editor_icon::k_scene
                       : a_asset.kind == EditorAssetKind::Script ? editor_icon::k_script
-                      : isModel                                 ? editor_icon::k_object
+                      : isObject                                ? editor_icon::k_object
+                      : isAudio                                 ? editor_icon::k_audio
                                                                 : editor_icon::k_file;
+    const auto findMaterial = [&]
+    {
+        return std::ranges::find(a_context.materialAssets, a_asset.path.utf8(),
+                                 [](const MaterialAsset &a_entry) -> std::string_view { return a_entry.source.utf8(); });
+    };
     const char *status = a_asset.isMissing ? a_context.text("Source missing", "ソースファイル欠落") : nullptr;
     if (draw_asset_item(a_state, a_asset.path, a_asset.name, icon, status))
     {
-        if (a_asset.kind == EditorAssetKind::Scene && a_context.canManageAssets)
+        if ((a_asset.kind == EditorAssetKind::Scene || a_asset.kind == EditorAssetKind::Prefab) &&
+            a_context.canManageAssets)
+        {
             request_asset(a_state, a_actions, EditorActionKind::OpenAssetScene, a_asset);
+        }
         if (a_asset.kind == EditorAssetKind::Script && a_context.script.canEditSource && !a_asset.isMissing)
             request_asset(a_state, a_actions, EditorActionKind::OpenScriptSource, a_asset);
         if (a_asset.kind == EditorAssetKind::DataTable)
         {
             a_state.previewTable = a_asset.path;
+        }
+        if (a_asset.kind == EditorAssetKind::AudioClip)
+        {
+            begin_audio_loop_edit(a_context, a_state, a_asset.path);
+        }
+        if (a_asset.kind == EditorAssetKind::Material)
+        {
+            const auto material = findMaterial();
+            if (material != a_context.materialAssets.end())
+            {
+                begin_material_edit(a_context, a_state, *material);
+            }
         }
     }
     if (!a_asset.isMissing && a_asset.kind != EditorAssetKind::Script && ImGui::BeginDragDropSource())
@@ -216,9 +256,47 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
         }
         else if (a_asset.kind == EditorAssetKind::Texture)
         {
-            if (ImGui::MenuItem(a_context.text("Import Texture", "テクスチャをインポート###Import Texture"),
+            const auto texture = std::ranges::find(a_context.textures, a_asset.path.utf8(),
+                                                   [](const TextureAsset &a_value) { return a_value.source.utf8(); });
+            const auto set_color_space = [&](const char *a_label, TextureColorSpace a_space)
+            {
+                const bool isCurrent = texture != a_context.textures.end() && texture->colorSpace == a_space;
+                if (ImGui::MenuItem(a_label, nullptr, isCurrent, a_context.canManageAssets))
+                {
+                    request_asset(a_state, a_actions, EditorActionKind::ImportTexture, a_asset);
+                    a_actions.back().textureColorSpace = a_space;
+                }
+            };
+            set_color_space(a_context.text("sRGB (Color)", "sRGB（色用）###TextureSrgb"), TextureColorSpace::Srgb);
+            set_color_space(a_context.text("Linear (Data)", "Linear（データ用）###TextureLinear"), TextureColorSpace::Linear);
+            ImGui::Separator();
+        }
+        else if (a_asset.kind == EditorAssetKind::Material)
+        {
+            const auto material = findMaterial();
+            if (ImGui::MenuItem(a_context.text("Open Material Inspector###EditMaterial",
+                                              "マテリアルインスペクターを開く###EditMaterial"),
+                                nullptr, false, material != a_context.materialAssets.end()))
+            {
+                begin_material_edit(a_context, a_state, *material);
+            }
+            ImGui::Separator();
+        }
+        else if (a_asset.kind == EditorAssetKind::AudioSource)
+        {
+            if (ImGui::MenuItem(a_context.text("Import Audio Clip", "音声クリップをインポート"),
                                 nullptr, false, a_context.canManageAssets))
-                request_asset(a_state, a_actions, EditorActionKind::ImportTexture, a_asset);
+            {
+                request_asset(a_state, a_actions, EditorActionKind::ImportAudio, a_asset);
+            }
+            ImGui::Separator();
+        }
+        else if (a_asset.kind == EditorAssetKind::AudioClip)
+        {
+            if (ImGui::MenuItem(a_context.text("Edit Loop...", "ループ範囲を編集...")))
+            {
+                begin_audio_loop_edit(a_context, a_state, a_asset.path);
+            }
             ImGui::Separator();
         }
         else if (a_asset.kind == EditorAssetKind::TableSource || a_asset.kind == EditorAssetKind::DataTable)
@@ -246,8 +324,8 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             {
                 requestImport({});
             }
-            if ((!isRegistered || table->snapshot.kind == DataTableKind::Items) &&
-                ImGui::BeginMenu(a_context.text("Choose Japanese Name Table", "日本語名テーブルを指定"),
+            if ((!isRegistered || table->snapshot.kind != DataTableKind::ItemNames) &&
+                ImGui::BeginMenu(a_context.text("Choose Name Table", "表示名テーブルを指定"),
                                  a_context.canManageAssets))
             {
                 struct MenuScope final
@@ -274,11 +352,57 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             }
             ImGui::Separator();
         }
-        else if (a_asset.kind == EditorAssetKind::ModelSource)
+        else if (a_asset.kind == EditorAssetKind::Prefab)
         {
-            if (ImGui::MenuItem(a_context.text("Import Model", "モデルをインポート###Import Model"),
-                                nullptr, false, a_context.canManageAssets))
-                request_asset(a_state, a_actions, EditorActionKind::ImportModel, a_asset);
+            if (ImGui::MenuItem(a_context.text("Edit Prefab", "Prefab を編集###EditPrefab"), nullptr, false,
+                                a_context.canManageAssets))
+            {
+                request_asset(a_state, a_actions, EditorActionKind::OpenAssetScene, a_asset);
+            }
+            if (ImGui::MenuItem(a_context.text("Add to Scene", "シーンに追加###AddPrefab"), nullptr, false,
+                                a_context.canManageAssets && !a_context.isEditingPrefab))
+            {
+                request_asset(a_state, a_actions, EditorActionKind::AddAssetPrefab, a_asset);
+            }
+            ImGui::Separator();
+        }
+        else if (isModelSource)
+        {
+            if (a_asset.kind == EditorAssetKind::ModelSource)
+            {
+                if (ImGui::MenuItem(a_context.text("Import / Reimport Model",
+                                                   "モデルを取り込み・再取り込み###Import Model"),
+                                    nullptr, false, a_context.canManageAssets))
+                {
+                    request_asset(a_state, a_actions, EditorActionKind::ImportModel, a_asset);
+                }
+                if (ImGui::MenuItem(
+                        a_context.text("Reimport Model and Materials from Source###ReimportModelWithMaterial",
+                                       "モデルとマテリアルを元ファイルから再取り込み###ReimportModelWithMaterial"),
+                        nullptr, false, a_context.canManageAssets))
+                {
+                    request_asset(a_state, a_actions, EditorActionKind::ReimportModelWithMaterial, a_asset);
+                }
+            }
+            const bool isFbx = a_asset.kind == EditorAssetKind::FbxModelSource;
+            const auto *importLabel = isFbx
+                ? a_context.text("Import FBX as Static Scene###ImportModelScene",
+                                 "FBXを静的シーンとしてインポート###ImportModelScene")
+                : a_context.text("Import as Scene###ImportModelScene", "シーンとしてインポート###ImportModelScene");
+            if (ImGui::MenuItem(importLabel,
+                                nullptr, false, a_context.canManageAssets && !a_context.isEditingPrefab))
+            {
+                request_asset(a_state, a_actions,
+                              isFbx ? EditorActionKind::ImportStaticFbxScene : EditorActionKind::ImportModelScene,
+                              a_asset);
+            }
+            if (isFbx && ImGui::MenuItem(
+                    a_context.text("Import FBX with Editable Nodes###ImportFbxNodeHierarchy",
+                                   "FBXをノードごとに編集できる形でインポート###ImportFbxNodeHierarchy"),
+                    nullptr, false, a_context.canManageAssets && !a_context.isEditingPrefab))
+            {
+                request_asset(a_state, a_actions, EditorActionKind::ImportFbxNodeHierarchy, a_asset);
+            }
             ImGui::Separator();
         }
         else if (a_asset.kind == EditorAssetKind::Model)
@@ -317,11 +441,23 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             type = a_context.text("Material", "マテリアル");
             break;
         case EditorAssetKind::ModelSource:
-            type = a_context.text("OBJ Source", "OBJ ソース");
+        case EditorAssetKind::FbxModelSource:
+            type = a_context.text("Model Source", "モデルソース");
             break;
         case EditorAssetKind::Model:
             type = a_context.text("Model", "モデル");
             break;
+        case EditorAssetKind::Prefab:
+            type = "Prefab";
+            break;
+        case EditorAssetKind::AudioSource:
+            type = a_context.text("Audio Source File", "音声ファイル");
+            break;
+        case EditorAssetKind::AudioClip:
+            type = a_context.text("Audio Clip", "音声クリップ");
+            break;
+        case EditorAssetKind::TableSource:
+        case EditorAssetKind::DataTable:
         case EditorAssetKind::File:
             break;
         }
@@ -439,8 +575,11 @@ void draw_table_preview(const EditorUiContext &a_context, EditorUiState &a_state
     }
     const auto &rows = table->snapshot.rows;
     const bool isItems = table->snapshot.kind == DataTableKind::Items;
+    const bool isEnemies = table->snapshot.kind == DataTableKind::Enemies;
+    const bool hasEnglish = table->snapshot.hasEnglish;
+    const int columnCount = isEnemies ? 5 : isItems ? 4 : hasEnglish ? 3 : 2;
     ImGui::TextUnformatted(table->source.filename().c_str());
-    if (!ImGui::BeginTable("##DataTableRows", isItems ? 4 : 2,
+    if (!ImGui::BeginTable("##DataTableRows", columnCount,
                            ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY))
     {
         return;
@@ -450,12 +589,22 @@ void draw_table_preview(const EditorUiContext &a_context, EditorUiState &a_state
         /// @brief 途中の例外でも Table の状態を復元する
         ~TableScope() { ImGui::EndTable(); }
     } scope;
-    ImGui::TableSetupColumn(isItems ? "id" : "key");
-    ImGui::TableSetupColumn(isItems ? "name_key" : "ja");
+    ImGui::TableSetupColumn(isItems || isEnemies ? "id" : "key");
+    ImGui::TableSetupColumn(isItems || isEnemies ? "name_key" : "ja");
     if (isItems)
     {
         ImGui::TableSetupColumn("attack");
         ImGui::TableSetupColumn("price");
+    }
+    else if (isEnemies)
+    {
+        ImGui::TableSetupColumn("hp");
+        ImGui::TableSetupColumn("attack");
+        ImGui::TableSetupColumn("attack_interval_ms");
+    }
+    else if (hasEnglish)
+    {
+        ImGui::TableSetupColumn("en");
     }
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
@@ -478,17 +627,183 @@ void draw_table_preview(const EditorUiContext &a_context, EditorUiState &a_state
                 ImGui::TableSetColumnIndex(3);
                 ImGui::Text("%d", row.price);
             }
+            else if (isEnemies)
+            {
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("%d", row.hp);
+                ImGui::TableSetColumnIndex(3);
+                ImGui::Text("%d", row.attack);
+                ImGui::TableSetColumnIndex(4);
+                ImGui::Text("%d", row.attackIntervalMs);
+            }
+            else if (hasEnglish)
+            {
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextUnformatted(row.en.c_str());
+            }
         }
+    }
+}
+/// @brief ループの端を Sample Frame 単位で編集し、定義更新を Host へ要求する
+void draw_audio_loop_editor(const EditorUiContext &a_context, EditorUiState &a_state,
+                            std::vector<EditorAction> &a_actions)
+{
+    if (a_state.editingAudioClip.is_empty())
+    {
+        return;
+    }
+    const auto clip = std::ranges::find_if(a_context.audioClips, [&](const AudioAsset &a_clip)
+    {
+        return a_clip.definition.utf8() == a_state.editingAudioClip.utf8();
+    });
+    if (clip == a_context.audioClips.end())
+    {
+        a_state.editingAudioClip = {};
+        return;
+    }
+    bool isOpen = true;
+    PanelScope panel(a_context.text("Audio Loop###AudioLoopEditor", "音声ループ###AudioLoopEditor"),
+                     ImGuiWindowFlags_AlwaysAutoResize, &isOpen);
+    if (!isOpen)
+    {
+        a_state.editingAudioClip = {};
+    }
+    if (!panel.is_visible() || !isOpen)
+    {
+        return;
+    }
+    ImGui::TextUnformatted(clip->source.filename().c_str());
+    const EditorDisabledScope editingDisabled(!a_context.canManageAssets);
+    ImGui::InputScalar(a_context.text("Start Frame###AudioStart", "開始フレーム###AudioStart"),
+                       ImGuiDataType_U64, &a_state.audioLoopStartFrame);
+    ImGui::InputScalar(a_context.text("End Frame (0 = clip end)###AudioEnd", "終了フレーム（0 = 末尾）###AudioEnd"),
+                       ImGuiDataType_U64, &a_state.audioLoopEndFrame);
+    const bool hasChanged = a_state.audioLoopStartFrame != clip->loopStartFrame ||
+                            a_state.audioLoopEndFrame != clip->loopEndFrame;
+    const bool hasValidRange = a_state.audioLoopEndFrame == 0 ||
+                               a_state.audioLoopStartFrame < a_state.audioLoopEndFrame;
+    const EditorDisabledScope applyDisabled(!hasChanged || !hasValidRange);
+    if (ImGui::Button(a_context.text("Apply", "適用")))
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetAudioLoop);
+        auto &action = a_actions.back();
+        action.assetPath = clip->definition;
+        action.loopStartFrame = a_state.audioLoopStartFrame;
+        action.loopEndFrame = a_state.audioLoopEndFrame;
+    }
+}
+/// @brief 従来の Material 編集ウィンドウの配置を維持する
+const char *material_inspector_title(const EditorUiContext &a_context)
+{
+    return a_context.text("Material Inspector###AssetMaterialColor",
+                          "マテリアルインスペクター###AssetMaterialColor");
+}
+
+/// @brief Material の入力を保持し、Base Color と質感を一度の Apply で Host へ渡す
+void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_state,
+                          std::vector<EditorAction> &a_actions)
+{
+    if (a_state.editingMaterial.is_empty())
+    {
+        return;
+    }
+    const auto material = std::ranges::find(a_context.materialAssets, a_state.editingMaterial.utf8(),
+        [](const MaterialAsset &a_value) { return a_value.source.utf8(); });
+    if (material == a_context.materialAssets.end())
+    {
+        a_state.editingMaterial = {};
+        return;
+    }
+    bool isOpen = true;
+    PanelScope panel(material_inspector_title(a_context), ImGuiWindowFlags_AlwaysAutoResize, &isOpen);
+    if (!isOpen)
+    {
+        a_state.editingMaterial = {};
+    }
+    if (!panel.is_visible() || !isOpen)
+    {
+        return;
+    }
+    ImGui::TextUnformatted(material->source.filename().c_str());
+    const EditorDisabledScope disabled(!a_context.canManageAssets);
+    ImGui::ColorEdit4(a_context.text("Base Color###BaseColor", "ベースカラー###BaseColor"),
+                      a_state.materialBaseColor.data(), ImGuiColorEditFlags_Float);
+    ImGui::Checkbox(a_context.text("Metallic/Roughness (PBR)###UseMetallicRoughness",
+                                  "メタリック／ラフネス（PBR）###UseMetallicRoughness"),
+                    &a_state.isEditingPbrMaterial);
+    std::optional<MetallicRoughness> metallicRoughness;
+    std::optional<std::string> metallicRoughnessTexture;
+    if (a_state.isEditingPbrMaterial)
+    {
+        ImGui::SliderFloat(a_context.text("Metallic###Metallic", "メタリック###Metallic"),
+                           &a_state.materialMetallicRoughness.metallic, 0.0f, 1.0f, "%.3f",
+                           ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat(a_context.text("Roughness###Roughness", "ラフネス###Roughness"),
+                           &a_state.materialMetallicRoughness.roughness, 0.0f, 1.0f, "%.3f",
+                           ImGuiSliderFlags_AlwaysClamp);
+        metallicRoughness = a_state.materialMetallicRoughness;
+
+        ImGui::TextUnformatted(a_context.text("Metallic/Roughness Map", "メタリック／ラフネスマップ"));
+        ScriptPropertyValue map;
+        map.kind = ScriptPropertyKind::Asset;
+        map.text = a_state.metallicRoughnessTexture.value_or(std::string{});
+        if (draw_inspector_reference("##MetallicRoughnessMap", a_context.text("None", "なし"), map,
+                                     ScriptAssetKind::Texture, {}, a_context, a_state, a_context.canManageAssets,
+                                     TextureColorSpace::Linear))
+        {
+            if (map.text.empty())
+            {
+                a_state.metallicRoughnessTexture.reset();
+            }
+            else
+            {
+                a_state.metallicRoughnessTexture = std::move(map.text);
+            }
+        }
+        metallicRoughnessTexture = a_state.metallicRoughnessTexture;
+    }
+    const EditorDisabledScope unchanged(material->baseColor == a_state.materialBaseColor &&
+                                        material->metallicRoughness == metallicRoughness &&
+                                        material->metallicRoughnessTexture == metallicRoughnessTexture);
+    if (ImGui::Button(a_context.text("Apply", "適用")))
+    {
+        finish_transform_input(a_state, a_actions);
+        emit_editor_action(a_actions, EditorActionKind::SetMaterialProperties);
+        auto &action = a_actions.back();
+        action.assetPath = a_state.editingMaterial;
+        action.materialBaseColor = a_state.materialBaseColor;
+        action.materialMetallicRoughness = metallicRoughness;
+        action.metallicRoughnessTexture = std::move(metallicRoughnessTexture);
     }
 }
 } // namespace
 
+void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material)
+{
+    if (a_state.editingMaterial.utf8() == a_material.source.utf8())
+    {
+        ImGui::SetWindowFocus(material_inspector_title(a_context));
+        return;
+    }
+    a_state.editingMaterial = a_material.source;
+    a_state.materialBaseColor = a_material.baseColor;
+    a_state.isEditingPbrMaterial = a_material.metallicRoughness.has_value();
+    a_state.materialMetallicRoughness = a_material.metallicRoughness.value_or(MetallicRoughness{});
+    a_state.metallicRoughnessTexture = a_material.metallicRoughnessTexture;
+}
+
 void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
-    if (!a_context.hasAssetBrowser || !a_state.isAssetBrowserVisible)
+    if (!a_context.hasAssetBrowser)
+    {
+        return;
+    }
+    draw_material_editor(a_context, a_state, a_actions);
+    if (!a_state.isAssetBrowserVisible)
         return;
 
     draw_table_preview(a_context, a_state);
+    draw_audio_loop_editor(a_context, a_state, a_actions);
 
     const auto *viewport = ImGui::GetMainViewport();
     const auto folderWidth = (std::min)(240.0f, a_context.displayWidth * 0.25f);

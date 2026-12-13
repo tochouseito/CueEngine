@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <EngineInstallation/EngineInstallation.h>
 #include <Foundation/Windows/UtfConversion.h>

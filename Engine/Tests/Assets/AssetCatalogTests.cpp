@@ -39,6 +39,7 @@ constexpr std::string_view k_materialId = "d35cc395-7476-480e-9f8b-914fecebf70f"
 constexpr std::string_view k_otherId = "7248a69e-ced0-4d74-9195-ee0ded44ec95";
 constexpr std::string_view k_modelId = "f149fddd-d27b-4fd4-9ebe-48a220f7ff40";
 constexpr std::string_view k_sceneId = "ff8c2333-150b-4837-a102-0c8bb85b7d21";
+constexpr std::string_view k_audioId = "684a12cd-963f-459b-a07d-6c578ed0f682";
 
 /// @brief 長さが足りない完了と、待機中に Stop が入る完了を区別する
 struct ReadState final
@@ -234,6 +235,95 @@ void append(std::vector<std::byte> &a_bytes, std::string_view a_text)
     a_bytes.insert(a_bytes.end(), bytes.begin(), bytes.end());
 }
 
+/// @brief Source と Pack の位置指定読込みが参照元の境界を保ち、取消で音源全体を確保しない
+int test_audio_clips()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    const auto source = fixture.root.join("通知.WAV");
+    const auto path = fixture.root.join("Audio.cuepak");
+    const auto id = cue::AssetId::parse(k_audioId, cue::AssetKind::Audio);
+    CHECK(source.has_value() && path.has_value() && id.has_value());
+
+    std::vector<std::byte> wav;
+    append(wav, "RIFF");
+    append(wav, 40, 4);
+    append(wav, "WAVEfmt ");
+    append(wav, 16, 4);
+    append(wav, 1, 2);
+    append(wav, 1, 2);
+    append(wav, 8000, 4);
+    append(wav, 16000, 4);
+    append(wav, 2, 2);
+    append(wav, 16, 2);
+    append(wav, "data");
+    append(wav, 4, 4);
+    append(wav, 0x44332211, 4);
+    CHECK(files.write_all(*source.try_value(), wav, true).has_value());
+    auto imported = cue::import_audio(files, fixture.root, *source.try_value(), k_audioId, 0, 2);
+    CHECK(imported.has_value());
+    const auto updated = cue::set_audio_loop(files, *imported.try_value(), 1, 0);
+    CHECK(updated.has_value());
+    const auto catalog = cue::AssetCatalog::load(files, fixture.root);
+    CHECK(catalog.has_value() && catalog.try_value()->audio_clips().size() == 1);
+    CHECK(catalog.try_value()->lookup(*id.try_value()).has_value());
+    const auto wrongType = catalog.try_value()->model(k_audioId);
+    CHECK(!wrongType.has_value() && wrongType.try_error()->operation == "AssetCatalog.type_mismatch");
+    const auto loose = catalog.try_value()->read_audio(files, k_audioId);
+    CHECK(loose.has_value() && loose.try_value()->encoding == cue::AudioEncoding::WavPcm &&
+          loose.try_value()->size == wav.size() && loose.try_value()->loopStartFrame == 1 &&
+          loose.try_value()->loopEndFrame == 0);
+    const auto pcm = loose.try_value()->read(44, 4, {});
+    CHECK(pcm.has_value() && std::ranges::equal(*pcm.try_value(), std::span(wav).last(4)));
+    CHECK(!loose.try_value()->read(44, 5, {}).has_value());
+
+    constexpr std::size_t payloadOffset = 16 + 72;
+    constexpr std::size_t audioHeaderSize = 24;
+    constexpr std::size_t mediaSize = 4096;
+    std::vector<std::byte> packed;
+    append(packed, "CUEPACK6");
+    append(packed, 1, 4);
+    append(packed, 0, 4);
+    append(packed, k_audioId);
+    append(packed, 8, 4);
+    append(packed, payloadOffset, 8);
+    append(packed, audioHeaderSize + mediaSize, 8);
+    append(packed, 1, 4);
+    append(packed, 0, 4);
+    append(packed, 0, 4);
+    append(packed, 0, 4);
+    append(packed, 2, 4);
+    append(packed, 0, 4);
+    append(packed, 10, 8);
+    append(packed, 80, 8);
+    append(packed, "OggS");
+    packed.resize(payloadOffset + audioHeaderSize + mediaSize);
+    const auto allocator = cue::MemoryAllocator::create({.byteLimit = 256});
+    CHECK(allocator.has_value());
+    ReadState state{.content = packed};
+    AsyncPackFiles async(files, state);
+    const auto opened = cue::AssetPack::open_index_async(async, *path.try_value(), **allocator.try_value());
+    CHECK(opened.has_value());
+    const auto clip = opened.try_value()->read_audio(*id.try_value());
+    CHECK(clip.has_value() && clip.try_value()->encoding == cue::AudioEncoding::OggVorbis &&
+          clip.try_value()->size == mediaSize && clip.try_value()->loopStartFrame == 10 &&
+          clip.try_value()->loopEndFrame == 80);
+    CHECK(state.offset == payloadOffset && state.length == audioHeaderSize);
+    const auto header = clip.try_value()->read(0, 4, {});
+    CHECK(header.has_value() && std::ranges::equal(*header.try_value(), std::as_bytes(std::span("OggS", 4))));
+    CHECK(state.offset == payloadOffset + audioHeaderSize && state.length == 4);
+    CHECK(!clip.try_value()->read(mediaSize - 1, 2, {}).has_value());
+    CHECK(state.length == 4);
+
+    std::stop_source stop;
+    state.stop = &stop;
+    const auto cancelled = clip.try_value()->read(100, 24, stop.get_token());
+    CHECK(!cancelled.has_value() && state.hasCancelled && state.allocatedDuringCancel == 24);
+    CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
+    return 0;
+}
+
 /// @brief Scene の予算、I/O 取消中の所有、完了後のコピーなし移譲を確認する
 int test_scene_buffers()
 {
@@ -409,7 +499,14 @@ int test_texture_buffers()
 int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std::byte> a_encodedModel,
                       bool a_hasScene)
 {
-    const auto materialText = material(k_textureId);
+    constexpr cue::MetallicRoughness surface{0.125f, 0.75f};
+    const auto expectedSurface = a_hasScene ? std::optional{surface} : std::nullopt;
+    auto materialText = material(k_textureId);
+    if (expectedSurface)
+    {
+        materialText.replace(0, std::string_view("version=1\n").size(), "version=2\n");
+        materialText += "metallic=0.125\nroughness=0.75\n";
+    }
     const auto sceneText = "formatVersion=3\nsceneId=" + std::string(k_sceneId) + "\nname=Packed Scene\n";
     const std::array<std::byte, 152> texturePayload{}; // この試験では Texture 本文を遅延読込する
     const std::uint32_t entryCount = a_hasScene ? 4 : 3;
@@ -422,19 +519,21 @@ int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std
     append(bytes, dependencyCount, 4);
     // 全 Payload を検証せずに索引だけ読めることを確認するため、型ごとに異なる長さを使う
     const auto addEntry = [&](std::string_view a_id, std::uint32_t a_kind, std::uint64_t a_offset,
-                              std::size_t a_size, std::uint32_t a_start, std::uint32_t a_count)
+                              std::size_t a_size, std::uint32_t a_start, std::uint32_t a_count,
+                              std::uint32_t a_version = 1)
     {
         append(bytes, a_id);
         append(bytes, a_kind, 4);
         append(bytes, a_offset, 8);
         append(bytes, a_size, 8);
-        append(bytes, 1, 4);
+        append(bytes, a_version, 4);
         append(bytes, a_start, 4);
         append(bytes, a_count, 4);
         append(bytes, 0, 4);
     };
     addEntry(k_textureId, 1, firstPayload, texturePayload.size(), 0, 0);
-    addEntry(k_materialId, 2, firstPayload + texturePayload.size(), materialText.size(), 0, 1);
+    addEntry(k_materialId, 2, firstPayload + texturePayload.size(), materialText.size(), 0, 1,
+             expectedSurface ? 2 : 1);
     addEntry(k_modelId, 3, firstPayload + texturePayload.size() + materialText.size(), a_encodedModel.size(), 1, 1);
     if (a_hasScene)
         addEntry(k_sceneId, 4, firstPayload + texturePayload.size() + materialText.size() + a_encodedModel.size(),
@@ -476,7 +575,8 @@ int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std
     CHECK(model.has_value() && (*model.try_value())->formatVersion == 1 && (*model.try_value())->dependencies.size() == 1);
     auto resolvedMaterial = pack.try_value()->lookup((*model.try_value())->dependencies.front());
     CHECK(resolvedMaterial.has_value() && (*resolvedMaterial.try_value())->id.text() == k_materialId &&
-          (*resolvedMaterial.try_value())->dependencies.size() == 1);
+          (*resolvedMaterial.try_value())->dependencies.size() == 1 &&
+          (*resolvedMaterial.try_value())->formatVersion == (expectedSurface ? 2u : 1u));
     auto resolvedTexture = pack.try_value()->lookup((*resolvedMaterial.try_value())->dependencies.front());
     CHECK(resolvedTexture.has_value() && (*resolvedTexture.try_value())->id.text() == k_textureId &&
           (*resolvedTexture.try_value())->offset == firstPayload && (*resolvedTexture.try_value())->size == 152);
@@ -509,7 +609,8 @@ int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std
     if (a_hasScene)
         CHECK(std::ranges::equal(*asyncScene.try_value(), std::as_bytes(std::span(sceneText))));
     const auto asyncTexture = async.try_value()->read_texture(k_textureId);
-    CHECK(!asyncTexture.has_value() && asyncTexture.try_error()->operation == "TextureDds.header");
+    CHECK(!asyncTexture.has_value() &&
+          asyncTexture.try_error()->operation == "TextureDds.header:" + std::string(k_textureId));
     CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
 
     // 起動 Worker の停止後も Pack を維持し、後続の要求だけで取消と再読込を制御できる
@@ -528,7 +629,8 @@ int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std
     auto lazy = cue::AssetPack::open_index_async(files, *path.try_value(), **allocator.try_value());
     CHECK(lazy.has_value() && lazy.try_value()->materials().empty() && lazy.try_value()->models().empty());
     const auto lazyMaterial = lazy.try_value()->read_material(k_materialId, {});
-    CHECK(lazyMaterial.has_value() && lazyMaterial.try_value()->baseColorTexture == k_textureId);
+    CHECK(lazyMaterial.has_value() && lazyMaterial.try_value()->baseColorTexture == k_textureId &&
+          lazyMaterial.try_value()->metallicRoughness == expectedSurface);
     auto invalidPayload = bytes;
     invalidPayload[firstPayload + texturePayload.size()] = std::byte{0};
     const auto brokenPath = a_fixture.root.join("InvalidPayload.cuepak");
@@ -553,6 +655,8 @@ int test_indexed_pack(cue::tests::TemporaryFiles &a_fixture, std::span<const std
         return !result.has_value() && result.try_error()->operation.starts_with(a_error);
     };
     CHECK(reject("UnknownVersion.cuepak", 16 + 56, std::byte{2}, "AssetPack.format_version:"));
+    CHECK(reject("WrongMaterialVersion.cuepak", 16 + 72 + 56,
+                 expectedSurface ? std::byte{1} : std::byte{2}, "AssetPack.material_version"));
     CHECK(reject("BadRange.cuepak", 16 + 40, std::byte{0}, "AssetPack.entry"));
     CHECK(reject("BadDependencyIndex.cuepak", entriesSize, static_cast<std::byte>(entryCount),
                  "AssetPack.dependency_index"));
@@ -714,7 +818,7 @@ int test_model_asset()
     const auto materialText = "version=1\nassetId=" + std::string(k_materialId) +
                               "\ntype=Material\nbaseColor=1,1,1,1\n";
     auto missing = cue::AssetCatalog::load(files, fixture.root);
-    CHECK(!missing.has_value() && missing.try_error()->operation == "AssetCatalog.missing_material");
+    CHECK(!missing.has_value() && missing.try_error()->operation.starts_with("AssetCatalog.missing_material:"));
     CHECK(write(files, fixture.root, "Fixture.cuemat", materialText));
     auto catalog = cue::AssetCatalog::load(files, fixture.root);
     CHECK(catalog.has_value() && catalog.try_value()->models().size() == 1);
@@ -722,10 +826,11 @@ int test_model_asset()
     CHECK(found.has_value() && (*found.try_value())->source.utf8() == path.try_value()->utf8() &&
           (*found.try_value())->materialAssetId == k_materialId);
     auto wrongType = catalog.try_value()->material(k_modelId);
-    CHECK(!wrongType.has_value() && wrongType.try_error()->operation == "AssetCatalog.type_mismatch");
+    CHECK(!wrongType.has_value() && wrongType.try_error()->operation.starts_with("AssetCatalog.type_mismatch"));
     auto decoded = cue::read_model_asset(files, (*found.try_value())->source);
     CHECK(decoded.has_value() && decoded.try_value()->mesh.uv0().size() == 3 &&
-          decoded.try_value()->mesh.uv0()[2].y == 1.0f);
+          decoded.try_value()->mesh.uv0()[2].y == 1.0f && decoded.try_value()->asset.meshes.empty() &&
+          decoded.try_value()->asset.materialSlots.empty());
 
     // Cook の順序と参照を再現し、異なる Payload を扱う同じ Pack に Model を置く
     std::vector<std::byte> pack;
@@ -772,11 +877,286 @@ int test_model_asset()
         return tested;
     return test_indexed_pack(fixture, *encoded.try_value(), true);
 }
+
+/// @brief V2 の共有 Geometry と Slot の復元、全 Material 依存の索引照合を確認する
+int test_multi_mesh_asset()
+{
+    constexpr std::string_view secondSlot = "1736249e-72db-452a-9081-98fa400dc5d2";
+    constexpr std::string_view thirdSlot = "45bec29b-77e4-42ec-92c0-f67adfad7f1d";
+    cue::ModelAsset asset{std::string(k_modelId), {}, std::nullopt,
+        {{"第一メッシュ", 0, 3, {{0, 3, "default"}, {3, 3, std::string(secondSlot)}}},
+         {"第二メッシュ", 3, 3, {{6, 3, std::string(thirdSlot)}}}},
+        {{"default", "Default", std::string(k_materialId)},
+         {std::string(secondSlot), "別の素材", std::string(k_otherId)},
+         {std::string(thirdSlot), "同じ素材", std::string(k_otherId)}}};
+    cue::MeshDescriptor geometry;
+    geometry.positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {2, 0, 0}, {3, 0, 0}, {2, 1, 0}};
+    geometry.indices = std::vector<std::uint16_t>{0, 1, 2, 0, 2, 1, 3, 4, 5};
+    auto mesh = cue::MeshData::create(std::move(geometry));
+    CHECK(mesh.has_value());
+    auto encoded = cue::encode_model_asset(asset, *mesh.try_value());
+    CHECK(encoded.has_value());
+    auto decoded = cue::decode_model_asset(*encoded.try_value());
+    CHECK(decoded.has_value() && !decoded.try_value()->asset.materialAssetId &&
+          decoded.try_value()->asset.meshes == asset.meshes &&
+          decoded.try_value()->asset.materialSlots == asset.materialSlots &&
+          std::ranges::equal(decoded.try_value()->mesh.indices16(), mesh.try_value()->indices16()));
+
+    auto invalid = asset;
+    invalid.meshes[1].submeshes[0].firstIndex = 3;
+    CHECK(!cue::encode_model_asset(invalid, *mesh.try_value()).has_value());
+    invalid = asset;
+    invalid.materialSlots[1].id = "default";
+    CHECK(!cue::encode_model_asset(invalid, *mesh.try_value()).has_value());
+    invalid = asset;
+    invalid.meshes[0].name = "Name\xC2\x85";
+    CHECK(!cue::encode_model_asset(invalid, *mesh.try_value()).has_value());
+    auto malformed = *encoded.try_value();
+    malformed[malformed.size() - 2] = std::byte{0}; // Model 内では有効だが、本来の Mesh の範囲外
+    auto crossed = cue::decode_model_asset(malformed);
+    CHECK(!crossed.has_value() && crossed.try_error()->operation == "ModelAsset.cross_mesh_index");
+    malformed = *encoded.try_value();
+    malformed[96] ^= std::byte{1}; // Header と Geometry の境界をずらす
+    CHECK(!cue::decode_model_asset(malformed).has_value());
+
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    auto path = fixture.root.join("Multi.cuemodel");
+    CHECK(path.has_value() && files.write_all(*path.try_value(), *encoded.try_value()).has_value());
+    auto header = cue::read_model_asset_header(files, *path.try_value());
+    CHECK(header.has_value() && header.try_value()->formatVersion == 2 &&
+          header.try_value()->fileSize == encoded.try_value()->size() &&
+          header.try_value()->bytes.size() + mesh.try_value()->positions().size_bytes() +
+          mesh.try_value()->indices16().size_bytes() == encoded.try_value()->size() &&
+          header.try_value()->asset.meshes == asset.meshes);
+    const auto materialText = [](std::string_view a_id)
+    {
+        return "version=1\nassetId=" + std::string(a_id) + "\ntype=Material\nbaseColor=1,1,1,1\n";
+    };
+    const auto first = materialText(k_otherId);
+    const auto second = materialText(k_materialId);
+    CHECK(write(files, fixture.root, "Second.cuemat", second));
+    auto missing = cue::AssetCatalog::load(files, fixture.root);
+    CHECK(!missing.has_value() && missing.try_error()->operation.starts_with("AssetCatalog.missing_material:"));
+    CHECK(write(files, fixture.root, "First.cuemat", first));
+    auto catalog = cue::AssetCatalog::load(files, fixture.root);
+    CHECK(catalog.has_value() && catalog.try_value()->models().front().materialSlots == asset.materialSlots);
+
+    // 二つの Slot が共有する Material は索引上で一度だけ記録する
+    const auto makePack = [&](bool a_hasBothDependencies)
+    {
+        std::vector<std::byte> bytes;
+        const auto count = a_hasBothDependencies ? 2u : 1u;
+        auto offset = 16u + 3u * 72u + count * 4u;
+        append(bytes, "CUEPACK2");
+        append(bytes, 3, 4);
+        append(bytes, count, 4);
+        const auto addEntry = [&](std::string_view a_id, std::uint32_t a_kind, std::size_t a_size,
+                                  std::uint32_t a_version, std::uint32_t a_dependencies)
+        {
+            append(bytes, a_id);
+            append(bytes, a_kind, 4);
+            append(bytes, offset, 8);
+            append(bytes, a_size, 8);
+            append(bytes, a_version, 4);
+            append(bytes, 0, 4);
+            append(bytes, a_dependencies, 4);
+            append(bytes, 0, 4);
+            offset += static_cast<std::uint32_t>(a_size);
+        };
+        addEntry(k_otherId, 2, first.size(), 1, 0);
+        addEntry(k_materialId, 2, second.size(), 1, 0);
+        addEntry(k_modelId, 3, encoded.try_value()->size(), 2, count);
+        append(bytes, 0, 4);
+        if (a_hasBothDependencies)
+            append(bytes, 1, 4);
+        append(bytes, first);
+        append(bytes, second);
+        bytes.insert(bytes.end(), encoded.try_value()->begin(), encoded.try_value()->end());
+        return bytes;
+    };
+    auto packed = fixture.root.join("Multi.cuepak");
+    CHECK(packed.has_value() && files.write_all(*packed.try_value(), makePack(true)).has_value());
+    auto opened = cue::AssetPack::open(files, *packed.try_value());
+    CHECK(opened.has_value() && opened.try_value()->models().front().meshes == asset.meshes);
+    auto modelId = cue::AssetId::parse(k_modelId, cue::AssetKind::Model);
+    CHECK(modelId.has_value());
+    auto entry = opened.try_value()->lookup(*modelId.try_value());
+    CHECK(entry.has_value() && (*entry.try_value())->formatVersion == 2 &&
+          (*entry.try_value())->dependencies.size() == 2 && (*entry.try_value())->dependencies[0].text() == k_otherId &&
+          (*entry.try_value())->dependencies[1].text() == k_materialId);
+    auto loaded = opened.try_value()->read_model(k_modelId);
+    CHECK(loaded.has_value() && loaded.try_value()->asset.materialSlots == asset.materialSlots);
+
+    auto omitted = fixture.root.join("MissingIndexDependency.cuepak");
+    CHECK(omitted.has_value() && files.write_all(*omitted.try_value(), makePack(false)).has_value());
+    auto rejected = cue::AssetPack::open(files, *omitted.try_value());
+    CHECK(!rejected.has_value() && rejected.try_error()->operation.starts_with("AssetPack.dependency_mismatch:"));
+    auto allocator = cue::MemoryAllocator::create();
+    CHECK(allocator.has_value());
+    auto lazy = cue::AssetPack::open_index_async(files, *omitted.try_value(), **allocator.try_value());
+    CHECK(lazy.has_value());
+    auto incomplete = lazy.try_value()->read_model(k_modelId, {});
+    CHECK(!incomplete.has_value() && incomplete.try_error()->operation.starts_with("AssetPack.dependency_mismatch:"));
+    return 0;
+}
+/// @brief Material v3 の二つの Texture 参照を同期・遅延読込みで照合する
+int test_material_map_pack()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    // Base Color と Map は本文に書く順番と逆の ID 順で索引に入る
+    auto definition = material(k_otherId);
+    definition[8] = '3';
+    definition += "metallic=0.125\nroughness=0.75\nmetallicRoughnessTexture=" + std::string(k_textureId) + '\n';
+    const std::array<std::byte, 152> texture{}; // Texture 本文はこの試験では読まない
+    const auto makePack = [&](std::uint32_t a_version, bool a_hasBothTextures)
+    {
+        const auto number = a_hasBothTextures ? 2u : 1u;
+        std::vector<std::byte> bytes;
+        append(bytes, "CUEPACK2");
+        append(bytes, 3, 4);
+        append(bytes, number, 4);
+        std::size_t offset = 16u + 3u * 72u + number * 4u;
+        const auto add = [&](std::string_view a_id, std::uint32_t a_kind, std::uint32_t a_format, std::size_t a_size,
+                             std::uint32_t a_dependencies)
+        {
+            append(bytes, a_id);
+            append(bytes, a_kind, 4);
+            append(bytes, offset, 8);
+            append(bytes, a_size, 8);
+            append(bytes, a_format, 4);
+            append(bytes, 0, 4);
+            append(bytes, a_dependencies, 4);
+            append(bytes, 0, 4);
+            offset += a_size;
+        };
+        add(k_textureId, 1, 1, texture.size(), 0);
+        add(k_otherId, 1, 1, texture.size(), 0);
+        add(k_materialId, 2, a_version, definition.size(), number);
+        if (a_hasBothTextures)
+        {
+            append(bytes, 0, 4);
+        }
+        append(bytes, 1, 4);
+        bytes.insert(bytes.end(), texture.begin(), texture.end());
+        bytes.insert(bytes.end(), texture.begin(), texture.end());
+        append(bytes, definition);
+        return bytes;
+    };
+    const auto complete = fixture.root.join("Surface.cuepak");
+    const auto omitted = fixture.root.join("MissingMap.cuepak");
+    const auto mismatch = fixture.root.join("MaterialVersion.cuepak");
+    CHECK(complete.has_value() && omitted.has_value() && mismatch.has_value());
+    CHECK(files.write_all(*complete.try_value(), makePack(3, true)).has_value());
+    CHECK(files.write_all(*omitted.try_value(), makePack(3, false)).has_value());
+    CHECK(files.write_all(*mismatch.try_value(), makePack(2, false)).has_value());
+    const auto opened = cue::AssetPack::open(files, *complete.try_value());
+    CHECK(opened.has_value());
+    const auto id = cue::AssetId::parse(k_materialId, cue::AssetKind::Material);
+    CHECK(id.has_value());
+    const auto entry = opened.try_value()->lookup(*id.try_value());
+    CHECK(entry.has_value() && (*entry.try_value())->formatVersion == 3 &&
+          (*entry.try_value())->dependencies.size() == 2 &&
+          (*entry.try_value())->dependencies[0].text() == k_textureId &&
+          (*entry.try_value())->dependencies[1].text() == k_otherId);
+    const auto decoded = opened.try_value()->read_material(k_materialId, {});
+    CHECK(decoded.has_value() && decoded.try_value()->baseColorTexture == k_otherId &&
+          decoded.try_value()->metallicRoughnessTexture == k_textureId);
+    const auto rejected = cue::AssetPack::open(files, *omitted.try_value());
+    CHECK(!rejected.has_value() && rejected.try_error()->operation.starts_with("AssetPack.dependency_mismatch:"));
+    const auto invalid = cue::AssetPack::open(files, *mismatch.try_value());
+    CHECK(!invalid.has_value() && invalid.try_error()->operation == "AssetPack.material_version");
+    auto allocator = cue::MemoryAllocator::create();
+    CHECK(allocator.has_value());
+    const auto lazy = cue::AssetPack::open_index_async(files, *omitted.try_value(), **allocator.try_value());
+    CHECK(lazy.has_value());
+    const auto incomplete = lazy.try_value()->read_material(k_materialId, {});
+    CHECK(!incomplete.has_value() && incomplete.try_error()->operation.starts_with("AssetPack.dependency_mismatch:"));
+    return 0;
+}
+
+/// @brief 旧 Material の読み込みと、色・係数の一括保存および不正入力時の無変更を確認する
+int test_material_properties()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    const auto &root = fixture.root;
+    const auto path = root.join("Surface.cuemat");
+    CHECK(path.has_value());
+    const auto version1 = "version=1\nassetId=" + std::string(k_materialId) + "\ntype=Material\nbaseColor=1,1,1,1\n";
+    const auto version2 = "version=2\n" + version1.substr(std::string_view("version=1\n").size());
+    CHECK(!cue::parse_material_asset(version1 + "metallic=1\nroughness=1\n").has_value());
+    CHECK(!cue::parse_material_asset(version2 + "metallic=1\n").has_value());
+    CHECK(!cue::parse_material_asset(version2 + "metallic=1.01\nroughness=0.5\n").has_value());
+    CHECK(!cue::parse_material_asset(version2 + "metallic=0.5\nroughness=nan\n").has_value());
+    CHECK(!cue::parse_material_asset(version2 + "metallic=0.5\nroughness=0.5\nmetallic=0.5\n").has_value());
+    auto baseline = cue::parse_material_asset(version1);
+    CHECK(baseline.has_value() && !baseline.try_value()->metallicRoughness &&
+          cue::serialize_material_asset(*baseline.try_value()) == version1);
+    CHECK(write(files, root, "Surface.cuemat", version1));
+    constexpr std::array color{0.25f, 0.5f, 0.75f, 1.0f};
+    constexpr cue::MetallicRoughness surface{0.125f, 0.625f};
+    CHECK(!cue::set_material_properties(files, root, *path.try_value(), color, cue::MetallicRoughness{2, 1})
+               .has_value());
+    const auto unchanged = files.read_all(*path.try_value());
+    CHECK(unchanged.has_value() && std::ranges::equal(*unchanged.try_value(), std::as_bytes(std::span(version1))));
+    CHECK(cue::set_material_properties(files, root, *path.try_value(), color, surface).has_value());
+    const auto updated = cue::AssetCatalog::load(files, root);
+    CHECK(updated.has_value() && updated.try_value()->materials().size() == 1);
+    const auto &material = updated.try_value()->materials().front();
+    CHECK(material.assetId == k_materialId && material.baseColor == color && material.metallicRoughness == surface);
+    CHECK(cue::serialize_material_asset(material).starts_with("version=2\n"));
+    const auto png = root.join("Surface.png");
+    CHECK(png.has_value() && write(files, root, "Surface.png", "fixture"));
+    CHECK(cue::import_texture(files, root, *png.try_value(), k_textureId).has_value());
+    CHECK(!cue::set_material_properties(files, root, *path.try_value(), color, surface, std::string(k_textureId))
+               .has_value());
+    CHECK(cue::set_texture_color_space(files, root, *png.try_value(), cue::TextureColorSpace::Linear).has_value());
+    CHECK(!cue::set_material_properties(files, root, *path.try_value(), color, std::nullopt, std::string(k_textureId))
+               .has_value());
+    const auto afterFailures = files.read_all(*path.try_value());
+    const auto savedV2 = cue::serialize_material_asset(material);
+    CHECK(afterFailures.has_value() &&
+          std::ranges::equal(*afterFailures.try_value(), std::as_bytes(std::span(savedV2))));
+    CHECK(cue::set_material_properties(files, root, *path.try_value(), color, surface, std::string(k_textureId))
+              .has_value());
+    const auto mapped = cue::AssetCatalog::load(files, root);
+    CHECK(mapped.has_value());
+    const auto &v3 = mapped.try_value()->materials().front();
+    CHECK(cue::material_asset_format_version(v3) == 3 && v3.metallicRoughnessTexture == k_textureId);
+    CHECK(!cue::set_texture_color_space(files, root, *png.try_value(), cue::TextureColorSpace::Srgb).has_value());
+    auto v3Text = cue::serialize_material_asset(v3);
+    CHECK(!cue::parse_material_asset(v3Text.substr(0, v3Text.find("metallicRoughnessTexture="))).has_value());
+    v3Text[8] = '2';
+    CHECK(!cue::parse_material_asset(v3Text).has_value());
+    CHECK(cue::set_material_metallic_roughness(files, root, *path.try_value(), std::nullopt).has_value());
+    const auto restored = cue::AssetCatalog::load(files, root);
+    CHECK(restored.has_value() && !restored.try_value()->materials().front().metallicRoughness &&
+          !restored.try_value()->materials().front().metallicRoughnessTexture &&
+          restored.try_value()->materials().front().baseColor == color);
+    return 0;
+}
 } // namespace
 
 /// @brief 再 Import、移動・改名、重複・欠落・型不一致を実 FileSystem と同じ手順で確認する
 int main()
 {
+    if (const int result = test_audio_clips(); result != 0)
+    {
+        return result;
+    }
+    if (const int result = test_material_properties(); result != 0)
+    {
+        return result;
+    }
+    if (const int result = test_material_map_pack(); result != 0)
+    {
+        return result;
+    }
     if (const int result = test_async_read_failures(); result != 0)
         return result;
     if (const int result = test_scene_buffers(); result != 0)
@@ -784,6 +1164,8 @@ int main()
     if (const int result = test_texture_buffers(); result != 0)
         return result;
     if (const int result = test_model_asset(); result != 0)
+        return result;
+    if (const int result = test_multi_mesh_asset(); result != 0)
         return result;
     if (const int result = test_shader_pack(); result != 0)
         return result;
@@ -819,7 +1201,15 @@ int main()
     CHECK(write(files, root, "Textures/UV.png.cuemeta", metadata + "true\n"));
     auto reread = cue::import_texture(files, root, *source.try_value(), k_otherId);
     CHECK(reread.has_value() && reread.try_value()->assetId == k_textureId && reread.try_value()->isPackageRequested);
+    CHECK(cue::set_texture_color_space(files, root, *source.try_value(), cue::TextureColorSpace::Linear).has_value());
+    const auto linear = cue::AssetCatalog::load(files, root);
+    CHECK(linear.has_value() && linear.try_value()->textures().front().assetId == k_textureId &&
+          linear.try_value()->textures().front().colorSpace == cue::TextureColorSpace::Linear &&
+          linear.try_value()->textures().front().isPackageRequested);
+    CHECK(cue::set_texture_color_space(files, root, *source.try_value(), cue::TextureColorSpace::Srgb).has_value());
     CHECK(write(files, root, "Materials/Test.cuemat", material(k_textureId)));
+    const auto mismatch = cue::set_texture_color_space(files, root, *source.try_value(), cue::TextureColorSpace::Linear);
+    CHECK(!mismatch.has_value() && mismatch.try_error()->operation.find("Test.cuemat [baseColorTexture]") != std::string::npos);
 
     auto loaded = cue::AssetCatalog::load(files, root);
     CHECK(loaded.has_value() && loaded.try_value()->textures().size() == 1 && loaded.try_value()->materials().size() == 1);
@@ -846,10 +1236,12 @@ int main()
 
     CHECK(write(files, root, "Materials/Test.cuemat", material(k_otherId)));
     auto missingReference = cue::AssetCatalog::load(files, root);
-    CHECK(!missingReference.has_value() && missingReference.try_error()->operation == "AssetCatalog.missing_texture");
+    CHECK(!missingReference.has_value() &&
+          missingReference.try_error()->operation.starts_with("AssetCatalog.missing_texture:") &&
+          missingReference.try_error()->operation.find("Test.cuemat [baseColorTexture]") != std::string::npos);
     CHECK(write(files, root, "Materials/Test.cuemat", material(k_materialId)));
     auto invalidReference = cue::AssetCatalog::load(files, root);
-    CHECK(!invalidReference.has_value() && invalidReference.try_error()->operation == "AssetCatalog.type_mismatch");
+    CHECK(!invalidReference.has_value() && invalidReference.try_error()->operation.starts_with("AssetCatalog.type_mismatch:"));
     CHECK(write(files, root, "Materials/Test.cuemat", material(k_textureId)));
 
     CHECK(write(files, root, "Other.png", "other source fixture"));
@@ -864,6 +1256,6 @@ int main()
     CHECK(!duplicate.has_value() && duplicate.try_error()->operation == "AssetCatalog.duplicate_id");
     CHECK(files.remove(*newSource.try_value()).has_value());
     auto orphan = cue::AssetCatalog::load(files, root);
-    CHECK(!orphan.has_value() && orphan.try_error()->operation == "AssetCatalog.texture_source_missing");
+    CHECK(!orphan.has_value() && orphan.try_error()->operation.starts_with("AssetCatalog.texture_source_missing:"));
     return 0;
 }

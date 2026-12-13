@@ -113,6 +113,7 @@ void WindowsGameInput::handle(const WindowsMessage &a_message) noexcept
     if (a_message.message == WM_MOUSELEAVE || a_message.message == WM_CAPTURECHANGED || a_message.message == WM_CANCELMODE)
     {
         m_lastMouse.reset();
+        m_state.clear_pointer();
         if (a_message.message == WM_MOUSELEAVE)
         {
             m_tracksMouseLeave = false;
@@ -126,6 +127,25 @@ void WindowsGameInput::handle(const WindowsMessage &a_message) noexcept
     if (!m_isCaptured)
     {
         return;
+    }
+
+    // Mouse 移動と Button 通知の LPARAM は Client 座標。画面座標を使う Wheel 通知は除く
+    if (a_message.message >= WM_MOUSEMOVE && a_message.message <= WM_XBUTTONDBLCLK &&
+        a_message.message != WM_MOUSEWHEEL)
+    {
+        RECT client{};
+        if (a_message.window && GetClientRect(static_cast<HWND>(a_message.window), &client) &&
+            client.right > client.left && client.bottom > client.top)
+        {
+            const auto x = static_cast<float>(GET_X_LPARAM(a_message.lParam) - client.left);
+            const auto y = static_cast<float>(GET_Y_LPARAM(a_message.lParam) - client.top);
+            m_state.set_pointer(x / static_cast<float>(client.right - client.left),
+                                y / static_cast<float>(client.bottom - client.top));
+        }
+        else
+        {
+            m_state.clear_pointer();
+        }
     }
 
     switch (a_message.message)

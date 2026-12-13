@@ -569,6 +569,30 @@ Result<RootSignatureHandle> DX12PipelineManager::create_root_signature(RootSigna
     }
 }
 
+Result<bool> DX12PipelineManager::has_cooked_shader(const ShaderCompileDesc &a_desc) const
+{
+    using shaderResult = Result<bool>;
+    if (!m_state->cookedShaders)
+    {
+        return shaderResult::success(false);
+    }
+    try
+    {
+        const auto key = cooked_shader_key(a_desc);
+        if (!key.has_value())
+        {
+            return shaderResult::failure(*key.try_error());
+        }
+        const auto &shaders = *m_state->cookedShaders;
+        const auto found = std::ranges::find(shaders, *key.try_value(), &CookedShader::key);
+        return shaderResult::success(found != shaders.end() && !found->bytecode.empty());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return shaderResult::failure({ErrorCategory::PlatformFailure, "DX12PipelineManager.cooked_shader_lookup"});
+    }
+}
+
 /// @brief 対応する Bytecode を取得し、成功した場合だけ Registry に公開する
 Result<ShaderBlobHandle> DX12PipelineManager::create_shader_blob(ShaderCompileDesc a_desc)
 {

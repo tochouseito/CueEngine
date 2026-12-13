@@ -1,9 +1,11 @@
 #include <GameRuntime/GameSession.h>
 
+#include <span>
 #include <utility>
 
 #include <Assets/ResourceManager.h>
 #include <Foundation/ScopedFlag.h>
+#include <Physics/PhysicsSystem.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
@@ -15,9 +17,10 @@
 namespace cue
 {
 GameSession::GameSession(CreateToken, std::unique_ptr<World> a_world, SceneInstanceHandle a_instance,
-                         ScriptSystem *a_scripts, std::unique_ptr<SceneStreaming> a_scenes) noexcept
-    : m_owner(std::this_thread::get_id()), m_scenes(std::move(a_scenes)), m_world(std::move(a_world)),
-      m_instance(a_instance), m_scripts(a_scripts)
+                         ScriptSystem *a_scripts, std::unique_ptr<SceneStreaming> a_scenes,
+                         std::optional<RenderAmbientLight> a_ambientLight, std::unique_ptr<IAudioSystem> a_audio) noexcept
+    : m_owner(std::this_thread::get_id()), m_audio(std::move(a_audio)), m_scenes(std::move(a_scenes)), m_world(std::move(a_world)),
+      m_instance(a_instance), m_scripts(a_scripts), m_ambientLight(a_ambientLight)
 {
 }
 
@@ -37,7 +40,8 @@ GameSession::~GameSession()
 Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                                                          std::unique_ptr<RuntimeGameModule> a_module,
                                                          scriptDiagnosticCallback a_report, ResourceManager *a_assets,
-                                                         SceneLoadingConfig a_scenes, InputActionMap a_inputActions)
+                                                         SceneLoadingConfig a_scenes, InputActionMap a_inputActions,
+                                                         std::unique_ptr<IAudioSystem> a_audio)
 {
     using SessionResult = Result<std::unique_ptr<GameSession>>;
     try
@@ -63,21 +67,72 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         auto attached = attach_scene_scripts(a_scene, *world, *instance.try_value());
         if (!attached.has_value())
             return SessionResult::failure(*attached.try_error());
-        auto createdSystem = ScriptSystem::create(std::move(a_module), std::move(a_report), a_assets,
+        // Script から Audio Backend を直接触らず、実行 Session の SFX と Mixer 操作に変換する
+        ScriptAudioServices audioServices{
+            [audio = a_audio.get()](std::string_view a_clipId, float a_volume)
+            { return audio ? audio->play(a_clipId, AudioBus::Sfx, false, a_volume) : Result<void>::success(); },
+            [audio = a_audio.get()](ScriptAudioBus a_bus, float a_volume)
+            { return audio ? audio->set_volume(static_cast<AudioBus>(a_bus), a_volume) : Result<void>::success(); },
+        };
+        auto createdSystem = ScriptSystem::create(std::move(a_module), a_report, a_assets,
                                                   scenes ? scenes->services() : ScriptSceneServices{},
-                                                  std::move(a_inputActions));
+                                                  std::move(a_inputActions), std::move(audioServices));
         if (!createdSystem.has_value())
             return SessionResult::failure(*createdSystem.try_error());
         auto *scripts = createdSystem.try_value()->get();
         auto added = world->add_system(createdSystem.take_value());
         if (!added.has_value())
             return SessionResult::failure(*added.try_error());
+        // Script System は同じ World が所有し、Physics の PostUpdate まで生存する
+        auto physics = create_physics_system([scripts](World &a_world, std::span<const CollisionEvent> a_events)
+                                             { return scripts->dispatch_collision_events(a_world, a_events); });
+        if (!physics.has_value())
+        {
+            return SessionResult::failure(*physics.try_error());
+        }
+        auto addedPhysics = world->add_system(physics.take_value());
+        if (!addedPhysics.has_value())
+        {
+            return SessionResult::failure(*addedPhysics.try_error());
+        }
         auto initialized = world->initialize();
         if (!initialized.has_value())
             return SessionResult::failure(*initialized.try_error());
+        std::optional<RenderAmbientLight> ambientLight;
+        if (const auto &ambient = a_scene.descriptor().ambientLight)
+        {
+            ambientLight = RenderAmbientLight{ambient->color, ambient->intensity};
+        }
+        if (a_audio)
+        {
+            // Script が保存済み Mixer 音量を適用してから、起動 Scene の Audio Source を再生する
+            for (const auto &object : a_scene.descriptor().objects)
+            {
+                const auto &source = object.audioSource;
+                if (!source || !source->playOnStart || source->clipAssetId.empty())
+                {
+                    continue;
+                }
+                auto entity = world->find_by_id(*instance.try_value(), object.objectId);
+                if (!entity.has_value())
+                {
+                    continue;
+                }
+                auto active = world->is_active(*entity.try_value());
+                if (!active.has_value() || !*active.try_value())
+                {
+                    continue;
+                }
+                auto played = a_audio->play(source->clipAssetId, AudioBus::Bgm, source->isLooping, source->volume);
+                if (!played.has_value() && a_report)
+                {
+                    a_report(1, played.try_error()->operation);
+                }
+            }
+        }
         return SessionResult::success(
             std::make_unique<GameSession>(CreateToken{}, std::move(world), *instance.try_value(), scripts,
-                                          std::move(scenes)));
+                                          std::move(scenes), ambientLight, std::move(a_audio)));
     }
     catch (...)
     {
@@ -132,7 +187,22 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
     ScopedFlag busy(m_isBusy);
     auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, SceneCameraSource::Main, m_instance);
     if (!snapshot.has_value())
+    {
         m_failure = *snapshot.try_error();
+        return snapshot;
+    }
+    snapshot.try_value()->ambientLight = m_ambientLight;
+    // Play IPC と製品 Renderer は同じ Tick の所有 UI を受け取る
+    const auto ui = m_scripts->game_ui();
+    try
+    {
+        snapshot.try_value()->gameUi.assign(ui.begin(), ui.end());
+    }
+    catch (...)
+    {
+        m_failure = Error{ErrorCategory::PlatformFailure, "GameSession.game_ui.snapshot"};
+        return Result<SceneRenderSnapshot>::failure(*m_failure);
+    }
     return snapshot;
 }
 
@@ -167,6 +237,7 @@ Result<void> GameSession::shutdown()
     m_isStopped = true;
     m_scripts = nullptr;
     m_world.reset();
+    m_audio.reset();
     m_scenes.reset();
     return m_failure ? Result<void>::failure(*m_failure) : Result<void>::success();
 }

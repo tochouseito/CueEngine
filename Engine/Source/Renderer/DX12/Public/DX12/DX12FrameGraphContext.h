@@ -86,11 +86,12 @@ class DX12FrameGraphContext final : public FrameGraphContext
     [[nodiscard]] Result<void> copy_texture2d(FrameGraphResourceHandle a_source,
                                               FrameGraphResourceHandle a_destination) override;
 
-    /// @brief CPU が同期済みの Upload Buffer から宣言済み CopyDestination の先頭へ転送する
+    /// @brief CPU が同期済みの Upload Buffer から宣言済み CopyDestination の指定範囲へ転送する
     /// 呼出側は GPU 完了まで転送元を保持する。転送元は固定の GenericRead 状態で使用する
     [[nodiscard]] Result<void> copy_upload_buffer(const DX12GpuResource &a_source,
                                                   FrameGraphResourceHandle a_destination, std::uint64_t a_byteSize,
-                                                  std::uint64_t a_sourceOffset = 0);
+                                                  std::uint64_t a_sourceOffset = 0,
+                                                  std::uint64_t a_destinationOffset = 0);
 
     /// @brief Backend 固有 Pass が必要な場合だけ Native List を借用する
     [[nodiscard]] ID3D12GraphicsCommandList &command_list() const noexcept;

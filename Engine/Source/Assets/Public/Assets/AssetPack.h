@@ -13,6 +13,7 @@
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/AssetId.h>
+#include <Assets/AudioClip.h>
 #include <Assets/DataTable.h>
 #include <Assets/PrefabData.h>
 #include <Assets/ShaderData.h>
@@ -105,6 +106,9 @@ class AssetPack final
     [[nodiscard]] Result<PrefabResource> read_prefab(const AssetId &a_id, std::stop_token a_stop = {}) const;
     /// @brief 起動時に使う Table を索引順に検証・復元する。借用する Pack と Allocator は完了まで維持する
     [[nodiscard]] Result<std::vector<std::pair<std::string, DataTable>>> read_tables(std::stop_token a_stop) const;
+    /// @brief Audio Metadata だけを読み、後続の範囲読込を同じ Pack File に限定する
+    /// 返した Reader をすべて破棄するまで Pack、FileSystem と Allocator を生存させ、Pack を移動しない
+    [[nodiscard]] Result<AudioClip> read_audio(const AssetId &a_id, std::stop_token a_stop = {}) const;
     /// @brief 製品 Host が Cook 済み Shader を使う版かを判定する。Shader 欠損時も該当する
     [[nodiscard]] bool uses_cooked_shaders() const noexcept;
     /// @brief Cook 済み Shader をすべて検証し、重複のない Key 順の所有値を返す
@@ -127,10 +131,6 @@ class AssetPack final
     [[nodiscard]] Result<void> load_index(std::uint64_t a_fileSize);
     /// @brief 索引の参照先と照合しながら Material と Model のメタデータを準備する
     [[nodiscard]] Result<void> load_metadata();
-    /// @brief 本文の単一依存先を検証する。依存なしは nullptr、ありは Pack 内 Entry の借用を返す
-    [[nodiscard]] Result<const AssetPackEntry *> verify_dependency(const AssetPackEntry &a_entry,
-                                                                  const std::optional<std::string> &a_reference,
-                                                                  AssetKind a_kind) const;
     /// @brief 指定 Material 本文を不変の範囲として解析し、索引と同じ ID であることを確認する
     [[nodiscard]] Result<MaterialAsset> read_material_entry(const AssetPackEntry &a_entry, std::stop_token a_stop) const;
     /// @brief 指定範囲全体を所有し、解析が終わるまで元のバイト列を借用できるようにする

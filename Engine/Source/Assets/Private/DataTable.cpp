@@ -16,6 +16,7 @@ namespace cue
 namespace
 {
 constexpr std::string_view k_payloadMagic = "CUETBL01";
+constexpr std::string_view k_extendedPayloadMagic = "CUETBL02";
 constexpr std::string_view k_definitionMagic = "CUETDEF1";
 constexpr std::uint32_t k_maxRows = 65536;
 constexpr std::size_t k_maxIdentifier = 128;
@@ -81,7 +82,7 @@ class CsvReader final
     CsvReader(std::string_view a_text, const Path &a_source) : m_text(a_text), m_source(a_source) {}
 
     /// @brief 空行を飛ばして列を所有値で返す。0 は EOF
-    std::size_t read(std::array<std::string, 4> &a_cells, std::uint32_t &a_line)
+    std::size_t read(std::span<std::string> a_cells, std::uint32_t &a_line)
     {
         while (m_offset < m_text.size() && (m_text[m_offset] == '\n' || m_text[m_offset] == '\r'))
         {
@@ -218,18 +219,34 @@ DataTable read_csv(IFileSystem &a_files, const Path &a_source)
         csv_error(a_source, 1, "CSV", "expected UTF-8");
     }
     CsvReader reader(input, a_source);
-    std::array<std::string, 4> cells;
+    constexpr std::array<std::string_view, 4> itemColumns{"id", "name_key", "attack", "price"};
+    constexpr std::array<std::string_view, 3> localeColumns{"key", "ja", "en"};
+    constexpr std::array<std::string_view, 5> enemyColumns{"id", "name_key", "hp", "attack", "attack_interval_ms"};
+    std::array<std::string, enemyColumns.size()> cells;
     std::uint32_t line = 1;
     const auto count = reader.read(cells, line);
-    if (count != 4 && count != 2)
+    DataTable table{DataTableKind::ItemNames, {}};
+    std::span<const std::string_view> names;
+    switch (count)
     {
-        csv_error(a_source, line, "header", "expected id,name_key,attack,price or key,ja");
+    case 2:
+    case 3:
+        table.hasEnglish = count == 3;
+        names = std::span(localeColumns).first(count);
+        break;
+    case 4:
+        table.kind = DataTableKind::Items;
+        names = itemColumns;
+        break;
+    case 5:
+        table.kind = DataTableKind::Enemies;
+        names = enemyColumns;
+        break;
+    default:
+        csv_error(a_source, line, "header",
+                  "expected id,name_key,attack,price; key,ja[,en]; or id,name_key,hp,attack,attack_interval_ms");
     }
-    DataTable table{count == 4 ? DataTableKind::Items : DataTableKind::ItemNames, {}};
-    const std::array<std::string_view, 4> names = count == 4
-        ? std::array<std::string_view, 4>{"id", "name_key", "attack", "price"}
-        : std::array<std::string_view, 4>{"key", "ja"};
-    std::array<std::size_t, 4> columns{};
+    std::array<std::size_t, enemyColumns.size()> columns{};
     for (std::size_t column = 0; column < count; ++column)
     {
         const auto header = std::span(cells).first(count);
@@ -253,15 +270,37 @@ DataTable read_csv(IFileSystem &a_files, const Path &a_source)
         {
             csv_error(a_source, line, names[0], "invalid row ID");
         }
-        if (text.empty() || text.size() > k_maxName || (count == 4 && !is_row_id(text)))
+        if (text.empty() || text.size() > k_maxName || (table.kind != DataTableKind::ItemNames && !is_row_id(text)))
         {
             csv_error(a_source, line, names[1], "invalid name or name key");
         }
         DataTableRow row{std::string(id), std::string(text), 0, 0, line};
-        if (count == 4)
+        switch (table.kind)
         {
+        case DataTableKind::Items:
             row.attack = read_number(cells[columns[2]], a_source, line, names[2]);
             row.price = read_number(cells[columns[3]], a_source, line, names[3]);
+            break;
+        case DataTableKind::Enemies:
+            row.hp = read_number(cells[columns[2]], a_source, line, names[2]);
+            row.attack = read_number(cells[columns[3]], a_source, line, names[3]);
+            row.attackIntervalMs = read_number(cells[columns[4]], a_source, line, names[4]);
+            if (row.hp == 0 || row.attackIntervalMs == 0)
+            {
+                csv_error(a_source, line, row.hp == 0 ? names[2] : names[4], "expected a positive 32-bit integer");
+            }
+            break;
+        case DataTableKind::ItemNames:
+            if (table.hasEnglish)
+            {
+                const auto english = trim(cells[columns[2]]);
+                if (english.empty() || english.size() > k_maxName)
+                {
+                    csv_error(a_source, line, names[2], "invalid English name");
+                }
+                row.en = english;
+            }
+            break;
         }
         table.rows.push_back(std::move(row));
     }
@@ -294,7 +333,8 @@ void append_text(std::vector<std::byte> &a_bytes, std::string_view a_value)
 /// @brief Source Path と行番号を含めず、順序を固定した Runtime 用 Payload を生成する
 std::vector<std::byte> encode(const DataTable &a_table)
 {
-    const auto magic = std::as_bytes(std::span(k_payloadMagic));
+    const auto magic = std::as_bytes(std::span(a_table.hasEnglish || a_table.kind == DataTableKind::Enemies
+                                                   ? k_extendedPayloadMagic : k_payloadMagic));
     std::vector<std::byte> bytes(magic.begin(), magic.end());
     append_u32(bytes, static_cast<std::uint32_t>(a_table.kind));
     append_u32(bytes, static_cast<std::uint32_t>(a_table.rows.size()));
@@ -302,10 +342,23 @@ std::vector<std::byte> encode(const DataTable &a_table)
     {
         append_text(bytes, row.id);
         append_text(bytes, row.text);
-        if (a_table.kind == DataTableKind::Items)
+        switch (a_table.kind)
         {
+        case DataTableKind::Items:
             append_u32(bytes, static_cast<std::uint32_t>(row.attack));
             append_u32(bytes, static_cast<std::uint32_t>(row.price));
+            break;
+        case DataTableKind::Enemies:
+            append_u32(bytes, static_cast<std::uint32_t>(row.hp));
+            append_u32(bytes, static_cast<std::uint32_t>(row.attack));
+            append_u32(bytes, static_cast<std::uint32_t>(row.attackIntervalMs));
+            break;
+        case DataTableKind::ItemNames:
+            if (a_table.hasEnglish)
+            {
+                append_text(bytes, row.en);
+            }
+            break;
         }
         if (bytes.size() > k_maxDataTableBytes)
         {
@@ -407,18 +460,22 @@ Result<DataTable> decode_data_table(std::span<const std::byte> a_bytes)
     try
     {
         BinaryReader reader(a_bytes);
-        if (a_bytes.size() > k_maxDataTableBytes || text_view(reader.read(k_payloadMagic.size())) != k_payloadMagic)
+        const auto magic = text_view(reader.read(k_payloadMagic.size()));
+        if (a_bytes.size() > k_maxDataTableBytes || (magic != k_payloadMagic && magic != k_extendedPayloadMagic))
         {
             invalid("DataTable.header");
         }
         const auto kind = static_cast<DataTableKind>(reader.number());
         const auto count = reader.number();
-        if ((kind != DataTableKind::Items && kind != DataTableKind::ItemNames) || count > k_maxRows ||
+        const bool validKind = kind == DataTableKind::ItemNames ||
+                               (magic == k_payloadMagic ? kind == DataTableKind::Items : kind == DataTableKind::Enemies);
+        if (!validKind || count > k_maxRows ||
             count > reader.rest().size() / 10)
         {
             invalid("DataTable.schema_or_row_count");
         }
-        DataTable table{kind, {}};
+        const bool hasEnglish = magic == k_extendedPayloadMagic && kind == DataTableKind::ItemNames;
+        DataTable table{kind, {}, hasEnglish};
         table.rows.reserve(count);
         for (std::uint32_t index = 0; index < count; ++index)
         {
@@ -429,17 +486,47 @@ Result<DataTable> decode_data_table(std::span<const std::byte> a_bytes)
                 invalid("DataTable.invalid_or_unsorted_row");
             }
             DataTableRow row{std::string(id), std::string(text)};
-            if (kind == DataTableKind::Items)
+            constexpr auto maximum = static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)());
+            switch (kind)
+            {
+            case DataTableKind::Items:
             {
                 const auto attack = reader.number();
                 const auto price = reader.number();
-                constexpr auto maximum = static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)());
                 if (!is_row_id(text) || attack > maximum || price > maximum)
                 {
                     invalid("DataTable.item_values");
                 }
                 row.attack = static_cast<std::int32_t>(attack);
                 row.price = static_cast<std::int32_t>(price);
+                break;
+            }
+            case DataTableKind::Enemies:
+            {
+                const auto hp = reader.number();
+                const auto attack = reader.number();
+                const auto attackIntervalMs = reader.number();
+                if (!is_row_id(text) || hp == 0 || hp > maximum || attack > maximum ||
+                    attackIntervalMs == 0 || attackIntervalMs > maximum)
+                {
+                    invalid("DataTable.enemy_values");
+                }
+                row.hp = static_cast<std::int32_t>(hp);
+                row.attack = static_cast<std::int32_t>(attack);
+                row.attackIntervalMs = static_cast<std::int32_t>(attackIntervalMs);
+                break;
+            }
+            case DataTableKind::ItemNames:
+                if (hasEnglish)
+                {
+                    const auto english = reader.text(k_maxName);
+                    if (english.empty())
+                    {
+                        invalid("DataTable.name_values");
+                    }
+                    row.en = english;
+                }
+                break;
             }
             table.rows.push_back(std::move(row));
         }
@@ -502,22 +589,22 @@ Result<void> validate_data_table_links(std::span<const DataTableAsset> a_tables)
 {
     try
     {
-        for (const auto &items : a_tables)
+        for (const auto &table : a_tables)
         {
-            if (items.snapshot.kind != DataTableKind::Items)
+            if (table.snapshot.kind == DataTableKind::ItemNames)
             {
                 continue;
             }
-            const auto names = std::ranges::find(a_tables, items.namesAssetId, &DataTableAsset::assetId);
+            const auto names = std::ranges::find(a_tables, table.namesAssetId, &DataTableAsset::assetId);
             if (names == a_tables.end() || names->snapshot.kind != DataTableKind::ItemNames)
             {
-                invalid(items.source.utf8() + ": Japanese name table is missing");
+                invalid(table.source.utf8() + ": name table is missing");
             }
-            for (const auto &item : items.snapshot.rows)
+            for (const auto &row : table.snapshot.rows)
             {
-                if (!names->snapshot.find(item.text))
+                if (!names->snapshot.find(row.text))
                 {
-                    csv_error(items.source, item.sourceLine, "name_key", "unknown key " + item.text + " (" + item.id + ")");
+                    csv_error(table.source, row.sourceLine, "name_key", "unknown key " + row.text + " (" + row.id + ")");
                 }
             }
         }
@@ -569,7 +656,7 @@ Result<DataTableAsset> import_data_table(IFileSystem &a_files, const Path &a_con
             invalid("DataTable.invalid_or_duplicate_asset_id");
         }
         std::string names(a_namesAssetId);
-        if (table.kind == DataTableKind::Items && names.empty())
+        if (table.kind != DataTableKind::ItemNames && names.empty())
         {
             if (existing != tables.end())
             {
@@ -581,7 +668,7 @@ Result<DataTableAsset> import_data_table(IFileSystem &a_files, const Path &a_con
                 { return a_table.snapshot.kind == DataTableKind::ItemNames; };
                 if (std::ranges::count_if(tables, isNames) != 1)
                 {
-                    invalid(a_source.utf8() + ": select a Japanese name table");
+                    invalid(a_source.utf8() + ": select a name table");
                 }
                 names = std::ranges::find_if(tables, isNames)->assetId;
             }

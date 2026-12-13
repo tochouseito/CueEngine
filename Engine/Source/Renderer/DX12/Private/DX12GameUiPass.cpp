@@ -1,0 +1,330 @@
+#include "DX12GameUiPass.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include <Windows.h>
+
+#include <DX12/DX12FrameGraphContext.h>
+#include <DX12/DX12GpuResource.h>
+#include <Foundation/Windows/UtfConversion.h>
+
+namespace cue::dx12
+{
+namespace
+{
+constexpr LONG k_width = 960;
+constexpr LONG k_height = 540;
+constexpr std::size_t k_pixelCount = static_cast<std::size_t>(k_width) * k_height;
+constexpr std::size_t k_gpuSlots = 64;
+
+/// @brief 生成した DC と描画資源を一度の Rasterize 内だけ所有する
+struct Bitmap final
+{
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = nullptr;
+    HFONT font = nullptr;
+    HGDIOBJ oldBitmap = nullptr;
+    HGDIOBJ oldFont = nullptr;
+    std::array<HBRUSH, 3> brushes{};
+
+    /// @brief 選択を復元してから Bitmap と Font を破棄する
+    ~Bitmap()
+    {
+        if (dc)
+        {
+            GdiFlush();
+        }
+        if (oldFont && oldFont != HGDI_ERROR)
+        {
+            SelectObject(dc, oldFont);
+        }
+        if (oldBitmap && oldBitmap != HGDI_ERROR)
+        {
+            SelectObject(dc, oldBitmap);
+        }
+        for (auto brush : brushes)
+        {
+            if (brush)
+            {
+                DeleteObject(brush);
+            }
+        }
+        if (font)
+        {
+            DeleteObject(font);
+        }
+        if (bitmap)
+        {
+            DeleteObject(bitmap);
+        }
+        if (dc)
+        {
+            DeleteDC(dc);
+        }
+    }
+};
+
+/// @brief Windows の Unicode 文字描画で、透明な画素を 0 とする RGB Bitmap を組み立てる
+Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std::uint32_t> &a_pixels)
+{
+    Bitmap target;
+    if (!target.dc)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.create_dc", GetLastError()});
+    }
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = k_width;
+    info.bmiHeader.biHeight = -k_height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    target.bitmap = CreateDIBSection(target.dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    target.font = CreateFontW(-23, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                              L"Segoe UI");
+    target.brushes = {CreateSolidBrush(RGB(19, 34, 51)), CreateSolidBrush(RGB(37, 88, 115)),
+                      CreateSolidBrush(RGB(70, 202, 167))};
+    if (!target.bitmap || !bits || !target.font || !std::ranges::all_of(target.brushes, [](HBRUSH a_brush)
+        { return a_brush != nullptr; }))
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.create_bitmap", GetLastError()});
+    }
+    target.oldBitmap = SelectObject(target.dc, target.bitmap);
+    target.oldFont = SelectObject(target.dc, target.font);
+    if (!target.oldBitmap || target.oldBitmap == HGDI_ERROR || !target.oldFont || target.oldFont == HGDI_ERROR)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.select_bitmap", GetLastError()});
+    }
+    auto *pixels = static_cast<std::uint32_t *>(bits);
+    std::fill_n(pixels, k_pixelCount, 0u);
+    SetBkMode(target.dc, TRANSPARENT);
+    SetTextColor(target.dc, RGB(245, 249, 252));
+    // 先に登録したボタンを前面に描き、重なった時の押下優先順と一致させる
+    for (auto item = a_widgets.rbegin(); item != a_widgets.rend(); ++item)
+    {
+        const auto &widget = *item;
+        const auto &[x, y, width, height] = widget.rect;
+        RECT rect{static_cast<LONG>(x * k_width), static_cast<LONG>(y * k_height),
+                  static_cast<LONG>((x + width) * k_width), static_cast<LONG>((y + height) * k_height)};
+        if (rect.left >= rect.right || rect.top >= rect.bottom)
+        {
+            continue;
+        }
+        if (!FillRect(target.dc, &rect, target.brushes[widget.isHovered ? 1 : 0]))
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.background", GetLastError()});
+        }
+        if (widget.kind == GameUiKind::Bar)
+        {
+            rect.right = rect.left + static_cast<LONG>((rect.right - rect.left) * widget.fraction);
+            if (rect.right > rect.left && !FillRect(target.dc, &rect, target.brushes[2]))
+            {
+                return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.bar", GetLastError()});
+            }
+        }
+        else if (!widget.text.empty())
+        {
+            auto converted = utf8_to_utf16(widget.text);
+            if (!converted.has_value())
+            {
+                return Result<void>::failure(*converted.try_error());
+            }
+            rect.left += 8;
+            rect.right -= 8;
+            if (rect.right > rect.left)
+            {
+                const auto &label = *converted.try_value();
+                const auto alignment = widget.kind == GameUiKind::Button ? DT_CENTER : DT_LEFT;
+                if (!DrawTextW(target.dc, label.c_str(), static_cast<int>(label.size()), &rect,
+                               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | alignment))
+                {
+                    return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.text", GetLastError()});
+                }
+            }
+        }
+    }
+    // GDI のバッチが終了するまで共有 Bitmap の CPU 読み取りを始めない
+    if (!GdiFlush())
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.rasterize", GetLastError()});
+    }
+    a_pixels.assign(pixels, pixels + k_pixelCount);
+    return Result<void>::success();
+}
+
+/// @brief Game View に所有 UI スナップショットを合成する
+class GameUiPass final : public FrameGraphPass
+{
+  public:
+    /// @brief Scene の確定 Frame だけを読み、Device を Graph と同じ期間だけ借用する
+    GameUiPass(ID3D12Device &a_device, const char *a_color,
+               std::function<std::span<const GameUiWidget>()> a_snapshot)
+        : m_device(a_device), m_colorName(a_color), m_snapshot(std::move(a_snapshot))
+    {
+    }
+
+    /// @brief GPU 計測で Game UI のコストを個別に識別する
+    const char *name() const noexcept override { return "GameUi"; }
+
+    /// @brief Scene と同じ Graph の Graphics Queue で記録する
+    QueueType type() const noexcept override { return QueueType::Graphics; }
+
+    /// @brief Game View の既存 Color に対応する全画面の Pipeline を作る
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        auto color = a_builder.get_texture(m_colorName);
+        if (!color.has_value())
+        {
+            return Result<void>::failure(*color.try_error());
+        }
+        m_color = color.take_value();
+        auto desc = a_builder.texture_desc(m_color);
+        if (!desc.has_value())
+        {
+            return Result<void>::failure(*desc.try_error());
+        }
+        m_format = desc.try_value()->format;
+        RootSignatureDesc root;
+        root.name = "GameUi.Root";
+        root.parameters = {{RootParameterType::ShaderResource, ShaderVisibility::Pixel, 0},
+                           {RootParameterType::Constants, ShaderVisibility::Pixel, 0, 0, 2}};
+        auto signature = a_builder.create_root_signature(std::move(root));
+        if (!signature.has_value())
+        {
+            return Result<void>::failure(*signature.try_error());
+        }
+        auto vertex = a_builder.create_shader_blob({"GameUi.VS", "Hlsl/GameUi.hlsl", "vs_main", ShaderStage::Vertex});
+        if (!vertex.has_value())
+        {
+            return Result<void>::failure(*vertex.try_error());
+        }
+        auto pixel = a_builder.create_shader_blob({"GameUi.PS", "Hlsl/GameUi.hlsl", "ps_main", ShaderStage::Pixel});
+        if (!pixel.has_value())
+        {
+            return Result<void>::failure(*pixel.try_error());
+        }
+        GraphicsPipelineStateDesc pipeline;
+        pipeline.name = "GameUi.Pipeline";
+        pipeline.rootSignature = signature.take_value();
+        pipeline.vertexShader = vertex.take_value();
+        pipeline.pixelShader = pixel.take_value();
+        pipeline.renderTargetFormat = m_format;
+        auto created = a_builder.create_graphics_pipeline(std::move(pipeline));
+        if (!created.has_value())
+        {
+            return Result<void>::failure(*created.try_error());
+        }
+        m_pipeline = created.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief Mesh 描画後の Game View Color を描画先として使用する
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        return a_builder.use(m_color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+    }
+
+    /// @brief 表示値の変更時だけ CPU で合成し、現在の GPU 枠から読み取る
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        const auto widgets = m_snapshot();
+        if (widgets.empty())
+        {
+            return Result<void>::success();
+        }
+        if (!std::ranges::equal(widgets, m_widgets))
+        {
+            auto rendered = rasterize(widgets, m_pixels);
+            if (!rendered.has_value())
+            {
+                return rendered;
+            }
+            m_widgets.assign(widgets.begin(), widgets.end());
+            ++m_generation;
+        }
+        auto *native = dynamic_cast<DX12FrameGraphContext *>(&a_context);
+        const auto index = a_context.frame_index();
+        if (!native || index >= m_frames.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "GameUi.frame_context"});
+        }
+        auto &frame = m_frames[index];
+        if (!frame.upload)
+        {
+            auto created = DX12GpuResource::create_buffer(
+                m_device, {k_pixelCount * sizeof(std::uint32_t), GpuMemoryUsage::Upload}, L"CueEngine Game UI");
+            if (!created.has_value())
+            {
+                return Result<void>::failure(*created.try_error());
+            }
+            frame.upload = created.take_value();
+        }
+        if (frame.generation != m_generation)
+        {
+            auto written = frame.upload->write(0, std::as_bytes(std::span{m_pixels}));
+            if (!written.has_value())
+            {
+                return written;
+            }
+            frame.generation = m_generation;
+        }
+        auto pipeline = a_context.set_graphics_pipeline(m_pipeline);
+        if (!pipeline.has_value())
+        {
+            return pipeline;
+        }
+        auto target = a_context.set_render_target(m_color);
+        if (!target.has_value())
+        {
+            return target;
+        }
+        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        if (!viewport.has_value())
+        {
+            return viewport;
+        }
+        return native->record_external_graphics(m_format, [&](ID3D12GraphicsCommandList &a_list)
+        {
+            a_list.SetGraphicsRootShaderResourceView(0, frame.upload->resource()->GetGPUVirtualAddress());
+            constexpr std::array<std::uint32_t, 2> size{k_width, k_height};
+            a_list.SetGraphicsRoot32BitConstants(1, static_cast<UINT>(size.size()), size.data(), 0);
+            a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            a_list.DrawInstanced(3, 1, 0, 0);
+            return Result<void>::success();
+        });
+    }
+
+  private:
+    /// @brief Graph の各 GPU 枠は自枠が空いた境界でだけ Upload を上書きする
+    struct Frame final
+    {
+        std::unique_ptr<DX12GpuResource> upload;
+        std::uint64_t generation = 0;
+    };
+
+    ID3D12Device &m_device;
+    const char *m_colorName;
+    std::function<std::span<const GameUiWidget>()> m_snapshot;
+    FrameGraphResourceHandle m_color;
+    PipelineStateHandle m_pipeline;
+    GpuTextureFormat m_format = GpuTextureFormat::Rgba8Unorm;
+    std::vector<GameUiWidget> m_widgets;
+    std::vector<std::uint32_t> m_pixels;
+    std::array<Frame, k_gpuSlots> m_frames;
+    std::uint64_t m_generation = 0;
+};
+} // namespace
+
+std::unique_ptr<FrameGraphPass> make_game_ui_pass(ID3D12Device &a_device, const char *a_color,
+                                               std::function<std::span<const GameUiWidget>()> a_snapshot)
+{
+    return std::make_unique<GameUiPass>(a_device, a_color, std::move(a_snapshot));
+}
+} // namespace cue::dx12

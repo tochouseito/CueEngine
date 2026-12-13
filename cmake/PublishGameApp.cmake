@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 4.2)
 
+if(DEFINED CUE_APP_EXECUTABLE_NAME_FILE)
+    file(READ "${CUE_APP_EXECUTABLE_NAME_FILE}" CUE_APP_EXECUTABLE_NAME)
+endif()
+
 # 成功 Marker の公開までゲームを起動可能にしない。Source / Content を変更せず、専用 App だけを更新する
 foreach(taskRequired IN ITEMS CUE_APP_SOURCE CUE_APP_EXECUTABLE CUE_APP_OUTPUT
     CUE_APP_CONFIGURATION CUE_APP_PLATFORM CUE_APP_ARCHITECTURE
@@ -116,16 +120,16 @@ if(DEFINED CUE_APP_INPUTS_SOURCE)
     cue_app_validate_path("${CUE_APP_COOK_CACHE}")
     cue_app_validate_path("${CUE_APP_SHADER_MANIFEST}")
     find_program(taskPowerShell NAMES pwsh REQUIRED)
-    set(taskTableCookerArguments)
-    if(DEFINED CUE_APP_TABLE_COOKER AND NOT CUE_APP_TABLE_COOKER STREQUAL "")
-        cue_app_validate_path("${CUE_APP_TABLE_COOKER}")
-        list(APPEND taskTableCookerArguments -DataTableCooker "${CUE_APP_TABLE_COOKER}")
+    set(taskAssetCookerArguments)
+    if(DEFINED CUE_APP_ASSET_COOKER AND NOT CUE_APP_ASSET_COOKER STREQUAL "")
+        cue_app_validate_path("${CUE_APP_ASSET_COOKER}")
+        list(APPEND taskAssetCookerArguments -AssetCooker "${CUE_APP_ASSET_COOKER}")
     endif()
     execute_process(COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File
         "${CMAKE_CURRENT_LIST_DIR}/CookGameAssets.ps1" -ContentRoot "${CUE_APP_CONTENT_ROOT}"
         -OutputFile "${taskCandidateAssets}" -StartupScene "${CUE_STARTUP_SCENE}" -ToolCache "${CUE_APP_COOK_CACHE}"
         -TargetPlatform "${CUE_APP_PLATFORM}" -TargetArchitecture "${CUE_APP_ARCHITECTURE}" -PackStartupScene
-        -ShaderManifest "${CUE_APP_SHADER_MANIFEST}" ${taskTableCookerArguments}
+        -ShaderManifest "${CUE_APP_SHADER_MANIFEST}" ${taskAssetCookerArguments}
         OUTPUT_VARIABLE taskSceneId OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 else()
     file(STRINGS "${CUE_COOKED_SCENE_ID_FILE}" taskSceneId ENCODING UTF-8)
@@ -162,11 +166,34 @@ foreach(taskRelative IN LISTS taskNewOwned taskOldOwned)
     cue_app_validate_relative("${taskRelative}")
 endforeach()
 
+# 配布名の変更でユーザーが置いた既存 exe を上書きしない。Windows の大文字小文字だけの変更は旧所有物として扱う
+set(taskPreviousExeSpelling "")
+if(EXISTS "${taskOutput}/${CUE_APP_EXECUTABLE_NAME}" AND NOT CUE_APP_EXECUTABLE_NAME IN_LIST taskOldOwned)
+    if(WIN32)
+        file(GLOB taskOutputEntries RELATIVE "${taskOutput}" "${taskOutput}/*")
+        if(NOT CUE_APP_EXECUTABLE_NAME IN_LIST taskOutputEntries)
+            string(TOLOWER "${CUE_APP_EXECUTABLE_NAME}" taskExeLower)
+            foreach(taskRelative IN LISTS taskOldOwned)
+                string(TOLOWER "${taskRelative}" taskOldLower)
+                if(taskOldLower STREQUAL taskExeLower AND taskRelative IN_LIST taskOutputEntries)
+                    set(taskPreviousExeSpelling "${taskRelative}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+    if(taskPreviousExeSpelling STREQUAL "")
+        message(FATAL_ERROR "Cue App executable name collides with an existing file: ${CUE_APP_EXECUTABLE_NAME}")
+    endif()
+endif()
+
 # 入力の確認と公開で同じ収録元を使う
 function(cue_app_source_for a_relative a_output)
     if(a_relative STREQUAL CUE_APP_EXECUTABLE_NAME)
         set("${a_output}" "${CUE_APP_EXECUTABLE}" PARENT_SCOPE)
-    elseif(a_relative STREQUAL "TracyX-BSD-3-Clause.txt" OR a_relative STREQUAL "TracyX-libbacktrace.txt")
+    elseif(a_relative STREQUAL "Jolt-MIT.txt" OR a_relative STREQUAL "LibVorbis-BSD-3-Clause.txt" OR
+           a_relative STREQUAL "LibOgg-BSD-3-Clause.txt" OR a_relative STREQUAL "TracyX-BSD-3-Clause.txt" OR
+           a_relative STREQUAL "TracyX-libbacktrace.txt")
         set("${a_output}" "${CMAKE_CURRENT_LIST_DIR}/../ThirdParty/Licenses/${a_relative}" PARENT_SCOPE)
     elseif(a_relative STREQUAL taskInputSettings)
         set("${a_output}" "${taskInputSettingsSource}" PARENT_SCOPE)
@@ -178,6 +205,7 @@ endfunction()
 # 入力の更新と公開先の欠損を小さい Source に反映し、開発用 exe の再 Link を要求する
 if(DEFINED CUE_APP_INPUTS_SOURCE)
     file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" taskFingerprint)
+    string(APPEND taskFingerprint ";${CUE_APP_EXECUTABLE_NAME}")
     set(taskNeedsRepair FALSE)
     foreach(taskInput IN ITEMS "${CUE_STARTUP_TEMPLATE}" "${CUE_PACKAGE_TEMPLATE}" "${CUE_COOKED_SCENE_ID_FILE}")
         file(SHA256 "${taskInput}" taskHash)
@@ -291,6 +319,16 @@ cue_app_publish_text("${taskOwner}" "${taskOwnerValue}")
 file(REMOVE "${taskMarker}")
 # Open Folder で IDE が Link 出力を直接起動する場合も、失敗した Build では前回の完成 Marker を使わせない
 file(REMOVE "${taskDebugMarker}")
+if(NOT taskPreviousExeSpelling STREQUAL "")
+    # 同じ File の旧表記を先に回収し、新しい表記の公開後に削除しない
+    if(IS_DIRECTORY "${taskOutput}/${taskPreviousExeSpelling}")
+        message(FATAL_ERROR "Cue old executable was replaced by a directory")
+    endif()
+    file(REMOVE "${taskOutput}/${taskPreviousExeSpelling}")
+    if(EXISTS "${taskOutput}/${taskPreviousExeSpelling}")
+        message(FATAL_ERROR "Cue old executable could not be removed: ${taskPreviousExeSpelling}")
+    endif()
+endif()
 foreach(taskRelative IN LISTS taskCopiedFiles)
     cue_app_source_for("${taskRelative}" taskFrom)
     if(NOT EXISTS "${taskFrom}" OR IS_DIRECTORY "${taskFrom}")
@@ -314,7 +352,7 @@ endif()
 
 # 前回自身が公開した File だけを回収し、User が追加した File や他の Directory は削除しない
 foreach(taskRelative IN LISTS taskOldOwned)
-    if(NOT taskRelative IN_LIST taskNewOwned)
+    if(NOT taskRelative IN_LIST taskNewOwned AND NOT taskRelative STREQUAL taskPreviousExeSpelling)
         if(IS_DIRECTORY "${taskOutput}/${taskRelative}")
             message(FATAL_ERROR "Cue old owned file was replaced by a directory")
         endif()

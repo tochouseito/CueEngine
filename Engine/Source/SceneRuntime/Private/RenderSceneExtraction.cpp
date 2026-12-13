@@ -7,6 +7,7 @@
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/PointLightComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 
@@ -22,6 +23,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         std::optional<Error> validationError;
         bool hasAllocationFailure = false;
         bool hasDirtyTransform = false;
+        bool hasLightOverflow = false;
         if (a_camera == SceneCameraSource::Main)
         {
             auto selected = a_world.main_camera();
@@ -80,14 +82,23 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                         else
                         {
                             RenderObjectData object{a_transform.world_matrix(), std::string(a_mesh.mesh_id())};
+                            object.modelMeshIndex = a_mesh.model_mesh_index();
+                            if (const auto *component = *material.try_value(); component && component->is_active())
+                            {
+                                if (!component->material_id().empty())
+                                {
+                                    object.materialId.emplace(component->material_id());
+                                }
+                                const auto slots = component->slot_overrides();
+                                object.materialSlotOverrides.reserve(slots.size());
+                                for (const auto &slot : slots)
+                                {
+                                    object.materialSlotOverrides.push_back({slot.slotId, slot.materialAssetId});
+                                }
+                            }
                             if (const auto overrideId = a_mesh.material_override(); !overrideId.empty())
                             {
                                 object.materialId.emplace(overrideId);
-                            }
-                            else if (const auto *component = *material.try_value();
-                                     component && component->is_active() && !component->material_id().empty())
-                            {
-                                object.materialId.emplace(component->material_id());
                             }
                             object.textureOverride = a_mesh.base_color_texture();
                             object.baseColorOverride = a_mesh.base_color();
@@ -128,8 +139,42 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
             });
         if (!meshes.has_value())
             return Result<SceneRenderSnapshot>::failure(*meshes.try_error());
+        auto lights = a_world.for_each<const TransformComponent, const PointLightComponent>(
+            [&](EntityHandle, const TransformComponent &a_transform, const PointLightComponent &a_light) -> Result<void>
+            {
+                if (a_transform.is_dirty())
+                {
+                    hasDirtyTransform = true;
+                }
+                else if (snapshot.pointLights.size() >= k_maxRenderPointLights)
+                {
+                    hasLightOverflow = true;
+                }
+                else
+                {
+                    try
+                    {
+                        // 位置は親子同期済みの World 値を使い、範囲は Scale から独立させる
+                        snapshot.pointLights.push_back({a_transform.world_pose().position, a_light.range,
+                                                        a_light.color, a_light.intensity});
+                    }
+                    catch (const std::bad_alloc &)
+                    {
+                        hasAllocationFailure = true;
+                    }
+                }
+                return Result<void>::success();
+            });
+        if (!lights.has_value())
+        {
+            return Result<SceneRenderSnapshot>::failure(*lights.try_error());
+        }
         if (hasAllocationFailure)
             return Result<SceneRenderSnapshot>::failure({ErrorCategory::PlatformFailure, "RenderScene.allocation"});
+        if (hasLightOverflow)
+        {
+            return Result<SceneRenderSnapshot>::failure({ErrorCategory::InvalidState, "RenderScene.point_light_capacity"});
+        }
         if (hasDirtyTransform)
             return Result<SceneRenderSnapshot>::failure(
                 {ErrorCategory::InvalidState, "RenderScene.transform_not_synchronized"});

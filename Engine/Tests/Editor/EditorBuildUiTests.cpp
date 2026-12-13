@@ -185,6 +185,31 @@ int main()
     auto run = activate(*ui, app->document(), display, *panel, "Run");
     CHECK(is_action(run, cue::EditorActionKind::RunGame));
 
+    // UTF-8 名と GPU 予算を入力し、確定操作で一括して Host へ渡す
+    cue::GameAppSettings savedSettings;
+    display.build.appSettings = &savedSettings;
+    display.build.defaultWindowTitle = "Dungeon";
+    display.build.defaultExecutableName = "Dungeon";
+    display.build.canEditAppSettings = true;
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "Window title").has_value());
+    io.AddInputCharactersUTF8("おきどころダンジョン");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "Executable name").has_value());
+    io.AddInputCharactersUTF8("4344_おきどころダンジョン");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "GPU texture budget (MiB)").has_value());
+    io.AddInputCharactersUTF8("384");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    auto pendingBuild = activate(*ui, app->document(), display, *panel, "Build");
+    CHECK(pendingBuild.has_value() && pendingBuild.try_value()->empty());
+    auto savedApp = activate(*ui, app->document(), display, *panel, "Save App Settings");
+    CHECK(is_action(savedApp, cue::EditorActionKind::SaveGameAppSettings));
+    CHECK(savedApp.try_value()->front().appSettings ==
+          cue::GameAppSettings{"おきどころダンジョン", "4344_おきどころダンジョン", 384});
+    CHECK(savedSettings == cue::GameAppSettings{});
+    display.build.appSettings = nullptr;
+
     // ログ内の書式記号は Text として描画し、所有 Buffer は展開しても変更しない
     const std::string log = "日本語 Build output\n%n %s %%\n";
     display.build.logText = log;

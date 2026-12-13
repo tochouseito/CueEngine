@@ -15,6 +15,7 @@
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/AssetId.h>
+#include <Assets/AudioClip.h>
 #include <Assets/DataTable.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/PrefabData.h>
@@ -35,6 +36,7 @@ struct MaterialResource final
 {
     MaterialAsset material;
     std::shared_ptr<const TextureResource> texture;
+    std::shared_ptr<const TextureResource> metallicRoughnessTexture;
 };
 
 /// @brief 読込済み Model と、既定 Material の所有値
@@ -44,6 +46,8 @@ struct ModelResource final
     // MeshPool は Geometry を独立して保持できる。Material の過去世代は Geometry から借用しない
     std::shared_ptr<const MeshData> mesh;
     std::shared_ptr<const MaterialResource> material;
+    // V2 のみ。Model の Slot と同順で、既定 Material を割り当てていない Slot は空
+    std::vector<std::shared_ptr<const MaterialResource>> materials;
 };
 
 /// @brief 保存形式の Scene 本文を所有する。Scene Schema の解析は利用側が行う
@@ -68,6 +72,7 @@ struct ResourceLoaders final
     std::function<Result<std::shared_ptr<const TextureResource>>(const AssetId &)> readTexture;
     std::function<Result<MaterialAsset>(const AssetId &)> readMaterial;
     std::function<Result<ModelData>(const AssetId &)> readModel;
+    std::function<Result<AudioClip>(const AssetId &, std::stop_token)> readAudio;
 };
 
 /// @brief 起動時の Loader または実行時の専用 Worker で使う型別の読込経路
@@ -81,6 +86,7 @@ struct AsyncResourceLoaders final
     std::function<Result<MemoryBuffer>(const AssetId &, std::stop_token)> readScene;
     std::function<Result<PrefabResource>(const AssetId &, std::stop_token)> readPrefab;
     std::function<Result<std::vector<std::pair<std::string, DataTable>>>(std::stop_token)> readTables;
+    std::function<Result<AudioClip>(const AssetId &, std::stop_token)> readAudio;
 };
 
 /// @brief 一利用者から見た読込の進行状態
@@ -174,6 +180,10 @@ class ResourceManager final
     /// @brief 起動用の一つの Thread で、依存先まで取消可能な同期読込を始める
     /// 読込結果の参照を保持したまま、他の操作が終わってから start_async に移行できる
     [[nodiscard]] static Result<std::unique_ptr<ResourceManager>> create_for_startup(AsyncResourceLoaders a_loaders);
+
+    /// @brief Audio の範囲 Reader を開く。I/O 待機を許容する Thread から使用する
+    /// Clip は不用意な全量読込を避けるため汎用 CPU Cache に保持しない
+    [[nodiscard]] Result<AudioClip> read_audio(std::string_view a_assetId, std::stop_token a_stop = {}) const;
 
     /// @brief 読込用 Worker と空の共有キャッシュを作る。Factory は作成中だけ借用する
     [[nodiscard]] static Result<std::unique_ptr<ResourceManager>> create_async(AsyncResourceLoaders a_loaders,

@@ -41,9 +41,10 @@ constexpr std::string_view k_fourthTextureId = "f976fb88-92ec-4df0-a1a7-0426d28a
 using textureResult = cue::Result<std::shared_ptr<const cue::TextureResource>>;
 
 /// @brief GPU を使わず、Reader の所有権と呼び出し回数だけを検証するための Texture を生成する
-textureResult load_test_texture(const cue::AssetId &a_id)
+textureResult load_test_texture(const cue::AssetId &a_id,
+                                cue::TextureColorSpace a_colorSpace = cue::TextureColorSpace::Srgb)
 {
-    cue::TextureData data{1, 1, cue::TextureColorSpace::Srgb, {std::byte{255}, {}, {}, std::byte{255}}};
+    cue::TextureData data{1, 1, a_colorSpace, {std::byte{255}, {}, {}, std::byte{255}}};
     return textureResult::success(
         std::make_shared<const cue::TextureResource>(cue::TextureResource{std::move(data), a_id.text()}));
 }
@@ -138,6 +139,56 @@ bool verify_dependency_lifetime()
     CHECK(!textureLease.expired());
     retained.reset();
     CHECK(textureLease.expired() && geometry && !geometry->positions().empty());
+    return true;
+}
+
+/// @brief Map の色空間を検証し、描画用 Material が両方の Texture を保持することを確認する
+bool verify_material_map_lifetime()
+{
+    using namespace cue;
+    bool allowLinearMap = false;
+    auto created = ResourceManager::create({
+        [&](const AssetId &a_id)
+        {
+            const auto space = allowLinearMap && a_id.text() == k_otherTextureId ? TextureColorSpace::Linear
+                                                                                : TextureColorSpace::Srgb;
+            return load_test_texture(a_id, space);
+        },
+        [](const AssetId &a_id)
+        {
+            MaterialAsset material;
+            material.assetId = a_id.text();
+            material.baseColorTexture = k_textureId;
+            material.metallicRoughness = MetallicRoughness{0.5f, 0.75f};
+            material.metallicRoughnessTexture = k_otherTextureId;
+            return Result<MaterialAsset>::success(std::move(material));
+        },
+        [](const AssetId &) { return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "Test.kind"}); },
+    });
+    const auto materialId = AssetId::parse(k_materialId, AssetKind::Material);
+    const auto textureId = AssetId::parse(k_otherTextureId, AssetKind::Texture);
+    CHECK(created.has_value() && materialId.has_value() && textureId.has_value());
+    auto manager = created.take_value();
+    const auto invalid = manager->load_material(*materialId.try_value());
+    CHECK(!invalid.has_value() &&
+          invalid.try_error()->operation.starts_with("ResourceManager.metallicRoughnessTexture.requires_linear:"));
+    allowLinearMap = true;
+    auto loaded = manager->load_material(*materialId.try_value());
+    CHECK(loaded.has_value());
+    auto material = loaded.take_value();
+    std::weak_ptr<const TextureResource> map;
+    {
+        const auto texture = manager->load_texture(*textureId.try_value());
+        CHECK(texture.has_value() && *texture.try_value() == material->metallicRoughnessTexture);
+        CHECK(material->texture && material->texture != material->metallicRoughnessTexture &&
+              material->texture->data.colorSpace == TextureColorSpace::Srgb &&
+              material->metallicRoughnessTexture->data.colorSpace == TextureColorSpace::Linear);
+        map = *texture.try_value();
+    }
+    manager.reset();
+    CHECK(!map.expired());
+    material.reset();
+    CHECK(map.expired());
     return true;
 }
 
@@ -617,6 +668,56 @@ bool verify_async_dependency_sharing()
     return true;
 }
 
+/// @brief V2 の全 Slot を同じ読込経路に乗せ、共有する Material と Texture を一度だけ読む
+bool verify_multi_mesh_materials()
+{
+    using namespace cue;
+    constexpr std::string_view otherMaterial = "7a614392-2ed8-4984-a2db-c1094a165bad";
+    TestThreadFactory factory;
+    std::atomic<int> textureReads{0};
+    std::atomic<int> materialReads{0};
+    auto loaders = test_readers([&](const AssetId &a_id, std::stop_token)
+    {
+        ++textureReads;
+        return load_test_texture(a_id);
+    });
+    loaders.readMaterial = [&, readMaterial = std::move(loaders.readMaterial)](const AssetId &a_id, std::stop_token a_stop)
+    {
+        ++materialReads;
+        return readMaterial(a_id, a_stop);
+    };
+    loaders.readModel = [readModel = std::move(loaders.readModel), otherMaterial](
+        const AssetId &a_id, std::stop_token a_stop)
+    {
+        auto loaded = readModel(a_id, a_stop);
+        if (loaded.has_value())
+        {
+            auto &model = *loaded.try_value();
+            model.asset.materialAssetId.reset();
+            model.asset.materialSlots = {{"default", "Default", std::string(k_materialId)},
+                {"c807e791-9a8a-481d-bb69-d0e56906477c", "Alternate", std::string(otherMaterial)},
+                {"c807e791-9a8a-481d-bb69-d0e56906477d", "Unassigned", std::nullopt},
+                {"c807e791-9a8a-481d-bb69-d0e56906477e", "Shared", std::string(k_materialId)}};
+            model.asset.meshes = {{"Cube", 0, static_cast<std::uint32_t>(model.mesh.positions().size()),
+                                  {{0, model.mesh.index_count(), "default"}}}};
+        }
+        return loaded;
+    };
+    auto created = ResourceManager::create_async(std::move(loaders), factory);
+    const auto modelId = AssetId::parse(k_modelId, AssetKind::Model);
+    CHECK(created.has_value() && modelId.has_value());
+    auto manager = created.take_value();
+    auto request = manager->request(*modelId.try_value());
+    CHECK(request.has_value() && wait_for_status(*request.try_value(), ResourceRequestStatus::Ready));
+    const auto model = poll_resource<ModelResource>(*request.try_value());
+    CHECK(model && !model->material && model->materials.size() == 4);
+    const auto &slots = model->materials;
+    CHECK(slots[0] && slots[1] && !slots[2] && slots[3] == slots[0] && slots[0] != slots[1] &&
+          slots[0]->texture == slots[1]->texture && slots[0]->texture);
+    CHECK(materialReads == 2 && textureReads == 1);
+    return true;
+}
+
 /// @brief 未開始の先読みを通常要求で昇格し、Queue が満杯なら別の先読みだけを退避する
 bool verify_streaming_priority()
 {
@@ -736,9 +837,11 @@ bool verify_streaming_cache()
 /// @brief 組み込み ID、依存、回収、読込の合流と取消を一つの Test Process で確認する
 int main()
 {
-    const bool passed = verify_builtin_cube() && verify_dependency_lifetime() && verify_overlapping_requests() &&
+    const bool passed = verify_builtin_cube() && verify_dependency_lifetime() && verify_material_map_lifetime() &&
+                        verify_overlapping_requests() &&
                         verify_startup_handoff() &&
                         verify_async_sharing() && verify_async_cancellation() && verify_async_dependency_failure() &&
-                        verify_async_dependency_sharing() && verify_streaming_priority() && verify_streaming_cache();
+                        verify_async_dependency_sharing() && verify_multi_mesh_materials() &&
+                        verify_streaming_priority() && verify_streaming_cache();
     return passed ? 0 : 1;
 }

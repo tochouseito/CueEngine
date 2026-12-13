@@ -65,7 +65,12 @@ namespace
                             a_material->material.source.utf8().size();
         if (a_material->material.baseColorTexture)
             bytes += a_material->material.baseColorTexture->size();
+        if (a_material->material.metallicRoughnessTexture)
+        {
+            bytes += a_material->material.metallicRoughnessTexture->size();
+        }
         bytes += texture_size(a_material->texture.get());
+        bytes += texture_size(a_material->metallicRoughnessTexture.get());
         return bytes;
     };
     return std::visit([&](const auto &a_resource) -> std::size_t
@@ -85,13 +90,29 @@ namespace
                                 a_resource->asset.source.utf8().size();
             if (a_resource->asset.materialAssetId)
                 bytes += a_resource->asset.materialAssetId->size();
+            for (const auto &mesh : a_resource->asset.meshes)
+            {
+                bytes += sizeof(ModelMesh) + mesh.name.size();
+                for (const auto &part : mesh.submeshes)
+                    bytes += sizeof(ModelSubMesh) + part.materialSlotId.size();
+            }
+            for (const auto &slot : a_resource->asset.materialSlots)
+            {
+                bytes += sizeof(ModelMaterialSlot) + slot.id.size() + slot.name.size();
+                if (slot.materialAssetId)
+                    bytes += slot.materialAssetId->size();
+            }
             if (a_resource->mesh && a_seen.insert(a_resource->mesh.get()).second)
             {
                 const auto &mesh = *a_resource->mesh;
                 bytes += sizeof(MeshData) + mesh.positions().size_bytes() + mesh.normals().size_bytes() +
                          mesh.uv0().size_bytes() + mesh.indices16().size_bytes() + mesh.indices32().size_bytes();
             }
-            return bytes + material_size(a_resource->material.get());
+            bytes += material_size(a_resource->material.get()) +
+                     a_resource->materials.size() * sizeof(std::shared_ptr<const MaterialResource>);
+            for (const auto &material : a_resource->materials)
+                bytes += material_size(material.get());
+            return bytes;
         }
         else if constexpr (std::is_same_v<T, const SceneResource>)
             return a_seen.insert(a_resource.get()).second
@@ -345,9 +366,13 @@ Result<std::unique_ptr<ResourceManager>> ResourceManager::create(ResourceLoaders
     try
     {
         return create_source({
-            [read = std::move(a_loaders.readTexture)](const AssetId &a_id, std::stop_token) { return read(a_id); },
-            [read = std::move(a_loaders.readMaterial)](const AssetId &a_id, std::stop_token) { return read(a_id); },
-            [read = std::move(a_loaders.readModel)](const AssetId &a_id, std::stop_token) { return read(a_id); },
+            .readTexture = [read = std::move(a_loaders.readTexture)](const AssetId &a_id, std::stop_token)
+            { return read(a_id); },
+            .readMaterial = [read = std::move(a_loaders.readMaterial)](const AssetId &a_id, std::stop_token)
+            { return read(a_id); },
+            .readModel = [read = std::move(a_loaders.readModel)](const AssetId &a_id, std::stop_token)
+            { return read(a_id); },
+            .readAudio = std::move(a_loaders.readAudio),
         });
     }
     catch (const std::bad_alloc &)
@@ -359,6 +384,21 @@ Result<std::unique_ptr<ResourceManager>> ResourceManager::create(ResourceLoaders
 Result<std::unique_ptr<ResourceManager>> ResourceManager::create_builtin()
 {
     return create_source({});
+}
+
+Result<AudioClip> ResourceManager::read_audio(std::string_view a_assetId, std::stop_token a_stop) const
+{
+    if (a_stop.stop_requested() || !m_state->loaders.readAudio)
+    {
+        return Result<AudioClip>::failure(
+            {ErrorCategory::InvalidState, a_stop.stop_requested() ? "AudioClip.cancelled" : "ResourceManager.no_audio"});
+    }
+    auto id = AssetId::parse(a_assetId, AssetKind::Audio);
+    if (!id.has_value())
+    {
+        return Result<AudioClip>::failure(*id.try_error());
+    }
+    return m_state->loaders.readAudio(*id.try_value(), a_stop);
 }
 
 Result<std::unique_ptr<ResourceManager>> ResourceManager::create_for_startup(AsyncResourceLoaders a_loaders)
@@ -527,23 +567,47 @@ Result<std::shared_ptr<const MaterialResource>> ResourceManager::load_material_i
         if (material.assetId != a_id.text())
             return materialResult::failure({ErrorCategory::InvalidState, "ResourceManager.material_id:" + a_id.text()});
 
-        std::shared_ptr<const TextureResource> texture;
-        if (material.baseColorTexture)
+        if (material.metallicRoughnessTexture &&
+            (!material.metallicRoughness || material.baseColorTexture == material.metallicRoughnessTexture))
         {
-            auto id = AssetId::parse(*material.baseColorTexture, AssetKind::Texture);
+            return materialResult::failure({ErrorCategory::InvalidArgument,
+                                            "ResourceManager.metallic_roughness_texture:" + a_id.text()});
+        }
+        const auto loadTexture = [&](const std::optional<std::string> &a_reference)
+            -> Result<std::shared_ptr<const TextureResource>>
+        {
+            using textureResult = Result<std::shared_ptr<const TextureResource>>;
+            if (!a_reference)
+            {
+                return textureResult::success(nullptr);
+            }
+            auto id = AssetId::parse(*a_reference, AssetKind::Texture);
             if (!id.has_value())
-                return materialResult::failure(std::move(*id.try_error()));
+            {
+                return textureResult::failure(std::move(*id.try_error()));
+            }
             // 起動用の単独 Loader では、Scene の取消を依存先の I/O まで届ける
             const auto syncStop = m_state->isStartup ? a_stop : std::stop_token{};
-            auto dependency = m_async ? typed_request_value<TextureResource>(*id.try_value(),
-                                                                            load_dependency(*id.try_value(), a_stop))
-                                      : load_texture_impl(*id.try_value(), syncStop);
-            if (!dependency.has_value())
-                return materialResult::failure(std::move(*dependency.try_error()));
-            texture = dependency.take_value();
+            return m_async ? typed_request_value<TextureResource>(*id.try_value(), load_dependency(*id.try_value(), a_stop))
+                           : load_texture_impl(*id.try_value(), syncStop);
+        };
+        auto texture = loadTexture(material.baseColorTexture);
+        if (!texture.has_value())
+        {
+            return materialResult::failure(std::move(*texture.try_error()));
         }
-        return materialResult::success(
-            std::make_shared<const MaterialResource>(MaterialResource{std::move(material), std::move(texture)}));
+        auto map = loadTexture(material.metallicRoughnessTexture);
+        if (!map.has_value())
+        {
+            return materialResult::failure(std::move(*map.try_error()));
+        }
+        if (*map.try_value() && (*map.try_value())->data.colorSpace != TextureColorSpace::Linear)
+        {
+            return materialResult::failure({ErrorCategory::InvalidArgument,
+                "ResourceManager.metallicRoughnessTexture.requires_linear:" + a_id.text()});
+        }
+        return materialResult::success(std::make_shared<const MaterialResource>(
+            MaterialResource{std::move(material), texture.take_value(), map.take_value()}));
     });
 }
 
@@ -572,23 +636,43 @@ Result<std::shared_ptr<const ModelResource>> ResourceManager::load_model_impl(co
         if (model.asset.assetId != a_id.text())
             return modelResult::failure({ErrorCategory::InvalidState, "ResourceManager.model_id:" + a_id.text()});
 
+        const auto loadMaterial = [this, a_stop](std::string_view a_assetId)
+        {
+            using materialResult = Result<std::shared_ptr<const MaterialResource>>;
+            auto id = AssetId::parse(a_assetId, AssetKind::Material);
+            if (!id.has_value())
+                return materialResult::failure(std::move(*id.try_error()));
+            const auto syncStop = m_state->isStartup ? a_stop : std::stop_token{};
+            return m_async ? typed_request_value<MaterialResource>(*id.try_value(), load_dependency(*id.try_value(), a_stop))
+                           : load_material_impl(*id.try_value(), syncStop);
+        };
+
         std::shared_ptr<const MaterialResource> material;
         if (model.asset.materialAssetId)
         {
-            auto id = AssetId::parse(*model.asset.materialAssetId, AssetKind::Material);
-            if (!id.has_value())
-                return modelResult::failure(std::move(*id.try_error()));
-            const auto syncStop = m_state->isStartup ? a_stop : std::stop_token{};
-            auto dependency = m_async ? typed_request_value<MaterialResource>(*id.try_value(),
-                                                                             load_dependency(*id.try_value(), a_stop))
-                                      : load_material_impl(*id.try_value(), syncStop);
+            auto dependency = loadMaterial(*model.asset.materialAssetId);
             if (!dependency.has_value())
                 return modelResult::failure(std::move(*dependency.try_error()));
             material = dependency.take_value();
         }
+        std::vector<std::shared_ptr<const MaterialResource>> materials;
+        materials.reserve(model.asset.materialSlots.size());
+        for (const auto &slot : model.asset.materialSlots)
+        {
+            if (!slot.materialAssetId)
+            {
+                materials.emplace_back();
+                continue;
+            }
+            // 同じ Material を使う Slot は通常の依存解決を通り、CPU 資源の所有を共有する
+            auto dependency = loadMaterial(*slot.materialAssetId);
+            if (!dependency.has_value())
+                return modelResult::failure(std::move(*dependency.try_error()));
+            materials.push_back(dependency.take_value());
+        }
         auto mesh = std::make_shared<const MeshData>(std::move(model.mesh));
         return modelResult::success(std::make_shared<const ModelResource>(
-            ModelResource{std::move(model.asset), std::move(mesh), std::move(material)}));
+            ModelResource{std::move(model.asset), std::move(mesh), std::move(material), std::move(materials)}));
     });
 }
 

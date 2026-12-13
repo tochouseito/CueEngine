@@ -36,6 +36,20 @@ function(cue_add_standalone_game_project a_file)
     cue_select_game_build_target()
     include("${taskSdkRoot}/cmake/CueVersion.cmake")
 
+    if(CUE_GAME_BUILD_APP AND CMAKE_GENERATOR MATCHES "^Visual Studio ")
+        # 深い Build Tree でも FileTracker のパス上限に達しないよう、追跡ログをユーザー別の短い場所に置く
+        string(TOLOWER "${CMAKE_BINARY_DIR}" taskTrackingWorkspace)
+        string(SHA256 taskTrackingId "${taskTrackingWorkspace}")
+        string(SUBSTRING "${taskTrackingId}" 0 16 taskTrackingId)
+        # Build Tree、Target、構成ごとに分けて MSBuild の増分ビルド用ログを共有しない
+        set(taskTrackingRoot "$(LOCALAPPDATA)/CueEngine/BuildTracking/${taskTrackingId}")
+        set(taskTrackingDirectory "${taskTrackingRoot}/$(MSBuildProjectName)/$(Configuration)/$(Platform)/")
+        list(APPEND CMAKE_VS_GLOBALS
+            "TLogLocation=${taskTrackingDirectory}"
+            "TLogLocation_ModuleDependencies=${taskTrackingDirectory}ModuleDependencies/"
+        )
+    endif()
+
     if(MSVC)
         # Editor が生成する Module と同じ CRT、文字 Code、並列 Compile の条件を使う
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
@@ -46,9 +60,9 @@ function(cue_add_standalone_game_project a_file)
     endforeach()
 
     if(CUE_GAME_BUILD_APP)
-        # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の Cooker を使用する
-        foreach(taskModule IN ITEMS Memory Assets ECS Platform Project Jobs Scene RenderData Profiler Logging
-                Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime SceneRuntime ScriptRuntime
+        # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の Asset Cooker を Cook に使う
+        foreach(taskModule IN ITEMS Memory Assets Audio ECS Platform Project Jobs Scene RenderData Profiler Logging
+                Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime Physics SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
             add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}" "${PROJECT_BINARY_DIR}/${taskModule}")
         endforeach()

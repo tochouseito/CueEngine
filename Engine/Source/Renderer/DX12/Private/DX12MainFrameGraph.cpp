@@ -744,6 +744,7 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
     {
         return Result<bool>::failure(*markResult.try_error());
     }
+    m_graph->notify_frame_submitted(a_frameIndex);
     return Result<bool>::success(true);
 }
 

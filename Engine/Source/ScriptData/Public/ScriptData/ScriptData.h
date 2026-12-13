@@ -86,6 +86,16 @@ enum class ScriptAssetKind : std::uint32_t
     Any = 3,
     ItemsTable = 4,
     ItemNamesTable = 5,
+    EnemiesTable = 6,
+    Audio = 7,
+};
+
+/// @brief 実行中の Session における音量設定の対象
+enum class ScriptAudioBus : std::uint32_t
+{
+    Master = 0,
+    Bgm = 1,
+    Sfx = 2,
 };
 
 /// @brief 読み込み可能な具体的な種別を判定する
@@ -98,12 +108,13 @@ enum class ScriptAssetKind : std::uint32_t
 /// @brief Scene 開始前に読み込むテーブル種別を判定する
 [[nodiscard]] constexpr bool is_script_table_kind(ScriptAssetKind a_kind) noexcept
 {
-    return a_kind == ScriptAssetKind::ItemsTable || a_kind == ScriptAssetKind::ItemNamesTable;
+    return a_kind == ScriptAssetKind::ItemsTable || a_kind == ScriptAssetKind::ItemNamesTable ||
+           a_kind == ScriptAssetKind::EnemiesTable;
 }
 
 /// @brief Inspector の候補を限定する永続 ID。Scene には従来の Asset 値として保存する
 template <ScriptAssetKind Kind>
-    requires(is_loadable_script_asset_kind(Kind) || is_script_table_kind(Kind))
+    requires(is_loadable_script_asset_kind(Kind) || is_script_table_kind(Kind) || Kind == ScriptAssetKind::Audio)
 struct AssetRef final
 {
     static constexpr ScriptAssetKind assetKind = Kind;
@@ -113,6 +124,7 @@ struct AssetRef final
 using TextureRef = AssetRef<ScriptAssetKind::Texture>;
 using MaterialRef = AssetRef<ScriptAssetKind::Material>;
 using ModelRef = AssetRef<ScriptAssetKind::Model>;
+using AudioRef = AssetRef<ScriptAssetKind::Audio>;
 
 /// @brief 所属する Scene 内の Object ID。実行時はその Scene Instance で解決する
 struct ScriptObjectRef final

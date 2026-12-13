@@ -78,4 +78,12 @@ struct TextureMipLayout final
 [[nodiscard]] Result<TextureData> decode_texture_dds(std::span<const std::byte> a_bytes);
 /// @brief 所有済み DDS を検証し、Mip の再複写なしで TextureData へ移す
 [[nodiscard]] Result<TextureData> decode_texture_dds(MemoryBuffer a_bytes);
+/// @brief Editor 用の DX10／旧形式 DDS を検証し、指定の色空間で圧縮形式と Mip を保持する
+/// 入力は呼出中だけ借用し、TextureData は Mip 本文を所有する
+[[nodiscard]] Result<TextureData> decode_source_texture_dds(std::span<const std::byte> a_bytes,
+                                                            TextureColorSpace a_colorSpace);
+/// @brief 圧縮形式と Mip 本文を保ち、検証済み Source を製品の DX10 Header に揃える
+/// 入力は呼出中だけ借用し、返却値は正規化後の全バイトを所有する
+[[nodiscard]] Result<std::vector<std::byte>> cook_source_texture_dds(std::span<const std::byte> a_bytes,
+                                                                    TextureColorSpace a_colorSpace);
 } // namespace cue

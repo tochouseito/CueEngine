@@ -76,15 +76,27 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         const auto &api = state->api;
         const bool supportsExtendedProperties = version > CUE_SCRIPT_ABI_VERSION_8;
         const bool supportsLifecycle = version > CUE_SCRIPT_ABI_VERSION_10;
-        const auto apiSize = supportsLifecycle ? sizeof(CueScriptModuleApi)
-                             : supportsExtendedProperties ? offsetof(CueScriptModuleApi, enable)
-                                                          : offsetof(CueScriptModuleApi, set_extended_property);
+        const bool supportsCollision = version > CUE_SCRIPT_ABI_VERSION_14;
+        // 追加入口の有無に応じて当時の Table 長を検証する
+        std::size_t apiSize = offsetof(CueScriptModuleApi, set_extended_property);
+        if (supportsCollision)
+        {
+            apiSize = sizeof(CueScriptModuleApi);
+        }
+        else if (supportsLifecycle)
+        {
+            apiSize = offsetof(CueScriptModuleApi, collision);
+        }
+        else if (supportsExtendedProperties)
+        {
+            apiSize = offsetof(CueScriptModuleApi, enable);
+        }
         if (api.abiVersion != version || api.structSize != apiSize ||
             api.pointerSize != sizeof(void *) || api.configuration != static_cast<std::uint32_t>(a_configuration) ||
             !api.context || !api.type_count || !api.type_info || !api.property_info || !api.create ||
             !api.set_property || !api.start || !api.update || !api.stop || !api.destroy || !api.set_active ||
             (supportsExtendedProperties && (!api.set_extended_property || !api.property_option)) ||
-            (supportsLifecycle && (!api.enable || !api.disable)))
+            (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision))
             return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.abi_mismatch"});
         const auto count = api.type_count(api.context);
         if (count > k_maxScriptTypes)
@@ -128,6 +140,10 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
                 if (version > CUE_SCRIPT_ABI_VERSION_12)
                 {
                     descriptor.assetKind = static_cast<ScriptAssetKind>(property.assetKind);
+                    if (version <= CUE_SCRIPT_ABI_VERSION_16 && descriptor.assetKind == ScriptAssetKind::Audio)
+                    {
+                        return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_asset_abi"});
+                    }
                 }
                 if (supportsExtendedProperties)
                 {

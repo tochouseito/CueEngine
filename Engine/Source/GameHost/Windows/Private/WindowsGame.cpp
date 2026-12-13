@@ -20,6 +20,7 @@
 #include <Assets/ResourceManager.h>
 #include <Assets/ShaderData.h>
 #include <DX12/DX12Backend.h>
+#include <DX12/DX12MeshPool.h>
 #include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Foundation/Windows/UtfConversion.h>
@@ -35,6 +36,7 @@
 #include <SceneRender/SceneRenderer.h>
 #include <ScriptRuntime/ScriptModule.h>
 #include <WindowsHost/SceneAssets.h>
+#include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
 
 #include "AppValidation.h"
@@ -100,7 +102,10 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
     }
 
     const bool needsPack = !looseScene || std::ranges::any_of(looseScene->descriptor().objects, [](const auto &a_object)
-    { return a_object.material.has_value() || (a_object.mesh && a_object.mesh->assetId != k_cubeMeshId); });
+    {
+        return a_object.material.has_value() || !a_object.materialSlotOverrides.empty() ||
+               (a_object.mesh && a_object.mesh->assetId != k_cubeMeshId);
+    });
     auto source = std::make_unique<ProductPack>();
     auto allocator = MemoryAllocator::create();
     if (!allocator.has_value())
@@ -218,7 +223,8 @@ Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScri
         return sessionResult::failure(*module.try_error());
     a_metrics.isStaticRegistration = true;
     auto session = GameSession::create(a_scene, module.take_value(), report_script, &a_resources,
-                                       std::move(a_loading), std::move(a_inputActions));
+                                       std::move(a_loading), std::move(a_inputActions),
+                                       create_windows_session_audio(&a_resources));
     if (!session.has_value())
         return session;
     auto snapshot = (*session.try_value())->snapshot();
@@ -237,12 +243,16 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     std::chrono::steady_clock::duration assetPreparationDuration{};
     // 読込 Worker を Host の JobSystem より先に止め、Pack と Allocator は最後まで維持する
     std::unique_ptr<ProductPack> runtimeSource;
-    std::unique_ptr<GameSession> session;
     std::unique_ptr<ISceneRenderer> renderer;
+    JobSystem *assetJobs = nullptr;
     std::vector<SceneMaterialDesc> activeMaterials;
+    std::vector<SceneMaterialDesc> preparedMaterials;
     RuntimeSceneTextures textures;
+    // 停止時に Session が未公開の Scene を取り消すため、Renderer と捕捉先を先に構築する
+    std::unique_ptr<GameSession> session;
     WindowsGameInput input;
     dx12::DX12PipelineManager *pipelines = nullptr;
+    dx12::DX12MeshPool *meshPool = nullptr;
     WindowsHost *windowHost = nullptr;
     WindowsHostConfig config;
     config.window = {a_startup.windowTitle, {a_startup.windowWidth, a_startup.windowHeight}};
@@ -348,6 +358,17 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             return Result<void>::failure(*created.try_error());
         renderer = created.take_value();
         auto published = renderer->set_assets(assets.render.meshes, assets.render.materials);
+        if (a_options.report)
+        {
+            const auto usage = renderer->texture_usage();
+            a_metrics.startupTextureTableSlots = usage.tableSlots;
+            a_metrics.startupResidentTextureCount = usage.residentCount;
+            a_metrics.startupResidentTextureBytes = usage.residentBytes;
+            a_metrics.peakResidentTextureCount = usage.residentCount;
+            a_metrics.peakResidentTextureBytes = usage.residentBytes;
+            a_metrics.finalResidentTextureCount = usage.residentCount;
+            meshPool = dynamic_cast<dx12::DX12MeshPool *>(a_backend.get_mesh_pool());
+        }
         if (published.has_value())
         {
             // Texture 上書きは、現在公開中の Material の Base Color を参照する
@@ -367,19 +388,18 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             return Result<void>::success();
         // I/O 成功後の最初の Frame で Owner Thread に World を構築する
         runtimeSource = std::move(content->source);
-        JobSystem *jobs = nullptr;
         if (runtimeSource->pack)
         {
             auto initializedJobs = windowHost->job_system();
             if (!initializedJobs.has_value())
                 return Result<void>::failure(*initializedJobs.try_error());
-            jobs = *initializedJobs.try_value();
+            assetJobs = *initializedJobs.try_value();
         }
-        auto started = start_runtime_resources(*runtimeSource, jobs, a_startup);
+        auto started = start_runtime_resources(*runtimeSource, assetJobs, a_startup);
         if (!started.has_value())
             return started;
         SceneLoadingConfig loading;
-        loading.jobs = jobs;
+        loading.jobs = assetJobs;
         if (runtimeSource->pack)
         {
             loading.parseScene = [&](const SceneResource &a_resource) -> Result<Scene>
@@ -399,8 +419,8 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         }
         loading.startupModels = std::move(runtimeSource->startupAssets.models);
         loading.startupMaterials = std::move(runtimeSource->startupAssets.materials);
-        loading.publishAssets = [&](std::span<const std::shared_ptr<const ModelResource>> a_models,
-                                    std::span<const std::shared_ptr<const MaterialResource>> a_materials)
+        const auto renderAssets = [](std::span<const std::shared_ptr<const ModelResource>> a_models,
+                                     std::span<const std::shared_ptr<const MaterialResource>> a_materials)
         {
             std::vector<SceneMeshDesc> meshes;
             std::vector<SceneMaterialDesc> materials;
@@ -410,19 +430,50 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             {
                 if (model->asset.assetId != k_cubeMeshId)
                 {
-                    meshes.push_back({model->asset.assetId, model->mesh});
+                    meshes.push_back(make_scene_mesh_desc(model->asset, model->mesh));
                 }
             }
             for (const auto &material : a_materials)
             {
-                materials.push_back({material->material.assetId, material->material.baseColor, material->texture});
+                materials.push_back({material->material.assetId, material->material.baseColor, material->texture,
+                                     material->material.metallicRoughness, material->metallicRoughnessTexture});
             }
-            auto published = textures.replace_scene_assets(*renderer, meshes, materials);
+            return std::pair{std::move(meshes), std::move(materials)};
+        };
+        loading.publishAssets = [&, renderAssets](auto a_models, auto a_materials, bool a_isUnloading)
+        {
+            auto [meshes, materials] = renderAssets(a_models, a_materials);
+            auto published = textures.replace_scene_assets(*renderer, meshes, materials, a_isUnloading);
             if (published.has_value())
             {
                 activeMaterials = std::move(materials);
             }
             return published;
+        };
+        loading.prepareAssets.begin = [&, renderAssets, assetJobs](auto a_models, auto a_materials)
+        {
+            auto [meshes, materials] = renderAssets(a_models, a_materials);
+            auto started = textures.begin_scene_assets(*renderer, meshes, materials, assetJobs);
+            if (started.has_value())
+            {
+                preparedMaterials = std::move(materials);
+            }
+            return started;
+        };
+        loading.prepareAssets.poll = [&]() { return textures.poll_scene_assets(*renderer); };
+        loading.prepareAssets.commit = [&]()
+        {
+            auto committed = textures.commit_scene_assets(*renderer);
+            if (committed.has_value())
+            {
+                activeMaterials = std::move(preparedMaterials);
+            }
+            return committed;
+        };
+        loading.prepareAssets.cancel = [&]()
+        {
+            textures.cancel_scene_assets(*renderer);
+            preparedMaterials.clear();
         };
         auto created = start_session(content->scene, a_entry, a_metrics, *runtimeSource->resources,
                                      std::move(a_inputActions), std::move(loading));
@@ -444,12 +495,21 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         if (!snapshot.has_value())
             return Result<void>::failure(*snapshot.try_error());
         observe_app_snapshot(a_metrics, *snapshot.try_value());
-        auto bound = textures.prepare_frame(*renderer, activeMaterials, *snapshot.try_value());
+        auto bound = textures.prepare_frame(*renderer, activeMaterials, *snapshot.try_value(), assetJobs);
         if (!bound.has_value())
             return Result<void>::failure(*bound.try_error());
         auto published = renderer->publish_frame(a_frame.frameIndex, snapshot.take_value());
-        if (published.has_value() && a_options.report && *bound.try_value())
-            ++a_metrics.textureOverrideFrames;
+        if (published.has_value() && a_options.report)
+        {
+            if (*bound.try_value())
+            {
+                ++a_metrics.textureOverrideFrames;
+            }
+            const auto usage = renderer->texture_usage();
+            a_metrics.peakResidentTextureCount = (std::max)(a_metrics.peakResidentTextureCount, usage.residentCount);
+            a_metrics.peakResidentTextureBytes = (std::max)(a_metrics.peakResidentTextureBytes, usage.residentBytes);
+            a_metrics.finalResidentTextureCount = usage.residentCount;
+        }
         return published;
     };
     config.callbacks.recordFrame = [&](std::uint64_t a_frame, std::stop_token a_stop, const FrameCallback &a_record)
@@ -457,8 +517,27 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     config.callbacks.reconfigureRenderer = [&](IBackend &, std::uint32_t, std::uint32_t)
     { return renderer->discard_pending(); };
     config.callbacks.shutdownWindow = [&]() { return renderer ? renderer->shutdown() : Result<void>::success(); };
+    const auto stopSession = [&]() -> Result<void>
+    {
+        if (!session)
+        {
+            return Result<void>::success();
+        }
+        auto active = std::move(session);
+        a_metrics.completedSimulationTicks = active->completed_ticks();
+        return active->shutdown();
+    };
     config.callbacks.shutdownRuntimeWorkers = [&]
-    { return runtimeSource ? runtimeSource->resources->shutdown() : Result<void>::success(); };
+    {
+        // Audio の I/O と Voice を回収してから、借用先の Asset Reader と実行ログを停止する
+        auto stopped = stopSession();
+        auto drained = runtimeSource ? runtimeSource->resources->shutdown() : Result<void>::success();
+        if (!stopped.has_value() && !drained.has_value())
+        {
+            report_failure(*drained.try_error(), false);
+        }
+        return stopped.has_value() ? std::move(drained) : std::move(stopped);
+    };
     WindowsHost host(std::move(config));
     windowHost = &host;
     const auto startupStarted = std::chrono::steady_clock::now();
@@ -503,7 +582,12 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         if (a_options.maxFrames != 0 && a_metrics.completedRenders >= a_options.maxFrames)
             break;
     }
-    // Worker / GPU の停止を先に完了し、後で Script と World を停止する
+    // 停止処理でまとめて返す範囲を除き、実行中に回収した分だけを記録する
+    if (meshPool)
+    {
+        a_metrics.reclaimedMeshRanges = meshPool->reclaimed_range_count();
+    }
+    // Frame を停止してから、Session、Audio、Asset Worker をこの順で回収する
     auto stopped = host.shutdown();
     if (!stopped.has_value())
     {
@@ -512,17 +596,13 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         else
             failure = *stopped.try_error();
     }
-    if (session)
+    auto shutdown = stopSession();
+    if (!shutdown.has_value())
     {
-        a_metrics.completedSimulationTicks = session->completed_ticks();
-        auto shutdown = session->shutdown();
-        if (!shutdown.has_value())
-        {
-            if (failure)
-                report_failure(*shutdown.try_error(), false);
-            else
-                failure = *shutdown.try_error();
-        }
+        if (failure)
+            report_failure(*shutdown.try_error(), false);
+        else
+            failure = *shutdown.try_error();
     }
     a_metrics.textureBudgetRejections = textures.budget_rejections();
     a_metrics.hasNormalShutdown = !failure;

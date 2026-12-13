@@ -5,16 +5,20 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <stop_token>
 #include <string_view>
 #include <vector>
 
 #include <DX12/DX12GpuResource.h>
 #include <SceneRender/SceneRenderer.h>
 
+#include "DX12SceneUploadBudget.h"
+
 namespace cue::dx12
 {
-// HLSL の Texture Table と同じ上限。0 は未指定のために予約する
-inline constexpr std::uint32_t k_sceneTextureCount = 64;
+// 0 は未指定のために予約する。拡張 Variant が利用できる場合だけ枠を広げる
+inline constexpr std::uint32_t k_sceneTextureCount = 128;
+inline constexpr std::uint32_t k_extendedSceneTextureCount = 256;
 
 /// @brief Texture Pool 内の Slot と、その Slot が参照する GPU 資源の世代
 struct DX12TextureHandle final
@@ -35,7 +39,8 @@ struct DX12SceneTexture final
 struct DX12TextureTable final
 {
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-    std::array<std::shared_ptr<const DX12SceneTexture>, k_sceneTextureCount> slots{};
+    std::uint32_t slotCount = k_sceneTextureCount;
+    std::array<std::shared_ptr<const DX12SceneTexture>, k_extendedSceneTextureCount> slots{};
 
     /// @brief Table 内で同じ Asset ID に対応する Texture の世代を取得する
     [[nodiscard]] DX12TextureHandle find(std::string_view a_assetId) const noexcept;
@@ -56,6 +61,7 @@ struct DX12TextureUpload final
 
 struct DX12TextureUpdate final
 {
+    SceneUploadReservation reservation;
     std::shared_ptr<const DX12TextureTable> table;
     std::vector<DX12TextureUpload> uploads;
 };
@@ -71,16 +77,24 @@ class DX12TexturePool final
 {
 public:
     /// @brief 現行 Table の GPU Texture の常駐上限を設定する。0 は Texture を許可しない
-    explicit DX12TexturePool(std::uint64_t a_budgetBytes = k_textureDataByteLimit) noexcept;
-    /// @brief 現行 Table を保持したまま、変更のある Texture と次の Table を用意する
+    explicit DX12TexturePool(std::uint64_t a_budgetBytes = k_textureDataByteLimit,
+                             bool a_useExtendedTable = false) noexcept;
+    /// @brief Heap と描画 Root Signature の共通 Slot 数を返す
+    [[nodiscard]] std::uint32_t slot_count() const noexcept
+    {
+        return m_slotCount;
+    }
+    /// @brief 候補用の Pool コピーから変更のある Texture と次の Table を準備できる
+    /// 現行 Pool と共有する Table は読み取り専用。取消時は候補の所有資源を戻す
     [[nodiscard]] Result<DX12TextureUpdate> prepare(ID3D12Device &a_device, const sceneTextureSources &a_sources,
-                                                    bool a_clearCache);
+        bool a_clearCache, std::stop_token a_stop = {}, const std::shared_ptr<SceneUploadBudget> &a_budget = {}) const;
     /// @brief Copy 完了後に次の Table を採用する。停止時は nullptr で所有権を返す
     void publish(std::shared_ptr<const DX12TextureTable> a_table) noexcept;
 
 private:
     std::shared_ptr<const DX12TextureTable> m_table;
     std::uint64_t m_budgetBytes = k_textureDataByteLimit;
+    const std::uint32_t m_slotCount;
     std::uint64_t m_generation = 0;
 };
 } // namespace cue::dx12

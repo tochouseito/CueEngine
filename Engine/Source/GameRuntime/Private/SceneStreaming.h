@@ -51,6 +51,7 @@ class SceneStreaming final
 
     struct Request final
     {
+        SceneInstanceHandle owner;
         ResourceRequest file;
         ParsedDefinition definition;
         std::optional<ParseWork> parse;
@@ -63,8 +64,8 @@ class SceneStreaming final
         bool willUnload = false;
     };
 
-    /// @brief 同じファイルの I/O を共有し、別の Instance 用の要求番号を返す
-    [[nodiscard]] Result<std::uint64_t> request(std::string_view a_id, AssetKind a_kind);
+    /// @brief I/O を共有し、公開までは要求元の Instance に紐付ける
+    [[nodiscard]] Result<std::uint64_t> request(SceneInstanceHandle a_owner, std::string_view a_id, AssetKind a_kind);
     /// @brief 読込、公開、取消の状態を待機せず返す
     [[nodiscard]] Result<std::uint32_t> status(std::uint64_t a_ticket) const;
     /// @brief 公開済み Instance または診断を返す
@@ -83,8 +84,14 @@ class SceneStreaming final
         const std::function<Result<Scene>(const SceneResource &)> &a_parseScene);
     /// @brief 解析 Job を投入または回収し、定義を取得できたときだけ true を返す
     [[nodiscard]] Result<bool> prepare_definition(Request &a_request);
-    /// @brief 解析済み定義を実体化し、準備済みの描画資源と同じ境界で公開する
-    [[nodiscard]] Result<void> activate(World &a_world, const ScriptSystem &a_scripts, Request &a_request);
+    /// @brief 解析済み定義を実体化し、描画資源と同時に公開する。準備中なら false を返す
+    [[nodiscard]] Result<bool> activate(World &a_world, const ScriptSystem &a_scripts, Request &a_request);
+    /// @brief 準備中の候補を保持し、次の更新で描画準備から続ける
+    [[nodiscard]] Result<bool> prepare_assets(Request &a_request);
+    /// @brief 未公開の候補だけを捨てる。必要なら同じ要求が次回に準備をやり直す
+    void cancel_prepared_assets();
+    /// @brief 起動 Scene、公開済み Instance、追加する候補に必要な資源を集計する
+    [[nodiscard]] AssetSet collect_assets(const Request *a_addition, bool a_applyUnloads) const;
     /// @brief Startup と動的 Instance が共有する描画資源を重複なく公開する
     [[nodiscard]] Result<void> publish(const Request *a_addition = nullptr, bool a_applyUnloads = false);
     /// @brief 失敗・取消の情報だけを残し、保持していた CPU 資源を返す
@@ -96,6 +103,12 @@ class SceneStreaming final
     AssetSet m_startupAssets;
     AssetSet m_published;
     std::map<std::uint64_t, Request> m_requests;
+    struct PreparedAssets final
+    {
+        const Request *request;
+        AssetSet assets;
+    };
+    std::optional<PreparedAssets> m_preparedAssets;
     std::uint64_t m_nextTicket = 1;
     bool m_willUnloadStartup = false;
 };

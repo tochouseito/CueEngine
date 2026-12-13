@@ -23,6 +23,13 @@ namespace cue
 {
 template <typename... Args> class ScriptEvent;
 
+/// @brief 固定 Tick 後の接触通知。other は非所有で Exit では失効している場合がある
+struct ScriptCollision final
+{
+    GameObjectRef other;
+    bool isTrigger = false;
+};
+
 /// @brief ゲーム側で継承する実行単位。生成・破棄は Game Module、呼出順は ScriptSystem が管理する
 /// Callback は World の Owner Thread 上で直列実行する。GameObject の借用を Member に保持しない
 class Behaviour
@@ -55,6 +62,18 @@ class Behaviour
     {
         throw Error{ErrorCategory::InvalidState, "Behaviour.update_missing"};
     }
+    /// @brief 形状の組が接触・重複を開始した Tick の物理更新後に受け取る
+    virtual void OnCollisionEnter(const ScriptCollision &)
+    {
+    }
+    /// @brief 前回の Tick から続く接触・重複を物理更新後に受け取る
+    virtual void OnCollisionStay(const ScriptCollision &)
+    {
+    }
+    /// @brief 接触・重複が終わったことを受け取る。破棄済みの相手は other が false になる
+    virtual void OnCollisionExit(const ScriptCollision &)
+    {
+    }
     /// @brief 開始した Instance を一度だけ停止する。部分初期化の回収も担当する
     [[nodiscard]] virtual Result<void> stop(GameObject &)
     {
@@ -85,7 +104,39 @@ class Behaviour
     {
         script::require(game_object().report(a_severity, a_message));
     }
-    /// @brief 現在の Script Callback の時間を返す。更新以外はゼロ
+
+    /// @brief 割り当て済み効果音の再生を予約する。World Owner 上の Callback 中にだけ使う
+    /// 音源の読込完了を待たず、要求時の失敗は現在の Script 実行境界へ伝える
+    void play_sound(const AudioRef &a_clip, float a_gain = 1.0f) const
+    {
+        script::require(game_object().play_sound(a_clip.id, a_gain));
+    }
+
+    /// @brief 実行中の Session の音量を設定する。値は 0〜1 で、永続化はゲーム側が行う
+    /// World Owner 上の Callback 中にだけ使い、失敗は現在の Script 実行境界へ伝える
+    void set_audio_volume(ScriptAudioBus a_bus, float a_volume) const
+    {
+        script::require(game_object().set_audio_volume(a_bus, a_volume));
+    }
+
+    /// @brief update で指定した単一行の文字列を、その Tick の Game View に重ねる
+    void ui_label(GameUiRect a_rect, std::string_view a_text) const
+    {
+        (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_LABEL, a_rect, a_text));
+    }
+
+    /// @brief Game View でボタンが押された更新だけ true を返す
+    [[nodiscard]] bool ui_button(GameUiRect a_rect, std::string_view a_text) const
+    {
+        return script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BUTTON, a_rect, a_text));
+    }
+
+    /// @brief HP などの 0〜1 の割合をゲーム画面に表示する
+    void ui_bar(GameUiRect a_rect, float a_fraction) const
+    {
+        (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BAR, a_rect, {}, a_fraction));
+    }
+    /// @brief 更新と接触通知では固定 Tick の時間を返す。ほかの Callback ではゼロ
     [[nodiscard]] std::chrono::nanoseconds delta_time() const noexcept
     {
         return m_callback ? m_callback->update.deltaTime : std::chrono::nanoseconds{};
@@ -322,7 +373,7 @@ class Behaviour
         requires(is_script_table_kind(Kind))
     [[nodiscard]] auto open_table(const AssetRef<Kind> &a_ref) const
     {
-        using rowType = std::conditional_t<Kind == ScriptAssetKind::ItemsTable, ItemRow, ItemNameRow>;
+        using rowType = typename detail::ScriptTableTraits<Kind>::rowType;
         const auto object = game_object();
         (void)script::require(detail::ScriptTableAccess::read(object, a_ref.id, Kind, {}));
         return ScriptTable<rowType>(a_ref.id, object.handle().world);

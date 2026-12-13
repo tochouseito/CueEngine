@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,12 +32,22 @@ struct SceneViewDebugScene final
 };
 
 /// @brief 描画登録済み Geometry の Local Bounds と、クリック判定で使う読み取り専用の CPU Geometry
+struct SceneViewMeshRange final
+{
+    math::float3 minimum;
+    math::float3 maximum;
+    std::uint32_t firstIndex = 0;
+    std::uint32_t indexCount = 0;
+};
+
+/// @brief 全ページと個々の ModelMesh の選択データを同じ CPU Geometry に結び付ける
 struct SceneViewMeshBounds final
 {
     std::string assetId;
     math::float3 minimum;
     math::float3 maximum;
     std::shared_ptr<const MeshData> mesh;
+    std::vector<SceneViewMeshRange> modelMeshes;
 };
 
 /// @brief Scene と同じ親順序から、非均一 Scale と独立した回転を含む表示用の姿勢を作る

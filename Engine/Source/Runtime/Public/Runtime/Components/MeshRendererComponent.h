@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <optional>
@@ -25,15 +26,21 @@ class MeshRendererComponent final : public ecs::IComponentTag
     /// @brief 組み込み Cube を参照する Component を作る
     MeshRendererComponent() = default;
 
-    /// @brief 対応する ID を検証して所有する。失敗時は旧参照を保持する
-    [[nodiscard]] Result<void> set_mesh_id(std::string_view a_assetId)
+    /// @brief Mesh 参照を所有する。Index を省くと Model 全体を選ぶ。失敗時は旧参照を保持する
+    [[nodiscard]] Result<void> set_mesh_id(std::string_view a_assetId,
+                                         std::optional<std::uint32_t> a_modelMeshIndex = {})
     {
         if (!is_valid_mesh_asset_id(a_assetId))
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.asset"});
+        if (a_modelMeshIndex && a_assetId == k_cubeMeshId)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.model_mesh"});
+        }
         try
         {
             std::string candidate(a_assetId);
             m_assetId = std::move(candidate);
+            m_modelMeshIndex = a_modelMeshIndex;
             return Result<void>::success();
         }
         catch (const std::bad_alloc &)
@@ -46,6 +53,12 @@ class MeshRendererComponent final : public ecs::IComponentTag
     [[nodiscard]] std::string_view mesh_id() const noexcept
     {
         return m_assetId;
+    }
+
+    /// @brief Model 内の Mesh 番号を所有値で返す
+    [[nodiscard]] std::optional<std::uint32_t> model_mesh_index() const noexcept
+    {
+        return m_modelMeshIndex;
     }
 
     /// @brief 描画に登録済みの Material を指定する。空なら Scene の Material 指定へ戻す
@@ -109,5 +122,6 @@ class MeshRendererComponent final : public ecs::IComponentTag
     std::string m_materialOverride;
     std::shared_ptr<const TextureResource> m_texture;
     std::optional<std::array<float, 4>> m_color;
+    std::optional<std::uint32_t> m_modelMeshIndex;
 };
 } // namespace cue

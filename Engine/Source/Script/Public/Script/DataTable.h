@@ -23,26 +23,56 @@ struct ItemRow final
     std::int32_t price;
 };
 
-/// @brief アイテム表示名表の一行を所有値として保持する
+/// @brief 表示名表の一行を所有する。旧 CSV の英語名は空を返す
 struct ItemNameRow final
 {
     std::string ja;
+    std::optional<std::string> en;
+};
+
+/// @brief 敵表の一行を所有する。攻撃間隔はミリ秒で保持する
+struct EnemyRow final
+{
+    std::string nameKey;
+    std::int32_t hp;
+    std::int32_t attack;
+    std::int32_t attackIntervalMs;
 };
 
 namespace detail
 {
+template <ScriptAssetKind Kind> struct ScriptTableTraits;
+
+template <> struct ScriptTableTraits<ScriptAssetKind::ItemsTable>
+{
+    using rowType = ItemRow;
+};
+
+template <> struct ScriptTableTraits<ScriptAssetKind::ItemNamesTable>
+{
+    using rowType = ItemNameRow;
+};
+
+template <> struct ScriptTableTraits<ScriptAssetKind::EnemiesTable>
+{
+    using rowType = EnemyRow;
+};
+
 template <typename Row>
-concept scriptTableRow = std::same_as<Row, ItemRow> || std::same_as<Row, ItemNameRow>;
+concept scriptTableRow = std::same_as<Row, ItemRow> || std::same_as<Row, ItemNameRow> || std::same_as<Row, EnemyRow>;
 
 template <scriptTableRow Row>
-inline constexpr ScriptAssetKind k_tableKind = std::same_as<Row, ItemRow> ? ScriptAssetKind::ItemsTable
-                                                                          : ScriptAssetKind::ItemNamesTable;
+inline constexpr ScriptAssetKind k_tableKind = std::same_as<Row, ItemRow> ? ScriptAssetKind::ItemsTable :
+    std::same_as<Row, EnemyRow> ? ScriptAssetKind::EnemiesTable : ScriptAssetKind::ItemNamesTable;
 
 struct ScriptTableRecord final
 {
     std::string text;
+    std::optional<std::string> en;
     std::int32_t attack;
     std::int32_t price;
+    std::int32_t hp;
+    std::int32_t attackIntervalMs;
 };
 
 class ScriptTableAccess final
@@ -83,9 +113,13 @@ template <detail::scriptTableRow Row> class ScriptTable final
         {
             return Row{std::move(record->text), record->attack, record->price};
         }
+        else if constexpr (std::same_as<Row, EnemyRow>)
+        {
+            return Row{std::move(record->text), record->hp, record->attack, record->attackIntervalMs};
+        }
         else
         {
-            return Row{std::move(record->text)};
+            return Row{std::move(record->text), std::move(record->en)};
         }
     }
 

@@ -239,6 +239,11 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
         return RecordResult::failure(
             {ErrorCategory::PlatformFailure, "ID3D12GraphicsCommandList.GetDevice", deviceResult});
     }
+    auto buffers = a_resources.prepare_buffers(a_plan);
+    if (!buffers.has_value())
+    {
+        return buffers;
+    }
     try
     {
         a_prepared.resources.assign(a_plan.resources().size(), nullptr);

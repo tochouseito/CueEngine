@@ -19,26 +19,83 @@ CueScriptString borrow(std::string_view a_text) noexcept
 }
 } // namespace
 
+Result<bool> GameObject::submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
+                                        float a_fraction) const
+{
+    if (m_api.structSize < offsetof(CueScriptEngineApi, play_sound) || !m_api.game_ui)
+    {
+        return Result<bool>::failure({ErrorCategory::InvalidState, "Script.game_ui.unavailable"});
+    }
+    if (a_text.size() > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return Result<bool>::failure({ErrorCategory::InvalidArgument, "Script.game_ui.text_size"});
+    }
+    const CueScriptUiWidget widget{a_kind, a_rect.x, a_rect.y, a_rect.width, a_rect.height, a_fraction,
+                                   borrow(a_text)};
+    std::uint32_t activated = 0;
+    auto submitted = script_result(m_api.game_ui(m_api.context, &widget, &activated));
+    return submitted.has_value() ? Result<bool>::success(activated != 0)
+                                 : Result<bool>::failure(*submitted.try_error());
+}
+
+Result<void> GameObject::play_sound(std::string_view a_clipId, float a_gain) const
+{
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_16 ||
+        m_api.structSize < offsetof(CueScriptEngineApi, set_audio_volume) || !m_api.play_sound)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.play_sound.unavailable"});
+    }
+    if (a_clipId.size() > k_maxScriptPropertyTextBytes)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.play_sound.clip_id"});
+    }
+    return script_result(m_api.play_sound(m_api.context, borrow(a_clipId), a_gain));
+}
+
+Result<void> GameObject::set_audio_volume(ScriptAudioBus a_bus, float a_volume) const
+{
+    constexpr auto k_fieldEnd =
+        offsetof(CueScriptEngineApi, set_audio_volume) + sizeof(CueScriptEngineApi::set_audio_volume);
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_16 || m_api.structSize < k_fieldEnd || !m_api.set_audio_volume)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.audio_volume.unavailable"});
+    }
+    return script_result(m_api.set_audio_volume(m_api.context, static_cast<std::uint32_t>(a_bus), a_volume));
+}
+
 Result<std::optional<detail::ScriptTableRecord>> detail::ScriptTableAccess::read(
     const GameObject &a_object, std::string_view a_assetId, ScriptAssetKind a_kind, std::string_view a_rowId)
 {
     using TableResult = Result<std::optional<ScriptTableRecord>>;
     auto &api = a_object.m_api;
-    if (api.abiVersion <= CUE_SCRIPT_ABI_VERSION_13 || api.structSize < sizeof(CueScriptEngineApi) ||
-        !api.read_table_row)
-    {
-        return TableResult::failure({ErrorCategory::InvalidState, "Script.table_api"});
-    }
     if (a_assetId.empty() || a_assetId.size() > k_maxScriptPropertyTextBytes ||
         a_rowId.size() > (std::numeric_limits<std::uint32_t>::max)() || !is_script_table_kind(a_kind))
     {
         return TableResult::failure({ErrorCategory::InvalidArgument, "Script.table_id"});
     }
 
-    CueScriptTableRow row{};
-    auto read = script_result(api.read_table_row(api.context, borrow(a_assetId),
-                                               static_cast<std::uint32_t>(a_kind), borrow(a_rowId), &row));
-    if (auto *error = read.try_error())
+    CueScriptTableRowV2 row{};
+    CueScriptStatus status{};
+    const auto kind = static_cast<std::uint32_t>(a_kind);
+    constexpr auto k_rowV2 = offsetof(CueScriptEngineApi, read_table_row_v2);
+    constexpr auto k_rowV2End = k_rowV2 + sizeof(CueScriptEngineApi::read_table_row_v2);
+    if (api.abiVersion > CUE_SCRIPT_ABI_VERSION_15 && api.structSize >= k_rowV2End && api.read_table_row_v2)
+    {
+        status = api.read_table_row_v2(api.context, borrow(a_assetId), kind, borrow(a_rowId), &row);
+    }
+    else if (a_kind != ScriptAssetKind::EnemiesTable && api.abiVersion > CUE_SCRIPT_ABI_VERSION_13 &&
+             api.structSize >= k_rowV2 && api.read_table_row)
+    {
+        CueScriptTableRow legacy{};
+        status = api.read_table_row(api.context, borrow(a_assetId), kind, borrow(a_rowId), &legacy);
+        row = {legacy.text, {}, legacy.attack, legacy.price, 0, 0, legacy.found};
+    }
+    else
+    {
+        return TableResult::failure({ErrorCategory::InvalidState, "Script.table_api"});
+    }
+    auto result = script_result(status);
+    if (auto *error = result.try_error())
     {
         return TableResult::failure(std::move(*error));
     }
@@ -46,11 +103,18 @@ Result<std::optional<detail::ScriptTableRecord>> detail::ScriptTableAccess::read
     {
         return TableResult::success(std::nullopt);
     }
-    if (row.found != 1 || a_rowId.empty() || !row.text.data || row.text.size == 0)
+    if (row.found != 1 || a_rowId.empty() || !row.text.data || row.text.size == 0 ||
+        (row.en.size != 0 && !row.en.data))
     {
         return TableResult::failure({ErrorCategory::InvalidArgument, "Script.table_row_value"});
     }
-    return TableResult::success(ScriptTableRecord{std::string(row.text.data, row.text.size), row.attack, row.price});
+    std::optional<std::string> english;
+    if (row.en.size != 0)
+    {
+        english.emplace(row.en.data, row.en.size);
+    }
+    return TableResult::success(ScriptTableRecord{std::string(row.text.data, row.text.size), std::move(english),
+                                                  row.attack, row.price, row.hp, row.attackIntervalMs});
 }
 
 Result<void> script_result(CueScriptStatus a_status)

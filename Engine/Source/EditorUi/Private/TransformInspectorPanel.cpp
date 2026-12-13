@@ -40,6 +40,26 @@ void draw_inspector_field_label(std::string_view a_label)
     ImGui::SameLine();
 }
 
+bool edit_inspector_scalar(const char *a_label, const char *a_id, float &a_value)
+{
+    draw_inspector_field_label(a_label);
+    ImGui::SetNextItemWidth(-1.0f);
+    return ImGui::InputFloat(a_id, &a_value, 0.0f, 0.0f, "%.6g", ImGuiInputTextFlags_EnterReturnsTrue);
+}
+
+bool edit_inspector_vector(const char *a_label, const char *a_id, math::float3 &a_value)
+{
+    std::array values{a_value.x, a_value.y, a_value.z};
+    draw_inspector_field_label(a_label);
+    ImGui::SetNextItemWidth(-1.0f);
+    if (!ImGui::InputFloat3(a_id, values.data(), "%.6g", ImGuiInputTextFlags_EnterReturnsTrue))
+    {
+        return false;
+    }
+    a_value = {values[0], values[1], values[2]};
+    return true;
+}
+
 namespace
 {
 /// @brief ImGui が保持する名前の下書きを Enter で確定し、正本へ一つの変更要求を送る
@@ -66,6 +86,28 @@ void draw_object_name(const SceneDocument &a_document, const SceneObjectDescript
         finish_transform_input(a_state, a_actions);
         emit_editor_action(a_actions, EditorActionKind::RenameObject, a_object.objectId);
         a_actions.back().objectName = name.data();
+    }
+}
+
+/// @brief 配置元のファイル名を表示し、見つからない場合も保存済み ID を確認できるようにする
+void draw_prefab_source(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context)
+{
+    if (!a_object.prefabSourceId)
+    {
+        return;
+    }
+
+    const auto &id = *a_object.prefabSourceId;
+    const auto source = std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
+    {
+        return a_choice.kind == ScriptPropertyKind::Prefab && a_choice.id == id;
+    });
+    const bool isMissing = source == a_context.scriptReferences.end();
+    draw_inspector_field_label(a_context.text("Source Prefab", "配置元Prefab"));
+    ImGui::TextUnformatted(isMissing ? a_context.text("Missing Prefab", "Prefab が見つかりません") : source->name.c_str());
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::SetTooltip("%s", id.c_str());
     }
 }
 
@@ -326,6 +368,114 @@ void request_material(std::vector<EditorAction> &a_actions, std::string_view a_o
     a_actions.push_back(std::move(action));
 }
 
+/// @brief 選択 Object が参照する Model の定義を当該 Frame 中だけ借用する
+const ModelAsset *material_model(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context)
+{
+    if (!a_object.mesh)
+    {
+        return nullptr;
+    }
+    const auto model = std::ranges::find(a_context.models, a_object.mesh->assetId, &ModelAsset::assetId);
+    return model != a_context.models.end() ? &*model : nullptr;
+}
+
+/// @brief Slot の保存先は Object と Slot の永続 ID で指定する。空の Material ID は解除
+void request_material_slot(std::vector<EditorAction> &a_actions, std::string_view a_objectId,
+                           std::string_view a_slotId, std::string_view a_materialId)
+{
+    EditorAction action;
+    action.kind = EditorActionKind::SetMaterialSlot;
+    action.objectId = a_objectId;
+    action.materialSlotId = a_slotId;
+    action.materialAssetId = a_materialId;
+    a_actions.push_back(std::move(action));
+}
+
+/// @brief Slot の差し替えとモデルの既定値から、実際に使う Material の編集を開く
+void draw_material_edit_button(const EditorUiContext &a_context, EditorUiState &a_state, std::string_view a_id)
+{
+    if (a_id.empty())
+    {
+        return;
+    }
+    const auto material = std::ranges::find(a_context.materialAssets, a_id, &MaterialAsset::assetId);
+    if (material != a_context.materialAssets.end() &&
+        ImGui::SmallButton(a_context.text("Edit Material###EditMaterial", "マテリアルを編集###EditMaterial")))
+    {
+        begin_material_edit(a_context, a_state, *material);
+    }
+}
+
+/// @brief Model の既定割り当てを表示し、各 Slot の差し替えを独立して編集する
+void draw_material_slot_inspector(const SceneObjectDescriptor &a_object, const ModelAsset *a_model,
+                                  const EditorUiContext &a_context, EditorUiState &a_state,
+                                  std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    const auto &overrides = a_object.materialSlotOverrides;
+    const auto selector = a_object.mesh ? a_object.mesh->modelMeshIndex : std::nullopt;
+    // 共有 Page の Slot のうち、この Node が使うものだけを編集欄に並べる
+    const auto usesSlot = [&](std::string_view a_slot)
+    {
+        return !selector || (*selector < a_model->meshes.size() &&
+            std::ranges::find(a_model->meshes[*selector].submeshes, a_slot, &ModelSubMesh::materialSlotId) !=
+                a_model->meshes[*selector].submeshes.end());
+    };
+    if (a_model)
+    {
+        for (const auto &slot : a_model->materialSlots)
+        {
+            if (!usesSlot(slot.id))
+            {
+                continue;
+            }
+            const auto selected = std::ranges::find(overrides, slot.id, &SceneMaterialSlotOverride::slotId);
+            const EditorIdScope slotId(slot.id.c_str());
+            std::string defaultLabel(a_context.text("Model Default", "モデルの既定"));
+            if (slot.materialAssetId)
+            {
+                const auto choice = std::ranges::find(a_context.materials, *slot.materialAssetId,
+                                                       &EditorMaterialChoice::assetId);
+                const auto &name = choice != a_context.materials.end() ? choice->name : *slot.materialAssetId;
+                defaultLabel += " (" + name + ')';
+            }
+            draw_inspector_field_label(slot.name);
+            ScriptPropertyValue value{"material", ScriptPropertyKind::Asset, 0, false,
+                                      selected != overrides.end() ? selected->materialAssetId : std::string{}};
+            if (draw_inspector_reference("##SlotMaterial", defaultLabel.c_str(), value, ScriptAssetKind::Material,
+                                         {}, a_context, a_state, a_canEdit))
+            {
+                request_material_slot(a_actions, a_object.objectId, slot.id, value.text);
+            }
+            const std::string_view effective = value.text.empty()
+                ? (slot.materialAssetId ? std::string_view(*slot.materialAssetId) : std::string_view{})
+                : std::string_view(value.text);
+            draw_material_edit_button(a_context, a_state, effective);
+        }
+    }
+    for (const auto &slot : overrides)
+    {
+        if (a_model && usesSlot(slot.slotId) &&
+            std::ranges::find(a_model->materialSlots, slot.slotId, &ModelMaterialSlot::id) !=
+                           a_model->materialSlots.end())
+        {
+            continue;
+        }
+        const EditorIdScope slotId(slot.slotId.c_str());
+        // 再取り込みで Slot がなくなっても保存値を隠さず、任意で解除できるようにする
+        draw_inspector_field_label(a_context.text("Missing Slot", "見つからないスロット"));
+        if (ImGui::Button(a_context.text("Clear Override###ClearSlot", "差し替えを解除###ClearSlot")))
+        {
+            request_material_slot(a_actions, a_object.objectId, slot.slotId, {});
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            ImGui::SetTooltip("%s", slot.slotId.c_str());
+        }
+    }
+}
+
 /// @brief Scene の Material 参照を表示し、停止中は Project 内の登録済み Material へ変更する
 void draw_material_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
@@ -353,6 +503,7 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
     {
         request_material(a_actions, a_object.objectId, value.text);
     }
+    draw_material_edit_button(a_context, a_state, value.text);
 }
 
 /// @brief 選択 Object の Component 候補を表示し、Host に編集要求だけを渡す
@@ -402,13 +553,31 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
     {
         request(EditorComponentKind::Camera);
     }
+    if (!a_object.collider && ImGui::MenuItem(a_context.text("Collider", "コライダー")))
+    {
+        request(EditorComponentKind::Collider);
+    }
+    if (a_object.collider && !a_object.rigidBody && ImGui::MenuItem(a_context.text("Rigid Body", "剛体")))
+    {
+        request(EditorComponentKind::RigidBody);
+    }
+    if (!a_object.pointLight && ImGui::MenuItem(a_context.text("Point Light", "点光源")))
+    {
+        request(EditorComponentKind::PointLight);
+    }
+    if (!a_object.audioSource && ImGui::MenuItem(a_context.text("Audio Source", "音源")))
+    {
+        request(EditorComponentKind::AudioSource);
+    }
 
     struct MenuScope final
     {
         /// @brief Action 確保失敗でも Submenu の Stack を戻す
         ~MenuScope() { ImGui::EndMenu(); }
     };
-    if (!a_object.material && ImGui::BeginMenu(a_context.text("Material", "マテリアル"),
+    const auto *model = material_model(a_object, a_context);
+    const bool hasSlots = model && !model->materialSlots.empty();
+    if (!hasSlots && !a_object.material && ImGui::BeginMenu(a_context.text("Material", "マテリアル"),
                                                a_object.mesh && a_context.canManageAssets &&
                                                    !a_context.materials.empty()))
     {
@@ -476,6 +645,122 @@ void finish_hidden_transform(EditorUiState &a_state, std::vector<EditorAction> &
     if (a_state.hasEdit)
     {
         finish_transform_input(a_state, a_actions);
+    }
+}
+
+/// @brief Collider の使用する寸法と Trigger 設定を表示する。形状変更で別形状の寸法を失わない
+void draw_collider_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto value = *a_object.collider;
+    int shape = static_cast<int>(value.shape);
+    const std::array shapes{a_context.text("Box", "箱"), a_context.text("Sphere", "球"),
+                            a_context.text("Capsule", "カプセル")};
+    draw_inspector_field_label(a_context.text("Shape", "形状"));
+    ImGui::SetNextItemWidth(-1.0f);
+    bool changed = ImGui::Combo("##ColliderShape", &shape, shapes.data(), static_cast<int>(shapes.size()));
+    value.shape = static_cast<SceneColliderShape>(shape);
+    changed = edit_inspector_vector(a_context.text("Offset", "オフセット"), "##ColliderOffset", value.offset) || changed;
+    if (value.shape == SceneColliderShape::Box)
+    {
+        changed = edit_inspector_vector(a_context.text("Half Extents", "半サイズ"), "##ColliderHalfExtents",
+                                        value.halfExtents) || changed;
+    }
+    else
+    {
+        changed = edit_inspector_scalar(a_context.text("Radius", "半径"), "##ColliderRadius", value.radius) || changed;
+        if (value.shape == SceneColliderShape::Capsule)
+        {
+            changed = edit_inspector_scalar(a_context.text("Half Height", "円柱の半高"), "##ColliderHalfHeight",
+                                            value.halfHeight) || changed;
+        }
+    }
+    draw_inspector_field_label(a_context.text("Is Trigger", "トリガー"));
+    changed = ImGui::Checkbox("##ColliderTrigger", &value.isTrigger) || changed;
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = value;
+    }
+}
+
+/// @brief Body の運動方式を編集し、質量と重力は Dynamic を選択したときに表示する
+void draw_rigid_body_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto value = *a_object.rigidBody;
+    int motion = static_cast<int>(value.motion);
+    const std::array motions{a_context.text("Static", "静的"), a_context.text("Kinematic", "キネマティック"),
+                             a_context.text("Dynamic", "動的")};
+    draw_inspector_field_label(a_context.text("Motion", "運動方式"));
+    ImGui::SetNextItemWidth(-1.0f);
+    bool changed = ImGui::Combo("##BodyMotion", &motion, motions.data(), static_cast<int>(motions.size()));
+    value.motion = static_cast<SceneRigidBodyMotion>(motion);
+    if (value.motion == SceneRigidBodyMotion::Dynamic)
+    {
+        changed = edit_inspector_scalar(a_context.text("Mass (kg)", "質量 (kg)"), "##BodyMass", value.mass) || changed;
+        draw_inspector_field_label(a_context.text("Use Gravity", "重力を使う"));
+        changed = ImGui::Checkbox("##BodyGravity", &value.useGravity) || changed;
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = value;
+    }
+}
+
+/// @brief Light の位置は Transform に任せ、色・強度・到達距離を独立した Component 値として編集する
+void draw_point_light_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto light = *a_object.pointLight;
+    bool changed = edit_inspector_vector(a_context.text("Color (RGB)", "色（RGB）"), "##PointColor", light.color);
+    changed = edit_inspector_scalar(a_context.text("Intensity", "強度"), "##PointIntensity", light.intensity) || changed;
+    changed = edit_inspector_scalar(a_context.text("Range", "範囲"), "##PointRange", light.range) || changed;
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = light;
+    }
+}
+
+/// @brief 音源の型を Catalog で絞り、再生条件を Scene の編集履歴へ渡す
+void draw_audio_source_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                 EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto audio = *a_object.audioSource;
+    ScriptPropertyValue clip{"audio", ScriptPropertyKind::Asset, 0, false, audio.clipAssetId};
+    bool changed = false;
+    draw_inspector_field_label(a_context.text("Audio Clip", "音声クリップ"));
+    {
+        const EditorDisabledScope disabled(!a_canEdit || !a_context.canManageAssets);
+        changed = draw_inspector_reference("##AudioClip", a_context.text("None", "なし"), clip,
+                                           ScriptAssetKind::Audio, {}, a_context, a_state, a_canEdit);
+        if (changed)
+        {
+            audio.clipAssetId = std::move(clip.text);
+        }
+    }
+    const EditorDisabledScope disabled(!a_canEdit);
+    draw_inspector_field_label(a_context.text("Volume", "音量"));
+    ImGui::SetNextItemWidth(-1);
+    changed = ImGui::SliderFloat("##AudioVolume", &audio.volume, 0.0f, 1.0f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp) || changed;
+    draw_inspector_field_label(a_context.text("Play on Start", "開始時に再生"));
+    changed = ImGui::Checkbox("##AudioPlayOnStart", &audio.playOnStart) || changed;
+    draw_inspector_field_label(a_context.text("Loop", "ループ"));
+    changed = ImGui::Checkbox("##AudioLoop", &audio.isLooping) || changed;
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = std::move(audio);
     }
 }
 
@@ -592,8 +877,28 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     {
         remove(EditorComponentKind::Camera);
     }
+    bool keepPointLight = true;
+    drawSection(a_object.pointLight.has_value(),
+        a_context.text("Point Light###InspectorPointLight", "点光源###InspectorPointLight"),
+        [&] { draw_point_light_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepPointLight : nullptr, [&] { return *a_object.pointLight; });
+    if (!keepPointLight)
+    {
+        remove(EditorComponentKind::PointLight);
+    }
+    bool keepAudioSource = true;
+    drawSection(a_object.audioSource.has_value(),
+        a_context.text("Audio Source###InspectorAudioSource", "音源###InspectorAudioSource"),
+        [&] { draw_audio_source_inspector(a_object, a_context, a_state, a_actions, canEdit); },
+        canRemove ? &keepAudioSource : nullptr, [&] { return *a_object.audioSource; });
+    if (!keepAudioSource)
+    {
+        remove(EditorComponentKind::AudioSource);
+    }
+    const auto *model = material_model(a_object, a_context);
+    const bool hasSlots = model && !model->materialSlots.empty();
     bool keepMaterial = true;
-    drawSection(a_object.mesh.has_value(),
+    drawSection(a_object.mesh.has_value() && !hasSlots,
         a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
         [&] { draw_material_inspector(a_object, a_context, a_state, a_actions, canEdit && a_context.canManageAssets); },
         canRemove && a_context.canManageAssets && a_object.material ? &keepMaterial : nullptr,
@@ -601,6 +906,31 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     if (!keepMaterial)
     {
         request_material(a_actions, a_object.objectId, {});
+    }
+    drawSection(hasSlots || !a_object.materialSlotOverrides.empty(),
+        a_context.text("Material Slots###InspectorMaterialSlots", "マテリアルスロット###InspectorMaterialSlots"),
+        [&]
+        {
+            draw_material_slot_inspector(a_object, model, a_context, a_state, a_actions,
+                                         canEdit && a_context.canManageAssets);
+        }, nullptr, nullptr);
+    bool keepCollider = true;
+    drawSection(a_object.collider.has_value(),
+        a_context.text("Collider###InspectorCollider", "コライダー###InspectorCollider"),
+        [&] { draw_collider_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepCollider : nullptr, [&] { return *a_object.collider; });
+    if (!keepCollider)
+    {
+        remove(EditorComponentKind::Collider);
+    }
+    bool keepRigidBody = true;
+    drawSection(keepCollider && a_object.rigidBody.has_value(),
+        a_context.text("Rigid Body###InspectorRigidBody", "剛体###InspectorRigidBody"),
+        [&] { draw_rigid_body_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepRigidBody : nullptr, [&] { return *a_object.rigidBody; });
+    if (!keepRigidBody)
+    {
+        remove(EditorComponentKind::RigidBody);
     }
     drawSection(!a_object.scripts.empty(), a_context.text("Scripts###InspectorScripts", "スクリプト###InspectorScripts"),
         [&]
@@ -669,6 +999,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
         return Result<void>::success();
     }
     draw_object_name(a_document, *object, a_context, a_state, a_actions);
+    draw_prefab_source(*object, a_context);
     draw_component_sections(*object, a_context, a_document, a_state, a_actions);
     draw_add_component(*object, a_context, a_document.is_transform_editing(), a_actions);
     return Result<void>::success();

@@ -1,0 +1,11 @@
+{
+    "name": "meshoptimizer",
+    "version": "1.0.1",
+    "description": "Vertex cache optimization and index-only mesh simplification",
+    "homepage": "https://github.com/zeux/meshoptimizer",
+    "license": "MIT",
+    "dependencies": [
+        { "name": "vcpkg-cmake", "host": true },
+        { "name": "vcpkg-cmake-config", "host": true }
+    ]
+}

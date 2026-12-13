@@ -40,7 +40,7 @@ if (-not $SkipBuild)
     {
         & cmake --preset windows-vs2026 -B $buildRoot '-DBUILD_TESTING=OFF' '-DCUE_GAME_PROJECT=' '-DCUE_DISTRIBUTION_BUILD=ON'
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Configure failed' }
-        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool CueDataTableCooker --parallel
+        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool CueAssetCooker --parallel
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Build failed' }
     }
     finally { Pop-Location }
@@ -95,10 +95,10 @@ try
         [IO.File]::Copy((Join-Path $engineRoot "ThirdParty/$name"), (Join-Path $payload "ThirdParty/$name"), $false)
     }
 
-    # SDK で使う Editor 依存の File だけを vcpkg の所有リストから選ぶ
+    # SDK で再ビルドする Editor と Runtime の依存 File を vcpkg の所有リストから選ぶ
     # Assimp は配布 Editor に静的リンクし、Game SDK に Library や Header を持ち込まない
     $dependencies = Join-Path $engineRoot 'ThirdParty/vcpkg_installed'
-    foreach ($portName in @('imgui', 'imguizmo'))
+    foreach ($portName in @('imgui', 'imguizmo', 'joltphysics', 'libogg', 'libvorbis', 'meshoptimizer'))
     {
         $fileLists = @(Get-ChildItem -LiteralPath (Join-Path $dependencies 'vcpkg/info') `
             -Filter "${portName}_*_x64-windows.list" -File)
@@ -108,6 +108,24 @@ try
         if ($files.Count -eq 0) { throw "Installed $portName file list is empty" }
         $allowedPath = '^x64-windows/(include|lib|debug/lib|share/' + [regex]::Escape($portName) +
             ')/(?!\.\.?$)[a-zA-Z0-9_.-]+$'
+        if ($portName -ceq 'joltphysics')
+        {
+            # 階層付き Header と CMake Target、両構成の静的 Library を同じ配置で配布する
+            $allowedPath = '^x64-windows/(include/Jolt/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.(h|inl|cmake|natvis|gliffy)|' +
+                '(debug/)?lib/Jolt\.lib|share/Jolt/JoltConfig(-[a-z]+)?\.cmake|' +
+                'share/joltphysics/(copyright|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+        }
+        if ($portName -cin @('libogg', 'libvorbis'))
+        {
+            $audioName = if ($portName -ceq 'libogg') { 'ogg' } else { 'vorbis(file|enc)?' }
+            $headerDirectory = if ($portName -ceq 'libogg') { 'ogg' } else { 'vorbis' }
+            $config = if ($portName -ceq 'libogg') { 'ogg/Ogg' } else { 'Vorbis/Vorbis' }
+            $allowedPath = '^x64-windows/(include/' + $headerDirectory + '/[a-zA-Z0-9_]+\.h|' +
+                '(debug/)?(lib/' + $audioName + '\.lib|bin/' + $audioName + '\.dll)|' +
+                'share/' + $config + '(Config(Version)?|Targets(-[a-z]+)?)\.cmake|' +
+                'share/' + $portName + '/(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+            $files = @($files | Where-Object { $_ -cnotmatch '\.(pdb|pc)$' })
+        }
         foreach ($name in $files)
         {
             if ($name -cnotmatch $allowedPath)
@@ -138,7 +156,7 @@ try
     [IO.Directory]::CreateDirectory($toolDirectory) | Out-Null
     $binaries = Join-Path $buildRoot 'bin/Development'
     foreach ($name in @('CueEditorHost.exe', 'CuePlayHost.exe', 'VisualStudioBridge.exe', 'VisualStudioBridge.exe.config',
-        'dxcompiler.dll', 'dxil.dll', 'WinPixEventRuntime.dll'))
+        'dxcompiler.dll', 'dxil.dll', 'WinPixEventRuntime.dll', 'ogg.dll', 'vorbis.dll', 'vorbisfile.dll'))
     {
         [IO.File]::Copy((Join-Path $binaries $name), (Join-Path $editorDirectory $name), $false)
     }
@@ -148,7 +166,7 @@ try
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $editorDirectory $name), $false) }
     }
     Copy-CuePackageTree (Join-Path $binaries 'EngineResources') (Join-Path $editorDirectory 'EngineResources')
-    foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb', 'CueDataTableCooker.exe', 'CueDataTableCooker.pdb'))
+    foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb', 'CueAssetCooker.exe', 'CueAssetCooker.pdb'))
     {
         $file = Join-Path $binaries $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $toolDirectory $name), $false) }

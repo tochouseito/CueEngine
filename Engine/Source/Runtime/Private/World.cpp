@@ -1417,6 +1417,25 @@ void World::rebuild_hierarchy_order()
     }
 }
 
+Result<void> World::refresh_world_transforms()
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_phase != Phase::Updating || m_isIterating || m_isMutating)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "World.refresh_world_transforms"});
+    }
+    auto permission = check_component_access(ecs::ComponentID<TransformComponent>(), true);
+    if (!permission.has_value())
+    {
+        return permission;
+    }
+    return synchronize_transforms();
+}
+
 Result<void> World::synchronize_transforms()
 {
     // 未使用の型を Archetype の Bit で照会しない。型 ID が上限外でも Pool がなければ同期不要

@@ -417,6 +417,9 @@ class World final
     /// @brief 並列に対応した Query System を JobSystem で実行する。Worker が 0 なら直列で実行する
     /// JobSystem は呼出中だけ借用する。Job の外の Owner Thread で呼び、全 Job を回収してから構造を確定する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, JobSystem &a_jobs);
+    /// @brief Owner Thread の System 更新中に Local を World へ反映する。接触通知など後続の読み取りに使う
+    /// 遅延コマンドを確定せず、Component を走査している間は呼び出せない
+    [[nodiscard]] Result<void> refresh_world_transforms();
     /// @brief 初期化を開始した System を逆順で停止し、失敗があっても全所有値を回収する
     /// Owner Thread から複数回呼べる。最初の実行失敗または停止失敗を返す
     [[nodiscard]] Result<void> shutdown();

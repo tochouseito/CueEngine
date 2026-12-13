@@ -64,6 +64,15 @@ Result<std::vector<AssetId>> find_dependencies(const Scene &a_scene)
             }
             ids.insert(id.take_value());
         }
+        for (const auto &override : object.materialSlotOverrides)
+        {
+            auto id = AssetId::parse(override.materialAssetId, AssetKind::Material);
+            if (!id.has_value())
+            {
+                return Result<std::vector<AssetId>>::failure(*id.try_error());
+            }
+            ids.insert(id.take_value());
+        }
     }
     return Result<std::vector<AssetId>>::success({ids.begin(), ids.end()});
 }
@@ -79,6 +88,7 @@ SceneStreaming::SceneStreaming(ResourceManager &a_assets, SceneInstanceHandle a_
 
 SceneStreaming::~SceneStreaming()
 {
+    cancel_prepared_assets();
     for (auto &entry : m_requests)
     {
         if (entry.second.parse)
@@ -91,8 +101,8 @@ SceneStreaming::~SceneStreaming()
 ScriptSceneServices SceneStreaming::services()
 {
     ScriptSceneServices result;
-    result.request = [this](auto a_id) { return request(a_id, AssetKind::Scene); };
-    result.requestPrefab = [this](auto a_id) { return request(a_id, AssetKind::Prefab); };
+    result.request = [this](auto a_owner, auto a_id) { return request(a_owner, a_id, AssetKind::Scene); };
+    result.requestPrefab = [this](auto a_owner, auto a_id) { return request(a_owner, a_id, AssetKind::Prefab); };
     result.status = [this](auto a_ticket) { return status(a_ticket); };
     result.instance = [this](auto a_ticket) { return instance(a_ticket); };
     result.cancel = [this](auto a_ticket) { return cancel(a_ticket); };
@@ -102,7 +112,7 @@ ScriptSceneServices SceneStreaming::services()
     return result;
 }
 
-Result<std::uint64_t> SceneStreaming::request(std::string_view a_id, AssetKind a_kind)
+Result<std::uint64_t> SceneStreaming::request(SceneInstanceHandle a_owner, std::string_view a_id, AssetKind a_kind)
 {
     using ticketResult = Result<std::uint64_t>;
     if (m_requests.size() >= k_maxRequests)
@@ -134,7 +144,9 @@ Result<std::uint64_t> SceneStreaming::request(std::string_view a_id, AssetKind a
         return ticketResult::failure(*queued.try_error());
     }
     const auto ticket = m_nextTicket++;
-    m_requests.try_emplace(ticket).first->second.file = queued.take_value();
+    auto &pending = m_requests.try_emplace(ticket).first->second;
+    pending.owner = a_owner;
+    pending.file = queued.take_value();
     return ticketResult::success(ticket);
 }
 
@@ -391,6 +403,13 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
             {
                 a_request.assets.materials.push_back((*model)->material);
             }
+            for (const auto &material : (*model)->materials)
+            {
+                if (material)
+                {
+                    a_request.assets.materials.push_back(material);
+                }
+            }
             a_request.assets.models.push_back(std::move(*model));
         }
         else if (auto *material = std::get_if<std::shared_ptr<const MaterialResource>>(&resource); material && *material)
@@ -411,30 +430,58 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
                                 a_request.dependencies.empty());
 }
 
-Result<void> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scripts, Request &a_request)
+Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scripts, Request &a_request)
 {
+    using R = Result<bool>;
     auto *prefab = std::get_if<Prefab>(&a_request.definition.value);
     const auto &scene = prefab ? prefab->objects() : std::get<Scene>(a_request.definition.value);
-    auto valid = a_scripts.validate_scene(scene);
-    if (!valid.has_value())
+    if (!m_preparedAssets)
     {
-        return valid;
+        auto valid = a_scripts.validate_scene(scene);
+        if (!valid.has_value())
+        {
+            return R::failure(*valid.try_error());
+        }
+    }
+    const bool canPrepare = m_config.prepareAssets.begin && m_config.prepareAssets.poll &&
+                            m_config.prepareAssets.commit && m_config.prepareAssets.cancel;
+    if (canPrepare)
+    {
+        auto ready = prepare_assets(a_request);
+        if (!ready.has_value() || !*ready.try_value())
+        {
+            return ready;
+        }
     }
     auto created = prefab ? instantiate_prefab(*prefab, a_world) : instantiate_scene(scene, a_world);
     if (!created.has_value())
     {
-        return Result<void>::failure(*created.try_error());
+        return R::failure(*created.try_error());
     }
     const auto instance = *created.try_value();
     // Script は次の World 更新で初めて起動する。途中失敗した Instance は先に回収する
     try
     {
         auto attached = attach_scene_scripts(scene, a_world, instance);
-        auto published = attached.has_value() ? publish(&a_request) : std::move(attached);
+        auto published = std::move(attached);
+        if (published.has_value() && m_preparedAssets)
+        {
+            published = m_config.prepareAssets.commit();
+            if (published.has_value())
+            {
+                m_published = std::move(m_preparedAssets->assets);
+                m_preparedAssets.reset();
+            }
+        }
+        else if (published.has_value() && !canPrepare)
+        {
+            published = publish(&a_request);
+        }
         if (!published.has_value())
         {
             auto removed = a_world.destroy_scene_instance(instance);
-            return removed.has_value() ? std::move(published) : std::move(removed);
+            return R::failure(removed.has_value() ? std::move(*published.try_error())
+                                                 : std::move(*removed.try_error()));
         }
     }
     catch (...)
@@ -442,7 +489,7 @@ Result<void> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
         auto removed = a_world.destroy_scene_instance(instance);
         if (!removed.has_value())
         {
-            return removed;
+            return R::failure(std::move(*removed.try_error()));
         }
         throw;
     }
@@ -450,15 +497,40 @@ Result<void> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
     a_request.status = CUE_SCRIPT_ASSET_READY;
     a_request.definition = {};
     a_request.dependencies = std::vector<ResourceRequest>{};
-    return Result<void>::success();
+    return R::success(true);
 }
 
-Result<void> SceneStreaming::publish(const Request *a_addition, bool a_applyUnloads)
+Result<bool> SceneStreaming::prepare_assets(Request &a_request)
 {
-    if (!m_config.publishAssets)
+    using R = Result<bool>;
+    if (!m_preparedAssets)
     {
-        return Result<void>::success();
+        auto next = collect_assets(&a_request, false);
+        if (next.models == m_published.models && next.materials == m_published.materials)
+        {
+            return R::success(true);
+        }
+        auto started = m_config.prepareAssets.begin(next.models, next.materials);
+        if (!started.has_value())
+        {
+            return R::failure(std::move(*started.try_error()));
+        }
+        m_preparedAssets.emplace(PreparedAssets{&a_request, std::move(next)});
     }
+    return m_config.prepareAssets.poll();
+}
+
+void SceneStreaming::cancel_prepared_assets()
+{
+    if (m_preparedAssets)
+    {
+        m_config.prepareAssets.cancel();
+        m_preparedAssets.reset();
+    }
+}
+
+SceneStreaming::AssetSet SceneStreaming::collect_assets(const Request *a_addition, bool a_applyUnloads) const
+{
     std::map<std::string_view, std::shared_ptr<const ModelResource>> models;
     std::map<std::string_view, std::shared_ptr<const MaterialResource>> materials;
     const auto collect = [&](const AssetSet &a_assets)
@@ -494,11 +566,23 @@ Result<void> SceneStreaming::publish(const Request *a_addition, bool a_applyUnlo
     {
         next.materials.push_back(std::move(value));
     }
+    return next;
+}
+
+Result<void> SceneStreaming::publish(const Request *a_addition, bool a_applyUnloads)
+{
+    if (!m_config.publishAssets)
+    {
+        return Result<void>::success();
+    }
+    auto next = collect_assets(a_addition, a_applyUnloads);
     if (next.models == m_published.models && next.materials == m_published.materials)
     {
         return Result<void>::success();
     }
-    auto published = m_config.publishAssets(next.models, next.materials);
+    // Unload や Script の Material 変更は現在の世代を基準にする。準備中の候補は次回に組み直す
+    cancel_prepared_assets();
+    auto published = m_config.publishAssets(next.models, next.materials, a_applyUnloads);
     if (published.has_value())
     {
         m_published = std::move(next);
@@ -508,6 +592,10 @@ Result<void> SceneStreaming::publish(const Request *a_addition, bool a_applyUnlo
 
 void SceneStreaming::finish(Request &a_request, std::uint32_t a_status, std::optional<Error> a_error)
 {
+    if (m_preparedAssets && m_preparedAssets->request == &a_request)
+    {
+        cancel_prepared_assets();
+    }
     if (a_request.parse)
     {
         a_request.parse->stop.request_stop();
@@ -555,9 +643,25 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
                 }
             }
         }
+        bool attemptedActivation = false;
         for (auto &[ticket, request] : m_requests)
         {
             if (request.status != CUE_SCRIPT_ASSET_LOADING)
+            {
+                continue;
+            }
+            const auto owner = a_world.is_alive(request.owner);
+            if (!owner.has_value())
+            {
+                return Result<void>::failure(*owner.try_error());
+            }
+            if (!*owner.try_value())
+            {
+                // 要求元が外れた更新では、I/O が完了済みでも新しい Instance を公開しない
+                finish(request, CUE_SCRIPT_ASSET_CANCELLED);
+                continue;
+            }
+            if (attemptedActivation || (m_preparedAssets && m_preparedAssets->request != &request))
             {
                 continue;
             }
@@ -576,8 +680,8 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
                         finish(request, CUE_SCRIPT_ASSET_FAILED, std::move(*activated.try_error()));
                     }
                 }
-                // 同じ更新内で繰り返し描画世代を組み直さない
-                break;
+                // 残りは要求元の取消だけを確認し、同じ更新で描画世代を組み直さない
+                attemptedActivation = true;
             }
         }
         return Result<void>::success();

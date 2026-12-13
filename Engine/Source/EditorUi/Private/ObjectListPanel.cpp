@@ -116,8 +116,11 @@ const char *draw_object_label(const SceneObjectDescriptor &a_object, const Edito
     };
     component(a_object.transform.has_value(), "\uE89F", a_context.text("Transform", "トランスフォーム"));
     component(a_object.camera.has_value(), editor_icon::k_camera, a_context.text("Camera", "カメラ"));
+    component(a_object.pointLight.has_value(), editor_icon::k_light, a_context.text("Point Light", "点光源"));
+    component(a_object.audioSource.has_value(), editor_icon::k_audio, a_context.text("Audio Source", "音源"));
     component(a_object.mesh.has_value(), "\uE9FE", a_context.text("Mesh Renderer", "メッシュレンダラー"));
-    component(a_object.material.has_value(), "\uE421", a_context.text("Material", "マテリアル"));
+    component(a_object.material.has_value() || !a_object.materialSlotOverrides.empty(), "\uE421",
+              a_context.text("Material", "マテリアル"));
     component(!a_object.scripts.empty(), editor_icon::k_script, a_context.text("Scripts", "スクリプト"));
     return tooltip;
 }
@@ -251,6 +254,11 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
         ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
         return;
     }
+    if (a_document->is_prefab())
+    {
+        ImGui::TextUnformatted(a_document->file()->filename().c_str());
+        blankStart = ImGui::GetCursorScreenPos();
+    }
     const auto selected = a_document->selected_object_id();
     // 行の背景には Theme の交互色を使い、選択と Hover はその上に Selectable で描く
     constexpr auto k_rowTableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings |
@@ -356,6 +364,12 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                                                        nullptr, false, !wasSelected);
                     requestedRename |= ImGui::MenuItem(a_context.text("Rename", "名前を変更###Rename"),
                                                        nullptr, false, canEdit);
+                    if (ImGui::MenuItem(a_context.text("Save as Prefab...", "Prefab として保存...###SaveAsPrefab"),
+                                        nullptr, false, canEdit && a_context.canManageAssets))
+                    {
+                        finish_transform_input(a_state, a_actions);
+                        emit_editor_action(a_actions, EditorActionKind::CreatePrefab, object.objectId);
+                    }
                     if (object.parentObjectId &&
                         ImGui::MenuItem(a_context.text("Move to Root", "ルートへ移動###MoveToRoot"),
                                         nullptr, false, canEdit))

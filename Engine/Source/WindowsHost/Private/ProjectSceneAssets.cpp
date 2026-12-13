@@ -28,7 +28,7 @@
 
 namespace cue
 {
-/// @brief 現在参照されている PNG の入力バイトと展開済み Texture を、Project の再読込間で共有する
+/// @brief 参照されている元画像の入力バイトと検証済み Texture を、Project の再読込間で共有する
 struct ProjectTextureCache final
 {
     struct Entry final
@@ -125,13 +125,14 @@ Result<TextureData> decode_png(const TextureAsset &a_asset, std::span<std::byte>
     return Result<TextureData>::success(std::move(decoded));
 }
 
-/// @brief PNG の内容と色空間が等しければ、同じ Asset ID の展開済み Texture を再利用する
+/// @brief 元画像の内容と色空間が等しければ、同じ Asset ID の検証済み Texture を再利用する
 Result<std::shared_ptr<const TextureResource>>
 read_project_texture(IFileSystem &a_files, const TextureAsset &a_asset, const ProjectTextureCache *a_previous,
                      ProjectTextureCache *a_next)
 {
     using TextureResult = Result<std::shared_ptr<const TextureResource>>;
-    auto bytes = a_files.read_all(a_asset.source, k_maxTextureBytes);
+    const bool isDds = is_dds_texture_source(a_asset.source);
+    auto bytes = a_files.read_all(a_asset.source, isDds ? k_maxDdsSize : k_maxTextureBytes);
     if (!bytes.has_value())
         return TextureResult::failure(*bytes.try_error());
 
@@ -148,7 +149,15 @@ read_project_texture(IFileSystem &a_files, const TextureAsset &a_asset, const Pr
         }
     }
 
-    auto decoded = detail::make_texture_resource(decode_png(a_asset, *bytes.try_value()), a_asset.assetId);
+    auto source = isDds ? decode_source_texture_dds(*bytes.try_value(), a_asset.colorSpace)
+                        : decode_png(a_asset, *bytes.try_value());
+    if (isDds && !source.has_value())
+    {
+        auto error = std::move(*source.try_error());
+        error.operation += ":" + a_asset.source.utf8();
+        return TextureResult::failure(std::move(error));
+    }
+    auto decoded = detail::make_texture_resource(std::move(source), a_asset.assetId);
     if (a_next != nullptr && decoded.has_value())
     {
         auto entry = std::make_shared<const ProjectTextureCache::Entry>(
@@ -308,6 +317,22 @@ Result<PrefabResource> read_project_prefab(IFileSystem &a_files, const Path &a_r
         {
             return Result<PrefabResource>::failure(*material.try_error());
         }
+        for (const auto &override : object.materialSlotOverrides)
+        {
+            auto slotMaterial = append(override.materialAssetId, AssetKind::Material);
+            if (!slotMaterial.has_value())
+            {
+                return Result<PrefabResource>::failure(*slotMaterial.try_error());
+            }
+        }
+        if (object.audioSource && !object.audioSource->clipAssetId.empty())
+        {
+            auto audio = append(object.audioSource->clipAssetId, AssetKind::Audio);
+            if (!audio.has_value())
+            {
+                return Result<PrefabResource>::failure(*audio.try_error());
+            }
+        }
     }
     return Result<PrefabResource>::success({a_id.text(), bytes.take_value(), {ids.begin(), ids.end()}});
 }
@@ -325,7 +350,8 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_cont
 }
 
 Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog,
-                                       std::shared_ptr<const ProjectTextureCache> *a_textureCache, std::stop_token a_stop)
+                                       std::shared_ptr<const ProjectTextureCache> *a_textureCache, std::stop_token a_stop,
+                                       std::optional<std::span<const RenderObjectData>> a_objects)
 {
     using AssetResult = Result<SceneAssets>;
     try
@@ -340,7 +366,7 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
                 auto texture = a_catalog.texture(a_id.text());
                 if (!texture.has_value())
                     return Result<std::shared_ptr<const TextureResource>>::failure(*texture.try_error());
-                // 同じ FileSystem と次の PNG キャッシュへの書き込みを直列化する
+                // 同じ FileSystem と次の Texture Cache への書き込みを直列化する
                 const std::lock_guard lock(fileAccess);
                 return read_project_texture(a_files, **texture.try_value(), previous, next.get());
             },
@@ -361,7 +387,57 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
         });
         if (!resources.has_value())
             return AssetResult::failure(*resources.try_error());
-        auto assets = detail::load_scene_assets(**resources.try_value(), a_catalog.models(), a_catalog.materials(), a_stop);
+        auto models = a_catalog.models();
+        auto materials = a_catalog.materials();
+        std::vector<ModelAsset> selectedModels;
+        std::vector<MaterialAsset> selectedMaterials;
+        if (a_objects)
+        {
+            // Scene をまたいで同じ ID を持つ参照を一件にまとめ、別 Scene の描画資源は GPU に送らない
+            std::set<std::string_view> modelIds;
+            std::set<std::string_view> materialIds;
+            for (const auto &object : *a_objects)
+            {
+                modelIds.insert(object.meshId);
+                if (object.materialId)
+                {
+                    materialIds.insert(*object.materialId);
+                }
+                for (const auto &slot : object.materialSlotOverrides)
+                {
+                    materialIds.insert(slot.materialAssetId);
+                }
+            }
+            for (const auto &model : models)
+            {
+                if (!modelIds.contains(model.assetId))
+                {
+                    continue;
+                }
+                selectedModels.push_back(model);
+                if (model.materialAssetId)
+                {
+                    materialIds.insert(*model.materialAssetId);
+                }
+                for (const auto &slot : model.materialSlots)
+                {
+                    if (slot.materialAssetId)
+                    {
+                        materialIds.insert(*slot.materialAssetId);
+                    }
+                }
+            }
+            for (const auto &material : materials)
+            {
+                if (materialIds.contains(material.assetId))
+                {
+                    selectedMaterials.push_back(material);
+                }
+            }
+            models = selectedModels;
+            materials = selectedMaterials;
+        }
+        auto assets = detail::load_scene_assets(**resources.try_value(), models, materials, a_stop);
         if (assets.has_value() && a_textureCache != nullptr)
             *a_textureCache = std::move(next);
         return assets;
@@ -440,6 +516,8 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
                 }
                 return tableResult::success(std::move(tables));
             },
+            [&a_files, assets](const AssetId &a_id, std::stop_token a_stop)
+            { return assets->read_audio(a_files, a_id.text(), a_stop); },
         }, a_factory);
     }
     catch (const std::bad_alloc &)

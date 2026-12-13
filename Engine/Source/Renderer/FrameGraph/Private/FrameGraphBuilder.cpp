@@ -441,6 +441,23 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std:
     return add_resource(std::move(resource));
 }
 
+/// @brief 専用 Buffer の用途と Frame ごとの可変容量を論理 Resource に記録する
+Result<FrameGraphResourceHandle> FrameGraphBuilder::create_growing_buffer(
+    std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize)
+{
+    if (!a_frameBufferSize)
+    {
+        return Result<FrameGraphResourceHandle>::failure(
+            {ErrorCategory::InvalidArgument, "FrameGraphBuilder.create_growing_buffer.size"});
+    }
+    auto resource = create_transient_buffer(std::move(a_name), a_desc, false);
+    if (resource.has_value())
+    {
+        m_resources[resource.try_value()->index].frameBufferSize = std::move(a_frameBufferSize);
+    }
+    return resource;
+}
+
 /// @brief Texture の論理 Resource を追加する
 Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_texture2d(GpuTexture2DDesc a_desc)
 {
@@ -1052,7 +1069,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
         // 未使用資源と外部資源を除き、一時配置の対象だけを集める
         for (std::uint32_t index = 0; index < resources.size(); ++index)
         {
-            if (!resources[index].isImported && resources[index].firstUse)
+            if (!resources[index].isImported && resources[index].firstUse && !resources[index].frameBufferSize)
             {
                 transientIndices.push_back(index);
             }

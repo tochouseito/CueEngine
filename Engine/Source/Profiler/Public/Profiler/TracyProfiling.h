@@ -37,6 +37,19 @@ void mark_tracy_frame(std::uint64_t a_frame) noexcept;
 /// @brief 完了済み GPU Pass の時間と提出時の Frame を渡す。追加 Query や GPU 待機は行わない
 void trace_tracy_gpu_pass(std::string_view a_pass, std::uint64_t a_frame,
                          std::chrono::nanoseconds a_duration) noexcept;
+
+/// @brief ビューごとの間接描画候補数を、提出先の論理 Frame と設定値に対応づける
+void trace_tracy_draw_candidates(const char *a_view, std::uint64_t a_frame, const char *a_culling,
+                                std::uint32_t a_candidatesBeforeCulling,
+                                std::uint32_t a_candidatesAfterCulling) noexcept;
+
+/// @brief 実際に選択した Index 範囲から得た三角形数を View と論理 Frame に対応づける
+void trace_tracy_scene_triangles(const char *a_view, std::uint64_t a_frame, std::uint64_t a_triangles) noexcept;
+
+/// @brief CPU 候補準備・間接引数生成の時間と実際の転送量を論理 Frame に関連付ける
+void trace_tracy_scene_work(std::uint64_t a_frame, const char *a_culling, const char *a_indirectBuild,
+                           std::chrono::nanoseconds a_prepareTime, std::chrono::nanoseconds a_indirectTime,
+                           std::uint64_t a_uploadBytes) noexcept;
 #else
 /// @brief TracyX を含まない Build に接続は存在しない
 [[nodiscard]] constexpr bool tracy_is_connected() noexcept { return false; }
@@ -46,5 +59,15 @@ inline void mark_tracy_frame(std::uint64_t) noexcept {}
 
 /// @brief 計測なしの Build で GPU 時間の出力を残さない
 inline void trace_tracy_gpu_pass(std::string_view, std::uint64_t, std::chrono::nanoseconds) noexcept {}
+
+/// @brief 計測なしの Build で描画候補の出力を残さない
+inline void trace_tracy_draw_candidates(const char *, std::uint64_t, const char *, std::uint32_t, std::uint32_t) noexcept {}
+
+/// @brief 計測なしの Build で三角形数を出力しない
+inline void trace_tracy_scene_triangles(const char *, std::uint64_t, std::uint64_t) noexcept {}
+
+/// @brief 計測なしの Build で Scene の内訳を出力しない
+inline void trace_tracy_scene_work(std::uint64_t, const char *, const char *, std::chrono::nanoseconds,
+                                   std::chrono::nanoseconds, std::uint64_t) noexcept {}
 #endif
 } // namespace cue

@@ -213,4 +213,15 @@ Result<SystemEnvironment> query_windows_environment()
         return environmentResult::failure({ErrorCategory::PlatformFailure, "WindowsEnvironment.allocation"});
     }
 }
+
+std::optional<std::uint64_t> query_windows_available_memory() noexcept
+{
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory))
+    {
+        return std::nullopt;
+    }
+    return memory.ullAvailPhys;
+}
 } // namespace cue

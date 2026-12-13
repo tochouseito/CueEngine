@@ -12,6 +12,13 @@
         "profile": "ps_6_0"
     },
     {
+        "id": "18e5d1d1-b57e-4c83-9b31-958f75f55564",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
         "id": "e1d1d5eb-40fc-493c-a343-1a4afbe71845",
         "file": "Hlsl/IndirectStaticMesh.hlsl",
         "entry": "reset_batches",
@@ -50,6 +57,18 @@
     {
         "id": "5e362fe4-048a-47cc-9a16-d67a1bcdeb6f",
         "file": "Hlsl/FullscreenTriangle.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "6578ec80-0bff-434d-8fd9-6b9184a96859",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "82ee1976-de54-4669-853d-5e378558ab83",
+        "file": "Hlsl/GameUi.hlsl",
         "entry": "ps_main",
         "profile": "ps_6_0"
     }

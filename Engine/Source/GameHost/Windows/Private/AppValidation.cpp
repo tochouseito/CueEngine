@@ -109,6 +109,10 @@ Result<AppValidationOptions> read_app_validation_options()
 void observe_app_snapshot(AppValidationMetrics &a_metrics, const SceneRenderSnapshot &a_snapshot)
 {
     a_metrics.meshCount = a_snapshot.objects.size();
+    if (a_metrics.meshCount > a_metrics.peakMeshCount)
+    {
+        a_metrics.peakMeshCount = a_metrics.meshCount;
+    }
     a_metrics.hasCamera = a_snapshot.camera.has_value();
     if (!a_snapshot.objects.empty())
     {
@@ -131,7 +135,15 @@ Result<void> write_app_validation_report(IFileSystem &a_files, const AppValidati
         text += "completedRenders=" + std::to_string(a_metrics.completedRenders) + '\n';
         text += "textureOverrideFrames=" + std::to_string(a_metrics.textureOverrideFrames) + '\n';
         text += "textureBudgetRejections=" + std::to_string(a_metrics.textureBudgetRejections) + '\n';
+        text += "startupTextureTableSlots=" + std::to_string(a_metrics.startupTextureTableSlots) + '\n';
+        text += "startupResidentTextureCount=" + std::to_string(a_metrics.startupResidentTextureCount) + '\n';
+        text += "startupResidentTextureBytes=" + std::to_string(a_metrics.startupResidentTextureBytes) + '\n';
+        text += "peakResidentTextureCount=" + std::to_string(a_metrics.peakResidentTextureCount) + '\n';
+        text += "peakResidentTextureBytes=" + std::to_string(a_metrics.peakResidentTextureBytes) + '\n';
+        text += "finalResidentTextureCount=" + std::to_string(a_metrics.finalResidentTextureCount) + '\n';
+        text += "reclaimedMeshRanges=" + std::to_string(a_metrics.reclaimedMeshRanges) + '\n';
         text += "meshCount=" + std::to_string(a_metrics.meshCount) + '\n';
+        text += "peakMeshCount=" + std::to_string(a_metrics.peakMeshCount) + '\n';
         text += "startupPsoMemoryHits=" + std::to_string(a_metrics.startupPsoMemoryHits) + '\n';
         text += "startupPsoCreations=" + std::to_string(a_metrics.startupPsoCreations) + '\n';
         text += "startupPsoDiskHits=" + std::to_string(a_metrics.startupPsoDiskHits) + '\n';

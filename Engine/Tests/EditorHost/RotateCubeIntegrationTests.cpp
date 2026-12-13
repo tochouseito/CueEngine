@@ -27,6 +27,7 @@ using namespace std::chrono_literals;
 constexpr float k_editedX = 0.25f;
 constexpr std::string_view k_itemsId = "a88ba95e-8404-4a94-bcba-bc254148d401";
 constexpr std::string_view k_namesId = "a88ba95e-8404-4a94-bcba-bc254148d402";
+constexpr std::string_view k_enemiesId = "a88ba95e-8404-4a94-bcba-bc254148d403";
 
 #define CHECK(...)                                                                                                     \
     do                                                                                                                 \
@@ -279,6 +280,7 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, 
         auto &properties = scripts.front().properties;
         properties.push_back({"items", cue::ScriptPropertyKind::Asset, 0, false, std::string(k_itemsId)});
         properties.push_back({"names", cue::ScriptPropertyKind::Asset, 0, false, std::string(k_namesId)});
+        properties.push_back({"enemies", cue::ScriptPropertyKind::Asset, 0, false, std::string(k_enemiesId)});
         if (!succeeded(editor.set_scripts(id, std::move(scripts))))
         {
             return {};
@@ -306,13 +308,15 @@ int wmain(int a_count, wchar_t **a_arguments)
     auto &fileSystem = **files.try_value();
     const auto &contentRoot = project.try_value()->content_directory();
     const auto itemsCsv = contentRoot.join("Data/Items.csv");
+    const auto enemiesCsv = contentRoot.join("Data/Enemies.csv");
     if (testTables)
     {
         // 最初の取り込みで登録した ID を、Inspector の参照と再取り込みで共有する
         const auto namesCsv = contentRoot.join("Data/ItemNames.csv");
-        CHECK(succeeded(itemsCsv) && succeeded(namesCsv));
+        CHECK(succeeded(itemsCsv) && succeeded(namesCsv) && succeeded(enemiesCsv));
         CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *namesCsv.try_value(), k_namesId)));
         CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *itemsCsv.try_value(), k_itemsId, k_namesId)));
+        CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *enemiesCsv.try_value(), k_enemiesId, k_namesId)));
     }
     const auto id = edit_cube(fileSystem, *project.try_value(), testTables);
     CHECK(!id.empty());
@@ -366,9 +370,14 @@ int wmain(int a_count, wchar_t **a_arguments)
         const auto contents = std::as_bytes(std::span{updatedItems.data(), updatedItems.size()});
         CHECK(succeeded(fileSystem.replace_file(*itemsCsv.try_value(), contents)));
         CHECK(succeeded(host.import_table_csv(*itemsCsv.try_value())));
+        constexpr std::string_view updatedEnemies =
+            "id,name_key,hp,attack,attack_interval_ms\nslime,enemy.slime.name,35,3,750\n";
+        const auto enemyContents = std::as_bytes(std::span{updatedEnemies.data(), updatedEnemies.size()});
+        CHECK(succeeded(fileSystem.replace_file(*enemiesCsv.try_value(), enemyContents)));
+        CHECK(succeeded(host.import_table_csv(*enemiesCsv.try_value())));
         CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, 0.15f));
         CHECK(succeeded(host.stop_play()) && waitStopped());
-        std::puts("Editor Play table reimport passed: 12 -> 15 with Japanese name");
+        std::puts("Editor Play table reimport passed: item attack 12 -> 15 and enemy HP 32 -> 35 with bilingual names");
     }
 
     CHECK(succeeded(host.debug_play()) && observe_rotation(host, id, true, testTables ? 0.15f : k_editedX));

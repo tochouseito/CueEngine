@@ -111,11 +111,25 @@ bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescr
 
 bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
                              ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
-                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit)
+                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit,
+                             std::optional<TextureColorSpace> a_textureColorSpace)
 {
     const auto matches = [&](const EditorScriptReferenceChoice &a_choice)
     {
-        return a_choice.kind == a_value.kind && (a_kind == ScriptAssetKind::Any || a_kind == a_choice.assetKind);
+        if (a_choice.kind != a_value.kind ||
+            (a_kind != ScriptAssetKind::Any && a_kind != a_choice.assetKind))
+        {
+            return false;
+        }
+        if (!a_textureColorSpace)
+        {
+            return true;
+        }
+
+        // 検索一覧と Drop に同じ色空間の制約を適用する
+        const auto texture = std::ranges::lower_bound(a_context.textures, a_choice.id, {}, &TextureAsset::assetId);
+        return texture != a_context.textures.end() && texture->assetId == a_choice.id &&
+               texture->colorSpace == *a_textureColorSpace;
     };
     const bool isObject = a_value.kind == ScriptPropertyKind::Object;
     const char *label = a_value.text.empty() ? a_empty : a_value.text.c_str();

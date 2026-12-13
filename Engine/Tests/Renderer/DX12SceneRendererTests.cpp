@@ -4,13 +4,17 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -22,10 +26,12 @@
 #include <DX12/DX12FrameGraphContext.h>
 #include <DX12/DX12GpuResource.h>
 #include <DX12/DX12MainFrameGraph.h>
+#include <DX12/DX12MeshPool.h>
 #include <DX12/DX12QueuePool.h>
 #include <DX12/DX12RenderDevice.h>
 #include <DX12/DX12SwapChain.h>
 #include <Foundation/Windows/UtfConversion.h>
+#include <Jobs/JobSystem.h>
 #include <Math/Projection.h>
 #include <Memory/MemoryAllocator.h>
 #include <Platform/FileSystem.h>
@@ -35,6 +41,7 @@
 #include <Scene/Scene.h>
 #include <WindowsHost/SceneAssets.h>
 
+#include "DX12ClusteredLights.h"
 #include "DX12SceneMaterials.h"
 
 namespace
@@ -116,6 +123,25 @@ struct Capture final
         return cue::Result<std::array<unsigned char, 4>>::success(
             {std::to_integer<unsigned char>(bytes[0]), std::to_integer<unsigned char>(bytes[1]),
              std::to_integer<unsigned char>(bytes[2]), std::to_integer<unsigned char>(bytes[3])});
+    }
+
+    /// @brief GPU の RowPitch に含まれる Padding を除き、全画素を比較できるようにする
+    cue::Result<std::vector<std::byte>> color_pixels() const
+    {
+        using R = cue::Result<std::vector<std::byte>>;
+        std::vector<std::byte> bytes(static_cast<std::size_t>(byteSize));
+        auto read = readback->read(0, bytes);
+        if (!read.has_value())
+        {
+            return R::failure(*read.try_error());
+        }
+        const auto rowBytes = static_cast<std::size_t>(width) * 4;
+        std::vector<std::byte> pixels(rowBytes * height);
+        for (std::size_t row = 0; row < height; ++row)
+        {
+            std::memcpy(pixels.data() + row * rowBytes, bytes.data() + row * footprint.Footprint.RowPitch, rowBytes);
+        }
+        return R::success(std::move(pixels));
     }
 
     /// @brief Readback の RowPitch を考慮し、指定色に一致する実画素を数える
@@ -401,23 +427,33 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     CHECK(device);
     CHECK(backend->create_swap_chain(*handle.try_value(), {64, 64, 2, DXGI_FORMAT_R8G8B8A8_UNORM, false, false, false})
               .has_value());
-    auto rendererResult = cue::create_scene_renderer(*backend);
+    auto cube = cue::create_cube_mesh();
+    auto *meshPool = dynamic_cast<cue::dx12::DX12MeshPool *>(backend->get_mesh_pool());
+    CHECK(cube.has_value() && meshPool);
+    auto rendererResult = cue::create_scene_renderer(*backend, cube.try_value(), cue::k_textureDataByteLimit);
     CHECK(rendererResult.has_value());
     auto renderer = rendererResult.take_value();
     Capture capture;
     capture.device = device->device();
-    cue::dx12::DX12MainFrameGraphConfig config;
-    config.clearColor = {0.02f, 0.03f, 0.04f, 1.0f};
-    config.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle) -> cue::Result<void>
+    const auto createGraph = [&]
     {
-        auto added = renderer->add_passes(a_graph);
-        if (!added.has_value())
-            return cue::Result<void>::failure(*added.try_error());
-        auto copied = a_graph.add_pass(std::make_unique<CapturePass>(capture));
-        return copied.has_value() ? cue::Result<void>::success() : cue::Result<void>::failure(*copied.try_error());
+        cue::dx12::DX12MainFrameGraphConfig config;
+        config.clearColor = {0.02f, 0.03f, 0.04f, 1.0f};
+        config.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle) -> cue::Result<void>
+        {
+            auto added = renderer->add_passes(a_graph);
+            if (!added.has_value())
+            {
+                return cue::Result<void>::failure(*added.try_error());
+            }
+            auto copied = a_graph.add_pass(std::make_unique<CapturePass>(capture));
+            return copied.has_value() ? cue::Result<void>::success()
+                                      : cue::Result<void>::failure(*copied.try_error());
+        };
+        return cue::dx12::DX12MainFrameGraph::create(*backend->get_resource_context(),
+                                                     *backend->get_swap_chain(), std::move(config));
     };
-    auto graphResult = cue::dx12::DX12MainFrameGraph::create(*backend->get_resource_context(),
-                                                             *backend->get_swap_chain(), std::move(config));
+    auto graphResult = createGraph();
     CHECK(graphResult.has_value());
     auto graph = graphResult.take_value();
     auto record = [&](std::uint64_t a_frame) -> bool
@@ -672,10 +708,12 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     imported.objects[0].meshId = models[0].assetId;
     imported.objects[0].materialId = colorMaterials[0].assetId;
     CHECK(renderer->publish_frame(14, imported).has_value());
+    const auto reclaimedBefore = meshPool->reclaimed_range_count();
     // 未記録 Frame は旧 Mesh を借用でき、新しい Frame は退役した ID を拒否する
     CHECK(renderer->set_assets({}, {}).has_value());
     CHECK(!renderer->publish_frame(15, imported).has_value());
     CHECK(record(14));
+    CHECK(meshPool->reclaimed_range_count() == reclaimedBefore);
     const auto importedPixel = capture.center();
     CHECK(importedPixel.has_value() && (*importedPixel.try_value())[0] > 250 && (*importedPixel.try_value())[1] == 0);
     CHECK(draw(15, base));
@@ -733,13 +771,13 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     const auto readyTexture = renderer->poll_material_update();
     CHECK(readyTexture.has_value() && *readyTexture.try_value());
     CHECK(record(16));
+    CHECK(meshPool->reclaimed_range_count() == reclaimedBefore + 1);
     CHECK(renderer->publish_frame(17, streamedFrame).has_value());
 
-    // Texture を現行世代から外しても、公開済み Frame は旧世代の実画素を参照できる
-    CHECK(renderer->begin_material_update({}).has_value());
-    CHECK(waitForTextureCopy());
-    const auto removedTexture = renderer->poll_material_update();
-    CHECK(removedTexture.has_value() && *removedTexture.try_value());
+    // 他の Material が残る製品 Scene の更新でも、未参照 Texture を新しい世代から外す
+    CHECK(renderer->set_assets({}, colorMaterials).has_value());
+    CHECK(renderer->texture_usage().residentCount == 0);
+    // 先に公開した Frame は旧世代の実画素を参照できる
     CHECK(!renderer->publish_frame(18, streamedFrame).has_value());
     CHECK(!streamedLifetime.expired() && record(17));
     const auto streamedPixel = capture.center();
@@ -873,6 +911,788 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     CHECK(noCameraCenter.has_value() && noCameraEdge.has_value() &&
           *noCameraCenter.try_value() == *noCameraEdge.try_value());
 
+    // Game UI を表示する Frame と表示をやめた Frame を交互の GPU 枠で検証する
+    secondary.shouldCapture = true;
+    auto hud = base;
+    hud.gameUi.push_back({cue::GameUiKind::Bar, {0.25f, 0.25f, 0.5f, 0.5f}, {}, 1.0f});
+    const auto hasBar = [](const std::array<unsigned char, 4> &a_pixel)
+    {
+        return a_pixel[1] > a_pixel[2] && a_pixel[2] > a_pixel[0] + 48;
+    };
+    CHECK(renderer->publish_frame(29, hud, {true, true, sideView}).has_value() && record(29));
+    const auto sceneWithoutHud = capture.center();
+    const auto gameWithHud = secondary.center();
+    CHECK(sceneWithoutHud.has_value() && !hasBar(*sceneWithoutHud.try_value()));
+    CHECK(gameWithHud.has_value() && hasBar(*gameWithHud.try_value()));
+    capture.shouldCapture = false;
+    CHECK(renderer->publish_frame(30, hud, {false, true, sideView}).has_value() && record(30));
+    const auto otherFrameHud = secondary.center();
+    CHECK(otherFrameHud.has_value() && *otherFrameHud.try_value() == *gameWithHud.try_value());
+    CHECK(renderer->publish_frame(31, base, {false, true, sideView}).has_value() && record(31));
+    const auto gameWithoutHud = secondary.center();
+    CHECK(gameWithoutHud.has_value() && !hasBar(*gameWithoutHud.try_value()));
+
+    // 両 View の同じライトを実画素で確認する。範囲外では環境光のみ、枠の再利用で以前の灯りを消す
+    capture.shouldCapture = true;
+    auto lit = base;
+    lit.objects[0].baseColorOverride = std::array{1.0f, 1.0f, 1.0f, 1.0f};
+    lit.ambientLight = cue::RenderAmbientLight{{1.0f, 1.0f, 1.0f}, 0.125f};
+    CHECK(renderer->publish_frame(32, lit, {true, true, sideView}).has_value() && record(32));
+    const auto ambientPrimary = capture.center();
+    const auto ambientSecondary = secondary.center();
+    CHECK(ambientPrimary.has_value() && ambientSecondary.has_value() &&
+          *ambientPrimary.try_value() == *ambientSecondary.try_value() &&
+          (*ambientPrimary.try_value())[0] >= 98 && (*ambientPrimary.try_value())[0] <= 100);
+    lit.pointLights.push_back({{1.3f, 0.0f, 1.3f}, 4.0f, {1.0f, 0.0f, 0.0f}, 1.5f});
+    CHECK(renderer->publish_frame(33, lit, {true, true, sideView}).has_value() && record(33));
+    const auto litPrimary = capture.center();
+    const auto litSecondary = secondary.center();
+    CHECK(litPrimary.has_value() && litSecondary.has_value() &&
+          (*litPrimary.try_value())[0] > 150 && (*litSecondary.try_value())[0] > 150 &&
+          (*litPrimary.try_value())[1] == (*ambientPrimary.try_value())[1] &&
+          (*litSecondary.try_value())[1] == (*ambientSecondary.try_value())[1]);
+    lit.pointLights[0].range = 0.25f;
+    CHECK(renderer->publish_frame(34, lit, {true, true, sideView}).has_value() && record(34));
+    const auto outOfRangePrimary = capture.center();
+    const auto outOfRangeSecondary = secondary.center();
+    CHECK(outOfRangePrimary.has_value() && outOfRangeSecondary.has_value() &&
+          *outOfRangePrimary.try_value() == *ambientPrimary.try_value() &&
+          *outOfRangeSecondary.try_value() == *ambientSecondary.try_value());
+    lit.pointLights[0].range = 0.0f;
+    CHECK(!renderer->publish_frame(35, lit, {true, true, sideView}).has_value());
+    CHECK(renderer->publish_frame(35, base, {true, true, sideView}).has_value() && record(35));
+    const auto legacyPrimary = capture.center();
+    const auto legacySecondary = secondary.center();
+    CHECK(legacyPrimary.has_value() && legacySecondary.has_value() &&
+          *legacyPrimary.try_value() == *scenePixel.try_value() && *legacySecondary.try_value() == *gamePixel.try_value());
+
+    // 一つの VB/IB から二つの範囲を描き、範囲と Material の差替えを公開済み Frame が保持する
+    cue::MeshDescriptor splitGeometry;
+    splitGeometry.positions = {{-1.0f, -0.4f, 0}, {-0.3f, -0.4f, 0}, {-0.3f, 0.4f, 0}, {-1.0f, 0.4f, 0},
+                               {0.3f, -0.4f, 0}, {1.0f, -0.4f, 0}, {1.0f, 0.4f, 0}, {0.3f, 0.4f, 0}};
+    splitGeometry.normals.assign(splitGeometry.positions.size(), {0, 0, 1});
+    splitGeometry.uv0.resize(splitGeometry.positions.size());
+    splitGeometry.indices = std::vector<std::uint16_t>{0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+    auto splitMesh = cue::MeshData::create(std::move(splitGeometry));
+    CHECK(splitMesh.has_value());
+    constexpr auto rightSlot = "d1fd3bf4-66dc-4e8f-a260-1906d5ffea21";
+    std::array splitModels = {cue::SceneMeshDesc{
+        "4c364357-fefe-4298-bd41-536560e52b53", std::make_shared<const cue::MeshData>(splitMesh.take_value()),
+        {{0, 6, "default", colorMaterials[0].assetId}, {6, 6, rightSlot, colorMaterials[1].assetId}}}};
+    CHECK(renderer->set_assets(splitModels, colorMaterials).has_value());
+    auto splitFrame = base;
+    splitFrame.objects[0].meshId = splitModels[0].assetId;
+    CHECK(renderer->publish_frame(36, splitFrame).has_value());
+    auto &sections = splitModels[0].sections;
+    std::swap(sections[0].materialAssetId, sections[1].materialAssetId);
+    CHECK(renderer->set_meshes(splitModels).has_value());
+    CHECK(renderer->publish_frame(37, splitFrame).has_value());
+    sections[1].firstIndex = 3;
+    CHECK(!renderer->set_meshes(splitModels).has_value());
+    const auto checkColors = [&](bool a_leftRed, bool a_rightRed)
+    {
+        constexpr std::array<unsigned char, 4> red{255, 0, 0, 255};
+        constexpr std::array<unsigned char, 4> green{0, 255, 0, 255};
+        const auto left = capture.pixel(26, 36);
+        const auto right = capture.pixel(54, 36);
+        return left.has_value() && right.has_value() &&
+               *left.try_value() == (a_leftRed ? red : green) && *right.try_value() == (a_rightRed ? red : green);
+    };
+    CHECK(record(36) && checkColors(true, false));
+    CHECK(record(37) && checkColors(false, true));
+
+    // 明示 Slot で旧 MaterialComponent を上書きし、同色でも Index 範囲ごとに一つずつ描く
+    splitFrame.objects[0].materialId = colorMaterials[0].assetId;
+    splitFrame.objects[0].materialSlotOverrides = {{"default", colorMaterials[1].assetId},
+                                                  {rightSlot, colorMaterials[1].assetId}};
+    capture.readsCommandCount = true;
+    CHECK(draw(38, splitFrame) && checkColors(false, false));
+    capture.readsCommandCount = false;
+    const auto splitCommands = capture.command_count();
+    CHECK(splitCommands.has_value() && *splitCommands.try_value() == 2);
+
+    // 点光源と色を固定し、金属度・粗さを変更した Material の各世代を実画素で確認する
+    std::array pbrMaterials = {cue::SceneMaterialDesc{"material-pbr", {0.65f, 0.22f, 0.08f, 1.0f}, replacement,
+                                                     cue::MetallicRoughness{0.0f, 1.0f}}};
+    CHECK(renderer->set_materials(pbrMaterials).has_value());
+    auto pbr = base;
+    pbr.objects[0].materialId = pbrMaterials[0].assetId;
+    pbr.ambientLight = cue::RenderAmbientLight{{1.0f, 1.0f, 1.0f}, 0.125f};
+    pbr.pointLights.push_back({{0.0f, 0.0f, 2.0f}, 4.0f, {1.0f, 1.0f, 1.0f}, 1.5f});
+    CHECK(renderer->publish_frame(39, pbr).has_value());
+
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    pbrMaterials[0].metallicRoughness->metallic = 1.0f;
+    CHECK(renderer->set_materials(pbrMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 0, 1));
+    CHECK(renderer->publish_frame(40, pbr).has_value());
+
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    pbrMaterials[0].metallicRoughness->roughness = 1.1f;
+    CHECK(!renderer->set_materials(pbrMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 0, 0));
+    pbrMaterials[0].metallicRoughness->roughness = 0.5f;
+    CHECK(renderer->set_materials(pbrMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 0, 1));
+
+    // 同じ点光源を使いながら、主 View を横に動かすと中央の鏡面反射が減る
+    cue::math::floatTransform obliqueCamera;
+    obliqueCamera.position = {1.2f, 0.0f, 3.0f};
+    const auto obliqueRotation = cue::math::rotation_axis_angle(cue::math::float3{0, 1, 0}, std::atan(0.4f));
+    CHECK(obliqueRotation.has_value());
+    obliqueCamera.rotation = *obliqueRotation.try_value();
+    auto obliqueView = cue::math::view_from_transform(obliqueCamera);
+    CHECK(obliqueView.has_value());
+    CHECK(renderer->publish_frame(41, pbr, {true, true, cue::RenderCameraData{obliqueView.take_value()}}).has_value());
+    CHECK(record(39));
+    const auto dielectric = capture.center();
+    CHECK(record(40));
+    const auto roughMetal = capture.center();
+    CHECK(record(41));
+    const auto obliqueMetal = capture.center();
+    const auto smoothMetal = secondary.center();
+    CHECK(dielectric.has_value() && roughMetal.has_value() && obliqueMetal.has_value() && smoothMetal.has_value() &&
+          (*dielectric.try_value())[0] > (*roughMetal.try_value())[0] + 30 &&
+          (*smoothMetal.try_value())[0] > (*roughMetal.try_value())[0] + 60 &&
+          (*smoothMetal.try_value())[0] > (*obliqueMetal.try_value())[0] + 15 && (*smoothMetal.try_value())[3] == 255);
+
+    // 線形 G/B を係数に掛けた結果と、同じ有効値を直接指定した結果を実画素で比較する
+    auto factorTexture = std::make_shared<cue::TextureResource>();
+    factorTexture->assetId = "d6d5520e-4a7c-4446-bca2-3d71cdc9a4a2";
+    factorTexture->data = {1, 1, cue::TextureColorSpace::Linear,
+                           {std::byte{17}, std::byte{128}, std::byte{255}, std::byte{201}}};
+    constexpr cue::MetallicRoughness factors{0.8f, 0.95f};
+    pbrMaterials[0].metallicRoughness = factors;
+    pbrMaterials[0].metallicRoughnessTexture = factorTexture;
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    CHECK(renderer->set_materials(pbrMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 1, 1));
+
+    // 同じ画素で読み直した場合は再転送せず、公開済み Frame が持つ SRV は後の差替えでも保持する
+    pbrMaterials[0].metallicRoughnessTexture = std::make_shared<const cue::TextureResource>(*factorTexture);
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    CHECK(renderer->set_materials(pbrMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 0, 0));
+    CHECK(renderer->publish_frame(42, pbr).has_value());
+
+    auto blueChanged = std::make_shared<cue::TextureResource>(*factorTexture);
+    blueChanged->data.bytes[2] = std::byte{64};
+    pbrMaterials[0].metallicRoughnessTexture = blueChanged;
+    CHECK(renderer->set_materials(pbrMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 1, 0));
+    CHECK(renderer->publish_frame(43, pbr).has_value());
+
+    // sRGB の登録と係数のない Map は、現行の描画世代を差し替える前に拒否する
+    auto invalidFactorTexture = std::make_shared<cue::TextureResource>(*blueChanged);
+    invalidFactorTexture->data.colorSpace = cue::TextureColorSpace::Srgb;
+    auto invalidMapMaterials = pbrMaterials;
+    invalidMapMaterials[0].metallicRoughnessTexture = invalidFactorTexture;
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    CHECK(!renderer->set_materials(invalidMapMaterials).has_value());
+    invalidMapMaterials = pbrMaterials;
+    invalidMapMaterials[0].metallicRoughness.reset();
+    CHECK(!renderer->set_materials(invalidMapMaterials).has_value());
+    CHECK(check_transfer_delta(*renderer, before, 0, 0));
+    CHECK(record(42));
+    const auto mapPixel = capture.center();
+    CHECK(record(43));
+    const auto blueChangedPixel = capture.center();
+    CHECK(mapPixel.has_value() && blueChangedPixel.has_value() &&
+          (*mapPixel.try_value())[0] > (*blueChangedPixel.try_value())[0] + 16);
+
+    const auto samePixel = [](const auto &a_left, const auto &a_right)
+    {
+        return std::ranges::equal(a_left, a_right, [](int a_leftChannel, int a_rightChannel)
+        {
+            return std::abs(a_leftChannel - a_rightChannel) <= 1;
+        });
+    };
+    pbrMaterials[0].metallicRoughnessTexture.reset();
+    pbrMaterials[0].metallicRoughness->roughness *= 128.0f / 255.0f;
+    CHECK(renderer->set_materials(pbrMaterials).has_value() && draw(44, pbr));
+    const auto roughnessReference = capture.center();
+    CHECK(roughnessReference.has_value() && samePixel(*mapPixel.try_value(), *roughnessReference.try_value()));
+
+    pbrMaterials[0].metallicRoughness->metallic *= 64.0f / 255.0f;
+    CHECK(renderer->set_materials(pbrMaterials).has_value() && draw(45, pbr));
+    const auto metallicReference = capture.center();
+    CHECK(metallicReference.has_value() && samePixel(*blueChangedPixel.try_value(), *metallicReference.try_value()));
+
+    // Slot 0 を予約したまま 127 枚を格納し、旧上限より後の Texture を Shader で参照する
+    CHECK(renderer->set_materials({}).has_value());
+    constexpr std::size_t k_usableTextureSlots = 127;
+    constexpr std::size_t k_editorTextureSlots = 255;
+    std::vector<cue::SceneMaterialDesc> manyMaterials;
+    manyMaterials.reserve(k_editorTextureSlots + 1);
+    const std::array<unsigned char, 4> markedTexel{255, 0, 255, 255};
+    const std::array<unsigned char, 4> blackTexel{0, 0, 0, 255};
+    for (std::size_t i = 0; i <= k_editorTextureSlots; ++i)
+    {
+        const auto suffix = std::to_string(1000 + i);
+        auto slotTexture = std::make_shared<cue::TextureResource>();
+        slotTexture->assetId = "b6964a26-93bd-4ea5-a8c0-05000000" + suffix;
+        slotTexture->data.width = 1;
+        slotTexture->data.height = 1;
+        const bool isLastSlot = i == k_usableTextureSlots - 1 || i == k_editorTextureSlots - 1;
+        const auto texel = std::as_bytes(std::span{isLastSlot ? markedTexel : blackTexel});
+        slotTexture->data.bytes.assign(texel.begin(), texel.end());
+        manyMaterials.push_back({"material-slot-" + suffix, {1, 1, 1, 1}, std::move(slotTexture)});
+    }
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    CHECK(renderer->set_materials(std::span{manyMaterials}.first(k_usableTextureSlots)).has_value());
+    CHECK(check_transfer_delta(*renderer, before, k_usableTextureSlots, 1));
+    before = cue::dx12::scene_asset_transfer_counts(*renderer);
+    const auto textureOverflow = renderer->set_materials(std::span{manyMaterials}.first(k_usableTextureSlots + 1));
+    CHECK(!textureOverflow.has_value() && textureOverflow.try_error()->operation == "DX12TexturePool.capacity");
+    CHECK(check_transfer_delta(*renderer, before, 0, 0));
+    auto expandedTable = base;
+    expandedTable.objects[0].materialId = manyMaterials[k_usableTextureSlots - 1].assetId;
+    CHECK(draw(46, std::move(expandedTable)));
+    const auto lastSlotPixel = capture.center();
+    CHECK(lastSlotPixel.has_value() && *lastSlotPixel.try_value() == markedTexel);
+
+    // 新旧 Mesh が同じ Layout でも、候補の Copy は現在描画中の Page と衝突しない
+    CHECK(renderer->set_assets(models, colorMaterials).has_value());
+    const std::array nextModels = {
+        cue::SceneMeshDesc{"de048feb-1f7b-4ea3-84a5-fb0bdbdc6c38", models[0].mesh}};
+    auto nextFrame = mippedFrame;
+    nextFrame.objects[0].meshId = nextModels[0].assetId;
+    const auto stopCopy = [&]() -> bool
+    {
+        auto acquired = backend->get_queue_pool()->acquire(cue::QueueType::Copy);
+        if (!acquired.has_value() ||
+            FAILED(device->device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence))))
+        {
+            return false;
+        }
+        auto &queue = static_cast<cue::dx12::DX12GpuCommandQueue &>(**acquired.try_value());
+        return SUCCEEDED(queue.command_queue()->Wait(gate.fence.Get(), 1));
+    };
+    const auto resumeCopy = [&]() -> bool
+    {
+        const bool resumed = SUCCEEDED(gate.fence->Signal(1));
+        gate.fence.Reset();
+        return resumed && waitForTextureCopy();
+    };
+    const auto pendingAssets = [&]() -> bool
+    {
+        const auto status = renderer->poll_asset_update();
+        return status.has_value() && !*status.try_value();
+    };
+    CHECK(stopCopy());
+    CHECK(renderer->begin_asset_update(nextModels, bcMaterials).has_value());
+    CHECK(pendingAssets());
+    CHECK(!renderer->commit_asset_update().has_value());
+    CHECK(!renderer->publish_frame(47, nextFrame).has_value());
+    CHECK(draw(47, imported));
+    CHECK(resumeCopy());
+    CHECK(stopCopy());
+    CHECK(pendingAssets()); // Texture の完了後に Mesh を提出する
+    CHECK(pendingAssets());
+    CHECK(draw(48, imported));
+    const auto oldPixel = capture.center();
+    CHECK(oldPixel.has_value() && *oldPixel.try_value() == *importedPixel.try_value());
+    renderer->cancel_asset_update();
+    CHECK(pendingAssets());
+    CHECK(resumeCopy());
+    const auto dropped = renderer->poll_asset_update();
+    CHECK(dropped.has_value() && *dropped.try_value());
+    CHECK(!renderer->publish_frame(49, nextFrame).has_value());
+    CHECK(draw(49, imported));
+
+    CHECK(renderer->begin_asset_update(nextModels, bcMaterials).has_value());
+    CHECK(waitForTextureCopy());
+    CHECK(pendingAssets());
+    CHECK(waitForTextureCopy());
+    const auto readyAssets = renderer->poll_asset_update();
+    CHECK(readyAssets.has_value() && *readyAssets.try_value());
+    CHECK(!renderer->publish_frame(50, nextFrame).has_value());
+    CHECK(renderer->commit_asset_update().has_value());
+    CHECK(draw(50, nextFrame));
+    const auto nextPixel = capture.center();
+    CHECK(nextPixel.has_value() && *nextPixel.try_value() == *sampledMip.try_value());
+
+    // 準備 Job を止めた状態でも旧世代を描画し、取消した候補が Copy Queue へ渡らないことを確認する
+    std::mutex workerMutex;
+    std::condition_variable_any workerGate;
+    bool canPrepare = false;
+    auto factory = cue::create_windows_thread_factory();
+    auto waiter = cue::create_windows_waiter();
+    CHECK(factory.has_value() && waiter.has_value());
+    auto jobs = cue::JobSystem::create({.workerCount = 1, .maxOutstandingJobs = 4},
+                                      **factory.try_value(), **waiter.try_value());
+    CHECK(jobs.has_value());
+    auto &worker = **jobs.try_value();
+    const auto holdWorker = [&]()
+    {
+        {
+            const std::lock_guard lock(workerMutex);
+            canPrepare = false;
+        }
+        return worker.submit([&](std::stop_token a_stop)
+        {
+            std::unique_lock lock(workerMutex);
+            workerGate.wait(lock, a_stop, [&]() { return canPrepare; });
+            return cue::Result<void>::success();
+        }).has_value();
+    };
+    const auto releaseWorker = [&]()
+    {
+        {
+            const std::lock_guard lock(workerMutex);
+            canPrepare = true;
+        }
+        workerGate.notify_all();
+    };
+    CHECK(holdWorker());
+    CHECK(renderer->set_assets(models, colorMaterials).has_value());
+    const auto beforeWorker = cue::dx12::scene_asset_transfer_counts(*renderer);
+    CHECK(renderer->begin_asset_update(nextModels, bcMaterials, &worker).has_value());
+    CHECK(pendingAssets());
+    CHECK(!renderer->publish_frame(51, nextFrame).has_value() && draw(51, imported));
+    renderer->cancel_asset_update();
+    CHECK(pendingAssets());
+    releaseWorker();
+    // Worker は一つなので後続の Job の終了で、先に投入した準備 Job の終了も確認できる
+    const auto drainWorker = [&]()
+    {
+        auto marker = worker.submit([](std::stop_token) { return cue::Result<void>::success(); });
+        return marker.has_value() && worker.wait(*marker.try_value()).has_value();
+    };
+    CHECK(drainWorker());
+    const auto cancelledPreparation = renderer->poll_asset_update();
+    CHECK(cancelledPreparation.has_value() && *cancelledPreparation.try_value());
+    CHECK(check_transfer_delta(*renderer, beforeWorker, 0, 0));
+    CHECK(!renderer->publish_frame(52, nextFrame).has_value());
+
+    // Copy と Worker を別々に止め、Fence 完了後も回収されるまで Upload 予算に残ることを確認する
+    CHECK(renderer->begin_asset_update(nextModels, bcMaterials, &worker).has_value() && drainWorker() && holdWorker());
+    CHECK(check_transfer_delta(*renderer, beforeWorker, 0, 0));
+    CHECK(stopCopy() && pendingAssets());
+    const auto inFlightUpload = cue::dx12::scene_asset_upload_usage(*renderer);
+    CHECK(inFlightUpload.reservedBytes > 0 && inFlightUpload.peakReservedBytes >= inFlightUpload.reservedBytes);
+    CHECK(pendingAssets() && cue::dx12::scene_asset_upload_usage(*renderer).reservedBytes == inFlightUpload.reservedBytes);
+    CHECK(resumeCopy());
+    std::array<cue::JobHandle, 3> queuedJobs;
+    for (auto &job : queuedJobs)
+    {
+        auto submitted = worker.submit([](std::stop_token) { return cue::Result<void>::success(); });
+        CHECK(submitted.has_value());
+        job = submitted.take_value();
+    }
+    // Queue が満杯でも、完了済みの転送元を残したまま次の poll で再提出する
+    CHECK(pendingAssets() && cue::dx12::scene_asset_upload_usage(*renderer).reservedBytes == inFlightUpload.reservedBytes);
+    releaseWorker();
+    CHECK(worker.wait(queuedJobs.back()).has_value() && holdWorker());
+    CHECK(pendingAssets() && draw(52, imported));
+    CHECK(cue::dx12::scene_asset_upload_usage(*renderer).reservedBytes == inFlightUpload.reservedBytes);
+    CHECK(check_transfer_delta(*renderer, beforeWorker, 1, 1));
+    const auto copyFenceValue = [&]() -> std::optional<std::uint64_t>
+    {
+        auto acquired = backend->get_queue_pool()->acquire(cue::QueueType::Copy);
+        if (!acquired.has_value())
+        {
+            return std::nullopt;
+        }
+        auto &queue = static_cast<cue::dx12::DX12GpuCommandQueue &>(**acquired.try_value());
+        return queue.latest_fence_value();
+    };
+    const auto beforeMeshCancel = copyFenceValue();
+    CHECK(beforeMeshCancel.has_value());
+    renderer->cancel_asset_update();
+    CHECK(pendingAssets());
+    releaseWorker();
+    CHECK(drainWorker());
+    CHECK(cue::dx12::scene_asset_upload_usage(*renderer).reservedBytes == 0);
+    const auto cancelledMesh = renderer->poll_asset_update();
+    CHECK(cancelledMesh.has_value() && *cancelledMesh.try_value());
+    CHECK(copyFenceValue() == beforeMeshCancel && !renderer->publish_frame(53, nextFrame).has_value());
+
+    CHECK(renderer->begin_asset_update(nextModels, bcMaterials, &worker).has_value() && drainWorker());
+    CHECK(pendingAssets() && waitForTextureCopy());
+    CHECK(pendingAssets() && drainWorker() && waitForTextureCopy());
+    // Mesh Job の後に Copy が残る場合も、両方の Fence が揃うまで公開しない
+    auto workerReady = renderer->poll_asset_update();
+    if (workerReady.has_value() && !*workerReady.try_value())
+    {
+        CHECK(waitForTextureCopy());
+        workerReady = renderer->poll_asset_update();
+    }
+    CHECK(workerReady.has_value() && *workerReady.try_value());
+    CHECK(renderer->commit_asset_update().has_value() && draw(53, nextFrame));
+    const auto workerPixel = capture.center();
+    CHECK(workerPixel.has_value() && *workerPixel.try_value() == *nextPixel.try_value());
+
+    const std::array prefetchedModels = {
+        cue::SceneMeshDesc{"de048feb-1f7b-4ea3-84a5-fb0bdbdc6c39", models[0].mesh},
+        cue::SceneMeshDesc{"de048feb-1f7b-4ea3-84a5-fb0bdbdc6c40", models[0].mesh}};
+    // CPU 側で二件目を持てる一方、Copy Queue の提出は一件だけ進むことを Fence と予算で確認する
+    const auto overlapMeshes = [&]() -> bool
+    {
+        CHECK(renderer->begin_asset_update(prefetchedModels, bcMaterials, &worker).has_value() && drainWorker());
+        CHECK(pendingAssets() && drainWorker());
+        const auto firstPrepared = cue::dx12::scene_asset_upload_usage(*renderer);
+        CHECK(firstPrepared.reservedBytes > 0);
+        const auto beforeCopy = copyFenceValue();
+        CHECK(beforeCopy.has_value() && stopCopy() && pendingAssets() && drainWorker());
+        const auto firstSubmitted = copyFenceValue();
+        CHECK(firstSubmitted.has_value() && *firstSubmitted == *beforeCopy + 1);
+        const auto overlapped = cue::dx12::scene_asset_upload_usage(*renderer);
+        CHECK(overlapped.reservedBytes == firstPrepared.reservedBytes * 2);
+        CHECK(overlapped.peakReservedBytes <= overlapped.limitBytes);
+        CHECK(pendingAssets() && copyFenceValue() == firstSubmitted);
+        CHECK(!renderer->commit_asset_update().has_value());
+        return true;
+    };
+    CHECK(overlapMeshes());
+    CHECK(draw(54, nextFrame));
+    const auto copyBeforeCancel = copyFenceValue();
+    renderer->cancel_asset_update();
+    CHECK(pendingAssets() && resumeCopy());
+    const auto cancelledPrefetch = renderer->poll_asset_update();
+    CHECK(cancelledPrefetch.has_value() && *cancelledPrefetch.try_value());
+    CHECK(copyFenceValue() == copyBeforeCancel);
+    CHECK(cue::dx12::scene_asset_upload_usage(*renderer).reservedBytes == 0);
+
+    CHECK(overlapMeshes());
+    const auto copyBeforeSecond = copyFenceValue();
+    CHECK(copyBeforeSecond.has_value() && resumeCopy() && pendingAssets());
+    CHECK(copyFenceValue() == std::optional{*copyBeforeSecond + 1} && waitForTextureCopy());
+    const auto prefetchedReady = renderer->poll_asset_update();
+    CHECK(prefetchedReady.has_value() && *prefetchedReady.try_value());
+    CHECK(renderer->commit_asset_update().has_value());
+    CHECK(cue::dx12::scene_asset_upload_usage(*renderer).reservedBytes == 0);
+    nextFrame.objects[0].meshId = prefetchedModels[1].assetId;
+    CHECK(draw(55, nextFrame));
+    const auto prefetchedPixel = capture.center();
+    CHECK(prefetchedPixel.has_value() && *prefetchedPixel.try_value() == *workerPixel.try_value());
+    CHECK(worker.shutdown().has_value());
+
+    // 二つの Camera で違う Mesh が画面端に掛かり、近平面をまたぐ Mesh も描画される配置にする
+    constexpr std::array<unsigned char, 4> sceneEdgeColor{255, 0, 0, 255};
+    constexpr std::array<unsigned char, 4> gameEdgeColor{0, 255, 0, 255};
+    const std::array frustumMaterials = {cue::SceneMaterialDesc{"frustum-scene-edge", {1, 0, 0, 1}},
+                                         cue::SceneMaterialDesc{"frustum-game-edge", {0, 1, 0, 1}},
+                                         cue::SceneMaterialDesc{"frustum-near", {0, 0, 1, 1}},
+                                         cue::SceneMaterialDesc{"frustum-outside", {1, 1, 0, 1}}};
+    CHECK(renderer->set_materials(frustumMaterials).has_value());
+    auto frustumFrame = base;
+    frustumFrame.objects.clear();
+    frustumFrame.camera->verticalFovRadians = cue::math::k_pi<float> * 0.5f;
+    auto shiftedCamera = cameraTransform;
+    shiftedCamera.position.x = 10.0f;
+    auto shiftedView = cue::math::view_from_transform(shiftedCamera);
+    CHECK(shiftedView.has_value());
+    auto sceneCamera = *frustumFrame.camera;
+    frustumFrame.camera->view = shiftedView.take_value();
+    const auto addCube = [&](cue::math::float3 a_position, std::size_t a_material,
+                             cue::math::float3 a_scale = {1, 1, 1})
+    {
+        frustumFrame.objects.push_back({cue::math::scale_matrix(a_scale) * cue::math::translation_matrix(a_position),
+                                        std::string(cue::k_cubeMeshId), frustumMaterials[a_material].assetId});
+    };
+    addCube({-3.45f, 0, 0}, 0);
+    addCube({13.45f, 0, 0}, 1);
+    addCube({0.12f, 0, 2.925f}, 2, {0.18f, 0.12f, 0.22f});
+    addCube({9.88f, 0, 2.925f}, 2, {0.18f, 0.12f, 0.22f});
+    addCube({200, 0, 0}, 3);
+
+    // 旧設定の Frame が未実行でも、次の Frame は更新した設定を独立して保持する
+    cue::SceneRenderViews frustumViews{true, true, sceneCamera};
+    frustumViews.frustumCulling = cue::SceneFrustumCulling::Off;
+    CHECK(renderer->publish_frame(56, frustumFrame, frustumViews).has_value());
+    frustumViews.frustumCulling = cue::SceneFrustumCulling::Cpu;
+    CHECK(renderer->publish_frame(57, frustumFrame, frustumViews).has_value());
+    capture.readsCommandCount = true;
+    secondary.readsCommandCount = true;
+    CHECK(record(56));
+    const auto offScene = capture.color_pixels();
+    const auto offGame = secondary.color_pixels();
+    const auto offSceneCount = capture.command_count();
+    const auto offGameCount = secondary.command_count();
+    const auto leftEdge = capture.pixel(0, capture.height / 2);
+    const auto rightEdge = secondary.pixel(secondary.width - 1, secondary.height / 2);
+    const auto isNearCube = [](unsigned char a_r, unsigned char a_g, unsigned char a_b)
+    { return a_r == 0 && a_g == 0 && a_b == 255; };
+    const auto sceneNearPixels = capture.count_pixels(isNearCube);
+    const auto gameNearPixels = secondary.count_pixels(isNearCube);
+    CHECK(leftEdge.has_value() && *leftEdge.try_value() == sceneEdgeColor);
+    CHECK(rightEdge.has_value() && *rightEdge.try_value() == gameEdgeColor);
+    CHECK(sceneNearPixels.has_value() && *sceneNearPixels.try_value() > 0);
+    CHECK(gameNearPixels.has_value() && *gameNearPixels.try_value() > 0);
+    CHECK(offSceneCount.has_value() && *offSceneCount.try_value() == 4);
+    CHECK(offGameCount.has_value() && *offGameCount.try_value() == 4);
+
+    CHECK(record(57));
+    const auto cpuScene = capture.color_pixels();
+    const auto cpuGame = secondary.color_pixels();
+    const auto cpuSceneCount = capture.command_count();
+    const auto cpuGameCount = secondary.command_count();
+    CHECK(offScene.has_value() && cpuScene.has_value() && *offScene.try_value() == *cpuScene.try_value());
+    CHECK(offGame.has_value() && cpuGame.has_value() && *offGame.try_value() == *cpuGame.try_value());
+    CHECK(cpuSceneCount.has_value() && *cpuSceneCount.try_value() == 2);
+    CHECK(cpuGameCount.has_value() && *cpuGameCount.try_value() == 2);
+    capture.readsCommandCount = false;
+    secondary.readsCommandCount = false;
+
+    // 小さい Frame の GPU 枠を再利用し、旧 4096 件を超えても最後の描画対象を保持する
+    auto largeFrame = frustumFrame;
+    largeFrame.objects.insert(largeFrame.objects.begin(), 4096, frustumFrame.objects.back());
+    frustumViews.frustumCulling = cue::SceneFrustumCulling::Off;
+    CHECK(renderer->publish_frame(58, largeFrame, frustumViews).has_value() && record(58));
+    const auto largeScene = capture.color_pixels();
+    const auto largeGame = secondary.color_pixels();
+    CHECK(largeScene.has_value() && *largeScene.try_value() == *offScene.try_value());
+    CHECK(largeGame.has_value() && *largeGame.try_value() == *offGame.try_value());
+    frustumViews.frustumCulling = cue::SceneFrustumCulling::Cpu;
+    CHECK(renderer->publish_frame(59, std::move(largeFrame), frustumViews).has_value() && record(59));
+    const auto culledLargeScene = capture.color_pixels();
+    const auto culledLargeGame = secondary.color_pixels();
+    CHECK(culledLargeScene.has_value() && *culledLargeScene.try_value() == *offScene.try_value());
+    CHECK(culledLargeGame.has_value() && *culledLargeGame.try_value() == *offGame.try_value());
+    CHECK(renderer->publish_frame(60, frustumFrame, frustumViews).has_value() && record(60));
+    const auto smallScene = capture.color_pixels();
+    const auto smallGame = secondary.color_pixels();
+    CHECK(smallScene.has_value() && *smallScene.try_value() == *offScene.try_value());
+    CHECK(smallGame.has_value() && *smallGame.try_value() == *offGame.try_value());
+
+    // 4095 件を超えた Material Table でも末尾の Index を描画で参照できる
+    std::vector<cue::SceneMaterialDesc> manyUntexturedMaterials;
+    manyUntexturedMaterials.reserve(4096);
+    for (std::size_t index = 0; index < 4096; ++index)
+    {
+        manyUntexturedMaterials.push_back({"material-capacity-" + std::to_string(index), {1.0f, 1.0f, 1.0f, 1.0f}});
+    }
+    manyUntexturedMaterials.back().baseColor = {1.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(renderer->set_materials(manyUntexturedMaterials).has_value());
+    auto largeMaterialFrame = base;
+    largeMaterialFrame.objects.front().materialId = manyUntexturedMaterials.back().assetId;
+    CHECK(draw(61, std::move(largeMaterialFrame)));
+    const auto lastMaterial = capture.center();
+    CHECK(lastMaterial.has_value() && (*lastMaterial.try_value())[0] > 180 && (*lastMaterial.try_value())[2] < 80);
+
+    // Part 全体が視錐台を横切っても、遠い Section だけを両 View の描画候補から落とす
+    cue::MeshDescriptor sectionGeometry;
+    sectionGeometry.positions = {{-0.4f, -0.4f, 0}, {0.4f, -0.4f, 0}, {0.4f, 0.4f, 0}, {-0.4f, 0.4f, 0},
+                                 {16.0f, -0.4f, 0}, {17.0f, -0.4f, 0}, {17.0f, 0.4f, 0}, {16.0f, 0.4f, 0}};
+    sectionGeometry.normals.assign(sectionGeometry.positions.size(), {0, 0, 1});
+    sectionGeometry.uv0.resize(sectionGeometry.positions.size());
+    sectionGeometry.indices = std::vector<std::uint16_t>{0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+    auto sectionMesh = cue::MeshData::create(std::move(sectionGeometry));
+    CHECK(sectionMesh.has_value());
+    const std::array sectionAsset = {cue::SceneMeshDesc{
+        "95dc5366-2cb0-4172-bbff-175c51fd717f", std::make_shared<const cue::MeshData>(sectionMesh.take_value()),
+        {{0, 6, "default", {}}, {6, 6, "default", {}}}, {{0, 1, 0, 4}, {1, 1, 4, 4}}}};
+    CHECK(renderer->set_meshes(sectionAsset).has_value());
+    auto sectionFrame = base;
+    sectionFrame.objects.front().meshId = sectionAsset.front().assetId;
+    sectionFrame.objects.front().materialId = manyUntexturedMaterials.back().assetId;
+    cue::SceneRenderViews sectionViews{true, true, sideView};
+    sectionViews.frustumCulling = cue::SceneFrustumCulling::Cpu;
+    capture.readsCommandCount = true;
+    secondary.readsCommandCount = true;
+    CHECK(renderer->publish_frame(62, sectionFrame, sectionViews).has_value() && record(62));
+    const auto partPrimary = capture.color_pixels();
+    const auto partSecondary = secondary.color_pixels();
+    const auto partCount = capture.command_count();
+    CHECK(partCount.has_value() && *partCount.try_value() == 2);
+
+    sectionViews.frustumCulling = cue::SceneFrustumCulling::CpuSection;
+    sectionViews.indirectBuild = cue::SceneIndirectBuild::Cpu;
+    sectionViews.useIncrementalUploads = true;
+    for (std::uint64_t frame = 63; frame <= 65; ++frame)
+    {
+        CHECK(renderer->publish_frame(frame, sectionFrame, sectionViews).has_value() && record(frame));
+        const auto color = capture.color_pixels();
+        const auto otherColor = secondary.color_pixels();
+        const auto count = capture.command_count();
+        const auto otherCount = secondary.command_count();
+        CHECK(partPrimary.has_value() && color.has_value() && *partPrimary.try_value() == *color.try_value());
+        CHECK(partSecondary.has_value() && otherColor.has_value() &&
+              *partSecondary.try_value() == *otherColor.try_value());
+        CHECK(count.has_value() && *count.try_value() == 1 && otherCount.has_value() && *otherCount.try_value() == 1);
+    }
+
+    // 色の既知な Cube を使い、中心画素が移動前後で変わることを確認する
+    auto uploadFrame = base;
+    uploadFrame.objects.front().materialId = manyUntexturedMaterials.back().assetId;
+    CHECK(renderer->publish_frame(66, uploadFrame, sectionViews).has_value() && record(66));
+    const auto beforeUpload = capture.color_pixels();
+    const auto beforeCenter = capture.center();
+    CHECK(beforeUpload.has_value() && beforeCenter.has_value() && (*beforeCenter.try_value())[0] > 180);
+
+    // GPU 枠への Copy を記録して取り消した後、同じ枠の旧内容を有効な差分基準にしない
+    uploadFrame.objects.front().world = cue::math::translation_matrix(cue::math::float3{0.8f, 0, 0});
+    CHECK(renderer->publish_frame(68, uploadFrame, sectionViews).has_value());
+    bool didCancel = false;
+    const auto cancelled = renderer->render_frame(68, [&]() -> cue::Result<void>
+    {
+        const auto cancelledGraph = graph->execute(0, *backend->get_execution_context(), [] { return true; });
+        if (!cancelledGraph.has_value())
+        {
+            return cue::Result<void>::failure(*cancelledGraph.try_error());
+        }
+        didCancel = !*cancelledGraph.try_value();
+        return cue::Result<void>::success();
+    });
+    CHECK(cancelled.has_value() && didCancel);
+    CHECK(renderer->publish_frame(70, uploadFrame, sectionViews).has_value() && record(70));
+    const auto changed = capture.color_pixels();
+    sectionViews.indirectBuild = cue::SceneIndirectBuild::Gpu;
+    sectionViews.useIncrementalUploads = false;
+    CHECK(renderer->publish_frame(71, uploadFrame, sectionViews).has_value() && record(71));
+    const auto full = capture.color_pixels();
+    CHECK(full.has_value() && *full.try_value() != *beforeUpload.try_value());
+    CHECK(changed.has_value() && *full.try_value() == *changed.try_value());
+
+    // 同じ VB/IB の後半だけを選択し、Node の行列で動かしても前半の描画は追加されない
+    auto nodeFrame = sectionFrame;
+    auto &node = nodeFrame.objects.front();
+    node.modelMeshIndex = 2;
+    CHECK(!renderer->publish_frame(72, nodeFrame, sectionViews).has_value());
+    node.modelMeshIndex = 1;
+    node.world = cue::math::translation_matrix(cue::math::float3{-16.5f, 0, 0});
+    sectionViews.frustumCulling = cue::SceneFrustumCulling::Off;
+    CHECK(renderer->publish_frame(72, nodeFrame, sectionViews).has_value() && record(72));
+    const auto nodeGpu = secondary.color_pixels();
+    const auto nodeCenter = secondary.center();
+    const auto nodeCount = secondary.command_count();
+    CHECK(nodeGpu.has_value() && nodeCenter.has_value() && (*nodeCenter.try_value())[0] > 180);
+    CHECK(nodeCount.has_value() && *nodeCount.try_value() == 1);
+    sectionViews.indirectBuild = cue::SceneIndirectBuild::Cpu;
+    sectionViews.frustumCulling = cue::SceneFrustumCulling::Cpu;
+    CHECK(renderer->publish_frame(73, nodeFrame, sectionViews).has_value() && record(73));
+    const auto nodeCpu = secondary.color_pixels();
+    CHECK(nodeCpu.has_value() && *nodeCpu.try_value() == *nodeGpu.try_value());
+    node.world = cue::math::translation_matrix(cue::math::float3{-15.5f, 0, 0});
+    CHECK(renderer->publish_frame(74, nodeFrame, sectionViews).has_value() && record(74));
+    const auto movedNode = secondary.color_pixels();
+    CHECK(movedNode.has_value() && *movedNode.try_value() != *nodeCpu.try_value());
+    capture.readsCommandCount = false;
+    secondary.readsCommandCount = false;
+
+    // 遮蔽の Off / On と、遮蔽物が移動した直後でも、二つの View の実画素を保つ
+    CHECK(renderer->set_materials(frustumMaterials).has_value());
+    auto occlusionFrame = frustumFrame;
+    occlusionFrame.objects.clear();
+    occlusionFrame.objects.push_back({cue::math::scale_matrix(cue::math::float3{4, 4, 0.15f}),
+                                      std::string(cue::k_cubeMeshId), frustumMaterials[0].assetId});
+    occlusionFrame.objects.push_back({cue::math::scale_matrix(cue::math::float3{0.07f, 0.07f, 0.07f}) *
+                                      cue::math::translation_matrix(cue::math::float3{-0.9f, 0.25f, -1.0f}),
+                                      std::string(cue::k_cubeMeshId), frustumMaterials[1].assetId});
+    occlusionFrame.objects.push_back({cue::math::translation_matrix(cue::math::float3{10, 0, 0}),
+                                      std::string(cue::k_cubeMeshId), frustumMaterials[2].assetId});
+    auto occlusionViews = frustumViews;
+    occlusionViews.frustumCulling = cue::SceneFrustumCulling::CpuSection;
+    capture.readsCommandCount = true;
+    secondary.readsCommandCount = true;
+    CHECK(renderer->publish_frame(90, occlusionFrame, occlusionViews).has_value());
+    occlusionViews.useOcclusionCulling = true;
+    CHECK(renderer->publish_frame(91, occlusionFrame, occlusionViews).has_value());
+    CHECK(record(90));
+    const auto occlusionOffPrimary = capture.color_pixels();
+    const auto occlusionOffSecondary = secondary.color_pixels();
+    const auto primaryCountBefore = capture.command_count();
+    const auto secondaryCountBefore = secondary.command_count();
+    CHECK(record(91));
+    const auto occlusionOnPrimary = capture.color_pixels();
+    const auto occlusionOnSecondary = secondary.color_pixels();
+    const auto primaryCountAfter = capture.command_count();
+    const auto secondaryCountAfter = secondary.command_count();
+    CHECK(occlusionOffPrimary.has_value() && occlusionOnPrimary.has_value() &&
+          *occlusionOffPrimary.try_value() == *occlusionOnPrimary.try_value());
+    CHECK(occlusionOffSecondary.has_value() && occlusionOnSecondary.has_value() &&
+          *occlusionOffSecondary.try_value() == *occlusionOnSecondary.try_value());
+    CHECK(primaryCountBefore.has_value() && *primaryCountBefore.try_value() == 2 &&
+          primaryCountAfter.has_value() && *primaryCountAfter.try_value() == 1);
+    CHECK(secondaryCountBefore.has_value() && *secondaryCountBefore.try_value() == 1 &&
+          secondaryCountAfter.has_value() && *secondaryCountAfter.try_value() == 1);
+
+    occlusionFrame.objects.front().world.values[3][0] = -20.0f;
+    CHECK(renderer->publish_frame(92, occlusionFrame, occlusionViews).has_value() && record(92));
+    const auto movedPrimary = capture.color_pixels();
+    const auto movedSecondary = secondary.color_pixels();
+    occlusionViews.useOcclusionCulling = false;
+    CHECK(renderer->publish_frame(93, std::move(occlusionFrame), occlusionViews).has_value() && record(93));
+    const auto movedReferencePrimary = capture.color_pixels();
+    const auto movedReferenceSecondary = secondary.color_pixels();
+    CHECK(movedPrimary.has_value() && movedReferencePrimary.has_value() &&
+          *movedPrimary.try_value() == *movedReferencePrimary.try_value());
+    CHECK(movedSecondary.has_value() && movedReferenceSecondary.has_value() &&
+          *movedSecondary.try_value() == *movedReferenceSecondary.try_value());
+    CHECK(*movedPrimary.try_value() != *occlusionOnPrimary.try_value());
+    capture.readsCommandCount = false;
+    secondary.readsCommandCount = false;
+
+    // 回収キューへ移動しても予約は維持し、資源を破棄した後だけ次の転送に使える
+    const auto smallBudget = std::make_shared<cue::dx12::SceneUploadBudget>(128);
+    auto pendingRelease = cue::dx12::SceneUploadReservation::create(smallBudget, 96);
+    CHECK(pendingRelease.has_value());
+    auto queuedReservation = pendingRelease.take_value();
+    const auto blocked = cue::dx12::SceneUploadReservation::create(smallBudget, 64);
+    CHECK(!blocked.has_value() && blocked.try_error()->operation == cue::dx12::k_sceneUploadBudgetBusy);
+    queuedReservation.shrink(0);
+    CHECK(cue::dx12::SceneUploadReservation::create(smallBudget, 64).has_value());
+
+    // クラスタのリストは横方向だけでなく奥行きも選別する
+    cue::RenderCameraData gridCamera{cue::math::float4x4{}, cue::math::degrees_to_radians(60.0f), 0.1f, 100.0f};
+    cue::dx12::ClusterLightParameters gridParameters;
+    CHECK(cue::dx12::get_cluster_parameters(gridCamera, 1280, 720, gridParameters));
+    const std::array gridLights = {
+        cue::RenderPointLight{{0.0f, 0.0f, -3.0f}, 0.25f},
+        cue::RenderPointLight{{0.0f, 0.0f, -50.0f}, 0.25f},
+        cue::RenderPointLight{{3.0f, 0.0f, -3.0f}, 0.25f}};
+    const auto grid = cue::dx12::build_cluster_light_grid(gridCamera, 1280.0f / 720.0f, gridParameters, gridLights);
+    const auto depthIndex = static_cast<std::uint32_t>(
+        (std::log2(3.0f) - gridParameters.logNear) * gridParameters.logDepthScale);
+    const auto gridIndex = (depthIndex * cue::dx12::k_clusterRows + cue::dx12::k_clusterRows / 2) *
+        cue::dx12::k_clusterColumns + cue::dx12::k_clusterColumns / 2;
+    const auto &centerGrid = grid.ranges[gridIndex];
+    CHECK(centerGrid.count == 1 && grid.indices[centerGrid.first] == 0);
+
+    // 両 View の Material を変えて描画し、Forward と Clustered Forward の全画素を比較する
+    std::array clusterMaterials = {
+        cue::SceneMaterialDesc{"cluster-diffuse", {0.38f, 0.32f, 0.18f, 1.0f}},
+        cue::SceneMaterialDesc{"cluster-pbr", {0.3f, 0.24f, 0.2f, 1.0f}, {}, cue::MetallicRoughness{0.3f, 0.75f}}};
+    CHECK(renderer->set_materials(clusterMaterials).has_value());
+    auto clusterFrame = base;
+    clusterFrame.objects.front().materialId = clusterMaterials[0].assetId;
+    auto another = clusterFrame.objects.front();
+    another.world.values[3][0] += 0.7f;
+    another.materialId = clusterMaterials[1].assetId;
+    clusterFrame.objects.push_back(std::move(another));
+    clusterFrame.ambientLight = cue::RenderAmbientLight{{1.0f, 1.0f, 1.0f}, 0.1f};
+    clusterFrame.pointLights = {{{0.0f, 0.15f, 2.0f}, 3.0f, {1.0f, 0.3f, 0.05f}, 0.6f},
+                                {{0.6f, 0.3f, 2.2f}, 2.0f, {0.0f, 0.65f, 1.0f}, 0.5f},
+                                {{-6.0f, 3.0f, -10.0f}, 0.5f, {1.0f, 1.0f, 1.0f}, 1.0f}};
+    cue::SceneRenderViews clusterViews{true, true, sideView};
+    CHECK(renderer->publish_frame(120, clusterFrame, clusterViews).has_value());
+    clusterViews.lightingMode = cue::SceneLightingMode::ClusteredForward;
+    CHECK(renderer->publish_frame(121, clusterFrame, clusterViews).has_value());
+    CHECK(record(120));
+    const auto forwardColor = capture.color_pixels();
+    const auto forwardSecondary = secondary.color_pixels();
+    CHECK(record(121));
+    const auto clusteredColor = capture.color_pixels();
+    const auto clusteredSecondary = secondary.color_pixels();
+    CHECK(forwardColor.has_value() && clusteredColor.has_value() &&
+          *forwardColor.try_value() == *clusteredColor.try_value());
+    CHECK(forwardSecondary.has_value() && clusteredSecondary.has_value() &&
+          *forwardSecondary.try_value() == *clusteredSecondary.try_value());
+
+    // 局所的にクラスタ容量を超えた場合もライトが欠落せず、同じ GPU 枠で切り替えられる
+    clusterFrame.pointLights.insert(clusterFrame.pointLights.end(), 65,
+                                    {{0.3f, 0.0f, 1.5f}, 4.0f, {0.25f, 0.65f, 0.4f}, 0.002f});
+    CHECK(renderer->publish_frame(122, clusterFrame, clusterViews).has_value());
+    clusterViews.lightingMode = cue::SceneLightingMode::Forward;
+    CHECK(renderer->publish_frame(123, clusterFrame, clusterViews).has_value());
+    CHECK(record(122));
+    const auto overflowClustered = capture.color_pixels();
+    CHECK(record(123));
+    const auto overflowForward = capture.color_pixels();
+    CHECK(overflowClustered.has_value() && overflowForward.has_value() &&
+          *overflowClustered.try_value() == *overflowForward.try_value());
+
     CHECK(verify_debug_messages(*device->device()));
     CHECK(graph->shutdown().has_value());
     graph.reset();
@@ -884,6 +1704,36 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     capture.countReadback.reset();
     CHECK(renderer->shutdown().has_value());
     renderer.reset();
+    {
+        // Adapter の Tier に応じた Editor の上限を確認し、最後の Slot を実際に Sample する
+        const auto info = device->query_info();
+        CHECK(info.has_value());
+        const auto capacity = info.try_value()->resourceBindingTier.value_or(0) >= 2
+            ? k_editorTextureSlots : k_usableTextureSlots;
+        auto editorRenderer = cue::create_scene_renderer(*backend, cue::k_textureDataByteLimit);
+        CHECK(editorRenderer.has_value());
+        renderer = editorRenderer.take_value();
+        CHECK(renderer->set_materials(std::span{manyMaterials}.first(capacity)).has_value());
+        const auto overflow = renderer->set_materials(std::span{manyMaterials}.first(capacity + 1));
+        CHECK(!overflow.has_value() && overflow.try_error()->operation == "DX12TexturePool.capacity");
+
+        graphResult = createGraph();
+        CHECK(graphResult.has_value());
+        graph = graphResult.take_value();
+        auto preview = base;
+        preview.objects[0].materialId = manyMaterials[capacity - 1].assetId;
+        CHECK(draw(0, std::move(preview)));
+        const auto pixel = capture.center();
+        CHECK(pixel.has_value() && *pixel.try_value() == markedTexel);
+        CHECK(verify_debug_messages(*device->device()));
+        CHECK(graph->shutdown().has_value());
+        graph.reset();
+        capture.readback.reset();
+        capture.depthReadback.reset();
+        capture.countReadback.reset();
+        CHECK(renderer->shutdown().has_value());
+        renderer.reset();
+    }
     {
         // 起動 Scene が Cube を要求しない場合は、Project Mesh だけを登録・公開できる
         auto withoutCube = cue::create_scene_renderer(*backend, nullptr);

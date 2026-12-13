@@ -424,7 +424,8 @@ Result<void> DX12FrameGraphContext::copy_texture2d(FrameGraphResourceHandle a_so
 /// @brief Graph の CopyDestination 宣言を使い、外部 Upload の固定状態から転送する
 Result<void> DX12FrameGraphContext::copy_upload_buffer(const DX12GpuResource &a_source,
                                                        FrameGraphResourceHandle a_destination,
-                                                       std::uint64_t a_byteSize, std::uint64_t a_sourceOffset)
+                                                       std::uint64_t a_byteSize, std::uint64_t a_sourceOffset,
+                                                       std::uint64_t a_destinationOffset)
 {
     auto *destination = resource(a_destination);
     if (!allows(a_destination, FrameGraphAccess::Write, FrameGraphResourceState::CopyDestination) || !destination ||
@@ -435,13 +436,15 @@ Result<void> DX12FrameGraphContext::copy_upload_buffer(const DX12GpuResource &a_
         return Result<void>::failure({ErrorCategory::InvalidState, "DX12FrameGraphContext.copy_upload_buffer"});
     }
     const auto &planned = m_plan->resources()[a_destination.index];
+    const auto capacity = planned.frameBufferSize ? destination->GetDesc().Width : planned.bufferDesc.byteSize;
     if (planned.kind != GpuResourceKind::Buffer || planned.bufferDesc.memory == GpuMemoryUsage::Upload ||
-        a_byteSize == 0 || a_byteSize > planned.bufferDesc.byteSize || a_sourceOffset > a_source.buffer_size() ||
+        a_byteSize == 0 || a_destinationOffset > capacity || a_byteSize > capacity - a_destinationOffset ||
+        a_sourceOffset > a_source.buffer_size() ||
         a_byteSize > a_source.buffer_size() - a_sourceOffset)
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.copy_upload_buffer.range"});
     }
-    command_list().CopyBufferRegion(destination, 0, a_source.resource(), a_sourceOffset, a_byteSize);
+    command_list().CopyBufferRegion(destination, a_destinationOffset, a_source.resource(), a_sourceOffset, a_byteSize);
     return Result<void>::success();
 }
 

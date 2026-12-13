@@ -21,9 +21,10 @@ enum class DataTableKind : std::uint32_t
 {
     Items = 1,
     ItemNames = 2,
+    Enemies = 3,
 };
 
-/// @brief ID に対する所有値。text は Items の名前キー、ItemNames の日本語名
+/// @brief ID に対する所有値。text は数値表の名前キーまたは ItemNames の日本語名
 struct DataTableRow final
 {
     std::string id;
@@ -31,6 +32,9 @@ struct DataTableRow final
     std::int32_t attack = 0;
     std::int32_t price = 0;
     std::uint32_t sourceLine = 0;
+    std::int32_t hp = 0;
+    std::int32_t attackIntervalMs = 0;
+    std::string en;
 };
 
 /// @brief 読み込み時に検証済みの ID 順の所有値。公開後は読み取り専用で利用する
@@ -38,6 +42,7 @@ struct DataTable final
 {
     DataTableKind kind;
     std::vector<DataTableRow> rows;
+    bool hasEnglish = false;
     /// @brief ID に一致する行を、Table が生存する間だけ借用する
     [[nodiscard]] const DataTableRow *find(std::string_view a_id) const noexcept;
 };
@@ -66,7 +71,7 @@ struct CookedDataTable final
                                                       std::string_view a_namesAssetId = {});
 /// @brief Source CSV を開かず、Editor が公開済みの取り込み結果を読み込む
 [[nodiscard]] Result<DataTableAsset> read_data_table_asset(IFileSystem &a_files, const Path &a_definition);
-/// @brief 正常な取り込み結果同士で Items の名前参照を検証する
+/// @brief 正常な取り込み結果同士で Items / Enemies の名前参照を検証する
 [[nodiscard]] Result<void> validate_data_table_links(std::span<const DataTableAsset> a_tables);
 /// @brief 現在の CSV をすべて再検証し、製品用の Table Payload を ID 順で生成する
 [[nodiscard]] Result<std::vector<CookedDataTable>> cook_data_tables(IFileSystem &a_files, const Path &a_contentRoot);

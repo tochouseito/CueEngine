@@ -1,6 +1,7 @@
 #include <EditorUi/EditorUi.h>
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
@@ -359,10 +360,12 @@ int test_asset_browser_ui()
     auto path = cue::Path::create("C:/Game/Source");
     auto scenePath = cue::Path::create("C:/Game/Source/Preview.cuescene");
     auto imagePath = cue::Path::create("C:/Game/Source/写真.png");
-    CUE_EDITOR_UI_CHECK(path.has_value() && scenePath.has_value() && imagePath.has_value());
+    auto modelPath = cue::Path::create("C:/Game/Source/Room.fbx");
+    CUE_EDITOR_UI_CHECK(path.has_value() && scenePath.has_value() && imagePath.has_value() && modelPath.has_value());
     const std::vector<cue::EditorAssetFolder> folders{{path.take_value(), "Source", {},
         {{scenePath.take_value(), "Preview.cuescene", cue::EditorAssetKind::Scene},
-         {imagePath.take_value(), "写真.png", cue::EditorAssetKind::File}}}};
+         {imagePath.take_value(), "写真.png", cue::EditorAssetKind::File},
+         {modelPath.take_value(), "Room.fbx", cue::EditorAssetKind::FbxModelSource}}}};
     cue::EditorUiContext display;
     display.hasAssetBrowser = true;
     display.canManageAssets = true;
@@ -436,12 +439,46 @@ int test_asset_browser_ui()
                         opened.try_value()->front().kind == cue::EditorActionKind::OpenAssetScene &&
                         opened.try_value()->front().assetPath.utf8() == "C:/Game/Source/Preview.cuescene");
 
+    // FBX の静的 Import をコンテキストから要求し、Prefab 編集中は同じ項目を無効にする
+    CUE_EDITOR_UI_CHECK(grid->ColumnsCount >= 3);
+    io.AddMousePosEvent(grid->Columns[2].WorkMinX + 8,
+                        grid->RowPosY1 + grid->RowCellPaddingY + ImGui::GetTextLineHeight() * 0.5f);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    display.isEditingPrefab = true;
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    CUE_EDITOR_UI_CHECK(context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    const auto importScene = context->OpenPopupStack.back().Window->GetID("###ImportModelScene");
+    ImGui::ActivateItemByID(importScene);
+    const auto blocked = frame(editorUi, document, display);
+    CUE_EDITOR_UI_CHECK(blocked.has_value() && blocked.try_value()->empty() && context->OpenPopupStack.Size == 1);
+    display.isEditingPrefab = false;
+    ImGui::ActivateItemByID(importScene);
+    const auto sceneImport = frame(editorUi, document, display);
+    CUE_EDITOR_UI_CHECK(sceneImport.has_value() && sceneImport.try_value()->size() == 1 &&
+                        sceneImport.try_value()->front().kind == cue::EditorActionKind::ImportStaticFbxScene &&
+                        sceneImport.try_value()->front().assetPath.utf8() == "C:/Game/Source/Room.fbx");
+
+    // 同じ FBX から Node を保持する取り込みを選べる
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    CUE_EDITOR_UI_CHECK(context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("###ImportFbxNodeHierarchy"));
+    const auto nodeImport = frame(editorUi, document, display);
+    CUE_EDITOR_UI_CHECK(nodeImport.has_value() && nodeImport.try_value()->size() == 1 &&
+                        nodeImport.try_value()->front().kind == cue::EditorActionKind::ImportFbxNodeHierarchy &&
+                        nodeImport.try_value()->front().assetPath.utf8() == "C:/Game/Source/Room.fbx");
+
     // 表示切替と文字入力を実際の Widget へ渡し、検索条件が両モードに適用されることを確認する
     ImGui::ActivateItemByID(ImHashStr("AssetListMode", 0, right->ID));
     CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
     const auto listId = ImHashStr("AssetList", 0, right->ID);
     const auto *list = ImGui::TableFindByID(listId);
-    CUE_EDITOR_UI_CHECK(list && list->ColumnsCount == 2 && list->CurrentRow == 2);
+    CUE_EDITOR_UI_CHECK(list && list->ColumnsCount == 2 && list->CurrentRow == 3);
     ImGui::ActivateItemByID(ImHashStr("##AssetSearch", 0, right->ID));
     CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
     CUE_EDITOR_UI_CHECK(io.WantTextInput || context->ActiveId == ImHashStr("##AssetSearch", 0, right->ID));
@@ -476,6 +513,149 @@ int test_asset_browser_ui()
     display.scriptRemoval = nullptr;
     CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
     CUE_EDITOR_UI_CHECK(context->OpenPopupStack.empty());
+    return 0;
+}
+
+/// @brief Material Inspector の Apply が編集中の値をまとめ、編集権限がない間は保存要求を出さない
+int test_material_inspector_ui()
+{
+    auto scene = cue::Scene::create({1, "53b1ad0d-213e-47d8-b9c5-cc14152c0ea4", "Material Inspector"});
+    auto ui = cue::EditorUi::create();
+    CUE_EDITOR_UI_CHECK(scene.has_value() && ui.has_value());
+    auto application = cue::EditorApplication::create(scene.take_value());
+    CUE_EDITOR_UI_CHECK(application.has_value());
+    auto &editor = **ui.try_value();
+    const auto &document = (*application.try_value())->document();
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    CUE_EDITOR_UI_CHECK(context != nullptr);
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
+    io.DisplaySize = {1280, 720};
+    io.DeltaTime = 1.0f / 60.0f;
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+
+    const auto folder = cue::Path::create("C:/Game/Content");
+    const auto path = cue::Path::create("C:/Game/Content/Panel.cuemat");
+    const auto originalMapPath = cue::Path::create("C:/Game/Content/Brushed.png");
+    const auto replacementMapPath = cue::Path::create("C:/Game/Content/Polished.png");
+    const auto colorTexturePath = cue::Path::create("C:/Game/Content/Color.png");
+    CUE_EDITOR_UI_CHECK(folder.has_value() && path.has_value() && originalMapPath.has_value() &&
+                        replacementMapPath.has_value() && colorTexturePath.has_value());
+    const std::vector<cue::EditorAssetFolder> folders{{*folder.try_value(), "Content", {},
+        {{*path.try_value(), "Panel.cuemat", cue::EditorAssetKind::Material}}}};
+    const std::array<float, 4> color{0.1f, 0.2f, 0.5f, 1.0f};
+    const cue::MetallicRoughness imported{0.35f, 0.7f};
+    const std::array textures{
+        cue::TextureAsset{"12e4aaec-670f-42b6-9d9c-50cb547f19bf", *originalMapPath.try_value(),
+                          cue::TextureColorSpace::Linear},
+        cue::TextureAsset{"5a5c1cc1-e4bc-4050-be28-e2f74be06187", *replacementMapPath.try_value(),
+                          cue::TextureColorSpace::Linear},
+        cue::TextureAsset{"aff28995-f3c7-444d-9780-6b85be5633ee", *colorTexturePath.try_value(),
+                          cue::TextureColorSpace::Srgb}};
+    const std::array references{
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, textures[0].assetId, "Brushed",
+                                         cue::ScriptAssetKind::Texture, textures[0].source},
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, textures[2].assetId, "Color",
+                                         cue::ScriptAssetKind::Texture, textures[2].source},
+        cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, textures[1].assetId, "Polished",
+                                         cue::ScriptAssetKind::Texture, textures[1].source}};
+    std::array materials{cue::MaterialAsset{"f32a5251-dd57-4b35-a54e-0eb553de9c26", *path.try_value(),
+                                           color, {}, imported, textures[0].assetId}};
+    cue::EditorUiContext display;
+    display.isProjectOpen = true;
+    display.hasAssetBrowser = true;
+    display.canManageAssets = true;
+    display.assetFolders = folders;
+    display.materialAssets = materials;
+    display.textures = textures;
+    display.scriptReferences = references;
+    const auto noAction = [&]
+    {
+        const auto actions = frame(editor, document, display);
+        return actions.has_value() && actions.try_value()->empty();
+    };
+    CUE_EDITOR_UI_CHECK(noAction() && noAction());
+    const auto *assets = ImGui::FindWindowByName("Assets###EditorAssets");
+    CUE_EDITOR_UI_CHECK(assets);
+    const auto *grid = ImGui::TableFindByID(ImHashStr("AssetGrid", 0, assets->ID));
+    CUE_EDITOR_UI_CHECK(grid);
+    io.AddMousePosEvent(grid->Columns[0].WorkMinX + 8,
+                        grid->RowPosY1 + grid->RowCellPaddingY + ImGui::GetTextLineHeight() * 0.5f);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("###EditMaterial"));
+    CUE_EDITOR_UI_CHECK(noAction() && noAction());
+    auto *inspector = ImGui::FindWindowByName("Material Inspector###AssetMaterialColor");
+    CUE_EDITOR_UI_CHECK(inspector && inspector->Active);
+    const auto toggle = inspector->GetID("###UseMetallicRoughness");
+    const auto apply = inspector->GetID("Apply");
+
+    ImGui::ActivateItemByID(toggle);
+    CUE_EDITOR_UI_CHECK(noAction());
+    display.canManageAssets = false;
+    ImGui::ActivateItemByID(apply);
+    CUE_EDITOR_UI_CHECK(noAction());
+    display.canManageAssets = true;
+    ImGui::ActivateItemByID(apply);
+    const auto savedLegacy = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(savedLegacy.has_value() && savedLegacy.try_value()->size() == 1);
+    const auto &legacy = savedLegacy.try_value()->front();
+    CUE_EDITOR_UI_CHECK(legacy.kind == cue::EditorActionKind::SetMaterialProperties &&
+                        legacy.assetPath.utf8() == path.try_value()->utf8() &&
+                        legacy.materialBaseColor == color && !legacy.materialMetallicRoughness &&
+                        !legacy.metallicRoughnessTexture);
+
+    // Host が保存後に Catalog を更新しても、同じ編集中の値へ戻せる
+    materials[0].metallicRoughness.reset();
+    materials[0].metallicRoughnessTexture.reset();
+    ImGui::ActivateItemByID(toggle);
+    CUE_EDITOR_UI_CHECK(noAction());
+    ImGui::ActivateItemByID(apply);
+    const auto savedPbr = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(savedPbr.has_value() && savedPbr.try_value()->size() == 1);
+    const auto &pbr = savedPbr.try_value()->front();
+    CUE_EDITOR_UI_CHECK(pbr.kind == cue::EditorActionKind::SetMaterialProperties &&
+                        pbr.materialBaseColor == color && pbr.materialMetallicRoughness == imported &&
+                        pbr.metallicRoughnessTexture == textures[0].assetId);
+
+    materials[0].metallicRoughness = pbr.materialMetallicRoughness;
+    materials[0].metallicRoughnessTexture = pbr.metallicRoughnessTexture;
+    const auto mapCombo = inspector->GetID("##MetallicRoughnessMap");
+    ImGui::ActivateItemByID(mapCombo);
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    auto *popup = context->OpenPopupStack.back().Window;
+
+    // sRGB は候補に含まれず、Linear の Map 選択も適用まで保存しない
+    ImGui::ActivateItemByID(ImHashStr("Color", 0, popup->GetID(textures[2].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1);
+    ImGui::ActivateItemByID(ImHashStr("Polished", 0, popup->GetID(textures[1].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(apply);
+    const auto savedMap = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(savedMap.has_value() && savedMap.try_value()->size() == 1);
+    const auto &replacement = savedMap.try_value()->front();
+    CUE_EDITOR_UI_CHECK(replacement.kind == cue::EditorActionKind::SetMaterialProperties &&
+                        replacement.materialBaseColor == color && replacement.materialMetallicRoughness == imported &&
+                        replacement.metallicRoughnessTexture == textures[1].assetId);
+
+    materials[0].metallicRoughnessTexture = replacement.metallicRoughnessTexture;
+    ImGui::ActivateItemByID(mapCombo);
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("None"));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(apply);
+    const auto clearedMap = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(clearedMap.has_value() && clearedMap.try_value()->size() == 1);
+    const auto &cleared = clearedMap.try_value()->front();
+    CUE_EDITOR_UI_CHECK(cleared.kind == cue::EditorActionKind::SetMaterialProperties &&
+                        cleared.materialBaseColor == color && cleared.materialMetallicRoughness == imported &&
+                        !cleared.metallicRoughnessTexture);
     return 0;
 }
 
@@ -964,6 +1144,7 @@ int main()
     CUE_EDITOR_UI_CHECK(test_scene_gizmos() == 0);
     CUE_EDITOR_UI_CHECK(test_unselected_editor() == 0);
     CUE_EDITOR_UI_CHECK(test_asset_browser_ui() == 0);
+    CUE_EDITOR_UI_CHECK(test_material_inspector_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_play_view_ui() == 0);
     cue::EditorApplicationConfig config;
     unsigned id = 0;

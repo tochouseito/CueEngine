@@ -1,6 +1,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <span>
 #include <stop_token>
 #include <vector>
 
@@ -47,9 +49,11 @@ struct ProductSceneAssets final
 /// @brief 検証済み Catalog の Model と Material を描画用に読み込む
 /// @param a_textureCache 同じ Project の再読込で再利用する Snapshot。読込が成功した時だけ置き換える
 /// @param a_stop 同期 I/O の完了後に準備を取り消せる。取消時は従来の Snapshot を維持する
+/// @param a_objects 指定時は Object とその Model に紐付く描画 Asset だけを読み込む。呼出中だけ借用する
 [[nodiscard]] Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog,
                                                      std::shared_ptr<const ProjectTextureCache> *a_textureCache = nullptr,
-                                                     std::stop_token a_stop = {});
+                                                     std::stop_token a_stop = {},
+                                                     std::optional<std::span<const RenderObjectData>> a_objects = {});
 
 /// @brief 同じ Pack を実行中も利用できるよう安定した所有権を返す。旧 App の任意 Pack が欠損なら空の成功
 /// 開く処理の間は呼出 Thread が待機する。FileSystem と Allocator は Pack より長く維持する

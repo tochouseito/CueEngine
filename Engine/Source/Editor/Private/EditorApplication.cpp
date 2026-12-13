@@ -4,13 +4,17 @@
 #include <chrono>
 #include <limits>
 #include <new>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <Assets/BuiltinMesh.h>
+#include <Assets/ModelAsset.h>
 #include <Foundation/ScopedFlag.h>
 #include <Foundation/Uuid.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
+#include <Scene/Prefab.h>
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 
@@ -47,6 +51,56 @@ std::string comparison_path(std::string a_text)
     while (a_text.size() > 1 && a_text.back() == '/')
         a_text.pop_back();
     return a_text;
+}
+
+/// @brief 同じ階層を別の場所から取り込んでも、元の連番から新しい表示名を採番する
+std::string unique_object_name(std::span<const SceneObjectDescriptor> a_objects, std::string_view a_name,
+                               const SceneObjectDescriptor *a_except = nullptr)
+{
+    const auto collides = [&](std::string_view a_candidate)
+    {
+        return std::ranges::any_of(a_objects, [&](const SceneObjectDescriptor &a_object)
+        {
+            return &a_object != a_except && a_object.name == a_candidate;
+        });
+    };
+    std::string name(a_name);
+    if (collides(name))
+    {
+        const auto suffixStart = a_name.rfind('(');
+        if (suffixStart != std::string_view::npos && suffixStart > 0 && a_name.ends_with(')') &&
+            suffixStart + 2 < a_name.size() &&
+            a_name.substr(suffixStart + 1, a_name.size() - suffixStart - 2).find_first_not_of("0123456789") ==
+                std::string_view::npos)
+        {
+            a_name = a_name.substr(0, suffixStart);
+        }
+        for (std::size_t suffix = 1; collides(name); ++suffix)
+        {
+            name = std::string(a_name) + '(' + std::to_string(suffix) + ')';
+        }
+    }
+    return name;
+}
+
+/// @brief Prefab で解決できる Object 参照だけを保存する
+Result<void> validate_prefab_references(const SceneDescriptor &a_descriptor)
+{
+    for (const auto &object : a_descriptor.objects)
+    {
+        for (const auto &script : object.scripts)
+        {
+            for (const auto &property : script.properties)
+            {
+                if (property.kind == ScriptPropertyKind::Object && !property.text.empty() &&
+                    find_object(a_descriptor, property.text) == a_descriptor.objects.size())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.prefab.external_reference"});
+                }
+            }
+        }
+    }
+    return Result<void>::success();
 }
 } // namespace
 
@@ -135,16 +189,11 @@ Result<SceneRenderSnapshot> EditorApplication::preview_snapshot(bool a_includeOb
     if (!synchronized.has_value())
         return Result<SceneRenderSnapshot>::failure(*synchronized.try_error());
     const ScopedFlag mutation(m_isMutating);
-    if (a_camera == EditorPreviewCamera::FirstActive)
-    {
-        return extract_render_scene(*m_world, a_includeObjectIds);
-    }
-
     // Scene 編集で World が再生成されても、永続 ID から現在の Entity を解決する
+    const auto &scene = m_document->scene().descriptor();
     std::optional<EntityHandle> selected;
-    if (!m_gameViewCameraId.empty())
+    if (a_camera == EditorPreviewCamera::GameView && !m_gameViewCameraId.empty())
     {
-        const auto &scene = m_document->scene().descriptor();
         const auto index = find_object(scene, m_gameViewCameraId);
         if (index < scene.objects.size() && scene.objects[index].camera)
         {
@@ -156,9 +205,19 @@ Result<SceneRenderSnapshot> EditorApplication::preview_snapshot(bool a_includeOb
             selected = entity.take_value();
         }
     }
-    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, SceneCameraSource::Selected, std::nullopt,
-                                         selected);
-    if (snapshot.has_value() && !snapshot.try_value()->camera)
+    const auto source = a_camera == EditorPreviewCamera::FirstActive ? SceneCameraSource::Preview
+                                                                    : SceneCameraSource::Selected;
+    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, source, std::nullopt, selected);
+    if (!snapshot.has_value())
+    {
+        return snapshot;
+    }
+    // Scene View は独自 Camera を使うため、Game View の Camera が未割当でも環境光を所有値で渡す
+    if (const auto &ambient = scene.ambientLight)
+    {
+        snapshot.try_value()->ambientLight = RenderAmbientLight{ambient->color, ambient->intensity};
+    }
+    if (a_camera == EditorPreviewCamera::GameView && !snapshot.try_value()->camera)
     {
         m_gameViewCameraId.clear();
     }
@@ -400,9 +459,9 @@ Result<void> EditorApplication::new_scene(std::string_view a_name)
     }
 }
 
-Result<Path> EditorApplication::validate_file(IFileSystem &a_files, const Path &a_file, bool a_isSaving)
+Result<Path> EditorApplication::validate_file(IFileSystem &a_files, const Path &a_file, bool a_isSaving, bool a_isPrefab)
 {
-    if (a_file.is_empty() || a_file.extension() != ".cuescene")
+    if (a_file.is_empty() || a_file.extension() != (a_isPrefab ? ".cueprefab" : ".cuescene"))
         return Result<Path>::failure({ErrorCategory::InvalidArgument, "Editor.scene_file.extension"});
     auto absolute = a_files.absolute_path(a_file);
     if (!absolute.has_value())
@@ -453,10 +512,22 @@ Result<void> EditorApplication::open_scene(IFileSystem &a_files, const Path &a_f
     const ScopedFlag mutation(m_isMutating);
     try
     {
-        auto path = validate_file(a_files, a_file, false);
+        const bool isPrefab = a_file.extension() == ".cueprefab";
+        auto path = validate_file(a_files, a_file, false, isPrefab);
         if (!path.has_value())
             return Result<void>::failure(*path.try_error());
-        auto scene = Scene::load(a_files, *path.try_value());
+        // Prefab も Scene と同じ Object 定義を持つため、Inspector と Preview を共有する
+        const auto load = [&]() -> Result<Scene>
+        {
+            if (isPrefab)
+            {
+                const auto prefab = Prefab::load(a_files, *path.try_value());
+                return prefab.has_value() ? Result<Scene>::success(prefab.try_value()->objects())
+                                          : Result<Scene>::failure(*prefab.try_error());
+            }
+            return Scene::load(a_files, *path.try_value());
+        };
+        auto scene = load();
         if (!scene.has_value())
             return Result<void>::failure(*scene.try_error());
         auto text = scene.try_value()->serialize();
@@ -493,13 +564,41 @@ Result<FileSaveOutcome> EditorApplication::save_scene(IFileSystem &a_files, cons
     const ScopedFlag mutation(m_isMutating);
     try
     {
-        auto path = validate_file(a_files, a_file, true);
+        const bool isPrefab = m_document->is_prefab();
+        auto path = validate_file(a_files, a_file, true, isPrefab);
         if (!path.has_value())
             return Result<FileSaveOutcome>::failure(*path.try_error());
+        if (isPrefab && path.try_value()->utf8() != m_document->file()->utf8())
+        {
+            return Result<FileSaveOutcome>::failure(operation_error("Editor.prefab.save_as"));
+        }
         // 公開後に Allocation 失敗を起こさないよう保存基準を先に所有する
         std::string savedText = m_document->m_text;
         std::optional<Path> savedPath = path.take_value();
-        auto saved = a_files.replace_file(*savedPath, std::as_bytes(std::span{savedText}));
+        auto save = [&]() -> Result<FileSaveOutcome>
+        {
+            if (!isPrefab)
+            {
+                return a_files.replace_file(*savedPath, std::as_bytes(std::span{savedText}));
+            }
+            const auto validation = validate_prefab_references(m_document->m_scene.descriptor());
+            if (!validation.has_value())
+            {
+                return Result<FileSaveOutcome>::failure(*validation.try_error());
+            }
+            const auto prefab = Prefab::create(m_document->m_scene.descriptor());
+            if (!prefab.has_value())
+            {
+                return Result<FileSaveOutcome>::failure(*prefab.try_error());
+            }
+            const auto text = prefab.try_value()->serialize();
+            if (!text.has_value())
+            {
+                return Result<FileSaveOutcome>::failure(*text.try_error());
+            }
+            return a_files.replace_file(*savedPath, std::as_bytes(std::span{*text.try_value()}));
+        };
+        auto saved = save();
         if (!saved.has_value())
             return saved;
         m_document->m_file.swap(savedPath);
@@ -521,6 +620,212 @@ Result<FileSaveOutcome> EditorApplication::save_scene(IFileSystem &a_files, cons
 Result<std::string> EditorApplication::add_cube()
 {
     return add_mesh_object("Cube", k_cubeMeshId);
+}
+
+Result<FileSaveOutcome> EditorApplication::create_prefab(IFileSystem &a_files, const Path &a_file,
+                                                         std::string_view a_objectId)
+{
+    using SaveResult = Result<FileSaveOutcome>;
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return SaveResult::failure(*access.try_error());
+    }
+    if (m_document->m_edit)
+    {
+        return SaveResult::failure(operation_error("Editor.prefab.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto path = validate_file(a_files, a_file, true, true);
+        if (!path.has_value())
+        {
+            return SaveResult::failure(*path.try_error());
+        }
+        const auto &current = m_document->scene().descriptor();
+        const auto count = current.objects.size();
+        const auto root = find_object(current, a_objectId);
+        if (root == count)
+        {
+            return SaveResult::failure({ErrorCategory::InvalidArgument, "Editor.prefab.object"});
+        }
+        auto id = generate_id();
+        if (!id.has_value())
+        {
+            return SaveResult::failure(*id.try_error());
+        }
+        SceneDescriptor descriptor{.sceneId = *id.try_value(), .name = current.objects[root].name};
+        const auto parents = m_document->scene().parents();
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            auto ancestor = index;
+            while (ancestor != count && ancestor != root)
+            {
+                ancestor = parents.empty() ? count : parents[ancestor].value_or(count);
+            }
+            if (ancestor == root)
+            {
+                auto object = current.objects[index];
+                if (index == root)
+                {
+                    object.parentObjectId.reset();
+                }
+                descriptor.objects.push_back(std::move(object));
+            }
+        }
+        // Prefab の Object 参照は配置先 Instance で解決する。範囲外の参照は黙って捨てない
+        const auto validation = validate_prefab_references(descriptor);
+        if (!validation.has_value())
+        {
+            return SaveResult::failure(*validation.try_error());
+        }
+        const auto prefab = Prefab::create(std::move(descriptor));
+        if (!prefab.has_value())
+        {
+            return SaveResult::failure(*prefab.try_error());
+        }
+        const auto text = prefab.try_value()->serialize();
+        if (!text.has_value())
+        {
+            return SaveResult::failure(*text.try_error());
+        }
+        auto temporary = path.try_value()->parent().join("." + *id.try_value() + ".prefab-tmp");
+        if (!temporary.has_value())
+        {
+            return SaveResult::failure(*temporary.try_error());
+        }
+        auto saved = a_files.replace_file(*temporary.try_value(), std::as_bytes(std::span{*text.try_value()}));
+        if (!saved.has_value())
+        {
+            return saved;
+        }
+        // 新規 Asset の ID で既存 Prefab を置き換えない。rename で上書きせずに公開する
+        const auto published = a_files.rename(*temporary.try_value(), *path.try_value());
+        if (!published.has_value())
+        {
+            const auto removed = a_files.remove(*temporary.try_value());
+            if (!removed.has_value())
+            {
+                auto error = *published.try_error();
+                error.operation += " / " + removed.try_error()->operation;
+                return SaveResult::failure(std::move(error));
+            }
+            return SaveResult::failure(*published.try_error());
+        }
+        return SaveResult::success({false});
+    }
+    catch (const std::bad_alloc &)
+    {
+        return SaveResult::failure({ErrorCategory::PlatformFailure, "Editor.prefab.create.allocation"});
+    }
+    catch (...)
+    {
+        return SaveResult::failure({ErrorCategory::PlatformFailure, "Editor.prefab.create.callback"});
+    }
+}
+
+Result<void> EditorApplication::place_prefab(IFileSystem &a_files, const Path &a_file)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.prefab.editing"));
+    }
+    if (m_document->is_prefab())
+    {
+        return Result<void>::failure(operation_error("Editor.prefab.place_requires_scene"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto path = validate_file(a_files, a_file, false, true);
+        if (!path.has_value())
+        {
+            return Result<void>::failure(*path.try_error());
+        }
+        const auto prefab = Prefab::load(a_files, *path.try_value());
+        if (!prefab.has_value())
+        {
+            return Result<void>::failure(*prefab.try_error());
+        }
+        const auto &prefabDescriptor = prefab.try_value()->objects().descriptor();
+        const auto &objects = prefabDescriptor.objects;
+        auto descriptor = m_document->scene().descriptor();
+        std::unordered_map<std::string_view, std::string> ids;
+        ids.reserve(objects.size());
+        for (const auto &object : objects)
+        {
+            auto id = generate_id();
+            if (!id.has_value())
+            {
+                return Result<void>::failure(*id.try_error());
+            }
+            ids.emplace(object.objectId, id.take_value());
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AddObjects;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.structuralObjects.reserve(objects.size());
+        for (const auto &source : objects)
+        {
+            auto object = source;
+            object.objectId = ids.at(source.objectId);
+            if (object.parentObjectId)
+            {
+                object.parentObjectId = ids.at(*source.parentObjectId);
+            }
+            else
+            {
+                // 配置単位のルートに参照を残し、編集する姿勢は Scene の Object に保持する
+                object.prefabSourceId = prefabDescriptor.sceneId;
+                if (command.selectedAfter.empty())
+                {
+                    command.selectedAfter = object.objectId;
+                }
+                // 同じ Prefab を配置しても、ルートの名前を Hierarchy で区別できる
+                object.name = unique_object_name(descriptor.objects, object.name);
+            }
+            for (auto &script : object.scripts)
+            {
+                auto id = generate_id();
+                if (!id.has_value())
+                {
+                    return Result<void>::failure(*id.try_error());
+                }
+                script.instanceId = id.take_value();
+                for (auto &property : script.properties)
+                {
+                    if (property.kind != ScriptPropertyKind::Object || property.text.empty())
+                    {
+                        continue;
+                    }
+                    const auto target = ids.find(property.text);
+                    if (target == ids.end())
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.prefab.external_reference"});
+                    }
+                    property.text = target->second;
+                }
+            }
+            command.structuralObjects.emplace_back(descriptor.objects.size(), object);
+            descriptor.objects.push_back(std::move(object));
+        }
+        return apply_added_objects(std::move(descriptor), std::move(command));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.prefab.place.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.prefab.place.callback"});
+    }
 }
 
 Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, std::string_view a_meshId,
@@ -579,6 +884,163 @@ Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, 
     }
 }
 
+Result<bool> EditorApplication::place_mesh_group(std::string_view a_name, std::span<const EditorMeshGroupPart> a_parts)
+{
+    try
+    {
+        std::vector<EditorMeshGroupNode> nodes;
+        nodes.reserve(a_parts.size());
+        for (const auto &part : a_parts)
+        {
+            nodes.push_back({part.name, {}, {}, {SceneMeshDescriptor{std::string(part.meshId)}}});
+        }
+        return place_mesh_nodes(a_name, nodes);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<bool>::failure({ErrorCategory::PlatformFailure, "Editor.mesh_group.allocation"});
+    }
+}
+
+Result<bool> EditorApplication::place_mesh_nodes(std::string_view a_name, std::span<const EditorMeshGroupNode> a_nodes)
+{
+    using R = Result<bool>;
+    const auto access = check_access();
+    if (!access.has_value())
+    {
+        return R::failure(*access.try_error());
+    }
+    if (m_document->m_edit || m_document->is_prefab())
+    {
+        return R::failure(operation_error("Editor.mesh_group.unavailable"));
+    }
+
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        const auto &current = m_document->scene().descriptor();
+        if (a_nodes.empty())
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "Editor.mesh_group.empty"});
+        }
+
+        // 再取り込み時も既存のグループや手動配置を残し、同じ Mesh を自動で重ねない
+        std::unordered_set<std::string_view> placedMeshes;
+        placedMeshes.reserve(current.objects.size());
+        for (const auto &object : current.objects)
+        {
+            if (object.mesh)
+            {
+                placedMeshes.emplace(object.mesh->assetId);
+            }
+        }
+        for (std::size_t index = 0; index < a_nodes.size(); ++index)
+        {
+            const auto &node = a_nodes[index];
+            if (node.parentIndex && *node.parentIndex >= index)
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "Editor.mesh_group.parent"});
+            }
+            if (std::ranges::any_of(node.meshes, [&](const SceneMeshDescriptor &a_mesh)
+                                    { return placedMeshes.contains(a_mesh.assetId); }))
+            {
+                return R::success(false);
+            }
+        }
+
+        auto rootId = generate_id();
+        if (!rootId.has_value())
+        {
+            return R::failure(*rootId.try_error());
+        }
+        SceneObjectDescriptor root;
+        root.objectId = rootId.take_value();
+        root.name = unique_object_name(current.objects, a_name);
+        root.transform.emplace();
+
+        // 生成した全 Node を一回の編集にまとめ、World の構築が通ってから公開する
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AddObjects;
+        command.formatBefore = current.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.selectedAfter = root.objectId;
+        command.structuralObjects.reserve(a_nodes.size() + 1);
+        auto descriptor = current;
+        descriptor.objects.reserve(current.objects.size() + a_nodes.size() + 1);
+        command.structuralObjects.emplace_back(descriptor.objects.size(), root);
+        descriptor.objects.push_back(std::move(root));
+        std::vector<std::string> nodeIds;
+        nodeIds.reserve(a_nodes.size());
+        for (const auto &node : a_nodes)
+        {
+            auto id = generate_id();
+            if (!id.has_value())
+            {
+                return R::failure(*id.try_error());
+            }
+            SceneObjectDescriptor object;
+            object.objectId = id.take_value();
+            nodeIds.push_back(object.objectId);
+            object.name = node.name;
+            object.parentObjectId = node.parentIndex ? nodeIds[*node.parentIndex] : command.selectedAfter;
+            object.transform = node.localTransform;
+            if (!node.meshes.empty())
+            {
+                object.mesh = node.meshes.front();
+            }
+            command.structuralObjects.emplace_back(descriptor.objects.size(), object);
+            descriptor.objects.push_back(std::move(object));
+
+            // Page をまたぐ部分は単位 Transform の子として、編集 Node と同じ姿勢を共有する
+            for (std::size_t meshIndex = 1; meshIndex < node.meshes.size(); ++meshIndex)
+            {
+                auto meshId = generate_id();
+                if (!meshId.has_value())
+                {
+                    return R::failure(*meshId.try_error());
+                }
+                SceneObjectDescriptor child;
+                child.objectId = meshId.take_value();
+                child.name = "Mesh Part " + std::to_string(meshIndex + 1);
+                child.parentObjectId = nodeIds.back();
+                child.transform.emplace();
+                child.mesh = node.meshes[meshIndex];
+                command.structuralObjects.emplace_back(descriptor.objects.size(), child);
+                descriptor.objects.push_back(std::move(child));
+            }
+        }
+
+        auto applied = apply_added_objects(std::move(descriptor), std::move(command));
+        if (!applied.has_value())
+        {
+            return R::failure(*applied.try_error());
+        }
+        return R::success(true);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "Editor.mesh_group.allocation"});
+    }
+    catch (...)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "Editor.mesh_group.callback"});
+    }
+}
+
+Result<void> EditorApplication::apply_added_objects(SceneDescriptor a_descriptor, SceneDocument::Command a_command)
+{
+    std::string selected = a_command.selectedAfter;
+    auto applied = apply_scene_structure(std::move(a_descriptor));
+    if (!applied.has_value())
+    {
+        return applied;
+    }
+    a_command.formatAfter = m_document->scene().descriptor().formatVersion;
+    m_document->m_selected.swap(selected);
+    m_document->append_command(std::move(a_command));
+    return Result<void>::success();
+}
+
 Result<void> EditorApplication::apply_object_edit(SceneDescriptor a_descriptor, std::size_t a_index)
 {
     SceneDocument::Command command;
@@ -623,30 +1085,7 @@ Result<void> EditorApplication::rename_object(std::string_view a_objectId, std::
         {
             return Result<void>::success();
         }
-        const auto collides = [&](std::string_view a_candidate)
-        {
-            return std::ranges::any_of(descriptor.objects, [&](const SceneObjectDescriptor &a_other)
-            {
-                return &a_other != &object && a_other.name == a_candidate;
-            });
-        };
-        std::string name(a_name);
-        if (collides(name))
-        {
-            // 連番付きの名前を入れ直しても接尾辞を二重にしない
-            const auto suffixStart = a_name.rfind('(');
-            if (suffixStart != std::string_view::npos && suffixStart > 0 && a_name.ends_with(')') &&
-                suffixStart + 2 < a_name.size() &&
-                a_name.substr(suffixStart + 1, a_name.size() - suffixStart - 2).find_first_not_of("0123456789") ==
-                    std::string_view::npos)
-            {
-                a_name = a_name.substr(0, suffixStart);
-            }
-            for (std::size_t suffix = 1; collides(name); ++suffix)
-            {
-                name = std::string(a_name) + '(' + std::to_string(suffix) + ')';
-            }
-        }
+        auto name = unique_object_name(descriptor.objects, a_name, &object);
         if (object.name == name)
         {
             return Result<void>::success();
@@ -768,7 +1207,7 @@ Result<void> EditorApplication::delete_object(std::string_view a_objectId)
                 {
                     command.selectedAfter.clear();
                 }
-                command.removedObjects.emplace_back(member, std::move(removed));
+                command.structuralObjects.emplace_back(member, std::move(removed));
             }
             else
             {
@@ -943,6 +1382,38 @@ Result<void> EditorApplication::add_component(std::string_view a_objectId, Edito
             }
             object.camera.emplace();
             break;
+        case EditorComponentKind::Collider:
+            if (object.collider)
+            {
+                return duplicate();
+            }
+            object.collider.emplace();
+            break;
+        case EditorComponentKind::RigidBody:
+            if (!object.collider)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.collider_required"});
+            }
+            if (object.rigidBody)
+            {
+                return duplicate();
+            }
+            object.rigidBody.emplace();
+            break;
+        case EditorComponentKind::PointLight:
+            if (object.pointLight)
+            {
+                return duplicate();
+            }
+            object.pointLight.emplace();
+            break;
+        case EditorComponentKind::AudioSource:
+            if (object.audioSource)
+            {
+                return duplicate();
+            }
+            object.audioSource.emplace();
+            break;
         default:
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.kind"});
         }
@@ -992,6 +1463,7 @@ Result<void> EditorApplication::remove_component(std::string_view a_objectId, Ed
             object.mesh.reset();
             // Material は Mesh と一緒に外し、Undo でも一度に復元する
             object.material.reset();
+            object.materialSlotOverrides.clear();
             break;
         case EditorComponentKind::Camera:
             if (!object.camera)
@@ -999,6 +1471,36 @@ Result<void> EditorApplication::remove_component(std::string_view a_objectId, Ed
                 return missing();
             }
             object.camera.reset();
+            break;
+        case EditorComponentKind::Collider:
+            if (!object.collider)
+            {
+                return missing();
+            }
+            object.collider.reset();
+            // Collider なしの剛体を保存せず、Undo では形状と剛体を一度に復元する
+            object.rigidBody.reset();
+            break;
+        case EditorComponentKind::PointLight:
+            if (!object.pointLight)
+            {
+                return missing();
+            }
+            object.pointLight.reset();
+            break;
+        case EditorComponentKind::AudioSource:
+            if (!object.audioSource)
+            {
+                return missing();
+            }
+            object.audioSource.reset();
+            break;
+        case EditorComponentKind::RigidBody:
+            if (!object.rigidBody)
+            {
+                return missing();
+            }
+            object.rigidBody.reset();
             break;
         default:
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.kind"});
@@ -1047,11 +1549,13 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
         auto &object = descriptor.objects[index];
         if (const auto *mesh = std::get_if<SceneMeshDescriptor>(&a_values); mesh && object.mesh)
         {
-            if (object.mesh->assetId == mesh->assetId)
+            if (object.mesh->assetId == mesh->assetId && object.mesh->modelMeshIndex == mesh->modelMeshIndex)
             {
                 return Result<void>::success();
             }
             object.mesh = *mesh;
+            // Slot の ID はモデルに属するため、別モデルへ切り替えるときは旧割り当てを除く
+            object.materialSlotOverrides.clear();
         }
         else if (const auto *camera = std::get_if<SceneCameraDescriptor>(&a_values); camera && object.camera)
         {
@@ -1063,6 +1567,38 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
             }
             object.camera = *camera;
         }
+        else if (const auto *collider = std::get_if<SceneColliderDescriptor>(&a_values); collider && object.collider)
+        {
+            if (*object.collider == *collider)
+            {
+                return Result<void>::success();
+            }
+            object.collider = *collider;
+        }
+        else if (const auto *rigidBody = std::get_if<SceneRigidBodyDescriptor>(&a_values); rigidBody && object.rigidBody)
+        {
+            if (*object.rigidBody == *rigidBody)
+            {
+                return Result<void>::success();
+            }
+            object.rigidBody = *rigidBody;
+        }
+        else if (const auto *light = std::get_if<ScenePointLightDescriptor>(&a_values); light && object.pointLight)
+        {
+            if (*object.pointLight == *light)
+            {
+                return Result<void>::success();
+            }
+            object.pointLight = *light;
+        }
+        else if (const auto *audio = std::get_if<SceneAudioSourceDescriptor>(&a_values); audio && object.audioSource)
+        {
+            if (*object.audioSource == *audio)
+            {
+                return Result<void>::success();
+            }
+            object.audioSource = *audio;
+        }
         else
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.component_values.missing"});
@@ -1072,6 +1608,48 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.component_values.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_ambient_light(std::optional<SceneAmbientLightDescriptor> a_ambientLight)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit || m_document->is_prefab())
+    {
+        return Result<void>::failure(operation_error("Editor.ambient_light.unavailable"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->scene().descriptor();
+        if (descriptor.ambientLight == a_ambientLight)
+        {
+            return Result<void>::success();
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AmbientLight;
+        command.ambientLightBefore = descriptor.ambientLight;
+        command.ambientLightAfter = a_ambientLight;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.selectedAfter = m_document->m_selected;
+        descriptor.ambientLight = a_ambientLight;
+        auto applied = apply_scene_structure(std::move(descriptor));
+        if (!applied.has_value())
+        {
+            return applied;
+        }
+        command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+        m_document->append_command(std::move(command));
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.ambient_light.callback"});
     }
 }
 
@@ -1117,6 +1695,61 @@ Result<void> EditorApplication::set_material(std::string_view a_objectId, std::s
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_material.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_material_slot(std::string_view a_objectId, std::string_view a_slotId,
+                                                   std::string_view a_assetId)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.set_material_slot.editing"));
+    }
+    if (!is_valid_model_material_slot_id(a_slotId) || (!a_assetId.empty() && !is_valid_uuid_text(a_assetId)))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.set_material_slot.id"});
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size() || !descriptor.objects[index].mesh)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.set_material_slot.object"});
+        }
+        auto &slots = descriptor.objects[index].materialSlotOverrides;
+        const auto found = std::ranges::find(slots, a_slotId, &SceneMaterialSlotOverride::slotId);
+        if (a_assetId == (found != slots.end() ? std::string_view(found->materialAssetId) : std::string_view{}))
+        {
+            return Result<void>::success();
+        }
+        if (a_assetId.empty())
+        {
+            slots.erase(found);
+        }
+        else if (found == slots.end())
+        {
+            slots.push_back({std::string(a_slotId), std::string(a_assetId)});
+        }
+        else
+        {
+            found->materialAssetId = a_assetId;
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_material_slot.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_material_slot.callback"});
     }
 }
 
@@ -1248,7 +1881,7 @@ void EditorApplication::forget_script_history(std::string_view a_typeId) noexcep
         // Object 全体の履歴からも消し、別の Component 操作の Undo / Redo で型を復活させない
         std::erase_if(command.object.scripts, isRemoved);
         std::erase_if(command.objectAfter.scripts, isRemoved);
-        for (auto &removed : command.removedObjects)
+        for (auto &removed : command.structuralObjects)
         {
             std::erase_if(removed.second.scripts, isRemoved);
         }
@@ -1374,11 +2007,19 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
     else
     {
         auto descriptor = m_document->m_scene.descriptor();
-        if (command.kind == SceneDocument::CommandKind::DeleteObject)
+        if (command.kind == SceneDocument::CommandKind::AmbientLight)
         {
-            if (a_isRedo)
+            descriptor.ambientLight = a_isRedo ? command.ambientLightAfter : command.ambientLightBefore;
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
+        else if (command.kind == SceneDocument::CommandKind::DeleteObject ||
+                 command.kind == SceneDocument::CommandKind::AddObjects)
+        {
+            const bool isRemoving = a_isRedo == (command.kind == SceneDocument::CommandKind::DeleteObject);
+            if (isRemoving)
             {
-                for (auto removed = command.removedObjects.rbegin(); removed != command.removedObjects.rend(); ++removed)
+                for (auto removed = command.structuralObjects.rbegin(); removed != command.structuralObjects.rend();
+                     ++removed)
                 {
                     if (removed->first >= descriptor.objects.size() ||
                         descriptor.objects[removed->first].objectId != removed->second.objectId)
@@ -1390,7 +2031,7 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             }
             else
             {
-                for (const auto &[position, object] : command.removedObjects)
+                for (const auto &[position, object] : command.structuralObjects)
                 {
                     if (position > descriptor.objects.size())
                     {
@@ -1437,7 +2078,8 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             descriptor.objects.erase(descriptor.objects.begin() + object);
         }
         // Material 付きの最初の Object を取り消した場合も元の Scene 形式に戻す
-        if (command.kind == SceneDocument::CommandKind::AddObject)
+        if (command.kind == SceneDocument::CommandKind::AddObject ||
+            command.kind == SceneDocument::CommandKind::AddObjects)
             descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
         auto applied = apply_scene_structure(std::move(descriptor));
         if (!applied.has_value())

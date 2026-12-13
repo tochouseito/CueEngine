@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include <RHI/MeshPool.h>
@@ -7,6 +8,7 @@
 namespace cue::dx12
 {
 class DX12RenderDevice;
+struct DX12PreparedMeshUpload;
 
 /// @brief 属性別 Committed Buffer を Page 単位で所有し、Copy Queue で静的 Mesh を転送する
 /// 生成元 Device / CommandPool / QueuePool は shutdown まで呼出側が生存させる
@@ -30,6 +32,12 @@ class DX12MeshPool final : public IMeshPool
     ~DX12MeshPool() override;
     /// @brief 不変 Geometry を転送し、完了確認前の Handle を返す
     [[nodiscard]] Result<MeshHandle> upload(const MeshData &a_mesh) override;
+    /// @brief 描画に公開済みの Page を避け、同じ未公開世代の転送先を再利用する
+    [[nodiscard]] Result<MeshHandle> upload_unpublished(const MeshData &a_mesh);
+    /// @brief 準備済みの転送元を所有し、公開済み Page を避けて Copy Queue に提出する
+    [[nodiscard]] Result<MeshHandle> upload_unpublished(DX12PreparedMeshUpload a_upload);
+    /// @brief Scene の公開時に、以後の非同期転送が既存の描画を止めないよう Page を保護する
+    void publish_upload_pages();
     /// @brief Fence による公開可否を確認する
     [[nodiscard]] Result<MeshStatus> status(MeshHandle a_handle) override;
     /// @brief 指定 Mesh と同 Page の転送完了を明示的に待つ
@@ -40,10 +48,21 @@ class DX12MeshPool final : public IMeshPool
     [[nodiscard]] Result<void> retire(MeshHandle a_handle) override;
     /// @brief 完了済み転送と退役 Mesh の領域を回収する
     [[nodiscard]] Result<std::size_t> collect() override;
+    /// @brief 完了済みの退役 Mesh を回収する。退役待ちがなければ走査しない
+    [[nodiscard]] Result<std::size_t> collect_retired();
+    /// @brief 稼働中に Pool へ戻した Mesh 領域の累計を返す
+    [[nodiscard]] std::uint64_t reclaimed_range_count() const;
     /// @brief 入口を閉じ、借用がなければ全 GPU 参照を待って解放する
     [[nodiscard]] Result<void> shutdown() override;
 
   private:
+    /// @brief 呼出側で転送元を準備してから、Page の確定と Copy を行う
+    [[nodiscard]] Result<MeshHandle> upload(const MeshData &a_mesh, bool a_preservePublishedPages);
+    /// @brief Copy 提出が成功するまで Mesh の範囲と Handle を公開しない
+    [[nodiscard]] Result<MeshHandle> submit_upload(DX12PreparedMeshUpload a_upload, bool a_preservePublishedPages);
+    /// @brief 毎 Frame の退役確認と明示的な回収で同じ寿命判定を使う
+    [[nodiscard]] Result<std::size_t> collect_pending(bool a_retiredOnly);
+
     std::shared_ptr<State> m_state;
 };
 } // namespace cue::dx12

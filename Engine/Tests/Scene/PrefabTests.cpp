@@ -13,6 +13,7 @@
 #include <Assets/BuiltinMesh.h>
 #include <Assets/PrefabData.h>
 #include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/PhysicsComponents.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <SceneRuntime/PrefabInstantiation.h>
@@ -185,6 +186,33 @@ bool verify_script_definition()
     return true;
 }
 
+/// @brief Prefab v3 で保存された Collider と剛体の属性を Instance へ復元する
+bool verify_physics_definition()
+{
+    auto text = std::string(k_definition);
+    text += "collider.shape=sphere\ncollider.halfExtents=0.5,0.5,0.5\ncollider.offset=1,2,3\n"
+            "collider.radius=1.5\ncollider.halfHeight=0.5\ncollider.isTrigger=true\n"
+            "rigidBody.motion=kinematic\nrigidBody.mass=2.5\nrigidBody.useGravity=false\n";
+    CHECK(!Prefab::parse(text).has_value());
+    text.replace(std::string_view("prefabVersion=").size(), 1, "3");
+    auto prefab = Prefab::parse(text);
+    auto created = World::create();
+    CHECK(prefab.has_value() && created.has_value());
+    auto &world = **created.try_value();
+    const auto instance = instantiate_prefab(*prefab.try_value(), world);
+    CHECK(instance.has_value());
+    const auto entity = world.find_by_id(*instance.try_value(), k_parent);
+    CHECK(entity.has_value());
+    const auto collider = world.get_component<const ColliderComponent>(*entity.try_value());
+    const auto body = world.get_component<const RigidBodyComponent>(*entity.try_value());
+    CHECK(collider.has_value() && body.has_value());
+    CHECK((*collider.try_value())->shape == ColliderShape::Sphere && (*collider.try_value())->isTrigger &&
+          (*collider.try_value())->radius == 1.5f && (*collider.try_value())->offset == math::float3{1, 2, 3});
+    CHECK((*body.try_value())->motion == RigidBodyMotion::Kinematic && (*body.try_value())->mass == 2.5f &&
+          !(*body.try_value())->useGravity);
+    return true;
+}
+
 /// @brief Object を生成した後の親リンク設定に失敗した場合の回収を観測する
 class RejectPrefabComponent final : public WorldSystem
 {
@@ -256,9 +284,16 @@ bool verify_product(std::wstring_view a_productDirectory)
     const auto missing = AssetId::parse(k_child, AssetKind::Prefab);
     const auto wrong = AssetId::parse(k_prefabId, AssetKind::Scene);
     const auto wrongEntry = AssetId::parse("2e6e88c2-1900-4ad9-be5e-000000000004", AssetKind::Prefab);
-    CHECK(prefabId.has_value() && missing.has_value() && wrong.has_value() && wrongEntry.has_value());
+    const auto startupId = AssetId::parse("2e6e88c2-1900-4ad9-be5e-000000000004", AssetKind::Scene);
+    CHECK(prefabId.has_value() && missing.has_value() && wrong.has_value() && wrongEntry.has_value() &&
+          startupId.has_value());
+    const auto startup = Scene::load(**pack.try_value(), *startupId.try_value());
+    CHECK(startup.has_value() && startup.try_value()->descriptor().ambientLight ==
+                                     (SceneAmbientLightDescriptor{{1.0f, 1.0f, 1.0f}, 0.3f}));
     auto prefab = Prefab::load(**manager.try_value(), *prefabId.try_value());
     CHECK(prefab.has_value() && verify_instances(*prefab.try_value()));
+    CHECK(prefab.try_value()->objects().descriptor().objects.back().pointLight ==
+          (ScenePointLightDescriptor{{1.0f, 0.5f, 0.25f}, 2.0f, 3.5f}));
     CHECK(!Prefab::load(**manager.try_value(), *missing.try_value()).has_value() &&
           !Prefab::load(**manager.try_value(), *wrong.try_value()).has_value());
     const auto mismatched = Prefab::load(**manager.try_value(), *wrongEntry.try_value());
@@ -284,5 +319,6 @@ int main()
 #endif
     const auto prefab = Prefab::parse(k_definition);
     return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_default_transform() &&
-           verify_invalid_definitions() && verify_script_definition() && verify_rollback(*prefab.try_value()) ? 0 : 1;
+           verify_invalid_definitions() && verify_script_definition() && verify_physics_definition() &&
+           verify_rollback(*prefab.try_value()) ? 0 : 1;
 }

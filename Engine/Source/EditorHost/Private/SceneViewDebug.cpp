@@ -6,10 +6,12 @@
 #include <limits>
 #include <new>
 #include <utility>
+#include <vector>
 
 #include <Assets/BuiltinMesh.h>
 #include <Assets/MeshData.h>
 #include <Math/Projection.h>
+#include <Math/Scalar.h>
 
 namespace cue
 {
@@ -21,6 +23,8 @@ constexpr math::float4 k_zColor{0.28f, 0.55f, 1.0f, 1};
 constexpr math::float4 k_selectionColor{1.0f, 0.62f, 0.17f, 1};
 constexpr math::float4 k_boundsColor{0.35f, 0.82f, 1.0f, 1};
 constexpr math::float4 k_cameraColor{0.45f, 0.79f, 1.0f, 1};
+constexpr math::float4 k_colliderColor{0.55f, 1.0f, 0.21f, 1};
+constexpr math::float4 k_triggerColor{1.0f, 0.38f, 0.85f, 1};
 constexpr math::float3 k_cubeMin{-0.5f, -0.5f, -0.5f};
 constexpr math::float3 k_cubeMax{0.5f, 0.5f, 0.5f};
 constexpr std::array<std::pair<std::size_t, std::size_t>, 12> k_boxEdges = {{
@@ -125,17 +129,116 @@ void add_frustum(std::vector<SceneDebugLine> &a_lines, const EditorSceneViewCame
 void add_bounds(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject &a_selected,
                 std::span<const SceneViewMeshBounds> a_bounds)
 {
-    const auto &id = a_selected.object->mesh->assetId;
+    const auto &reference = *a_selected.object->mesh;
+    const auto &id = reference.assetId;
     const auto found = std::ranges::find(a_bounds, id, &SceneViewMeshBounds::assetId);
     if (found == a_bounds.end() && id != k_cubeMeshId)
     {
         return;
     }
-    const auto low = found != a_bounds.end() ? found->minimum : k_cubeMin;
-    const auto high = found != a_bounds.end() ? found->maximum : k_cubeMax;
+    auto low = found != a_bounds.end() ? found->minimum : k_cubeMin;
+    auto high = found != a_bounds.end() ? found->maximum : k_cubeMax;
+    if (reference.modelMeshIndex)
+    {
+        if (found == a_bounds.end() || *reference.modelMeshIndex >= found->modelMeshes.size())
+        {
+            return;
+        }
+        const auto &range = found->modelMeshes[*reference.modelMeshIndex];
+        if (range.indexCount == 0)
+        {
+            return;
+        }
+        low = range.minimum;
+        high = range.maximum;
+    }
     add_box(a_lines, {{{low.x, low.y, low.z}, {high.x, low.y, low.z}, {high.x, high.y, low.z}, {low.x, high.y, low.z},
                        {low.x, low.y, high.z}, {high.x, low.y, high.z}, {high.x, high.y, high.z}, {low.x, high.y, high.z}}},
             a_selected.selection.world, k_boundsColor);
+}
+
+/// @brief 物理形状の円弧を同じ World 空間の線分として描く
+void add_collider_arc(std::vector<SceneDebugLine> &a_lines, math::float3 a_center, math::float3 a_x,
+                      math::float3 a_y, float a_angle, math::float4 a_color)
+{
+    constexpr int k_segments = 24;
+    auto previous = a_center + a_x;
+    for (int index = 1; index <= k_segments; ++index)
+    {
+        const float radians = a_angle * static_cast<float>(index) / k_segments;
+        const auto point = a_center + a_x * std::cos(radians) + a_y * std::sin(radians);
+        add_line(a_lines, previous, point, a_color);
+        previous = point;
+    }
+}
+
+/// @brief 選択 Collider を描く。メッシュ境界用の表示とは色と形状を分ける
+void add_collider(std::vector<SceneDebugLine> &a_lines, const SceneViewDebugObject &a_selected)
+{
+    const auto &collider = *a_selected.object->collider;
+    const auto &selection = a_selected.selection;
+    const auto centerResult = math::transform_point(collider.offset, selection.world);
+    if (!centerResult.has_value())
+    {
+        return;
+    }
+    const auto center = *centerResult.try_value();
+    const auto color = collider.isTrigger ? k_triggerColor : k_colliderColor;
+    // Jolt と同じく、平行移動を除いた各軸の長さを寸法へ反映する
+    const auto axis_scale = [&](std::size_t a_axis)
+    {
+        const auto &row = selection.world.values[a_axis];
+        return math::length(math::float3{row[0], row[1], row[2]});
+    };
+    const float scaleX = axis_scale(0);
+    const float scaleY = axis_scale(1);
+    const float scaleZ = axis_scale(2);
+    if (collider.shape == SceneColliderShape::Box)
+    {
+        const float x = collider.halfExtents.x * scaleX;
+        const float y = collider.halfExtents.y * scaleY;
+        const float z = collider.halfExtents.z * scaleZ;
+        const auto matrix = math::floatTransform{center, selection.worldRotation, {1, 1, 1}}.to_matrix();
+        if (matrix.has_value())
+        {
+            add_box(a_lines, {{{-x, -y, -z}, {x, -y, -z}, {x, y, -z}, {-x, y, -z},
+                               {-x, -y, z}, {x, -y, z}, {x, y, z}, {-x, y, z}}}, *matrix.try_value(), color);
+        }
+        return;
+    }
+
+    const auto xDirection = math::rotate(selection.worldRotation, math::float3{1, 0, 0});
+    const auto yDirection = math::rotate(selection.worldRotation, math::float3{0, 1, 0});
+    const auto zDirection = math::rotate(selection.worldRotation, math::float3{0, 0, 1});
+    if (!xDirection.has_value() || !yDirection.has_value() || !zDirection.has_value())
+    {
+        return;
+    }
+    const bool isSphere = collider.shape == SceneColliderShape::Sphere;
+    const float radius = collider.radius * (isSphere ? (std::max)({scaleX, scaleY, scaleZ}) : (std::max)(scaleX, scaleZ));
+    const auto x = *xDirection.try_value() * radius;
+    const auto y = *yDirection.try_value() * radius;
+    const auto z = *zDirection.try_value() * radius;
+    constexpr float k_fullCircle = 2.0f * math::k_pi<float>;
+    if (isSphere)
+    {
+        add_collider_arc(a_lines, center, x, z, k_fullCircle, color);
+        add_collider_arc(a_lines, center, x, y, k_fullCircle, color);
+        add_collider_arc(a_lines, center, z, y, k_fullCircle, color);
+        return;
+    }
+    const auto top = center + *yDirection.try_value() * (collider.halfHeight * scaleY);
+    const auto bottom = center - *yDirection.try_value() * (collider.halfHeight * scaleY);
+    add_collider_arc(a_lines, top, x, z, k_fullCircle, color);
+    add_collider_arc(a_lines, bottom, x, z, k_fullCircle, color);
+    add_collider_arc(a_lines, top, x, y, math::k_pi<float>, color);
+    add_collider_arc(a_lines, top, z, y, math::k_pi<float>, color);
+    add_collider_arc(a_lines, bottom, x, -y, math::k_pi<float>, color);
+    add_collider_arc(a_lines, bottom, z, -y, math::k_pi<float>, color);
+    for (const auto axis : std::array{x, -x, z, -z})
+    {
+        add_line(a_lines, top + axis, bottom + axis, color);
+    }
 }
 
 /// @brief Near から Far までを [0, 1] で表す。Local へ変換しても同じ比率で手前の面を比較する
@@ -270,24 +373,30 @@ std::optional<SceneViewDebugObject> scene_view_debug_object(
     {
         return std::nullopt;
     }
-    std::array<std::size_t, Scene::k_maxObjects> chain;
-    std::size_t count = 0;
-    auto index = std::optional{a_index};
-    while (index)
+    std::vector<std::size_t> chain;
+    try
     {
-        if (*index >= a_scene.objects.size() || count == chain.size())
+        auto index = std::optional{a_index};
+        while (index)
         {
-            return std::nullopt;
+            if (*index >= a_scene.objects.size() || chain.size() == a_scene.objects.size())
+            {
+                return std::nullopt;
+            }
+            chain.push_back(*index);
+            index = a_parents.empty() ? std::nullopt : a_parents[*index];
         }
-        chain[count++] = *index;
-        index = a_parents.empty() ? std::nullopt : a_parents[*index];
+    }
+    catch (const std::bad_alloc &)
+    {
+        return std::nullopt;
     }
     math::float4x4 world;
     math::float4x4 parentWorld;
     math::floatQuaternion rotation;
-    while (count != 0)
+    for (auto index = chain.rbegin(); index != chain.rend(); ++index)
     {
-        const auto &local = a_scene.objects[chain[--count]].transform;
+        const auto &local = a_scene.objects[*index].transform;
         if (!local)
         {
             return std::nullopt;
@@ -368,14 +477,37 @@ std::vector<SceneViewMeshBounds> collect_scene_view_bounds(std::span<const Scene
         {
             continue;
         }
-        auto low = mesh.mesh->positions().front();
-        auto high = low;
-        for (const auto &point : mesh.mesh->positions())
+        // 各 ModelMesh の連続した頂点範囲を使い、Page 全体を Node ごとに走査しない
+        const auto boundsOf = [](std::span<const math::float3> a_positions)
         {
-            low = {(std::min)(low.x, point.x), (std::min)(low.y, point.y), (std::min)(low.z, point.z)};
-            high = {(std::max)(high.x, point.x), (std::max)(high.y, point.y), (std::max)(high.z, point.z)};
+            auto low = a_positions.front();
+            auto high = low;
+            for (const auto &point : a_positions)
+            {
+                low = {(std::min)(low.x, point.x), (std::min)(low.y, point.y), (std::min)(low.z, point.z)};
+                high = {(std::max)(high.x, point.x), (std::max)(high.y, point.y), (std::max)(high.z, point.z)};
+            }
+            return std::pair{low, high};
+        };
+        const auto positions = mesh.mesh->positions();
+        const auto [low, high] = boundsOf(positions);
+        auto &record = bounds.emplace_back(mesh.assetId, low, high, mesh.mesh);
+        record.modelMeshes.reserve(mesh.modelMeshes.size());
+        for (const auto &range : mesh.modelMeshes)
+        {
+            if (range.firstSection >= mesh.sections.size() || range.sectionCount == 0 ||
+                range.sectionCount > mesh.sections.size() - range.firstSection || range.firstVertex >= positions.size() ||
+                range.vertexCount == 0 || range.vertexCount > positions.size() - range.firstVertex)
+            {
+                record.modelMeshes.emplace_back();
+                continue;
+            }
+            const auto &first = mesh.sections[range.firstSection];
+            const auto &last = mesh.sections[range.firstSection + range.sectionCount - 1];
+            const auto [rangeLow, rangeHigh] = boundsOf(positions.subspan(range.firstVertex, range.vertexCount));
+            record.modelMeshes.push_back({rangeLow, rangeHigh, first.firstIndex,
+                                          last.firstIndex + last.indexCount - first.firstIndex});
         }
-        bounds.push_back({mesh.assetId, low, high, mesh.mesh});
     }
     return bounds;
 }
@@ -413,9 +545,10 @@ std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot
     {
         const auto &object = a_frame.objects[index];
         const MeshData *mesh = nullptr;
+        const SceneViewMeshRange *range = nullptr;
         auto minimum = k_cubeMin;
         auto maximum = k_cubeMax;
-        if (object.meshId == k_cubeMeshId)
+        if (object.meshId == k_cubeMeshId && !object.modelMeshIndex)
         {
             // Renderer と同じ組み込み Geometry を使用する
             static const auto cube = create_cube_mesh();
@@ -429,6 +562,20 @@ std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot
                 mesh = found->mesh.get();
                 minimum = found->minimum;
                 maximum = found->maximum;
+                if (object.modelMeshIndex)
+                {
+                    if (*object.modelMeshIndex >= found->modelMeshes.size())
+                    {
+                        continue;
+                    }
+                    range = &found->modelMeshes[*object.modelMeshIndex];
+                    if (range->indexCount == 0)
+                    {
+                        continue;
+                    }
+                    minimum = range->minimum;
+                    maximum = range->maximum;
+                }
             }
         }
         if (!mesh || a_frame.objectIds[index].empty())
@@ -463,9 +610,17 @@ std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot
         const double winding = math::dot(math::cross(math::double3{x[0], x[1], x[2]},
                                                      math::double3{y[0], y[1], y[2]}),
                                          math::double3{z[0], z[1], z[2]}) < 0 ? -1 : 1;
+        const std::uint32_t firstIndex = range ? range->firstIndex : 0u;
+        const std::uint32_t indexCount = range ? range->indexCount : mesh->index_count();
+        if (firstIndex > mesh->index_count() || indexCount > mesh->index_count() - firstIndex)
+        {
+            continue;
+        }
         const double hit = mesh->index_format() == MeshIndexFormat::Uint16
-            ? closest_triangle(localRay, mesh->positions(), mesh->indices16(), winding, closest)
-            : closest_triangle(localRay, mesh->positions(), mesh->indices32(), winding, closest);
+            ? closest_triangle(localRay, mesh->positions(), mesh->indices16().subspan(firstIndex, indexCount), winding,
+                               closest)
+            : closest_triangle(localRay, mesh->positions(), mesh->indices32().subspan(firstIndex, indexCount), winding,
+                               closest);
         if (hit < closest)
         {
             closest = hit;
@@ -493,6 +648,10 @@ Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRender
         if (selected)
         {
             add_axes(a_views.debugLines, selected->selection, a_cameraPosition);
+            if (selected->object->collider)
+            {
+                add_collider(a_views.debugLines, *selected);
+            }
             if (selected->object->mesh)
             {
                 add_bounds(a_views.debugLines, *selected, a_bounds);

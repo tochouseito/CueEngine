@@ -24,21 +24,23 @@ namespace
 
 Result<void> RuntimeSceneTextures::replace_scene_assets(ISceneRenderer &a_renderer,
                                                        std::span<const SceneMeshDesc> a_meshes,
-                                                       std::span<const SceneMaterialDesc> a_materials)
+                                                       std::span<const SceneMaterialDesc> a_materials,
+                                                       bool a_isUnloading)
 {
-    if (m_pending)
+    // Unload の Copy を、取り消した Scene の Copy の後ろへ提出して待たない
+    // Script からの Material 設定は呼出中に World と描画側を揃える
+    if (a_isUnloading && m_isSceneDiscarding)
     {
-        auto ready = a_renderer.poll_material_update();
-        if (!ready.has_value())
-        {
-            return Result<void>::failure(*ready.try_error());
-        }
-        if (!*ready.try_value())
-        {
-            return Result<void>::failure({ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
-        }
-        m_active = std::move(*m_pending);
-        m_pending.reset();
+        return Result<void>::failure({ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
+    }
+    auto ready = poll_override(a_renderer);
+    if (!ready.has_value())
+    {
+        return Result<void>::failure(*ready.try_error());
+    }
+    if (!*ready.try_value())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
     }
     auto replaced = a_renderer.set_assets(a_meshes, a_materials);
     if (replaced.has_value())
@@ -46,11 +48,92 @@ Result<void> RuntimeSceneTextures::replace_scene_assets(ISceneRenderer &a_render
         m_active.clear();
         m_rejectedIds.clear();
     }
+    else if (replaced.try_error()->operation == k_textureBudgetError)
+    {
+        ++m_budgetRejections;
+    }
     return replaced;
 }
 
+Result<void> RuntimeSceneTextures::begin_scene_assets(ISceneRenderer &a_renderer,
+                                                     std::span<const SceneMeshDesc> a_meshes,
+                                                     std::span<const SceneMaterialDesc> a_materials, JobSystem *a_jobs)
+{
+    auto ready = poll_override(a_renderer);
+    if (!ready.has_value())
+    {
+        return Result<void>::failure(*ready.try_error());
+    }
+    if (!*ready.try_value() || m_isSceneDiscarding)
+    {
+        // 既存の上書きが今 Frame で完了しても、次回の Scene 準備より先に新しい上書きを始めない
+        m_willRetryScene = true;
+        return Result<void>::failure({ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
+    }
+    auto started = a_renderer.begin_asset_update(a_meshes, a_materials, a_jobs);
+    if (started.has_value())
+    {
+        m_isScenePreparing = true;
+    }
+    else if (started.try_error()->operation == k_textureBudgetError)
+    {
+        ++m_budgetRejections;
+    }
+    else if (started.try_error()->operation == "JobSystem.submit.full" ||
+             started.try_error()->operation == "SceneStreaming.render_busy")
+    {
+        m_willRetryScene = true;
+        return Result<void>::failure({ErrorCategory::InvalidState, "SceneStreaming.render_busy"});
+    }
+    return started;
+}
+
+Result<bool> RuntimeSceneTextures::poll_scene_assets(ISceneRenderer &a_renderer)
+{
+    auto ready = a_renderer.poll_asset_update();
+    if (!ready.has_value() && ready.try_error()->operation == k_textureBudgetError)
+    {
+        ++m_budgetRejections;
+    }
+    return ready;
+}
+
+Result<void> RuntimeSceneTextures::commit_scene_assets(ISceneRenderer &a_renderer)
+{
+    auto committed = a_renderer.commit_asset_update();
+    if (committed.has_value())
+    {
+        m_active.clear();
+        m_rejectedIds.clear();
+        m_isScenePreparing = false;
+    }
+    return committed;
+}
+
+void RuntimeSceneTextures::cancel_scene_assets(ISceneRenderer &a_renderer) noexcept
+{
+    a_renderer.cancel_asset_update();
+    m_isScenePreparing = false;
+    m_isSceneDiscarding = true;
+}
+
+Result<bool> RuntimeSceneTextures::poll_override(ISceneRenderer &a_renderer)
+{
+    if (!m_pending)
+    {
+        return Result<bool>::success(true);
+    }
+    auto ready = a_renderer.poll_material_update();
+    if (ready.has_value() && *ready.try_value())
+    {
+        m_active = std::move(*m_pending);
+        m_pending.reset();
+    }
+    return ready;
+}
+
 Result<void> RuntimeSceneTextures::begin_update(ISceneRenderer &a_renderer, std::span<const SceneMaterialDesc> a_base,
-                                               const materials &a_desired)
+                                               const materials &a_desired, JobSystem *a_jobs)
 {
     std::vector<SceneMaterialDesc> definitions(a_base.begin(), a_base.end());
     definitions.reserve(a_base.size() + a_desired.size());
@@ -65,29 +148,34 @@ Result<void> RuntimeSceneTextures::begin_update(ISceneRenderer &a_renderer, std:
                 return Result<void>::failure({ErrorCategory::InvalidArgument,
                                               "GameApp.texture_material_id:" + binding.baseId});
             }
+            // Script の Texture 上書きは Base Color 用のため、質感の参照は元 Material から引き継ぐ
             definition.baseColor = base->baseColor;
+            definition.metallicRoughness = base->metallicRoughness;
+            definition.metallicRoughnessTexture = base->metallicRoughnessTexture;
         }
         definitions.push_back(std::move(definition));
     }
-    return a_renderer.begin_material_update(definitions);
+    return a_renderer.begin_material_update(definitions, a_jobs);
 }
 
 Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std::span<const SceneMaterialDesc> a_base,
-                                                  SceneRenderSnapshot &a_snapshot)
+                                                 SceneRenderSnapshot &a_snapshot, JobSystem *a_jobs)
 {
     using frameResult = Result<bool>;
     try
     {
-        if (m_pending)
+        const bool willRetryScene = std::exchange(m_willRetryScene, false);
+        if (m_isSceneDiscarding)
         {
-            auto ready = a_renderer.poll_material_update();
+            auto ready = a_renderer.poll_asset_update();
             if (!ready.has_value())
                 return frameResult::failure(*ready.try_error());
-            if (*ready.try_value())
-            {
-                m_active = std::move(*m_pending);
-                m_pending.reset();
-            }
+            m_isSceneDiscarding = !*ready.try_value();
+        }
+        auto overrideReady = poll_override(a_renderer);
+        if (!overrideReady.has_value())
+        {
+            return frameResult::failure(*overrideReady.try_error());
         }
 
         materials desired;
@@ -101,11 +189,12 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
         {
             m_rejectedIds.clear();
         }
-        else if (!m_pending && (m_rejectedIds.empty() ||
+        else if (!m_pending && !m_isScenePreparing && !m_isSceneDiscarding && !willRetryScene &&
+                 (m_rejectedIds.empty() ||
                                !std::ranges::equal(desired | std::views::keys, m_rejectedIds)))
         {
             // Fence が完了するまで前の世代を使い、予算超過だけは元の Material にフォールバックする
-            auto started = begin_update(a_renderer, a_base, desired);
+            auto started = begin_update(a_renderer, a_base, desired, a_jobs);
             if (started.has_value())
             {
                 m_rejectedIds.clear();
@@ -125,7 +214,7 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
                 // 不要になった Texture は超過時も新世代から外し、旧 Frame の返却に任せる
                 if (retained != m_active)
                 {
-                    auto retired = begin_update(a_renderer, a_base, retained);
+                    auto retired = begin_update(a_renderer, a_base, retained, a_jobs);
                     if (!retired.has_value())
                     {
                         return frameResult::failure(*retired.try_error());
@@ -133,7 +222,7 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
                     m_pending.emplace(std::move(retained));
                 }
             }
-            else
+            else if (started.try_error()->operation != "SceneStreaming.render_busy")
             {
                 return frameResult::failure(*started.try_error());
             }

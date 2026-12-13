@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -92,7 +93,8 @@ struct TextureLayout final
 
 /// @brief GPU に新しい Texture を配置し、Copy を記録するための資源を確保する
 [[nodiscard]] Result<DX12TextureUpload> prepare_upload(ID3D12Device &a_device,
-    std::shared_ptr<const TextureResource> a_source, const TextureLayout &a_layout, std::uint64_t a_generation)
+    std::shared_ptr<const TextureResource> a_source, const TextureLayout &a_layout, std::uint64_t a_generation,
+    std::stop_token a_stop)
 {
     using R = Result<DX12TextureUpload>;
     auto texture = std::make_shared<DX12SceneTexture>();
@@ -120,6 +122,10 @@ struct TextureLayout final
     std::size_t sourceOffset = 0;
     for (std::uint32_t mip = 0; mip < source.mipCount; ++mip)
     {
+        if (a_stop.stop_requested())
+        {
+            return R::failure({ErrorCategory::InvalidState, "DX12TexturePool.prepare.cancelled"});
+        }
         const auto &footprint = a_layout.footprints[mip];
         const auto &layout = a_layout.mips[mip];
         auto *destination = padded.data() + static_cast<std::size_t>(footprint.Offset);
@@ -142,7 +148,7 @@ struct TextureLayout final
     D3D12_DESCRIPTOR_HEAP_DESC desc{};
     desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    desc.NumDescriptors = k_sceneTextureCount;
+    desc.NumDescriptors = a_table.slotCount;
     const auto created = a_device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(&a_table.heap));
     if (FAILED(created))
         return Result<void>::failure({ErrorCategory::PlatformFailure, "DX12TexturePool.create_heap", created});
@@ -154,7 +160,7 @@ struct TextureLayout final
     view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     const auto stride = a_device.GetDescriptorHandleIncrementSize(desc.Type);
     auto handle = a_table.heap->GetCPUDescriptorHandleForHeapStart();
-    for (const auto &texture : a_table.slots)
+    for (const auto &texture : std::span(a_table.slots).first(a_table.slotCount))
     {
         auto *resource = texture ? texture->resource.Get() : nullptr;
         const auto resourceDesc = resource ? resource->GetDesc() : D3D12_RESOURCE_DESC{};
@@ -178,7 +184,7 @@ bool same_scene_texture(const TextureResource &a_left, const TextureResource &a_
 
 DX12TextureHandle DX12TextureTable::find(std::string_view a_assetId) const noexcept
 {
-    for (std::uint32_t slot = 1; slot < k_sceneTextureCount; ++slot)
+    for (std::uint32_t slot = 1; slot < slotCount; ++slot)
     {
         if (slots[slot] && slots[slot]->source->assetId == a_assetId)
             return {slot, slots[slot]->generation};
@@ -188,7 +194,7 @@ DX12TextureHandle DX12TextureTable::find(std::string_view a_assetId) const noexc
 
 std::uint32_t DX12TextureTable::shader_index(DX12TextureHandle a_handle) const noexcept
 {
-    if (a_handle.slot == 0 || a_handle.slot >= k_sceneTextureCount || !slots[a_handle.slot] ||
+    if (a_handle.slot == 0 || a_handle.slot >= slotCount || !slots[a_handle.slot] ||
         slots[a_handle.slot]->generation != a_handle.generation)
         return 0;
     return a_handle.slot;
@@ -211,15 +217,17 @@ void DX12TextureUpload::record(ID3D12GraphicsCommandList &a_list) const
     }
 }
 
-DX12TexturePool::DX12TexturePool(std::uint64_t a_budgetBytes) noexcept : m_budgetBytes(a_budgetBytes)
+DX12TexturePool::DX12TexturePool(std::uint64_t a_budgetBytes, bool a_useExtendedTable) noexcept
+    : m_budgetBytes(a_budgetBytes),
+      m_slotCount(a_useExtendedTable ? k_extendedSceneTextureCount : k_sceneTextureCount)
 {
 }
 
 Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const sceneTextureSources &a_sources,
-                                                  bool a_clearCache)
+    bool a_clearCache, std::stop_token a_stop, const std::shared_ptr<SceneUploadBudget> &a_budget) const
 {
     using R = Result<DX12TextureUpdate>;
-    if (a_sources.size() >= k_sceneTextureCount)
+    if (a_sources.size() >= m_slotCount)
         return R::failure({ErrorCategory::InvalidArgument, "DX12TexturePool.capacity"});
 
     struct TextureSlotPlan final
@@ -228,8 +236,10 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
         std::shared_ptr<const DX12SceneTexture> reused;
         TextureLayout layout;
     };
-    std::array<TextureSlotPlan, k_sceneTextureCount> slots;
+    std::array<TextureSlotPlan, k_extendedSceneTextureCount> slots;
     std::uint64_t usedBytes = 0;
+    std::uint64_t uploadBytes = 0;
+    std::uint64_t peakUploadBytes = 0;
 
     // 使用中だった Asset ID を元の Slot に割り当て、未変更なら GPU Texture を共有する
     for (const auto &[assetId, source] : a_sources)
@@ -251,17 +261,17 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
     {
         if (m_table && m_table->find(assetId).slot != 0)
             continue;
-        while (nextEmpty < k_sceneTextureCount &&
+        while (nextEmpty < m_slotCount &&
                (slots[nextEmpty].source || (m_table && m_table->slots[nextEmpty])))
             ++nextEmpty;
-        if (nextEmpty < k_sceneTextureCount)
+        if (nextEmpty < m_slotCount)
         {
             slots[nextEmpty++].source = source;
             continue;
         }
-        while (nextUnused < k_sceneTextureCount && slots[nextUnused].source)
+        while (nextUnused < m_slotCount && slots[nextUnused].source)
             ++nextUnused;
-        if (nextUnused == k_sceneTextureCount)
+        if (nextUnused == m_slotCount)
             return R::failure({ErrorCategory::InvalidState, "DX12TexturePool.slot"});
         slots[nextUnused++].source = source;
     }
@@ -269,6 +279,10 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
     // 新しい Texture を確保する前に、現 Materials が必要とする転送量を確認する
     for (auto &plan : slots)
     {
+        if (a_stop.stop_requested())
+        {
+            return R::failure({ErrorCategory::InvalidState, "DX12TexturePool.prepare.cancelled"});
+        }
         if (!plan.source)
             continue;
         std::uint64_t bytes = 0;
@@ -283,6 +297,9 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
                 return R::failure(*layout.try_error());
             plan.layout = layout.take_value();
             bytes = plan.layout.residentBytes;
+            // 既存の転送元に、次の Texture の Upload Buffer と一時整列領域が重なる
+            peakUploadBytes = (std::max)(peakUploadBytes, uploadBytes + 2 * plan.layout.uploadBytes);
+            uploadBytes += plan.layout.uploadBytes;
         }
         if (bytes > m_budgetBytes - usedBytes)
         {
@@ -293,9 +310,21 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
 
     // 空いている範囲には直前の Texture を残し、Material が参照を戻したときの再転送を避ける
     DX12TextureUpdate update;
-    DX12TextureTable table;
-    for (std::uint32_t slot = 1; slot < k_sceneTextureCount; ++slot)
+    auto reservation = SceneUploadReservation::create(a_budget, peakUploadBytes);
+    if (!reservation.has_value())
     {
+        return R::failure(std::move(*reservation.try_error()));
+    }
+    update.reservation = reservation.take_value();
+    DX12TextureTable table;
+    table.slotCount = m_slotCount;
+    auto generation = m_generation;
+    for (std::uint32_t slot = 1; slot < m_slotCount; ++slot)
+    {
+        if (a_stop.stop_requested())
+        {
+            return R::failure({ErrorCategory::InvalidState, "DX12TexturePool.prepare.cancelled"});
+        }
         const auto &plan = slots[slot];
         if (plan.reused)
         {
@@ -303,7 +332,7 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
         }
         else if (plan.source)
         {
-            auto upload = prepare_upload(a_device, plan.source, plan.layout, ++m_generation);
+            auto upload = prepare_upload(a_device, plan.source, plan.layout, ++generation, a_stop);
             if (!upload.has_value())
                 return R::failure(*upload.try_error());
             update.uploads.push_back(upload.take_value());
@@ -320,6 +349,7 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
         }
     }
 
+    update.reservation.shrink(uploadBytes);
     if (m_table && m_table->slots == table.slots)
     {
         update.table = m_table;
@@ -334,6 +364,17 @@ Result<DX12TextureUpdate> DX12TexturePool::prepare(ID3D12Device &a_device, const
 
 void DX12TexturePool::publish(std::shared_ptr<const DX12TextureTable> a_table) noexcept
 {
+    // 次の候補は、最後に採用した世代より後の番号を使う
+    if (a_table)
+    {
+        for (const auto &texture : a_table->slots)
+        {
+            if (texture)
+            {
+                m_generation = (std::max)(m_generation, texture->generation);
+            }
+        }
+    }
     m_table = std::move(a_table);
 }
 } // namespace cue::dx12

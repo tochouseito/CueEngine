@@ -26,6 +26,7 @@ constexpr std::string_view k_model = "3853fa64-df01-4042-904d-000000000010";
 constexpr std::string_view k_defaultMaterial = "3853fa64-df01-4042-904d-000000000011";
 constexpr std::string_view k_overrideMaterial = "3853fa64-df01-4042-904d-000000000012";
 constexpr std::string_view k_texture = "3853fa64-df01-4042-904d-000000000013";
+constexpr std::string_view k_surfaceTexture = "3853fa64-df01-4042-904d-000000000014";
 } // namespace
 
 /// @brief 同じ Model の再利用、非 Active Cube、直接と間接の Material、共有 Texture の保持を確認する
@@ -39,10 +40,16 @@ int main()
         [&](const AssetId &a_id)
         {
             using textureResult = Result<std::shared_ptr<const TextureResource>>;
-            if (a_id.text() != k_texture)
+            const bool isSurface = a_id.text() == k_surfaceTexture;
+            if (a_id.text() != k_texture && !isSurface)
                 return textureResult::failure({ErrorCategory::InvalidArgument, "Test.texture_id"});
             ++textureReads;
-            return textureResult::success(std::make_shared<TextureResource>(TextureResource{{}, a_id.text()}));
+            TextureData data;
+            data.colorSpace = isSurface ? TextureColorSpace::Linear : TextureColorSpace::Srgb;
+            data.width = data.height = 1;
+            data.bytes.resize(4);
+            return textureResult::success(
+                std::make_shared<TextureResource>(TextureResource{std::move(data), a_id.text()}));
         },
         [&](const AssetId &a_id)
         {
@@ -50,6 +57,8 @@ int main()
             MaterialAsset material;
             material.assetId = a_id.text();
             material.baseColorTexture = k_texture;
+            material.metallicRoughness.emplace(0.4f, 0.7f);
+            material.metallicRoughnessTexture = k_surfaceTexture;
             return Result<MaterialAsset>::success(std::move(material));
         },
         [&](const AssetId &a_id)
@@ -84,13 +93,16 @@ int main()
     CHECK(scene.has_value());
 
     auto assets = load_product_assets(*scene.try_value(), **manager.try_value());
-    CHECK(assets.has_value() && modelReads == 1 && materialReads == 2 && textureReads == 1);
+    CHECK(assets.has_value() && modelReads == 1 && materialReads == 2 && textureReads == 2);
     const auto &selected = *assets.try_value();
     CHECK(selected.models.size() == 2 && selected.builtinCube && selected.render.meshes.size() == 1 &&
           selected.render.meshes.front().assetId == k_model && selected.render.materials.size() == 2);
     CHECK(selected.render.materials.front().assetId == k_defaultMaterial &&
           selected.render.materials.back().assetId == k_overrideMaterial &&
           selected.render.materials.front().texture == selected.render.materials.back().texture);
+    const auto &surface = selected.render.materials.front().metallicRoughnessTexture;
+    CHECK(surface && surface->assetId == k_surfaceTexture && surface->data.colorSpace == TextureColorSpace::Linear &&
+          surface == selected.render.materials.back().metallicRoughnessTexture);
 
     const auto cube = AssetId::parse(k_cubeMeshId, AssetKind::Model);
     CHECK(cube.has_value());

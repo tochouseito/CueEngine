@@ -24,12 +24,13 @@ constexpr const char *k_cubeId = "9a00d731-7759-424c-9ade-fd086d624551";
         }                                                                                                              \
     } while (false)
 
-/// @brief 未保存の Cube / Camera / 障害注入 Script を持つ Scene を作る
+/// @brief 未保存の Cube / Camera・照明・障害注入 Script を持つ Scene を作る
 cue::Result<cue::Scene> make_scene(double a_mode)
 {
     cue::SceneDescriptor descriptor;
     descriptor.sceneId = "8d94c2b1-9b6a-435c-ade7-c01f473c3951";
     descriptor.name = "Embedded Play Test";
+    descriptor.ambientLight = cue::SceneAmbientLightDescriptor{{0.5f, 0.75f, 1.0f}, 0.3f};
     cue::SceneObjectDescriptor cube;
     cube.objectId = k_cubeId;
     cube.name = "Cube";
@@ -48,6 +49,12 @@ cue::Result<cue::Scene> make_scene(double a_mode)
     camera.transform->position = {0, 0, 3};
     camera.camera.emplace();
     descriptor.objects.push_back(std::move(camera));
+    auto &light = descriptor.objects.emplace_back();
+    light.objectId = "b443d41d-3909-4895-b70e-82ae77e95df2";
+    light.name = "Point Light";
+    light.parentObjectId = descriptor.objects[1].objectId;
+    light.transform->position = {1, 2, 3};
+    light.pointLight = cue::ScenePointLightDescriptor{{1.0f, 0.5f, 0.25f}, 1.5f, 7.0f};
     return cue::Scene::create(std::move(descriptor));
 }
 
@@ -106,6 +113,13 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objects.size() == 1);
     CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objectIds.size() == 1 &&
                        host.play_view_snapshot()->render.objectIds.front() == k_cubeId);
+    const auto &lighting = host.play_view_snapshot()->render;
+    CUE_EMBEDDED_CHECK(lighting.ambientLight && lighting.ambientLight->intensity == 0.3f &&
+                       lighting.ambientLight->color == (cue::math::float3{0.5f, 0.75f, 1.0f}));
+    CUE_EMBEDDED_CHECK(lighting.pointLights.size() == 1);
+    const auto &light = lighting.pointLights.front();
+    CUE_EMBEDDED_CHECK(light.position == (cue::math::float3{1, 2, 6}) && light.range == 7.0f &&
+                       light.color == (cue::math::float3{1.0f, 0.5f, 0.25f}) && light.intensity == 1.5f);
 
     if (a_mode == 6)
     {
@@ -182,6 +196,7 @@ int test_protocol(const cue::Path &a_fixture)
           std::pair{"bad-view-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-id-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-material.dll", "Play.view_protocol"},
+          std::pair{"bad-view-light-range.dll", "Play.view_protocol"},
           std::pair{"bad-view-request.dll", "Play.message_protocol"},
           std::pair{"bad-transform-ack.dll", "Play.transform_ack_protocol"}})
     {

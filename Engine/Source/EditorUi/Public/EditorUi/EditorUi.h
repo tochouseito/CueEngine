@@ -10,7 +10,10 @@
 #include <string_view>
 #include <vector>
 
+#include <Assets/AssetCatalog.h>
 #include <Assets/DataTable.h>
+#include <Assets/MaterialProperties.h>
+#include <Assets/ModelAsset.h>
 #include <Editor/EditorApplication.h>
 #include <EditorUi/EditorAssets.h>
 #include <EditorUi/EditorLanguage.h>
@@ -18,6 +21,7 @@
 #include <Math/Transform.h>
 #include <Math/Vector2.h>
 #include <ProjectBuild/BuildTarget.h>
+#include <ProjectBuild/GameAppSettings.h>
 #include <ScriptData/ScriptData.h>
 
 namespace cue
@@ -56,6 +60,7 @@ enum class EditorActionKind
     SetScriptEnabled,
     SetScriptProperty,
     SetGameBuildTarget,
+    SaveGameAppSettings,
     BuildGame,
     CancelGameBuild,
     RunGame,
@@ -72,13 +77,21 @@ enum class EditorActionKind
     SetLanguage,
     RefreshAssets,
     OpenAssetScene,
+    CreatePrefab,
+    AddAssetPrefab,
     InspectScriptRemoval,
     ConfirmScriptRemoval,
     CancelScriptRemoval,
     ImportTexture,
     ImportDataTable,
     SetMaterial,
+    SetMaterialSlot,
     ImportModel,
+    ReimportModelWithMaterial,
+    ImportModelScene,
+    ImportStaticFbxScene,
+    ImportFbxNodeHierarchy,
+    SetMaterialProperties,
     AddAssetModel,
     AddComponent,
     RemoveComponent,
@@ -86,6 +99,9 @@ enum class EditorActionKind
     ResetScriptValues,
     PasteScriptValues,
     PickSceneObject,
+    SetSceneAmbientLight,
+    ImportAudio,
+    SetAudioLoop,
 };
 
 /// @brief UI の借用が終わった後に適用できる所有値の操作要求
@@ -108,6 +124,7 @@ struct EditorAction final
     std::string tableNamesAssetId;
     // 空は既定 Material へ戻す
     std::string materialAssetId;
+    std::string materialSlotId;
     std::string objectName;
     // 空は Scene のルートへ移動する
     std::string parentObjectId;
@@ -116,6 +133,14 @@ struct EditorAction final
     std::vector<ScriptPropertyValue> scriptValues;
     // 左下 (-1, -1)・右上 (1, 1) を基準とする Scene View 画像の押下位置
     math::float2 scenePickNdc;
+    std::optional<SceneAmbientLightDescriptor> ambientLight;
+    std::uint64_t loopStartFrame = 0;
+    TextureColorSpace textureColorSpace = TextureColorSpace::Srgb;
+    std::array<float, 4> materialBaseColor{};
+    std::optional<MetallicRoughness> materialMetallicRoughness;
+    std::optional<std::string> metallicRoughnessTexture;
+    std::uint64_t loopEndFrame = 0;
+    GameAppSettings appSettings;
 };
 
 /// @brief Build の表示用 Snapshot。View / Span は draw の間だけ Host から借用する
@@ -136,6 +161,10 @@ struct EditorBuildContext final
     std::string_view outputDirectory;
     std::string_view startupScene;
     std::optional<std::uint32_t> exitCode;
+    const GameAppSettings *appSettings = nullptr;
+    std::string_view defaultWindowTitle;
+    std::string_view defaultExecutableName;
+    bool canEditAppSettings = false;
 };
 
 /// @brief IDE / Script 操作の表示値。Source の解決や外部 Process 操作は Host へ要求する
@@ -224,13 +253,19 @@ struct EditorUiContext final
     EditorLanguage language = EditorLanguage::English;
     bool hasAssetBrowser = false;
     bool canManageAssets = false;
+    bool isEditingPrefab = false;
     // Clipboard の Asset ID を他の Project へ誤適用しないようにする
     std::string_view projectFile;
     float reservedBottomHeight = 0;
     std::span<const EditorAssetFolder> assetFolders;
+    // Asset Catalog と同じ Asset ID 順で保持する
+    std::span<const TextureAsset> textures;
+    std::span<const MaterialAsset> materialAssets;
     std::span<const EditorMaterialChoice> materials;
+    std::span<const ModelAsset> models;
     std::span<const EditorScriptReferenceChoice> scriptReferences;
     std::span<const DataTableAsset> dataTables;
+    std::span<const AudioAsset> audioClips;
     const EditorScriptRemovalView *scriptRemoval = nullptr;
     // GPU / Window の実装型を UI へ渡さず、Graphics Tab が表示される間だけ Host の Control を描く
     std::function<Result<void>()> drawGraphicsPreferences;
@@ -283,6 +318,10 @@ class EditorUi final
     [[nodiscard]] EditorViewVisibility view_visibility() const noexcept;
     /// @brief 直前の draw で Game View が Play 入力を受け取れると判定したか返す。Main Thread 専用
     [[nodiscard]] bool is_game_input_captured() const noexcept;
+    /// @brief Game View に対する正規化された左上基準のマウス位置を返す。Main Thread 専用
+    [[nodiscard]] std::optional<math::float2> game_view_pointer() const noexcept;
+    /// @brief Native の押下座標を直前に表示した画像内の座標へ変換する。Main Thread 専用
+    [[nodiscard]] std::optional<math::float2> game_view_pointer_press(math::float2 a_clientPosition) const noexcept;
     /// @brief 入力 Buffer と確認応答を再同期し、次の操作・確認を受け付ける状態へ戻す
     /// Context 外から呼べる。表示中 Popup の回収は次の draw で行う
     void reset() noexcept;

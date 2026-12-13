@@ -28,7 +28,15 @@ struct AppValidationMetrics final
     std::uint64_t completedRenders = 0;
     std::uint64_t textureOverrideFrames = 0;
     std::uint64_t textureBudgetRejections = 0;
+    std::uint32_t startupTextureTableSlots = 0;
+    std::uint32_t startupResidentTextureCount = 0;
+    std::uint64_t startupResidentTextureBytes = 0;
+    std::uint32_t peakResidentTextureCount = 0;
+    std::uint64_t peakResidentTextureBytes = 0;
+    std::uint32_t finalResidentTextureCount = 0;
+    std::uint64_t reclaimedMeshRanges = 0;
     std::uint64_t meshCount = 0;
+    std::uint64_t peakMeshCount = 0;
     std::uint64_t startupPsoMemoryHits = 0;
     std::uint64_t startupPsoCreations = 0;
     std::uint64_t startupPsoDiskHits = 0;

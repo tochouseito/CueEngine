@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
 #include <new>
 #include <utility>
 
@@ -10,21 +12,76 @@
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Foundation/Uuid.h>
+#include <Jobs/JobSystem.h>
 
 namespace cue::dx12
 {
+/// @brief GPU の参照終了後に、Worker が転送元だけを破棄する
+struct RetiredSceneUploads final
+{
+    SceneUploadReservation textures;
+    SceneUploadReservation records;
+    // 既定 Slot は転送されないため、拡張 Table の Slot 数で Material の 1 枚も収まる
+    std::array<std::unique_ptr<DX12GpuResource>, k_extendedSceneTextureCount> buffers;
+
+    /// @brief 全 Buffer を実際に返してから、新たな転送に容量を譲る
+    void release() noexcept
+    {
+        for (auto &buffer : buffers)
+        {
+            buffer.reset();
+        }
+        textures.shrink(0);
+        records.shrink(0);
+    }
+};
+
 /// @brief 提出した Copy の宛先と転送元を Command の完了まで維持する
 struct SceneMaterialTransfer final
 {
     std::shared_ptr<const SceneMaterialSet> materials;
+    SceneUploadReservation textureReservation;
+    SceneUploadReservation recordReservation;
     std::vector<DX12TextureUpload> textures;
     std::unique_ptr<DX12GpuResource> staging;
+    std::shared_ptr<RetiredSceneUploads> retirement;
 };
 
 namespace
 {
-constexpr std::size_t k_maxMaterialAssets = 4095;
-static_assert(sizeof(SceneMaterialRecord) == 20 && offsetof(SceneMaterialRecord, textureIndex) == 16);
+static_assert(sizeof(MetallicRoughness) == 8 && offsetof(MetallicRoughness, roughness) == 4);
+static_assert(sizeof(SceneMaterialRecord) == 32 && offsetof(SceneMaterialRecord, textureIndex) == 16 &&
+              offsetof(SceneMaterialRecord, metallicRoughnessBinding) == 20 &&
+              offsetof(SceneMaterialRecord, metallicRoughness) == 24);
+
+/// @brief 用途に関係なく同じ UUID・同じ内容の Texture を一度だけ準備する
+[[nodiscard]] Result<void> register_texture_source(sceneTextureSources &a_sources,
+    const std::shared_ptr<const TextureResource> &a_resource)
+{
+    using R = Result<void>;
+    if (!a_resource)
+    {
+        return R::success();
+    }
+    const auto &assetId = a_resource->assetId;
+    if (!is_valid_uuid_text(assetId))
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_id:" + assetId});
+    }
+    const auto [texture, inserted] = a_sources.try_emplace(assetId, a_resource);
+    if (!inserted && !same_scene_texture(*texture->second, *a_resource))
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_conflict:" + assetId});
+    }
+    return R::success();
+}
+
+/// @brief 同じ描画世代の Table から Shader が参照する Slot を求める
+[[nodiscard]] std::uint32_t texture_index(const DX12TextureTable &a_table,
+    const std::shared_ptr<const TextureResource> &a_texture) noexcept
+{
+    return a_texture ? a_table.shader_index(a_table.find(a_texture->assetId)) : 0;
+}
 
 /// @brief 描画時の読み取りへ引き渡せるよう Copy の前後を COMMON で揃える
 void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D3D12_RESOURCE_STATES a_before,
@@ -110,17 +167,67 @@ void SceneMaterialUpdate::release_staging() noexcept
     // Command Pool 側が同じ提出レコードを保持中でも、Copy の完了後なら Upload Buffer を直ちに返せる
     transfer->textures.clear();
     transfer->staging.reset();
+    transfer->textureReservation.shrink(0);
+    transfer->recordReservation.shrink(0);
     transfer->materials.reset();
+    transfer->retirement.reset();
     transfer.reset();
 }
 
-Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
-    DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
-    std::span<const SceneMaterialDesc> a_materials, SceneAssetTransferCounts &a_transfers, bool a_keepUnusedTextures)
+Result<bool> SceneMaterialUpdate::retire_staging(JobSystem &a_jobs)
+{
+    using R = Result<bool>;
+    if (!transfer)
+    {
+        return R::success(true);
+    }
+    try
+    {
+        if (!transfer->retirement)
+        {
+            auto retired = std::make_shared<RetiredSceneUploads>();
+            retired->textures = std::move(transfer->textureReservation);
+            retired->records = std::move(transfer->recordReservation);
+            std::size_t index = 0;
+            for (auto &texture : transfer->textures)
+            {
+                retired->buffers[index++] = std::move(texture.staging);
+            }
+            retired->buffers[index] = std::move(transfer->staging);
+            transfer->retirement = std::move(retired);
+        }
+        // 満杯時に Job の捕捉が破棄されても、次回の提出まで転送元と予約を保持する
+        auto queued = a_jobs.submit([retired = transfer->retirement](std::stop_token)
+        {
+            retired->release();
+            return Result<void>::success();
+        });
+        if (!queued.has_value())
+        {
+            const auto &error = *queued.try_error();
+            return error.operation == "JobSystem.submit.full" ? R::success(false) : R::failure(error);
+        }
+        release_staging();
+        return R::success(true);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "SceneMaterials.retirement_allocation"});
+    }
+}
+
+Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
+    const DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
+    std::span<const SceneMaterialDesc> a_materials, bool a_keepUnusedTextures, std::stop_token a_stop,
+    const std::shared_ptr<SceneUploadBudget> &a_budget)
 {
     using R = Result<SceneMaterialUpdate>;
-    if (a_materials.size() > k_maxMaterialAssets)
+    // ID 0 は既定 Material に割り当て、GPU の Index と CPU Buffer が表現できる範囲を超えない
+    if (a_materials.size() > (std::numeric_limits<std::uint32_t>::max)() ||
+        a_materials.size() >= std::vector<SceneMaterialRecord>{}.max_size())
+    {
         return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.capacity"});
+    }
     try
     {
         // Material の Asset ID と Texture の内容を確認してから GPU 資源を準備する
@@ -128,24 +235,39 @@ Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
         sceneTextureSources textureSources;
         for (const auto &material : a_materials)
         {
+            if (a_stop.stop_requested())
+            {
+                return R::failure({ErrorCategory::InvalidState, "SceneMaterials.prepare.cancelled"});
+            }
             if (material.assetId.empty() || !std::ranges::all_of(material.baseColor, [](float a_value)
-                { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }))
+                { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }) ||
+                (material.metallicRoughness && !is_valid_metallic_roughness(*material.metallicRoughness)))
                 return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.definition:" + material.assetId});
             const auto index = static_cast<std::uint32_t>(materials->ids.size()) + 1;
             if (!materials->ids.emplace(material.assetId, index).second)
                 return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.duplicate_id:" + material.assetId});
-            if (!material.texture)
-                continue;
-            const auto &assetId = material.texture->assetId;
-            if (!is_valid_uuid_text(assetId))
-                return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_id:" + assetId});
-            const auto [texture, inserted] = textureSources.try_emplace(assetId, material.texture);
-            if (!inserted && !same_scene_texture(*texture->second, *material.texture))
-                return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_conflict:" + assetId});
+
+            // sRGB 変換された値や、B Channel を持たない形式を係数へ乗算しない
+            const auto &factorTexture = material.metallicRoughnessTexture;
+            if (factorTexture && (!material.metallicRoughness ||
+                factorTexture->data.colorSpace != TextureColorSpace::Linear ||
+                factorTexture->data.format == TextureFormat::Bc4 || factorTexture->data.format == TextureFormat::Bc5))
+            {
+                return R::failure({ErrorCategory::InvalidArgument,
+                                   "SceneMaterials.metallic_roughness_texture:" + material.assetId});
+            }
+            for (const auto *resource : {&material.texture, &factorTexture})
+            {
+                auto registered = register_texture_source(textureSources, *resource);
+                if (!registered.has_value())
+                {
+                    return R::failure(std::move(*registered.try_error()));
+                }
+            }
         }
 
-        auto &device = *a_backend.get_resource_context()->device.device();
-        auto textureUpdate = a_texturePool.prepare(device, textureSources, !a_keepUnusedTextures || a_materials.empty());
+        auto textureUpdate = a_texturePool.prepare(a_device, textureSources,
+                                                   !a_keepUnusedTextures || a_materials.empty(), a_stop, a_budget);
         if (!textureUpdate.has_value())
             return R::failure(*textureUpdate.try_error());
         auto textures = textureUpdate.take_value();
@@ -156,10 +278,13 @@ Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
         materials->values.push_back({{1, 1, 1, 1}, 0});
         for (const auto &material : a_materials)
         {
-            DX12TextureHandle handle;
-            if (material.texture)
-                handle = materials->textures->find(material.texture->assetId);
-            materials->values.push_back({material.baseColor, materials->textures->shader_index(handle)});
+            const bool hasMetallicRoughness = material.metallicRoughness.has_value();
+            const auto binding = hasMetallicRoughness
+                ? 1 + texture_index(*materials->textures, material.metallicRoughnessTexture) : 0;
+            materials->values.push_back({material.baseColor, texture_index(*materials->textures, material.texture),
+                                         binding,
+                                         material.metallicRoughness.value_or(MetallicRoughness{})});
+            materials->hasMetallicRoughness |= hasMetallicRoughness;
         }
 
         const bool recordsChanged = !a_previous || a_previous->values != materials->values;
@@ -176,16 +301,21 @@ Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
             auto transfer = std::make_shared<SceneMaterialTransfer>();
             transfer->materials = materials;
             transfer->textures = std::move(textures.uploads);
+            transfer->textureReservation = std::move(textures.reservation);
             if (recordsChanged)
             {
-                auto prepared = prepare_records(device, *materials, *transfer);
+                auto reservation = SceneUploadReservation::create(a_budget,
+                    materials->values.size() * sizeof(SceneMaterialRecord));
+                if (!reservation.has_value())
+                {
+                    return R::failure(std::move(*reservation.try_error()));
+                }
+                transfer->recordReservation = reservation.take_value();
+                auto prepared = prepare_records(a_device, *materials, *transfer);
                 if (!prepared.has_value())
                     return R::failure(*prepared.try_error());
             }
-            auto submitted = submit_transfers(a_backend, transfer, a_transfers);
-            if (!submitted.has_value())
-                return R::failure(*submitted.try_error());
-            return R::success({std::move(materials), submitted.take_value(), std::move(transfer)});
+            return R::success({std::move(materials), {}, std::move(transfer)});
         }
         return R::success({std::move(materials), {}, {}});
     }
@@ -195,12 +325,56 @@ Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
     }
 }
 
+Result<void> submit_scene_materials(DX12Backend &a_backend, SceneMaterialUpdate &a_update,
+                                   SceneAssetTransferCounts &a_transfers)
+{
+    using R = Result<void>;
+    try
+    {
+        if (a_update.transfer)
+        {
+            auto submitted = submit_transfers(a_backend, a_update.transfer, a_transfers);
+            if (!submitted.has_value())
+            {
+                return R::failure(std::move(*submitted.try_error()));
+            }
+            a_update.completion = submitted.take_value();
+        }
+        return R::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "SceneMaterials.submit_allocation"});
+    }
+}
+
+Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
+    const DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
+    std::span<const SceneMaterialDesc> a_materials, SceneAssetTransferCounts &a_transfers, bool a_keepUnusedTextures,
+    const std::shared_ptr<SceneUploadBudget> &a_budget)
+{
+    auto &device = *a_backend.get_resource_context()->device.device();
+    auto prepared = prepare_scene_materials(device, a_texturePool, a_previous, a_materials, a_keepUnusedTextures,
+                                            {}, a_budget);
+    if (!prepared.has_value())
+    {
+        return prepared;
+    }
+    auto submitted = submit_scene_materials(a_backend, *prepared.try_value(), a_transfers);
+    if (!submitted.has_value())
+    {
+        return Result<SceneMaterialUpdate>::failure(std::move(*submitted.try_error()));
+    }
+    return prepared;
+}
+
 Result<std::shared_ptr<const SceneMaterialSet>> create_scene_materials(DX12Backend &a_backend,
-    DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
-    std::span<const SceneMaterialDesc> a_materials, SceneAssetTransferCounts &a_transfers)
+    const DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
+    std::span<const SceneMaterialDesc> a_materials, SceneAssetTransferCounts &a_transfers, bool a_keepUnusedTextures)
 {
     using R = Result<std::shared_ptr<const SceneMaterialSet>>;
-    auto submitted = submit_scene_materials(a_backend, a_texturePool, a_previous, a_materials, a_transfers, true);
+    auto submitted =
+        submit_scene_materials(a_backend, a_texturePool, a_previous, a_materials, a_transfers, a_keepUnusedTextures);
     if (!submitted.has_value())
         return R::failure(std::move(*submitted.try_error()));
     auto update = submitted.take_value();

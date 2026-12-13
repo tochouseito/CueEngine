@@ -74,6 +74,8 @@ bool is_valid_script_property_value(const ScriptPropertyValue &a_value) noexcept
 bool script_property_accepts(const ScriptPropertyDescriptor &a_property, const ScriptPropertyValue &a_value) noexcept
 {
     return a_property.kind == a_value.kind && is_valid_script_property_value(a_value) &&
+           (a_property.assetKind != ScriptAssetKind::Audio || a_value.text.empty() ||
+            is_valid_uuid_text(a_value.text)) &&
            (a_value.kind != ScriptPropertyKind::Enum ||
             std::ranges::any_of(a_property.options, [&](const auto &a_option) { return a_option.id == a_value.text; }));
 }
@@ -110,7 +112,8 @@ Result<void> validate_script_type(const ScriptTypeDescriptor &a_type)
             (property.kind != ScriptPropertyKind::Enum && !property.options.empty()) ||
             (property.assetKind != ScriptAssetKind::Any &&
              (property.kind != ScriptPropertyKind::Asset ||
-              (!is_loadable_script_asset_kind(property.assetKind) && !is_script_table_kind(property.assetKind)))) ||
+              (!is_loadable_script_asset_kind(property.assetKind) && !is_script_table_kind(property.assetKind) &&
+               property.assetKind != ScriptAssetKind::Audio))) ||
             property.options.size() > k_maxScriptPropertyOptions)
             return invalid("Script.type_property");
         for (std::size_t option = 0; option < property.options.size(); ++option)

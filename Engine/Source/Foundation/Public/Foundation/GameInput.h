@@ -43,6 +43,14 @@ struct GameInputFrame final
     bool isCaptured = false;
     // Focus が同じ Frame 内に戻っても、受信側が以前の押下・移動を破棄できるようにする
     bool didReset = false;
+    // 正規化した Game View 内の位置。左上が原点で View 外では無効とする
+    float pointerX = 0.0f;
+    float pointerY = 0.0f;
+    bool hasPointer = false;
+    // 移動と同じ Tick に左 Button が押されても、押下時点で指していた位置を使う
+    float pointerPressX = 0.0f;
+    float pointerPressY = 0.0f;
+    bool hasPointerPress = false;
 
     /// @brief 更新の終わりに Key が押されているか返す
     [[nodiscard]] constexpr bool is_down(GameKey a_key) const noexcept { return has(keys, a_key, k_inputDown); }
@@ -86,7 +94,29 @@ class GameInputState final
     /// @brief Key の状態変化を記録する。繰り返し通知は押下回数に加えない
     constexpr void set_key(GameKey a_key, bool a_isDown) noexcept { set(m_pending.keys, a_key, a_isDown); }
     /// @brief Button の状態変化を記録する
-    constexpr void set_button(GameMouseButton a_button, bool a_isDown) noexcept { set(m_pending.buttons, a_button, a_isDown); }
+    constexpr void set_button(GameMouseButton a_button, bool a_isDown) noexcept
+    {
+        if (a_button == GameMouseButton::Left && a_isDown && !m_pending.is_down(a_button) && m_pending.hasPointer)
+        {
+            latch_pointer_press(m_pending.pointerX, m_pending.pointerY);
+        }
+        set(m_pending.buttons, a_button, a_isDown);
+    }
+
+    /// @brief View 内の絶対位置を記録し、不正な座標や Capture 外の入力はクリアする
+    constexpr void set_pointer(float a_x, float a_y) noexcept
+    {
+        m_pending.hasPointer = m_pending.isCaptured && a_x >= 0.0f && a_x <= 1.0f && a_y >= 0.0f && a_y <= 1.0f;
+        m_pending.pointerX = m_pending.hasPointer ? a_x : 0.0f;
+        m_pending.pointerY = m_pending.hasPointer ? a_y : 0.0f;
+    }
+
+    /// @brief ポインターが表示領域から離れたことを記録する
+    constexpr void clear_pointer() noexcept
+    {
+        m_pending.hasPointer = false;
+        m_pending.pointerX = m_pending.pointerY = 0.0f;
+    }
 
     /// @brief 次の Simulation 更新まで Mouse の移動量を加算する
     constexpr void add_motion(std::int32_t a_x, std::int32_t a_y) noexcept
@@ -123,6 +153,18 @@ class GameInputState final
             merge_states(m_pending.buttons, a_frame.buttons);
             add_motion(a_frame.mouseDeltaX, a_frame.mouseDeltaY);
             add_wheel(a_frame.wheelX, a_frame.wheelY);
+            if (a_frame.hasPointer)
+            {
+                set_pointer(a_frame.pointerX, a_frame.pointerY);
+            }
+            else
+            {
+                clear_pointer();
+            }
+            if (a_frame.hasPointerPress && a_frame.was_pressed(GameMouseButton::Left))
+            {
+                latch_pointer_press(a_frame.pointerPressX, a_frame.pointerPressY);
+            }
         }
     }
 
@@ -140,10 +182,23 @@ class GameInputState final
         }
         m_pending.mouseDeltaX = m_pending.mouseDeltaY = m_pending.wheelX = m_pending.wheelY = 0;
         m_pending.didReset = false;
+        m_pending.hasPointerPress = false;
+        m_pending.pointerPressX = m_pending.pointerPressY = 0.0f;
         return frame;
     }
 
   private:
+    /// @brief 同じ Tick で合成した Button 押下の最初の位置を保持する
+    constexpr void latch_pointer_press(float a_x, float a_y) noexcept
+    {
+        if (!m_pending.hasPointerPress && a_x >= 0.0f && a_x <= 1.0f && a_y >= 0.0f && a_y <= 1.0f)
+        {
+            m_pending.pointerPressX = a_x;
+            m_pending.pointerPressY = a_y;
+            m_pending.hasPointerPress = true;
+        }
+    }
+
     /// @brief 有効な Capture 中だけ状態と押下・解放の両方の記録を保つ
     template <typename T, std::size_t Size>
     constexpr void set(std::array<std::uint8_t, Size> &a_values, T a_code, bool a_isDown) noexcept

@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 7, 4);
+    append(a_bytes, 11, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -199,8 +199,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                     for (unsigned column = 0; column < 4; ++column)
                         real(payload, row == column ? 1.0f : 0.0f);
                 text(payload, "cue://engine/mesh/cube");
+                append(payload, 0, 4); // Model 全体を参照する
                 text(payload, "invalid-material-id");
                 // 色の上書き Flag まで正しく送り、Material ID だけを不正にする
+                append(payload, 0, 4);
                 append(payload, 0, 4);
             }
             const bool hasWrongIdCount = module.find(L"id-count") != std::wstring::npos;
@@ -210,6 +212,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 text(payload, "9a00d731-7759-424c-9ade-fd086d624551");
             }
             append(payload, 0, 4);
+            append(payload, 0, 4); // Game UI
+            append(payload, 0, 4); // 環境光なし
+            const bool hasInvalidLight = module.find(L"bad-view-light-range") != std::wstring::npos;
+            append(payload, hasInvalidLight ? 1 : 0, 4);
+            if (hasInvalidLight)
+            {
+                // 点光源の範囲だけを不正にし、ほかは完全な Snapshot を送る
+                for (const float value : {0.0f, 1.0f, 0.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f})
+                {
+                    real(payload, value);
+                }
+            }
             message(bytes, 106, static_cast<std::uint32_t>(payload.size()), session,
                     module.find(L"request") != std::wstring::npos ? *request + 1 : *request);
             bytes.insert(bytes.end(), payload.begin(), payload.end());

@@ -395,11 +395,17 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         if (!output.has_value())
             return Result<void>::failure(*output.try_error());
         Path executable;
+        GameAppSettings appSettings;
         if (a_purpose == GameBuildPurpose::App)
         {
+            auto saved = load_game_app_settings(*m_files, a_project);
+            if (!saved.has_value())
+                return Result<void>::failure(*saved.try_error());
+            appSettings = saved.take_value();
             const auto *platform = find_game_build_platform(a_target.platform);
-            auto file = output.try_value()->join(a_project.descriptor().applicationName +
-                                                 std::string(platform->applicationSuffix));
+            const auto &name = appSettings.executableName.empty() ? a_project.descriptor().applicationName
+                                                                  : appSettings.executableName;
+            auto file = output.try_value()->join(name + std::string(platform->applicationSuffix));
             if (!file.has_value())
                 return Result<void>::failure(*file.try_error());
             auto replaceable = check_replaceable(*m_files, *file.try_value());
@@ -449,6 +455,7 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         status.purpose = a_purpose;
         status.outputDirectory = output.take_value();
         status.executable = std::move(executable);
+        status.appSettings = std::move(appSettings);
         if (a_purpose != GameBuildPurpose::App)
         {
             status.workspaceDirectory = configureRoot;
@@ -521,16 +528,25 @@ Result<void> WindowsGameBuildService::validate_app()
 {
     if (!m_project)
         return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.no_request"});
+    auto settings = load_game_app_settings(*m_files, *m_project);
+    if (!settings.has_value())
+        return Result<void>::failure(*settings.try_error());
+    if (*settings.try_value() != m_status.appSettings)
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.app_settings_changed"});
     auto startup = load_game_startup(*m_files, m_status.outputDirectory);
     if (!startup.has_value())
         return Result<void>::failure(*startup.try_error());
     const auto &value = *startup.try_value();
     const auto &project = m_project->descriptor();
+    const auto &expectedTitle = m_status.appSettings.windowTitle.empty() ? project.name : m_status.appSettings.windowTitle;
+    const auto expectedTextureBudget =
+        static_cast<std::uint64_t>(m_status.appSettings.gpuTextureBudgetMiB) * 1024 * 1024;
     const auto *projectScene = m_project->startup_scene_file();
     if (!project.gameTarget || !project.startupScene || !projectScene ||
         value.projectId != project.projectId || value.gameTarget != *project.gameTarget ||
         value.applicationName != project.applicationName || value.platform != m_status.target.platform ||
         value.architecture != m_status.target.architecture ||
+        value.windowTitle != expectedTitle || value.streamingGpuTextureBytes != expectedTextureBudget ||
         value.configuration != game_build_configuration_name(m_status.target.configuration))
         return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_identity"});
     auto executable = require_type(*m_files, m_status.executable, FileType::Regular);

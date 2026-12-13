@@ -335,7 +335,19 @@ Result<std::shared_ptr<ICommandCompletion>> FrameGraph::execute(std::uint32_t a_
         }
         return CompletionResult::failure(*markResult.try_error());
     }
+    notify_frame_submitted(a_frameIndex);
     return CompletionResult::success(std::move(completion));
+}
+
+void FrameGraph::notify_frame_submitted(std::uint32_t a_frameIndex) noexcept
+{
+    if (m_plan)
+    {
+        for (const auto &pass : m_plan->passes())
+        {
+            m_passes[pass.handle.index]->on_frame_submitted(a_frameIndex);
+        }
+    }
 }
 
 /// @brief Build 済みの場合だけ Plan を公開する

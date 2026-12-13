@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -252,6 +253,8 @@ class EditorHost final
     [[nodiscard]] Result<void> apply_editor_actions(std::optional<ScenePickRequest> &a_scenePick);
     /// @brief Project の二つの公開 Root から Asset Browser 用 Snapshot を更新する
     [[nodiscard]] Result<void> refresh_editor_assets();
+    /// @brief 現在の描画 Snapshot に必要な Project 資源を Owner Thread で解決する
+    [[nodiscard]] Result<void> refresh_render_assets(std::span<const RenderObjectData> a_objects);
     /// @brief 確認済み Script を Project から削除し、選択構成の DLL を再構築する
     [[nodiscard]] Result<void> confirm_script_removal();
     /// @brief 非待機で Play 子 Process の状態と確認済み Property を回収する。失敗は Editor の通知に留める
@@ -262,6 +265,8 @@ class EditorHost final
     void poll_script_operations();
     /// @brief 保存確認を終えた選択対象を非待機で開始する。UI / File の借用を保持しない
     [[nodiscard]] Result<void> start_game_build();
+    /// @brief Project を切り替えたときに、保存済みの製品ビルド設定を UI に読み込む
+    void reload_game_app_settings();
     /// @brief 停止済みの接続を破棄し、開始時点の Project 成果物を再検証して PlayClient を準備する
     /// 失敗時は古い Metadata を残さない。稼働中の接続に対しては変更せず再入を拒否する
     [[nodiscard]] Result<void> prepare_play();

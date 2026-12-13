@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <Assets/AssetCatalog.h>
+#include <Assets/TextureData.h>
 #include <Platform/FileSystem.h>
 
 #include "../Support/TemporaryFiles.h"
@@ -53,6 +56,67 @@ bool write_material(cue::IFileSystem &a_files, const cue::Path &a_path, std::str
                         std::string(a_color) + "\nbaseColorTexture=" + std::string(k_textureId) + '\n';
     return a_files.write_all(a_path, std::as_bytes(std::span(source))).has_value();
 }
+
+/// @brief 旧 DXT5 の全 Mip を同じ Project 内で共有し、Cook 後も圧縮 Block が変わらないことを確認する
+int test_dds()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    const auto source = fixture.root.join("Albedo.DDS");
+    const auto material = fixture.root.join("DdsMaterial.cuemat");
+    CHECK(source.has_value() && material.has_value());
+
+    constexpr std::size_t legacyHeaderSize = 128;
+    std::vector<std::byte> bytes(legacyHeaderSize + 3 * 16);
+    std::ranges::copy(std::as_bytes(std::span("DDS ", 4)), bytes.begin());
+    std::ranges::copy(std::as_bytes(std::span("DXT5", 4)), bytes.begin() + 84);
+    const auto write = [&](std::size_t a_offset, std::uint32_t a_value)
+    {
+        for (std::size_t index = 0; index < 4; ++index)
+        {
+            bytes[a_offset + index] = static_cast<std::byte>((a_value >> (index * 8)) & 0xffu);
+        }
+    };
+    write(4, 124); // Header Size
+    write(12, 4); // Height
+    write(16, 4); // Width
+    write(20, 16); // Block Bytes
+    write(28, 3); // Mip Count
+    write(76, 32); // Pixel Format Size
+    write(80, 4); // FourCC Flag
+    for (std::size_t index = legacyHeaderSize; index < bytes.size(); ++index)
+    {
+        bytes[index] = static_cast<std::byte>(index - legacyHeaderSize);
+    }
+    const auto payload = std::span(bytes).subspan(legacyHeaderSize);
+    CHECK(files.write_all(*source.try_value(), bytes).has_value());
+    CHECK(cue::import_texture(files, fixture.root, *source.try_value(), k_textureId).has_value());
+    CHECK(write_material(files, *material.try_value(), k_materialId, "1,1,1,1"));
+
+    std::shared_ptr<const cue::ProjectTextureCache> cache;
+    const auto first = cue::load_project_assets(files, fixture.root, &cache);
+    CHECK(first.has_value() && cache && first.try_value()->materials.size() == 1);
+    const auto texture = first.try_value()->materials.front().texture;
+    CHECK(texture && texture->data.format == cue::TextureFormat::Bc3 &&
+          texture->data.colorSpace == cue::TextureColorSpace::Srgb && texture->data.mipCount == 3 &&
+          std::ranges::equal(texture->data.mip_bytes(), payload));
+    const auto reloaded = cue::load_project_assets(files, fixture.root, &cache);
+    CHECK(reloaded.has_value() && reloaded.try_value()->materials.front().texture == texture);
+
+    // Pack は引き続き DX10 Header を要求する。Cook 前後で圧縮 Block を変更しない
+    CHECK(!cue::decode_texture_dds(bytes).has_value());
+    const auto cooked = cue::cook_source_texture_dds(bytes, cue::TextureColorSpace::Srgb);
+    CHECK(cooked.has_value() && cooked.try_value()->size() == cue::k_ddsHeaderSize + payload.size());
+    const auto packed = cue::decode_texture_dds(*cooked.try_value());
+    CHECK(packed.has_value() && packed.try_value()->format == cue::TextureFormat::Bc3 &&
+          packed.try_value()->colorSpace == cue::TextureColorSpace::Srgb && packed.try_value()->mipCount == 3 &&
+          std::ranges::equal(packed.try_value()->mip_bytes(), payload));
+    const auto lastGood = cache;
+    CHECK(files.write_all(*source.try_value(), std::span(bytes).first(bytes.size() - 1)).has_value());
+    CHECK(!cue::load_project_assets(files, fixture.root, &cache).has_value() && cache == lastGood);
+    return 0;
+}
 } // namespace
 
 /// @brief 色編集、PNG 差替え、色空間変更、読込失敗で展開済み Texture の寿命を検証する
@@ -71,6 +135,14 @@ int main()
     CHECK(cue::import_texture(files, fixture.root, *png.try_value(), k_textureId).has_value());
     CHECK(write_material(files, *material.try_value(), k_materialId, "1,1,1,1"));
     CHECK(write_material(files, *otherMaterial.try_value(), k_otherMaterialId, "1,1,1,1"));
+    const auto catalog = cue::AssetCatalog::load(files, fixture.root);
+    CHECK(catalog.has_value());
+    cue::RenderObjectData object;
+    object.materialId = k_materialId;
+    const auto selected = cue::load_project_assets(files, *catalog.try_value(), nullptr, {},
+                                                   std::span<const cue::RenderObjectData>(&object, 1));
+    CHECK(selected.has_value() && selected.try_value()->materials.size() == 1 &&
+          selected.try_value()->materials.front().assetId == k_materialId);
     std::shared_ptr<const cue::ProjectTextureCache> cache;
     auto first = cue::load_project_assets(files, fixture.root, &cache);
     CHECK(first.has_value() && cache && first.try_value()->materials.size() == 2);
@@ -110,5 +182,5 @@ int main()
     const std::string_view corrupt = "not a PNG";
     CHECK(files.write_all(*png.try_value(), std::as_bytes(std::span(corrupt))).has_value());
     CHECK(!cue::load_project_assets(files, fixture.root, &cache).has_value() && cache == lastGood);
-    return 0;
+    return test_dds();
 }

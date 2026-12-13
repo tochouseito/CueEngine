@@ -178,12 +178,37 @@ bool verify_scene_triangle_picking()
     CHECK(pick_scene_view_object(frame, *camera, {0.25f, -0.25f}, bounds) == "");
     return true;
 }
+
+/// @brief 同じ Geometry を参照する Node のうち、その Node の Index 範囲へだけ Ray を当てる
+bool verify_shared_model_picking()
+{
+    const auto camera = scene_view_debug_camera({}, 1.0f);
+    CHECK(camera);
+    MeshDescriptor geometry;
+    geometry.positions = {{-1, -1, 0}, {1, -1, 0}, {-1, 1, 0}, {3, -1, 0}, {5, -1, 0}, {3, 1, 0}};
+    geometry.indices = std::vector<std::uint16_t>{0, 1, 2, 3, 4, 5};
+    auto mesh = MeshData::create(std::move(geometry));
+    CHECK(mesh.has_value());
+    const SceneMeshDesc asset{"node-model", std::make_shared<MeshData>(mesh.take_value()),
+                              {{0, 3, "default", {}}, {3, 3, "default", {}}}, {{0, 1, 0, 3}, {1, 1, 3, 3}}};
+    const auto bounds = collect_scene_view_bounds(std::span{&asset, 1});
+    SceneRenderSnapshot frame;
+    frame.objects = {{math::translation_matrix(math::float3{0, 0, -2}), asset.assetId},
+                     {math::translation_matrix(math::float3{0, 0, -3}), asset.assetId}};
+    frame.objects[0].modelMeshIndex = 1;
+    frame.objects[1].modelMeshIndex = 0;
+    frame.objectIds = {"right", "left"};
+    CHECK(pick_scene_view_object(frame, *camera, {-0.25f, -0.25f}, bounds) == "left");
+    frame.objects[0].world = math::translation_matrix(math::float3{-4, 0, -2});
+    CHECK(pick_scene_view_object(frame, *camera, {-0.25f, -0.25f}, bounds) == "right");
+    return true;
+}
 } // namespace
 
 /// @brief 描画準備を Window なしで検証する
 int main()
 {
     return verify_selected_mesh() && verify_camera_aspect() && verify_camera_frustum() && verify_scene_picking() &&
-                   verify_translated_camera_picking() && verify_scene_triangle_picking()
+                   verify_translated_camera_picking() && verify_scene_triangle_picking() && verify_shared_model_picking()
         ? 0 : 1;
 }

@@ -137,6 +137,9 @@ class FrameGraphPass
     /// @brief Backend Context に Command を記録する
     [[nodiscard]] virtual Result<void> execute(FrameGraphContext &a_context) = 0;
 
+    /// @brief 記録した GPU 枠の提出と完了点の登録が成功した場合にだけ通知する
+    virtual void on_frame_submitted(std::uint32_t) noexcept {}
+
   protected:
     FrameGraphPass() = default;
 };
@@ -207,6 +210,9 @@ class FrameGraph final
                                                                       IQueueContext &a_queue,
                                                                       IFrameGraphRecorder &a_recorder,
                                                                       std::function<bool()> a_shouldCancel = {});
+
+    /// @brief Backend が手動提出を行う場合、完了点を登録した後に Pass の記録結果を確定する
+    void notify_frame_submitted(std::uint32_t a_frameIndex) noexcept;
 
     /// @brief Build 済み Plan を Graph 生存中だけ借用する
     [[nodiscard]] const FrameGraphPlan *plan() const noexcept;

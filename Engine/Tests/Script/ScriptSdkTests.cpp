@@ -1008,12 +1008,14 @@ class TableProbe final : public cue::Behaviour
   private:
     cue::TableRef<cue::ItemRow> m_items;
     cue::TableRef<cue::ItemNameRow> m_itemNames;
+    cue::TableRef<cue::EnemyRow> m_enemies;
     std::optional<cue::ScriptTable<cue::ItemRow>> m_table;
 };
 
 CUE_BEGIN_SCRIPT_PROPERTIES(TableProbe, "test.table", "Table", 1)
     CUE_PROPERTY("items", m_items, {});
     CUE_PROPERTY("itemNames", m_itemNames, {});
+    CUE_PROPERTY("enemies", m_enemies, {});
 CUE_END_SCRIPT_PROPERTIES()
 
 /// @brief Inspector の型情報、保存した Asset ID と ABI を介した行の型・値を検証する
@@ -1056,6 +1058,8 @@ int test_tables()
     CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 0, &info).code == 0 && info.assetKind == CUE_SCRIPT_TABLE_ITEMS);
     CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 1, &info).code == 0 &&
                      info.assetKind == CUE_SCRIPT_TABLE_ITEM_NAMES);
+    CUE_SCRIPT_CHECK(api.property_info(api.context, 0, 2, &info).code == 0 &&
+                     info.assetKind == CUE_SCRIPT_TABLE_ENEMIES);
     const auto assign = [&](CueScriptInstance a_instance, CueScriptString a_property, std::string_view a_id)
     {
         const CueScriptPropertyData data{{a_id.data(), static_cast<std::uint32_t>(a_id.size())}, {}};

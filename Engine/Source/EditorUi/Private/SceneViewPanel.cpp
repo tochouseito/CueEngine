@@ -857,7 +857,8 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
     return isVisible;
 }
 
-bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, bool &a_inputCaptured)
+bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, std::optional<math::float2> &a_pointer,
+                    std::optional<std::array<float, 4>> &a_clientRect)
 {
     set_view_panel_position(a_context, true);
     if (a_focusOnPlay)
@@ -900,7 +901,22 @@ bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, bool &
         {
             ImGui::SetWindowFocus();
         }
-        a_inputCaptured = ImGui::IsWindowFocused();
+        if (ImGui::IsWindowFocused())
+        {
+            // Game View の余白と DPI を除き、描画画像の左上からの位置を子プロセスへ渡す
+            const ImRect image{ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+            const auto mouse = ImGui::GetIO().MousePos;
+            a_pointer = math::float2{std::clamp((mouse.x - image.Min.x) / image.GetWidth(), 0.0f, 1.0f),
+                                      std::clamp((mouse.y - image.Min.y) / image.GetHeight(), 0.0f, 1.0f)};
+            // OS の押下と ImGui の押下通知は異なる Frame に届くことがある。画像の Client 内矩形で合わせる
+            const auto *viewport = ImGui::GetWindowViewport();
+            if (viewport->Size.x > 0.0f && viewport->Size.y > 0.0f && image.GetWidth() > 0.0f && image.GetHeight() > 0.0f)
+            {
+                a_clientRect = std::array{(image.Min.x - viewport->Pos.x) / viewport->Size.x,
+                                          (image.Min.y - viewport->Pos.y) / viewport->Size.y,
+                                          image.GetWidth() / viewport->Size.x, image.GetHeight() / viewport->Size.y};
+            }
+        }
     }
     return isVisible;
 }

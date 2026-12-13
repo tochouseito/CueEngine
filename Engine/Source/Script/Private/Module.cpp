@@ -419,6 +419,48 @@ struct ScriptModule::State final
             return script_exception_status();
         }
     }
+    /// @brief 物理更新を終えた有効な Instance へ接触結果を配送する
+    static CueScriptStatus CUE_SCRIPT_CALL collision(void *a_context, CueScriptInstance a_token,
+                                                     const CueScriptEngineApi *a_api, CueScriptEntity a_entity,
+                                                     CueScriptUpdateContext a_update,
+                                                     CueScriptCollisionEvent a_collision) noexcept
+    {
+        if (!a_context || !valid_engine(a_api) || a_update.deltaNanoseconds < 0 ||
+            a_collision.phase > CUE_SCRIPT_COLLISION_EXIT || a_collision.isTrigger > 1u)
+        {
+            return invalid_status("Script.collision.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || !found->second.hasEnteredEnable ||
+            found->second.hasStopped || found->second.hasFailed)
+        {
+            return invalid_status("Script.collision.lifecycle");
+        }
+        const GameObject object(*a_api, a_entity, &state.access);
+        const GameObject::UpdateContext context{std::chrono::nanoseconds(a_update.deltaNanoseconds), a_update.tick};
+        return invoke(found->second, [&]()
+        {
+            auto &script = *found->second.behaviour;
+            GameObject::CallbackScope callback(script, object, context);
+            const ScriptCollision result{
+                GameObjectRef(Result<GameObject>::success(GameObject(*a_api, a_collision.other, &state.access))),
+                a_collision.isTrigger != 0u};
+            switch (a_collision.phase)
+            {
+            case CUE_SCRIPT_COLLISION_ENTER:
+                script.OnCollisionEnter(result);
+                break;
+            case CUE_SCRIPT_COLLISION_STAY:
+                script.OnCollisionStay(result);
+                break;
+            case CUE_SCRIPT_COLLISION_EXIT:
+                script.OnCollisionExit(result);
+                break;
+            }
+            return callback.finish(Result<void>::success());
+        }, &object);
+    }
     /// @brief 開始が失敗した場合も一度だけ停止する。後始末の失敗で再呼出しをしない
     static CueScriptStatus CUE_SCRIPT_CALL stop(void *a_context, CueScriptInstance a_token,
                                                 const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
@@ -635,7 +677,8 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::set_extended_property,
              State::property_option,
              State::enable,
-             State::disable};
+             State::disable,
+             State::collision};
     return {};
 }
 } // namespace cue

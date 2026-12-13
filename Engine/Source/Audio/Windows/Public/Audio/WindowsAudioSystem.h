@@ -1,0 +1,22 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <stop_token>
+#include <string_view>
+
+#include <Assets/AudioClip.h>
+#include <Audio/AudioSystem.h>
+
+namespace cue
+{
+using AudioClipLoader = std::function<Result<AudioClip>(std::string_view, std::stop_token)>;
+using AudioDiagnostic = std::function<void(const Error &)>;
+
+/// @brief 既定の Windows 出力デバイスを開き、音声処理 Thread を起動する
+///
+/// Loader と診断 Callback は音声処理 Thread で呼ぶ。破棄が終わるまで参照先を保持する
+/// Callback から音声出力を破棄しない。デバイス初期化に失敗した場合は Error を返す
+[[nodiscard]] Result<std::unique_ptr<IAudioSystem>> create_windows_audio_system(AudioClipLoader a_loader,
+                                                                                AudioDiagnostic a_diagnostic = {});
+} // namespace cue

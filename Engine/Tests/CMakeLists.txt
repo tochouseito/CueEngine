@@ -63,6 +63,11 @@ if(TARGET Cue.ModelImport)
     target_link_libraries(CueObjImporterTests PRIVATE Cue.ModelImport Cue.Assets
         Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Assets.ObjImporter COMMAND CueObjImporterTests)
+
+    add_executable(CueGlbImporterTests Assets/GlbImporterTests.cpp)
+    target_link_libraries(CueGlbImporterTests PRIVATE Cue.ModelImport Cue.Assets
+        Cue.Platform.Windows Cue.Foundation.Windows)
+    add_test(NAME Cue.Assets.GlbImporter COMMAND CueGlbImporterTests)
 endif()
 
 # Scene 定義は Runtime 非依存、実体化は別の接続 Target で検証する
@@ -96,6 +101,10 @@ endif()
 add_executable(CueWorldTests Runtime/WorldTests.cpp)
 target_link_libraries(CueWorldTests PRIVATE Cue.Runtime Threads::Threads)
 add_test(NAME Cue.Runtime.World COMMAND CueWorldTests)
+
+add_executable(CuePhysicsTests Runtime/PhysicsTests.cpp)
+target_link_libraries(CuePhysicsTests PRIVATE Cue.Physics)
+add_test(NAME Cue.Runtime.Physics COMMAND CuePhysicsTests)
 set_tests_properties(Cue.Runtime.World PROPERTIES TIMEOUT 20)
 add_executable(CueWorldHeaderCompile Runtime/WorldHeaderCompile.cpp)
 target_link_libraries(CueWorldHeaderCompile PRIVATE Cue.Runtime)
@@ -182,9 +191,13 @@ if(WIN32)
     set_tests_properties(Cue.Renderer.DX12.Depth PROPERTIES TIMEOUT 20)
     add_executable(CueDX12SceneRendererTests Renderer/DX12SceneRendererTests.cpp)
     target_include_directories(CueDX12SceneRendererTests PRIVATE ../Source/Renderer/DX12/Private)
-    target_link_libraries(CueDX12SceneRendererTests PRIVATE Cue.Renderer.DX12 Cue.Memory Cue.Platform.Windows
+    target_link_libraries(CueDX12SceneRendererTests PRIVATE Cue.Renderer.DX12 Cue.Jobs Cue.Memory Cue.Platform.Windows
                                                                Cue.Foundation.Windows Cue.WindowsHost Cue.Project Cue.Scene)
     add_test(NAME Cue.Renderer.DX12.SceneRenderer COMMAND CueDX12SceneRendererTests)
+    add_executable(CueDX12SceneHiZTests Renderer/DX12SceneHiZTests.cpp)
+    target_include_directories(CueDX12SceneHiZTests PRIVATE ../Source/Renderer/DX12/Private)
+    target_link_libraries(CueDX12SceneHiZTests PRIVATE Cue.Renderer.DX12)
+    add_test(NAME Cue.Renderer.DX12.SceneHiZ COMMAND CueDX12SceneHiZTests)
     set_tests_properties(Cue.Renderer.DX12.SceneRenderer PROPERTIES TIMEOUT 30)
     # Copy Queue の実転送・Page 共有・Fence と借用に基づく遅延破棄を WARP で検証する
     add_executable(CueDX12MeshPoolTests Renderer/DX12MeshPoolTests.cpp)
@@ -727,6 +740,7 @@ if(WIN32)
     set_tests_properties(Cue.Project.GameCMake PROPERTIES TIMEOUT 90)
     get_property(taskAppDxcDirectory GLOBAL PROPERTY CUE_DXC_RUNTIME_DIR)
     add_test(NAME Cue.Project.GameAppCMake COMMAND "${CMAKE_COMMAND}"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
         "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/ProjectCMakeFixtures"
         "-DCUE_GENERATOR=${CMAKE_GENERATOR}"
@@ -750,6 +764,14 @@ if(WIN32)
     add_executable(CueGameAppProcessTests GameRuntime/GameAppProcessTests.cpp)
     target_link_libraries(CueGameAppProcessTests PRIVATE
         Cue.GameRuntime Cue.Platform.Windows Cue.Foundation.Windows user32 psapi)
+
+    if(taskConfiguredProjectId STREQUAL "cd389aa1-7d21-459a-a692-c638ae7f0001"
+       AND taskAppDirectory AND TARGET Cue.GameAppPackage)
+        add_test(NAME Cue.GameApp.ProductAssets COMMAND pwsh -NoProfile -NonInteractive -File
+            "${CMAKE_CURRENT_SOURCE_DIR}/GameRuntime/ProductAssetIntegrationTests.ps1"
+            -AppDirectory "${taskAppDirectory}")
+        set_tests_properties(Cue.GameApp.ProductAssets PROPERTIES LABELS integration TIMEOUT 100)
+    endif()
 
     # 選択 Project が Sample 以外でも Engine のテスト群を構成できるよう、Sample 固有検証だけを条件化する
     if(taskConfiguredProjectId STREQUAL "7f533c49-d416-47ea-98c1-026822b1e6ed"

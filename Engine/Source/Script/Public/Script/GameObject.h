@@ -32,6 +32,15 @@ namespace detail
 class ScriptTableAccess;
 }
 
+/// @brief Game View の左上を原点とする 0〜1 の矩形
+struct GameUiRect final
+{
+    float x;
+    float y;
+    float width;
+    float height;
+};
+
 static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Texture) == CUE_SCRIPT_ASSET_TEXTURE);
 static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Material) == CUE_SCRIPT_ASSET_MATERIAL);
 static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Model) == CUE_SCRIPT_ASSET_MODEL);
@@ -127,8 +136,10 @@ class GameObject final
     /// @brief 所属 Scene で読込済みの Material を対象へ割り当てる
     [[nodiscard]] Result<void> set_material(CueScriptAssetRequest a_request) const;
     /// @brief 別 Scene を非同期で読み込み、World の更新境界で追加する要求を返す
+    /// 呼出側 Script の所属 Scene が消えた場合は未公開の要求だけを取り消す
     [[nodiscard]] Result<CueScriptSceneRequest> load_scene(std::string_view a_id) const;
     /// @brief Prefab を非同期で準備し、独立した Instance として生成する要求を返す
+    /// 未公開の要求は load_scene と同じ寿命を持つ
     [[nodiscard]] Result<CueScriptSceneRequest> spawn_prefab(std::string_view a_id) const;
     /// @brief 要求の進行状態を待機せずに取得する。Ready の後に loaded_scene を使用できる
     [[nodiscard]] Result<ScriptAssetStatus> scene_load_status(CueScriptSceneRequest a_request) const;
@@ -140,6 +151,10 @@ class GameObject final
     [[nodiscard]] Result<void> unload_scene(CueScriptSceneInstance a_instance) const;
     /// @brief Host の診断窓口へ通知する。ファイル出力先を Script 側で決めない
     [[nodiscard]] Result<void> report(std::uint32_t a_severity, std::string_view a_text) const;
+    /// @brief update 中にだけ、所有 Runtime へその Tick の表示要素を渡す
+    /// Button の場合は Game View で押された Tick だけ true を返す
+    [[nodiscard]] Result<bool> submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
+                                              float a_fraction = 0.0f) const;
 
     /// @brief 現在の Simulation 更新の入力を複写する。同じ Callback 中は繰り返して同じ状態を取得できる
     [[nodiscard]] Result<GameInputFrame> input() const;
@@ -264,6 +279,10 @@ class GameObject final
     [[nodiscard]] Result<ScriptCamera> camera() const;
     /// @brief Component の Asset ID を値へ変換する
     [[nodiscard]] Result<ScriptMeshRenderer> mesh_renderer() const;
+    /// @brief 効果音の ID と個別音量を現在の Callback の音声サービスへ渡す
+    [[nodiscard]] Result<void> play_sound(std::string_view a_clipId, float a_gain) const;
+    /// @brief 実行 Session が所有する Mixer の音量設定を音声サービスへ渡す
+    [[nodiscard]] Result<void> set_audio_volume(ScriptAudioBus a_bus, float a_volume) const;
     /// @brief 古い ABI の Table を超えて読まず、現在の Asset 操作の利用可否を返す
     [[nodiscard]] bool has_asset_api() const noexcept;
     /// @brief ABI v9 の追加 Table が利用できるかを確認する

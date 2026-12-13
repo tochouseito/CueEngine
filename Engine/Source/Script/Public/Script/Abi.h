@@ -10,7 +10,10 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 14u
+#define CUE_SCRIPT_ABI_VERSION 17u
+#define CUE_SCRIPT_ABI_VERSION_16 16u
+#define CUE_SCRIPT_ABI_VERSION_15 15u
+#define CUE_SCRIPT_ABI_VERSION_14 14u
 #define CUE_SCRIPT_ABI_VERSION_13 13u
 #define CUE_SCRIPT_ABI_VERSION_12 12u
 #define CUE_SCRIPT_ABI_VERSION_11 11u
@@ -39,6 +42,32 @@ extern "C"
         uint32_t size;
     } CueScriptString;
 
+    enum
+    {
+        CUE_SCRIPT_UI_LABEL = 0,
+        CUE_SCRIPT_UI_BUTTON = 1,
+        CUE_SCRIPT_UI_BAR = 2
+    };
+
+    enum
+    {
+        CUE_SCRIPT_AUDIO_MASTER = 0,
+        CUE_SCRIPT_AUDIO_BGM = 1,
+        CUE_SCRIPT_AUDIO_SFX = 2
+    };
+
+    // 画面左上が原点の正規化矩形と呼出中だけ借用する文字列
+    typedef struct CueScriptUiWidget
+    {
+        uint32_t kind;
+        float x;
+        float y;
+        float width;
+        float height;
+        float fraction;
+        CueScriptString text;
+    } CueScriptUiWidget;
+
     // code は 0=成功、1=入力、2=Platform、3=Fatal。文字列は必ず終端する
     typedef struct CueScriptStatus
     {
@@ -52,6 +81,21 @@ extern "C"
         uint32_t index;
         uint64_t generation;
     } CueScriptEntity;
+
+    enum
+    {
+        CUE_SCRIPT_COLLISION_ENTER = 0,
+        CUE_SCRIPT_COLLISION_STAY = 1,
+        CUE_SCRIPT_COLLISION_EXIT = 2
+    };
+
+    // ABI 15 の物理通知。Exit の other は World ですでに失効している場合がある
+    typedef struct CueScriptCollisionEvent
+    {
+        CueScriptEntity other;
+        uint32_t phase;
+        uint32_t isTrigger;
+    } CueScriptCollisionEvent;
 
     typedef struct CueScriptSceneInstance
     {
@@ -115,7 +159,8 @@ extern "C"
     enum
     {
         CUE_SCRIPT_TABLE_ITEMS = 4,
-        CUE_SCRIPT_TABLE_ITEM_NAMES = 5
+        CUE_SCRIPT_TABLE_ITEM_NAMES = 5,
+        CUE_SCRIPT_TABLE_ENEMIES = 6
     };
 
     // ABI 14 の読込結果。text は現在の Game Session から借用する。found=0 の場合、行は返さない
@@ -126,6 +171,18 @@ extern "C"
         int32_t price;
         uint32_t found;
     } CueScriptTableRow;
+
+    // ABI 16 の読込結果。text と en は Session から呼出中だけ借用する。英語列がなければ en は空
+    typedef struct CueScriptTableRowV2
+    {
+        CueScriptString text;
+        CueScriptString en;
+        int32_t attack;
+        int32_t price;
+        int32_t hp;
+        int32_t attackIntervalMs;
+        uint32_t found;
+    } CueScriptTableRowV2;
 
     typedef struct CueScriptTransform
     {
@@ -273,6 +330,13 @@ extern "C"
         // ABI 14 のテーブル照会。行 ID が空の場合はテーブル ID と種別だけを検証する
         CueScriptStatus(CUE_SCRIPT_CALL *read_table_row)(void *, CueScriptString, uint32_t, CueScriptString,
                                                          CueScriptTableRow *);
+        // ABI 16 のテーブル照会。既存の行構造と公開済み関数の配置は維持する
+        CueScriptStatus(CUE_SCRIPT_CALL *read_table_row_v2)(void *, CueScriptString, uint32_t, CueScriptString,
+                                                            CueScriptTableRowV2 *);
+        CueScriptStatus(CUE_SCRIPT_CALL *game_ui)(void *, const CueScriptUiWidget *, uint32_t *);
+        // ABI 17 の音声操作。ID は呼出中だけ借用し、再生・読込の完了は待たない
+        CueScriptStatus(CUE_SCRIPT_CALL *play_sound)(void *, CueScriptString, float);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_audio_volume)(void *, uint32_t, float);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -302,6 +366,9 @@ extern "C"
         // ABI 11 の Lifecycle 入口。Engine は全 Script の start が済んだ後に enable を呼ぶ
         CueScriptStatus(CUE_SCRIPT_CALL *enable)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
         CueScriptStatus(CUE_SCRIPT_CALL *disable)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
+        // ABI 15 の入口。Jolt の型やポインタを使用せず固定 Tick の実行文脈を渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *collision)(void *, CueScriptInstance, const CueScriptEngineApi *,
+                                                    CueScriptEntity, CueScriptUpdateContext, CueScriptCollisionEvent);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

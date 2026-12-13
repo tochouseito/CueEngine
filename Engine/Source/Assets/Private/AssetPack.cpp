@@ -1,6 +1,7 @@
 #include <Assets/AssetPack.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -25,6 +26,7 @@ constexpr std::string_view k_indexedMagic = "CUEPACK2";
 constexpr std::string_view k_sceneMagic = "CUEPACK3";
 constexpr std::string_view k_shaderMagic = "CUEPACK4";
 constexpr std::string_view k_tableMagic = "CUEPACK5";
+constexpr std::string_view k_audioMagic = "CUEPACK6";
 constexpr std::size_t k_headerSize = 16;
 constexpr std::size_t k_assetIdSize = 36;
 constexpr std::size_t k_legacyEntrySize = 56;
@@ -41,10 +43,13 @@ constexpr std::size_t k_minDxbcSize = 32;
 constexpr std::uint64_t k_maxShaderBytecodeSize = 16 * 1024 * 1024;
 constexpr std::uint64_t k_maxTotalShaderSize = 64 * 1024 * 1024;
 constexpr std::uint64_t k_maxPackedTableBytes = 64 * 1024 * 1024;
+// Audio は固定の Metadata に続いて WAV/Ogg のストリームをそのまま格納する
+constexpr std::size_t k_audioHeaderSize = 24;
+constexpr std::uint64_t k_maxPackedAudioBytes = 1024ull * 1024 * 1024;
 
 /// @brief Pack Writer の型番号を読み、型ごとの読み込み容量を検証する
 std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_size, bool a_hasScene,
-                                        bool a_hasShaders, bool a_hasTables) noexcept
+                                        bool a_hasShaders, bool a_hasTables, bool a_hasAudio) noexcept
 {
     switch (a_kind)
     {
@@ -79,6 +84,12 @@ std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_s
         if (a_hasTables && a_size != 0 && a_size <= k_maxDataTableBytes)
         {
             return AssetKind::Table;
+        }
+        break;
+    case 8:
+        if (a_hasAudio && a_size > k_audioHeaderSize && a_size <= k_audioHeaderSize + k_maxPackedAudioBytes)
+        {
+            return AssetKind::Audio;
         }
         break;
     }
@@ -163,6 +174,74 @@ Result<void> read_extent(IFile &a_file, std::uint64_t a_base, std::span<std::byt
         a_target = a_target.subspan(count);
     }
     return Result<void>::success();
+}
+
+/// @brief 索引が省略・追加した Material を拒否し、旧 Pack では本文の依存を補完する
+template <typename Find>
+Result<void> verify_model_dependencies(const AssetPackEntry &a_entry, const ModelAsset &a_model,
+                                      bool a_hasIndex, Find a_find, std::vector<AssetId> *a_legacyDeps = nullptr)
+{
+    using R = Result<void>;
+    const auto version = a_model.meshes.empty() ? 1u : 2u;
+    if (a_entry.formatVersion != version)
+        return R::failure({ErrorCategory::InvalidArgument, "AssetPack.model_version:" + a_entry.id.text()});
+    const auto references = detail::model_material_ids(a_model);
+    for (const auto id : references)
+    {
+        const auto *entry = a_find(id);
+        if (!entry)
+            return R::failure({ErrorCategory::InvalidArgument, "AssetPack.missing_dependency:" + std::string(id)});
+        if (entry->id.kind() != AssetKind::Material)
+            return R::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_type:" + std::string(id)});
+        if (a_legacyDeps)
+            a_legacyDeps->push_back(entry->id);
+    }
+    if (a_hasIndex && !std::ranges::equal(a_entry.dependencies, references, {},
+                                        [](const AssetId &a_id) { return std::string_view(a_id.text()); }))
+        return R::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + a_entry.id.text()});
+    return R::success();
+}
+
+/// @brief 本文の Texture 参照を索引順に検証し、旧 Pack の場合は本文から依存を補う
+template <typename Find>
+Result<void> verify_material_dependencies(const AssetPackEntry &a_entry, const MaterialAsset &a_material,
+                                         bool a_hasIndex, Find a_find, std::vector<AssetId> *a_legacyDeps = nullptr)
+{
+    using R = Result<void>;
+    std::array<std::string_view, 2> ids{};
+    std::size_t count = 0;
+    if (a_material.baseColorTexture)
+    {
+        ids[count++] = *a_material.baseColorTexture;
+    }
+    if (a_material.metallicRoughnessTexture)
+    {
+        ids[count++] = *a_material.metallicRoughnessTexture;
+    }
+    const auto references = std::span(ids).first(count);
+    std::ranges::sort(references);
+    for (const auto id : references)
+    {
+        const auto *entry = a_find(id);
+        if (!entry)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "AssetPack.missing_dependency:" + std::string(id)});
+        }
+        if (entry->id.kind() != AssetKind::Texture)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_type:" + std::string(id)});
+        }
+        if (a_legacyDeps)
+        {
+            a_legacyDeps->push_back(entry->id);
+        }
+    }
+    if (a_hasIndex && !std::ranges::equal(a_entry.dependencies, references, {},
+                                        [](const AssetId &a_id) { return std::string_view(a_id.text()); }))
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + a_entry.id.text()});
+    }
+    return R::success();
 }
 } // namespace
 
@@ -355,14 +434,15 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     const bool isLegacy = magic == k_legacyMagic;
     m_hasIndexedDependencies = !isLegacy;
     m_usesCookedShaders = magic == k_shaderMagic;
-    const bool hasTables = magic == k_tableMagic;
+    const bool hasAudio = magic == k_audioMagic;
+    const bool hasTables = magic == k_tableMagic || hasAudio;
     const bool acceptsShaders = m_usesCookedShaders || hasTables;
     const bool hasScene = magic == k_sceneMagic || acceptsShaders;
     const auto count = read_number<std::uint32_t>(header, 8);
     const auto dependencyCount = read_number<std::uint32_t>(header, 12);
-    // V1 の末尾は予約値。V3 の Scene は複数の Model／Material を直接参照する
+    // V1 の末尾は予約値。索引付き Pack は複数の参照を持つ Model・Scene を格納する
     if ((!isLegacy && magic != k_indexedMagic && !hasScene) || count > k_maxEntries ||
-        dependencyCount > (hasScene ? k_maxDependencies : count) || (isLegacy && dependencyCount != 0))
+        dependencyCount > k_maxDependencies || (isLegacy && dependencyCount != 0))
         return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.header"});
     const auto entrySize = isLegacy ? k_legacyEntrySize : k_entrySize;
     const auto entriesSize = static_cast<std::size_t>(count) * entrySize;
@@ -388,13 +468,16 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         const auto offset = read_number<std::uint64_t>(record, 40);
         const auto size = read_number<std::uint64_t>(record, 48);
         const auto kind = read_asset_kind(read_number<std::uint32_t>(record, 36), size, hasScene, acceptsShaders,
-                                          hasTables);
+                                          hasTables, hasAudio);
         // Pack Writer は ID 順に格納する。重複・範囲の重なり・未知の型・不正な容量を拒否する
         if (!is_valid_asset_id(assetId) || (!m_index.empty() && m_index.back().id.text() >= assetId) ||
             !kind || offset != nextOffset || size > a_fileSize - nextOffset)
             return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.entry"});
         const auto version = isLegacy ? 1u : read_number<std::uint32_t>(record, 56);
-        if (version != 1)
+        const bool hasVersion2 = *kind == AssetKind::Material ||
+                                 (*kind == AssetKind::Model && size > detail::k_modelV2HeaderSize);
+        const bool hasVersion3 = !isLegacy && *kind == AssetKind::Material;
+        if (version != 1 && (version != 2 || !hasVersion2) && (version != 3 || !hasVersion3))
             return indexResult::failure(
                 {ErrorCategory::InvalidArgument, "AssetPack.format_version:" + std::string(assetId)});
         if (*kind == AssetKind::Shader)
@@ -417,8 +500,15 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
             const auto dependency = read_number<std::uint32_t>(record, 60);
             const auto number = read_number<std::uint32_t>(record, 64);
             const bool hasObjects = *kind == AssetKind::Scene || *kind == AssetKind::Prefab;
-            const auto maxForEntry = hasObjects ? count :
-                (*kind == AssetKind::Shader || *kind == AssetKind::Table ? 0u : 1u);
+            const bool cannotHaveDependencies = *kind == AssetKind::Shader || *kind == AssetKind::Table ||
+                                                *kind == AssetKind::Audio;
+            auto maxForEntry = hasObjects ? count : (cannotHaveDependencies ? 0u : 1u);
+            if (*kind == AssetKind::Model && version == 2)
+                maxForEntry = (std::min)(count, static_cast<std::uint32_t>(k_maxModelMaterialSlots));
+            if (*kind == AssetKind::Material && version == 3)
+            {
+                maxForEntry = (std::min)(count, 2u);
+            }
             if (dependency != nextDependency || number > maxForEntry || number > dependencyCount - nextDependency ||
                 read_number<std::uint32_t>(record, 68) != 0)
                 return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_range"});
@@ -456,8 +546,11 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
                     return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_index"});
                 const auto &id = m_index[target].id;
                 const auto kind = entry.id.kind();
+                if (kind == AssetKind::Model && entry.formatVersion == 2 && id.kind() != AssetKind::Material)
+                    return indexResult::failure(
+                        {ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + entry.id.text()});
                 if ((kind == AssetKind::Scene || kind == AssetKind::Prefab) && id.kind() != AssetKind::Model &&
-                    id.kind() != AssetKind::Material)
+                    id.kind() != AssetKind::Material && id.kind() != AssetKind::Audio)
                 {
                     const char *operation = kind == AssetKind::Scene ? "AssetPack.scene_dependency_type:" :
                                                                       "AssetPack.prefab_dependency_type:";
@@ -472,42 +565,10 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     return indexResult::success();
 }
 
-Result<const AssetPackEntry *> AssetPack::verify_dependency(const AssetPackEntry &a_entry,
-                                                            const std::optional<std::string> &a_reference,
-                                                            AssetKind a_kind) const
-{
-    using dependencyResult = Result<const AssetPackEntry *>;
-    if (!a_reference)
-    {
-        if (!a_entry.dependencies.empty())
-            return dependencyResult::failure(
-                {ErrorCategory::InvalidArgument, "AssetPack.unexpected_dependency:" + a_entry.id.text()});
-        return dependencyResult::success(nullptr);
-    }
-    const auto *reference = find(*a_reference);
-    if (!reference)
-        return dependencyResult::failure({ErrorCategory::InvalidArgument, "AssetPack.missing_dependency:" + *a_reference});
-    if (reference->id.kind() != a_kind)
-        return dependencyResult::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_type:" + *a_reference});
-    if (m_hasIndexedDependencies && (a_entry.dependencies.empty() || a_entry.dependencies.front() != reference->id))
-        return dependencyResult::failure(
-            {ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + a_entry.id.text()});
-    return dependencyResult::success(reference);
-}
-
 Result<void> AssetPack::load_metadata()
 {
     // 一括 Metadata を要求する互換経路では、V1 の本文だけにある依存も索引へ格納する
-    const auto rememberDependency = [this](AssetPackEntry &a_entry, const std::optional<std::string> &a_reference,
-                                            AssetKind a_kind) -> Result<void>
-    {
-        const auto dependency = verify_dependency(a_entry, a_reference, a_kind);
-        if (!dependency.has_value())
-            return Result<void>::failure(*dependency.try_error());
-        if (!m_hasIndexedDependencies && *dependency.try_value())
-            a_entry.dependencies.push_back((*dependency.try_value())->id);
-        return Result<void>::success();
-    };
+    const auto lookupDependency = [this](std::string_view a_id) { return find(a_id); };
 
     for (auto &entry : m_index)
     {
@@ -515,19 +576,32 @@ Result<void> AssetPack::load_metadata()
             return Result<void>::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
         // Scene 本文と依存の照合は、Scene の Schema が分かる Loader に委ねる
         if (entry.id.kind() == AssetKind::Scene || entry.id.kind() == AssetKind::Shader ||
-            entry.id.kind() == AssetKind::Prefab || entry.id.kind() == AssetKind::Table)
+            entry.id.kind() == AssetKind::Prefab || entry.id.kind() == AssetKind::Table ||
+            entry.id.kind() == AssetKind::Audio)
             continue;
         if (entry.id.kind() == AssetKind::Model)
         {
-            const auto read = read_range(entry.offset, detail::k_modelHeaderSize, m_stop);
+            const auto prefixSize = entry.formatVersion == 2 ? detail::k_modelV2HeaderSize : detail::k_modelHeaderSize;
+            auto read = read_range(entry.offset, prefixSize, m_stop);
             if (!read.has_value())
                 return Result<void>::failure(*read.try_error());
+            const auto headerSize = detail::model_header_size(read.try_value()->bytes(), entry.size);
+            if (!headerSize.has_value())
+                return Result<void>::failure(*headerSize.try_error());
+            if (*headerSize.try_value() > prefixSize)
+            {
+                read = read_range(entry.offset, *headerSize.try_value(), m_stop);
+                if (!read.has_value())
+                    return Result<void>::failure(*read.try_error());
+            }
             auto model = detail::decode_model_header(read.try_value()->bytes(), entry.size);
             if (!model.has_value())
                 return Result<void>::failure(*model.try_error());
             if (model.try_value()->assetId != entry.id.text())
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetPack.model_id"});
-            const auto dependency = rememberDependency(entry, model.try_value()->materialAssetId, AssetKind::Material);
+            const auto dependency = verify_model_dependencies(
+                entry, *model.try_value(), m_hasIndexedDependencies, lookupDependency,
+                m_hasIndexedDependencies ? nullptr : &entry.dependencies);
             if (!dependency.has_value())
                 return Result<void>::failure(*dependency.try_error());
             m_models.push_back(model.take_value());
@@ -538,7 +612,9 @@ Result<void> AssetPack::load_metadata()
         auto material = read_material_entry(entry, m_stop);
         if (!material.has_value())
             return Result<void>::failure(*material.try_error());
-        const auto dependency = rememberDependency(entry, material.try_value()->baseColorTexture, AssetKind::Texture);
+        const auto dependency = verify_material_dependencies(
+            entry, *material.try_value(), m_hasIndexedDependencies, lookupDependency,
+            m_hasIndexedDependencies ? nullptr : &entry.dependencies);
         if (!dependency.has_value())
             return Result<void>::failure(*dependency.try_error());
         m_materials.push_back(material.take_value());
@@ -688,8 +764,15 @@ Result<TextureData> AssetPack::read_texture(std::string_view a_assetId, std::sto
         auto read = read_range(range.offset, static_cast<std::size_t>(range.size), a_stop);
         if (!read.has_value())
             return R::failure(*read.try_error());
-        return std::move(*read.try_value()).decode(
+        auto texture = std::move(*read.try_value()).decode(
             [](ReadBuffer &&a_payload) { return decode_texture_dds(std::move(a_payload.data)); }, a_stop, a_cpuJobs);
+        if (auto *error = texture.try_error(); error && error->operation.starts_with("TextureDds."))
+        {
+            // 製品 Pack では元ファイル名がないため、DDS の診断に特定可能な Asset ID を残す
+            error->operation += ':';
+            error->operation += range.id.text();
+        }
+        return texture;
     }
     catch (const std::bad_alloc &)
     {
@@ -728,7 +811,8 @@ Result<ModelData> AssetPack::read_model(std::string_view a_assetId, std::stop_to
             return model;
         if (model.try_value()->asset.assetId != a_assetId)
             return R::failure({ErrorCategory::InvalidArgument, "AssetPack.model_id"});
-        const auto dependency = verify_dependency(range, model.try_value()->asset.materialAssetId, AssetKind::Material);
+        const auto dependency = verify_model_dependencies(
+            range, model.try_value()->asset, m_hasIndexedDependencies, [this](std::string_view a_id) { return find(a_id); });
         if (!dependency.has_value())
             return R::failure(*dependency.try_error());
         return model;
@@ -756,7 +840,9 @@ Result<MaterialAsset> AssetPack::read_material(std::string_view a_assetId, std::
         auto material = read_material_entry(range, a_stop);
         if (!material.has_value())
             return material;
-        const auto dependency = verify_dependency(range, material.try_value()->baseColorTexture, AssetKind::Texture);
+        const auto dependency = verify_material_dependencies(
+            range, *material.try_value(), m_hasIndexedDependencies,
+            [this](std::string_view a_id) { return find(a_id); });
         if (!dependency.has_value())
             return materialResult::failure(*dependency.try_error());
         return material;
@@ -775,8 +861,17 @@ Result<MaterialAsset> AssetPack::read_material_entry(const AssetPackEntry &a_ent
         return materialResult::failure(*read.try_error());
     const auto bytes = read.try_value()->bytes();
     auto material = parse_material_asset({reinterpret_cast<const char *>(bytes.data()), bytes.size()});
-    if (material.has_value() && material.try_value()->assetId != a_entry.id.text())
-        return materialResult::failure({ErrorCategory::InvalidArgument, "AssetPack.material_id"});
+    if (const auto *definition = material.try_value())
+    {
+        if (definition->assetId != a_entry.id.text())
+        {
+            return materialResult::failure({ErrorCategory::InvalidArgument, "AssetPack.material_id"});
+        }
+        if (a_entry.formatVersion != material_asset_format_version(*definition))
+        {
+            return materialResult::failure({ErrorCategory::InvalidArgument, "AssetPack.material_version"});
+        }
+    }
     return material;
 }
 
@@ -883,6 +978,72 @@ Result<PrefabResource> AssetPack::read_prefab(const AssetId &a_id, std::stop_tok
     catch (const std::bad_alloc &)
     {
         return prefabResult::failure({ErrorCategory::PlatformFailure, "AssetPack.prefab_allocation"});
+    }
+}
+
+Result<AudioClip> AssetPack::read_audio(const AssetId &a_id, std::stop_token a_stop) const
+{
+    if (a_id.kind() != AssetKind::Audio)
+    {
+        return Result<AudioClip>::failure({ErrorCategory::InvalidArgument, "AssetPack.audio_kind:" + a_id.text()});
+    }
+    try
+    {
+        const auto entry = lookup(a_id);
+        if (!entry.has_value())
+        {
+            return Result<AudioClip>::failure(*entry.try_error());
+        }
+        const auto &value = **entry.try_value();
+        const auto header = read_range(value.offset, k_audioHeaderSize, a_stop);
+        if (!header.has_value())
+        {
+            return Result<AudioClip>::failure(*header.try_error());
+        }
+        const auto bytes = header.try_value()->bytes();
+        const auto encoding = read_number<std::uint32_t>(bytes, 0);
+        const auto reserved = read_number<std::uint32_t>(bytes, 4);
+        const auto loopStart = read_number<std::uint64_t>(bytes, 8);
+        const auto loopEnd = read_number<std::uint64_t>(bytes, 16);
+        const auto base = value.offset + k_audioHeaderSize;
+        const auto size = value.size - k_audioHeaderSize;
+        if ((encoding != 1 && encoding != 2) || reserved != 0 || size < (encoding == 1 ? 44u : 27u) ||
+            (loopEnd != 0 && loopStart >= loopEnd))
+        {
+            return Result<AudioClip>::failure({ErrorCategory::InvalidArgument, "AssetPack.audio_header:" + a_id.text()});
+        }
+        return Result<AudioClip>::success({
+            encoding == 1 ? AudioEncoding::WavPcm : AudioEncoding::OggVorbis, size, loopStart, loopEnd,
+            [this, base, size](std::uint64_t a_offset, std::size_t a_count, std::stop_token a_token)
+                -> Result<std::vector<std::byte>>
+            {
+                if (a_token.stop_requested())
+                {
+                    return Result<std::vector<std::byte>>::failure({ErrorCategory::InvalidState, "AudioClip.cancelled"});
+                }
+                if (a_offset > size || a_count > size - a_offset)
+                {
+                    return Result<std::vector<std::byte>>::failure({ErrorCategory::InvalidArgument, "AudioClip.range"});
+                }
+                if (a_count == 0)
+                {
+                    return Result<std::vector<std::byte>>::success({});
+                }
+                try
+                {
+                    return read_range_vector(base + a_offset, a_count, a_token);
+                }
+                catch (const std::bad_alloc &)
+                {
+                    return Result<std::vector<std::byte>>::failure(
+                        {ErrorCategory::PlatformFailure, "AudioClip.allocation"});
+                }
+            },
+        });
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<AudioClip>::failure({ErrorCategory::PlatformFailure, "AudioClip.allocation"});
     }
 }
 

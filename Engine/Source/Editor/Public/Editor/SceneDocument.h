@@ -39,6 +39,8 @@ class SceneDocument final
     [[nodiscard]] const Scene &scene() const noexcept;
     /// @brief 保存先を借用する。新規 Document は nullptr
     [[nodiscard]] const Path *file() const noexcept;
+    /// @brief Document を Prefab の保存形式で扱うか返す
+    [[nodiscard]] bool is_prefab() const noexcept;
     /// @brief 選択中の永続 ID を返す。空は未選択
     [[nodiscard]] std::string_view selected_object_id() const noexcept;
     /// @brief 最後に File へ公開した保存内容と異なるか返す。電源断への耐久性とは分離する
@@ -57,18 +59,20 @@ class SceneDocument final
     enum class CommandKind
     {
         AddObject,
+        AddObjects,
         DeleteObject,
         EditObject,
         Transform,
         Scripts,
         Material,
+        AmbientLight,
     };
     struct Command final
     {
         CommandKind kind = CommandKind::Transform;
         SceneObjectDescriptor object;
         SceneObjectDescriptor objectAfter;
-        std::vector<std::pair<std::size_t, SceneObjectDescriptor>> removedObjects;
+        std::vector<std::pair<std::size_t, SceneObjectDescriptor>> structuralObjects;
         std::size_t objectIndex = 0;
         math::floatTransform before;
         math::floatTransform after;
@@ -76,6 +80,8 @@ class SceneDocument final
         std::vector<ScriptDescriptor> scriptsAfter;
         std::optional<SceneMaterialDescriptor> materialBefore;
         std::optional<SceneMaterialDescriptor> materialAfter;
+        std::optional<SceneAmbientLightDescriptor> ambientLightBefore;
+        std::optional<SceneAmbientLightDescriptor> ambientLightAfter;
         std::uint32_t formatBefore = 1;
         std::uint32_t formatAfter = 1;
         std::string selectedBefore;

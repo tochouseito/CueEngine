@@ -179,7 +179,10 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12
+    const auto expected = g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16 ? offsetof(CueScriptEngineApi, play_sound)
+                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_14
+                              ? offsetof(CueScriptEngineApi, read_table_row_v2)
+                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12
                               ? offsetof(CueScriptEngineApi, read_table_row)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_2
                               ? offsetof(CueScriptEngineApi, change_transform)
@@ -205,6 +208,14 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12)
     {
         g_checkedLegacyPrefix = a_api->get_active != nullptr;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_14)
+    {
+        g_checkedLegacyPrefix = a_api->read_table_row != nullptr;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16)
+    {
+        g_checkedLegacyPrefix = a_api->read_table_row_v2 && a_api->game_ui;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -299,7 +310,8 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
         const bool hasLifecycle = a_version >= CUE_SCRIPT_ABI_VERSION_11;
-        a_api->structSize = hasLifecycle                           ? sizeof(CueScriptModuleApi)
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_15 ? sizeof(CueScriptModuleApi)
+                            : hasLifecycle                         ? offsetof(CueScriptModuleApi, collision)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
                                                                    : offsetof(CueScriptModuleApi, set_extended_property);
         a_api->property_info = legacy_property_info;
@@ -313,6 +325,10 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         a_api->set_active = legacy_set_active;
         a_api->enable = hasLifecycle ? legacy_enable : nullptr;
         a_api->disable = hasLifecycle ? legacy_disable : nullptr;
+        if (a_version < CUE_SCRIPT_ABI_VERSION_15)
+        {
+            a_api->collision = nullptr;
+        }
         return status;
     }
     const auto status = g_module->get_api(a_version, *a_api);
@@ -363,14 +379,14 @@ struct Fixture final
 /// @brief Scene の保存値を実体化し、Script の開始直前まで準備する
 cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {},
                             cue::ResourceManager *a_assets = nullptr, cue::InputActionMap a_inputActions = {},
-                            cue::ScriptSceneServices a_scenes = {})
+                            cue::ScriptSceneServices a_scenes = {}, cue::ScriptAudioServices a_audio = {})
 {
     using namespace cue;
     auto module = RuntimeGameModule::from_static(entry);
     if (!module.has_value())
         return Result<Fixture>::failure(*module.try_error());
     auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets, std::move(a_scenes),
-                                       std::move(a_inputActions));
+                                       std::move(a_inputActions), std::move(a_audio));
     auto created = World::create();
     if (!system.has_value() || !created.has_value())
         return Result<Fixture>::failure({ErrorCategory::Fatal, "Fixture.prepare"});
@@ -789,6 +805,89 @@ int test_diagnostics()
     return 0;
 }
 
+class PlaySound final : public cue::Behaviour
+{
+  public:
+    /// @brief 実行中の Mixer に初期設定を渡す
+    void start() override
+    {
+        set_audio_volume(cue::ScriptAudioBus::Bgm, 0.25f);
+    }
+
+    /// @brief 同じ音源の連続再生が別の要求として届くことを確認する
+    void update() override
+    {
+        play_sound(clip, 0.5f);
+        play_sound(clip);
+    }
+
+    cue::AudioRef clip;
+};
+
+/// @brief Inspector の永続値、音声要求、処理失敗を Script ABI 経由で検証する
+int test_audio_api()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create({make_script_registration<PlaySound>(
+        "test.audio", "Play Sound", 1, {bind_script_property("clip", "Clip", &PlaySound::clip, AudioRef{})})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    const auto inspected = RuntimeGameModule::from_static(entry);
+    CUE_RUNTIME_SCRIPT_CHECK(inspected.has_value());
+    const auto &property = inspected.try_value()->get()->types()[0].properties[0];
+    CUE_RUNTIME_SCRIPT_CHECK(property.kind == ScriptPropertyKind::Asset && property.assetKind == ScriptAssetKind::Audio);
+
+    constexpr std::string_view k_clipId = "f96eb2ab-01ef-4bab-ae29-75c51924cc47";
+    auto script = assignment();
+    script.typeId = "test.audio";
+    ScriptPropertyValue clip;
+    clip.propertyId = "clip";
+    clip.kind = ScriptPropertyKind::Asset;
+    clip.text = k_clipId;
+    script.properties = {clip};
+
+    ScriptAudioServices audio;
+    std::vector<std::pair<ScriptAudioBus, float>> volumes;
+    std::vector<std::pair<std::string, float>> sounds;
+    audio.setVolume = [&](ScriptAudioBus a_bus, float a_volume)
+    {
+        volumes.emplace_back(a_bus, a_volume);
+        return Result<void>::success();
+    };
+    audio.playSound = [&](std::string_view a_id, float a_gain)
+    {
+        sounds.emplace_back(a_id, a_gain);
+        return Result<void>::success();
+    };
+    {
+        auto prepared = prepare({script}, {}, nullptr, {}, {}, audio);
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(volumes == std::vector<std::pair<ScriptAudioBus, float>>{{ScriptAudioBus::Bgm, 0.25f}});
+        CUE_RUNTIME_SCRIPT_CHECK(sounds.empty() && fixture.world->update(1ms).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(sounds == std::vector<std::pair<std::string, float>>{
+            {std::string(k_clipId), 0.5f}, {std::string(k_clipId), 1.0f}});
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->shutdown().has_value());
+    }
+
+    audio.playSound = [](std::string_view, float)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Audio.fixture_failure"});
+    };
+    auto prepared = prepare({script}, {}, nullptr, {}, {}, audio);
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value());
+    const auto failure = fixture.world->update(1ms);
+    CUE_RUNTIME_SCRIPT_CHECK(!failure.has_value() && failure.try_error()->operation == "Script:Audio.fixture_failure");
+    const auto stopped = fixture.world->shutdown();
+    CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() && stopped.try_error()->operation == failure.try_error()->operation);
+    return 0;
+}
+
 /// @brief 型 / Schema の不一致を全 Script の開始前に検出し、部分開始と更新例外を回収する
 int test_failures()
 {
@@ -960,6 +1059,7 @@ int test_invalid_module_tables()
         invalid_module_table<&CueScriptModuleApi::update, nullptr>,
         invalid_module_table<&CueScriptModuleApi::enable, nullptr>,
         invalid_module_table<&CueScriptModuleApi::disable, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::collision, nullptr>,
         invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
     int unloads = 0;
     int attempted = 0;
@@ -1015,12 +1115,15 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 13〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 16〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12, CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10,
+         {CUE_SCRIPT_ABI_VERSION_16, CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
+          CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12,
+          CUE_SCRIPT_ABI_VERSION_11,
+          CUE_SCRIPT_ABI_VERSION_10,
           CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6,
           CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4, CUE_SCRIPT_ABI_VERSION_3, CUE_SCRIPT_ABI_VERSION_2})
     {
@@ -1780,7 +1883,10 @@ int test_async_deactivation()
         g_asyncDeactivation.disableInStart = disableInStart;
         unsigned cancelled = 0;
         ScriptSceneServices scenes;
-        scenes.request = [](std::string_view a_id) { return Result<std::uint64_t>::success(a_id == "first" ? 1 : 2); };
+        scenes.request = [](SceneInstanceHandle, std::string_view a_id)
+        {
+            return Result<std::uint64_t>::success(a_id == "first" ? 1 : 2);
+        };
         scenes.status = [disableInStart](std::uint64_t a_ticket)
         {
             return Result<std::uint32_t>::success(disableInStart || a_ticket == 2
@@ -2010,6 +2116,138 @@ int test_object_references()
     CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
     return 0;
 }
+
+struct ObservedCollision final
+{
+    cue::CollisionPhase phase;
+    std::uint32_t receiver;
+    bool isTrigger;
+    bool isOtherAlive;
+    [[nodiscard]] bool operator==(const ObservedCollision &) const = default;
+};
+
+std::vector<ObservedCollision> g_collisions;
+bool g_shouldThrowCollision = false;
+
+class ObserveCollision final : public cue::Behaviour
+{
+  public:
+    /// @brief 通常の更新を行った Tick と接触 Callback の Tick を照合する
+    void update() override { m_tick = update_tick(); }
+    /// @brief 新しい接触が届いたことを記録する
+    void OnCollisionEnter(const cue::ScriptCollision &a_event) override
+    {
+        observe(cue::CollisionPhase::Enter, a_event);
+    }
+    /// @brief 継続する接触が届いたことを記録する
+    void OnCollisionStay(const cue::ScriptCollision &a_event) override
+    {
+        observe(cue::CollisionPhase::Stay, a_event);
+    }
+    /// @brief 接触終了と相手の寿命を記録する
+    void OnCollisionExit(const cue::ScriptCollision &a_event) override
+    {
+        observe(cue::CollisionPhase::Exit, a_event);
+    }
+
+  private:
+    /// @brief Callback の時刻と Entity 参照を実際の Game Module から検証する
+    void observe(cue::CollisionPhase a_phase, const cue::ScriptCollision &a_event)
+    {
+        using namespace std::chrono_literals;
+        if (g_shouldThrowCollision)
+        {
+            throw cue::Error{cue::ErrorCategory::Fatal, "Fixture.collision_failure"};
+        }
+        if (m_tick == 0 || update_tick() != m_tick || delta_time() != 2ms)
+        {
+            throw cue::Error{cue::ErrorCategory::Fatal, "Fixture.collision_context"};
+        }
+        g_collisions.push_back({a_phase, game_object().handle().index, a_event.isTrigger,
+                                static_cast<bool>(a_event.other)});
+    }
+    std::uint64_t m_tick = 0;
+};
+
+class CollisionDispatchFixture final : public cue::WorldSystem
+{
+  public:
+    /// @brief 物理 System と同じ位相で接触を送れるようにする
+    explicit CollisionDispatchFixture(cue::ScriptSystem &a_scripts) : m_scripts(a_scripts)
+    {
+    }
+    /// @brief 通常の Script 更新の後に接触通知を行う
+    cue::WorldSystemDesc describe() const override
+    {
+        cue::WorldSystemDesc desc;
+        desc.phase = cue::WorldSystemPhase::PostUpdate;
+        return desc;
+    }
+    /// @brief Test が与えた 1 件の接触を通常の通知入口へ送る
+    cue::Result<void> update(cue::World &a_world, const cue::WorldUpdateContext &) override
+    {
+        return m_scripts.dispatch_collision_events(a_world, std::span(&event, 1));
+    }
+
+    cue::CollisionEvent event{};
+
+  private:
+    cue::ScriptSystem &m_scripts;
+};
+
+/// @brief 接触通知が両者の有効な Script に届き、破棄済み参照と例外を安全に処理する
+int test_collision_dispatch()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create(
+        {make_script_registration<ObserveCollision>({"test.collision", "Collision", 1, {}})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.collision";
+    auto disabled = script;
+    disabled.instanceId = k_secondScriptId;
+    disabled.isEnabled = false;
+    auto prepared = prepare({script, disabled});
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    auto created = world.create_entity(fixture.instance, "59b9559f-4b65-458d-9cde-00a57296e077", "Other");
+    CUE_RUNTIME_SCRIPT_CHECK(created.has_value());
+    const auto other = *created.try_value();
+    auto component = world.add_component<ScriptComponent>(other);
+    CUE_RUNTIME_SCRIPT_CHECK(component.has_value() && (*component.try_value())->set_scripts({script}).has_value());
+    auto dispatch = std::make_unique<CollisionDispatchFixture>(*fixture.scripts);
+    auto *events = dispatch.get();
+    events->event = {fixture.entity, other, CollisionPhase::Enter, true};
+    CUE_RUNTIME_SCRIPT_CHECK(world.add_system(std::move(dispatch)).has_value() && world.initialize().has_value());
+
+    g_collisions.clear();
+    g_shouldThrowCollision = false;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_collisions == std::vector<ObservedCollision>{
+        {CollisionPhase::Enter, fixture.entity.index, true, true}, {CollisionPhase::Enter, other.index, true, true}});
+    g_collisions.clear();
+    events->event.phase = CollisionPhase::Stay;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_collisions == std::vector<ObservedCollision>{
+        {CollisionPhase::Stay, fixture.entity.index, true, true}, {CollisionPhase::Stay, other.index, true, true}});
+
+    g_collisions.clear();
+    events->event.phase = CollisionPhase::Exit;
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_entity(other).has_value() && world.update(2ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_collisions == std::vector<ObservedCollision>{
+        {CollisionPhase::Exit, fixture.entity.index, true, false}});
+
+    g_shouldThrowCollision = true;
+    const auto failed = world.update(2ms);
+    CUE_RUNTIME_SCRIPT_CHECK(!failed.has_value() && failed.try_error()->operation == "Script:Fixture.collision_failure");
+    const auto stopped = world.shutdown();
+    CUE_RUNTIME_SCRIPT_CHECK(!stopped.has_value() && stopped.try_error()->operation == failed.try_error()->operation);
+    return 0;
+}
 } // namespace
 
 /// @brief GPU / Editor を起動せず SDK・C ABI・World・Scene の接続契約を検証する
@@ -2020,10 +2258,10 @@ int main()
         return assets;
 #endif
     for (auto test :
-         {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_failures,
+         {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_audio_api, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
           test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,
-          test_transform_commands, test_async_deactivation, test_object_references})
+          test_transform_commands, test_async_deactivation, test_object_references, test_collision_dispatch})
     {
         const int result = test();
         if (result)

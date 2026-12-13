@@ -49,17 +49,20 @@ try
         $taskContent = Join-Path $taskProject $taskLayout.contentRoot
         $taskSource = Join-Path $taskProject $taskLayout.sourceRoot
 
-        # 実際の CSV を Editor と製品の両方で使い、Script の型付き参照と日本語の保持を検証する
+        # 実際の CSV を Editor と製品の両方で使い、Script の型付き参照と日英の保持を検証する
         $taskData = [IO.Directory]::CreateDirectory((Join-Path $taskContent 'Data')).FullName
         [IO.File]::WriteAllText((Join-Path $taskData 'Items.csv'),
             "id,name_key,attack,price`niron_sword,item.iron_sword.name,12,300`n")
-        [IO.File]::WriteAllText((Join-Path $taskData 'ItemNames.csv'), "key,ja`nitem.iron_sword.name,鉄の剣`n")
+        [IO.File]::WriteAllText((Join-Path $taskData 'ItemNames.csv'),
+            "key,ja,en`nitem.iron_sword.name,鉄の剣,Iron Sword`nenemy.slime.name,スライム,Slime`n")
+        [IO.File]::WriteAllText((Join-Path $taskData 'Enemies.csv'),
+            "id,name_key,hp,attack,attack_interval_ms`nslime,enemy.slime.name,32,3,750`n")
         [IO.File]::WriteAllText((Join-Path $taskSource 'RotateCube.cpp'), @'
 #include <Script/ModuleEntry.h>
 
 namespace
 {
-/// @brief Inspector で指定した二つの表を Script から参照するテスト用 Behaviour
+/// @brief Inspector で指定した表を Script から参照するテスト用 Behaviour
 class RotateCubeBehaviour final : public cue::Behaviour
 {
   public:
@@ -70,8 +73,13 @@ class RotateCubeBehaviour final : public cue::Behaviour
     void start() override
     {
         const auto sword = open_table(m_items).get("iron_sword");
-        const auto name = open_table(m_names).get(sword.nameKey);
-        if (name.ja != "鉄の剣" || sword.price != 300)
+        const auto names = open_table(m_names);
+        const auto name = names.get(sword.nameKey);
+        const auto enemy = open_table(m_enemies).get("slime");
+        const auto enemyName = names.get(enemy.nameKey);
+        if (name.ja != "鉄の剣" || name.en != "Iron Sword" || sword.price != 300 ||
+            enemy.hp != sword.attack + 20 || enemy.attack != 3 || enemy.attackIntervalMs != 750 ||
+            enemyName.ja != "スライム" || enemyName.en != "Slime")
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "RotateCube.test_table_values"};
         }
@@ -100,6 +108,7 @@ class RotateCubeBehaviour final : public cue::Behaviour
   private:
     cue::TableRef<cue::ItemRow> m_items;
     cue::TableRef<cue::ItemNameRow> m_names;
+    cue::TableRef<cue::EnemyRow> m_enemies;
     float m_speedDegrees = 90.0f;
     bool m_isRotating = true;
 };
@@ -109,6 +118,7 @@ CUE_BEGIN_SCRIPT_PROPERTIES(RotateCubeBehaviour, "sample.RotateCube", "Rotate Cu
     CUE_PROPERTY("isRotating", m_isRotating, true);
     CUE_PROPERTY("items", m_items, {});
     CUE_PROPERTY("names", m_names, {});
+    CUE_PROPERTY("enemies", m_enemies, {});
 CUE_END_SCRIPT_PROPERTIES()
 } // namespace
 
@@ -139,7 +149,7 @@ CUE_DEFINE_SCRIPT(RotateCubeBehaviour, RotateCubeBehaviour::registration())
         throw 'The existing project descriptor was rewritten'
     }
     Write-Output "$Mode Release App rendered and rotated the edited Cube"
-    if ($taskTestTables) { Write-Output 'Release App table passed: 15 with Japanese name' }
+    if ($taskTestTables) { Write-Output 'Release App tables passed: item attack 15, enemy HP 35, Japanese and English names' }
 }
 catch
 {

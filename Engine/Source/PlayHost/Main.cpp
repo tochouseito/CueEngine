@@ -28,6 +28,7 @@
 #include <ScriptPlay/PlayServer.h>
 #include <ScriptRuntime/Windows/WindowsGameModule.h>
 #include <WindowsHost/SceneAssets.h>
+#include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
 
 namespace
@@ -331,7 +332,8 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                                                         : a_severity == 2 ? cue::LogLevel::Error
                                                                           : cue::LogLevel::Fatal;
                                      cue::report_log("GameScript", std::string(a_message).c_str(), level);
-                                 }, resources.get(), {.jobs = parseJobs.get()}, std::move(inputActions));
+                                 }, resources.get(), {.jobs = parseJobs.get()}, std::move(inputActions),
+                                 cue::create_windows_session_audio(resources.get()));
     if (!createdSession.has_value())
         return fail(a_server, *createdSession.try_error());
     auto session = createdSession.take_value();

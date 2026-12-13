@@ -31,12 +31,93 @@ struct SceneCameraDescriptor final
 struct SceneMeshDescriptor final
 {
     std::string assetId{k_cubeMeshId};
+    std::optional<std::uint32_t> modelMeshIndex;
 };
 
 /// @brief 保存用 Material の永続参照。描画テーブルの一時番号は含めない
 struct SceneMaterialDescriptor final
 {
     std::string assetId;
+};
+
+/// @brief Model の Slot ID をキーに、Object 固有の Material 参照を保持する
+struct SceneMaterialSlotOverride final
+{
+    std::string slotId;
+    std::string materialAssetId;
+};
+
+enum class SceneColliderShape : std::uint8_t
+{
+    Box,
+    Sphere,
+    Capsule,
+};
+
+/// @brief Scene 単位の衝突形状。オフセットと寸法は Object のローカル座標で保存する
+struct SceneColliderDescriptor final
+{
+    SceneColliderShape shape = SceneColliderShape::Box;
+    math::float3 halfExtents{0.5f, 0.5f, 0.5f};
+    math::float3 offset{};
+    float radius = 0.5f;
+    // Capsule の両端の球を除いた円柱の半分の高さ
+    float halfHeight = 0.5f;
+    bool isTrigger = false;
+
+    /// @brief Inspector が変更前と等しい値の履歴を作らないために保存項目を比較する
+    [[nodiscard]] bool operator==(const SceneColliderDescriptor &) const noexcept = default;
+};
+
+enum class SceneRigidBodyMotion : std::uint8_t
+{
+    Static,
+    Kinematic,
+    Dynamic,
+};
+
+/// @brief Collider に付随する剛体の保存設定。物理 Backend の実体や速度を保持しない
+struct SceneRigidBodyDescriptor final
+{
+    SceneRigidBodyMotion motion = SceneRigidBodyMotion::Dynamic;
+    float mass = 1.0f;
+    bool useGravity = true;
+
+    /// @brief Inspector が変更前と等しい値の履歴を作らないために保存項目を比較する
+    [[nodiscard]] bool operator==(const SceneRigidBodyDescriptor &) const noexcept = default;
+};
+
+/// @brief Scene 全体に適用する環境光の保存値。色は線形 RGB として扱う
+struct SceneAmbientLightDescriptor final
+{
+    math::float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 0.2f;
+
+    /// @brief Editor が同じ設定を履歴に積まないよう保存値を比較する
+    [[nodiscard]] bool operator==(const SceneAmbientLightDescriptor &) const noexcept = default;
+};
+
+/// @brief 点光源の保存値。位置は同じ Object の Transform を使用し、範囲は World 単位とする
+struct ScenePointLightDescriptor final
+{
+    math::float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 1.0f;
+    float range = 4.0f;
+
+    /// @brief Editor が同じ設定を履歴に積まないよう保存値を比較する
+    [[nodiscard]] bool operator==(const ScenePointLightDescriptor &) const noexcept = default;
+};
+
+/// @brief 起動時の BGM を指定する保存値。空 ID は音源未割り当てを表す
+struct SceneAudioSourceDescriptor final
+{
+    std::string clipAssetId;
+    float volume = 1.0f;
+    bool playOnStart = true;
+    bool isLooping = true;
+
+    /// @brief Editor が同じ設定を履歴に積まないよう保存値を比較する
+    [[nodiscard]] bool operator==(const SceneAudioSourceDescriptor &) const noexcept = default;
 };
 
 /// @brief Scene 内で永続 ID を持つ保存用 Object。Runtime Handle や GPU 所有値を含めない
@@ -52,15 +133,25 @@ struct SceneObjectDescriptor final
     std::vector<ScriptDescriptor> scripts;
     std::optional<SceneMaterialDescriptor> material;
     std::optional<std::string> parentObjectId;
+    std::optional<SceneColliderDescriptor> collider;
+    std::optional<SceneRigidBodyDescriptor> rigidBody;
+    // 配置元 Prefab の永続 ID。配置した Object の名前や Transform は Scene が所有する
+    std::optional<std::string> prefabSourceId;
+    std::optional<ScenePointLightDescriptor> pointLight;
+    std::optional<SceneAudioSourceDescriptor> audioSource;
+    std::vector<SceneMaterialSlotOverride> materialSlotOverrides;
 };
 
 /// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4、追加 Property 型は v5 以上で保存する
+/// 物理設定は v6、Prefab の配置元は v7、ライトは v8、音源は v9、Material Slot は v10 以上で保存する
+/// Model 内の Mesh 指定は v11 以上で保存する
 struct SceneDescriptor final
 {
     std::uint32_t formatVersion = 1;
     std::string sceneId;
     std::string name;
     std::vector<SceneObjectDescriptor> objects;
+    std::optional<SceneAmbientLightDescriptor> ambientLight;
 };
 
 /// @brief 検証済みで不変の Scene 定義を所有する。World / Editor / File Handle は保持しない
@@ -69,11 +160,10 @@ class Scene final
 {
   public:
     static constexpr std::size_t k_maxFileBytes = 4 * 1024 * 1024;
-    static constexpr std::size_t k_maxObjects = 4096;
 
     /// @brief 不足する Transform を補い、全 ID・名前・Component を検証する。失敗では部分 Scene を公開しない
     [[nodiscard]] static Result<Scene> create(SceneDescriptor a_descriptor);
-    /// @brief UTF-8 の .cuescene v1〜v5 を解釈し、入力から独立した所有値を返す
+    /// @brief UTF-8 の .cuescene v1〜v9 を解釈し、入力から独立した所有値を返す
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);
     /// @brief .cuescene を抽象 FileSystem から上限付きで読む。CWD を変えず、FileSystem は呼出中だけ借用する
     [[nodiscard]] static Result<Scene> load(IFileSystem &a_files, const Path &a_file);
@@ -92,6 +182,9 @@ class Scene final
     [[nodiscard]] std::span<const std::optional<std::size_t>> parents() const noexcept;
 
   private:
+    friend class Prefab;
+    /// @brief Scene と Prefab の Object 本文を同じ永続化規則で書く
+    [[nodiscard]] Result<std::string> serialize_objects(bool a_isPrefab) const;
     /// @brief 検証後の所有データだけを受け取る
     Scene(SceneDescriptor a_descriptor, std::vector<std::optional<std::size_t>> a_parents);
     SceneDescriptor m_descriptor;
