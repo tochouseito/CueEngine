@@ -98,6 +98,8 @@ try
     # SDK で再ビルドする Editor と Runtime の依存 File を vcpkg の所有リストから選ぶ
     # Assimp は配布 Editor に静的リンクし、Game SDK に Library や Header を持ち込まない
     $dependencies = Join-Path $engineRoot 'ThirdParty/vcpkg_installed'
+    # vcpkg が出力するライセンスと SPDX の補足情報を Port の配布物に含める
+    $portMetadata = '(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json|vcpkg-spdx-resources\.json)'
     foreach ($portName in @('imgui', 'imguizmo', 'joltphysics', 'libogg', 'libvorbis', 'meshoptimizer'))
     {
         $fileLists = @(Get-ChildItem -LiteralPath (Join-Path $dependencies 'vcpkg/info') `
@@ -113,7 +115,7 @@ try
             # 階層付き Header と CMake Target、両構成の静的 Library を同じ配置で配布する
             $allowedPath = '^x64-windows/(include/Jolt/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.(h|inl|cmake|natvis|gliffy)|' +
                 '(debug/)?lib/Jolt\.lib|share/Jolt/JoltConfig(-[a-z]+)?\.cmake|' +
-                'share/joltphysics/(copyright|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+                'share/joltphysics/' + $portMetadata + ')$'
         }
         if ($portName -cin @('libogg', 'libvorbis'))
         {
@@ -123,7 +125,7 @@ try
             $allowedPath = '^x64-windows/(include/' + $headerDirectory + '/[a-zA-Z0-9_]+\.h|' +
                 '(debug/)?(lib/' + $audioName + '\.lib|bin/' + $audioName + '\.dll)|' +
                 'share/' + $config + '(Config(Version)?|Targets(-[a-z]+)?)\.cmake|' +
-                'share/' + $portName + '/(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+                'share/' + $portName + '/' + $portMetadata + ')$'
             $files = @($files | Where-Object { $_ -cnotmatch '\.(pdb|pc)$' })
         }
         foreach ($name in $files)
