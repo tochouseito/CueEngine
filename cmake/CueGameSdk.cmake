@@ -61,6 +61,11 @@ function(cue_add_standalone_game_project a_file)
 
     if(CUE_GAME_BUILD_APP)
         # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の Asset Cooker を Cook に使う
+        # ゲーム自身の Toolchain や検索 Path を借りず、選択した SDK が持つ依存を優先する
+        set(taskGamePackagePrefixes "${CMAKE_PREFIX_PATH}")
+        if(CUE_GAME_PLATFORM STREQUAL "Windows" AND CUE_GAME_ARCHITECTURE STREQUAL "x64")
+            list(PREPEND CMAKE_PREFIX_PATH "${taskSdkRoot}/ThirdParty/vcpkg_installed/x64-windows")
+        endif()
         foreach(taskModule IN ITEMS Memory Assets Audio ECS Platform Project Jobs Scene RenderData Profiler Logging
                 Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime Physics SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
@@ -70,6 +75,7 @@ function(cue_add_standalone_game_project a_file)
             add_subdirectory("${taskSdkRoot}/Engine/Source/Assets/Tools"
                 "${PROJECT_BINARY_DIR}/Assets/Tools" EXCLUDE_FROM_ALL)
         endif()
+        set(CMAKE_PREFIX_PATH "${taskGamePackagePrefixes}")
     endif()
 
     # ゲーム自身の CMake では Source / Binary Root をゲームの値として公開する
