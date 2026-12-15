@@ -108,6 +108,16 @@ struct ScenePointLightDescriptor final
     [[nodiscard]] bool operator==(const ScenePointLightDescriptor &) const noexcept = default;
 };
 
+/// @brief 平行光源の保存値。光は Object の回転が指す Local -Z 方向へ進む
+struct SceneDirectionalLightDescriptor final
+{
+    math::float3 color{1.0f, 1.0f, 1.0f};
+    float intensity = 1.0f;
+
+    /// @brief Editor が同じ設定を履歴に積まないよう保存値を比較する
+    [[nodiscard]] bool operator==(const SceneDirectionalLightDescriptor &) const noexcept = default;
+};
+
 /// @brief 起動時の BGM を指定する保存値。空 ID は音源未割り当てを表す
 struct SceneAudioSourceDescriptor final
 {
@@ -140,11 +150,12 @@ struct SceneObjectDescriptor final
     std::optional<ScenePointLightDescriptor> pointLight;
     std::optional<SceneAudioSourceDescriptor> audioSource;
     std::vector<SceneMaterialSlotOverride> materialSlotOverrides;
+    std::optional<SceneDirectionalLightDescriptor> directionalLight;
 };
 
 /// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4、追加 Property 型は v5 以上で保存する
 /// 物理設定は v6、Prefab の配置元は v7、ライトは v8、音源は v9、Material Slot は v10 以上で保存する
-/// Model 内の Mesh 指定は v11 以上で保存する
+/// Model 内の Mesh 指定は v11、平行光源は v12 以上で保存する
 struct SceneDescriptor final
 {
     std::uint32_t formatVersion = 1;

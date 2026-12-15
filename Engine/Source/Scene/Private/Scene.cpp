@@ -31,21 +31,25 @@ constexpr std::uint32_t k_lightingSceneVersion = 8;
 constexpr std::uint32_t k_audioSceneVersion = 9;
 constexpr std::uint32_t k_materialSlotSceneVersion = 10;
 constexpr std::uint32_t k_modelMeshSceneVersion = 11;
+constexpr std::uint32_t k_directionalLightSceneVersion = 12;
 constexpr std::string_view k_pointLightPrefabVersion = "4";
 constexpr std::string_view k_audioPrefabVersion = "5";
 constexpr std::string_view k_materialSlotPrefabVersion = "6";
 constexpr std::string_view k_modelMeshPrefabVersion = "7";
+constexpr std::string_view k_directionalLightPrefabVersion = "8";
 constexpr std::string_view k_materialSlotKey = "material.slot.";
 constexpr std::array<std::string_view, 3> k_sceneKeys{"formatVersion", "sceneId", "name"};
 constexpr std::array<std::string_view, 3> k_prefabKeys{"prefabVersion", "prefabId", "name"};
 constexpr std::array<std::string_view, 2> k_ambientLightKeys{"ambientLight.color", "ambientLight.intensity"};
 constexpr std::size_t k_modelMeshIndexField = 24;
-constexpr std::array<std::string_view, k_modelMeshIndexField + 1> k_objectKeys{
+constexpr std::size_t k_directionalLightField = k_modelMeshIndexField + 1;
+constexpr std::array<std::string_view, k_directionalLightField + 2> k_objectKeys{
     "name", "active", "camera.projection", "camera.fovYRadians", "camera.near", "camera.far",
     "mesh.assetId", "material.assetId", "collider.shape", "collider.halfExtents", "collider.offset",
     "collider.radius", "collider.halfHeight", "collider.isTrigger", "rigidBody.motion", "rigidBody.mass",
     "rigidBody.useGravity", "pointLight.color", "pointLight.intensity", "pointLight.range",
-    "audio.clipAssetId", "audio.volume", "audio.playOnStart", "audio.loop", "mesh.modelMeshIndex"};
+    "audio.clipAssetId", "audio.volume", "audio.playOnStart", "audio.loop", "mesh.modelMeshIndex",
+    "directionalLight.color", "directionalLight.intensity"};
 constexpr std::array<std::string_view, 3> k_colliderShapes{"box", "sphere", "capsule"};
 constexpr std::array<std::string_view, 3> k_rigidBodyMotions{"static", "kinematic", "dynamic"};
 constexpr auto k_transformKeys = []
@@ -341,6 +345,25 @@ Result<void> read_point_light(SceneObjectDescriptor &a_object, std::span<const s
     return Result<void>::success();
 }
 
+/// @brief 平行光源の色と強度を読み、片方だけの保存値は拒否する
+Result<void> read_directional_light(SceneObjectDescriptor &a_object, std::span<const std::string_view, 2> a_values)
+{
+    if (std::ranges::all_of(a_values, &std::string_view::empty))
+    {
+        return Result<void>::success();
+    }
+    const auto color = parse_numbers<3>(a_values[0]);
+    const auto intensity = parse_numbers<1>(a_values[1]);
+    if (!color.has_value() || !intensity.has_value())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.directional_light_fields"});
+    }
+    const auto &rgb = *color.try_value();
+    a_object.directionalLight = SceneDirectionalLightDescriptor{
+        {rgb[0], rgb[1], rgb[2]}, intensity.try_value()->front()};
+    return Result<void>::success();
+}
+
 /// @brief 音源参照の設定を読む。未割り当てでも音量と再生条件を保存する
 Result<void> read_audio_source(SceneObjectDescriptor &a_object, std::span<const std::string_view, 4> a_values)
 {
@@ -446,6 +469,11 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
     if (!pointLight.has_value())
     {
         return pointLight;
+    }
+    auto directionalLight = read_directional_light(object, values.subspan<k_directionalLightField, 2>());
+    if (!directionalLight.has_value())
+    {
+        return directionalLight;
     }
     auto audio = read_audio_source(object, values.subspan<20, 4>());
     if (!audio.has_value())
@@ -654,7 +682,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 {
     try
     {
-        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_modelMeshSceneVersion) ||
+        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_directionalLightSceneVersion) ||
             !is_valid_uuid_text(a_descriptor.sceneId) || !valid_name(a_descriptor.name))
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
         if (const auto &ambientLight = a_descriptor.ambientLight)
@@ -751,6 +779,14 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
                     return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.point_light"});
                 }
                 a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_lightingSceneVersion);
+            }
+            if (const auto &light = object.directionalLight)
+            {
+                if (!valid_light(light->color, light->intensity))
+                {
+                    return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.directional_light"});
+                }
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_directionalLightSceneVersion);
             }
             if (const auto &audio = object.audioSource)
             {
@@ -915,7 +951,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             {
                 if (a_isPrefab && header[0] != "2" && header[0] != "3" && header[0] != k_pointLightPrefabVersion &&
                     header[0] != k_audioPrefabVersion && header[0] != k_materialSlotPrefabVersion &&
-                    header[0] != k_modelMeshPrefabVersion)
+                    header[0] != k_modelMeshPrefabVersion && header[0] != k_directionalLightPrefabVersion)
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
                 }
@@ -965,6 +1001,8 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
         {
             return a_object.pointLight.has_value();
         });
+        const bool hasDirectionalLights = std::ranges::any_of(descriptor.objects,
+            [](const SceneObjectDescriptor &a_object) { return a_object.directionalLight.has_value(); });
         const bool hasAudioSources = std::ranges::any_of(descriptor.objects, [](const SceneObjectDescriptor &a_object)
         {
             return a_object.audioSource.has_value();
@@ -973,21 +1011,24 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             [](const SceneObjectDescriptor &a_object) { return a_object.mesh && a_object.mesh->modelMeshIndex; });
         if (a_isPrefab)
         {
-            const bool supportsModelMeshIndices = header[0] == k_modelMeshPrefabVersion;
+            const bool supportsDirectionalLights = header[0] == k_directionalLightPrefabVersion;
+            const bool supportsModelMeshIndices = supportsDirectionalLights || header[0] == k_modelMeshPrefabVersion;
             const bool supportsMaterialSlots = supportsModelMeshIndices || header[0] == k_materialSlotPrefabVersion;
             const bool supportsAudio = supportsMaterialSlots || header[0] == k_audioPrefabVersion;
             const bool supportsPointLights = supportsAudio || header[0] == k_pointLightPrefabVersion;
             if ((!supportsPointLights && header[0] != "1" && header[0] != "2" && header[0] != "3") ||
                 descriptor.objects.empty() || (header[0] != "3" && !supportsPointLights && hasPhysics) ||
                 (hasPointLights && !supportsPointLights) || (hasAudioSources && !supportsAudio) ||
-                (hasMaterialSlots && !supportsMaterialSlots) || (hasModelMeshIndices && !supportsModelMeshIndices))
+                (hasMaterialSlots && !supportsMaterialSlots) || (hasModelMeshIndices && !supportsModelMeshIndices) ||
+                (hasDirectionalLights && !supportsDirectionalLights))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
             }
             descriptor.formatVersion = header[0] == "3" ? 6u : header[0] == "2" ? 5u : hasMaterials ? 3u : 1u;
             if (supportsPointLights)
             {
-                descriptor.formatVersion = supportsModelMeshIndices ? k_modelMeshSceneVersion
+                descriptor.formatVersion = supportsDirectionalLights ? k_directionalLightSceneVersion
+                    : supportsModelMeshIndices ? k_modelMeshSceneVersion
                     : supportsMaterialSlots ? k_materialSlotSceneVersion
                     : supportsAudio ? k_audioSceneVersion : k_lightingSceneVersion;
             }
@@ -1007,7 +1048,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             const auto *last = header[0].data() + header[0].size();
             const auto parsed = std::from_chars(header[0].data(), last, version);
             if (parsed.ec != std::errc{} || parsed.ptr != last || header[0].front() == '0' ||
-                version < 1 || version > k_modelMeshSceneVersion)
+                version < 1 || version > k_directionalLightSceneVersion)
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1017,7 +1058,8 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 (version < k_lightingSceneVersion && (hasPointLights || descriptor.ambientLight)) ||
                 (version < k_audioSceneVersion && hasAudioSources) ||
                 (version < k_materialSlotSceneVersion && hasMaterialSlots) ||
-                (version < k_modelMeshSceneVersion && hasModelMeshIndices))
+                (version < k_modelMeshSceneVersion && hasModelMeshIndices) ||
+                (version < k_directionalLightSceneVersion && hasDirectionalLights))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1307,8 +1349,11 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             {
                 return a_object.pointLight.has_value();
             });
+            const bool hasDirectionalLights = std::ranges::any_of(m_descriptor.objects,
+                [](const SceneObjectDescriptor &a_object) { return a_object.directionalLight.has_value(); });
             text = "prefabVersion=";
-            text += hasModelMeshIndices ? k_modelMeshPrefabVersion : hasMaterialSlots ? k_materialSlotPrefabVersion
+            text += hasDirectionalLights ? k_directionalLightPrefabVersion
+                : hasModelMeshIndices ? k_modelMeshPrefabVersion : hasMaterialSlots ? k_materialSlotPrefabVersion
                 : hasAudioSources ? k_audioPrefabVersion : hasPointLights ? k_pointLightPrefabVersion
                                                                          : std::string_view{"3"};
             text += "\nprefabId=";
@@ -1404,6 +1449,11 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 append_values(text, "pointLight.color", light->color.x, light->color.y, light->color.z);
                 append_values(text, "pointLight.intensity", light->intensity);
                 append_values(text, "pointLight.range", light->range);
+            }
+            if (const auto &light = object.directionalLight)
+            {
+                append_values(text, "directionalLight.color", light->color.x, light->color.y, light->color.z);
+                append_values(text, "directionalLight.intensity", light->intensity);
             }
             if (const auto &audio = object.audioSource)
             {

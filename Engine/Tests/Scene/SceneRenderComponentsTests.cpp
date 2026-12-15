@@ -199,6 +199,67 @@ bool verify_lighting_schema()
     return true;
 }
 
+/// @brief 同一 Object の点光源と平行光源を独立して保存し、旧版で読めない項目は拒否する
+bool verify_directional_light_schema()
+{
+    auto legacy = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(legacy.has_value());
+    auto descriptor = legacy.try_value()->descriptor();
+    const cue::SceneAmbientLightDescriptor ambient{{0.125f, 0.25f, 0.5f}, 0.25f};
+    const cue::ScenePointLightDescriptor point{{0.75f, 0.25f, 0.125f}, 1.25f, 4.0f};
+    const cue::SceneDirectionalLightDescriptor first{{0.25f, 0.5f, 1.0f}, 0.75f};
+    const cue::SceneDirectionalLightDescriptor second{{1.0f, 0.25f, 0.125f}, 0.5f};
+    descriptor.ambientLight = ambient;
+    descriptor.objects[0].pointLight = point;
+    descriptor.objects[0].directionalLight = first;
+    cue::SceneObjectDescriptor fill;
+    fill.objectId = "46ca2ead-3eac-4676-902f-0f7abad92826";
+    fill.name = "Fill Light";
+    fill.directionalLight = second;
+    descriptor.objects.push_back(std::move(fill));
+
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value() && scene.try_value()->descriptor().formatVersion == 12);
+    auto packed = scene.try_value()->serialize();
+    CHECK(packed.has_value() && packed.try_value()->starts_with("formatVersion=12\n"));
+    auto id = cue::AssetId::parse(descriptor.sceneId, cue::AssetKind::Scene);
+    CHECK(id.has_value());
+    const auto bytes = std::as_bytes(std::span(packed.try_value()->data(), packed.try_value()->size()));
+    auto restored = cue::Scene::parse_packed(bytes, *id.try_value(), {});
+    CHECK(restored.has_value() && restored.try_value()->descriptor().ambientLight == ambient);
+    const auto &objects = restored.try_value()->descriptor().objects;
+    CHECK(objects[0].pointLight == point && objects[0].directionalLight == first);
+    CHECK(!objects[1].pointLight && objects[1].directionalLight == second);
+
+    for (const auto &[from, to] :
+         {std::pair{"formatVersion=12", "formatVersion=11"},
+          std::pair{"directionalLight.intensity=0.75", ""},
+          std::pair{"directionalLight.intensity=0.75", "directionalLight.intensity=-1"},
+          std::pair{"directionalLight.color=0.25,0.5,1", "directionalLight.color=0.25,0.5,2"},
+          std::pair{"directionalLight.intensity=0.75", "directionalLight.intensity=0.75\ndirectionalLight.intensity=1"}})
+    {
+        auto invalid = *packed.try_value();
+        const auto position = invalid.find(from);
+        CHECK(position != std::string::npos);
+        invalid.replace(position, std::char_traits<char>::length(from), to);
+        CHECK(!cue::Scene::parse(invalid).has_value());
+    }
+
+    descriptor.ambientLight.reset();
+    auto prefab = cue::Prefab::create(std::move(descriptor));
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=8\n"));
+    auto restoredPrefab = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(restoredPrefab.has_value());
+    const auto &prefabObjects = restoredPrefab.try_value()->objects().descriptor().objects;
+    CHECK(prefabObjects[0].pointLight == point && prefabObjects[0].directionalLight == first);
+    CHECK(prefabObjects[1].directionalLight == second);
+    (*prefabText.try_value())[std::string_view("prefabVersion=").size()] = '7';
+    CHECK(!cue::Prefab::parse(*prefabText.try_value()).has_value());
+    return true;
+}
+
 /// @brief Scene と Prefab が音源の有無・保存設定を区別し、Pack 上も正しい型の依存先を要求する
 bool verify_audio_source_schema()
 {
@@ -263,5 +324,6 @@ bool verify_audio_source_schema()
 /// @brief Scene の描画 Component と World への実体化を Renderer なしで確認する
 int main()
 {
-    return verify_components() && verify_lighting_schema() && verify_audio_source_schema() ? 0 : 1;
+    return verify_components() && verify_lighting_schema() && verify_directional_light_schema() &&
+        verify_audio_source_schema() ? 0 : 1;
 }

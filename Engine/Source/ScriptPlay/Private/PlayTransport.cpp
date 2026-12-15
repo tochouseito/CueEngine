@@ -31,7 +31,7 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 11;
+constexpr std::uint32_t k_version = 12;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -686,7 +686,8 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
         {
             return is_valid_light_color(a_light.color, a_light.intensity) && math::is_finite(a_light.position) &&
                    std::isfinite(a_light.range) && a_light.range > 0.0f;
-        }))
+        }) || a_snapshot.render.directionalLights.size() > k_maxRenderDirectionalLights ||
+        !std::ranges::all_of(a_snapshot.render.directionalLights, is_valid_render_directional_light))
     {
         return false;
     }
@@ -807,6 +808,15 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
     {
         snapshot.render.pointLights.push_back(
             {a_reader.vector3(), a_reader.real(), a_reader.vector3(), a_reader.real()});
+    }
+    const auto directionalLights = a_reader.u32();
+    if (directionalLights > k_maxRenderDirectionalLights)
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < directionalLights && a_reader.valid; ++index)
+    {
+        snapshot.render.directionalLights.push_back({a_reader.vector3(), a_reader.real(), a_reader.vector3()});
     }
     if (!a_reader.complete() || !is_valid_view(snapshot))
         return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view_payload"});
@@ -1822,6 +1832,14 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.real(light.range);
             payload.vector3(light.color);
             payload.real(light.intensity);
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.directionalLights.size()));
+        for (const auto &light : a_snapshot.render.directionalLights)
+        {
+            // GPU 用 Padding は転送せず、版が一致する相手に必要な論理値だけを送る
+            payload.vector3(light.direction);
+            payload.real(light.intensity);
+            payload.vector3(light.color);
         }
         auto queued = m_state->endpoint.queue(Message::View, a_requestId, payload);
         if (queued.has_value())

@@ -128,6 +128,16 @@ struct LightingConstants final
     math::float3 viewPosition{};
     std::uint32_t flags = 0;
     dx12::ClusterLightParameters clusters;
+    std::uint32_t directionalLightCount = 0;
+};
+
+// GPU の一覧ではクラスタから参照する点光源を先に、View 共通の平行光源を末尾に格納する
+struct LightRecord final
+{
+    math::float3 positionOrDirection;
+    float range;
+    math::float3 color;
+    float intensity;
 };
 
 // LightingFrame の flags と一致させる。Camera の復元失敗時も拡散光は描画できる
@@ -141,12 +151,17 @@ static_assert(sizeof(MeshRange) == 12 && sizeof(Page) == 12 && sizeof(Batch) == 
 static_assert(sizeof(IndirectDraw) == 24 && offsetof(IndirectDraw, arguments) == 4);
 static_assert(sizeof(SceneDebugLine) == 40 && offsetof(SceneDebugLine, color) == 24);
 static_assert(sizeof(LightingTransform) == 112 && offsetof(LightingTransform, normalRows) == 64);
-static_assert(sizeof(LightingConstants) == 48 && offsetof(LightingConstants, pointLightCount) == 12 &&
+static_assert(sizeof(LightingConstants) == 52 && offsetof(LightingConstants, pointLightCount) == 12 &&
               offsetof(LightingConstants, viewPosition) == 16 && offsetof(LightingConstants, flags) == 28 &&
-              offsetof(LightingConstants, clusters) == 32);
+              offsetof(LightingConstants, clusters) == 32 &&
+              offsetof(LightingConstants, directionalLightCount) == 48);
 static_assert(sizeof(dx12::ClusterLightRange) == 8 && sizeof(dx12::ClusterLightParameters) == 16);
 static_assert(sizeof(RenderPointLight) == 32 && offsetof(RenderPointLight, range) == 12 &&
               offsetof(RenderPointLight, color) == 16 && offsetof(RenderPointLight, intensity) == 28);
+static_assert(sizeof(LightRecord) == sizeof(RenderPointLight) &&
+              offsetof(LightRecord, range) == offsetof(RenderPointLight, range) &&
+              offsetof(LightRecord, color) == offsetof(RenderPointLight, color) &&
+              offsetof(LightRecord, intensity) == offsetof(RenderPointLight, intensity));
 
 /// @brief 非一様 Scale と親からの Shear にも法線が接平面と直交する行列を用意する
 [[nodiscard]] LightingTransform make_lighting_transform(const math::float4x4 &a_world)
@@ -773,7 +788,7 @@ enum Buffer
     MeshRanges,
     Pages,
     LightingTransforms,
-    PointLights,
+    Lights,
     Batches,
     Instances,
     Arguments,
@@ -792,17 +807,17 @@ constexpr std::array<BufferSpec, BufferCount> k_buffers = {{
     {"Scene.MeshRanges", {sizeof(MeshRange)}},
     {"Scene.Pages", {sizeof(Page)}},
     {"Scene.LightingTransforms", {sizeof(LightingTransform)}},
-    {"Scene.PointLights", {sizeof(RenderPointLight)}},
+    {"Scene.Lights", {sizeof(LightRecord)}},
     {"Scene.Batches", {k_depthBins * sizeof(Batch), GpuMemoryUsage::Default, true}},
     {"Scene.Instances", {sizeof(std::uint32_t), GpuMemoryUsage::Default, true}},
     {"Scene.IndirectArguments", {sizeof(IndirectDraw), GpuMemoryUsage::Default, true}},
     {"Scene.IndirectCounts", {sizeof(std::uint32_t), GpuMemoryUsage::Default, true}},
 }};
 constexpr std::size_t k_viewCount = 2;
-constexpr std::array k_sharedUploadBuffers = {MeshRanges, Pages, LightingTransforms, PointLights};
+constexpr std::array k_sharedUploadBuffers = {MeshRanges, Pages, LightingTransforms, Lights};
 constexpr std::uint32_t k_lightingRootIndex = 6;
 constexpr std::uint32_t k_lightingTransformsRootIndex = 7;
-constexpr std::uint32_t k_pointLightsRootIndex = 8;
+constexpr std::uint32_t k_lightsRootIndex = 8;
 constexpr std::uint32_t k_clusterRangesRootIndex = 9;
 constexpr std::uint32_t k_clusterLightIndicesRootIndex = 10;
 
@@ -818,9 +833,9 @@ std::uint64_t required_buffer_size(const SceneRendererState &a_scene, Buffer a_b
     // LOD を別々に選ぶ二つの View では、同じ Section が異なる描画範囲に対応できる
     const bool hasLodPerView = frame.views.lod && frame.views.isPrimaryVisible && frame.views.isSecondaryVisible;
     std::uint64_t records = std::uint64_t{frame.candidateCount} * (hasLodPerView ? 2u : 1u);
-    if (a_buffer == PointLights)
+    if (a_buffer == Lights)
     {
-        records = frame.snapshot.pointLights.size();
+        records = frame.snapshot.pointLights.size() + frame.snapshot.directionalLights.size();
     }
     else if (a_buffer == Transforms || a_buffer == LightingTransforms || a_buffer == Pages || a_buffer == CommandCounts)
     {
@@ -1288,11 +1303,12 @@ class MeshUploadPass final : public FrameGraphPass
         using clock = std::chrono::steady_clock;
         const auto prepStarted = isTracyConnected ? clock::now() : clock::time_point{};
         const auto &snapshot = scene.active->snapshot;
-        if (snapshot.ambientLight || !snapshot.pointLights.empty())
+        if (snapshot.ambientLight || !snapshot.pointLights.empty() || !snapshot.directionalLights.empty())
         {
             const auto ambient = snapshot.ambientLight.value_or(RenderAmbientLight{{}, 0.0f});
             frame.lighting = {ambient.color * ambient.intensity,
-                              static_cast<std::uint32_t>(snapshot.pointLights.size()), {}, k_lightingEnabled};
+                              static_cast<std::uint32_t>(snapshot.pointLights.size()), {}, k_lightingEnabled, {},
+                              static_cast<std::uint32_t>(snapshot.directionalLights.size())};
         }
         const auto &meshAssets = *scene.active->meshAssets;
         // Page と Material は共有する。Camera と視錐台判定は View ごとに独立させる
@@ -1610,10 +1626,26 @@ class MeshUploadPass final : public FrameGraphPass
         prepScope.finish();
         const auto prepTime = isTracyConnected ? clock::now() - prepStarted : clock::duration{};
         auto indirectTime = clock::duration{};
+        // 既存の点光源だけの Scene は、そのまま正本を Upload へ渡す
+        auto lightBytes = std::as_bytes(std::span<const RenderPointLight>{snapshot.pointLights});
+        std::vector<LightRecord> lights;
+        if (!snapshot.directionalLights.empty())
+        {
+            lights.reserve(snapshot.pointLights.size() + snapshot.directionalLights.size());
+            for (const auto &light : snapshot.pointLights)
+            {
+                lights.push_back(std::bit_cast<LightRecord>(light));
+            }
+            for (const auto &light : snapshot.directionalLights)
+            {
+                lights.push_back({light.direction, 0.0f, light.color, light.intensity});
+            }
+            lightBytes = std::as_bytes(std::span<const LightRecord>{lights});
+        }
         const std::array payloads = {std::as_bytes(std::span<const MeshRange>{meshRanges}),
                                      std::as_bytes(std::span<const Page>{pages}),
                                      std::as_bytes(std::span<const LightingTransform>{lightingTransforms}),
-                                     std::as_bytes(std::span<const RenderPointLight>{snapshot.pointLights})};
+                                     lightBytes};
         std::uint64_t capacity = m_graph->view_count() *
             (required_buffer_size(scene, Transforms) + required_buffer_size(scene, Candidates));
         for (const auto buffer : k_sharedUploadBuffers)
@@ -2242,7 +2274,7 @@ class MeshPass final : public FrameGraphPass
                           FrameGraphResourceState::NonPixelShaderRead},
             FrameGraphUse{buffers[LightingTransforms], FrameGraphAccess::Read,
                           FrameGraphResourceState::NonPixelShaderRead},
-            FrameGraphUse{buffers[PointLights], FrameGraphAccess::Read,
+            FrameGraphUse{buffers[Lights], FrameGraphAccess::Read,
                           FrameGraphResourceState::PixelShaderRead},
             FrameGraphUse{clusters.ranges, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead},
             FrameGraphUse{clusters.indices, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead},
@@ -2314,7 +2346,7 @@ class MeshPass final : public FrameGraphPass
         {
             return bound;
         }
-        bound = a_context.bind_buffer_srv(buffers[PointLights], k_pointLightsRootIndex);
+        bound = a_context.bind_buffer_srv(buffers[Lights], k_lightsRootIndex);
         if (!bound.has_value())
         {
             return bound;
@@ -2330,7 +2362,8 @@ class MeshPass final : public FrameGraphPass
         {
             return bound;
         }
-        auto lighting = frame.lighting.pointLightCount != 0 && frame.materials->hasMetallicRoughness
+        auto lighting = (frame.lighting.pointLightCount != 0 || frame.lighting.directionalLightCount != 0) &&
+            frame.materials->hasMetallicRoughness
             ? make_view_lighting(frame.lighting, camera->view) : frame.lighting;
         const auto &clusterParameters = clusters.parameters[a_context.frame_index()];
         if (clusterParameters.logDepthScale > 0.0f)
@@ -3274,6 +3307,8 @@ class SceneRenderer final : public ISceneRenderer
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.game_ui"});
             }
             if (a_snapshot.pointLights.size() > k_maxRenderPointLights ||
+                a_snapshot.directionalLights.size() > k_maxRenderDirectionalLights ||
+                !std::ranges::all_of(a_snapshot.directionalLights, is_valid_render_directional_light) ||
                 (a_snapshot.ambientLight &&
                  !valid_light_color(a_snapshot.ambientLight->color, a_snapshot.ambientLight->intensity)) ||
                 !std::ranges::all_of(a_snapshot.pointLights, [](const RenderPointLight &a_light)

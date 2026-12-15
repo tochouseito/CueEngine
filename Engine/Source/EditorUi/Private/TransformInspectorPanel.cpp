@@ -565,6 +565,10 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
     {
         request(EditorComponentKind::PointLight);
     }
+    if (!a_object.directionalLight && ImGui::MenuItem(a_context.text("Directional Light", "平行光源")))
+    {
+        request(EditorComponentKind::DirectionalLight);
+    }
     if (!a_object.audioSource && ImGui::MenuItem(a_context.text("Audio Source", "音源")))
     {
         request(EditorComponentKind::AudioSource);
@@ -730,6 +734,24 @@ void draw_point_light_inspector(const SceneObjectDescriptor &a_object, const Edi
     }
 }
 
+/// @brief 向きは Transform の回転に任せ、色と強度を Scene の編集履歴へ渡す
+void draw_directional_light_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                      std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto light = *a_object.directionalLight;
+    bool changed = edit_inspector_vector(
+        a_context.text("Color (RGB)", "色（RGB）"), "##DirectionalColor", light.color);
+    changed = edit_inspector_scalar(
+        a_context.text("Intensity", "強度"), "##DirectionalIntensity", light.intensity) || changed;
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = light;
+    }
+}
+
 /// @brief 音源の型を Catalog で絞り、再生条件を Scene の編集履歴へ渡す
 void draw_audio_source_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                                  EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
@@ -885,6 +907,15 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     if (!keepPointLight)
     {
         remove(EditorComponentKind::PointLight);
+    }
+    bool keepDirectionalLight = true;
+    drawSection(a_object.directionalLight.has_value(),
+        a_context.text("Directional Light###InspectorDirectionalLight", "平行光源###InspectorDirectionalLight"),
+        [&] { draw_directional_light_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepDirectionalLight : nullptr, [&] { return *a_object.directionalLight; });
+    if (!keepDirectionalLight)
+    {
+        remove(EditorComponentKind::DirectionalLight);
     }
     bool keepAudioSource = true;
     drawSection(a_object.audioSource.has_value(),

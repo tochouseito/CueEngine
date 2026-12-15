@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -62,8 +63,31 @@ struct RenderPointLight final
     float intensity = 1.0f;
 };
 
+/// @brief 平行光の World 空間での光線方向と、線形 RGB・強度を所有する
+struct RenderDirectionalLight final
+{
+    math::float3 direction{0.0f, 0.0f, -1.0f};
+    float intensity = 1.0f;
+    math::float3 color{1.0f, 1.0f, 1.0f};
+    float padding = 0.0f;
+};
+
+static_assert(sizeof(RenderDirectionalLight) == 32 && offsetof(RenderDirectionalLight, intensity) == 12 &&
+              offsetof(RenderDirectionalLight, color) == 16 && offsetof(RenderDirectionalLight, padding) == 28);
+
 // 描画 Frame と Play IPC が同じ上限でライトを扱う
 inline constexpr std::size_t k_maxRenderPointLights = 4096;
+inline constexpr std::size_t k_maxRenderDirectionalLights = 16;
+
+/// @brief World・Play IPC・Renderer の境界で同じ単位方向と光量の前提を適用する
+[[nodiscard]] inline bool is_valid_render_directional_light(const RenderDirectionalLight &a_light) noexcept
+{
+    const auto &color = a_light.color;
+    const auto directionLengthSquared = math::dot(a_light.direction, a_light.direction);
+    return std::abs(directionLengthSquared - 1.0f) <= 1.0e-4f && color.x >= 0.0f && color.x <= 1.0f &&
+           color.y >= 0.0f && color.y <= 1.0f && color.z >= 0.0f && color.z <= 1.0f &&
+           std::isfinite(a_light.intensity) && a_light.intensity >= 0.0f;
+}
 
 /// @brief 更新側から描画側へ Move する所有値。Entity / Component / Window の Pointer は持たない
 struct SceneRenderSnapshot final
@@ -77,6 +101,7 @@ struct SceneRenderSnapshot final
     // 複数の View が同じ線形色と World 空間のライトを参照する
     std::optional<RenderAmbientLight> ambientLight;
     std::vector<RenderPointLight> pointLights;
+    std::vector<RenderDirectionalLight> directionalLights;
 };
 
 } // namespace cue

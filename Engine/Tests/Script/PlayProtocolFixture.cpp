@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 11, 4);
+    append(a_bytes, 12, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -220,6 +220,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             {
                 // 点光源の範囲だけを不正にし、ほかは完全な Snapshot を送る
                 for (const float value : {0.0f, 1.0f, 0.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f})
+                {
+                    real(payload, value);
+                }
+            }
+            const bool hasInvalidDirection = module.find(L"bad-view-directional-direction") != std::wstring::npos;
+            append(payload, hasInvalidDirection ? 1 : 0, 4);
+            if (hasInvalidDirection)
+            {
+                // Play 側が方向のない平行光だけを拒否することを確認する
+                for (const float value : {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f})
                 {
                     real(payload, value);
                 }

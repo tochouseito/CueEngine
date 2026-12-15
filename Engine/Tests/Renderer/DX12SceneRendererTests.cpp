@@ -1693,6 +1693,76 @@ bool verify_scene_renderer(const cue::Path *a_projectFile)
     CHECK(overflowClustered.has_value() && overflowForward.has_value() &&
           *overflowClustered.try_value() == *overflowForward.try_value());
 
+    {
+        // 同じ面に届く複数種類のライトを合成し、順序の変更、追加、削除後の実画素を確認する
+        auto mixed = lit;
+        mixed.pointLights[0].range = 4.0f;
+        const cue::RenderDirectionalLight green{{-0.6f, 0.0f, -0.8f}, 0.25f, {0.0f, 1.0f, 0.0f}};
+        const cue::RenderDirectionalLight blue{{-0.8f, 0.0f, -0.6f}, 0.25f, {0.0f, 0.0f, 1.0f}};
+        mixed.directionalLights = {green, blue};
+        cue::SceneRenderViews mixedViews{true, true, sideView};
+        mixedViews.useIncrementalUploads = true;
+        capture.shouldCapture = true;
+        secondary.shouldCapture = true;
+        auto nextLightFrame = std::uint64_t{129};
+        const auto renderLightFrame = [&]
+        {
+            const auto frame = nextLightFrame++;
+            return renderer->publish_frame(frame, mixed, mixedViews).has_value() && record(frame);
+        };
+        const auto verify_addition = [](const auto &a_mixed, const auto &a_pointOnly, const auto &a_ambient)
+        {
+            return a_mixed.has_value() && a_pointOnly.has_value() && a_ambient.has_value() &&
+                (*a_mixed.try_value())[0] == (*a_pointOnly.try_value())[0] &&
+                (*a_mixed.try_value())[1] > (*a_ambient.try_value())[1] + 12 &&
+                (*a_mixed.try_value())[2] > (*a_ambient.try_value())[2] + 12;
+        };
+        CHECK(renderLightFrame());
+        const auto combinedPrimary = capture.center();
+        const auto combinedSecondary = secondary.center();
+        CHECK(verify_addition(combinedPrimary, litPrimary, ambientPrimary));
+        CHECK(verify_addition(combinedSecondary, litSecondary, ambientSecondary));
+        std::ranges::reverse(mixed.directionalLights);
+        CHECK(renderLightFrame());
+        const auto reversedPrimary = capture.center();
+        const auto reversedSecondary = secondary.center();
+        CHECK(reversedPrimary.has_value() && *reversedPrimary.try_value() == *combinedPrimary.try_value());
+        CHECK(reversedSecondary.has_value() && *reversedSecondary.try_value() == *combinedSecondary.try_value());
+
+        mixed.directionalLights.push_back(green);
+        CHECK(renderLightFrame());
+        const auto repeatedGreen = capture.center();
+        CHECK(repeatedGreen.has_value() && (*repeatedGreen.try_value())[1] > (*combinedPrimary.try_value())[1] + 12 &&
+              (*repeatedGreen.try_value())[0] == (*combinedPrimary.try_value())[0] &&
+              (*repeatedGreen.try_value())[2] == (*combinedPrimary.try_value())[2]);
+
+        mixed.directionalLights[0].direction = {};
+        CHECK(!renderer->publish_frame(nextLightFrame, mixed, mixedViews).has_value());
+        mixed.directionalLights.assign(cue::k_maxRenderDirectionalLights + 1, blue);
+        CHECK(!renderer->publish_frame(nextLightFrame, mixed, mixedViews).has_value());
+        mixed.directionalLights.clear();
+        CHECK(renderLightFrame());
+        const auto pointRestored = capture.center();
+        CHECK(pointRestored.has_value() && *pointRestored.try_value() == *litPrimary.try_value());
+
+        // 鏡面反射だけの Material でも、点光源が 0 件の時点で平行光源の視線依存の寄与を加える
+        const std::array directionalPbr = {cue::SceneMaterialDesc{
+            "directional-metal", {0.35f, 0.35f, 0.35f, 1.0f}, {}, cue::MetallicRoughness{1.0f, 0.65f}}};
+        CHECK(renderer->set_materials(directionalPbr).has_value());
+        mixed.objects[0].baseColorOverride.reset();
+        mixed.objects[0].materialId = directionalPbr[0].assetId;
+        mixed.pointLights.clear();
+        CHECK(renderLightFrame());
+        const auto unlitMetal = secondary.center();
+        mixed.directionalLights = {{{0.0f, 0.0f, -1.0f}, 0.7f, {1.0f, 0.0f, 0.0f}}};
+        CHECK(renderLightFrame());
+        const auto litMetal = secondary.center();
+        CHECK(unlitMetal.has_value() && litMetal.has_value() &&
+              (*litMetal.try_value())[0] > (*unlitMetal.try_value())[0] + 20 &&
+              (*litMetal.try_value())[1] == (*unlitMetal.try_value())[1]);
+
+    }
+
     CHECK(verify_debug_messages(*device->device()));
     CHECK(graph->shutdown().has_value());
     graph.reset();

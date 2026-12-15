@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -186,10 +187,62 @@ bool verify_sparse_snapshot()
     CHECK(world.shutdown().has_value());
     return true;
 }
+
+/// @brief 階層の回転で平行光を向け、位置や Scale の変更、他のライトとの共存、非アクティブ化を確認する
+bool verify_directional_light_extraction()
+{
+    cue::SceneDescriptor descriptor;
+    descriptor.sceneId = "8d94c2b1-9b6a-435c-ade7-c01f473c3951";
+    descriptor.name = "Directional light extraction";
+    const auto quarterTurn = cue::math::rotation_axis_angle(cue::math::float3{0.0f, 1.0f, 0.0f},
+                                                           cue::math::degrees_to_radians(90.0f));
+    CHECK(quarterTurn.has_value());
+    cue::SceneObjectDescriptor parent;
+    parent.objectId = "9a00d731-7759-424c-9ade-fd086d624551";
+    parent.name = "Parent with point light";
+    parent.transform = cue::math::floatTransform{{9.0f, -3.0f, 7.0f}, *quarterTurn.try_value(), {2.0f, 3.0f, 4.0f}};
+    parent.pointLight = cue::ScenePointLightDescriptor{};
+    cue::SceneObjectDescriptor sun;
+    sun.objectId = "35f6ad62-88f0-49dc-b067-f318c116eb61";
+    sun.name = "Child directional light";
+    sun.parentObjectId = parent.objectId;
+    sun.transform = cue::math::floatTransform{{1.0f, 2.0f, 3.0f}, {}, {5.0f, 6.0f, 7.0f}};
+    sun.directionalLight = cue::SceneDirectionalLightDescriptor{{0.5f, 0.25f, 1.0f}, 0.75f};
+    cue::SceneObjectDescriptor fill;
+    fill.objectId = "23edb2c5-a547-445d-99d1-50600565525c";
+    fill.name = "Root directional light";
+    fill.directionalLight = cue::SceneDirectionalLightDescriptor{};
+    descriptor.objects = {parent, sun, fill};
+    auto scene = cue::Scene::create(std::move(descriptor));
+    auto created = cue::World::create();
+    CHECK(scene.has_value() && created.has_value());
+    auto &world = **created.try_value();
+    auto instance = cue::instantiate_scene(*scene.try_value(), world);
+    CHECK(instance.has_value() && world.initialize().has_value());
+    auto snapshot = cue::extract_render_scene(world);
+    CHECK(snapshot.has_value() && snapshot.try_value()->directionalLights.size() == 2 &&
+          snapshot.try_value()->pointLights.size() == 1);
+    const auto &lights = snapshot.try_value()->directionalLights;
+    CHECK(cue::is_valid_render_directional_light(lights[0]) && lights[0].color == sun.directionalLight->color &&
+          lights[0].intensity == sun.directionalLight->intensity);
+    CHECK(std::abs(lights[0].direction.x + 1.0f) <= 1.0e-5f && std::abs(lights[0].direction.y) <= 1.0e-5f &&
+          std::abs(lights[0].direction.z) <= 1.0e-5f);
+    CHECK(lights[1].direction == cue::math::float3{0.0f, 0.0f, -1.0f});
+    auto child = world.find_by_id(*instance.try_value(), sun.objectId);
+    CHECK(child.has_value() && world.set_active(*child.try_value(), false).has_value());
+    auto filtered = cue::extract_render_scene(world);
+    CHECK(filtered.has_value() && filtered.try_value()->directionalLights.size() == 1 &&
+          filtered.try_value()->directionalLights.front().direction == lights[1].direction &&
+          filtered.try_value()->pointLights.size() == 1);
+    CHECK(world.shutdown().has_value());
+    return true;
+}
 } // namespace
 
 /// @brief World の抽出境界と Snapshot の値所有を GPU なしで検証する
 int main()
 {
-    return verify_empty() && verify_extraction() && verify_sparse_snapshot() ? 0 : 1;
+    return verify_empty() && verify_extraction() && verify_sparse_snapshot() && verify_directional_light_extraction()
+               ? 0
+               : 1;
 }

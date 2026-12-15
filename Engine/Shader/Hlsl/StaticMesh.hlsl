@@ -13,6 +13,7 @@ cbuffer LightingFrame : register(b1)
     float2 clusterInverseSize;
     float clusterLogNear;
     float clusterLogDepthScale;
+    uint directionalLightCount;
 };
 
 static const uint k_lightingEnabled = 1;
@@ -65,16 +66,17 @@ struct LightingTransform
     float4 normalZ;
 };
 
-struct PointLight
+struct LightRecord
 {
-    float3 position;
+    float3 positionOrDirection;
     float range;
     float3 color;
     float intensity;
 };
 
 StructuredBuffer<LightingTransform> lightingTransforms : register(t68);
-StructuredBuffer<PointLight> pointLights : register(t69);
+// 点光源の Index はクラスタと共有し、平行光源は点光源の直後から参照する
+StructuredBuffer<LightRecord> sceneLights : register(t69);
 StructuredBuffer<uint2> clusterRanges : register(t70);
 StructuredBuffer<uint> clusterLightIndices : register(t71);
 
@@ -170,10 +172,16 @@ float3 evaluate_lighting(float3 position, float3 worldNormal, uint2 lights)
     if (normalLengthSquared > 0.0)
     {
         const float3 normal = worldNormal * rsqrt(normalLengthSquared);
+        for (uint index = 0; index < directionalLightCount; ++index)
+        {
+            const LightRecord light = sceneLights[pointLightCount + index];
+            const float noL = saturate(dot(normal, -light.positionOrDirection));
+            irradiance += light.color * (light.intensity * noL);
+        }
         for (uint index = 0; index < lights.y; ++index)
         {
-            const PointLight light = pointLights[light_index(lights.x, index)];
-            const float3 offset = light.position - position;
+            const LightRecord light = sceneLights[light_index(lights.x, index)];
+            const float3 offset = light.positionOrDirection - position;
             const float distanceToLight = length(offset);
             if (distanceToLight > 0.0 && distanceToLight < light.range)
             {
@@ -233,10 +241,22 @@ float3 evaluate_pbr_lighting(float3 position, float3 worldNormal, float3 baseCol
     // 画素より狭い鏡面ローブでも除算の分母を有限に保つため、評価時だけ粗さに下限を置く
     const float alpha = max(roughness * roughness, 0.0025);
     const float alphaSquared = alpha * alpha;
+    for (uint index = 0; index < directionalLightCount; ++index)
+    {
+        const LightRecord light = sceneLights[pointLightCount + index];
+        const float3 toLight = -light.positionOrDirection;
+        const float noL = saturate(dot(normal, toLight));
+        if (noL > 0.0)
+        {
+            // 点光源と同じ BRDF に対し、距離減衰なしで線形光の寄与を加える
+            const float3 radiance = min(light.color * (light.intensity * noL), k_maxFloat);
+            litColor += evaluate_direct_pbr(normal, toLight, toEye, noL, f0, diffuse, alphaSquared) * radiance;
+        }
+    }
     for (uint index = 0; index < lights.y; ++index)
     {
-        const PointLight light = pointLights[light_index(lights.x, index)];
-        const float3 offset = light.position - position;
+        const LightRecord light = sceneLights[light_index(lights.x, index)];
+        const float3 offset = light.positionOrDirection - position;
         const float distanceToLight = length(offset);
         if (distanceToLight > 0.0 && distanceToLight < light.range)
         {

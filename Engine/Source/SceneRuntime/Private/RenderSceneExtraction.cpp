@@ -4,7 +4,9 @@
 #include <utility>
 
 #include <Math/Projection.h>
+#include <Math/Quaternion.h>
 #include <Runtime/Components/CameraComponent.h>
+#include <Runtime/Components/DirectionalLightComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/PointLightComponent.h>
@@ -24,6 +26,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         bool hasAllocationFailure = false;
         bool hasDirtyTransform = false;
         bool hasLightOverflow = false;
+        bool hasDirectionalLightOverflow = false;
         if (a_camera == SceneCameraSource::Main)
         {
             auto selected = a_world.main_camera();
@@ -169,11 +172,57 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         {
             return Result<SceneRenderSnapshot>::failure(*lights.try_error());
         }
+        auto directionalLights = a_world.for_each<const TransformComponent, const DirectionalLightComponent>(
+            [&](EntityHandle, const TransformComponent &a_transform, const DirectionalLightComponent &a_light)
+                -> Result<void>
+            {
+                if (a_transform.is_dirty())
+                {
+                    hasDirtyTransform = true;
+                    return Result<void>::success();
+                }
+                if (snapshot.directionalLights.size() >= k_maxRenderDirectionalLights)
+                {
+                    hasDirectionalLightOverflow = true;
+                    return Result<void>::success();
+                }
+                try
+                {
+                    // 親子同期済みの回転だけを使い、平行移動と Scale から照射方向を独立させる
+                    auto direction = math::rotate(a_transform.world_pose().rotation, math::float3{0.0f, 0.0f, -1.0f});
+                    if (!direction.has_value())
+                    {
+                        validationError = *direction.try_error();
+                        return Result<void>::success();
+                    }
+                    const RenderDirectionalLight light{direction.take_value(), a_light.intensity, a_light.color};
+                    if (!is_valid_render_directional_light(light))
+                    {
+                        validationError = Error{ErrorCategory::InvalidArgument, "RenderScene.directional_light"};
+                        return Result<void>::success();
+                    }
+                    snapshot.directionalLights.push_back(light);
+                }
+                catch (const std::bad_alloc &)
+                {
+                    hasAllocationFailure = true;
+                }
+                return Result<void>::success();
+            });
+        if (!directionalLights.has_value())
+        {
+            return Result<SceneRenderSnapshot>::failure(*directionalLights.try_error());
+        }
         if (hasAllocationFailure)
             return Result<SceneRenderSnapshot>::failure({ErrorCategory::PlatformFailure, "RenderScene.allocation"});
         if (hasLightOverflow)
         {
             return Result<SceneRenderSnapshot>::failure({ErrorCategory::InvalidState, "RenderScene.point_light_capacity"});
+        }
+        if (hasDirectionalLightOverflow)
+        {
+            return Result<SceneRenderSnapshot>::failure(
+                {ErrorCategory::InvalidState, "RenderScene.directional_light_capacity"});
         }
         if (hasDirtyTransform)
             return Result<SceneRenderSnapshot>::failure(

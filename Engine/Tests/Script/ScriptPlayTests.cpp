@@ -159,6 +159,16 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
     {
         return __LINE__;
     }
+    // Local Transform と異なる所有値として、環境光・点光源・平行光を同じ View 応答で受け取る
+    auto litScene = scene.try_value()->descriptor();
+    litScene.ambientLight = cue::SceneAmbientLightDescriptor{{0.25f, 0.375f, 0.5f}, 0.125f};
+    litScene.objects.front().pointLight = cue::ScenePointLightDescriptor{{1.0f, 0.5f, 0.25f}, 0.75f, 2.0f};
+    litScene.objects.front().directionalLight = cue::SceneDirectionalLightDescriptor{{0.25f, 0.5f, 1.0f}, 0.5f};
+    scene = cue::Scene::create(std::move(litScene));
+    if (!scene.has_value())
+    {
+        return __LINE__;
+    }
     auto client = created.take_value();
     if (!client->start(*scene.try_value()).has_value() || !wait_state(*client, cue::PlayState::Running))
     {
@@ -176,6 +186,16 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
             const auto *view = client->view_snapshot();
             if (view && view->transforms.size() == 1)
             {
+                const auto &render = view->render;
+                if (!render.ambientLight || render.ambientLight->intensity != 0.125f ||
+                    render.pointLights.size() != 1 || render.pointLights.front().range != 2.0f ||
+                    render.directionalLights.size() != 1 ||
+                    render.directionalLights.front().color != cue::math::float3{0.25f, 0.5f, 1.0f} ||
+                    render.directionalLights.front().intensity != 0.5f ||
+                    render.directionalLights.front().direction != cue::math::float3{0.0f, 0.0f, -1.0f})
+                {
+                    return false;
+                }
                 const auto &position = view->transforms.front().transform.position;
                 if (position.x == 11.0f && position.y == 14.0f &&
                     (a_isReset ? position.z == -1.0f : position.z >= 3.0f))

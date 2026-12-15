@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <Runtime/Components/CameraComponent.h>
+#include <Runtime/Components/DirectionalLightComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/PhysicsComponents.h>
@@ -79,6 +80,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
         bool needsCollider = false;
         bool needsRigidBody = false;
         bool needsPointLight = false;
+        bool needsDirectionalLight = false;
         for (const auto &object : descriptor.objects)
         {
             needsCamera = needsCamera || object.camera.has_value();
@@ -87,6 +89,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             needsCollider = needsCollider || object.collider.has_value();
             needsRigidBody = needsRigidBody || object.rigidBody.has_value();
             needsPointLight = needsPointLight || object.pointLight.has_value();
+            needsDirectionalLight = needsDirectionalLight || object.directionalLight.has_value();
         }
         if ((!descriptor.objects.empty() && ecs::ComponentID<TransformComponent>() >= 256) ||
             (needsCamera && ecs::ComponentID<CameraComponent>() >= 256) ||
@@ -94,7 +97,8 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             (needsMaterial && ecs::ComponentID<MaterialComponent>() >= 256) ||
             (needsCollider && ecs::ComponentID<ColliderComponent>() >= 256) ||
             (needsRigidBody && ecs::ComponentID<RigidBodyComponent>() >= 256) ||
-            (needsPointLight && ecs::ComponentID<PointLightComponent>() >= 256))
+            (needsPointLight && ecs::ComponentID<PointLightComponent>() >= 256) ||
+            (needsDirectionalLight && ecs::ComponentID<DirectionalLightComponent>() >= 256))
             return Result<SceneInstanceHandle>::failure(
                 {ErrorCategory::InvalidArgument, "SceneInstantiation.component_capacity"});
         std::vector<EntityHandle> handles;
@@ -207,6 +211,17 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 value.color = pointLight->color;
                 value.intensity = pointLight->intensity;
                 value.range = pointLight->range;
+            }
+            if (const auto &directionalLight = object.directionalLight)
+            {
+                auto component = a_world.add_component<DirectionalLightComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto &value = **component.try_value();
+                value.color = directionalLight->color;
+                value.intensity = directionalLight->intensity;
             }
             auto active = a_world.set_active(*entity.try_value(), object.isActive);
             if (!active.has_value())

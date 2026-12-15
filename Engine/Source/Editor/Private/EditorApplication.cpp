@@ -1407,6 +1407,13 @@ Result<void> EditorApplication::add_component(std::string_view a_objectId, Edito
             }
             object.pointLight.emplace();
             break;
+        case EditorComponentKind::DirectionalLight:
+            if (object.directionalLight)
+            {
+                return duplicate();
+            }
+            object.directionalLight.emplace();
+            break;
         case EditorComponentKind::AudioSource:
             if (object.audioSource)
             {
@@ -1487,6 +1494,13 @@ Result<void> EditorApplication::remove_component(std::string_view a_objectId, Ed
                 return missing();
             }
             object.pointLight.reset();
+            break;
+        case EditorComponentKind::DirectionalLight:
+            if (!object.directionalLight)
+            {
+                return missing();
+            }
+            object.directionalLight.reset();
             break;
         case EditorComponentKind::AudioSource:
             if (!object.audioSource)
@@ -1590,6 +1604,15 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
                 return Result<void>::success();
             }
             object.pointLight = *light;
+        }
+        else if (const auto *light = std::get_if<SceneDirectionalLightDescriptor>(&a_values);
+                 light && object.directionalLight)
+        {
+            if (*object.directionalLight == *light)
+            {
+                return Result<void>::success();
+            }
+            object.directionalLight = *light;
         }
         else if (const auto *audio = std::get_if<SceneAudioSourceDescriptor>(&a_values); audio && object.audioSource)
         {

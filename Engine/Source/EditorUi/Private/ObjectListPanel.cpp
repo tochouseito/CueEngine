@@ -117,6 +117,8 @@ const char *draw_object_label(const SceneObjectDescriptor &a_object, const Edito
     component(a_object.transform.has_value(), "\uE89F", a_context.text("Transform", "トランスフォーム"));
     component(a_object.camera.has_value(), editor_icon::k_camera, a_context.text("Camera", "カメラ"));
     component(a_object.pointLight.has_value(), editor_icon::k_light, a_context.text("Point Light", "点光源"));
+    component(a_object.directionalLight.has_value(), editor_icon::k_light,
+              a_context.text("Directional Light", "平行光源"));
     component(a_object.audioSource.has_value(), editor_icon::k_audio, a_context.text("Audio Source", "音源"));
     component(a_object.mesh.has_value(), "\uE9FE", a_context.text("Mesh Renderer", "メッシュレンダラー"));
     component(a_object.material.has_value() || !a_object.materialSlotOverrides.empty(), "\uE421",

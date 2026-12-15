@@ -30,12 +30,14 @@ enum class EditorComponentKind
     RigidBody,
     PointLight,
     AudioSource,
+    DirectionalLight,
 };
 
 // Material の空 ID は既定の描画設定を表す
 using editorComponentValues = std::variant<math::floatTransform, SceneMeshDescriptor, SceneCameraDescriptor,
                                             SceneMaterialDescriptor, SceneColliderDescriptor, SceneRigidBodyDescriptor,
-                                            ScenePointLightDescriptor, SceneAudioSourceDescriptor>;
+                                            ScenePointLightDescriptor, SceneAudioSourceDescriptor,
+                                            SceneDirectionalLightDescriptor>;
 
 /// @brief 配置時だけ借用する Mesh 名と登録済み Asset ID
 struct EditorMeshGroupPart final
