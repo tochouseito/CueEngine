@@ -290,10 +290,15 @@ bool verify_product(std::wstring_view a_productDirectory)
     const auto startup = Scene::load(**pack.try_value(), *startupId.try_value());
     CHECK(startup.has_value() && startup.try_value()->descriptor().ambientLight ==
                                      (SceneAmbientLightDescriptor{{1.0f, 1.0f, 1.0f}, 0.3f}));
+    const auto &startupObjects = startup.try_value()->descriptor().objects;
+    CHECK(startupObjects.size() == 1 && startupObjects.front().directionalLight ==
+          (SceneDirectionalLightDescriptor{{1.0f, 0.75f, 0.5f}, 0.4f}));
     auto prefab = Prefab::load(**manager.try_value(), *prefabId.try_value());
     CHECK(prefab.has_value() && verify_instances(*prefab.try_value()));
     CHECK(prefab.try_value()->objects().descriptor().objects.back().pointLight ==
           (ScenePointLightDescriptor{{1.0f, 0.5f, 0.25f}, 2.0f, 3.5f}));
+    CHECK(prefab.try_value()->objects().descriptor().objects.back().directionalLight ==
+          (SceneDirectionalLightDescriptor{{0.25f, 0.5f, 1.0f}, 0.6f}));
     CHECK(!Prefab::load(**manager.try_value(), *missing.try_value()).has_value() &&
           !Prefab::load(**manager.try_value(), *wrong.try_value()).has_value());
     const auto mismatched = Prefab::load(**manager.try_value(), *wrongEntry.try_value());

@@ -1,12 +1,20 @@
 # 起動 Scene が参照していない Prefab も、製品 Runtime から Asset ID で生成できることを確かめる
 file(MAKE_DIRECTORY "${CUE_FIXTURE_ROOT}/Source" "${CUE_FIXTURE_ROOT}/Content")
-file(WRITE "${CUE_FIXTURE_ROOT}/Startup.cuescene" [=[formatVersion=8
+file(WRITE "${CUE_FIXTURE_ROOT}/Startup.cuescene" [=[formatVersion=12
 sceneId=2e6e88c2-1900-4ad9-be5e-000000000004
 name=Startup
 ambientLight.color=1,1,1
 ambientLight.intensity=0.3
+
+[object 2e6e88c2-1900-4ad9-be5e-000000000005]
+name=Sun
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+directionalLight.color=1,0.75,0.5
+directionalLight.intensity=0.4
 ]=])
-file(WRITE "${CUE_FIXTURE_ROOT}/Source/Linked.cueprefab" [=[prefabVersion=4
+file(WRITE "${CUE_FIXTURE_ROOT}/Source/Linked.cueprefab" [=[prefabVersion=8
 prefabId=2e6e88c2-1900-4ad9-be5e-000000000001
 name=Linked Cubes
 
@@ -26,6 +34,8 @@ transform.scale=1,1,1
 pointLight.color=1,0.5,0.25
 pointLight.intensity=2
 pointLight.range=3.5
+directionalLight.color=0.25,0.5,1
+directionalLight.intensity=0.6
 ]=])
 execute_process(COMMAND pwsh -NoProfile -NonInteractive -File "${CUE_SOURCE_ROOT}/cmake/CookGameAssets.ps1"
     -ContentRoot "${CUE_FIXTURE_ROOT}/Source" -OutputFile "${CUE_FIXTURE_ROOT}/Content/Assets.cuepak"

@@ -501,7 +501,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if (-not $objectFields.Add($key)) { throw "Duplicate Prefab object field '$key': $($File.FullName)" }
         if ($key.StartsWith('script.', [StringComparison]::Ordinal))
         {
-            if ($header['prefabVersion'] -cnotin @('2', '3', '4', '5', '6', '7'))
+            if ($header['prefabVersion'] -cnotin @('2', '3', '4', '5', '6', '7', '8'))
             {
                 throw "Prefab Script Component requires prefabVersion=2 or later: $($File.FullName)"
             }
@@ -525,7 +525,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
                         'collider.halfHeight', 'collider.isTrigger', 'rigidBody.motion', 'rigidBody.mass',
                         'rigidBody.useGravity'))
         {
-            if ($header['prefabVersion'] -cnotin @('3', '4', '5', '6', '7'))
+            if ($header['prefabVersion'] -cnotin @('3', '4', '5', '6', '7', '8'))
             {
                 throw "Prefab Physics Component requires prefabVersion=3 or later: $($File.FullName)"
             }
@@ -533,20 +533,28 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cin @('pointLight.color', 'pointLight.intensity', 'pointLight.range'))
         {
-            if ($header['prefabVersion'] -cnotin @('4', '5', '6', '7'))
+            if ($header['prefabVersion'] -cnotin @('4', '5', '6', '7', '8'))
             {
                 throw "Prefab Point Light requires prefabVersion=4 or later: $($File.FullName)"
             }
             continue
         }
-        if ($key.StartsWith('audio.', [StringComparison]::Ordinal) -and $header['prefabVersion'] -cnotin @('5', '6', '7'))
+        if ($key -cin @('directionalLight.color', 'directionalLight.intensity'))
+        {
+            if ($header['prefabVersion'] -cne '8')
+            {
+                throw "Prefab Directional Light requires prefabVersion=8: $($File.FullName)"
+            }
+            continue
+        }
+        if ($key.StartsWith('audio.', [StringComparison]::Ordinal) -and $header['prefabVersion'] -cnotin @('5', '6', '7', '8'))
         {
             throw "Prefab Audio Source requires prefabVersion=5 or later: $($File.FullName)"
         }
         if ($key -ceq 'mesh.modelMeshIndex')
         {
             [uint32]$meshIndex = 0
-            if ($header['prefabVersion'] -cne '7' -or $value -cnotmatch '^[0-9]+$' -or
+            if ($header['prefabVersion'] -cnotin @('7', '8') -or $value -cnotmatch '^[0-9]+$' -or
                 -not [uint32]::TryParse($value, [ref]$meshIndex))
             {
                 throw "Invalid Prefab model mesh index or prefabVersion: $($File.FullName)"
@@ -554,7 +562,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
             continue
         }
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
-        if ($isMaterialSlot -and ($header['prefabVersion'] -cnotin @('6', '7') -or -not (Test-CueMaterialSlotKey $key)))
+        if ($isMaterialSlot -and ($header['prefabVersion'] -cnotin @('6', '7', '8') -or -not (Test-CueMaterialSlotKey $key)))
         {
             throw "Invalid Prefab Material Slot '$key' or prefabVersion: $($File.FullName)"
         }
@@ -584,7 +592,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         $references[$value] = $kind
     }
 
-    if ($header['prefabVersion'] -cnotin @('1', '2', '3', '4', '5', '6', '7') -or
+    if ($header['prefabVersion'] -cnotin @('1', '2', '3', '4', '5', '6', '7', '8') -or
         $header['prefabId'] -cnotmatch $idPattern -or
         $header['prefabId'] -ceq $nilId -or -not $header.ContainsKey('name'))
     {
@@ -672,18 +680,23 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         }
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
         if ($isMaterialSlot -and ((-not (Test-CueMaterialSlotKey $key)) -or $value -cnotmatch $idPattern -or
-                                 $value -ceq $nilId -or ($RequiresIdentity -and $version -cnotin @('10', '11'))))
+                                 $value -ceq $nilId -or ($RequiresIdentity -and $version -cnotin @('10', '11', '12'))))
         {
             throw "Invalid Scene Material Slot '$key' or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'mesh.modelMeshIndex')
         {
             [uint32]$meshIndex = 0
-            if ($version -cne '11' -or $value -cnotmatch '^[0-9]+$' -or
+            if ($version -cnotin @('11', '12') -or $value -cnotmatch '^[0-9]+$' -or
                 -not [uint32]::TryParse($value, [ref]$meshIndex))
             {
                 throw "Invalid Scene model mesh index or formatVersion: $($File.FullName)"
             }
+        }
+        if ($RequiresIdentity -and $key -cin @('directionalLight.color', 'directionalLight.intensity') -and
+            $version -cne '12')
+        {
+            throw "Scene Directional Light requires formatVersion=12: $($File.FullName)"
         }
         $kind = if ($key -ceq 'material.assetId' -or $isMaterialSlot) { 2 }
                 elseif ($key -ceq 'mesh.assetId' -and $value -cne 'cue://engine/mesh/cube') { 3 }
@@ -700,7 +713,7 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         }
     }
     if ($RequiresIdentity -and ($id -cnotmatch $idPattern -or $id -ceq $nilId -or
-                                $version -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11')))
+                                $version -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12')))
     {
         throw "Scene ID or format version is invalid: $($File.FullName)"
     }
