@@ -42,7 +42,8 @@ if(NOT TARGET Cue.Script OR NOT TARGET SdkGameModule OR NOT TARGET SdkGameModule
     message(FATAL_ERROR "The game API or module is unavailable")
 endif()
 if(CUE_GAME_BUILD_APP)
-    if(NOT TARGET Cue.GameApp OR NOT TARGET Cue.GameAppPackage OR NOT TARGET Cue.GameHost.Windows)
+    if(NOT TARGET Cue.GameApp OR NOT TARGET Cue.GameAppPackage OR NOT TARGET Cue.GameHost.Windows OR
+       NOT TARGET CueAssetCooker)
         message(FATAL_ERROR "The independent App target is missing")
     endif()
     get_target_property(taskOutputName Cue.GameApp OUTPUT_NAME)

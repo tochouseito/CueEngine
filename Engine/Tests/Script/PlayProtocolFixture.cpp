@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 20, 4);
+    append(a_bytes, 22, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -205,6 +205,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 // 色の上書き Flag まで正しく送り、Material ID だけを不正にする
                 append(payload, 0, 4);
                 append(payload, 0, 4);
+                append(payload, 0, 4); // Animation なし
             }
             const bool hasWrongIdCount = module.find(L"id-count") != std::wstring::npos;
             append(payload, hasWrongIdCount ? 1 : 0, 4);
@@ -272,8 +273,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 append(payload, 4, 4);
                 append(payload, hasInvalidLoop ? 2 : 0, 4);
                 append(payload, hasInvalidBlend ? 2 : 1, 4);
+                append(payload, 0, 4); // Sprite
+                real(payload, 0.0f); // Drag
+                real(payload, 0.0f); // Noise
+                real(payload, 0.0f); // Attractor
                 text(payload, "");
             }
+            append(payload, 0, 4); // Line Renderer なし
             message(bytes, 106, static_cast<std::uint32_t>(payload.size()), session,
                     module.find(L"request") != std::wstring::npos ? *request + 1 : *request);
             bytes.insert(bytes.end(), payload.begin(), payload.end());

@@ -1,0 +1,466 @@
+#include <charconv>
+#include <cstddef>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <Assets/AssetCatalog.h>
+#include <Assets/DataTable.h>
+#include <Assets/DiffuseIbl.h>
+#include <Assets/ModelAsset.h>
+#include <Assets/SpecularIbl.h>
+#include <Assets/TextureData.h>
+#include <Foundation/Uuid.h>
+#include <Foundation/Windows/UtfConversion.h>
+#include <Platform/FileSystem.h>
+#include <Platform/Windows/WindowsFileSystem.h>
+
+namespace
+{
+/// @brief 文字列を JSON の所有値へ変換し、診断や表示名から Protocol 行を追加させない
+std::string quoted(std::string_view a_text)
+{
+    std::string text = "\"";
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto character : a_text)
+    {
+        const auto byte = static_cast<unsigned char>(character);
+        if (character == '"' || character == '\\')
+        {
+            text += '\\';
+            text += character;
+        }
+        else if (byte < 32)
+        {
+            text += "\\u00";
+            text += hex[byte >> 4];
+            text += hex[byte & 15];
+        }
+        else
+        {
+            text += character;
+        }
+    }
+    return text + '"';
+}
+
+/// @brief 専用の Cook 出力を新規作成し、別の処理が先に作成した File を上書きしない
+cue::Result<void> write_cooked_payload(cue::IFileSystem &a_files, const cue::Path &a_path,
+                                      std::span<const std::byte> a_payload)
+{
+    auto output = a_files.open(a_path, {cue::FileAccess::Write, cue::FileCreation::CreateNew, false});
+    if (!output.has_value())
+    {
+        return cue::Result<void>::failure(*output.try_error());
+    }
+    auto file = output.take_value();
+    while (!a_payload.empty())
+    {
+        const auto written = file->write(a_payload);
+        if (!written.has_value())
+        {
+            return cue::Result<void>::failure(*written.try_error());
+        }
+        if (*written.try_value() == 0 || *written.try_value() > a_payload.size())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "AssetCooker.cook_payload.write"});
+        }
+        a_payload = a_payload.subspan(*written.try_value());
+    }
+    auto flushed = file->flush();
+    return flushed.has_value() ? file->close() : std::move(flushed);
+}
+
+/// @brief 製品の DDS Header に揃え、元の圧縮 Block と Mip をそのまま Cook の作業先に書く
+cue::Result<void> cook_dds(cue::IFileSystem &a_files, std::string_view a_source, std::string_view a_output,
+                           std::string_view a_colorSpace, bool a_prefilterSpecular)
+{
+    const auto source = cue::Path::create(a_source);
+    const auto output = cue::Path::create(a_output);
+    if (!source.has_value() || !source.try_value()->is_absolute() || !cue::is_dds_texture_source(*source.try_value()) ||
+        !output.has_value() || !output.try_value()->is_absolute() || !cue::is_dds_texture_source(*output.try_value()) ||
+        (a_colorSpace != "sRGB" && a_colorSpace != "Linear"))
+    {
+        return cue::Result<void>::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_dds.arguments"});
+    }
+    const auto bytes = a_files.read_all(*source.try_value(), cue::k_maxDdsSize);
+    if (!bytes.has_value())
+    {
+        return cue::Result<void>::failure(*bytes.try_error());
+    }
+    const auto colorSpace = a_colorSpace == "sRGB" ? cue::TextureColorSpace::Srgb : cue::TextureColorSpace::Linear;
+    if (a_prefilterSpecular)
+    {
+        const auto decoded = cue::decode_source_texture_dds(*bytes.try_value(), colorSpace);
+        if (!decoded.has_value())
+        {
+            return cue::Result<void>::failure(*decoded.try_error());
+        }
+        const auto filtered = cue::prefilter_specular_ibl(*decoded.try_value());
+        if (!filtered.has_value())
+        {
+            return cue::Result<void>::failure(*filtered.try_error());
+        }
+        const auto encoded = cue::encode_texture_dds(*filtered.try_value());
+        return encoded.has_value() ? write_cooked_payload(a_files, *output.try_value(), *encoded.try_value())
+                                   : cue::Result<void>::failure(*encoded.try_error());
+    }
+    const auto cooked = cue::cook_source_texture_dds(*bytes.try_value(), colorSpace);
+    if (!cooked.has_value())
+    {
+        return cue::Result<void>::failure(*cooked.try_error());
+    }
+    return write_cooked_payload(a_files, *output.try_value(), *cooked.try_value());
+}
+
+/// @brief Cook 済み DDS から Scene に収録する線形 RGB の SH 係数列を作る
+cue::Result<std::string> cook_diffuse_ibl(cue::IFileSystem &a_files, std::string_view a_source)
+{
+    using cookResult = cue::Result<std::string>;
+    const auto source = cue::Path::create(a_source);
+    if (!source.has_value() || !source.try_value()->is_absolute() || !cue::is_dds_texture_source(*source.try_value()))
+    {
+        return cookResult::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_diffuse_ibl.source"});
+    }
+    const auto bytes = a_files.read_all(*source.try_value(), cue::k_maxDdsSize);
+    if (!bytes.has_value())
+    {
+        return cookResult::failure(*bytes.try_error());
+    }
+    const auto texture = cue::decode_texture_dds(*bytes.try_value());
+    if (!texture.has_value())
+    {
+        return cookResult::failure(*texture.try_error());
+    }
+    const auto coefficients = cue::project_diffuse_ibl(*texture.try_value());
+    if (!coefficients.has_value())
+    {
+        return cookResult::failure(*coefficients.try_error());
+    }
+    std::string text;
+    for (const auto &coefficient : *coefficients.try_value())
+    {
+        const float rgb[]{coefficient.x, coefficient.y, coefficient.z};
+        for (const auto value : rgb)
+        {
+            if (!text.empty())
+            {
+                text += ',';
+            }
+            char digits[32];
+            const auto written = std::to_chars(digits, digits + sizeof(digits), value);
+            if (written.ec != std::errc{})
+            {
+                return cookResult::failure({cue::ErrorCategory::InvalidState, "AssetCooker.cook_diffuse_ibl.format"});
+            }
+            text.append(digits, written.ptr);
+        }
+    }
+    return cookResult::success(std::move(text));
+}
+
+/// @brief 呼出側が確保した空の作業 Directory へ検証済み Table Payload だけを書き出す
+cue::Result<std::vector<std::string>> cook_tables(cue::IFileSystem &a_files,
+                                               const std::map<std::string, std::string> &a_arguments)
+{
+    using CookResult = cue::Result<std::vector<std::string>>;
+    const auto content = a_arguments.find("--content");
+    const auto output = a_arguments.find("--output");
+    if (a_arguments.size() != 2 || content == a_arguments.end() || output == a_arguments.end())
+    {
+        return CookResult::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_tables.arguments"});
+    }
+    auto root = cue::Path::create(content->second);
+    auto destination = cue::Path::create(output->second);
+    if (!root.has_value() || !root.try_value()->is_absolute() ||
+        !destination.has_value() || !destination.try_value()->is_absolute())
+    {
+        return CookResult::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_tables.absolute_path"});
+    }
+
+    // 途中の Junction や Symlink も検出し、既存の作業結果・素材を上書きさせない
+    for (auto directory = *destination.try_value();;)
+    {
+        const auto info = a_files.stat(directory);
+        if (!info.has_value())
+        {
+            return CookResult::failure(*info.try_error());
+        }
+        if (!*info.try_value() || info.try_value()->value().type != cue::FileType::Directory)
+        {
+            return CookResult::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_tables.directory"});
+        }
+        auto parent = directory.parent();
+        if (parent.utf8() == directory.utf8())
+        {
+            break;
+        }
+        directory = std::move(parent);
+    }
+    const auto existing = a_files.list_directory(*destination.try_value());
+    if (!existing.has_value())
+    {
+        return CookResult::failure(*existing.try_error());
+    }
+    if (!existing.try_value()->empty())
+    {
+        return CookResult::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_tables.output_not_empty"});
+    }
+
+    auto tables = cue::cook_data_tables(a_files, *root.try_value());
+    if (!tables.has_value())
+    {
+        return CookResult::failure(*tables.try_error());
+    }
+    std::vector<std::string> ids;
+    ids.reserve(tables.try_value()->size());
+    for (auto &table : *tables.try_value())
+    {
+        if (!cue::is_valid_uuid_text(table.assetId) || table.payload.empty())
+        {
+            return CookResult::failure({cue::ErrorCategory::InvalidArgument, "AssetCooker.cook_tables.payload"});
+        }
+        const auto path = destination.try_value()->join(table.assetId + ".tablebin");
+        if (!path.has_value())
+        {
+            return CookResult::failure(*path.try_error());
+        }
+        const auto written = write_cooked_payload(a_files, *path.try_value(), table.payload);
+        if (!written.has_value())
+        {
+            return CookResult::failure(*written.try_error());
+        }
+        ids.push_back(std::move(table.assetId));
+    }
+    return CookResult::success(std::move(ids));
+}
+
+/// @brief 全 Payload の書き込み成功後、作業 Directory から読める ID を一度だけ stdout へ返す
+void respond_tables(const std::vector<std::string> &a_ids)
+{
+    std::string json = "{\"schemaVersion\":1,\"success\":true,\"tables\":[";
+    for (const auto &id : a_ids)
+    {
+        if (json.back() != '[')
+        {
+            json += ',';
+        }
+        json += quoted(id);
+    }
+    json += "]}\n";
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    std::fflush(stdout);
+}
+
+/// @brief Cook は検証済み描画 Asset のみを受け取り、Editor と同じ規則で参照を解釈する
+cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::AssetCatalog &a_catalog)
+{
+    std::string json = "{\"schemaVersion\":3,\"success\":true,\"assets\":[";
+    const auto append = [&](unsigned int a_kind, std::string_view a_id, const cue::Path &a_path)
+    {
+        if (json.back() != '[')
+        {
+            json += ',';
+        }
+        json += "{\"kind\":" + std::to_string(a_kind) + ",\"id\":" + quoted(a_id) +
+                ",\"source\":" + quoted(a_path.utf8());
+    };
+    for (const auto &texture : a_catalog.textures())
+    {
+        append(1, texture.assetId, texture.source);
+        json += ",\"colorSpace\":";
+        json += texture.colorSpace == cue::TextureColorSpace::Srgb ? "\"sRGB\"" : "\"Linear\"";
+        json += ",\"includeInPackage\":";
+        json += texture.isPackageRequested ? "true}" : "false}";
+    }
+    for (const auto &material : a_catalog.materials())
+    {
+        append(2, material.assetId, material.source);
+        json += ",\"textureId\":" + quoted(material.baseColorTexture.value_or("")) +
+                ",\"metallicRoughnessTextureId\":" + quoted(material.metallicRoughnessTexture.value_or("")) +
+                ",\"formatVersion\":" + std::to_string(cue::material_asset_format_version(material)) +
+                ",\"definition\":" + quoted(cue::serialize_material_asset(material)) + '}';
+    }
+    for (const auto &effect : a_catalog.effects())
+    {
+        append(9, effect.assetId, effect.source);
+        json += ",\"textureIds\":[";
+        for (const auto textureId : cue::effect_texture_asset_ids(effect))
+        {
+            if (json.back() != '[')
+            {
+                json += ',';
+            }
+            json += quoted(textureId);
+        }
+        json += "],\"definition\":" + quoted(cue::serialize_effect_asset(effect)) + '}';
+    }
+    for (const auto &model : a_catalog.models())
+    {
+        const auto header = cue::read_model_asset_header(a_files, model.source);
+        if (!header.has_value())
+        {
+            return cue::Result<void>::failure(*header.try_error());
+        }
+        const auto &value = *header.try_value();
+        if (value.asset.assetId != model.assetId || value.asset.materialAssetId != model.materialAssetId ||
+            value.asset.meshes != model.meshes || value.asset.materialSlots != model.materialSlots ||
+            value.asset.lodLevels != model.lodLevels || value.asset.isSkinned != model.isSkinned)
+        {
+            return cue::Result<void>::failure(
+                {cue::ErrorCategory::InvalidState, "AssetCooker.model_changed:" + model.assetId});
+        }
+        std::set<std::string_view> materialIds;
+        if (model.materialAssetId)
+        {
+            materialIds.insert(*model.materialAssetId);
+        }
+        for (const auto &slot : model.materialSlots)
+        {
+            if (slot.materialAssetId)
+            {
+                materialIds.insert(*slot.materialAssetId);
+            }
+        }
+        append(3, model.assetId, model.source);
+        json += ",\"formatVersion\":" + std::to_string(value.formatVersion) +
+                ",\"fileSize\":" + std::to_string(value.fileSize) + ",\"materialIds\":[";
+        for (const auto id : materialIds)
+        {
+            if (json.back() != '[')
+            {
+                json += ',';
+            }
+            json += quoted(id);
+        }
+        // Pack 生成時に索引の依存と一致する、Geometry を除いた Header を渡す
+        json += "],\"header\":\"";
+        constexpr char hex[] = "0123456789ABCDEF";
+        for (const auto byte : value.bytes)
+        {
+            const auto number = std::to_integer<unsigned int>(byte);
+            json += hex[number >> 4];
+            json += hex[number & 15];
+        }
+        json += "\"}";
+    }
+    json += "]}\n";
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    std::fflush(stdout);
+    return cue::Result<void>::success();
+}
+
+/// @brief 既知の Flag を一度ずつ読み、Path も Shell を介さない個別引数として受け取る
+cue::Result<std::map<std::string, std::string>> read_arguments(int a_count, wchar_t **a_arguments)
+{
+    if (a_count < 4 || a_count > 10 || a_count % 2 != 0)
+    {
+        return cue::Result<std::map<std::string, std::string>>::failure(
+            {cue::ErrorCategory::InvalidArgument, "AssetCooker.arguments"});
+    }
+    std::map<std::string, std::string> values;
+    for (int index = 2; index < a_count; index += 2)
+    {
+        auto flag = cue::utf16_to_utf8(a_arguments[index]);
+        auto value = cue::utf16_to_utf8(a_arguments[index + 1]);
+        if (!flag.has_value() || !value.has_value() || value.try_value()->empty() || values.contains(*flag.try_value()))
+        {
+            return cue::Result<std::map<std::string, std::string>>::failure(
+                {cue::ErrorCategory::InvalidArgument, "AssetCooker.arguments"});
+        }
+        values.emplace(flag.take_value(), value.take_value());
+    }
+    return cue::Result<std::map<std::string, std::string>>::success(std::move(values));
+}
+
+/// @brief 失敗時も stdout の一行で Cook の呼出元へ診断を返す
+int respond_status(bool a_isSuccess, std::string_view a_message)
+{
+    const auto json = "{\"schemaVersion\":1,\"success\":" + std::string(a_isSuccess ? "true" : "false") +
+                      ",\"message\":" + quoted(a_message) + "}\n";
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    std::fflush(stdout);
+    return a_isSuccess ? 0 : 1;
+}
+} // namespace
+
+/// @brief アセットの検証と Cook を独立したホスト Process で実行する
+int wmain(int a_count, wchar_t **a_arguments)
+{
+    try
+    {
+        auto arguments = read_arguments(a_count, a_arguments);
+        if (const auto *error = arguments.try_error())
+        {
+            return respond_status(false, error->operation);
+        }
+        auto createdFiles = cue::create_windows_file_system();
+        if (const auto *error = createdFiles.try_error())
+        {
+            return respond_status(false, error->operation);
+        }
+
+        auto files = createdFiles.take_value();
+        const auto &values = *arguments.try_value();
+        const std::wstring_view command(a_arguments[1]);
+        if (command == L"catalog-render-assets" && values.size() == 1 && values.contains("--content"))
+        {
+            const auto path = cue::Path::create(values.at("--content"));
+            if (!path.has_value() || !path.try_value()->is_absolute())
+            {
+                return respond_status(false, "AssetCooker.absolute_content");
+            }
+            auto catalog = cue::AssetCatalog::load(*files, *path.try_value());
+            if (const auto *error = catalog.try_error())
+            {
+                return respond_status(false, error->operation);
+            }
+            const auto rendered = respond_render_assets(*files, *catalog.try_value());
+            if (const auto *error = rendered.try_error())
+            {
+                return respond_status(false, error->operation);
+            }
+            return 0;
+        }
+        if (command == L"cook-tables")
+        {
+            auto tables = cook_tables(*files, values);
+            if (const auto *error = tables.try_error())
+            {
+                return respond_status(false, error->operation);
+            }
+            respond_tables(*tables.try_value());
+            return 0;
+        }
+        if (command == L"cook-dds" && values.contains("--source") && values.contains("--output") &&
+            values.contains("--color-space"))
+        {
+            const bool prefilter = values.contains("--specular-ibl") && values.at("--specular-ibl") == "true";
+            if (values.size() != (prefilter ? 4u : 3u))
+            {
+                return respond_status(false, "AssetCooker.cook_dds.arguments");
+            }
+            const auto cooked = cook_dds(*files, values.at("--source"), values.at("--output"),
+                                         values.at("--color-space"), prefilter);
+            return respond_status(cooked.has_value(), cooked.has_value() ? "Cooked DDS" : cooked.try_error()->operation);
+        }
+        if (command == L"cook-diffuse-ibl" && values.size() == 1 && values.contains("--source"))
+        {
+            const auto coefficients = cook_diffuse_ibl(*files, values.at("--source"));
+            return respond_status(coefficients.has_value(), coefficients.has_value() ? *coefficients.try_value()
+                                                                                      : coefficients.try_error()->operation);
+        }
+        return respond_status(false, "AssetCooker.arguments");
+    }
+    catch (...)
+    {
+        // Allocation 失敗の境界でも追加確保を行わず、Protocol の形だけを保持する
+        std::fputs("{\"schemaVersion\":1,\"success\":false,\"message\":\"AssetCooker.exception\"}\n", stdout);
+        return 2;
+    }
+}

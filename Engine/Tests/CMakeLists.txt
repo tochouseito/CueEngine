@@ -204,24 +204,23 @@ if(WIN32)
                                                                Cue.Foundation.Windows Cue.WindowsHost Cue.Project Cue.Scene)
     add_test(NAME Cue.Renderer.DX12.SceneRenderer COMMAND CueDX12SceneRendererTests)
     add_test(NAME Cue.Renderer.DX12.SpotLight COMMAND CueDX12SceneRendererTests --spotlight)
-    set_tests_properties(Cue.Renderer.DX12.SpotLight PROPERTIES TIMEOUT 30)
     add_test(NAME Cue.Renderer.DX12.PointLightShadow COMMAND CueDX12SceneRendererTests --point-shadow)
     add_test(NAME Cue.Renderer.DX12.DiffuseModels COMMAND CueDX12SceneRendererTests --diffuse-models)
     add_test(NAME Cue.Renderer.DX12.AlphaMask COMMAND CueDX12SceneRendererTests --alpha-mask)
     add_test(NAME Cue.Renderer.DX12.GpuOcclusionCells COMMAND CueDX12SceneRendererTests --gpu-cells)
-    set_tests_properties(Cue.Renderer.DX12.GpuOcclusionCells PROPERTIES TIMEOUT 180)
     add_test(NAME Cue.Renderer.DX12.EffectParticles COMMAND CueDX12SceneRendererTests --particles)
-    set_tests_properties(Cue.Renderer.DX12.EffectParticles PROPERTIES TIMEOUT 180)
     add_test(NAME Cue.Renderer.DX12.Vignette COMMAND CueDX12SceneRendererTests --vignette)
     add_test(NAME Cue.Renderer.DX12.SkeletalAnimation COMMAND CueDX12SceneRendererTests --skeletal-animation)
     add_test(NAME Cue.Renderer.DX12.Skybox COMMAND CueDX12SceneRendererTests --skybox)
-    set_tests_properties(Cue.Renderer.DX12.Vignette PROPERTIES TIMEOUT 30)
-    set_tests_properties(Cue.Renderer.DX12.PointLightShadow PROPERTIES TIMEOUT 45)
+    # WARP で Shader と複数 View の Pipeline を初回生成する時間も含める。
+    set_tests_properties(Cue.Renderer.DX12.SceneRenderer Cue.Renderer.DX12.SpotLight
+        Cue.Renderer.DX12.PointLightShadow Cue.Renderer.DX12.DiffuseModels Cue.Renderer.DX12.AlphaMask
+        Cue.Renderer.DX12.GpuOcclusionCells Cue.Renderer.DX12.EffectParticles Cue.Renderer.DX12.Vignette
+        Cue.Renderer.DX12.SkeletalAnimation Cue.Renderer.DX12.Skybox PROPERTIES TIMEOUT 240)
     add_executable(CueDX12SceneHiZTests Renderer/DX12SceneHiZTests.cpp)
     target_include_directories(CueDX12SceneHiZTests PRIVATE ../Source/Renderer/DX12/Private)
     target_link_libraries(CueDX12SceneHiZTests PRIVATE Cue.Renderer.DX12)
     add_test(NAME Cue.Renderer.DX12.SceneHiZ COMMAND CueDX12SceneHiZTests)
-    set_tests_properties(Cue.Renderer.DX12.SceneRenderer PROPERTIES TIMEOUT 30)
     # Copy Queue の実転送・Page 共有・Fence と借用に基づく遅延破棄を WARP で検証する
     add_executable(CueDX12MeshPoolTests Renderer/DX12MeshPoolTests.cpp)
     target_link_libraries(CueDX12MeshPoolTests PRIVATE Cue.Renderer.DX12)
@@ -662,7 +661,8 @@ if(WIN32)
     target_link_libraries(CueEditorProjectSwitchTests PRIVATE
         Cue.EditorHost Cue.Renderer.DX12 Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Editor.ProjectSwitch COMMAND CueEditorProjectSwitchTests)
-    set_tests_properties(Cue.Editor.ProjectSwitch PROPERTIES TIMEOUT 60)
+    # Single と Worker の各ケースが WARP Renderer を初期化する。
+    set_tests_properties(Cue.Editor.ProjectSwitch PROPERTIES TIMEOUT 240)
     cue_copy_shader_runtime(CueEditorProjectSwitchTests)
     add_executable(CueEditorSceneViewDebugTests EditorHost/EditorSceneViewDebugTests.cpp)
     target_include_directories(CueEditorSceneViewDebugTests PRIVATE ../Source/EditorHost/Private)
@@ -763,7 +763,7 @@ if(WIN32)
     set_tests_properties(Cue.Project.GameCMake PROPERTIES TIMEOUT 90)
     get_property(taskAppDxcDirectory GLOBAL PROPERTY CUE_DXC_RUNTIME_DIR)
     add_test(NAME Cue.Project.GameAppCMake COMMAND "${CMAKE_COMMAND}"
-        "-DCUE_PROJECT_TOOL=$<TARGET_FILE:CueProjectTool>"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
         "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/ProjectCMakeFixtures"
         "-DCUE_GENERATOR=${CMAKE_GENERATOR}"

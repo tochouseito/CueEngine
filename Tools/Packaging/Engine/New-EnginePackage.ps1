@@ -40,7 +40,7 @@ if (-not $SkipBuild)
     {
         & cmake --preset windows-vs2026 -B $buildRoot '-DBUILD_TESTING=OFF' '-DCUE_GAME_PROJECT=' '-DCUE_DISTRIBUTION_BUILD=ON'
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Configure failed' }
-        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool --parallel
+        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool CueAssetCooker --parallel
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Build failed' }
     }
     finally { Pop-Location }
@@ -98,6 +98,7 @@ try
     # SDK で再ビルドする Editor と Runtime の依存 File を vcpkg の所有リストから選ぶ
     # Assimp は配布 Editor に静的リンクし、Game SDK に Library や Header を持ち込まない
     $dependencies = Join-Path $engineRoot 'ThirdParty/vcpkg_installed'
+    $portMetadata = '(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json|vcpkg-spdx-resources\.json)'
     foreach ($portName in @('imgui', 'imguizmo', 'joltphysics', 'libogg', 'libvorbis', 'meshoptimizer'))
     {
         $fileLists = @(Get-ChildItem -LiteralPath (Join-Path $dependencies 'vcpkg/info') `
@@ -113,7 +114,7 @@ try
             # 階層付き Header と CMake Target、両構成の静的 Library を同じ配置で配布する
             $allowedPath = '^x64-windows/(include/Jolt/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.(h|inl|cmake|natvis|gliffy)|' +
                 '(debug/)?lib/Jolt\.lib|share/Jolt/JoltConfig(-[a-z]+)?\.cmake|' +
-                'share/joltphysics/(copyright|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+                'share/joltphysics/' + $portMetadata + ')$'
         }
         if ($portName -cin @('libogg', 'libvorbis'))
         {
@@ -123,7 +124,7 @@ try
             $allowedPath = '^x64-windows/(include/' + $headerDirectory + '/[a-zA-Z0-9_]+\.h|' +
                 '(debug/)?(lib/' + $audioName + '\.lib|bin/' + $audioName + '\.dll)|' +
                 'share/' + $config + '(Config(Version)?|Targets(-[a-z]+)?)\.cmake|' +
-                'share/' + $portName + '/(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+                'share/' + $portName + '/' + $portMetadata + ')$'
             $files = @($files | Where-Object { $_ -cnotmatch '\.(pdb|pc)$' })
         }
         foreach ($name in $files)
@@ -170,11 +171,11 @@ try
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $editorDirectory $name), $false) }
     }
     Copy-CuePackageTree (Join-Path $binaries 'EngineResources') (Join-Path $editorDirectory 'EngineResources')
-    foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb'))
+    foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb', 'CueAssetCooker.exe', 'CueAssetCooker.pdb'))
     {
         $file = Join-Path $binaries $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $toolDirectory $name), $false) }
-        elseif ($name.EndsWith('.exe')) { throw 'ProjectTool executable is missing' }
+        elseif ($name.EndsWith('.exe')) { throw "Required tool executable is missing: $name" }
     }
 
     # 再配布一覧に属する Retail CRT のみを app-local に配置する

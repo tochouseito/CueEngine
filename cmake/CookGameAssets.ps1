@@ -7,7 +7,7 @@ param(
     [string]$TargetArchitecture = 'x64',
     [switch]$PackStartupScene,
     [ValidateNotNullOrEmpty()][string]$ShaderManifest,
-    [Alias('DataTableCooker')][ValidateNotNullOrEmpty()][string]$ProjectTool)
+    [Alias('DataTableCooker', 'ProjectTool')][ValidateNotNullOrEmpty()][string]$AssetCooker)
 
 $ErrorActionPreference = 'Stop'
 $texconvVersion = 'may2026'
@@ -300,7 +300,7 @@ function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
 {
     if (-not [IO.File]::Exists($Tool))
     {
-        throw 'Render assets require CueProjectTool'
+        throw 'Render assets require CueAssetCooker'
     }
     # Tool は UTF-8 の JSON を返す。日本語の Content 名をコードページに依存させない
     $previousEncoding = [Console]::OutputEncoding
@@ -422,7 +422,7 @@ function Add-CueCookedTables(
 {
     if (-not $Cooker -or -not [IO.Path]::IsPathFullyQualified($Cooker) -or -not [IO.File]::Exists($Cooker))
     {
-        throw 'ProjectTool is required to cook registered data tables'
+        throw 'CueAssetCooker is required to cook registered data tables'
     }
     $directory = Join-Path $OutputDirectory ('.tables-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory) | Out-Null
@@ -1004,7 +1004,7 @@ while ($directories.Count -ne 0)
 }
 if ($hasRenderAssets)
 {
-    Add-CueRenderAssets $assets $ProjectTool $ContentRoot
+    Add-CueRenderAssets $assets $AssetCooker $ContentRoot
 }
 if ($PackStartupScene)
 {
@@ -1018,7 +1018,7 @@ if ($hasDataTables)
     {
         throw 'Registered data tables require -PackStartupScene'
     }
-    Add-CueCookedTables $assets $ProjectTool $ContentRoot $outputDirectory
+    Add-CueCookedTables $assets $AssetCooker $ContentRoot $outputDirectory
 }
 # 実行時読込み向けの明示指定を収録対象に加える。起動 Scene の依存情報には含めない
 $selected = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
@@ -1215,7 +1215,7 @@ try
         {
             # 元画像の DDS は Block と Mip を保ち、Header だけを製品と同じ形式に揃える
             $options = if ($prefilter) { @('--specular-ibl', 'true') } else { @() }
-            $process = & $ProjectTool cook-dds --source $asset.Source.FullName --output $outputTexture --color-space $asset.ColorSpace @options
+            $process = & $AssetCooker cook-dds --source $asset.Source.FullName --output $outputTexture --color-space $asset.ColorSpace @options
             if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($outputTexture))
             {
                 throw "DDS cook failed: $($asset.Source.FullName)`n$($process -join "`n")"
@@ -1277,7 +1277,7 @@ try
         $coefficients = ''
         if (-not $diffuseIblByTexture.TryGetValue($textureId, [ref]$coefficients))
         {
-            $process = & $ProjectTool cook-diffuse-ibl --source $assets[$textureId].Cooked.FullName
+            $process = & $AssetCooker cook-diffuse-ibl --source $assets[$textureId].Cooked.FullName
             if ($LASTEXITCODE -ne 0)
             {
                 throw "Diffuse IBL cook failed: $($asset.Source.FullName)`n$($process -join "`n")"

@@ -528,13 +528,13 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Runtime.txt" CONTENT "${taskRuntimeList}\n")
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Licenses.txt" CONTENT "${taskLicenseList}\n")
     set(taskShaderManifest "${a_binary}/AppLists/$<CONFIG>/CookedShaders.json")
-    set(taskTableCookerTarget)
-    if(TARGET CueProjectTool)
-        set(taskTableCooker "$<TARGET_FILE:CueProjectTool>")
-        set(taskTableCookerTarget CueProjectTool)
+    set(taskAssetCookerTarget)
+    if(TARGET CueAssetCooker)
+        set(taskAssetCooker "$<TARGET_FILE:CueAssetCooker>")
+        set(taskAssetCookerTarget CueAssetCooker)
     else()
-        get_filename_component(taskTableCooker
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Bin/Tools/CueProjectTool.exe" ABSOLUTE)
+        get_filename_component(taskAssetCooker
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Bin/Tools/CueAssetCooker.exe" ABSOLUTE)
     endif()
     set(taskPackageCommand "${CMAKE_COMMAND}"
         "-DCUE_APP_SOURCE=${taskRuntime}"
@@ -553,7 +553,7 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
         "-DCUE_APP_CONTENT_ROOT=${a_content}"
         "-DCUE_APP_COOK_CACHE=${a_binary}/Tools"
         "-DCUE_APP_SHADER_MANIFEST=${taskShaderManifest}"
-        "-DCUE_APP_TABLE_COOKER=${taskTableCooker}"
+        "-DCUE_APP_ASSET_COOKER=${taskAssetCooker}"
         "-DCUE_APP_RUNTIME_LIST=${a_binary}/AppLists/$<CONFIG>/Runtime.txt"
         "-DCUE_APP_LICENSE_LIST=${a_binary}/AppLists/$<CONFIG>/Licenses.txt")
     set(taskPublisher "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PublishGameApp.cmake")
@@ -571,7 +571,7 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
     add_custom_target(${taskApplication}.PackageInputs
         COMMAND ${taskPackageCommand} "-DCUE_APP_INPUTS_SOURCE=${taskInputs}" -P "${taskPublisher}"
         BYPRODUCTS "${taskInputs}" "${a_binary}/AppLists/$<CONFIG>/StartupScene.id"
-        DEPENDS ${taskApplication}.ProductRuntime ${taskApplication}.ShaderCook ${taskTableCookerTarget}
+        DEPENDS ${taskApplication}.ProductRuntime ${taskApplication}.ShaderCook ${taskAssetCookerTarget}
         VERBATIM)
     target_sources(${taskApplication} PRIVATE "${taskInputs}")
     add_dependencies(${taskApplication} ${taskApplication}.PackageInputs)

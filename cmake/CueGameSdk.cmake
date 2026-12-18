@@ -60,18 +60,22 @@ function(cue_add_standalone_game_project a_file)
     endforeach()
 
     if(CUE_GAME_BUILD_APP)
-        # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の ProjectTool を Cook に使う
-        foreach(taskModule IN ITEMS Memory Assets Audio ECS Platform Project Jobs Scene RenderData Profiler Logging
+        # 選択した SDK が同梱する依存を、ゲームの検索 Path より先に使う。
+        set(taskGamePackagePrefixes "${CMAKE_PREFIX_PATH}")
+        if(CUE_GAME_PLATFORM STREQUAL "Windows" AND CUE_GAME_ARCHITECTURE STREQUAL "x64")
+            list(PREPEND CMAKE_PREFIX_PATH "${taskSdkRoot}/ThirdParty/vcpkg_installed/x64-windows")
+        endif()
+        foreach(taskModule IN ITEMS Memory Assets Audio ECS Platform Project Jobs Scene RenderData Animation Profiler Logging
                 Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime Physics SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
             add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}" "${PROJECT_BINARY_DIR}/${taskModule}")
         endforeach()
         if(NOT EXISTS "${taskSdkRoot}/engine.cueengine")
-            foreach(taskModule IN ITEMS EngineInstallation ProjectTools ProjectTool)
-                add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}"
-                    "${PROJECT_BINARY_DIR}/${taskModule}" EXCLUDE_FROM_ALL)
-            endforeach()
+            # 配布 SDK では同梱の Asset Cooker、ソースからの Build では Tool Target を使う。
+            add_subdirectory("${taskSdkRoot}/Engine/Source/Assets/Tools"
+                "${PROJECT_BINARY_DIR}/Assets/Tools" EXCLUDE_FROM_ALL)
         endif()
+        set(CMAKE_PREFIX_PATH "${taskGamePackagePrefixes}")
     endif()
 
     # ゲーム自身の CMake では Source / Binary Root をゲームの値として公開する
