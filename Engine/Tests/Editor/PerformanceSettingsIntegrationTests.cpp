@@ -39,6 +39,8 @@ bool advance_until(cue::EditorHost &a_host, std::uint64_t a_after, std::chrono::
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    std::fprintf(stderr, "No rendered frame beyond %llu within %lld ms\n", static_cast<unsigned long long>(a_after),
+                 static_cast<long long>(a_timeout.count()));
     return false;
 }
 
@@ -65,13 +67,24 @@ int test_reconfiguration()
     descriptor.objects.push_back(std::move(camera));
     auto scene = cue::Scene::create(std::move(descriptor));
     if (!scene.has_value())
+    {
+        std::fprintf(stderr, "create scene failed: %s\n", scene.try_error()->operation.c_str());
         return 1;
+    }
     config.initialScene = scene.take_value();
     config.window.clientSize = {320, 240};
     config.imgui.settingsFile.clear();
     config.frame.maxFps = 1;
     cue::EditorHost host(std::move(config));
-    if (!host.initialize().has_value() || !advance_until(host, 0, std::chrono::seconds(3)))
+    const auto initialized = host.initialize();
+    if (!initialized.has_value())
+    {
+        std::fprintf(stderr, "initialize editor failed: %s\n", initialized.try_error()->operation.c_str());
+        return 1;
+    }
+    // 最初の描画と枠の再構成では、WARP での Pipeline 準備も含めて Frame の進行を待つ。
+    constexpr auto k_sceneFrameTimeout = std::chrono::seconds(30);
+    if (!advance_until(host, 0, k_sceneFrameTimeout))
     {
         return 1;
     }
@@ -93,7 +106,7 @@ int test_reconfiguration()
             auto before = host.frame_progress();
             if (!before.has_value() || !host.request_performance_settings(request).has_value() ||
                 !host.has_pending_performance_settings() ||
-                !advance_until(host, before.try_value()->submittedFrames, std::chrono::seconds(3)))
+                !advance_until(host, before.try_value()->submittedFrames, k_sceneFrameTimeout))
             {
                 return 2;
             }

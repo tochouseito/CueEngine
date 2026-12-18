@@ -538,7 +538,8 @@ if(WIN32)
     add_executable(CuePerformanceSettingsIntegrationTests Editor/PerformanceSettingsIntegrationTests.cpp)
     target_link_libraries(CuePerformanceSettingsIntegrationTests PRIVATE Cue.EditorHost Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.EditorHost.PerformanceSettings COMMAND CuePerformanceSettingsIntegrationTests)
-    set_tests_properties(Cue.EditorHost.PerformanceSettings PROPERTIES TIMEOUT 30)
+    # 各設定切替で描画 Graph を再構築するため、WARP での合計時間を確保する。
+    set_tests_properties(Cue.EditorHost.PerformanceSettings PROPERTIES TIMEOUT 300)
 
     # Editor 起動時の Workspace 生成が、追跡済み Sample の Directory に書き込まないようにする
     set(taskProjectFixtures "${CMAKE_CURRENT_BINARY_DIR}/ProjectFixtures")
@@ -551,19 +552,18 @@ if(WIN32)
     add_dependencies(CueWindowsHostProcessTests CueEditorHost)
     add_test(NAME Cue.EditorHost.Process COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain
              "${taskEditorSample}/RotateCube.cueproj")
-    set_tests_properties(Cue.EditorHost.Process PROPERTIES TIMEOUT 15)
     add_test(NAME Cue.EditorHost.NoProject COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain)
     set_tests_properties(Cue.EditorHost.NoProject PROPERTIES TIMEOUT 15)
     # GPU Resize の成否と区別し、Worker 表示中の Window 状態変更と終了応答を確認する
     add_test(NAME Cue.EditorHost.ResizeMinimizeRestore
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --resize
              "${taskEditorSample}/RotateCube.cueproj")
-    set_tests_properties(Cue.EditorHost.ResizeMinimizeRestore PROPERTIES TIMEOUT 20)
+    set_tests_properties(Cue.EditorHost.ResizeMinimizeRestore PROPERTIES TIMEOUT 240)
     # 実行 File の配置先とは別の CWD から、相対 Project 引数で起動する
     add_test(NAME Cue.EditorHost.ProjectRelative
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain "RotateCube/RotateCube.cueproj")
     set_tests_properties(Cue.EditorHost.ProjectRelative PROPERTIES
-        WORKING_DIRECTORY "${taskProjectFixtures}" TIMEOUT 15)
+        WORKING_DIRECTORY "${taskProjectFixtures}")
     set_tests_properties(Cue.EditorHost.Process Cue.EditorHost.ResizeMinimizeRestore Cue.EditorHost.ProjectRelative
         PROPERTIES RESOURCE_LOCK EditorSampleWorkspace)
     # Windows の Command Line 分割も含め、日本語・空白を含む設定 File の起動を検証する
@@ -580,7 +580,8 @@ if(WIN32)
     add_test(NAME Cue.EditorHost.ProjectUnicode
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain
                      "${taskProjectFixture}/回転 Cube.cueproj")
-    set_tests_properties(Cue.EditorHost.ProjectUnicode PROPERTIES TIMEOUT 15)
+    set_tests_properties(Cue.EditorHost.Process Cue.EditorHost.ProjectRelative Cue.EditorHost.ProjectUnicode
+        PROPERTIES TIMEOUT 150)
     add_test(NAME Cue.EditorHost.ProjectMissingArgument
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --project-failure)
     add_test(NAME Cue.EditorHost.ProjectMissingFile

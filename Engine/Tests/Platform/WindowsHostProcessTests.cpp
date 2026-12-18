@@ -32,10 +32,11 @@ BOOL CALLBACK find_window(HWND a_handle, LPARAM a_context)
 }
 
 /// @brief Window状態の反映をProcessをブロックせずに待つ
-bool wait_for_window_state(HWND a_window, HANDLE a_process, bool a_isZoomed, bool a_isIconic,
+bool wait_for_window_state(HWND a_window, HANDLE a_process, DWORD a_timeout, bool a_isZoomed, bool a_isIconic,
                            bool a_checkZoom = true)
 {
-    for (int attempt = 0; attempt < 100; ++attempt)
+    const auto deadline = GetTickCount64() + a_timeout;
+    while (GetTickCount64() < deadline)
     {
         if (WaitForSingleObject(a_process, 0) != WAIT_TIMEOUT || !IsWindow(a_window))
         {
@@ -52,13 +53,13 @@ bool wait_for_window_state(HWND a_window, HANDLE a_process, bool a_isZoomed, boo
 }
 
 /// @brief 製品HostへResizeと最小化・復帰を送りProcessの継続を確認する
-int exercise_window_states(HWND a_window, HANDLE a_process)
+int exercise_window_states(HWND a_window, HANDLE a_process, DWORD a_timeout)
 {
     // 別Processへの同期Window操作はそのMessage Threadが止まるとTest自体も止まる
     RECT originalSize{};
     if (!GetClientRect(a_window, &originalSize) ||
         !PostMessageW(a_window, WM_SYSCOMMAND, SC_MAXIMIZE, 0) ||
-        !wait_for_window_state(a_window, a_process, true, false))
+        !wait_for_window_state(a_window, a_process, a_timeout, true, false))
     {
         return 6;
     }
@@ -70,19 +71,19 @@ int exercise_window_states(HWND a_window, HANDLE a_process)
         return 6;
     }
     if (!PostMessageW(a_window, WM_SYSCOMMAND, SC_MINIMIZE, 0) ||
-        !wait_for_window_state(a_window, a_process, false, true))
+        !wait_for_window_state(a_window, a_process, a_timeout, false, true))
     {
         return 7;
     }
     if (!PostMessageW(a_window, WM_SYSCOMMAND, SC_RESTORE, 0) ||
-        !wait_for_window_state(a_window, a_process, false, false, false))
+        !wait_for_window_state(a_window, a_process, a_timeout, false, false, false))
     {
         return 8;
     }
     // 最大化状態から最小化したWindowは一度のRestoreで最大化へ戻る場合がある
     if (IsZoomed(a_window) &&
         (!PostMessageW(a_window, WM_SYSCOMMAND, SC_RESTORE, 0) ||
-         !wait_for_window_state(a_window, a_process, false, false)))
+         !wait_for_window_state(a_window, a_process, a_timeout, false, false)))
     {
         return 8;
     }
@@ -97,6 +98,26 @@ int exercise_window_states(HWND a_window, HANDLE a_process)
     return 0;
 }
 
+/// @brief WARP の初回 Pipeline 構築を跨ぎ、Window の Message Pump が再び応答できるまで待つ。
+bool wait_for_window_response(HWND a_window, HANDLE a_process, DWORD a_timeout)
+{
+    const auto deadline = GetTickCount64() + a_timeout;
+    while (GetTickCount64() < deadline)
+    {
+        if (WaitForSingleObject(a_process, 0) != WAIT_TIMEOUT || !IsWindow(a_window))
+        {
+            return false;
+        }
+        DWORD_PTR response = 0;
+        if (SendMessageTimeoutW(a_window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &response))
+        {
+            return true;
+        }
+        Sleep(25);
+    }
+    return false;
+}
+
 } // namespace
 
 /// @brief 製品 Host の Window 表示、状態変更、Close を確認する
@@ -109,6 +130,7 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     const bool isFailureMode = a_argumentCount >= 3 && std::wcscmp(a_arguments[2], L"--project-failure") == 0;
     const bool isResizeMode = a_argumentCount >= 3 && std::wcscmp(a_arguments[2], L"--resize") == 0;
     const bool isSustainMode = a_argumentCount >= 3 && std::wcscmp(a_arguments[2], L"--sustain") == 0;
+    const bool isProjectWindow = a_argumentCount == 4 && !isFailureMode;
     if (a_argumentCount >= 3 && !isResizeMode && !isSustainMode && !isFailureMode)
     {
         return 1;
@@ -140,6 +162,10 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     WindowSearch search{process.dwProcessId};
     for (int attempt = 0; attempt < 200 && !search.handle; ++attempt)
     {
+        if (WaitForSingleObject(process.hProcess, 0) != WAIT_TIMEOUT)
+        {
+            break;
+        }
         EnumWindows(&find_window, reinterpret_cast<LPARAM>(&search));
         if (!search.handle)
         {
@@ -168,7 +194,13 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
             result = 10;
         }
     }
-    // ImGui の約 5 秒の自動保存と Worker の連続進行も製品 Process 上で通過させる
+    // 起動 Scene の Renderer が初期化されると、Window が応答できるようになる。
+    if (result == 0 && isProjectWindow && !wait_for_window_response(search.handle, process.hProcess, 60'000))
+    {
+        std::fputs("Editor window did not respond after initialization\n", stderr);
+        result = 11;
+    }
+    // ImGui の約 5 秒の自動保存と Worker の連続進行も製品 Process 上で通過させる。
     if (result == 0 && isSustainMode && WaitForSingleObject(process.hProcess, 6000) != WAIT_TIMEOUT)
     {
         DWORD exitCode = 0;
@@ -178,14 +210,16 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     }
     if (result == 0 && isResizeMode)
     {
-        result = exercise_window_states(search.handle, process.hProcess);
+        result = exercise_window_states(search.handle, process.hProcess, isProjectWindow ? 15'000 : 2'000);
     }
     if (result == 0 && !PostMessageW(search.handle, WM_CLOSE, 0, 0))
     {
         result = 3;
     }
-    if (result == 0 && WaitForSingleObject(process.hProcess, 5000) != WAIT_OBJECT_0)
+    const DWORD closeTimeout = isProjectWindow ? 60'000 : 5'000;
+    if (result == 0 && WaitForSingleObject(process.hProcess, closeTimeout) != WAIT_OBJECT_0)
     {
+        std::fprintf(stderr, "Host did not exit within %lu ms after WM_CLOSE\n", closeTimeout);
         result = 4;
     }
     if (result == 0)
@@ -200,6 +234,11 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     // 失敗時も子 Process と Native Handle を残さない
     if (result != 0)
     {
+        DWORD exitCode = 0;
+        if (GetExitCodeProcess(process.hProcess, &exitCode))
+        {
+            std::fprintf(stderr, "Host process test failed: stage=%d childExit=%lu\n", result, exitCode);
+        }
         TerminateProcess(process.hProcess, static_cast<UINT>(result));
         WaitForSingleObject(process.hProcess, 5000);
     }
