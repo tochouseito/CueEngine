@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -12,6 +13,7 @@
 #include <EditorHost/ImGuiManager.h>
 #include <EditorHost/ScriptStatus.h>
 #include <EditorIde/IdeService.h>
+#include <Math/Vector2.h>
 #include <Project/Project.h>
 #include <ProjectBuild/GameBuildService.h>
 #include <RenderData/RenderScene.h>
@@ -117,6 +119,8 @@ class EditorHost final
     /// @brief Project と開始 Scene の候補を検証し、保存確認または次の step での切替を予約する
     /// Owner Thread 専用。Build / Play / IDE 稼働中は拒否し、失敗時は現在の Document を維持する
     [[nodiscard]] Result<void> request_open_project(const Path &a_projectFile);
+    /// @brief 開いている Project の CSV を検証して Table を登録・更新する。Owner Thread の停止中に実行する
+    [[nodiscard]] Result<void> import_table_csv(const Path &a_csv, std::string_view a_namesAssetId = {});
     /// @brief 保留した Project 切替へ一度だけ応答する。保存失敗・取消では切替しない
     [[nodiscard]] Result<void> confirm_open_project(ProjectOpenSaveChoice a_choice);
     /// @brief 未保存確認が Project 切替の応答を待っているか返す。Owner Thread 以外では false
@@ -238,10 +242,20 @@ class EditorHost final
     /// @brief 採用 Frame の MainThread 段階で UI を構築し、Update 前に描画 Data を確定する
     [[nodiscard]] Result<void> build_ui(std::uint64_t a_frameIndex, std::stop_token a_stopToken);
 
+    /// @brief 描画対象の確定後に処理する Scene View の選択入力
+    struct ScenePickRequest final
+    {
+        math::float2 ndc;
+        std::string cameraFallbackId;
+    };
+
     /// @brief UI の借用を終えた後、所有値の編集要求を順に確定する
-    [[nodiscard]] Result<void> apply_editor_actions();
+    [[nodiscard]] Result<void> apply_editor_actions(std::optional<ScenePickRequest> &a_scenePick);
     /// @brief Project の二つの公開 Root から Asset Browser 用 Snapshot を更新する
     [[nodiscard]] Result<void> refresh_editor_assets();
+    /// @brief 現在の描画 Snapshot に必要な Project 資源を Owner Thread で解決する
+    [[nodiscard]] Result<void> refresh_render_assets(std::span<const RenderObjectData> a_objects,
+                                                    std::span<const std::string_view> a_effectTextures);
     /// @brief 確認済み Script を Project から削除し、選択構成の DLL を再構築する
     [[nodiscard]] Result<void> confirm_script_removal();
     /// @brief 非待機で Play 子 Process の状態と確認済み Property を回収する。失敗は Editor の通知に留める
@@ -252,6 +266,8 @@ class EditorHost final
     void poll_script_operations();
     /// @brief 保存確認を終えた選択対象を非待機で開始する。UI / File の借用を保持しない
     [[nodiscard]] Result<void> start_game_build();
+    /// @brief Project を切り替えたときに、保存済みの製品ビルド設定を UI に読み込む
+    void reload_game_app_settings();
     /// @brief 停止済みの接続を破棄し、開始時点の Project 成果物を再検証して PlayClient を準備する
     /// 失敗時は古い Metadata を残さない。稼働中の接続に対しては変更せず再入を拒否する
     [[nodiscard]] Result<void> prepare_play();
@@ -272,20 +288,34 @@ class EditorHost final
     };
     /// @brief 編集を確定し、未保存なら操作を保留する。true はそのまま実行できることを示す
     [[nodiscard]] Result<bool> begin_document_change(DocumentChangeKind a_kind, std::optional<Path> a_file = {});
+    /// @brief 保存確認で選択された変更を保存し、取消・失敗時は保留操作を続行しない
+    [[nodiscard]] Result<bool> save_document_changes(bool a_includeInputSettings);
     /// @brief 確認済みの操作を実行する。失敗時も保留要求は再利用しない
     [[nodiscard]] Result<void> execute_document_change(DocumentChangeKind a_kind, const Path *a_file);
     /// @brief 保存先の選択と保存を実行し、File が公開できたか返す
     [[nodiscard]] Result<bool> save_editor_scene(bool a_chooseFile);
+    /// @brief 異常終了から復旧できる編集内容を Revision ごとに保存する
+    void poll_scene_recovery();
+    /// @brief Project の復旧候補を読み込み、状態を切り替える
+    void inspect_scene_recovery();
+    /// @brief 今回の Editor が保存した復旧 File を書き戻し完了後に回収する
+    void clear_owned_scene_recovery();
     /// @brief 選択・検証済みの候補を UI / Action の借用がない step 境界で公開する
     [[nodiscard]] Result<void> apply_project_change();
     /// @brief Git HEAD の切替を記録する。Document の破棄は step へ遅延する
     [[nodiscard]] Result<void> observe_git_head();
     /// @brief 古い編集を破棄し、所有 Process の停止後に切替先の Project を公開する
     void poll_git_reload();
+    /// @brief 現在のゲーム Project の IDE 構成を非待機で準備する。呼出しは Owner Thread に限定する
+    [[nodiscard]] Result<void> prepare_script_workspace();
     /// @brief 保存確認の有無を切り替え、同じ Project 読込経路を利用する
     [[nodiscard]] Result<void> prepare_project_change(const Path &a_projectFile, bool a_isGitReload);
     /// @brief World と独立した Build / Play / IDE の稼働だけを Owner Thread で確認する
-    [[nodiscard]] bool has_active_project_operations() const noexcept;
+    [[nodiscard]] bool has_active_project_operations(bool a_allowWorkspaceConfigure = false) const noexcept;
+    /// @brief Project を参照する要求の共通前提を検証する。対応する設定変更だけは Workspace 生成と並行できる
+    [[nodiscard]] bool can_begin_project_operation(bool a_allowWorkspaceConfigure) const noexcept;
+    /// @brief Source 一覧を変える操作は進行中の Configure が入力を読み終えてから許可する
+    [[nodiscard]] bool can_edit_script_sources() const noexcept;
     /// @brief Project の安定した所有先を借用し、まだ要求を実行しない Script 接続を作る
     [[nodiscard]] Result<std::unique_ptr<EditorScriptController>> create_script_controller(const Project &a_project,
                                                                                            bool a_useOverrides = true);
@@ -296,8 +326,8 @@ class EditorHost final
     /// @brief 表示 Pass 未指定時に Manager を借用する ImGuiPass を生成する
     [[nodiscard]] MainFrameGraphConfig prepare_graph(MainFrameGraphConfig a_config);
 
-    /// @brief 公開範囲と要求 / 適用状態を既定 UI に表示する
-    [[nodiscard]] Result<void> build_performance_settings_ui();
+    /// @brief 環境設定の Graphics Tab に描画と表示の要求 / 適用状態を表示する
+    [[nodiscard]] Result<void> build_graphics_preferences_ui();
 
     ImGuiManagerConfig m_imguiConfig;
     editorUiCallback m_buildUi;

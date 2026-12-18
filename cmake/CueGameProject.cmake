@@ -202,7 +202,8 @@ function(cue_add_game_project a_file)
     cue_validate_project_utf8("${taskHex}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${taskFile}")
     file(STRINGS "${taskFile}" taskLines ENCODING UTF-8)
-    set(taskKnown formatVersion projectId name applicationName sourceRoot contentRoot startupScene gameTarget engineVersion)
+    set(taskKnown formatVersion projectId name applicationName sourceRoot contentRoot startupScene gameTarget
+        engineVersion scriptMode)
     set(taskSeen)
     foreach(taskLine IN LISTS taskLines)
         string(STRIP "${taskLine}" taskLine)
@@ -238,6 +239,10 @@ function(cue_add_game_project a_file)
         endif()
     elseif(DEFINED task_engineVersion)
         message(FATAL_ERROR "Cue engineVersion requires formatVersion 2")
+    endif()
+    # 未記載の旧 Project も現在の Native C++ ビルド経路を利用する
+    if("scriptMode" IN_LIST taskSeen AND NOT task_scriptMode STREQUAL "native-cpp")
+        message(FATAL_ERROR "Cue project scriptMode is unsupported: ${task_scriptMode}")
     endif()
     string(LENGTH "${task_projectId}" taskIdLength)
     if(NOT taskIdLength EQUAL 36)
@@ -333,12 +338,137 @@ function(cue_add_game_project a_file)
         message(STATUS "Cue project has no startupScene; only the game module is generated")
         return()
     endif()
+    cue_load_game_app_settings("${taskRoot}" "${task_name}" "${task_applicationName}"
+                               taskTitle taskExe taskGpuTextureBudgetMiB taskLightingMode
+                               taskUseScreenEdgeLod taskUseBillboardLod taskVignette)
     cue_add_game_app("${taskRoot}" "${taskContent}" "${taskBinary}" "${task_projectId}"
-                        "${task_gameTarget}" "${task_applicationName}" "${task_name}" "${task_startupScene}")
+                        "${task_gameTarget}" "${task_applicationName}" "${taskTitle}" "${taskExe}"
+                        "${task_startupScene}" "${taskGpuTextureBudgetMiB}" "${taskLightingMode}"
+                        "${taskUseScreenEdgeLod}" "${taskUseBillboardLod}" "${taskVignette}")
+endfunction()
+
+# Editor と同じ Project の設定を読み、旧形式や未指定の項目を既定値で補う
+function(cue_load_game_app_settings a_root a_defaultTitle a_defaultExe a_title a_exe a_gpuTextureBudgetMiB a_lightingMode
+         a_useScreenEdgeLod a_useBillboardLod a_vignette)
+    set(taskTitle "${a_defaultTitle}")
+    set(taskExe "${a_defaultExe}")
+    set(taskGpuTextureBudgetMiB 256)
+    set(taskLightingMode forward)
+    set(taskUseScreenEdgeLod false)
+    set(taskUseBillboardLod false)
+    set(taskVignette false)
+    # 初回の作成や Git 切り替えでの削除でも、既存の生成 Project を再構成する
+    file(GLOB taskSettings CONFIGURE_DEPENDS "${a_root}/AppBuildSettings.cueappsettings")
+    if(taskSettings)
+        cue_validate_real_path("${taskSettings}")
+        if(IS_DIRECTORY "${taskSettings}")
+            message(FATAL_ERROR "Cue App build settings must be a file")
+        endif()
+        file(SIZE "${taskSettings}" taskSize)
+        if(taskSize GREATER 1024)
+            message(FATAL_ERROR "Cue App build settings exceed 1024 bytes")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${taskSettings}")
+        file(READ "${taskSettings}" taskHex HEX)
+        cue_validate_project_utf8("${taskHex}")
+        file(READ "${taskSettings}" taskText)
+        string(REPLACE "\r\n" "\n" taskText "${taskText}")
+        set(taskAppSettingsPattern "^formatVersion=([12345])\nwindowTitle=([^\n]*)\nexecutableName=([^\n]*)\n")
+        string(APPEND taskAppSettingsPattern "(streamingGpuTextureMiB=[^\n]*\n)?(lightingMode=[^\n]*\n)?")
+        string(APPEND taskAppSettingsPattern "(useScreenEdgeLod=[^\n]*\n)?(useBillboardLod=[^\n]*\n)?(vignette=[^\n]*\n)?$")
+        if(NOT taskText MATCHES "${taskAppSettingsPattern}")
+            message(FATAL_ERROR "Cue App build settings format is invalid: ${taskSettings}")
+        endif()
+        set(taskSettingsVersion "${CMAKE_MATCH_1}")
+        set(taskTitleOverride "${CMAKE_MATCH_2}")
+        set(taskExeOverride "${CMAKE_MATCH_3}")
+        set(taskGpuTextureBudgetLine "${CMAKE_MATCH_4}")
+        set(taskLightingLine "${CMAKE_MATCH_5}")
+        set(taskScreenEdgeLine "${CMAKE_MATCH_6}")
+        set(taskBillboardLine "${CMAKE_MATCH_7}")
+        set(taskVignetteLine "${CMAKE_MATCH_8}")
+        if(NOT taskSettingsVersion STREQUAL "1")
+            if(NOT taskGpuTextureBudgetLine MATCHES "^streamingGpuTextureMiB=(0|[1-9][0-9]*)\n$")
+                message(FATAL_ERROR "Cue App GPU texture budget must be between 0 and 65536 MiB")
+            endif()
+            set(taskGpuTextureBudgetOverride "${CMAKE_MATCH_1}")
+            string(LENGTH "${taskGpuTextureBudgetOverride}" taskBudgetLength)
+            if(taskBudgetLength GREATER 5 OR taskGpuTextureBudgetOverride GREATER 65536)
+                message(FATAL_ERROR "Cue App GPU texture budget must be between 0 and 65536 MiB")
+            endif()
+            set(taskGpuTextureBudgetMiB "${taskGpuTextureBudgetOverride}")
+        elseif(NOT taskGpuTextureBudgetLine STREQUAL "")
+            message(FATAL_ERROR "Cue App GPU texture budget requires build settings formatVersion 2 or later")
+        endif()
+        if(taskSettingsVersion STREQUAL "3" OR taskSettingsVersion STREQUAL "4" OR taskSettingsVersion STREQUAL "5")
+            if(NOT taskLightingLine MATCHES "^lightingMode=(forward|clustered_forward|deferred)\n$")
+                message(FATAL_ERROR "Cue App lighting mode must be forward, clustered_forward, or deferred")
+            endif()
+            set(taskLightingMode "${CMAKE_MATCH_1}")
+        elseif(NOT taskLightingLine STREQUAL "")
+            message(FATAL_ERROR "Cue App lighting mode requires build settings formatVersion 3 or later")
+        endif()
+        if(taskSettingsVersion STREQUAL "4" OR taskSettingsVersion STREQUAL "5")
+            if(NOT taskScreenEdgeLine MATCHES "^useScreenEdgeLod=(true|false)\n$")
+                message(FATAL_ERROR "Cue App screen-edge LOD must be true or false")
+            endif()
+            set(taskUseScreenEdgeLod "${CMAKE_MATCH_1}")
+            if(NOT taskBillboardLine MATCHES "^useBillboardLod=(true|false)\n$")
+                message(FATAL_ERROR "Cue App billboard LOD must be true or false")
+            endif()
+            set(taskUseBillboardLod "${CMAKE_MATCH_1}")
+        elseif(NOT taskScreenEdgeLine STREQUAL "" OR NOT taskBillboardLine STREQUAL "")
+            message(FATAL_ERROR "Cue App LOD options require build settings formatVersion 4 or later")
+        endif()
+        if(taskSettingsVersion STREQUAL "5")
+            if(NOT taskVignetteLine MATCHES "^vignette=(true|false)\n$")
+                message(FATAL_ERROR "Cue App vignette must be true or false")
+            endif()
+            set(taskVignette "${CMAKE_MATCH_1}")
+        elseif(NOT taskVignetteLine STREQUAL "")
+            message(FATAL_ERROR "Cue App vignette requires build settings formatVersion=5")
+        endif()
+        foreach(taskValue IN ITEMS "${taskTitleOverride}" "${taskExeOverride}")
+            string(HEX "${taskValue}" taskValueHex)
+            if(taskValue MATCHES "^ | $" OR taskValueHex MATCHES "^([0-9a-f][0-9a-f])*(0[0-9a-f]|1[0-9a-f]|7f)")
+                message(FATAL_ERROR "Cue App build settings contain a control character or edge space")
+            endif()
+        endforeach()
+        string(LENGTH "${taskTitleOverride}" taskTitleSize)
+        string(LENGTH "${taskExeOverride}" taskExeSize)
+        if(taskTitleSize GREATER 256 OR taskExeSize GREATER 128)
+            message(FATAL_ERROR "Cue App build settings exceed the title or executable name limit")
+        endif()
+        if(NOT taskTitleOverride STREQUAL "")
+            set(taskTitle "${taskTitleOverride}")
+        endif()
+        if(NOT taskExeOverride STREQUAL "")
+            foreach(taskForbidden IN ITEMS "<" ">" ":" "\"" "/" "\\" "|" "?" "*" ";" "$" "%" "[" "]")
+                string(FIND "${taskExeOverride}" "${taskForbidden}" taskPosition)
+                if(NOT taskPosition EQUAL -1)
+                    message(FATAL_ERROR "Cue App executable name is invalid: ${taskExeOverride}")
+                endif()
+            endforeach()
+            string(TOLOWER "${taskExeOverride}" taskExeLower)
+            if(taskExeLower MATCHES "\\.$|^(con|prn|aux|nul|((com|lpt)([1-9]|¹|²|³))) *($|\\.)")
+                message(FATAL_ERROR "Cue App executable name is invalid: ${taskExeOverride}")
+            endif()
+            set(taskExe "${taskExeOverride}")
+        endif()
+    endif()
+    set("${a_title}" "${taskTitle}" PARENT_SCOPE)
+    set("${a_exe}" "${taskExe}" PARENT_SCOPE)
+    set("${a_gpuTextureBudgetMiB}" "${taskGpuTextureBudgetMiB}" PARENT_SCOPE)
+    set("${a_lightingMode}" "${taskLightingMode}" PARENT_SCOPE)
+    set("${a_useScreenEdgeLod}" "${taskUseScreenEdgeLod}" PARENT_SCOPE)
+    set("${a_useBillboardLod}" "${taskUseBillboardLod}" PARENT_SCOPE)
+    set("${a_vignette}" "${taskVignette}" PARENT_SCOPE)
 endfunction()
 
 # 独立アプリとその配布 Target を追加する。Source / Content へは書き込まない
-function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_applicationName a_title a_startupScene)
+function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_applicationName a_title
+         a_executableName a_startupScene a_gpuTextureBudgetMiB a_lightingMode a_useScreenEdgeLod a_useBillboardLod
+         a_vignette)
     # 実行 File 名には数字始まりも許可し、CMake の予約 Target 名とは区別する
     string(LENGTH "${a_applicationName}" taskNameLength)
     string(TOLOWER "${a_applicationName}" taskNameLower)
@@ -358,7 +488,6 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
         message(FATAL_ERROR "Cue startupScene is missing or outside Content: ${a_startupScene}")
     endif()
     cue_validate_real_path("${taskScene}")
-    file(RELATIVE_PATH taskSceneRelative "${a_content}" "${taskScene}")
     set(taskRuntime "${a_binary}/App/$<CONFIG>")
     set(taskApp "${_CUE_GAME_OUTPUT}/$<CONFIG>/App")
     foreach(taskConfiguration IN LISTS CMAKE_CONFIGURATION_TYPES)
@@ -369,40 +498,80 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
     # 表示名に Generator Expression のような文字列があっても、表示用 Data としてそのまま保存する
     set(taskStartupTemplate "${a_binary}/GameStartup.base.cueapp")
     set(taskPackageTemplate "${a_binary}/GamePackage.base.cuepackage")
+    set(taskExecutableNameFile "${a_binary}/AppExecutableName.txt")
+    # MSBuild が再構成前の Custom Command を保持していても、配布名は生成し直した設定から読む
+    file(WRITE "${taskExecutableNameFile}" "${a_executableName}${_CUE_GAME_APPLICATION_SUFFIX}")
     file(WRITE "${taskStartupTemplate}"
-        "formatVersion=1\nprojectId=${a_projectId}\ngameTarget=${a_gameTarget}\napplicationName=${a_applicationName}\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\nstartupScene=Content/${taskSceneRelative}\nwindowTitle=${a_title}\nwindowWidth=1280\nwindowHeight=720\ntargetFramesPerSecond=60\n")
+        "formatVersion=2\nprojectId=${a_projectId}\ngameTarget=${a_gameTarget}\napplicationName=${a_applicationName}\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\nwindowTitle=${a_title}\nwindowWidth=1280\nwindowHeight=720\ntargetFramesPerSecond=60\nstreamingGpuTextureMiB=${a_gpuTextureBudgetMiB}\n")
+    if(NOT a_lightingMode STREQUAL "forward")
+        file(APPEND "${taskStartupTemplate}" "lightingMode=${a_lightingMode}\n")
+    endif()
+    if(a_useScreenEdgeLod OR a_useBillboardLod)
+        file(APPEND "${taskStartupTemplate}"
+             "useScreenEdgeLod=${a_useScreenEdgeLod}\nuseBillboardLod=${a_useBillboardLod}\n")
+    endif()
+    if(a_vignette)
+        file(APPEND "${taskStartupTemplate}" "vignette=true\n")
+    endif()
     file(WRITE "${taskPackageTemplate}"
         "formatVersion=1\nprojectId=${a_projectId}\ngameTarget=${a_gameTarget}\napplicationName=${a_applicationName}\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\n")
     get_property(taskRuntimeFiles GLOBAL PROPERTY "CUE_GAME_${_CUE_GAME_PLATFORM}_RUNTIME_FILES")
     get_property(taskLicenseFiles GLOBAL PROPERTY "CUE_GAME_${_CUE_GAME_PLATFORM}_LICENSE_FILES")
+    get_property(taskDxcDirectory GLOBAL PROPERTY CUE_DXC_RUNTIME_DIR)
+    get_property(taskShaderDirectory GLOBAL PROPERTY CUE_SHADER_SOURCE_DIRECTORY)
+    if(NOT EXISTS "${taskDxcDirectory}/dxc.exe" OR NOT IS_DIRECTORY "${taskShaderDirectory}")
+        message(FATAL_ERROR "Product shader Cook requires the SDK's DXC executable and Shader source directory")
+    endif()
     string(REPLACE ";" "\n" taskRuntimeList "${taskRuntimeFiles}")
     string(REPLACE ";" "\n" taskLicenseList "${taskLicenseFiles}")
     # 構成ごとに依存の式を評価し、Release へ開発用 Runtime を混入させない
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Runtime.txt" CONTENT "${taskRuntimeList}\n")
     file(GENERATE OUTPUT "${a_binary}/AppLists/$<CONFIG>/Licenses.txt" CONTENT "${taskLicenseList}\n")
+    set(taskShaderManifest "${a_binary}/AppLists/$<CONFIG>/CookedShaders.json")
+    set(taskTableCookerTarget)
+    if(TARGET CueProjectTool)
+        set(taskTableCooker "$<TARGET_FILE:CueProjectTool>")
+        set(taskTableCookerTarget CueProjectTool)
+    else()
+        get_filename_component(taskTableCooker
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Bin/Tools/CueProjectTool.exe" ABSOLUTE)
+    endif()
     set(taskPackageCommand "${CMAKE_COMMAND}"
         "-DCUE_APP_SOURCE=${taskRuntime}"
         "-DCUE_APP_EXECUTABLE=${taskRuntime}/${a_applicationName}${_CUE_GAME_APPLICATION_SUFFIX}"
         "-DCUE_APP_OUTPUT=${taskApp}"
         "-DCUE_APP_CONFIGURATION=$<CONFIG>"
+        "-DCUE_APP_PLATFORM=${_CUE_GAME_PLATFORM}"
+        "-DCUE_APP_ARCHITECTURE=${_CUE_GAME_ARCHITECTURE}"
         "-DCUE_APP_PROJECT_ID=${a_projectId}"
         "-DCUE_APP_APPLICATION=${a_applicationName}"
-        "-DCUE_APP_EXECUTABLE_NAME=${a_applicationName}${_CUE_GAME_APPLICATION_SUFFIX}"
+        "-DCUE_APP_EXECUTABLE_NAME_FILE=${taskExecutableNameFile}"
         "-DCUE_STARTUP_TEMPLATE=${taskStartupTemplate}"
         "-DCUE_PACKAGE_TEMPLATE=${taskPackageTemplate}"
         "-DCUE_STARTUP_SCENE=${taskScene}"
-        "-DCUE_STARTUP_SCENE_RELATIVE=Content/${taskSceneRelative}"
+        "-DCUE_COOKED_SCENE_ID_FILE=${a_binary}/AppLists/$<CONFIG>/StartupScene.id"
         "-DCUE_APP_CONTENT_ROOT=${a_content}"
         "-DCUE_APP_COOK_CACHE=${a_binary}/Tools"
+        "-DCUE_APP_SHADER_MANIFEST=${taskShaderManifest}"
+        "-DCUE_APP_TABLE_COOKER=${taskTableCooker}"
         "-DCUE_APP_RUNTIME_LIST=${a_binary}/AppLists/$<CONFIG>/Runtime.txt"
         "-DCUE_APP_LICENSE_LIST=${a_binary}/AppLists/$<CONFIG>/Licenses.txt")
     set(taskPublisher "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PublishGameApp.cmake")
     set(taskInputs "${a_binary}/AppLists/$<CONFIG>/PackageInputs.cpp")
+    find_program(taskGamePowerShell NAMES pwsh REQUIRED)
+    # Shader Cook の成否を Build が直接受け取り、失敗した場合は Pack を組み立てない
+    add_custom_target(${taskApplication}.ShaderCook
+        COMMAND "${taskGamePowerShell}" -NoProfile -NonInteractive -File
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CookGameShaders.ps1" -ShaderRoot "${taskShaderDirectory}"
+            -DxcExecutable "${taskDxcDirectory}/dxc.exe" -OutputManifest "${taskShaderManifest}"
+            -Configuration "$<CONFIG>"
+        BYPRODUCTS "${taskShaderManifest}"
+        VERBATIM)
     # F5 でも App の Build だけで公開を完了する。Link に影響しない素材の変更は小さい生成 Source に伝える
     add_custom_target(${taskApplication}.PackageInputs
         COMMAND ${taskPackageCommand} "-DCUE_APP_INPUTS_SOURCE=${taskInputs}" -P "${taskPublisher}"
-        BYPRODUCTS "${taskInputs}"
-        DEPENDS ${taskApplication}.ShaderRuntime
+        BYPRODUCTS "${taskInputs}" "${a_binary}/AppLists/$<CONFIG>/StartupScene.id"
+        DEPENDS ${taskApplication}.ProductRuntime ${taskApplication}.ShaderCook ${taskTableCookerTarget}
         VERBATIM)
     target_sources(${taskApplication} PRIVATE "${taskInputs}")
     add_dependencies(${taskApplication} ${taskApplication}.PackageInputs)
@@ -412,11 +581,12 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
     set_target_properties(${taskApplication} PROPERTIES
         OUTPUT_NAME "${a_applicationName}"
         VS_GLOBAL_DisableFastUpToDateCheck true
-        VS_DEBUGGER_COMMAND "${taskApp}/${a_applicationName}${_CUE_GAME_APPLICATION_SUFFIX}"
+        VS_DEBUGGER_COMMAND "${taskApp}/${a_executableName}${_CUE_GAME_APPLICATION_SUFFIX}"
         VS_DEBUGGER_WORKING_DIRECTORY "${taskApp}")
     # 生成した Solution では製品 App を F5 の既定にする
     set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT "${taskApplication}")
     set_property(GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_TARGET "${taskApplication}")
     set_property(GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_DIRECTORY "${taskApp}")
-    set_property(GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_EXECUTABLE "${taskApp}/${a_applicationName}${_CUE_GAME_APPLICATION_SUFFIX}")
+    set_property(GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_EXECUTABLE
+        "${taskApp}/${a_executableName}${_CUE_GAME_APPLICATION_SUFFIX}")
 endfunction()

@@ -4,10 +4,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <vector>
 
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <Assets/ShaderData.h>
+#include <Foundation/Path.h>
 #include <RHI/PipelineManager.h>
 
 namespace cue
@@ -20,9 +24,25 @@ namespace cue::dx12
 class DX12RenderDevice;
 class DX12GpuCommandContext;
 
-/// @brief DXC Blob、Root Signature、Graphics／Compute PSO を Registry で所有する
+/// @brief Manager 作成後の実体共有と永続 Cache の累積結果
+struct PipelineCacheStats final
+{
+    std::uint64_t rootHits = 0;
+    std::uint64_t rootMisses = 0;
+    std::uint64_t pipelineHits = 0;
+    std::uint64_t pipelineMisses = 0;
+    std::uint64_t diskHits = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t diskRejected = 0;
+    std::uint64_t diskLoadFailures = 0;
+    std::uint64_t diskSaveFailures = 0;
+    std::uint64_t creationNanoseconds = 0;
+};
+
+/// @brief Shader Bytecode、Root Signature、Graphics／Compute PSO を Registry で所有する
 ///
-/// Backend が所有し、全操作を直列化する。Command は Native Pipeline と Root を共有保持する
+/// Backend が所有し、Registry と生成処理を Manager 内で直列化する。Command は Native 実体を共有保持する
+/// 同じ Manager を複数 Thread から呼び出せる。呼出側は Command の操作を直列化し、破棄前に全呼出を終える
 class DX12PipelineManager final : public IPipelineManager
 {
     struct CreateToken final
@@ -32,10 +52,13 @@ class DX12PipelineManager final : public IPipelineManager
   public:
     /// @brief create 内部でのみ空の所有状態を構築する
     explicit DX12PipelineManager(CreateToken) noexcept;
-    /// @brief Device を保持し、DXC の生成基盤を準備する
-    /// FileSystem 指定時は Manager の破棄まで借用する。未指定なら Windows 実装を内部所有する
+    /// @brief Device を保持し、Cook 済み Shader または開発用 Compiler を準備する
+    /// Cook 済み Shader が指定された場合、空でも実行時コンパイルを行わず配列を破棄まで共有する
+    /// Compiler が必要なときに指定 FileSystem を破棄まで借用する。未指定なら Windows 実装を内部所有する
+    /// 空の Cache Directory では永続 Cache を使わない
     [[nodiscard]] static Result<std::unique_ptr<DX12PipelineManager>> create(DX12RenderDevice &a_device,
-                                                                             IFileSystem *a_files = nullptr);
+        IFileSystem *a_files = nullptr, std::shared_ptr<const std::vector<CookedShader>> a_cookedShaders = {},
+        const Path &a_pipelineCacheDirectory = {});
     /// @brief Registry の所有を解放する。記録・提出済み Command の参照は独立して残る
     ~DX12PipelineManager() override;
     /// @brief Registry の複製を禁止する
@@ -44,8 +67,10 @@ class DX12PipelineManager final : public IPipelineManager
     DX12PipelineManager &operator=(const DX12PipelineManager &) = delete;
     /// @brief RHI の Binding を Native Root Signature へ変換する
     [[nodiscard]] Result<RootSignatureHandle> create_root_signature(RootSignatureDesc a_desc) override;
-    /// @brief DXC で Stage に対応する Blob を生成する
+    /// @brief Stage と Variant に対応する Bytecode を取得して Registry に保持する
     [[nodiscard]] Result<ShaderBlobHandle> create_shader_blob(ShaderCompileDesc a_desc) override;
+    /// @brief Pack に指定 Variant が含まれるか照会する。実行時の Compile や Registry の更新は行わない
+    [[nodiscard]] Result<bool> has_cooked_shader(const ShaderCompileDesc &a_desc) const;
     /// @brief Root と Shader の所属と Stage を検証して Graphics PSO を生成する
     [[nodiscard]] Result<PipelineStateHandle> create_graphics_pipeline(GraphicsPipelineStateDesc a_desc) override;
     /// @brief Root と CS の所属と Stage を検証して Compute PSO を生成する
@@ -56,9 +81,12 @@ class DX12PipelineManager final : public IPipelineManager
     [[nodiscard]] Result<void> retire(ShaderBlobHandle a_handle) override;
     /// @brief PSO Handle を失効させ、Command の共有参照へ寿命を引き継ぐ
     [[nodiscard]] Result<void> retire(PipelineStateHandle a_handle) override;
-    /// @brief Graphics Pipeline を記録し、対応する描画先 Format を返す
-    [[nodiscard]] Result<GpuTextureFormat> bind_graphics(DX12GpuCommandContext &a_command,
-                                                         PipelineStateHandle a_handle);
+    /// @brief Graphics Pipeline を記録し、Shader の出力順に描画先 Format を借用する
+    /// 返り値は Command が保持する Pipeline の記録を参照する
+    /// 直接 Indexing を使う場合、呼出側は指定 Heap とその Descriptor を GPU 完了まで保持する
+    [[nodiscard]] Result<std::span<const GpuTextureFormat>> bind_graphics(DX12GpuCommandContext &a_command,
+                                                                         PipelineStateHandle a_handle,
+                                                                         ID3D12DescriptorHeap *a_resourceHeap = nullptr);
     /// @brief Compute Pipeline を記録して Native 実体の寿命を Command へ保持する
     [[nodiscard]] Result<void> bind_compute(DX12GpuCommandContext &a_command, PipelineStateHandle a_handle);
     /// @brief 単一 Texture の Binding 先が SRV Table か検証する
@@ -69,22 +97,35 @@ class DX12PipelineManager final : public IPipelineManager
                                                                    std::uint32_t a_rootParameter,
                                                                    RootParameterType a_type,
                                                                    std::size_t a_count = 1) const;
-    /// @brief Draw または Dispatch に必要な Root Parameter が全て設定されているか検証する
+    /// @brief 指定した実行 Stage と、Draw または Dispatch に必要な Root Parameter を検証する
     [[nodiscard]] Result<void> validate_bindings(PipelineStateHandle a_handle,
-                                                 std::uint64_t a_boundParameters) const;
+                                                 std::uint64_t a_boundParameters,
+                                                 std::optional<ShaderStage> a_executionStage = std::nullopt) const;
     /// @brief Context と同じ Device の生成基盤か確認する
     [[nodiscard]] ID3D12Device *device() const noexcept;
+    /// @brief 実体共有と永続 Cache の計測結果を値で受け取る
+    [[nodiscard]] PipelineCacheStats cache_stats() const;
 
     /// @brief Root 定数 1 個と Indexed Draw の 24 Byte 間接描画 Signature を生成する
     /// 返り値は呼出側が所有し、最後の GPU 参照終了まで保持する
     [[nodiscard]] Result<Microsoft::WRL::ComPtr<ID3D12CommandSignature>> create_mesh_command_signature(
         PipelineStateHandle a_pipeline, std::uint32_t a_drawIndexRootParameter);
 
+    /// @brief Root 定数と 3 DWORD の Mesh Dispatch をその順で格納する間接実行 Signature を生成する
+    /// 返り値は呼出側が所有し、最後の GPU 参照終了まで保持する
+    [[nodiscard]] Result<Microsoft::WRL::ComPtr<ID3D12CommandSignature>> create_mesh_dispatch_command_signature(
+        PipelineStateHandle a_pipeline, std::uint32_t a_rootParameter, std::uint32_t a_constantCount);
+
     /// @brief Graphics PSO の Depth 設定と実際の DSV の有無・形式を照合する
     [[nodiscard]] Result<void> validate_depth_target(PipelineStateHandle a_pipeline,
                                                      std::optional<GpuTextureFormat> a_depth) const;
 
   private:
+    /// @brief 対応する Graphics 経路だけが利用できる間接実行 Signature を生成する
+    [[nodiscard]] Result<Microsoft::WRL::ComPtr<ID3D12CommandSignature>> create_indirect_signature(
+        PipelineStateHandle a_pipeline, std::uint32_t a_rootParameter, std::uint32_t a_constantCount,
+        bool a_usesMeshShader);
+
     struct State;
     std::unique_ptr<State> m_state;
 };

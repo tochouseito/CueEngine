@@ -2,7 +2,7 @@
 add_library(Cue.Profiler STATIC Private/Profiler.cpp)
 
 target_include_directories(Cue.Profiler PUBLIC Public)
-target_link_libraries(Cue.Profiler PUBLIC Cue.Foundation Cue.Platform)
+target_link_libraries(Cue.Profiler PUBLIC Cue.Foundation Cue.Platform Cue.Memory)
 target_compile_features(Cue.Profiler PUBLIC cxx_std_20)
 
 # 開発構成の詳細計測を任意で接続し、通常の Release から Client と Adapter を外す

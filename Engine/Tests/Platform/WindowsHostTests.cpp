@@ -4,7 +4,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <latch>
 #include <memory>
+#include <stop_token>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -16,6 +19,7 @@
 #include <DX12/DX12QueuePool.h>
 #include <DX12/DX12RenderDevice.h>
 #include <DX12/DX12SwapChain.h>
+#include <Jobs/JobSystem.h>
 #include <Passes/PresentToSwapChainPass.h>
 #include <Platform/Windows/WindowsPlatform.h>
 
@@ -377,6 +381,12 @@ int test_resize_presentation(bool a_usesWorkers)
     {
         return 2;
     }
+    auto display = host.display_info();
+    if (!display.has_value() || display.try_value()->monitorName.empty() || display.try_value()->dpi == 0 ||
+        display.try_value()->resolution.width == 0 || display.try_value()->resolution.height == 0)
+    {
+        return 10;
+    }
     auto initialProgress = host.frame_progress();
     if (!initialProgress.has_value())
     {
@@ -639,6 +649,211 @@ int test_single_gpu_overlap()
     return mainCalls == 3 && host.shutdown().has_value() ? 0 : 6;
 }
 
+/// @brief Graph の準備中も Main が Close を配送し、Frame の実行前に Worker を回収することを検証する
+int test_startup_graph_cancellation()
+{
+    const auto owner = std::this_thread::get_id();
+    HWND handle = nullptr;
+    bool didRunOnWorker = false;
+    bool didStopOnOwner = false;
+    cue::WindowsHostConfig config;
+    config.window = {"Cue Startup Graph Cancellation", {320, 240}};
+    config.logging.isFileEnabled = false;
+    config.isStartupGraphPreparedInBackground = true;
+    config.callbacks.initializeWindow = [&](cue::Window &a_window)
+    {
+        auto native = cue::borrow_windows_window_handle(a_window);
+        if (!native.has_value())
+            return cue::Result<void>::failure(*native.try_error());
+        handle = static_cast<HWND>(*native.try_value());
+        return cue::Result<void>::success();
+    };
+    config.graph.configure = [&](cue::FrameGraph &, cue::FrameGraphResourceHandle)
+    {
+        didRunOnWorker = std::this_thread::get_id() != owner;
+        // Worker の同期 Message が Main の Pump で処理されることを待つ
+        DWORD_PTR result = 0;
+        if (!didRunOnWorker || !IsWindowVisible(handle) ||
+            !SendMessageTimeoutW(handle, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 3000, &result))
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Test.host.startup_close"});
+        return cue::Result<void>::success();
+    };
+    config.callbacks.shutdownWindow = [&]()
+    {
+        didStopOnOwner = std::this_thread::get_id() == owner && didRunOnWorker;
+        return cue::Result<void>::success();
+    };
+    cue::WindowsHost host(std::move(config));
+    if (!host.initialize().has_value())
+        return 1;
+    const auto stepped = host.step();
+    if (!stepped.has_value() || *stepped.try_value() || host.frame_progress().has_value())
+        return 2;
+    if (!host.shutdown().has_value() || !didStopOnOwner)
+        return 3;
+    return 0;
+}
+
+/// @brief 起動資産の Worker が Window の表示中に実行され、Close による停止まで回収されることを検証する
+int test_startup_content()
+{
+    const auto owner = std::this_thread::get_id();
+    HWND handle = nullptr;
+    bool didStop = false;
+    bool didCreateBackend = false;
+    std::latch stopHandled(1);
+    cue::WindowsHostConfig config;
+    config.window = {"Cue Startup Content Cancellation", {320, 240}};
+    config.logging.isFileEnabled = false;
+    config.callbacks.initializeWindow = [&](cue::Window &a_window)
+    {
+        auto native = cue::borrow_windows_window_handle(a_window);
+        if (!native.has_value())
+            return cue::Result<void>::failure(*native.try_error());
+        handle = static_cast<HWND>(*native.try_value());
+        return cue::Result<void>::success();
+    };
+    config.callbacks.prepareStartupContent = [&](std::stop_token a_stop)
+    {
+        std::stop_callback stop(a_stop, [&]() noexcept { stopHandled.count_down(); });
+        DWORD_PTR result = 0;
+        // 同期 Message の配送と StopToken による取消の両方を、実際の Window と専用 Worker で確認する
+        if (std::this_thread::get_id() == owner || !IsWindowVisible(handle) ||
+            !SendMessageTimeoutW(handle, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 3000, &result))
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Test.host.asset_close"});
+        stopHandled.wait();
+        didStop = true;
+        return cue::Result<void>::success();
+    };
+    config.callbacks.createBackend = [&](cue::IFileSystem *, cue::Clock &)
+    {
+        didCreateBackend = true;
+        return cue::Result<std::unique_ptr<cue::IBackend>>::failure(
+            {cue::ErrorCategory::InvalidState, "Test.host.asset_backend"});
+    };
+
+    cue::WindowsHost host(std::move(config));
+    if (!host.initialize().has_value() || !didStop || didCreateBackend)
+        return 1;
+    const auto stepped = host.step();
+    if (!stepped.has_value() || *stepped.try_value() || host.frame_progress().has_value())
+        return 2;
+    return host.shutdown().has_value() ? 0 : 3;
+}
+
+/// @brief Update Thread が共有 Job を使っても、自身の Frame 進行は専用 Thread が担うことを検証する
+int test_frame_jobs()
+{
+    const auto owner = std::this_thread::get_id();
+    cue::JobSystem *jobs = nullptr;
+    unsigned runtimeWorkerStops = 0;
+    std::atomic<bool> ranOnSeparateWorker = false;
+    std::atomic<bool> hasStopCallback = false;
+    std::atomic<bool> wasNestedShutdownRejected = false;
+    std::atomic<bool> shouldWaitForJob = false;
+    std::atomic<bool> hasPendingFrameJob = false;
+    std::atomic<bool> wasPendingFrameJobRun = false;
+    std::latch stopHandled(1);
+    cue::WindowsHostConfig config;
+    config.window = {"Cue Frame Jobs", {320, 240}};
+    config.frame = {2, true, 0};
+    config.logging.isFileEnabled = false;
+    config.jobWorkerCount = 1;
+    config.callbacks.shutdownRuntimeWorkers = [&]
+    {
+        ++runtimeWorkerStops;
+        if (!jobs || jobs->worker_count() == 1)
+            return cue::Result<void>::success();
+        return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Test.host.runtime_workers"});
+    };
+    config.callbacks.update = [&](std::uint64_t a_frame, std::stop_token)
+    {
+        if (a_frame != 0)
+        {
+            if (!shouldWaitForJob.exchange(false))
+                return cue::Result<void>::success();
+            auto pending = jobs->submit([&](std::stop_token)
+            {
+                wasPendingFrameJobRun = true;
+                return cue::Result<void>::success();
+            });
+            if (!pending.has_value())
+                return cue::Result<void>::failure(*pending.try_error());
+            hasPendingFrameJob = true;
+            return jobs->wait(*pending.try_value());
+        }
+        const auto update = std::this_thread::get_id();
+        auto submitted = jobs->submit([&, update](std::stop_token)
+        {
+            const auto worker = std::this_thread::get_id();
+            ranOnSeparateWorker = worker != update && worker != owner;
+            return cue::Result<void>::success();
+        });
+        return submitted.has_value() ? jobs->wait(*submitted.try_value())
+                                     : cue::Result<void>::failure(*submitted.try_error());
+    };
+
+    cue::WindowsHost host(std::move(config));
+    if (host.job_system().has_value() || !host.initialize().has_value())
+        return 1;
+    auto scheduler = host.job_system();
+    auto sameScheduler = host.job_system();
+    if (!scheduler.has_value() || !sameScheduler.has_value() || *scheduler.try_value() != *sameScheduler.try_value())
+        return 2;
+    jobs = *scheduler.try_value();
+    if (jobs->worker_count() != 1)
+        return 3;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        auto stepped = host.step();
+        auto progress = host.frame_progress();
+        if (!stepped.has_value() || !*stepped.try_value() || !progress.has_value())
+            return 4;
+        const auto &frame = *progress.try_value();
+        if (frame.renderedFrames > 0)
+        {
+            if (!ranOnSeparateWorker || frame.updateThreadId == owner || frame.renderThreadId == owner ||
+                frame.updateThreadId == frame.renderThreadId)
+                return 5;
+            auto task = jobs->submit([&](std::stop_token a_stop)
+            {
+                // 停止通知の実行中に Host を再度閉じても中途状態を破棄しない
+                const std::stop_callback onStop(a_stop, [&]()
+                {
+                    wasNestedShutdownRejected = !host.shutdown().has_value() && !host.step().has_value();
+                    stopHandled.count_down();
+                });
+                hasStopCallback = true;
+                stopHandled.wait();
+                return cue::Result<void>::success();
+            });
+            if (!task.has_value())
+                return 6;
+            while (!hasStopCallback && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!hasStopCallback)
+                return 7;
+            shouldWaitForJob = true;
+            while (!hasPendingFrameJob && std::chrono::steady_clock::now() < deadline)
+            {
+                auto duringWait = host.step();
+                if (!duringWait.has_value() || !*duringWait.try_value())
+                    return 8;
+            }
+            if (!hasPendingFrameJob || !host.shutdown().has_value() || !wasNestedShutdownRejected ||
+                wasPendingFrameJobRun || host.job_system().has_value())
+                return 9;
+            if (!host.shutdown().has_value() || runtimeWorkerStops != 1)
+                return 11;
+            return 0;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return 10;
+}
+
 /// @brief CTest の失敗出力に検査名と戻り値を残し、再現時の分岐を特定する
 [[nodiscard]] int report_failure(const char *a_test, int a_code)
 {
@@ -648,8 +863,23 @@ int test_single_gpu_overlap()
 } // namespace
 
 /// @brief 実 Window 上で WindowsHost の生成と停止を検証する
-int main()
+int main(int a_count, char **a_arguments)
 {
+    if (a_count == 2 && std::string_view(a_arguments[1]) == "--startup-content")
+    {
+        const int result = test_startup_content();
+        return result == 0 ? 0 : report_failure("startup content", 100 + result);
+    }
+    if (a_count == 2 && std::string_view(a_arguments[1]) == "--startup-graph")
+    {
+        const int result = test_startup_graph_cancellation();
+        return result == 0 ? 0 : report_failure("startup graph cancellation", 80 + result);
+    }
+    if (a_count == 2 && std::string_view(a_arguments[1]) == "--frame-jobs")
+    {
+        const int result = test_frame_jobs();
+        return result == 0 ? 0 : report_failure("frame jobs", 90 + result);
+    }
     if (const int result = test_single_gpu_overlap(); result != 0)
     {
         return report_failure("single GPU overlap", 70 + result);

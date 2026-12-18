@@ -5,6 +5,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 
@@ -19,6 +20,29 @@ namespace cue
 namespace
 {
 class WindowsWindow;
+
+/// @brief HWND の生成だけを Monitor 別 DPI で行い、呼出側の Thread 設定を復元する
+class WindowDpiScope final
+{
+  public:
+    /// @brief 作成した Window Procedure はこの DPI Context で実行される
+    WindowDpiScope() noexcept : m_original(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
+    WindowDpiScope(const WindowDpiScope &) = delete;
+    WindowDpiScope &operator=(const WindowDpiScope &) = delete;
+    /// @brief 生成が失敗した場合も元の Context に戻す
+    ~WindowDpiScope()
+    {
+        if (m_original)
+        {
+            SetThreadDpiAwarenessContext(m_original);
+        }
+    }
+    /// @brief Context 変更が成功したか返す
+    [[nodiscard]] bool is_active() const noexcept { return m_original != nullptr; }
+
+  private:
+    DPI_AWARENESS_CONTEXT m_original;
+};
 
 /// @brief Win32の呼出ThreadとWindow Classを管理する
 class WindowsWindowSystem final : public WindowSystem
@@ -102,6 +126,8 @@ public:
     void publish(WindowSize a_clientSize) noexcept
     {
         m_clientSize = a_clientSize;
+        m_isFocused = GetFocus() == m_handle;
+        m_monitor = MonitorFromWindow(m_handle, MONITOR_DEFAULTTONEAREST);
         m_isPublished = true;
     }
 
@@ -235,6 +261,71 @@ public:
         return m_clientSize;
     }
 
+    /// @brief 入力 Focus の現在状態を Window Owner へ返す
+    [[nodiscard]] bool is_focused() const noexcept override
+    {
+        return m_handle && m_isFocused;
+    }
+
+    /// @brief 現在の Monitor から DPI、物理解像度と公称 Refresh を問い合わせる
+    [[nodiscard]] Result<WindowDisplayInfo> display_info() const override
+    {
+        using DisplayResult = Result<WindowDisplayInfo>;
+        if (!is_owner_thread())
+        {
+            return DisplayResult::failure({ErrorCategory::WrongThread, "Window.display_info"});
+        }
+        if (!m_handle)
+        {
+            return DisplayResult::failure({ErrorCategory::InvalidState, "Window.display_info"});
+        }
+        const HMONITOR monitor = MonitorFromWindow(m_handle, MONITOR_DEFAULTTONEAREST);
+        MONITORINFOEXW monitorInfo{};
+        monitorInfo.cbSize = sizeof(monitorInfo);
+        if (!monitor || !GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO *>(&monitorInfo)))
+        {
+            return DisplayResult::failure({ErrorCategory::PlatformFailure, "GetMonitorInfoW", GetLastError()});
+        }
+        const UINT dpi = GetDpiForWindow(m_handle);
+        if (dpi == 0)
+        {
+            return DisplayResult::failure({ErrorCategory::PlatformFailure, "GetDpiForWindow", GetLastError()});
+        }
+        try
+        {
+            auto name = utf16_to_utf8(monitorInfo.szDevice);
+            if (!name.has_value())
+            {
+                return DisplayResult::failure(*name.try_error());
+            }
+            WindowDisplayInfo info;
+            info.monitorName = name.take_value();
+            info.dpi = dpi;
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            if (EnumDisplaySettingsExW(monitorInfo.szDevice, ENUM_CURRENT_SETTINGS, &mode, 0))
+            {
+                info.resolution = {mode.dmPelsWidth, mode.dmPelsHeight};
+                if ((mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1)
+                {
+                    info.refreshHz = mode.dmDisplayFrequency;
+                }
+            }
+            else
+            {
+                // Display mode が一時的に取得できなくても Monitor の表示矩形を公開する
+                info.resolution = {
+                    static_cast<std::uint32_t>(monitorInfo.rcMonitor.right - monitorInfo.rcMonitor.left),
+                    static_cast<std::uint32_t>(monitorInfo.rcMonitor.bottom - monitorInfo.rcMonitor.top)};
+            }
+            return DisplayResult::success(std::move(info));
+        }
+        catch (const std::bad_alloc &)
+        {
+            return DisplayResult::failure({ErrorCategory::PlatformFailure, "Window.display_info.allocation"});
+        }
+    }
+
     /// @brief Event Queueから一件を取得する
     [[nodiscard]] bool try_pop_event(WindowEvent& a_event) noexcept override
     {
@@ -322,6 +413,58 @@ public:
 
         switch (a_message)
         {
+        case WM_SETFOCUS:
+            if (!window->m_isFocused)
+            {
+                window->m_isFocused = true;
+                window->queue_event({WindowEventType::FocusGained, window->m_clientSize});
+            }
+            return handled.isHandled ? static_cast<LRESULT>(handled.result)
+                                     : DefWindowProcW(a_handle, a_message, a_wParam, a_lParam);
+
+        case WM_KILLFOCUS:
+            if (window->m_isFocused)
+            {
+                window->m_isFocused = false;
+                window->queue_event({WindowEventType::FocusLost, window->m_clientSize});
+            }
+            return handled.isHandled ? static_cast<LRESULT>(handled.result)
+                                     : DefWindowProcW(a_handle, a_message, a_wParam, a_lParam);
+
+        case WM_DPICHANGED:
+        {
+            // 推奨矩形を適用すると Client Size と Monitor 移動が通常の通知として続く
+            const auto *suggested = reinterpret_cast<const RECT *>(a_lParam);
+            if (suggested)
+            {
+                if (!SetWindowPos(a_handle, nullptr, suggested->left, suggested->top,
+                                  suggested->right - suggested->left, suggested->bottom - suggested->top,
+                                  SWP_NOZORDER | SWP_NOACTIVATE))
+                {
+                    window->m_system.report_event_failure();
+                }
+            }
+            window->queue_event({WindowEventType::DpiChanged, window->m_clientSize,
+                                 static_cast<std::uint32_t>(HIWORD(a_wParam))});
+            return 0;
+        }
+
+        case WM_DISPLAYCHANGE:
+            window->queue_event({WindowEventType::DisplayChanged, window->m_clientSize});
+            return 0;
+
+        case WM_MOVE:
+        {
+            const HMONITOR monitor = MonitorFromWindow(a_handle, MONITOR_DEFAULTTONEAREST);
+            if (window->m_isPublished && monitor && monitor != window->m_monitor)
+            {
+                window->m_monitor = monitor;
+                window->queue_event({WindowEventType::DisplayChanged, window->m_clientSize});
+            }
+            return handled.isHandled ? static_cast<LRESULT>(handled.result)
+                                     : DefWindowProcW(a_handle, a_message, a_wParam, a_lParam);
+        }
+
         case WM_CLOSE:
             // Close 要求を通知し、破棄するかどうかは Host に任せる
             if (window->m_state != WindowState::CloseRequested && window->m_state != WindowState::Destroyed)
@@ -414,7 +557,9 @@ private:
     std::uint64_t m_handlerGeneration = 0;
     std::uint32_t m_handlerDepth = 0;
     bool m_isMinimized = false;
+    bool m_isFocused = false;
     bool m_isPublished = false;
+    HMONITOR m_monitor = nullptr;
 };
 
 /// @brief Thread固有のWindow Class名を作る
@@ -498,13 +643,21 @@ Result<std::unique_ptr<Window>> WindowsWindowSystem::create_window(const WindowD
     }
     std::wstring title = titleResult.take_value();
 
+    WindowDpiScope dpiScope;
+    if (!dpiScope.is_active())
+    {
+        return WindowResult::failure({ErrorCategory::PlatformFailure, "SetThreadDpiAwarenessContext", GetLastError()});
+    }
+
     // クライアントサイズからウィンドウの外枠サイズを計算する
     RECT outerRect{0, 0, static_cast<LONG>(a_descriptor.clientSize.width),
                    static_cast<LONG>(a_descriptor.clientSize.height)};
     constexpr DWORD k_windowStyle = WS_OVERLAPPEDWINDOW;
-    if (!AdjustWindowRectEx(&outerRect, k_windowStyle, FALSE, 0))
+    // 起動時は既定 Monitor の DPI で枠を算出し、以後の移動は WM_DPICHANGED の推奨矩形を採用する
+    const UINT initialDpi = GetDpiForSystem();
+    if (initialDpi == 0 || !AdjustWindowRectExForDpi(&outerRect, k_windowStyle, FALSE, 0, initialDpi))
     {
-        return WindowResult::failure({ErrorCategory::PlatformFailure, "AdjustWindowRectEx", GetLastError()});
+        return WindowResult::failure({ErrorCategory::PlatformFailure, "AdjustWindowRectExForDpi", GetLastError()});
     }
     // 装飾枠を含む寸法が Native の座標範囲へ収まるか確認する
     const auto outerWidth = static_cast<std::int64_t>(outerRect.right) - outerRect.left;

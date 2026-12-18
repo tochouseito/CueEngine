@@ -1,10 +1,14 @@
 #include <DX12/DX12PipelineManager.h>
 
+#include <barrier>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12GpuResource.h>
@@ -103,6 +107,44 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
     return 0;
 }
 
+/// @brief Cook 済み指定では FileSystem や DXC を使わず、Variant の欠損を完全なキーで報告する
+int test_cooked_shader_source(cue::dx12::DX12RenderDevice &a_device)
+{
+    using namespace cue;
+    cue::tests::TemporaryFiles fixture;
+    if (!fixture.isCreated)
+    {
+        return __LINE__;
+    }
+
+    // HLSL 側へ誤って切り替わると、Compiler の生成に必要なパス取得が失敗する
+    cue::tests::FileSystemProbe probe(*fixture.files);
+    probe.failDirectory = true;
+    probe.failRead = true;
+    auto shaders = std::make_shared<const std::vector<CookedShader>>();
+    auto created = dx12::DX12PipelineManager::create(a_device, &probe, std::move(shaders));
+    if (!created.has_value())
+    {
+        return __LINE__;
+    }
+    auto manager = created.take_value();
+    ShaderCompileDesc desc{"Missing Variant", "Hlsl/StaticMesh.hlsl", "vs_main", ShaderStage::Vertex};
+    desc.defines = {"MODE=1", "USE_UV"};
+    auto missing = manager->create_shader_blob(desc);
+    if (missing.has_value() || missing.try_error()->operation !=
+        "DX12PipelineManager.cooked_shader_missing:Hlsl/StaticMesh.hlsl|vs_main|vs_6_0|MODE=1|USE_UV")
+    {
+        return __LINE__;
+    }
+    desc.targetProfile = "ps_6_0";
+    auto wrongStage = manager->create_shader_blob(desc);
+    if (wrongStage.has_value() || wrongStage.try_error()->operation != "DX12PipelineManager.cooked_shader_desc")
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
 /// @brief 無効な Handle と Shader 失敗を検証し、Manager 破棄後に提出済み PSO で GPU 書込みを行う
 int run_tests()
 {
@@ -115,6 +157,10 @@ int run_tests()
     }
     auto device = deviceResult.take_value();
     if (const auto result = test_file_system(*device))
+    {
+        return result;
+    }
+    if (const auto result = test_cooked_shader_source(*device))
     {
         return result;
     }
@@ -185,6 +231,83 @@ int run_tests()
         return __LINE__;
     }
     const auto graphics = graphicsResult.take_value();
+    const auto beforeSharing = manager->cache_stats();
+    graphicsRoot.name = "Same root with another diagnostic name";
+    auto sharedRoot = manager->create_root_signature(graphicsRoot);
+    auto sharedVs = manager->create_shader_blob({"Other VS", "Hlsl/FullscreenTriangle.hlsl", "vs_main",
+                                                  ShaderStage::Vertex});
+    if (!sharedRoot.has_value() || !sharedVs.has_value() || sharedRoot.try_value()->index == root.index)
+    {
+        return __LINE__;
+    }
+    // Handle、Bytecode を得た Shader Handle、診断名、無効な Depth 設定に依存せず共有する
+    auto sharedDesc = desc;
+    sharedDesc.name = "Same graphics settings with another diagnostic name";
+    sharedDesc.rootSignature = *sharedRoot.try_value();
+    sharedDesc.vertexShader = *sharedVs.try_value();
+    sharedDesc.depthFormat = GpuTextureFormat::Rgba8Unorm;
+    auto sharedGraphics = manager->create_graphics_pipeline(sharedDesc);
+    const auto afterSharing = manager->cache_stats();
+    if (!sharedGraphics.has_value() || sharedGraphics.try_value()->index == graphics.index ||
+        afterSharing.rootHits != beforeSharing.rootHits + 1 ||
+        afterSharing.rootMisses != beforeSharing.rootMisses ||
+        afterSharing.pipelineHits != beforeSharing.pipelineHits + 1 ||
+        afterSharing.pipelineMisses != beforeSharing.pipelineMisses)
+    {
+        return __LINE__;
+    }
+    sharedDesc.cullMode = CullMode::Back;
+    auto differentGraphics = manager->create_graphics_pipeline(sharedDesc);
+    if (!differentGraphics.has_value() || manager->cache_stats().pipelineMisses != afterSharing.pipelineMisses + 1 ||
+        !manager->retire(*sharedRoot.try_value()).has_value() || !manager->retire(*sharedVs.try_value()).has_value() ||
+        !manager->retire(*sharedGraphics.try_value()).has_value() ||
+        manager->validate_texture_binding(*sharedGraphics.try_value(), 0).has_value() ||
+        !manager->validate_texture_binding(graphics, 0).has_value() ||
+        !manager->retire(*differentGraphics.try_value()).has_value())
+    {
+        return __LINE__;
+    }
+    // 同じ Line 設定でも AA の有無で PSO を分け、AA 有効の PSO は再利用する
+    auto lineDesc = desc;
+    lineDesc.topology = PrimitiveTopology::Line;
+    lineDesc.isAlphaBlendEnabled = true;
+    const auto beforeLineAa = manager->cache_stats();
+    auto aliasedLine = manager->create_graphics_pipeline(lineDesc);
+    lineDesc.isLineAntialiasingEnabled = true;
+    auto antialiasedLine = manager->create_graphics_pipeline(lineDesc);
+    auto sharedAntialiasedLine = manager->create_graphics_pipeline(lineDesc);
+    const auto afterLineAa = manager->cache_stats();
+    if (!aliasedLine.has_value() || !antialiasedLine.has_value() || !sharedAntialiasedLine.has_value() ||
+        afterLineAa.pipelineMisses != beforeLineAa.pipelineMisses + 2 ||
+        afterLineAa.pipelineHits != beforeLineAa.pipelineHits + 1 ||
+        !manager->retire(*aliasedLine.try_value()).has_value() ||
+        !manager->retire(*antialiasedLine.try_value()).has_value() ||
+        !manager->retire(*sharedAntialiasedLine.try_value()).has_value())
+    {
+        return __LINE__;
+    }
+    // Shader と Target が同じでも、色の Blend 係数が違えば別個の PSO を使う
+    auto blendDesc = desc;
+    const auto beforeBlendModes = manager->cache_stats();
+    blendDesc.isAlphaBlendEnabled = true;
+    auto alpha = manager->create_graphics_pipeline(blendDesc);
+    blendDesc.isAlphaBlendEnabled = false;
+    blendDesc.isAdditiveBlendEnabled = true;
+    auto additive = manager->create_graphics_pipeline(blendDesc);
+    blendDesc.isAdditiveBlendEnabled = false;
+    blendDesc.isPremultipliedAlphaBlendEnabled = true;
+    auto premultiplied = manager->create_graphics_pipeline(blendDesc);
+    auto sharedPremultiplied = manager->create_graphics_pipeline(blendDesc);
+    const auto afterBlendModes = manager->cache_stats();
+    if (!alpha.has_value() || !additive.has_value() || !premultiplied.has_value() ||
+        !sharedPremultiplied.has_value() || afterBlendModes.pipelineMisses != beforeBlendModes.pipelineMisses + 3 ||
+        afterBlendModes.pipelineHits != beforeBlendModes.pipelineHits + 1 ||
+        !manager->retire(*alpha.try_value()).has_value() || !manager->retire(*additive.try_value()).has_value() ||
+        !manager->retire(*premultiplied.try_value()).has_value() ||
+        !manager->retire(*sharedPremultiplied.try_value()).has_value())
+    {
+        return __LINE__;
+    }
     desc.rootSignature = foreignRootResult.take_value();
     if (manager->create_graphics_pipeline(desc).has_value())
     {
@@ -253,12 +376,38 @@ int run_tests()
     }
     const auto cs = csResult.take_value();
     const auto csRoot = computeRootResult.take_value();
-    auto computePipelineResult = manager->create_compute_pipeline({"Compute", csRoot, cs});
-    if (!computePipelineResult.has_value())
+    const auto beforeConcurrent = manager->cache_stats();
+    PipelineStateHandle workerHandle;
+    std::barrier start(2);
+    // 同じ設定への生成要求を同時に始め、Native PSO 1 個から独立した Handle を受け取る
+    std::jthread worker([&] {
+        start.arrive_and_wait();
+        auto created = manager->create_compute_pipeline({"Compute", csRoot, cs});
+        if (created.has_value())
+        {
+            workerHandle = created.take_value();
+        }
+    });
+    start.arrive_and_wait();
+    auto concurrent = manager->create_compute_pipeline({"Concurrent Compute", csRoot, cs});
+    worker.join();
+    const auto afterConcurrent = manager->cache_stats();
+    if (!workerHandle.is_valid() || !concurrent.has_value() || workerHandle.index == concurrent.try_value()->index ||
+        afterConcurrent.pipelineHits != beforeConcurrent.pipelineHits + 1 ||
+        afterConcurrent.pipelineMisses != beforeConcurrent.pipelineMisses + 1 ||
+        !manager->retire(workerHandle).has_value() || manager->validate_bindings(workerHandle, 1).has_value() ||
+        !manager->validate_bindings(*concurrent.try_value(), 1).has_value() ||
+        !manager->retire(*concurrent.try_value()).has_value())
     {
         return __LINE__;
     }
-    const auto pipeline = computePipelineResult.take_value();
+    // Warm-up の Handle を全て退役した状態から、描画経路用の Handle を共有 Cache で発行する
+    auto warmed = manager->create_compute_pipeline({"Warmed Compute", csRoot, cs});
+    if (!warmed.has_value() || manager->cache_stats().pipelineHits != afterConcurrent.pipelineHits + 1)
+    {
+        return __LINE__;
+    }
+    const auto pipeline = warmed.take_value();
     auto commandResult = pool->acquire(QueueType::Compute);
     if (!commandResult.has_value())
     {

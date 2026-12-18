@@ -6,6 +6,7 @@
 #include "EditorWindowsServices.h"
 
 #include <Foundation/Uuid.h>
+#include <Foundation/Windows/Uuid.h>
 
 #include "../Support/TemporaryFiles.h"
 
@@ -58,7 +59,7 @@ int main()
     std::set<std::string> identifiers;
     for (int index = 0; index < 64; ++index)
     {
-        auto identifier = cue::create_editor_object_id();
+        auto identifier = cue::create_windows_uuid();
         if (!identifier.has_value() || !cue::is_valid_uuid_text(*identifier.try_value()))
         {
             return 1;

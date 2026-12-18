@@ -297,17 +297,36 @@ PresentationTiming DX12SwapChain::timing() const noexcept
     return m_timing;
 }
 
+/// @brief Window の mode 変更を Render Thread の次の統計取得まで保持する
+void DX12SwapChain::notify_display_change() noexcept
+{
+    m_displayChangePending.store(true, std::memory_order_release);
+}
+
 /// @brief 二つの Refresh 標本から周期を求め、表示時刻の推定と QPC 標本を区別する
 void DX12SwapChain::update_timing()
 {
     TimingTraceScope traceScope("DXGI.Statistics");
     // 表示 Monitor が変わったら旧 Refresh の予測を引き継がない
     const auto monitor = MonitorFromWindow(m_window, MONITOR_DEFAULTTONEAREST);
-    if (monitor != m_monitor)
+    if (m_displayChangePending.exchange(false, std::memory_order_acq_rel) || monitor != m_monitor)
     {
         m_monitor = monitor;
         m_previousStatistics.reset();
         m_timing.refreshInterval = {};
+        m_timing.nominalRefreshHz = 0;
+        MONITORINFOEXW monitorInfo{};
+        monitorInfo.cbSize = sizeof(monitorInfo);
+        if (monitor && GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO *>(&monitorInfo)))
+        {
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            if (EnumDisplaySettingsExW(monitorInfo.szDevice, ENUM_CURRENT_SETTINGS, &mode, 0) &&
+                (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1)
+            {
+                m_timing.nominalRefreshHz = mode.dmDisplayFrequency;
+            }
+        }
         ++m_timing.statisticsEpoch;
     }
     m_timing.hasRefreshTiming = false;

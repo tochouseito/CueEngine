@@ -151,8 +151,11 @@ int run_tests()
                 return 17;
             }
         }
+        const auto beforeChange = swapChain->timing().statisticsEpoch;
+        swapChain->notify_display_change();
         if (swapChain->back_buffer(2) || swapChain->rtv(2).has_value() || swapChain->current_index() >= 2 ||
-            !swapChain->present().has_value() || !swapChain->shutdown().has_value() ||
+            !swapChain->present().has_value() || swapChain->timing().statisticsEpoch <= beforeChange ||
+            !swapChain->shutdown().has_value() ||
             !swapChain->shutdown().has_value())
         {
             return 10;

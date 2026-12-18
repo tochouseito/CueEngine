@@ -41,6 +41,14 @@ Windows 向け Texture Cook の初回に公式 Binary を取得し、Hash を照
 
 開発者が `CUE_ENABLE_TRACYX=ON` と `CUE_TRACYX_SOURCE_DIR` を明示した Debug／Development に Client と Frame Bridge を静的 Link する。Viewer と Agent は TracyX の独立した配布物を利用する。Client を含む Binary と Source の再配布では、上記の Copyright、許諾条件と免責文を添付する。
 
+## Jolt Physics
+
+- 出自: [jrouwe/JoltPhysics](https://github.com/jrouwe/JoltPhysics/tree/v5.5.0)
+- vcpkg Port: `joltphysics` Version `5.5.0`
+- License: MIT、全文は [Licenses/Jolt-MIT.txt](Licenses/Jolt-MIT.txt)
+
+物理 Runtime に静的 Link する。再配布する Engine SDK と製品 App に Copyright と許諾文を同梱する。
+
 ## Dear ImGui
 
 - 出自: https://github.com/ocornut/imgui
@@ -68,6 +76,15 @@ Font の帰属表記は固定 ImGui Tag に一致する。MIT 全文は ProggyCl
 
 `misc/fonts/` の追加 Font や第三者の ImGui 拡張を将来配布する場合は、上表の範囲に含めず個別に License を確認する。
 
+### ImGuizmo
+
+- 出自: [CedricGuillemet/ImGuizmo](https://github.com/CedricGuillemet/ImGuizmo/tree/1.10)
+- vcpkg Port: `imguizmo` Version `1.10`、同じ Registry baseline を使用
+- 上流 Commit: `b796ac3b861afc6e91ca74e4611effd9c9527367`
+- License: MIT、全文は [Licenses/ImGuizmo-MIT.txt](Licenses/ImGuizmo-MIT.txt)
+
+Editor の Scene View に静的 Link する。配布用 Editor と SDK に Copyright と許諾文を同梱する。
+
 ### Editor の追加 Font
 
 旧 CueEngine の未改変 TTF を `Fonts/` に保持する。取得元 Commit、Font Version と SHA-256 は
@@ -91,7 +108,26 @@ Editor の Binary 配置と Source-backed SDK の両方に Font / License を同
 - License: [BSD 3-Clause](Licenses/Assimp-BSD-3-Clause.txt)
 - 同梱ライブラリ: [Assimp bundled library notices](Licenses/Assimp-ThirdParty-Notices.txt)
 
-Wavefront OBJ Importer を有効にし、Editor のモデル取り込みに静的リンクする。配布する Editor は上記 License と Notice を同梱する。製品 App は Cook 済みモデルを読み込む。
+Wavefront OBJ と glTF Importer を有効にし、Editor の OBJ／GLB 取り込みに静的リンクする。配布する Editor は上記 License と Notice を同梱する。製品 App は Cook 済みモデルを読み込む。
+
+## ozz-animation
+
+- 出自: [guillaumeblanc/ozz-animation 0.16.0](https://github.com/guillaumeblanc/ozz-animation/releases/tag/0.16.0)
+- Archive SHA-256: `a7a34322344e9d839eaf637bbc463404c6aed3f52583dea95c856fea580c2693`
+- License: MIT、全文は [Licenses/OzzAnimation-MIT.txt](Licenses/OzzAnimation-MIT.txt)
+
+公式 Source を確認して、Clip の圧縮と骨格の姿勢計算に使う Library を静的 Link する。配布する Engine SDK、Editor、製品 App には上記の Copyright と許諾文を添付する。
+
+## Xiph.Org Ogg / Vorbis
+
+- [libogg](https://github.com/xiph/ogg) と [libvorbis](https://github.com/xiph/vorbis) は vcpkg の Manifest で取得する。
+- Editor Play と Windows 製品 App の Ogg Vorbis 再生に使い、DLL と [libogg](Licenses/LibOgg-BSD-3-Clause.txt)・[libvorbis](Licenses/LibVorbis-BSD-3-Clause.txt) の BSD 3-Clause ライセンスを同梱する。
+
+## meshoptimizer
+
+- [meshoptimizer 1.0.1](https://github.com/zeux/meshoptimizer/releases/tag/v1.0.1) を SHA-512 で固定した vcpkg Overlay Port で取得する。
+- Material 区画を維持した頂点キャッシュ最適化と、同じ頂点を使う LOD の生成に使用する。
+- Editor・製品 App に静的リンクし、[MIT ライセンス](Licenses/Meshoptimizer-MIT.txt) を同梱する。
 
 ## vcpkg
 

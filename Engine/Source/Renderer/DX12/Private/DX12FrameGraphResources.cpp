@@ -1,8 +1,10 @@
 #include <DX12/DX12FrameGraphResources.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
 #include <utility>
@@ -58,6 +60,7 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
     {
         auto graph = std::make_unique<DX12FrameGraphResources>(CreateToken{});
         graph->m_pool = poolResult.take_value();
+        graph->m_device = &a_device;
         graph->m_poolResources.resize(a_plan.resources().size(), nullptr);
         graph->m_poolLeases.reserve(a_plan.resources().size());
         graph->m_barriers.resize(a_plan.passes().size());
@@ -66,6 +69,14 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
         {
             graph->m_graphId = a_plan.resources().front().handle.graphId;
         }
+        for (const auto &resource : a_plan.resources())
+        {
+            if (resource.firstUse && resource.frameBufferSize)
+            {
+                graph->m_growingIndices.push_back(resource.handle.index);
+            }
+        }
+        graph->m_growingBuffers.resize(graph->m_growingIndices.size());
 
         // Plan の Alias Slot ごとに同じ配置領域の実体群を生成する
         for (const auto &slot : a_plan.alias_slots())
@@ -161,6 +172,69 @@ DX12GpuResource *DX12FrameGraphResources::resource(FrameGraphResourceHandle a_ha
     return m_poolResources[a_handle.index];
 }
 
+/// @brief 既存の GPU 枠の完了を確認してから、新しい容量を一括公開する
+Result<void> DX12FrameGraphResources::prepare_buffers(const FrameGraphPlan &a_plan)
+{
+    if (!matches_plan(a_plan))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphResources.prepare_buffers.plan"});
+    }
+    try
+    {
+        std::vector<std::pair<std::size_t, std::unique_ptr<DX12GpuResource>>> pending;
+        for (std::size_t index = 0; index < m_growingIndices.size(); ++index)
+        {
+            const auto &planned = a_plan.resources()[m_growingIndices[index]];
+            const auto required = (std::max)(planned.bufferDesc.byteSize, planned.frameBufferSize());
+            const auto &buffer = m_growingBuffers[index];
+            const auto previous = buffer ? buffer->buffer_size() : 0;
+            if (previous >= required)
+            {
+                continue;
+            }
+            if (pending.empty() && m_completion)
+            {
+                const auto status = m_completion->completion_status();
+                if (!status.has_value())
+                {
+                    return Result<void>::failure(*status.try_error());
+                }
+                if (!*status.try_value())
+                {
+                    return Result<void>::failure(
+                        {ErrorCategory::InvalidState, "DX12FrameGraphResources.prepare_buffers.in_flight"});
+                }
+            }
+            auto desc = planned.bufferDesc;
+            const auto doubled = previous <= (std::numeric_limits<std::uint64_t>::max)() / 2 ? previous * 2 : 0;
+            desc.byteSize = (std::max)(required, doubled);
+            auto created = DX12GpuResource::create_buffer(*m_device->device(), desc, L"CueEngine FrameGraph Buffer");
+            if (!created.has_value() && desc.byteSize != required)
+            {
+                // 確保の余裕が足りなければ、今回必要な容量だけで試す
+                desc.byteSize = required;
+                created = DX12GpuResource::create_buffer(*m_device->device(), desc, L"CueEngine FrameGraph Buffer");
+            }
+            if (!created.has_value())
+            {
+                return Result<void>::failure(*created.try_error());
+            }
+            pending.emplace_back(index, created.take_value());
+        }
+        for (auto &[index, buffer] : pending)
+        {
+            m_poolResources[m_growingIndices[index]] = buffer.get();
+            m_growingBuffers[index] = std::move(buffer);
+        }
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure(
+            {ErrorCategory::PlatformFailure, "DX12FrameGraphResources.prepare_buffers.allocation"});
+    }
+}
+
 /// @brief Pass の実行前に必要な Activation を記録順のまま返す
 std::span<const D3D12_RESOURCE_BARRIER> DX12FrameGraphResources::barriers_before_pass(
     std::size_t a_passIndex) const noexcept
@@ -208,6 +282,7 @@ Result<void> DX12FrameGraphResources::shutdown()
     m_barriers.clear();
     m_poolResources.clear();
     m_poolLeases.clear();
+    m_growingBuffers.clear();
     if (m_pool)
     {
         // Lease の返却後に Pool の資源をまとめて停止する

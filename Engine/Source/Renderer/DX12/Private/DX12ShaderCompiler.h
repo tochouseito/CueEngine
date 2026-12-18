@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 
 #include <Windows.h>
 #include <dxcapi.h>
@@ -15,6 +16,9 @@ class IFileSystem;
 
 namespace cue::dx12
 {
+/// @brief Cook と開発時コンパイルに共通の Shader Model 6.0 の Profile を返す。無効な Stage は空とする
+[[nodiscard]] std::string_view default_shader_profile(ShaderStage a_stage) noexcept;
+
 /// @brief DXC の Module と Compiler を所有し、Blob の所有者より長く維持する
 class DX12ShaderCompiler final
 {

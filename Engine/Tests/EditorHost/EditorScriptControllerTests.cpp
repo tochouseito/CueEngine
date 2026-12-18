@@ -54,7 +54,7 @@ struct BuildFixture final : cue::IGameBuildService
         return start(a_project, a_target, cue::GameBuildPurpose::App);
     }
     /// @brief IDE / Script の選択と Native 構成を保持する
-    cue::Result<void> start(const cue::Project &, const cue::GameBuildTarget &a_target,
+    cue::Result<void> start(const cue::Project &a_project, const cue::GameBuildTarget &a_target,
                             cue::GameBuildPurpose a_purpose) override
     {
         if (shouldFailStart)
@@ -64,6 +64,10 @@ struct BuildFixture final : cue::IGameBuildService
         current.target = a_target;
         current.purpose = a_purpose;
         current.state = cue::GameBuildState::Configuring;
+        if (a_purpose == cue::GameBuildPurpose::IdeProject)
+        {
+            current.workspaceDirectory = a_project.ide_workspace();
+        }
         return cue::Result<void>::success();
     }
     /// @brief Build の poll は Host 所有のため、Controller から呼ばれても待機しない
@@ -172,17 +176,19 @@ int main()
     CHECK(fixture.isCreated && fixture.files);
     auto &files = *fixture.files;
     const auto projectFile = path(fixture.root.join("Game.cueproj"));
-    CHECK(write(files, path(fixture.root.join("Source/CMakeLists.txt")), "# fixture\n"));
-    CHECK(write(files, path(fixture.root.join("Source/RotateCube.cpp")), "// script fixture\n"));
-    CHECK(write(files, path(fixture.root.join("Source/ScriptSources.cueide")),
+    const auto workspace = path(fixture.root.join("Assets"));
+    CHECK(write(files, path(workspace.join("Source/CMakeLists.txt")), "# fixture\n"));
+    CHECK(write(files, path(workspace.join("Source/RotateCube.cpp")), "// script fixture\n"));
+    CHECK(write(files, path(workspace.join("Source/ScriptSources.cueide")),
                 "formatVersion=1\nscript.sample.RotateCube=RotateCube.cpp\n"));
-    CHECK(files.create_directories(path(fixture.root.join("Content"))).has_value());
+    CHECK(files.create_directories(path(workspace.join("Content"))).has_value());
     CHECK(write(files, projectFile,
                 "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=Controller\n"
-                "applicationName=Controller\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=ControllerGame\n"));
+                "applicationName=Controller\nsourceRoot=Assets/Source\ncontentRoot=Assets/Content\n"
+                "gameTarget=ControllerGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
-    const auto workspace = fixture.root;
+    CHECK(project.try_value()->ide_workspace().utf8() == workspace.utf8());
     CHECK(write(files, path(workspace.join("CMakeLists.txt")), "# fixture workspace\n"));
     BuildFixture build;
     IdeFixture ide;
@@ -207,6 +213,9 @@ int main()
         return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "Fixture.debug_start"});
     };
     cue::EditorScriptController controller(*project.try_value(), files, build, ide, std::move(callbacks));
+    auto native = cue::current_native_game_build_target();
+    CHECK(native.has_value());
+    CHECK(build.start(*project.try_value(), *native.try_value(), cue::GameBuildPurpose::IdeProject).has_value());
     CHECK(controller.open_folder().has_value());
     CHECK(build.current.purpose == cue::GameBuildPurpose::IdeProject && build.starts == 1);
     CHECK(controller.status().state == cue::EditorScriptState::PreparingWorkspace);
@@ -220,18 +229,31 @@ int main()
     CHECK(controller.poll().has_value() && !controller.status().isBusy);
     CHECK(controller.status().state == cue::EditorScriptState::Succeeded);
 
-    // 同じ Workspace を再 Configure せず、明示 Source Map の解決値を渡す
+    // Source から開く場合も現在の Workspace を検証し、成功前に Bridge を起動しない
     CHECK(!controller.open_script("unknown.Type").has_value());
     CHECK(controller.open_script("sample.RotateCube").has_value());
-    CHECK(build.starts == 1 && ide.sources == 1 && ide.current.sourceLine == 1);
-    CHECK(ide.current.source.utf8() == path(fixture.root.join("Source/RotateCube.cpp")).utf8());
+    CHECK(build.starts == 2 && ide.sources == 0);
+    build.succeed(workspace);
+    CHECK(controller.poll().has_value());
+    CHECK(ide.sources == 1 && ide.current.sourceLine == 1);
+    CHECK(ide.current.workspaceDirectory.utf8() == workspace.utf8());
+    CHECK(ide.current.source.utf8() == path(workspace.join("Source/RotateCube.cpp")).utf8());
     ide.current.state = cue::IdeState::Succeeded;
     CHECK(controller.poll().has_value());
     CHECK(reloads == 0 && startsDebug == 0 && ide.attaches == 0);
 
-    // DLL の失敗では古い型を再読込せず、次の要求を受け付ける
+    // 自動 Configure 中の Build は選択構成を保持し、準備完了後に開始する
+    CHECK(build.start(*project.try_value(), *native.try_value(), cue::GameBuildPurpose::IdeProject).has_value());
+    const auto beforeQueuedBuild = build.starts;
+    selectedConfiguration = cue::GameBuildConfiguration::Debug;
     CHECK(controller.build_scripts().has_value());
-    CHECK(build.current.purpose == cue::GameBuildPurpose::ScriptModule);
+    CHECK(build.starts == beforeQueuedBuild && controller.status().state == cue::EditorScriptState::PreparingWorkspace);
+    selectedConfiguration = cue::GameBuildConfiguration::Development;
+    build.succeed(workspace);
+    CHECK(controller.poll().has_value() && build.starts == beforeQueuedBuild + 1);
+    CHECK(build.current.purpose == cue::GameBuildPurpose::ScriptModule &&
+          build.current.target.configuration == cue::GameBuildConfiguration::Debug);
+    // DLL の失敗では古い型を再読込せず、次の要求を受け付ける
     build.current.state = cue::GameBuildState::Failed;
     build.current.error = cue::Error{cue::ErrorCategory::PlatformFailure, "Fixture.compile"};
     CHECK(!controller.poll().has_value());

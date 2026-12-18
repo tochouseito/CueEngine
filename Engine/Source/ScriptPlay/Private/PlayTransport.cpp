@@ -2,7 +2,9 @@
 #include <ScriptPlay/PlayServer.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -17,9 +19,12 @@
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/BuiltinMesh.h>
+#include <Assets/EffectAsset.h>
+#include <Assets/ModelAsset.h>
 #include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Math/Projection.h>
+#include <Math/Vector2.h>
 #include <Scene/Scene.h>
 
 namespace cue
@@ -27,10 +32,22 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 3;
+constexpr std::uint32_t k_version = 22;
+constexpr std::uint32_t k_inputSchema = 1;
+constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
+constexpr std::string_view k_inputPipeSuffix = ".input";
 constexpr std::size_t k_headerBytes = 32;
-constexpr std::size_t k_maxMessageBytes = 5 * 1024 * 1024;
-constexpr std::size_t k_maxQueueBytes = 8 * 1024 * 1024;
+// Start の Scene 本文を全量転送し、別の要求も同じ Queue に保持できるよう余裕を設ける
+constexpr std::size_t k_maxMessageBytes = Scene::k_maxFileBytes + 1024 * 1024;
+constexpr std::size_t k_maxQueueBytes = k_maxMessageBytes + 3 * 1024 * 1024;
+// 空文字列と省略値を含む最短の Wire 形式。残り Bytes から要素数の妥当性を確認する
+constexpr std::size_t k_minViewObjectBytes = 22 * sizeof(std::uint32_t);
+constexpr std::size_t k_minViewTransformBytes = 11 * sizeof(std::uint32_t);
+constexpr std::size_t k_viewPointLightBytes = 9 * sizeof(std::uint32_t);
+constexpr std::size_t k_viewSpotLightBytes = 14 * sizeof(std::uint32_t);
+constexpr std::size_t k_viewEffectBytes = 22 * sizeof(std::uint32_t);
+constexpr std::size_t k_maxViewEffectEmitters = 128;
+constexpr std::size_t k_maxViewEffectParticles = 16'384;
 constexpr std::uint64_t k_startTimeoutMs = 15000;
 constexpr std::uint64_t k_stopTimeoutMs = 2000;
 constexpr std::uint64_t k_debugWaitTimeoutMs = 120000;
@@ -44,6 +61,7 @@ enum class Message : std::uint32_t
     ContinueDebug = 4,
     RequestView = 5,
     SetTransform = 6,
+    Input = 7,
     Types = 101,
     Ready = 102,
     Ack = 103,
@@ -122,6 +140,47 @@ struct Writer final
         std::memcpy(&bits, &a_value, sizeof(bits));
         u32(bits);
     }
+    /// @brief 照明で共有する位置や RGB を C++ の Padding に依存せず書く
+    void vector3(const math::float3 &a_value)
+    {
+        real(a_value.x);
+        real(a_value.y);
+        real(a_value.z);
+    }
+    /// @brief 配列の要素と固定幅の差分だけを書き、GameInputFrame の ABI に依存しない
+    void input(const GameInputFrame &a_input)
+    {
+        u32((a_input.isCaptured ? 1u : 0u) | (a_input.didReset ? 2u : 0u) | (a_input.hasPointer ? 4u : 0u) |
+            (a_input.hasPointerPress ? 8u : 0u));
+        for (const auto flags : a_input.keys)
+        {
+            u32(flags);
+        }
+        for (const auto flags : a_input.buttons)
+        {
+            u32(flags);
+        }
+        u32(std::bit_cast<std::uint32_t>(a_input.mouseDeltaX));
+        u32(std::bit_cast<std::uint32_t>(a_input.mouseDeltaY));
+        u32(std::bit_cast<std::uint32_t>(a_input.wheelX));
+        u32(std::bit_cast<std::uint32_t>(a_input.wheelY));
+        real(a_input.pointerX);
+        real(a_input.pointerY);
+        real(a_input.pointerPressX);
+        real(a_input.pointerPressY);
+        for (const auto &pad : a_input.gamepads)
+        {
+            u32(pad.isConnected ? 1u : 0u);
+            for (const auto flags : pad.buttons)
+            {
+                u32(flags);
+            }
+            for (const auto axis : pad.axes)
+            {
+                real(axis);
+            }
+        }
+    }
     /// @brief Matrix の要素を行優先で書き、C++ の Padding を Protocol に含めない
     void matrix(const math::float4x4 &a_value)
     {
@@ -149,7 +208,7 @@ struct Writer final
         u32(static_cast<std::uint32_t>(a_value.size()));
         bytes.insert(bytes.end(), a_value.begin(), a_value.end());
     }
-    /// @brief Boolean と Number の型・値を明示して書く
+    /// @brief 型ごとの値を Length 付きの固定 Protocol で書く
     void property(const ScriptPropertyValue &a_value)
     {
         text(a_value.propertyId);
@@ -158,6 +217,20 @@ struct Writer final
         std::memcpy(&bits, &a_value.number, sizeof(bits));
         u64(bits);
         u32(a_value.boolean ? 1 : 0);
+        if (a_value.kind != ScriptPropertyKind::Number && a_value.kind != ScriptPropertyKind::Boolean)
+        {
+            if (const auto count = script_vector_size(a_value.kind); count != 0)
+            {
+                for (std::size_t index = 0; index < count; ++index)
+                {
+                    real(a_value.vector[index]);
+                }
+            }
+            else
+            {
+                text(a_value.text);
+            }
+        }
     }
 };
 
@@ -188,6 +261,56 @@ struct Reader final
         const auto high = u32();
         return low | (static_cast<std::uint64_t>(high) << 32);
     }
+    /// @brief 選択済み入力 Schema の固定長 Payload だけを解釈し、予約ビットを拒否する
+    GameInputFrame input()
+    {
+        GameInputFrame input;
+        const auto capture = u32();
+        input.isCaptured = (capture & 1u) != 0;
+        input.didReset = (capture & 2u) != 0;
+        input.hasPointer = (capture & 4u) != 0;
+        input.hasPointerPress = (capture & 8u) != 0;
+        valid = valid && capture <= 15u && (!(input.hasPointer || input.hasPointerPress) || input.isCaptured);
+        const auto readFlags = [&]<typename T>(T &a_values)
+        {
+            for (auto &flags : a_values)
+            {
+                const auto value = u32();
+                valid = valid && value <= (k_inputDown | k_inputPressed | k_inputReleased);
+                flags = static_cast<std::uint8_t>(value);
+            }
+        };
+        readFlags(input.keys);
+        readFlags(input.buttons);
+        input.mouseDeltaX = std::bit_cast<std::int32_t>(u32());
+        input.mouseDeltaY = std::bit_cast<std::int32_t>(u32());
+        input.wheelX = std::bit_cast<std::int32_t>(u32());
+        input.wheelY = std::bit_cast<std::int32_t>(u32());
+        input.pointerX = real();
+        input.pointerY = real();
+        input.pointerPressX = real();
+        input.pointerPressY = real();
+        for (auto &pad : input.gamepads)
+        {
+            const auto connected = u32();
+            pad.isConnected = connected != 0;
+            valid = valid && connected <= 1 && (!pad.isConnected || input.isCaptured);
+            readFlags(pad.buttons);
+            for (std::size_t index = 0; index < pad.axes.size(); ++index)
+            {
+                const auto axis = real();
+                const auto lower = index < 4 ? -1.0f : 0.0f;
+                pad.axes[index] = axis;
+                valid = valid && axis >= lower && axis <= 1.0f && (pad.isConnected || axis == 0.0f);
+            }
+        }
+        valid = valid && input.pointerX >= 0.0f && input.pointerX <= 1.0f &&
+                input.pointerY >= 0.0f && input.pointerY <= 1.0f &&
+                input.pointerPressX >= 0.0f && input.pointerPressX <= 1.0f &&
+                input.pointerPressY >= 0.0f && input.pointerPressY <= 1.0f &&
+                (!input.hasPointerPress || input.was_pressed(GameMouseButton::Left));
+        return input;
+    }
     /// @brief Float を固定幅で読み、NaN / Inf を境界で拒否する
     float real()
     {
@@ -197,6 +320,11 @@ struct Reader final
         if (!std::isfinite(value))
             valid = false;
         return value;
+    }
+    /// @brief 照明用の各成分を Float の境界検証付きで読む
+    math::float3 vector3()
+    {
+        return {real(), real(), real()};
     }
     /// @brief 行優先の Matrix を読み、World / View の affine 条件も確認する
     math::float4x4 matrix()
@@ -245,8 +373,21 @@ struct Reader final
         std::memcpy(&value.number, &bits, sizeof(bits));
         const auto boolean = u32();
         value.boolean = boolean != 0;
-        if ((value.kind != ScriptPropertyKind::Number && value.kind != ScriptPropertyKind::Boolean) || boolean > 1 ||
-            !std::isfinite(value.number) || value.propertyId.empty())
+        if (value.kind != ScriptPropertyKind::Number && value.kind != ScriptPropertyKind::Boolean)
+        {
+            if (const auto count = script_vector_size(value.kind); count != 0)
+            {
+                for (std::size_t index = 0; index < count; ++index)
+                {
+                    value.vector[index] = real();
+                }
+            }
+            else
+            {
+                value.text = text(k_maxScriptPropertyTextBytes);
+            }
+        }
+        if (boolean > 1 || !is_valid_script_property_value(value))
             valid = false;
         return value;
     }
@@ -462,8 +603,33 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
         {
             auto value = a_reader.property();
             auto name = a_reader.text(256);
-            type.properties.push_back(
-                {std::move(value.propertyId), std::move(name), value.kind, value.number, value.boolean});
+            const auto editable = a_reader.u32();
+            const auto persistent = a_reader.u32();
+            if (editable > 1 || persistent > 1)
+            {
+                return Result<std::vector<ScriptTypeDescriptor>>::failure(
+                    {ErrorCategory::InvalidArgument, "Play.property_access"});
+            }
+            ScriptPropertyDescriptor descriptor{std::move(value.propertyId), std::move(name), value.kind, value.number,
+                value.boolean, {editable != 0, persistent != 0}, std::move(value.text), value.vector};
+            if (descriptor.kind == ScriptPropertyKind::Asset)
+            {
+                descriptor.assetKind = static_cast<ScriptAssetKind>(a_reader.u32());
+            }
+            if (descriptor.kind == ScriptPropertyKind::Enum)
+            {
+                const auto count = a_reader.u32();
+                if (count > k_maxScriptPropertyOptions)
+                {
+                    return Result<std::vector<ScriptTypeDescriptor>>::failure(
+                        {ErrorCategory::InvalidArgument, "Play.property_options"});
+                }
+                for (std::uint32_t option = 0; option < count && a_reader.valid; ++option)
+                {
+                    descriptor.options.push_back({a_reader.text(128), a_reader.text(256)});
+                }
+            }
+            type.properties.push_back(std::move(descriptor));
         }
         auto validated = validate_script_type(type);
         if (!validated.has_value() || !typeIds.insert(type.typeId).second)
@@ -483,12 +649,55 @@ bool is_valid_affine(const math::float4x4 &a_matrix)
            a_matrix.values[2][3] == 0 && a_matrix.values[3][3] == 1;
 }
 
+/// @brief Scene と同じ RGB・強度の前提を適用し、GPU 向けの異常値を IPC 境界で止める
+bool is_valid_light_color(const math::float3 &a_color, float a_intensity) noexcept
+{
+    return a_color.x >= 0.0f && a_color.x <= 1.0f && a_color.y >= 0.0f && a_color.y <= 1.0f &&
+           a_color.z >= 0.0f && a_color.z <= 1.0f && std::isfinite(a_intensity) && a_intensity >= 0.0f;
+}
+
+/// @brief Play IPC が GPU へ渡す再生設定・数値・参照を先に検証する
+bool is_valid_effect(const RenderEffectEmitter &a_emitter) noexcept
+{
+    const auto directionLength = math::dot(a_emitter.direction, a_emitter.direction);
+    return math::is_finite(a_emitter.origin) && math::is_finite(a_emitter.direction) &&
+           std::isfinite(directionLength) && directionLength > 1.0e-8f &&
+           std::isfinite(a_emitter.ageSeconds) && a_emitter.ageSeconds >= 0.0f &&
+           std::isfinite(a_emitter.lifetimeSeconds) && a_emitter.lifetimeSeconds > 0.0f &&
+           a_emitter.lifetimeSeconds <= k_maxEffectLifetime &&
+           std::isfinite(a_emitter.speed) && a_emitter.speed >= 0.0f && a_emitter.speed <= k_maxEffectSpeed &&
+           std::isfinite(a_emitter.size) && a_emitter.size > 0.0f && a_emitter.size <= k_maxEffectSize &&
+           a_emitter.count > 0 && a_emitter.count <= k_maxEffectParticleCount &&
+           is_valid_effect_playback(a_emitter.playback) && is_valid_effect_blend_mode(a_emitter.blendMode) &&
+           is_valid_effect_render_mode(a_emitter.renderMode) && is_valid_effect_motion(a_emitter.motion) &&
+           std::ranges::all_of(a_emitter.color, [](float a_value)
+           { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }) &&
+           (!a_emitter.textureAssetId || is_valid_asset_id(*a_emitter.textureAssetId));
+}
+
 /// @brief 更新値の数・Identity・数学的前提を確かめ、壊れた子の値を描画側へ公開しない
 bool is_valid_view(const PlayViewSnapshot &a_snapshot)
 {
-    if (a_snapshot.render.objects.size() > Scene::k_maxObjects || a_snapshot.transforms.size() > Scene::k_maxObjects ||
-        (!a_snapshot.render.objects.empty() && !a_snapshot.render.camera))
+    if (a_snapshot.render.lines.size() > k_maxRenderLines ||
+        !std::ranges::all_of(a_snapshot.render.lines, is_valid_render_line))
+    {
         return false;
+    }
+    if (!std::isfinite(a_snapshot.render.animationTimeSeconds) || a_snapshot.render.animationTimeSeconds < 0.0)
+    {
+        return false;
+    }
+    if (a_snapshot.render.objects.size() > k_maxMessageBytes / k_minViewObjectBytes ||
+        a_snapshot.transforms.size() > k_maxMessageBytes / k_minViewTransformBytes)
+    {
+        return false;
+    }
+    const auto &renderIds = a_snapshot.render.objectIds;
+    if ((!renderIds.empty() && renderIds.size() != a_snapshot.render.objects.size()) ||
+        !std::ranges::all_of(renderIds, [](const std::string &a_id) { return a_id.empty() || is_valid_uuid_text(a_id); }))
+    {
+        return false;
+    }
     if (const auto &camera = a_snapshot.render.camera)
     {
         if (!is_valid_affine(camera->view) ||
@@ -496,9 +705,68 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
             return false;
     }
     for (const auto &object : a_snapshot.render.objects)
+    {
         if (!is_valid_affine(object.world) || !is_valid_mesh_asset_id(object.meshId) ||
-            (object.materialId && !is_valid_asset_id(*object.materialId)))
+            (object.modelMeshIndex && is_builtin_mesh_id(object.meshId)) ||
+            (object.animation && !is_valid_animation_frame(*object.animation)) ||
+            (object.materialId && !is_valid_asset_id(*object.materialId)) ||
+            (object.baseColorOverride && !std::ranges::all_of(*object.baseColorOverride, [](float a_value)
+                { return 0.0f <= a_value && a_value <= 1.0f; })))
+        {
             return false;
+        }
+        if (object.materialSlotOverrides.size() > k_maxModelMaterialSlots)
+        {
+            return false;
+        }
+        std::string_view previous;
+        for (const auto &entry : object.materialSlotOverrides)
+        {
+            if (!is_valid_model_material_slot_id(entry.slotId) ||
+                !is_valid_asset_id(entry.materialAssetId) || entry.slotId <= previous)
+            {
+                return false;
+            }
+            previous = entry.slotId;
+        }
+    }
+    if (a_snapshot.render.gameUi.size() > k_maxGameUiWidgets ||
+        !std::ranges::all_of(a_snapshot.render.gameUi, [](const GameUiWidget &a_widget)
+        {
+            return a_widget.kind <= GameUiKind::Image && valid_game_ui_rect(a_widget.rect) &&
+                   a_widget.fraction >= 0.0f && a_widget.fraction <= 1.0f &&
+                   a_widget.text.size() <= k_maxGameUiTextBytes && is_valid_utf8_text(a_widget.text) &&
+                   a_widget.text.find_first_of("\r\n") == std::string::npos &&
+                   (a_widget.textureAssetId.empty() || (a_widget.kind == GameUiKind::Image &&
+                                                        is_valid_uuid_text(a_widget.textureAssetId)));
+        }))
+    {
+        return false;
+    }
+    const auto &ambient = a_snapshot.render.ambientLight;
+    if ((ambient && !is_valid_light_color(ambient->color, ambient->intensity)) ||
+        a_snapshot.render.pointLights.size() + a_snapshot.render.spotLights.size() > k_maxRenderPointLights ||
+        !std::ranges::all_of(a_snapshot.render.pointLights, is_valid_render_point_light) ||
+        a_snapshot.render.directionalLights.size() > k_maxRenderDirectionalLights ||
+        !std::ranges::all_of(a_snapshot.render.directionalLights, is_valid_render_directional_light) ||
+        !std::ranges::all_of(a_snapshot.render.spotLights, is_valid_render_spot_light))
+    {
+        return false;
+    }
+    if (a_snapshot.render.effectEmitters.size() > k_maxViewEffectEmitters ||
+        !std::ranges::all_of(a_snapshot.render.effectEmitters, is_valid_effect))
+    {
+        return false;
+    }
+    std::size_t particles = 0;
+    for (const auto &emitter : a_snapshot.render.effectEmitters)
+    {
+        particles += emitter.count;
+        if (particles > k_maxViewEffectParticles)
+        {
+            return false;
+        }
+    }
     std::unordered_set<std::string> ids;
     for (const auto &object : a_snapshot.transforms)
         if (!is_valid_uuid_text(object.objectId) || !ids.insert(object.objectId).second ||
@@ -512,6 +780,7 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
 {
     PlayViewSnapshot snapshot;
     snapshot.tick = a_reader.u64();
+    snapshot.render.animationTimeSeconds = std::bit_cast<double>(a_reader.u64());
     const auto hasCamera = a_reader.u32();
     if (hasCamera > 1)
         a_reader.valid = false;
@@ -525,21 +794,208 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         snapshot.render.camera = camera;
     }
     const auto objects = a_reader.u32();
-    if (objects > Scene::k_maxObjects)
+    if (objects > (a_reader.size - a_reader.offset) / k_minViewObjectBytes)
+    {
         a_reader.valid = false;
+    }
     for (std::uint32_t index = 0; index < objects && a_reader.valid; ++index)
     {
         RenderObjectData object{a_reader.matrix(), a_reader.text(256)};
+        const auto hasModelMeshIndex = a_reader.u32();
+        if (hasModelMeshIndex > 1)
+        {
+            a_reader.valid = false;
+        }
+        if (hasModelMeshIndex == 1)
+        {
+            object.modelMeshIndex = a_reader.u32();
+        }
         auto material = a_reader.text(36);
         if (!material.empty())
             object.materialId.emplace(std::move(material));
+        const auto hasBaseColorOverride = a_reader.u32();
+        if (hasBaseColorOverride > 1)
+        {
+            a_reader.valid = false;
+        }
+        if (hasBaseColorOverride == 1)
+        {
+            object.baseColorOverride = std::array{a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()};
+        }
+        const auto slots = a_reader.u32();
+        if (slots > k_maxModelMaterialSlots)
+        {
+            a_reader.valid = false;
+        }
+        for (std::uint32_t slot = 0; slot < slots && a_reader.valid; ++slot)
+        {
+            object.materialSlotOverrides.push_back({a_reader.text(36), a_reader.text(36)});
+        }
+        const auto hasAnimation = a_reader.u32();
+        if (hasAnimation > 1)
+        {
+            a_reader.valid = false;
+        }
+        if (hasAnimation == 1)
+        {
+            const auto clip = a_reader.u32();
+            const auto flags = a_reader.u32();
+            const auto from = a_reader.u32();
+            const auto start = a_reader.real();
+            const auto speed = a_reader.real();
+            const auto transition = a_reader.real();
+            const auto elapsed = std::bit_cast<double>(a_reader.u64());
+            const auto fromStart = std::bit_cast<double>(a_reader.u64());
+            const auto fromSpeed = a_reader.real();
+            constexpr auto k_clipMax = (std::numeric_limits<std::uint16_t>::max)();
+            constexpr auto k_noTransition = (std::numeric_limits<std::uint32_t>::max)();
+            if (clip > k_clipMax || flags > 15u || (from > k_clipMax && from != k_noTransition))
+            {
+                a_reader.valid = false;
+            }
+            const auto fromClip = from == k_noTransition ? std::nullopt : std::optional{static_cast<std::uint16_t>(from)};
+            object.animation = AnimationPlaybackFrame{
+                {static_cast<std::uint16_t>(clip), start, speed, (flags & 1u) != 0, (flags & 2u) != 0, fromClip, transition},
+                elapsed, fromStart, fromSpeed, (flags & 4u) != 0, (flags & 8u) != 0};
+        }
         snapshot.render.objects.push_back(std::move(object));
     }
-    const auto transforms = a_reader.u32();
-    if (transforms > Scene::k_maxObjects)
+    const auto objectIds = a_reader.u32();
+    if (objectIds != 0 && objectIds != objects)
+    {
         a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < objectIds && a_reader.valid; ++index)
+    {
+        snapshot.render.objectIds.push_back(a_reader.text(36));
+    }
+    const auto transforms = a_reader.u32();
+    if (transforms > (a_reader.size - a_reader.offset) / k_minViewTransformBytes)
+    {
+        a_reader.valid = false;
+    }
     for (std::uint32_t index = 0; index < transforms && a_reader.valid; ++index)
         snapshot.transforms.push_back({a_reader.text(128), a_reader.transform()});
+    const auto widgets = a_reader.u32();
+    if (widgets > k_maxGameUiWidgets)
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < widgets && a_reader.valid; ++index)
+    {
+        const auto kind = a_reader.u32();
+        const std::array rect{a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()};
+        auto label = a_reader.text(k_maxGameUiTextBytes);
+        const auto fraction = a_reader.real();
+        const auto hover = a_reader.u32();
+        auto texture = a_reader.text(36);
+        if (kind > static_cast<std::uint32_t>(GameUiKind::Image) || hover > 1)
+        {
+            a_reader.valid = false;
+        }
+        snapshot.render.gameUi.push_back({static_cast<GameUiKind>(kind), rect, std::move(label), fraction, hover == 1,
+                                          std::move(texture)});
+    }
+    const auto hasAmbientLight = a_reader.u32();
+    if (hasAmbientLight > 1)
+    {
+        a_reader.valid = false;
+    }
+    if (hasAmbientLight == 1)
+    {
+        snapshot.render.ambientLight = RenderAmbientLight{a_reader.vector3(), a_reader.real()};
+    }
+    const auto pointLights = a_reader.u32();
+    if (pointLights > k_maxRenderPointLights || pointLights > (a_reader.size - a_reader.offset) / k_viewPointLightBytes)
+    {
+        a_reader.valid = false;
+    }
+    if (a_reader.valid)
+    {
+        // 大きい Snapshot も Wire に収まる件数を確認してから一度だけ確保する
+        snapshot.render.pointLights.reserve(pointLights);
+    }
+    for (std::uint32_t index = 0; index < pointLights && a_reader.valid; ++index)
+    {
+        snapshot.render.pointLights.push_back(
+            {a_reader.vector3(), a_reader.real(), a_reader.vector3(), a_reader.real(), a_reader.u32()});
+    }
+    const auto directionalLights = a_reader.u32();
+    if (directionalLights > k_maxRenderDirectionalLights)
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < directionalLights && a_reader.valid; ++index)
+    {
+        snapshot.render.directionalLights.push_back(
+            {a_reader.vector3(), a_reader.real(), a_reader.vector3(), a_reader.u32()});
+    }
+    const auto spotLights = a_reader.u32();
+    // クラスタ一覧の上限と、実際に到着した Payload の件数をどちらも Allocation 前に確認する
+    if (spotLights > k_maxRenderSpotLights || snapshot.render.pointLights.size() + spotLights > k_maxRenderPointLights ||
+        spotLights > (a_reader.size - a_reader.offset) / k_viewSpotLightBytes)
+    {
+        a_reader.valid = false;
+    }
+    if (a_reader.valid)
+    {
+        snapshot.render.spotLights.reserve(spotLights);
+    }
+    for (std::uint32_t index = 0; index < spotLights && a_reader.valid; ++index)
+    {
+        snapshot.render.spotLights.push_back({a_reader.vector3(), a_reader.real(), a_reader.vector3(), a_reader.real(),
+                                              a_reader.vector3(), a_reader.real(), a_reader.real(), a_reader.u32()});
+    }
+    const auto effects = a_reader.u32();
+    if (effects > k_maxViewEffectEmitters || effects > (a_reader.size - a_reader.offset) / k_viewEffectBytes)
+    {
+        a_reader.valid = false;
+    }
+    if (a_reader.valid)
+    {
+        snapshot.render.effectEmitters.reserve(effects);
+    }
+    for (std::uint32_t index = 0; index < effects && a_reader.valid; ++index)
+    {
+        RenderEffectEmitter emitter;
+        emitter.origin = a_reader.vector3();
+        emitter.direction = a_reader.vector3();
+        emitter.ageSeconds = a_reader.real();
+        emitter.lifetimeSeconds = a_reader.real();
+        emitter.speed = a_reader.real();
+        emitter.size = a_reader.real();
+        for (auto &channel : emitter.color)
+        {
+            channel = a_reader.real();
+        }
+        emitter.count = a_reader.u32();
+        emitter.seed = a_reader.u32();
+        emitter.playback.startDelay = a_reader.real();
+        emitter.playback.emissionDuration = a_reader.real();
+        emitter.playback.emissionRate = a_reader.u32();
+        const auto isLooping = a_reader.u32();
+        a_reader.valid = a_reader.valid && isLooping <= 1;
+        emitter.playback.isLooping = isLooping != 0;
+        emitter.blendMode = static_cast<EffectBlendMode>(a_reader.u32());
+        emitter.renderMode = static_cast<EffectRenderMode>(a_reader.u32());
+        emitter.motion = {a_reader.real(), a_reader.real(), a_reader.real()};
+        auto textureId = a_reader.text(36);
+        if (!textureId.empty())
+        {
+            emitter.textureAssetId = std::move(textureId);
+        }
+        snapshot.render.effectEmitters.push_back(std::move(emitter));
+    }
+    const auto lineCount = a_reader.u32();
+    if (lineCount > k_maxRenderLines || lineCount > (a_reader.size - a_reader.offset) / (10 * sizeof(float)))
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < lineCount && a_reader.valid; ++index)
+    {
+        snapshot.render.lines.push_back({a_reader.vector3(), a_reader.vector3(),
+            {a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()}});
+    }
     if (!a_reader.complete() || !is_valid_view(snapshot))
         return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view_payload"});
     return Result<PlayViewSnapshot>::success(std::move(snapshot));
@@ -552,6 +1008,7 @@ struct PlayClient::State final
     std::thread::id owner = std::this_thread::get_id();
     PlayState state = PlayState::Idle;
     Endpoint endpoint;
+    GameInputState pendingInput;
     Handle job;
     Handle process;
     std::uint64_t deadline = 0;
@@ -572,6 +1029,23 @@ struct PlayClient::State final
     bool isDebug = false;
     bool hasDebugWaiting = false;
     bool hasDebugContinued = false;
+    bool acceptsInput = false;
+    bool isInputCaptured = false;
+    std::optional<math::float2> inputPointer;
+    bool hasPendingInput = false;
+
+    /// @brief Pipe 停滞中は新規 Frame を積み増さず、入力の境界を一つにまとめる
+    Result<void> queue_input()
+    {
+        if (!hasPendingInput || endpoint.outgoing.size() != endpoint.sent)
+        {
+            return Result<void>::success();
+        }
+        Writer payload;
+        payload.input(pendingInput.take_frame());
+        hasPendingInput = false;
+        return endpoint.queue(Message::Input, 0, payload);
+    }
 
     /// @brief 所有子 Process だけを終了して通信を閉じ、失敗を保存する
     void fail(std::string a_error)
@@ -662,8 +1136,18 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     state.isDebug = a_isDebug;
     state.hasDebugWaiting = false;
     state.hasDebugContinued = false;
-    const auto pipeName = L"\\\\.\\pipe\\CueEngine.Play." + std::to_wstring(GetCurrentProcessId()) + L"." +
-                          std::to_wstring(state.endpoint.session);
+    state.pendingInput = {};
+    state.acceptsInput = false;
+    state.isInputCaptured = false;
+    state.inputPointer.reset();
+    state.hasPendingInput = false;
+    auto pipeName = L"\\\\.\\pipe\\CueEngine.Play." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                    std::to_wstring(state.endpoint.session);
+    // 従来の親へ新しい Ready Payload を送らず、従来の子が受理する起動引数だけを使う
+    if (state.config.isEmbedded && !a_describe)
+    {
+        pipeName += k_inputPipeSuffixWide;
+    }
     state.endpoint.pipe = Handle(CreateNamedPipeW(
         pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr));
@@ -692,7 +1176,8 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
         command += L" --headless";
     if (state.config.isEmbedded)
         command += L" --embedded";
-    if (state.config.contentRoot && !state.config.isHeadless && !a_describe)
+    // Embedded Play の子も Scene / Prefab / Asset を自身で読み込む
+    if (state.config.contentRoot && !a_describe)
     {
         auto root = utf8_to_utf16(state.config.contentRoot->utf8());
         if (!root.has_value())
@@ -888,9 +1373,18 @@ Result<void> PlayClient::poll()
                     state.types = types.take_value();
                     state.hasMetadata = true;
                 }
-                else if (packet.kind == Message::Ready && packet.request == 0 && reader.complete() &&
+                else if (packet.kind == Message::Ready && packet.request == 0 &&
                          !state.isDescribe && state.hasMetadata && !state.hasReady)
                 {
+                    if (state.config.isEmbedded && !reader.complete())
+                    {
+                        state.acceptsInput = reader.u32() == k_inputSchema;
+                    }
+                    if (!reader.complete())
+                    {
+                        state.fail("Play.ready_protocol");
+                        return Result<void>::success();
+                    }
                     state.hasReady = true;
                     if (state.state != PlayState::Stopping)
                         state.state = PlayState::Running;
@@ -996,6 +1490,12 @@ Result<void> PlayClient::poll()
         // 取得要求は常に一件だけ保つ。Editor 停止中に子から Frame を蓄積させない
         if (state.state == PlayState::Running && state.config.isEmbedded)
         {
+            auto input = state.queue_input();
+            if (!input.has_value())
+            {
+                state.fail(input.try_error()->operation);
+                return Result<void>::success();
+            }
             if (state.viewRequest && state.isDebug && is_debugger_attached())
                 state.viewDeadline = GetTickCount64() + k_startTimeoutMs;
             if (state.viewRequest && GetTickCount64() >= state.viewDeadline)
@@ -1057,10 +1557,8 @@ Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std:
     if (std::this_thread::get_id() != state.owner)
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_property"});
     if (state.state != PlayState::Running || !is_valid_uuid_text(a_objectId) ||
-        !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_id(a_value.propertyId) ||
-        !std::isfinite(a_value.number) || state.pending.size() + state.pendingTransforms.size() >= 256 ||
-        !state.nextRequest ||
-        (a_value.kind != ScriptPropertyKind::Number && a_value.kind != ScriptPropertyKind::Boolean))
+        !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_property_value(a_value) ||
+        state.pending.size() + state.pendingTransforms.size() >= 256 || !state.nextRequest)
         return Result<std::uint64_t>::failure({ErrorCategory::InvalidArgument, "Play.set_property"});
     try
     {
@@ -1116,6 +1614,41 @@ Result<std::uint64_t> PlayClient::set_transform(std::string_view a_objectId, con
     {
         state.pendingTransforms.erase(state.nextRequest);
         return Result<std::uint64_t>::failure({ErrorCategory::PlatformFailure, "Play.set_transform.exception"});
+    }
+}
+
+Result<void> PlayClient::submit_input(const GameInputFrame &a_input)
+{
+    auto &state = *m_state;
+    if (std::this_thread::get_id() != state.owner)
+    {
+        return Result<void>::failure({ErrorCategory::WrongThread, "Play.submit_input"});
+    }
+    if (state.state != PlayState::Running || !state.acceptsInput)
+    {
+        return Result<void>::success();
+    }
+    const auto hasEdge = [](std::uint8_t a_flags) { return (a_flags & (k_inputPressed | k_inputReleased)) != 0; };
+    const auto pointer = a_input.isCaptured && a_input.hasPointer
+                             ? std::optional{math::float2{a_input.pointerX, a_input.pointerY}}
+                             : std::nullopt;
+    if (a_input.isCaptured != state.isInputCaptured || pointer != state.inputPointer || a_input.didReset ||
+        a_input.mouseDeltaX || a_input.mouseDeltaY || a_input.wheelX || a_input.wheelY ||
+        std::ranges::any_of(a_input.keys, hasEdge) || std::ranges::any_of(a_input.buttons, hasEdge))
+    {
+        state.isInputCaptured = a_input.isCaptured;
+        state.inputPointer = pointer;
+        state.pendingInput.merge(a_input);
+        state.hasPendingInput = true;
+    }
+    try
+    {
+        return state.queue_input();
+    }
+    catch (...)
+    {
+        state.fail("Play.submit_input.exception");
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Play.submit_input.exception"});
     }
 }
 
@@ -1183,6 +1716,7 @@ struct PlayServer::State final
     bool hasDebugWaiting = false;
     bool hasDebugContinued = false;
     bool hasReady = false;
+    bool advertisesInput = false;
     std::uint64_t viewRequest = 0;
 };
 
@@ -1203,6 +1737,7 @@ Result<std::unique_ptr<PlayServer>> PlayServer::connect(std::string_view a_pipeN
     {
         auto state = std::make_unique<State>();
         state->isDebug = a_isDebug;
+        state->advertisesInput = a_pipeName.ends_with(k_inputPipeSuffix);
         state->endpoint.pipe = Handle(CreateFileW(name.try_value()->c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                                   OPEN_EXISTING, 0, nullptr));
         if (state->endpoint.pipe.value == INVALID_HANDLE_VALUE)
@@ -1279,6 +1814,12 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 if (!is_valid_uuid_text(command.objectId))
                     reader.valid = false;
             }
+            else if (packet.kind == Message::Input && m_state->hasReady && m_state->advertisesInput &&
+                     packet.request == 0)
+            {
+                command.kind = PlayCommand::Kind::Input;
+                command.input = reader.input();
+            }
             else
                 return Result<std::vector<PlayCommand>>::failure({ErrorCategory::InvalidArgument, "Play.command"});
             if (!reader.complete())
@@ -1314,8 +1855,23 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
         payload.u32(static_cast<std::uint32_t>(type.properties.size()));
         for (const auto &property : type.properties)
         {
-            payload.property({property.propertyId, property.kind, property.defaultNumber, property.defaultBoolean});
+            payload.property(property.default_value());
             payload.text(property.displayName);
+            payload.u32(property.access.isEditable ? 1u : 0u);
+            payload.u32(property.access.isPersistent ? 1u : 0u);
+            if (property.kind == ScriptPropertyKind::Asset)
+            {
+                payload.u32(static_cast<std::uint32_t>(property.assetKind));
+            }
+            if (property.kind == ScriptPropertyKind::Enum)
+            {
+                payload.u32(static_cast<std::uint32_t>(property.options.size()));
+                for (const auto &option : property.options)
+                {
+                    payload.text(option.id);
+                    payload.text(option.displayName);
+                }
+            }
         }
     }
     return m_state->endpoint.queue(Message::Types, 0, payload);
@@ -1327,7 +1883,12 @@ Result<void> PlayServer::send_ready()
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_ready"});
     if (m_state->isDebug && !m_state->hasDebugContinued)
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debug_not_continued"});
-    auto queued = m_state->endpoint.queue(Message::Ready, 0, {});
+    Writer payload;
+    if (m_state->advertisesInput)
+    {
+        payload.u32(k_inputSchema);
+    }
+    auto queued = m_state->endpoint.queue(Message::Ready, 0, payload);
     if (queued.has_value())
         m_state->hasReady = true;
     return queued;
@@ -1370,6 +1931,7 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.view_payload"});
         Writer payload;
         payload.u64(a_snapshot.tick);
+        payload.u64(std::bit_cast<std::uint64_t>(a_snapshot.render.animationTimeSeconds));
         payload.u32(a_snapshot.render.camera ? 1 : 0);
         if (const auto &camera = a_snapshot.render.camera)
         {
@@ -1383,13 +1945,146 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
         {
             payload.matrix(object.world);
             payload.text(object.meshId);
+            payload.u32(object.modelMeshIndex ? 1u : 0u);
+            if (object.modelMeshIndex)
+            {
+                payload.u32(*object.modelMeshIndex);
+            }
             payload.text(object.materialId ? std::string_view(*object.materialId) : std::string_view{});
+            payload.u32(object.baseColorOverride ? 1u : 0u);
+            if (object.baseColorOverride)
+            {
+                for (const auto channel : *object.baseColorOverride)
+                {
+                    payload.real(channel);
+                }
+            }
+            payload.u32(static_cast<std::uint32_t>(object.materialSlotOverrides.size()));
+            for (const auto &entry : object.materialSlotOverrides)
+            {
+                payload.text(entry.slotId);
+                payload.text(entry.materialAssetId);
+            }
+            payload.u32(object.animation ? 1u : 0u);
+            if (const auto &animation = object.animation)
+            {
+                const auto &playback = animation->playback;
+                payload.u32(playback.clip);
+                payload.u32((playback.isPlaying ? 1u : 0u) | (playback.isLooping ? 2u : 0u) |
+                            (animation->hasRuntimeTransition ? 4u : 0u) | (animation->fromLoops ? 8u : 0u));
+                payload.u32(playback.fromClip ? *playback.fromClip : (std::numeric_limits<std::uint32_t>::max)());
+                payload.real(playback.startSeconds);
+                payload.real(playback.speed);
+                payload.real(playback.transitionSeconds);
+                payload.u64(std::bit_cast<std::uint64_t>(animation->elapsedSeconds));
+                payload.u64(std::bit_cast<std::uint64_t>(animation->fromStartSeconds));
+                payload.real(animation->fromSpeed);
+            }
+            if (payload.bytes.size() > k_maxMessageBytes)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.view_size"});
+            }
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.objectIds.size()));
+        for (const auto &objectId : a_snapshot.render.objectIds)
+        {
+            payload.text(objectId);
         }
         payload.u32(static_cast<std::uint32_t>(a_snapshot.transforms.size()));
         for (const auto &object : a_snapshot.transforms)
         {
             payload.text(object.objectId);
             payload.transform(object.transform);
+            if (payload.bytes.size() > k_maxMessageBytes)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.view_size"});
+            }
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.gameUi.size()));
+        for (const auto &widget : a_snapshot.render.gameUi)
+        {
+            payload.u32(static_cast<std::uint32_t>(widget.kind));
+            for (const auto value : widget.rect)
+            {
+                payload.real(value);
+            }
+            payload.text(widget.text);
+            payload.real(widget.fraction);
+            payload.u32(widget.isHovered ? 1u : 0u);
+            payload.text(widget.textureAssetId);
+        }
+        const auto &ambient = a_snapshot.render.ambientLight;
+        payload.u32(ambient ? 1u : 0u);
+        if (ambient)
+        {
+            payload.vector3(ambient->color);
+            payload.real(ambient->intensity);
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.pointLights.size()));
+        for (const auto &light : a_snapshot.render.pointLights)
+        {
+            payload.vector3(light.position);
+            payload.real(light.range);
+            payload.vector3(light.color);
+            payload.real(light.intensity);
+            payload.u32(light.castsShadow);
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.directionalLights.size()));
+        for (const auto &light : a_snapshot.render.directionalLights)
+        {
+            // 影の設定も転送し、Play 中の Scene View と Game View へ反映する
+            payload.vector3(light.direction);
+            payload.real(light.intensity);
+            payload.vector3(light.color);
+            payload.u32(light.castsShadow);
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.spotLights.size()));
+        for (const auto &light : a_snapshot.render.spotLights)
+        {
+            payload.vector3(light.position);
+            payload.real(light.range);
+            payload.vector3(light.color);
+            payload.real(light.intensity);
+            payload.vector3(light.direction);
+            payload.real(light.cosOuterAngle);
+            payload.real(light.cosInnerAngle);
+            payload.u32(light.castsShadow);
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.effectEmitters.size()));
+        for (const auto &emitter : a_snapshot.render.effectEmitters)
+        {
+            payload.vector3(emitter.origin);
+            payload.vector3(emitter.direction);
+            payload.real(emitter.ageSeconds);
+            payload.real(emitter.lifetimeSeconds);
+            payload.real(emitter.speed);
+            payload.real(emitter.size);
+            for (const auto channel : emitter.color)
+            {
+                payload.real(channel);
+            }
+            payload.u32(emitter.count);
+            payload.u32(emitter.seed);
+            payload.real(emitter.playback.startDelay);
+            payload.real(emitter.playback.emissionDuration);
+            payload.u32(emitter.playback.emissionRate);
+            payload.u32(emitter.playback.isLooping ? 1u : 0u);
+            payload.u32(static_cast<std::uint32_t>(emitter.blendMode));
+            payload.u32(static_cast<std::uint32_t>(emitter.renderMode));
+            payload.real(emitter.motion.drag);
+            payload.real(emitter.motion.noise);
+            payload.real(emitter.motion.attractor);
+            payload.text(emitter.textureAssetId.value_or(std::string{}));
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.lines.size()));
+        for (const auto &line : a_snapshot.render.lines)
+        {
+            payload.vector3(line.start);
+            payload.vector3(line.end);
+            payload.real(line.color.x);
+            payload.real(line.color.y);
+            payload.real(line.color.z);
+            payload.real(line.color.w);
         }
         auto queued = m_state->endpoint.queue(Message::View, a_requestId, payload);
         if (queued.has_value())

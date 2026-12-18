@@ -3,8 +3,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
+#include <Assets/ShaderData.h>
 #include <DX12/DX12Contexts.h>
+#include <Foundation/Path.h>
 #include <Foundation/Result.h>
 #include <RHI/Backend.h>
 
@@ -72,14 +75,19 @@ public:
   ///
   /// 容量 0 は拒否し、途中失敗時は生成済みの Heap と Device を解放する
   /// Clock 指定時は Backend の停止まで借用する。未指定なら Platform の既定時計を使う
+  /// Cook 済みの Shader を指定した場合、停止まで共有し、実行時コンパイラを生成しない
+  /// Cache Path 指定時は PSO の保存を試みる。FileSystem は Backend 停止まで借用する
   [[nodiscard]] static Result<std::unique_ptr<DX12Backend>> create(
       const DX12DescriptorHeapConfig &a_descriptorConfig = {}, IFileSystem *a_files = nullptr,
-      Clock *a_clock = nullptr);
+      Clock *a_clock = nullptr, std::shared_ptr<const std::vector<CookedShader>> a_cookedShaders = {},
+      const Path &a_pipelineCacheDirectory = {});
 
   /// @brief Software 描画の検証等で Adapter 選択を明示して同じ Backend 所有経路を生成する
   [[nodiscard]] static Result<std::unique_ptr<DX12Backend>> create(
       AdapterSelection a_selection, const DX12DescriptorHeapConfig &a_descriptorConfig = {},
-      IFileSystem *a_files = nullptr, Clock *a_clock = nullptr);
+      IFileSystem *a_files = nullptr, Clock *a_clock = nullptr,
+      std::shared_ptr<const std::vector<CookedShader>> a_cookedShaders = {},
+      const Path &a_pipelineCacheDirectory = {});
 
   /// @brief 明示停止されていない Queue の GPU 作業も待って解放する
   ~DX12Backend() override;

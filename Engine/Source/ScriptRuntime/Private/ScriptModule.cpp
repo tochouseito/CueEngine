@@ -1,6 +1,7 @@
 #include <ScriptRuntime/ScriptModule.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <utility>
 
@@ -61,21 +62,41 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         auto state = std::make_unique<State>();
         std::uint32_t version = CUE_SCRIPT_ABI_VERSION;
         auto status = a_entry(version, &state->api);
-        // Preview 7 の Module は明示的な Version 拒否を返す。初期化失敗はそのまま報告する
+        // 旧 Module は明示的な Version 拒否を返す。初期化失敗はそのまま報告する
         constexpr char k_versionError[] = "ScriptModule.abi_version";
-        if (status.code == 1 && std::strncmp(status.message, k_versionError, sizeof(k_versionError)) == 0)
+        while (version > CUE_SCRIPT_ABI_VERSION_2 && status.code == 1 &&
+               std::strncmp(status.message, k_versionError, sizeof(k_versionError)) == 0)
         {
-            version = CUE_SCRIPT_ABI_VERSION_2;
+            --version;
             state->api = {};
             status = a_entry(version, &state->api);
         }
         if (status.code != 0)
             return ModuleResult::failure(status_error(status));
         const auto &api = state->api;
-        if (api.abiVersion != version || api.structSize != sizeof(CueScriptModuleApi) ||
+        const bool supportsExtendedProperties = version > CUE_SCRIPT_ABI_VERSION_8;
+        const bool supportsLifecycle = version > CUE_SCRIPT_ABI_VERSION_10;
+        const bool supportsCollision = version > CUE_SCRIPT_ABI_VERSION_14;
+        // 追加入口の有無に応じて当時の Table 長を検証する
+        std::size_t apiSize = offsetof(CueScriptModuleApi, set_extended_property);
+        if (supportsCollision)
+        {
+            apiSize = sizeof(CueScriptModuleApi);
+        }
+        else if (supportsLifecycle)
+        {
+            apiSize = offsetof(CueScriptModuleApi, collision);
+        }
+        else if (supportsExtendedProperties)
+        {
+            apiSize = offsetof(CueScriptModuleApi, enable);
+        }
+        if (api.abiVersion != version || api.structSize != apiSize ||
             api.pointerSize != sizeof(void *) || api.configuration != static_cast<std::uint32_t>(a_configuration) ||
             !api.context || !api.type_count || !api.type_info || !api.property_info || !api.create ||
-            !api.set_property || !api.start || !api.update || !api.stop || !api.destroy || !api.set_active)
+            !api.set_property || !api.start || !api.update || !api.stop || !api.destroy || !api.set_active ||
+            (supportsExtendedProperties && (!api.set_extended_property || !api.property_option)) ||
+            (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision))
             return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.abi_mismatch"});
         const auto count = api.type_count(api.context);
         if (count > k_maxScriptTypes)
@@ -102,9 +123,63 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
                 auto propertyName = copy_text(property.displayName);
                 if (!propertyId.has_value() || !propertyName.has_value() || property.defaultValue.boolean > 1)
                     return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_metadata"});
-                type.properties.push_back({propertyId.take_value(), propertyName.take_value(),
-                                           static_cast<ScriptPropertyKind>(property.defaultValue.kind),
-                                           property.defaultValue.number, property.defaultValue.boolean != 0});
+                // ABI 5 以前の Module は編集・保存を許可していたため、従来の既定値を補う
+                ScriptPropertyAccess access;
+                if (version > CUE_SCRIPT_ABI_VERSION_5)
+                {
+                    if (property.isEditable > 1 || property.isPersistent > 1)
+                    {
+                        return ModuleResult::failure(
+                            {ErrorCategory::InvalidArgument, "GameModule.property_access"});
+                    }
+                    access = {property.isEditable != 0, property.isPersistent != 0};
+                }
+                ScriptPropertyDescriptor descriptor{propertyId.take_value(), propertyName.take_value(),
+                    static_cast<ScriptPropertyKind>(property.defaultValue.kind), property.defaultValue.number,
+                    property.defaultValue.boolean != 0, access};
+                if (version > CUE_SCRIPT_ABI_VERSION_12)
+                {
+                    descriptor.assetKind = static_cast<ScriptAssetKind>(property.assetKind);
+                    if (version <= CUE_SCRIPT_ABI_VERSION_16 && descriptor.assetKind == ScriptAssetKind::Audio)
+                    {
+                        return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_asset_abi"});
+                    }
+                }
+                if (supportsExtendedProperties)
+                {
+                    if (property.data.text.size > k_maxScriptPropertyTextBytes ||
+                        (property.data.text.size && !property.data.text.data) ||
+                        property.optionCount > k_maxScriptPropertyOptions)
+                    {
+                        return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_data"});
+                    }
+                    if (property.data.text.size)
+                    {
+                        descriptor.defaultText.assign(property.data.text.data, property.data.text.size);
+                    }
+                    std::copy_n(property.data.vector, descriptor.defaultVector.size(), descriptor.defaultVector.begin());
+                    for (std::uint32_t optionIndex = 0; optionIndex < property.optionCount; ++optionIndex)
+                    {
+                        CueScriptPropertyOption option{};
+                        const auto optionResult = api.property_option(api.context, index, propertyIndex, optionIndex, &option);
+                        if (optionResult.code != 0)
+                        {
+                            return ModuleResult::failure(status_error(optionResult));
+                        }
+                        auto optionId = copy_text(option.id);
+                        auto optionName = copy_text(option.displayName);
+                        if (!optionId.has_value() || !optionName.has_value())
+                        {
+                            return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_option"});
+                        }
+                        descriptor.options.push_back({optionId.take_value(), optionName.take_value()});
+                    }
+                }
+                else if (descriptor.kind != ScriptPropertyKind::Number && descriptor.kind != ScriptPropertyKind::Boolean)
+                {
+                    return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_legacy_type"});
+                }
+                type.properties.push_back(std::move(descriptor));
             }
             auto valid = validate_script_type(type);
             if (!valid.has_value())

@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <imgui.h>
@@ -14,6 +17,39 @@
 
 namespace cue
 {
+inline constexpr char k_hierarchyDragType[] = "CUE_HIERARCHY_OBJECT";
+inline constexpr char k_assetReferenceDragType[] = "CUE_ASSET_REFERENCE";
+
+/// @brief 借用中の永続 ID を Widget の親にし、対象を切り替えたときに Popup を共有しない
+class EditorIdScope final
+{
+  public:
+    /// @brief 現在描いている項目の ID を積む
+    explicit EditorIdScope(const char *a_id) { ImGui::PushID(a_id); }
+    /// @brief 操作値の確保に失敗しても親 ID に戻す
+    ~EditorIdScope() { ImGui::PopID(); }
+};
+
+/// @brief 大文字小文字を無視する ASCII 検索と、UTF-8 の部分一致を各 Picker で共有する
+[[nodiscard]] inline bool matches_editor_name(std::string_view a_name, std::string_view a_query) noexcept
+{
+    const auto lower = [](char a_value)
+    {
+        return a_value >= 'A' && a_value <= 'Z' ? a_value + ('a' - 'A') : a_value;
+    };
+    return a_query.empty() || !std::ranges::search(a_name, a_query, [&](char a_left, char a_right)
+    {
+        return lower(a_left) == lower(a_right);
+    }).empty();
+}
+
+/// @brief Script Instance の設定だけを複写し、割当 ID や実行順は Clipboard に入れない
+struct EditorScriptValues final
+{
+    std::string typeId;
+    std::vector<ScriptPropertyValue> properties;
+};
+
 /// @brief 操作 Button と上下の余白に必要な高さを返す
 [[nodiscard]] inline float editor_toolbar_height()
 {
@@ -40,8 +76,10 @@ inline constexpr std::string_view k_file = "\uE24D";
 inline constexpr std::string_view k_script = "\uE86F";
 inline constexpr std::string_view k_scene = "\uE413";
 inline constexpr std::string_view k_camera = "\uE04B";
+inline constexpr std::string_view k_light = "\uE0F0";
+inline constexpr std::string_view k_audio = "\uE405";
+inline constexpr std::string_view k_effect = "\uE3E7";
 inline constexpr std::string_view k_object = "\uE1BD";
-inline constexpr std::string_view k_refresh = "\uE5D5";
 inline constexpr std::string_view k_log = "\uE8EF";
 } // namespace editor_icon
 
@@ -66,14 +104,86 @@ struct EditorUiState
     // Window の位置は ImGui に任せ、閲覧先とファイル選択は Path で保持する
     Path assetFolder;
     Path selectedAsset;
+    Path previewTable;
+    Path editingMaterial;
+    Path editingModelLod;
+    std::vector<ModelLodLevel> modelLodLevels;
+    std::array<float, 4> materialBaseColor{};
+    MetallicRoughness materialMetallicRoughness;
+    std::optional<std::string> metallicRoughnessTexture;
+    std::optional<MaterialAlpha> materialAlphaOverride;
+    bool isEditingPbrMaterial = false;
+    Path editingAudioClip;
+    std::uint64_t audioLoopStartFrame = 0;
+    std::uint64_t audioLoopEndFrame = 0;
+    /// @brief 保存済み Asset と試し再生を分け、Play World の入力を消費しない
+    struct EffectEditorInput final
+    {
+        std::string assetId;
+        EditorEffectPreview preview;
+        std::vector<EffectEmitterDesc> savedEmitters;
+        std::size_t selectedEmitter = 0;
+        float timelineRange = 0.0f;
+        bool isOpen = false;
+        bool isVisible = false;
+        bool isPlaying = false;
+        bool hasStarted = false;
+        bool isOrbiting = false;
+        std::string requestedAssetId;
+    } effectEditor;
     std::array<char, 256> assetSearch{};
+    std::optional<EditorAssetOperation> workspaceOperation;
+    Path workspaceSource;
+    std::array<char, 4096> workspaceDestination{};
+    bool shouldOpenWorkspacePopup = false;
+    std::array<char, 256> referenceSearch{};
+    std::string clipboardProject;
+    std::optional<std::variant<editorComponentValues, EditorScriptValues>> componentClipboard;
     bool isAssetListVisible = false;
     bool isAssetBrowserVisible = true;
     bool hasInitializedLayout = false;
+    EditorViewVisibility viewVisibility;
+    enum class SceneGizmoMode { Translate, Rotate, Scale };
+    bool showSceneGizmos = true;
+    bool isSceneWireframe = false;
+    bool showSceneBones = false;
+    bool showSceneShadowAtlas = false;
+    bool isSceneGizmoLocal = false;
+    SceneGizmoMode sceneGizmoMode = SceneGizmoMode::Translate;
+    // ImGuizmo の Drag は Inspector の Scalar 入力と同じ Document Transaction を使う
+    std::string gizmoObjectId;
+    ImGuiID gizmoActiveId = 0;
+    math::float3 gizmoStartScale;
+    bool shouldReleaseGizmo = false;
+    std::array<bool, 3> sceneToolbarMouseCapture{};
+    /// @brief 描画画像を押した位置と Camera 候補を解放まで保持する
+    struct ScenePickInput
+    {
+        ImGuiID activeId = 0;
+        math::float2 ndc;
+        std::string cameraObjectId;
+    } scenePick;
+    bool wasGameViewPlaying = false;
+    std::optional<math::float2> gameViewPointer;
+    std::optional<std::array<float, 4>> gameViewClientRect;
     bool shouldResetLayout = false;
     bool isLogVisible = true;
     bool shouldFocusLog = false;
+    bool isPreferencesVisible = false;
+    bool shouldFocusPreferences = false;
+    bool isSceneLightingVisible = false;
     bool hasScriptRemovalPopup = false;
+    /// @brief Scene の切り替えや再読込で破棄する Hierarchy の一時入力
+    struct HierarchyInput
+    {
+        const SceneDocument *document = nullptr;
+        std::uint64_t revision = 0;
+        std::string renameId;
+        std::array<char, 257> name{};
+        bool shouldFocusName = false;
+        bool isRenamedNodeOpen = false;
+        std::string deleteId;
+    } hierarchy;
     /// @brief Play 専用の入力 Buffer。Session / 選択の変更で破棄し、Document の編集 Transaction と共有しない
     struct PlayTransformInput
     {
@@ -92,12 +202,23 @@ struct EditorUiState
     math::float3 rotationDegrees;
     int activeField = -1;
     ImGuiID activeInputId = 0;
-    bool hasTransform = false;
     bool hasEdit = false;
     bool needsSync = true;
     bool hasInvalidRotationInput = false;
     bool isBuildPanelVisible = false;
     bool shouldFocusBuildPanel = false;
+    /// @brief 保存済みの設定と独立した、ビルドパネルでの入力
+    struct AppSettingsInput
+    {
+        std::array<char, k_maxGameAppWindowTitleBytes + 1> windowTitle{};
+        std::array<char, k_maxGameAppExecutableNameBytes + 1> executableName{};
+        int gpuTextureBudgetMiB = static_cast<int>(k_defaultGameAppGpuTextureMiB);
+        int lightingMode = static_cast<int>(SceneLightingMode::Forward);
+        bool useScreenEdgeLod = false;
+        bool useBillboardLod = false;
+        bool isVignetteEnabled = false;
+        bool isInitialized = false;
+    } appSettingsInput;
     bool wasPlaying = false;
     std::array<char, 65> scriptName{};
     bool isScriptCreationRequested = false;
@@ -148,8 +269,8 @@ class PanelScope final
 {
   public:
     /// @brief Panel を開始し、折り畳み等による内容描画の要否を保持する
-    explicit PanelScope(const char *a_name, ImGuiWindowFlags a_flags = 0)
-        : m_isVisible(ImGui::Begin(a_name, nullptr, a_flags))
+    explicit PanelScope(const char *a_name, ImGuiWindowFlags a_flags = 0, bool *a_isOpen = nullptr)
+        : m_isVisible(ImGui::Begin(a_name, a_isOpen, a_flags))
     {
         // 保存済みの旧 Layout でも Menu / Status を覆わせない。別 Viewport の Panel は動かさない
         if (!(a_flags & ImGuiWindowFlags_NoDocking) && !ImGui::IsWindowDocked() &&
@@ -193,6 +314,20 @@ void emit_editor_action(std::vector<EditorAction> &a_actions, EditorActionKind a
 /// @brief 編集中の入力を一つの操作として閉じ、別操作との順序を固定する
 void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                             EditorActionKind a_kind = EditorActionKind::CommitTransformEdit);
+/// @brief Inspector の項目名を左列に収め、同じ行の右列へ次の Widget を配置する
+void draw_inspector_field_label(std::string_view a_label);
+/// @brief 数値入力を Enter で確定し、途中の文字列で Scene を更新しない
+[[nodiscard]] bool edit_inspector_scalar(const char *a_label, const char *a_id, float &a_value);
+/// @brief 変更を確定した三成分だけを所有値として呼出側へ戻す
+[[nodiscard]] bool edit_inspector_vector(const char *a_label, const char *a_id, math::float3 &a_value);
+enum class EditorValueOperation { None, Reset, Copy, Paste };
+/// @brief Component メニューから一度だけ値操作を返す
+EditorValueOperation draw_inspector_value_menu(const EditorUiContext &a_context, bool a_canEdit, bool a_canPaste);
+/// @brief 名前検索と型検証済み Drop を共有し、選択が変わったときだけ永続 ID を更新する
+[[nodiscard]] bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
+                                             ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
+                                             const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit,
+                                             std::optional<TextureColorSpace> a_textureColorSpace = std::nullopt);
 /// @brief File / Edit と Keyboard Shortcut の要求を構築する
 void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                      const EditorUiContext &a_context, bool a_isInputEnabled);
@@ -201,17 +336,28 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
                          std::vector<EditorAction> &a_actions, bool a_isInputEnabled);
 /// @brief Edit と Asset Browser で共有する Script 名入力を開始する
 void request_script_creation(EditorUiState &a_state, std::vector<EditorAction> &a_actions);
-/// @brief Object 一覧を表示し、選択と行メニューの要求を構築する
-void draw_object_list(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+/// @brief Hierarchy を描き、Document があれば Object の選択と操作要求を構築する
+void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state,
                       std::vector<EditorAction> &a_actions);
 /// @brief 選択 Object の Transform 入力を所有 Buffer で編集する
 [[nodiscard]] Result<void> draw_transform_inspector(const SceneDocument &a_document, const EditorUiContext &a_context,
                                                     EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
-void draw_script_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                           std::vector<EditorAction> &a_actions);
-/// @brief Host から借用した論理 Texture ID の Image を描画する
-void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions);
+void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<const SceneObjectDescriptor> a_objects,
+                           const EditorUiContext &a_context, EditorUiState &a_state,
+                           std::vector<EditorAction> &a_actions, bool a_canEditValues);
+/// @brief 読込済み Script 型から選び、同じ AddScript 操作要求を作る
+void draw_script_type_choices(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             std::vector<EditorAction> &a_actions);
+/// @brief 編集用 Camera の画像を表示し、実際に画像が見えているか返す
+[[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state,
+                                   std::vector<EditorAction> &a_actions, bool a_isInputBlocked);
+/// @brief ImGuizmo が所有する編集を確定または取り消し、Mouse Release まで新しい操作を抑止する
+void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind);
+/// @brief Game Camera の画像を表示し、画像の可視性と Play 入力の取得状態を返す
+[[nodiscard]] bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay,
+                                  std::optional<math::float2> &a_pointer,
+                                  std::optional<std::array<float, 4>> &a_clientRect);
 /// @brief 保存状態と回復可能な操作エラーを表示する
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state);
 /// @brief Host から借用した通知・エラーを全文表示する
@@ -220,6 +366,19 @@ void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state);
 void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 独立した Window で Folder とその直下の Asset を表示する
 void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
+
+/// @brief Asset Browser と Object Inspector から同じ Material の編集用入力を開く
+void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material);
+/// @brief Effect アセットの下書きと独立したプレビューを開く
+void begin_effect_edit(const EditorUiContext &a_context, EditorUiState &a_state, const EffectAsset &a_effect);
+/// @brief Scene の編集状態と分離した Effect 専用 Window の入力を描く
+void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state,
+                        std::vector<EditorAction> &a_actions);
+/// @brief EffectComponent の選択と Drop を、同じ Catalog の型付き ID で解決する
+[[nodiscard]] bool draw_effect_reference(const EditorUiContext &a_context, EditorUiState &a_state,
+                                         std::string &a_assetId, bool a_canEdit);
+/// @brief 画像を描画先と同じ縦横比で表示し、完全に Clip された場合は false を返す
+[[nodiscard]] bool draw_editor_view_image(std::uint64_t a_textureId, float a_aspectRatio);
 /// @brief Host の削除予定を表示し、確定または取消を一度返す
 void draw_script_removal(const EditorUiContext &a_context, EditorUiState &a_state,
                          std::vector<EditorAction> &a_actions);

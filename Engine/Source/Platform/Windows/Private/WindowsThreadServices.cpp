@@ -1,11 +1,14 @@
 #include <Platform/Windows/WindowsPlatform.h>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <future>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -14,10 +17,25 @@
 #include <intrin.h>
 #include <windows.h>
 
+#include <Foundation/Windows/UtfConversion.h>
+
 namespace cue
 {
 namespace
 {
+/// @brief 現在の Thread に UTF-16 名を設定し、API がない環境では無名で継続する
+HRESULT set_current_thread_description(const std::wstring &a_description) noexcept
+{
+    // Windows 10 1607 でも取得できる KernelBase の Export を使い、API を必須 Import にしない
+    static const auto setDescription = []() noexcept
+    {
+        const auto module = GetModuleHandleW(L"KernelBase.dll");
+        const auto address = module ? GetProcAddress(module, "SetThreadDescription") : nullptr;
+        return std::bit_cast<decltype(&SetThreadDescription)>(address);
+    }();
+    return setDescription ? setDescription(GetCurrentThread(), a_description.c_str()) : S_OK;
+}
+
 /// @brief 同じ Thread 内の Timer を再利用し、複数 Thread の待機期限を混線させない
 class ThreadTimer final
 {
@@ -228,13 +246,26 @@ public:
 class WindowsThread final : public Thread
 {
 public:
-    /// @brief Routineを別Threadで開始する
-    explicit WindowsThread(ThreadRoutine a_routine)
+    /// @brief 指定された名前の設定結果を Factory へ返してから Routine を開始する
+    WindowsThread(ThreadRoutine a_routine, std::wstring a_description,
+                  std::optional<std::promise<HRESULT>> a_startup)
     {
         // Worker の Result と例外を保持し、join した Thread へ渡す
-        m_thread = std::jthread([this, routine = std::move(a_routine)](std::stop_token a_stopToken) mutable {
+        m_thread = std::jthread([this, routine = std::move(a_routine), description = std::move(a_description),
+                                 startup = std::move(a_startup)](std::stop_token a_stopToken) mutable
+        {
             try
             {
+                if (startup)
+                {
+                    const auto named = set_current_thread_description(description);
+                    startup->set_value(named);
+                    startup.reset();
+                    if (FAILED(named))
+                    {
+                        return;
+                    }
+                }
                 // Worker の通常失敗と例外を共通の終了結果へ保持する
                 auto result = routine(a_stopToken);
                 if (!result.has_value())
@@ -328,29 +359,90 @@ public:
     /// @brief Routineを別Threadで開始して所有Handleを返す
     [[nodiscard]] Result<std::unique_ptr<Thread>> start(ThreadRoutine a_routine) override
     {
+        return start(std::move(a_routine), {});
+    }
+
+    /// @brief 名前を所有 UTF-16 へ変換し、設定成功後に Worker の所有権を公開する
+    [[nodiscard]] Result<std::unique_ptr<Thread>> start(ThreadRoutine a_routine, std::string_view a_name) override
+    {
         // Routine がなければ Thread を起動せず、呼出側へ入力失敗を返す
+        using threadResult = Result<std::unique_ptr<Thread>>;
         if (!a_routine)
         {
-            return Result<std::unique_ptr<Thread>>::failure({ErrorCategory::InvalidArgument, "ThreadFactory.start"});
+            return threadResult::failure({ErrorCategory::InvalidArgument, "ThreadFactory.start"});
         }
         try
         {
+            std::wstring description;
+            std::optional<std::promise<HRESULT>> startup;
+            std::future<HRESULT> descriptionResult;
+            if (!a_name.empty())
+            {
+                // NUL 終端の API で設定名が切り詰められないよう、変換前に埋め込み NUL を拒否する
+                if (a_name.find('\0') != std::string_view::npos)
+                {
+                    return threadResult::failure({ErrorCategory::InvalidArgument, "ThreadFactory.start.name"});
+                }
+                auto converted = utf8_to_utf16(a_name);
+                if (!converted.has_value())
+                {
+                    return threadResult::failure(*converted.try_error());
+                }
+                description = converted.take_value();
+                startup.emplace();
+                descriptionResult = startup->get_future();
+            }
             // Thread の一意所有権を抽象 Interface として返す
-            std::unique_ptr<Thread> thread = std::make_unique<WindowsThread>(std::move(a_routine));
-            return Result<std::unique_ptr<Thread>>::success(std::move(thread));
+            std::unique_ptr<Thread> thread =
+                std::make_unique<WindowsThread>(std::move(a_routine), std::move(description), std::move(startup));
+            if (descriptionResult.valid())
+            {
+                // 失敗時は Routine が開始されず、一時 Owner の破棄で Thread を回収する
+                const auto named = descriptionResult.get();
+                if (FAILED(named))
+                {
+                    return threadResult::failure({ErrorCategory::PlatformFailure, "SetThreadDescription", named});
+                }
+            }
+            return threadResult::success(std::move(thread));
         }
         catch (const std::system_error& exception)
         {
-            return Result<std::unique_ptr<Thread>>::failure(
+            return threadResult::failure(
                 {ErrorCategory::PlatformFailure, "ThreadFactory.start", exception.code().value()});
         }
         catch (const std::exception&)
         {
-            return Result<std::unique_ptr<Thread>>::failure({ErrorCategory::PlatformFailure, "ThreadFactory.start"});
+            return threadResult::failure({ErrorCategory::PlatformFailure, "ThreadFactory.start"});
         }
     }
 };
 } // namespace
+
+Result<std::unique_ptr<ThreadFactory>> create_windows_thread_factory()
+{
+    using factoryResult = Result<std::unique_ptr<ThreadFactory>>;
+    try
+    {
+        return factoryResult::success(std::make_unique<WindowsThreadFactory>());
+    }
+    catch (const std::exception &)
+    {
+        return factoryResult::failure({ErrorCategory::PlatformFailure, "ThreadFactory.create"});
+    }
+}
+
+Result<std::unique_ptr<Waiter>> create_windows_waiter()
+{
+    try
+    {
+        return Result<std::unique_ptr<Waiter>>::success(std::make_unique<WindowsWaiter>());
+    }
+    catch (const std::exception &)
+    {
+        return Result<std::unique_ptr<Waiter>>::failure({ErrorCategory::PlatformFailure, "WindowsWaiter.create"});
+    }
+}
 
 /// @brief WindowsのFrame制御用Serviceを一括生成する
 Result<WindowsThreadServices> create_windows_thread_services()

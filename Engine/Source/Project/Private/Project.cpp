@@ -16,9 +16,9 @@ namespace cue
 namespace
 {
 constexpr std::size_t k_maxProjectBytes = 64 * 1024;
-constexpr std::array<std::string_view, 9> k_keys{"formatVersion",   "projectId",  "name",
+constexpr std::array<std::string_view, 10> k_keys{"formatVersion",   "projectId",  "name",
                                                  "applicationName", "sourceRoot", "contentRoot",
-                                                 "startupScene",    "gameTarget", "engineVersion"};
+                                                 "startupScene",    "gameTarget", "engineVersion", "scriptMode"};
 constexpr std::size_t k_requiredKeys = 6;
 
 /// @brief 設定の区切りに使う Space / Tab と CRLF の CR だけを取り除く
@@ -170,10 +170,16 @@ Result<ProjectDescriptor> parse_descriptor(std::string_view a_text)
             return Result<ProjectDescriptor>::failure({ErrorCategory::InvalidArgument, "Project.gameTarget"});
         gameTarget = values[7];
     }
+    const auto scriptMode = values[9].empty() ? std::optional{ProjectScriptMode::NativeCpp}
+                                             : parse_project_script_mode(values[9]);
+    if (!scriptMode)
+    {
+        return Result<ProjectDescriptor>::failure({ErrorCategory::InvalidArgument, "Project.scriptMode"});
+    }
     return Result<ProjectDescriptor>::success(
         {values[0] == "2" ? 2U : 1U, std::string(values[1]), std::string(values[2]), std::string(values[3]),
          source.take_value(), content.take_value(), std::move(startupScene), std::move(gameTarget),
-         values[8].empty() ? std::nullopt : std::optional<std::string>(values[8])});
+         values[8].empty() ? std::nullopt : std::optional<std::string>(values[8]), *scriptMode});
 }
 
 /// @brief 設定で指定した配置が存在する Directory か確認する
@@ -244,10 +250,11 @@ bool is_valid_game_target(std::string_view a_name) noexcept
              name[3] <= '9');
 }
 
-Project::Project(ProjectDescriptor a_descriptor, Path a_file, Path a_source, Path a_content,
+Project::Project(ProjectDescriptor a_descriptor, Path a_file, Path a_ideWorkspace, Path a_source, Path a_content,
                  std::optional<Path> a_startupScene, std::optional<Path> a_gameCmake)
     : m_descriptor(std::move(a_descriptor)), m_file(std::move(a_file)), m_root(m_file.parent()),
-      m_source(std::move(a_source)), m_content(std::move(a_content)), m_startupScene(std::move(a_startupScene)),
+      m_ideWorkspace(std::move(a_ideWorkspace)), m_source(std::move(a_source)), m_content(std::move(a_content)),
+      m_startupScene(std::move(a_startupScene)),
       m_gameCmake(std::move(a_gameCmake))
 {
 }
@@ -335,8 +342,17 @@ Result<Project> Project::load(IFileSystem &a_files, const Path &a_file)
                 return Result<Project>::failure({ErrorCategory::InvalidArgument, "Project.gameTarget.cmake_file"});
             gameCmake = path.take_value();
         }
-        return Result<Project>::success(Project(descriptor.take_value(), file.take_value(), source.take_value(),
-                                                content.take_value(), std::move(startupScene), std::move(gameCmake)));
+        // Source の配置で判定し、従来 Project が素材用に作った Assets は IDE の Root にしない
+        auto workspace = descriptor.try_value()->sourceRoot.utf8().starts_with("Assets/")
+                             ? root.join("Assets")
+                             : Result<Path>::success(root);
+        if (!workspace.has_value())
+        {
+            return Result<Project>::failure(*workspace.try_error());
+        }
+        return Result<Project>::success(Project(descriptor.take_value(), file.take_value(), workspace.take_value(),
+                                                source.take_value(), content.take_value(), std::move(startupScene),
+                                                std::move(gameCmake)));
     }
     catch (const std::bad_alloc &)
     {
@@ -357,6 +373,11 @@ const Path &Project::file() const noexcept
 const Path &Project::root() const noexcept
 {
     return m_root;
+}
+
+const Path &Project::ide_workspace() const noexcept
+{
+    return m_ideWorkspace;
 }
 
 const Path &Project::source_directory() const noexcept

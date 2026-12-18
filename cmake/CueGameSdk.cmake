@@ -19,8 +19,9 @@ function(cue_add_standalone_game_project a_file)
     get_filename_component(taskProjectRoot "${taskProject}" DIRECTORY)
     string(TOLOWER "${taskProjectRoot}" taskActualProjectRoot)
     string(TOLOWER "${CMAKE_SOURCE_DIR}" taskExpectedProjectRoot)
-    if(NOT taskActualProjectRoot STREQUAL taskExpectedProjectRoot)
-        message(FATAL_ERROR "The standalone Cue project must belong to the open game folder")
+    if(NOT taskExpectedProjectRoot STREQUAL taskActualProjectRoot AND
+       NOT taskExpectedProjectRoot STREQUAL "${taskActualProjectRoot}/assets")
+        message(FATAL_ERROR "Open the Cue project directory or its Assets directory")
     endif()
 
     # 既存 SDK Module の相対参照を依存の生成中だけに閉じ、ゲーム Source の Root は別に保持する
@@ -35,6 +36,20 @@ function(cue_add_standalone_game_project a_file)
     cue_select_game_build_target()
     include("${taskSdkRoot}/cmake/CueVersion.cmake")
 
+    if(CUE_GAME_BUILD_APP AND CMAKE_GENERATOR MATCHES "^Visual Studio ")
+        # 深い Build Tree でも FileTracker のパス上限に達しないよう、追跡ログをユーザー別の短い場所に置く
+        string(TOLOWER "${CMAKE_BINARY_DIR}" taskTrackingWorkspace)
+        string(SHA256 taskTrackingId "${taskTrackingWorkspace}")
+        string(SUBSTRING "${taskTrackingId}" 0 16 taskTrackingId)
+        # Build Tree、Target、構成ごとに分けて MSBuild の増分ビルド用ログを共有しない
+        set(taskTrackingRoot "$(LOCALAPPDATA)/CueEngine/BuildTracking/${taskTrackingId}")
+        set(taskTrackingDirectory "${taskTrackingRoot}/$(MSBuildProjectName)/$(Configuration)/$(Platform)/")
+        list(APPEND CMAKE_VS_GLOBALS
+            "TLogLocation=${taskTrackingDirectory}"
+            "TLogLocation_ModuleDependencies=${taskTrackingDirectory}ModuleDependencies/"
+        )
+    endif()
+
     if(MSVC)
         # Editor が生成する Module と同じ CRT、文字 Code、並列 Compile の条件を使う
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
@@ -45,12 +60,18 @@ function(cue_add_standalone_game_project a_file)
     endforeach()
 
     if(CUE_GAME_BUILD_APP)
-        # 製品用だけに描画と Runtime を追加し、Editor / Tool / Play Host は生成しない
-        foreach(taskModule IN ITEMS Assets ECS Platform Scene RenderData Profiler Logging
-                Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime SceneRuntime ScriptRuntime
+        # 製品用だけに描画と Runtime を追加する。配布 SDK では同梱の ProjectTool を Cook に使う
+        foreach(taskModule IN ITEMS Memory Assets Audio ECS Platform Project Jobs Scene RenderData Profiler Logging
+                Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime Physics SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
             add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}" "${PROJECT_BINARY_DIR}/${taskModule}")
         endforeach()
+        if(NOT EXISTS "${taskSdkRoot}/engine.cueengine")
+            foreach(taskModule IN ITEMS EngineInstallation ProjectTools ProjectTool)
+                add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}"
+                    "${PROJECT_BINARY_DIR}/${taskModule}" EXCLUDE_FROM_ALL)
+            endforeach()
+        endif()
     endif()
 
     # ゲーム自身の CMake では Source / Binary Root をゲームの値として公開する
@@ -58,18 +79,6 @@ function(cue_add_standalone_game_project a_file)
     set(PROJECT_BINARY_DIR "${taskGameBinaryRoot}")
     if(CUE_GAME_BUILD_APP)
         cue_add_game_project("${taskProject}")
-        get_property(taskApplication GLOBAL PROPERTY CUE_CONFIGURED_GAME_APP_TARGET)
-        if(NOT "${taskApplication}" STREQUAL "")
-            # Root Engine の実行 Target 一覧は読み込まないため、製品の依存 Target で PIX を先に配置する
-            add_custom_command(TARGET "${taskApplication}.ShaderRuntime" POST_BUILD
-                COMMAND "${CMAKE_COMMAND}"
-                    "-DCUE_PIX_CONFIGURATION=$<CONFIG>"
-                    "-DCUE_PIX_SOURCE=$<TARGET_FILE:Cue.WinPixEventRuntime>"
-                    "-DCUE_PIX_LICENSE_DIRECTORY=${taskSdkRoot}/ThirdParty/Licenses"
-                    "-DCUE_PIX_OUTPUT_DIRECTORY=$<TARGET_FILE_DIR:${taskApplication}>"
-                    -P "${taskSdkRoot}/cmake/CopyPixRuntime.cmake"
-                VERBATIM)
-        endif()
     else()
         cue_add_game_project("${taskProject}" NO_APP)
     endif()

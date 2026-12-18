@@ -1,0 +1,43 @@
+cbuffer DirectionalShadowTransform : register(b0)
+{
+    row_major float4x4 worldLightViewProjection;
+};
+
+cbuffer ShadowAlpha : register(b1)
+{
+    float alphaFactor;
+    float alphaCutoff;
+    uint alphaMode;
+    uint textureIndex;
+};
+
+#ifndef CUE_SCENE_TEXTURE_COUNT
+#define CUE_SCENE_TEXTURE_COUNT 128
+#endif
+Texture2D<float4> materialTextures[CUE_SCENE_TEXTURE_COUNT] : register(t0, space1);
+SamplerState materialSampler : register(s0);
+
+struct ShadowPixelInput
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+// 深度に加えて UV を渡し、Masked Material の画素だけを除外する
+ShadowPixelInput vs_directional_shadow(float3 a_position : POSITION, float2 a_uv : TEXCOORD0)
+{
+    ShadowPixelInput output;
+    output.position = mul(float4(a_position, 1.0), worldLightViewProjection);
+    output.uv = a_uv;
+    return output;
+}
+
+void ps_directional_shadow(ShadowPixelInput a_input)
+{
+    if (alphaMode == 1)
+    {
+        const float texelAlpha = textureIndex == 0 ? 1.0 :
+            materialTextures[NonUniformResourceIndex(textureIndex)].Sample(materialSampler, a_input.uv).a;
+        clip(alphaFactor * texelAlpha - alphaCutoff);
+    }
+}

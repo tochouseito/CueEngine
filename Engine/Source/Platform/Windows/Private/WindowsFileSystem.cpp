@@ -15,6 +15,8 @@
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Diagnostics.h>
 
+#include "WindowsAsyncFile.h"
+
 namespace cue
 {
 namespace
@@ -571,6 +573,22 @@ class WindowsFileSystem final : public IFileSystem
             return openResult::failure({ErrorCategory::InvalidArgument, "WindowsFileSystem.open.type"});
         }
         return openResult::success(std::move(file));
+    }
+    /// @brief 検証済み Path から、同期 Cursor と独立した読込専用 File を開く
+    Result<std::unique_ptr<IAsyncFile>> open_async(const Path &a_path) override
+    {
+        using openResult = Result<std::unique_ptr<IAsyncFile>>;
+        try
+        {
+            auto path = native_path(a_path);
+            if (!path.has_value())
+                return openResult::failure(std::move(*path.try_error()));
+            return detail::open_windows_async_file(*path.try_value());
+        }
+        catch (const std::bad_alloc &)
+        {
+            return openResult::failure({ErrorCategory::PlatformFailure, "AsyncFile.open.allocation"});
+        }
     }
     /// @brief 同じ親の一時 File を Flush / Close 後に一回の Native Rename で公開する
     Result<FileSaveOutcome> replace_file(const Path &a_path, std::span<const std::byte> a_data) override

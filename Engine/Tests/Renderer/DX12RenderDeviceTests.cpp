@@ -57,6 +57,21 @@ int main()
         return 6;
     }
 
+    // RHI の照会から同じ Adapter の容量・機能レベルが取得できることを確認する
+    auto info = abstractDevice.query_info();
+    const auto featureLevel = static_cast<unsigned>(renderDevice->feature_level());
+    if (!info.has_value() || info.try_value()->adapterName.empty() ||
+        info.try_value()->featureLevel.major != (featureLevel >> 12) ||
+        info.try_value()->featureLevel.minor != ((featureLevel >> 8) & 0xfu) ||
+        info.try_value()->nodeCount != renderDevice->device()->GetNodeCount() ||
+        info.try_value()->sharedSystemMemoryBytes != desc.SharedSystemMemory ||
+        info.try_value()->dedicatedVideoMemoryBytes != desc.DedicatedVideoMemory ||
+        info.try_value()->resourceBindingTier != static_cast<unsigned>(options.ResourceBindingTier) ||
+        !info.try_value()->shaderModel)
+    {
+        return 11;
+    }
+
     // Hardware の有無に依存せず WARP 指定の Device 生成経路を検証する
     auto warpResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
     if (!warpResult.has_value())
@@ -76,6 +91,34 @@ int main()
     if (!ownedDevice->is_software_adapter())
     {
         return 10;
+    }
+    auto warpInfo = ownedDevice->query_info();
+    if (!warpInfo.has_value() || warpInfo.try_value()->adapterName.empty() ||
+        warpInfo.try_value()->dedicatedVideoMemoryBytes != warpDesc.DedicatedVideoMemory)
+    {
+        return 12;
+    }
+    // Node の範囲外では Native 問い合わせを行わず、入力 Error を返す
+    auto invalidNode = ownedDevice->query_memory_budget(cue::VideoMemorySegment::Local, warpInfo.try_value()->nodeCount);
+    if (invalidNode.has_value() || invalidNode.try_error()->category != cue::ErrorCategory::InvalidArgument)
+    {
+        return 13;
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
+    if (SUCCEEDED(renderDevice->adapter()->QueryInterface(IID_PPV_ARGS(&adapter))))
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO native{};
+        for (const auto [segment, nativeSegment] :
+             std::array{std::pair{cue::VideoMemorySegment::Local, DXGI_MEMORY_SEGMENT_GROUP_LOCAL},
+                        std::pair{cue::VideoMemorySegment::NonLocal, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL}})
+        {
+            const auto nativeResult = adapter->QueryVideoMemoryInfo(0, nativeSegment, &native);
+            auto memory = abstractDevice.query_memory_budget(segment);
+            if (memory.has_value() != SUCCEEDED(nativeResult))
+            {
+                return 14;
+            }
+        }
     }
     return 0;
 }

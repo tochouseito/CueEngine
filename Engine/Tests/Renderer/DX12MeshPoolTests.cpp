@@ -205,6 +205,39 @@ bool verify_debug_messages(ID3D12Device &a_device)
     return true;
 }
 
+/// @brief 既定の増設で従来の Page 数を超え、明示した Slot 上限は引き続き適用する
+bool verify_scalable_capacity(const cue::MeshData &a_triangle, cue::dx12::DX12RenderDevice &a_device,
+                              cue::ICommandPool &a_commands, cue::IQueuePool &a_queues)
+{
+    auto grown = cue::dx12::DX12MeshPool::create(a_device, a_commands, a_queues, {3, 3});
+    CHECK(grown.has_value());
+    auto pool = grown.take_value();
+    cue::MeshHandle first;
+    for (std::uint32_t index = 0; index <= 64; ++index)
+    {
+        // 1 Page に Triangle を 1 つだけ置き、少量の GPU 容量で旧 64 Page 上限を再現する
+        auto uploaded = pool->upload(a_triangle);
+        CHECK(uploaded.has_value());
+        const auto handle = uploaded.take_value();
+        CHECK(handle.index == index && pool->wait_ready(handle).has_value());
+        if (index == 0)
+        {
+            first = handle;
+        }
+    }
+    CHECK(pool->acquire(first).has_value());
+    CHECK(pool->shutdown().has_value());
+
+    auto bounded = cue::dx12::DX12MeshPool::create(a_device, a_commands, a_queues, {3, 3, 0, 1});
+    CHECK(bounded.has_value());
+    auto limited = bounded.take_value();
+    CHECK(limited->upload(a_triangle).has_value());
+    const auto exhausted = limited->upload(a_triangle);
+    CHECK(!exhausted.has_value() && exhausted.try_error()->operation == "DX12MeshPool.upload.mesh_capacity");
+    CHECK(limited->shutdown().has_value());
+    return true;
+}
+
 /// @brief 本番 Backend 所有の Pool と個別容量の Pool で転送・公開・Page 増設・回収を検証する
 bool verify_pool()
 {
@@ -354,6 +387,19 @@ bool verify_pool()
     auto smallResult = cue::MeshData::create(std::move(triangleDescriptor));
     CHECK(smallResult.has_value());
     auto smallMesh = smallResult.take_value();
+    {
+        // 最後の 16bit Index を Shader が DWORD で読めるよう、実体のみを 4 Byte に揃える
+        auto compactResult = cue::dx12::DX12MeshPool::create(*device, commands, queues, {3, 3, 1, 1});
+        CHECK(compactResult.has_value());
+        auto compactPool = compactResult.take_value();
+        auto compactUpload = compactPool->upload(smallMesh);
+        CHECK(compactUpload.has_value() && ready(*compactPool, *compactUpload.try_value(), queues));
+        auto compactLease = compactPool->acquire(*compactUpload.try_value());
+        CHECK(compactLease.has_value());
+        const auto &indices = (*compactLease.try_value())->draw_range().indices;
+        const auto *storage = dynamic_cast<cue::dx12::DX12GpuResource *>(indices.resource);
+        CHECK(indices.byteSize == 6 && storage && storage->buffer_size() == 8);
+    }
     auto smallUpload = widePool->upload(smallMesh);
     CHECK(smallUpload.has_value());
     const auto smallHandle = smallUpload.take_value();
@@ -371,6 +417,8 @@ bool verify_pool()
     smallLease.reset();
     CHECK(widePool->shutdown().has_value());
     widePool.reset();
+
+    CHECK(verify_scalable_capacity(smallMesh, *device, commands, queues));
 
     // 転送中に退役した Mesh も Fence が終わるまでは回収しない
     CopyGate retirementGate;

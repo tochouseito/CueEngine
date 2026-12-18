@@ -28,6 +28,7 @@ enum class GpuTextureFormat
     Rgba16Float,
     R32Float,
     D32Float,
+    Rg32Uint,
 };
 
 /// @brief Buffer の容量と Heap 用途を指定する
@@ -56,7 +57,7 @@ struct GpuTexture2DDesc final
     // Shader からの読取りと SRV の利用を許可する
     bool isShaderReadable = false;
     std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 1.0f};
-    // Depth 専用 Texture は Color / ShaderRead と混用せず D32Float を使う
+    // Depth Texture は D32Float を使い、後続 Pass でサンプリングする場合は isShaderReadable を指定する
     bool isDepthStencil = false;
     float clearDepth = 1.0f;
 };

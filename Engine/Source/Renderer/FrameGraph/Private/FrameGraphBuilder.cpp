@@ -27,7 +27,7 @@ bool is_valid_texture(GpuTexture2DDesc a_desc) noexcept
     }
     if (a_desc.isDepthStencil != (a_desc.format == GpuTextureFormat::D32Float) ||
         (a_desc.isDepthStencil &&
-         (a_desc.isRenderTarget || a_desc.isShaderReadable || a_desc.mipLevels != 1 ||
+         (a_desc.isRenderTarget || a_desc.mipLevels != 1 ||
           !std::isfinite(a_desc.clearDepth) || a_desc.clearDepth < 0 || a_desc.clearDepth > 1)))
         return false;
     switch (a_desc.format)
@@ -37,6 +37,7 @@ bool is_valid_texture(GpuTexture2DDesc a_desc) noexcept
     case GpuTextureFormat::Rgba16Float:
     case GpuTextureFormat::R32Float:
     case GpuTextureFormat::D32Float:
+    case GpuTextureFormat::Rg32Uint:
         return true;
     }
     return false;
@@ -425,7 +426,8 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(GpuB
 }
 
 /// @brief 名前付きの Default Buffer を登録する
-Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std::string a_name, GpuBufferDesc a_desc)
+Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std::string a_name, GpuBufferDesc a_desc,
+                                                                           bool a_allowsAliasing)
 {
     if (a_desc.byteSize == 0 || a_desc.memory != GpuMemoryUsage::Default)
     {
@@ -436,7 +438,25 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std:
     resource.name = std::move(a_name);
     resource.kind = GpuResourceKind::Buffer;
     resource.bufferDesc = a_desc;
+    resource.allowsAliasing = a_allowsAliasing;
     return add_resource(std::move(resource));
+}
+
+/// @brief 専用 Buffer の用途と Frame ごとの可変容量を論理 Resource に記録する
+Result<FrameGraphResourceHandle> FrameGraphBuilder::create_growing_buffer(
+    std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize)
+{
+    if (!a_frameBufferSize)
+    {
+        return Result<FrameGraphResourceHandle>::failure(
+            {ErrorCategory::InvalidArgument, "FrameGraphBuilder.create_growing_buffer.size"});
+    }
+    auto resource = create_transient_buffer(std::move(a_name), a_desc, false);
+    if (resource.has_value())
+    {
+        m_resources[resource.try_value()->index].frameBufferSize = std::move(a_frameBufferSize);
+    }
+    return resource;
 }
 
 /// @brief Texture の論理 Resource を追加する
@@ -651,13 +671,20 @@ Result<void> FrameGraphBuilder::use(FrameGraphPassHandle a_pass, FrameGraphResou
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.use.unordered_access"});
     }
+    const bool samplesDepth = resource.textureDesc.isShaderReadable &&
+                              (a_state == FrameGraphResourceState::ShaderRead ||
+                               a_state == FrameGraphResourceState::PixelShaderRead ||
+                               a_state == FrameGraphResourceState::NonPixelShaderRead);
     if (resource.kind == GpuResourceKind::Texture2D &&
         (((a_state == FrameGraphResourceState::DepthRead || a_state == FrameGraphResourceState::DepthWrite) &&
           !resource.textureDesc.isDepthStencil) ||
          (resource.textureDesc.isDepthStencil && a_state != FrameGraphResourceState::DepthRead &&
           a_state != FrameGraphResourceState::DepthWrite && a_state != FrameGraphResourceState::CopySource &&
-          a_state != FrameGraphResourceState::CopyDestination && a_state != FrameGraphResourceState::Common)))
+          a_state != FrameGraphResourceState::CopyDestination && a_state != FrameGraphResourceState::Common &&
+          !samplesDepth)))
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.use.depth"});
+    }
     auto &uses = m_passes[a_pass.index].uses;
     if (std::any_of(uses.begin(), uses.end(),
                     [a_resource](const FrameGraphUse &a_use) { return a_use.resource.index == a_resource.index; }))
@@ -1050,7 +1077,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
         // 未使用資源と外部資源を除き、一時配置の対象だけを集める
         for (std::uint32_t index = 0; index < resources.size(); ++index)
         {
-            if (!resources[index].isImported && resources[index].firstUse)
+            if (!resources[index].isImported && resources[index].firstUse && !resources[index].frameBufferSize)
             {
                 transientIndices.push_back(index);
             }
@@ -1090,7 +1117,8 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                                      last.textureDesc.isRenderTarget == resource.textureDesc.isRenderTarget &&
                                          last.textureDesc.isDepthStencil == resource.textureDesc.isDepthStencil;
                                  // Queue を跨ぐ Resource の終了遷移は最終合流に置くため、途中 Alias 再利用を行わない
-                                 return !usesMultipleQueues(resource) && !usesMultipleQueues(last) &&
+                                 return resource.allowsAliasing && last.allowsAliasing &&
+                                        !usesMultipleQueues(resource) && !usesMultipleQueues(last) &&
                                         a_slot.kind == resource.kind && isSameTextureHeap &&
                                         *last.lastUse < *resource.firstUse;
                              });

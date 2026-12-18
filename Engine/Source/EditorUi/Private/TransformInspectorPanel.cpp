@@ -1,143 +1,309 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
 
 #include <imgui_internal.h>
 
+#include <Editor/EditorApplication.h>
+#include <Scene/TransformMetadata.h>
+
 namespace cue
 {
+void draw_inspector_field_label(std::string_view a_label)
+{
+    // 幅を狭めても入力欄を確保し、長い項目名は Hover で全文を確認できるようにする
+    const auto position = ImGui::GetCursorScreenPos();
+    const auto &style = ImGui::GetStyle();
+    const float labelWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.38f, 0.0f, ImGui::GetFontSize() * 12.0f);
+    ImGui::Dummy({labelWidth, ImGui::GetFrameHeight()});
+    if (!a_label.empty() && ImGui::IsItemVisible())
+    {
+        const auto *end = a_label.data() + a_label.size();
+        const float right = position.x + labelWidth;
+        const ImVec2 textPosition{position.x, position.y + style.FramePadding.y};
+        const auto textSize = ImGui::CalcTextSize(a_label.data(), end);
+        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), textPosition,
+                                  {right, position.y + ImGui::GetFrameHeight()}, right, a_label.data(), end, &textSize);
+        if (textSize.x > labelWidth &&
+            ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            ImGui::SetTooltip("%.*s", static_cast<int>(a_label.size()), a_label.data());
+        }
+    }
+    ImGui::SameLine();
+}
+
+bool edit_inspector_scalar(const char *a_label, const char *a_id, float &a_value)
+{
+    draw_inspector_field_label(a_label);
+    ImGui::SetNextItemWidth(-1.0f);
+    return ImGui::InputFloat(a_id, &a_value, 0.0f, 0.0f, "%.6g", ImGuiInputTextFlags_EnterReturnsTrue);
+}
+
+bool edit_inspector_vector(const char *a_label, const char *a_id, math::float3 &a_value)
+{
+    std::array values{a_value.x, a_value.y, a_value.z};
+    draw_inspector_field_label(a_label);
+    ImGui::SetNextItemWidth(-1.0f);
+    if (!ImGui::InputFloat3(a_id, values.data(), "%.6g", ImGuiInputTextFlags_EnterReturnsTrue))
+    {
+        return false;
+    }
+    a_value = {values[0], values[1], values[2]};
+    return true;
+}
+
 namespace
 {
+/// @brief ImGui が保持する名前の下書きを Enter で確定し、正本へ一つの変更要求を送る
+void draw_object_name(const SceneDocument &a_document, const SceneObjectDescriptor &a_object,
+                      const EditorUiContext &a_context, EditorUiState &a_state,
+                      std::vector<EditorAction> &a_actions)
+{
+    // Scene の名前は最大 256 Byte。編集中の値は InputText の ID ごとに保持される
+    std::array<char, 257> name{};
+    (void)std::string_view(a_object.name).copy(name.data(), name.size() - 1);
+    const bool canEdit = !a_context.isPlaying && !a_context.isPlayBusy;
+    const auto access = canEdit ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_ReadOnly;
+    ImGui::PushID(&a_document);
+    ImGui::PushID(a_object.objectId.c_str());
+    draw_inspector_field_label(a_context.text("Name", "名前"));
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool submitted = ImGui::InputText("##InspectorObjectName", name.data(), name.size(),
+                                            access | ImGuiInputTextFlags_EnterReturnsTrue |
+                                                ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::PopID();
+    ImGui::PopID();
+    if (canEdit && submitted && a_object.name != name.data())
+    {
+        finish_transform_input(a_state, a_actions);
+        emit_editor_action(a_actions, EditorActionKind::RenameObject, a_object.objectId);
+        a_actions.back().objectName = name.data();
+    }
+}
+
+/// @brief 配置元のファイル名を表示し、見つからない場合も保存済み ID を確認できるようにする
+void draw_prefab_source(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context)
+{
+    if (!a_object.prefabSourceId)
+    {
+        return;
+    }
+
+    const auto &id = *a_object.prefabSourceId;
+    const auto source = std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
+    {
+        return a_choice.kind == ScriptPropertyKind::Prefab && a_choice.id == id;
+    });
+    const bool isMissing = source == a_context.scriptReferences.end();
+    draw_inspector_field_label(a_context.text("Source Prefab", "配置元Prefab"));
+    ImGui::TextUnformatted(isMissing ? a_context.text("Missing Prefab", "Prefab が見つかりません") : source->name.c_str());
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::SetTooltip("%s", id.c_str());
+    }
+}
+
+struct TransformFieldStyle
+{
+    std::string_view label;
+    float speed;
+};
+
+/// @brief 表示名と Drag の感度を保存用の Field ID から引く
+[[nodiscard]] TransformFieldStyle transform_field_style(std::string_view a_id, const EditorUiContext &a_context)
+{
+    if (a_id == k_transformPositionId)
+    {
+        return {a_context.text("Position", "位置"), 0.01f};
+    }
+    if (a_id == k_transformRotationId)
+    {
+        return {a_context.text("Rotation (degrees)", "回転（度）"), 0.5f};
+    }
+    if (a_id == k_transformScaleId)
+    {
+        return {a_context.text("Scale", "スケール"), 0.01f};
+    }
+    return {a_id, 0.01f};
+}
+
+/// @brief 入力中の角度を上書きしないよう、正本の同期時だけ Quaternion を Euler 度表示に変換する
+void synchronize_rotation_input(const math::floatTransform &a_transform, math::float3 &a_degrees)
+{
+    const auto field = std::ranges::find_if(k_transformFields, [](const TransformFieldMetadata &a_field)
+                                           { return a_field.property.id == k_transformRotationId; });
+    if (field == k_transformFields.end())
+    {
+        return;
+    }
+    const auto value = field->read(a_transform);
+    if (const auto *quaternion = std::get_if<math::floatQuaternion>(&value))
+    {
+        const auto euler = math::euler_xyz(*quaternion);
+        if (const auto *radians = euler.try_value())
+        {
+            a_degrees = {math::radians_to_degrees(radians->x), math::radians_to_degrees(radians->y),
+                         math::radians_to_degrees(radians->z)};
+        }
+    }
+}
+
+struct TransformFieldInput
+{
+    math::float3 values;
+    ImGuiID id;
+    bool changed;
+    bool activated;
+    bool deactivated;
+};
+
+/// @brief Authoring と Play が同じ Field の表示と ImGui の操作境界を使う
+[[nodiscard]] TransformFieldInput read_transform_input(const TransformFieldMetadata &a_field,
+                                                       const EditorUiContext &a_context,
+                                                       const math::floatTransform &a_transform,
+                                                       const math::float3 &a_rotationDegrees, const char *a_inputLabel)
+{
+    const auto id = a_field.property.id;
+    const auto style = transform_field_style(id, a_context);
+    const auto fieldValue = a_field.read(a_transform);
+    const auto *vector = std::get_if<math::float3>(&fieldValue);
+    const auto &displayed = vector ? *vector : a_rotationDegrees;
+    float values[] = {displayed.x, displayed.y, displayed.z};
+    ImGui::PushID(id.data(), id.data() + id.size());
+    draw_inspector_field_label(style.label);
+    ImGui::SetNextItemWidth(-1);
+    // 数値入力中の有効値も Draft へ反映し、Enter 前の Close でも未保存状態を検出できるようにする
+    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
+    const bool changed =
+        ImGui::DragFloat3(a_inputLabel, values, style.speed, 0, 0, "%.3f", ImGuiSliderFlags_ColorMarkers);
+    ImGui::PopItemFlag();
+    const TransformFieldInput input{{values[0], values[1], values[2]}, ImGui::GetItemID(), changed,
+                                    ImGui::IsItemActivated(), ImGui::IsItemDeactivated()};
+    ImGui::PopID();
+    return input;
+}
+
+/// @brief 回転だけを Euler 度から Quaternion に戻し、登録された型付き Writer を通す
+[[nodiscard]] bool write_transform_input(const TransformFieldMetadata &a_field, math::floatTransform &a_transform,
+                                         const math::float3 &a_values)
+{
+    if (a_field.property.kind == PropertyValueKind::Quaternion)
+    {
+        const math::float3 radians{math::degrees_to_radians(a_values.x), math::degrees_to_radians(a_values.y),
+                                   math::degrees_to_radians(a_values.z)};
+        auto rotation = math::rotation_euler_xyz(radians);
+        return rotation.has_value() && a_field.write(a_transform, transformFieldValue{rotation.take_value()});
+    }
+    return a_field.write(a_transform, transformFieldValue{a_values});
+}
+
 /// @brief 選択と Revision が変わった時だけ正本から表示 Buffer を作り直す
 void synchronize_input(const SceneDocument &a_document, EditorUiState &a_state, const SceneObjectDescriptor *a_object)
 {
     const auto selected = a_document.selected_object_id();
     if (!a_state.needsSync && a_state.selectedId == selected &&
         (a_state.hasEdit || a_state.sourceRevision == a_document.revision()))
+    {
         return;
+    }
     if (a_state.selectedId != selected)
+    {
         a_state.hasInvalidRotationInput = false;
+    }
     a_state.selectedId = selected;
     a_state.sourceRevision = a_document.revision();
-    a_state.hasTransform = a_object && a_object->transform.has_value();
     a_state.needsSync = false;
-    if (!a_state.hasTransform)
-        return;
-    a_state.transform = *a_object->transform;
-    auto euler = math::euler_xyz(a_state.transform.rotation);
-    if (euler.has_value())
+    if (!a_object || !a_object->transform)
     {
-        const auto &radians = *euler.try_value();
-        a_state.rotationDegrees = {math::radians_to_degrees(radians.x), math::radians_to_degrees(radians.y),
-                                   math::radians_to_degrees(radians.z)};
+        return;
     }
+    a_state.transform = *a_object->transform;
+    synchronize_rotation_input(a_state.transform, a_state.rotationDegrees);
 }
 
 /// @brief 1 回の Drag / 数値入力を Begin → Preview → Commit の要求へ変換する
-Result<void> edit_transform_field(EditorUiState &a_state, std::vector<EditorAction> &a_actions, const char *a_label,
-                                  int a_field, math::float3 &a_values, float a_speed, bool a_isCancelling)
+void edit_transform_field(EditorUiState &a_state, std::vector<EditorAction> &a_actions, const EditorUiContext &a_context,
+                          const TransformFieldMetadata &a_field, int a_fieldIndex, bool a_isCancelling)
 {
-    float values[] = {a_values.x, a_values.y, a_values.z};
-    ImGui::PushID(a_field);
-    ImGui::TextUnformatted(a_label);
-    ImGui::SetNextItemWidth(-1);
-    // 数値入力中の有効値も Draft へ反映し、Enter 前の Close でも未保存状態を検出できるようにする
-    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
-    const bool changed = ImGui::DragFloat3("##Value", values, a_speed, 0, 0, "%.3f");
-    ImGui::PopItemFlag();
-    const bool activated = ImGui::IsItemActivated();
-    const bool deactivated = ImGui::IsItemDeactivated();
-    const ImGuiID inputId = ImGui::GetItemID();
-    ImGui::PopID();
+    const auto input = read_transform_input(a_field, a_context, a_state.transform, a_state.rotationDegrees, "##Value");
     // Widget 自身には Escape の復元と Deactivate を完了させ、外部操作は Cancel だけにまとめる
     if (a_isCancelling)
-        return Result<void>::success();
-    if (activated || (changed && !a_state.hasEdit))
+    {
+        return;
+    }
+    if (input.activated || (input.changed && !a_state.hasEdit))
     {
         finish_transform_input(a_state, a_actions);
         emit_editor_action(a_actions, EditorActionKind::BeginTransformEdit, a_state.selectedId);
         a_state.hasEdit = true;
-        a_state.activeField = a_field;
-        a_state.activeInputId = inputId;
+        a_state.activeField = a_fieldIndex;
+        a_state.activeInputId = input.id;
         a_state.needsSync = false;
     }
-    if (changed)
+    if (input.changed)
     {
-        const auto previous = a_values;
-        a_values = {values[0], values[1], values[2]};
-        bool canPreview = true;
-        if (a_field == 1)
+        const bool canPreview = write_transform_input(a_field, a_state.transform, input.values);
+        if (a_field.property.kind == PropertyValueKind::Quaternion)
         {
-            const math::float3 radians = {math::degrees_to_radians(a_values.x), math::degrees_to_radians(a_values.y),
-                                          math::degrees_to_radians(a_values.z)};
-            auto rotation = math::rotation_euler_xyz(radians);
-            a_state.hasInvalidRotationInput = !rotation.has_value();
-            if (rotation.has_value())
-                a_state.transform.rotation = rotation.take_value();
-            else
+            a_state.hasInvalidRotationInput = !canPreview;
+            // 不正な回転入力では直前の有効な角度を保持する
+            if (canPreview)
             {
-                // 不正な回転入力は直前の有効な姿勢を保持する。Editor 全体の停止理由にしない
-                a_values = previous;
-                canPreview = false;
+                a_state.rotationDegrees = input.values;
             }
         }
         if (canPreview)
+        {
             emit_editor_action(a_actions, EditorActionKind::PreviewTransform, a_state.selectedId, a_state.transform);
+        }
     }
-    if (a_state.hasEdit && a_state.activeField == a_field && deactivated)
+    if (a_state.hasEdit && a_state.activeField == a_fieldIndex && input.deactivated)
+    {
         finish_transform_input(a_state, a_actions);
-    return Result<void>::success();
+    }
 }
 
 /// @brief Play の入力だけを更新し、Authoring Transaction を開始せず確定境界への要求を返す
 void edit_play_transform_field(EditorUiState::PlayTransformInput &a_input, std::vector<EditorAction> &a_actions,
-                               const char *a_label, int a_field, math::float3 &a_values, float a_speed,
-                               bool a_isCancelling)
+                               const EditorUiContext &a_context, const TransformFieldMetadata &a_field,
+                               int a_fieldIndex, bool a_isCancelling)
 {
-    float values[] = {a_values.x, a_values.y, a_values.z};
-    ImGui::PushID(a_field);
-    ImGui::TextUnformatted(a_label);
-    ImGui::SetNextItemWidth(-1);
-    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
-    const bool changed = ImGui::DragFloat3("##PlayValue", values, a_speed, 0, 0, "%.3f");
-    ImGui::PopItemFlag();
-    const bool activated = ImGui::IsItemActivated();
-    const bool deactivated = ImGui::IsItemDeactivated();
-    const ImGuiID inputId = ImGui::GetItemID();
-    ImGui::PopID();
+    const auto input = read_transform_input(a_field, a_context, a_input.transform, a_input.rotationDegrees,
+                                            "##PlayValue");
     if (a_isCancelling)
+    {
         return;
-    if (activated || (changed && !a_input.hasEdit))
+    }
+    if (input.activated || (input.changed && !a_input.hasEdit))
     {
         a_input.initial = a_input.transform;
         a_input.hasEdit = true;
-        a_input.activeField = a_field;
-        a_input.activeInputId = inputId;
+        a_input.activeField = a_fieldIndex;
+        a_input.activeInputId = input.id;
     }
-    if (changed)
+    if (input.changed)
     {
-        const auto previous = a_input.transform;
-        const auto previousValues = a_values;
-        a_values = {values[0], values[1], values[2]};
-        bool isValid = true;
-        if (a_field == 1)
+        auto next = a_input.transform;
+        if (write_transform_input(a_field, next, input.values) && next.to_matrix().has_value())
         {
-            auto rotation = math::rotation_euler_xyz(math::float3{math::degrees_to_radians(a_values.x),
-                                                                  math::degrees_to_radians(a_values.y),
-                                                                  math::degrees_to_radians(a_values.z)});
-            isValid = rotation.has_value();
-            if (isValid)
-                a_input.transform.rotation = rotation.take_value();
-        }
-        if (isValid && a_input.transform.to_matrix().has_value())
-            emit_editor_action(a_actions, EditorActionKind::SetPlayTransform, a_input.objectId, a_input.transform);
-        else
-        {
-            a_input.transform = previous;
-            a_values = previousValues;
+            // 検証済みの入力だけを表示 Buffer と Play World へ反映する
+            a_input.transform = next;
+            if (a_field.property.kind == PropertyValueKind::Quaternion)
+            {
+                a_input.rotationDegrees = input.values;
+            }
+            emit_editor_action(a_actions, EditorActionKind::SetPlayTransform, a_input.objectId, next);
         }
     }
-    if (a_input.hasEdit && a_input.activeField == a_field && deactivated)
+    if (a_input.hasEdit && a_input.activeField == a_fieldIndex && input.deactivated)
     {
         a_input.hasEdit = false;
         a_input.activeField = -1;
@@ -154,37 +320,32 @@ void draw_play_transform(const SceneObjectDescriptor &a_object, const EditorUiCo
     {
         // 旧 Session / 選択の Scalar を新しい Object へ持ち越さない
         if (input.activeInputId && ImGui::GetActiveID() == input.activeInputId)
+        {
             ImGui::ClearActiveID();
+        }
         input = {};
         input.session = a_context.playSessionId;
         input.objectId = a_object.objectId;
     }
     if (!a_object.transform)
+    {
         return;
+    }
     if (!input.hasEdit)
     {
         input.transform = *a_object.transform;
-        auto euler = math::euler_xyz(input.transform.rotation);
-        if (euler.has_value())
-        {
-            const auto &radians = *euler.try_value();
-            input.rotationDegrees = {math::radians_to_degrees(radians.x), math::radians_to_degrees(radians.y),
-                                     math::radians_to_degrees(radians.z)};
-        }
+        synchronize_rotation_input(input.transform, input.rotationDegrees);
     }
     const bool cancelInput = !a_context.isPlayBusy && input.hasEdit && input.activeInputId &&
                              ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, input.activeInputId);
     ImGui::PushID("PlayTransform");
     const auto session = std::to_string(a_context.playSessionId);
     ImGui::PushID(session.c_str());
+    for (std::size_t index = 0; index < k_transformFields.size(); ++index)
     {
-        EditorDisabledScope disabled(a_context.isPlayBusy);
-        edit_play_transform_field(input, a_actions, a_context.text("Position", "位置"), 0, input.transform.position,
-                                  0.01f, cancelInput);
-        edit_play_transform_field(input, a_actions, a_context.text("Rotation (degrees)", "回転（度）"), 1,
-                                  input.rotationDegrees, 0.5f, cancelInput);
-        edit_play_transform_field(input, a_actions, a_context.text("Scale", "スケール"), 2, input.transform.scale,
-                                  0.01f, cancelInput);
+        const auto &field = k_transformFields[index];
+        const EditorDisabledScope disabled(a_context.isPlayBusy || !field.property.access.isEditable);
+        edit_play_transform_field(input, a_actions, a_context, field, static_cast<int>(index), cancelInput);
     }
     ImGui::PopID();
     ImGui::PopID();
@@ -195,14 +356,223 @@ void draw_play_transform(const SceneObjectDescriptor &a_object, const EditorUiCo
         input.activeField = -1;
         input.activeInputId = 0;
     }
-    ImGui::TextDisabled(a_context.text("Play instance only. Changes are not saved.",
-                                       "変更は再生中のインスタンスだけに適用され、保存されません。"));
-    ImGui::TextDisabled(
-        a_context.text("Escape restores the value before this edit.", "Esc キーで編集前の値に戻します。"));
 }
+/// @brief 追加と割り当て変更で同じ Material 操作を使う。空の ID は既定 Material に戻す
+void request_material(std::vector<EditorAction> &a_actions, std::string_view a_objectId,
+                      std::string_view a_materialId)
+{
+    EditorAction action;
+    action.kind = EditorActionKind::SetMaterial;
+    action.objectId = a_objectId;
+    action.materialAssetId = a_materialId;
+    a_actions.push_back(std::move(action));
+}
+
+/// @brief 選択 Object が参照する Model の定義を当該 Frame 中だけ借用する
+const ModelAsset *material_model(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context)
+{
+    if (!a_object.mesh)
+    {
+        return nullptr;
+    }
+    const auto model = std::ranges::find(a_context.models, a_object.mesh->assetId, &ModelAsset::assetId);
+    return model != a_context.models.end() ? &*model : nullptr;
+}
+
+/// @brief 読み込まれた Model の Clip 名を示し、選ばれた Clip 番号を保存値へ渡す
+[[nodiscard]] bool select_animation_clip(const EditorUiContext &a_context, const char *a_id,
+                                        std::optional<std::uint16_t> &a_value, bool a_allowNone)
+{
+    const auto clips = a_context.selectedModelClips;
+    const auto *none = a_context.text("None", "なし");
+    const auto *preview = a_value && *a_value < clips.size() ? clips[*a_value].name.c_str() : none;
+    if (!ImGui::BeginCombo(a_id, preview))
+    {
+        return false;
+    }
+    bool changed = false;
+    if (a_allowNone && ImGui::Selectable(none, !a_value))
+    {
+        changed = a_value.has_value();
+        a_value.reset();
+    }
+    for (std::size_t index = 0; index < clips.size(); ++index)
+    {
+        const auto fallback = std::to_string(index + 1);
+        EditorIdScope clipId(fallback.c_str());
+        const auto &text = clips[index].name.empty() ? fallback : clips[index].name;
+        if (ImGui::Selectable(text.c_str(), a_value == static_cast<std::uint16_t>(index)))
+        {
+            changed = a_value != index;
+            a_value = static_cast<std::uint16_t>(index);
+        }
+    }
+    ImGui::EndCombo();
+    return changed;
+}
+
+/// @brief Scene View の姿勢を見ながら、Play 開始時の Object 固有の再生条件を設定する
+void draw_animation_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                              std::vector<EditorAction> &a_actions)
+{
+    if (a_context.selectedModelClips.empty())
+    {
+        return;
+    }
+    auto mesh = *a_object.mesh;
+    auto animation = mesh.animation.value_or(AnimationPlayback{});
+    ImGui::Separator();
+    auto useCustom = mesh.animation.has_value();
+    draw_inspector_field_label(a_context.text("Custom Playback", "個別再生"));
+    bool changed = ImGui::Checkbox("##CustomPlayback", &useCustom);
+    if (useCustom)
+    {
+        std::optional clip = animation.clip;
+        draw_inspector_field_label(a_context.text("Clip", "クリップ"));
+        if (select_animation_clip(a_context, "##AnimationClip", clip, false))
+        {
+            animation.clip = *clip;
+            changed = true;
+        }
+        const auto &clips = a_context.selectedModelClips;
+        const auto duration = clips[(std::min)(static_cast<std::size_t>(animation.clip), clips.size() - 1)].durationSeconds;
+        draw_inspector_field_label(a_context.text("Start (s)", "開始位置（秒）"));
+        if (ImGui::DragFloat("##AnimationStart", &animation.startSeconds, 0.01f, 0.0f, duration, "%.3f",
+                             ImGuiSliderFlags_AlwaysClamp))
+        {
+            changed = true;
+        }
+        draw_inspector_field_label(a_context.text("Speed", "速度"));
+        changed = ImGui::DragFloat("##AnimationSpeed", &animation.speed, 0.01f, 0.0f, 16.0f, "%.2f",
+                                   ImGuiSliderFlags_AlwaysClamp) || changed;
+        draw_inspector_field_label(a_context.text("Play on Start", "開始時に再生"));
+        changed = ImGui::Checkbox("##AnimationPlay", &animation.isPlaying) || changed;
+        draw_inspector_field_label(a_context.text("Loop", "ループ"));
+        changed = ImGui::Checkbox("##AnimationLoop", &animation.isLooping) || changed;
+        if (clips.size() > 1)
+        {
+            draw_inspector_field_label(a_context.text("Blend From", "遷移元"));
+            changed = select_animation_clip(a_context, "##BlendFrom", animation.fromClip, true) || changed;
+            if (animation.fromClip)
+            {
+                draw_inspector_field_label(a_context.text("Blend Time (s)", "遷移時間（秒）"));
+                changed = ImGui::DragFloat("##BlendTime", &animation.transitionSeconds, 0.01f, 0.0f, 60.0f, "%.3f",
+                                           ImGuiSliderFlags_AlwaysClamp) || changed;
+            }
+            else
+            {
+                animation.transitionSeconds = 0.0f;
+            }
+        }
+    }
+    if (changed)
+    {
+        mesh.animation = useCustom ? std::optional{animation} : std::nullopt;
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = std::move(mesh);
+    }
+}
+
+/// @brief Slot の保存先は Object と Slot の永続 ID で指定する。空の Material ID は解除
+void request_material_slot(std::vector<EditorAction> &a_actions, std::string_view a_objectId,
+                           std::string_view a_slotId, std::string_view a_materialId)
+{
+    EditorAction action;
+    action.kind = EditorActionKind::SetMaterialSlot;
+    action.objectId = a_objectId;
+    action.materialSlotId = a_slotId;
+    action.materialAssetId = a_materialId;
+    a_actions.push_back(std::move(action));
+}
+
+/// @brief Slot の差し替えとモデルの既定値から、実際に使う Material の編集を開く
+void draw_material_edit_button(const EditorUiContext &a_context, EditorUiState &a_state, std::string_view a_id)
+{
+    if (a_id.empty())
+    {
+        return;
+    }
+    const auto material = std::ranges::find(a_context.materialAssets, a_id, &MaterialAsset::assetId);
+    if (material != a_context.materialAssets.end() &&
+        ImGui::SmallButton(a_context.text("Edit Material###EditMaterial", "マテリアルを編集###EditMaterial")))
+    {
+        begin_material_edit(a_context, a_state, *material);
+    }
+}
+
+/// @brief Model の既定割り当てを表示し、各 Slot の差し替えを独立して編集する
+void draw_material_slot_inspector(const SceneObjectDescriptor &a_object, const ModelAsset *a_model,
+                                  const EditorUiContext &a_context, EditorUiState &a_state,
+                                  std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    const auto &overrides = a_object.materialSlotOverrides;
+    const auto selector = a_object.mesh ? a_object.mesh->modelMeshIndex : std::nullopt;
+    // 共有 Page の Slot のうち、この Node が使うものだけを編集欄に並べる
+    const auto usesSlot = [&](std::string_view a_slot)
+    {
+        return !selector || (*selector < a_model->meshes.size() &&
+            std::ranges::find(a_model->meshes[*selector].submeshes, a_slot, &ModelSubMesh::materialSlotId) !=
+                a_model->meshes[*selector].submeshes.end());
+    };
+    if (a_model)
+    {
+        for (const auto &slot : a_model->materialSlots)
+        {
+            if (!usesSlot(slot.id))
+            {
+                continue;
+            }
+            const auto selected = std::ranges::find(overrides, slot.id, &SceneMaterialSlotOverride::slotId);
+            const EditorIdScope slotId(slot.id.c_str());
+            std::string defaultLabel(a_context.text("Model Default", "モデルの既定"));
+            if (slot.materialAssetId)
+            {
+                const auto choice = std::ranges::find(a_context.materials, *slot.materialAssetId,
+                                                       &EditorMaterialChoice::assetId);
+                const auto &name = choice != a_context.materials.end() ? choice->name : *slot.materialAssetId;
+                defaultLabel += " (" + name + ')';
+            }
+            draw_inspector_field_label(slot.name);
+            ScriptPropertyValue value{"material", ScriptPropertyKind::Asset, 0, false,
+                                      selected != overrides.end() ? selected->materialAssetId : std::string{}};
+            if (draw_inspector_reference("##SlotMaterial", defaultLabel.c_str(), value, ScriptAssetKind::Material,
+                                         {}, a_context, a_state, a_canEdit))
+            {
+                request_material_slot(a_actions, a_object.objectId, slot.id, value.text);
+            }
+            const std::string_view effective = value.text.empty()
+                ? (slot.materialAssetId ? std::string_view(*slot.materialAssetId) : std::string_view{})
+                : std::string_view(value.text);
+            draw_material_edit_button(a_context, a_state, effective);
+        }
+    }
+    for (const auto &slot : overrides)
+    {
+        if (a_model && usesSlot(slot.slotId) &&
+            std::ranges::find(a_model->materialSlots, slot.slotId, &ModelMaterialSlot::id) !=
+                           a_model->materialSlots.end())
+        {
+            continue;
+        }
+        const EditorIdScope slotId(slot.slotId.c_str());
+        // 再取り込みで Slot がなくなっても保存値を隠さず、任意で解除できるようにする
+        draw_inspector_field_label(a_context.text("Missing Slot", "見つからないスロット"));
+        if (ImGui::Button(a_context.text("Clear Override###ClearSlot", "差し替えを解除###ClearSlot")))
+        {
+            request_material_slot(a_actions, a_object.objectId, slot.slotId, {});
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            ImGui::SetTooltip("%s", slot.slotId.c_str());
+        }
+    }
+}
+
 /// @brief Scene の Material 参照を表示し、停止中は Project 内の登録済み Material へ変更する
 void draw_material_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                             std::vector<EditorAction> &a_actions, bool a_isTransformEditing)
+                             EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
 {
     if (!a_object.mesh)
         return;
@@ -212,38 +582,770 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
     const char *label = id.empty() ? defaultLabel
                          : found != a_context.materials.end() ? found->name.c_str()
                          : a_context.text("Missing Material", "マテリアルが見つかりません");
-    const auto *field = a_context.text("Material", "マテリアル###Material");
+    draw_inspector_field_label(a_context.text("Material", "マテリアル"));
     if (a_context.isPlaying)
     {
-        ImGui::Text("%s: %s", a_context.text("Material", "マテリアル"), label);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextWrapped("%s", label);
         return;
     }
-    const EditorDisabledScope disabled(!a_context.canManageAssets || a_isTransformEditing);
-    if (!ImGui::BeginCombo(field, label))
+    const EditorDisabledScope disabled(!a_canEdit);
+    EditorIdScope objectId(a_object.objectId.c_str());
+    ScriptPropertyValue value{"material", ScriptPropertyKind::Asset, 0, false, std::string(id)};
+    if (draw_inspector_reference("##Material", defaultLabel, value, ScriptAssetKind::Material, {}, a_context,
+                                 a_state, a_canEdit))
+    {
+        request_material(a_actions, a_object.objectId, value.text);
+    }
+    draw_material_edit_button(a_context, a_state, value.text);
+}
+
+/// @brief 選択 Object の Component 候補を表示し、Host に編集要求だけを渡す
+void draw_add_component(const SceneObjectDescriptor &a_object,
+                        const EditorUiContext &a_context, bool a_isTransformEditing,
+                        std::vector<EditorAction> &a_actions)
+{
+    // Object の選択が変わったときに、既に開いている Popup を別の Object に流用しない
+    struct ObjectIdScope final
+    {
+        /// @brief Button と Popup を同じ Object ID に結び付ける
+        explicit ObjectIdScope(const char *a_id) { ImGui::PushID(a_id); }
+        /// @brief 早期 Return や Action 確保失敗でも Object ID を復元する
+        ~ObjectIdScope() { ImGui::PopID(); }
+    } objectId(a_object.objectId.c_str());
+    ImGui::Spacing();
+    const bool isDisabled = a_context.isPlaying || a_context.isPlayBusy || a_isTransformEditing ||
+                            a_context.isUnsavedConfirmationRequested || a_context.isBuildConfirmationRequested;
+    const EditorDisabledScope disabled(isDisabled);
+    constexpr auto popupId = "##ComponentChoices";
+    if (ImGui::Button(a_context.text("Add Component###AddComponent", "コンポーネントを追加###AddComponent"),
+                      {-1.0f, 0.0f}))
+    {
+        ImGui::OpenPopup(popupId);
+    }
+    if (!ImGui::BeginPopup(popupId))
+    {
         return;
-    struct ComboScope final
+    }
+    const EditorPopupScope popup;
+    if (isDisabled)
     {
-        /// @brief 操作要求の確保に失敗しても Combo Popup を閉じる
-        ~ComboScope() { ImGui::EndCombo(); }
-    } combo;
-    const auto select = [&](std::string_view a_id)
+        ImGui::CloseCurrentPopup();
+        return;
+    }
+
+    const auto request = [&](EditorComponentKind a_kind)
     {
-        EditorAction action;
-        action.kind = EditorActionKind::SetMaterial;
-        action.objectId = a_object.objectId;
-        action.materialAssetId = a_id;
-        a_actions.push_back(std::move(action));
+        emit_editor_action(a_actions, EditorActionKind::AddComponent, a_object.objectId);
+        a_actions.back().component = a_kind;
     };
-    if (ImGui::Selectable(defaultLabel, id.empty()) && !id.empty())
-        select({});
-    for (const auto &choice : a_context.materials)
+    if (!a_object.mesh && ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）")))
     {
-        ImGui::PushID(choice.assetId.c_str());
-        const bool selected = ImGui::Selectable(choice.name.c_str(), choice.assetId == id);
-        ImGui::PopID();
-        if (selected && choice.assetId != id)
-            select(choice.assetId);
+        request(EditorComponentKind::Mesh);
     }
+    if (!a_object.camera && ImGui::MenuItem(a_context.text("Camera", "カメラ")))
+    {
+        request(EditorComponentKind::Camera);
+    }
+    if (!a_object.collider && ImGui::MenuItem(a_context.text("Collider", "コライダー")))
+    {
+        request(EditorComponentKind::Collider);
+    }
+    if (a_object.collider && !a_object.rigidBody && ImGui::MenuItem(a_context.text("Rigid Body", "剛体")))
+    {
+        request(EditorComponentKind::RigidBody);
+    }
+    if (!a_object.pointLight && ImGui::MenuItem(a_context.text("Point Light", "点光源")))
+    {
+        request(EditorComponentKind::PointLight);
+    }
+    if (!a_object.directionalLight && ImGui::MenuItem(a_context.text("Directional Light", "平行光源")))
+    {
+        request(EditorComponentKind::DirectionalLight);
+    }
+    if (!a_object.spotLight && ImGui::MenuItem(a_context.text("Spot Light", "スポットライト")))
+    {
+        request(EditorComponentKind::SpotLight);
+    }
+    if (!a_object.audioSource && ImGui::MenuItem(a_context.text("Audio Source", "音源")))
+    {
+        request(EditorComponentKind::AudioSource);
+    }
+    if (!a_object.effect && ImGui::MenuItem(a_context.text("Effect", "エフェクト")))
+    {
+        request(EditorComponentKind::Effect);
+    }
+    if (!a_object.line && ImGui::MenuItem(a_context.text("Line Renderer", "ラインレンダラー")))
+    {
+        request(EditorComponentKind::LineRenderer);
+    }
+    if (!a_object.gameUi && ImGui::MenuItem(a_context.text("Game UI", "ゲーム UI")))
+    {
+        request(EditorComponentKind::GameUi);
+    }
+
+    struct MenuScope final
+    {
+        /// @brief Action 確保失敗でも Submenu の Stack を戻す
+        ~MenuScope() { ImGui::EndMenu(); }
+    };
+    const auto *model = material_model(a_object, a_context);
+    const bool hasSlots = model && !model->materialSlots.empty();
+    if (!hasSlots && !a_object.material && ImGui::BeginMenu(a_context.text("Material", "マテリアル"),
+                                               a_object.mesh && a_context.canManageAssets &&
+                                                   !a_context.materials.empty()))
+    {
+        const MenuScope menu;
+        for (const auto &choice : a_context.materials)
+        {
+            ImGui::PushID(choice.assetId.c_str());
+            const bool selected = ImGui::Selectable(choice.name.c_str());
+            ImGui::PopID();
+            if (selected)
+            {
+                request_material(a_actions, a_object.objectId, choice.assetId);
+            }
+        }
+    }
+    if (ImGui::BeginMenu(a_context.text("Script", "スクリプト"),
+                         !a_context.scriptTypes.empty() && a_object.scripts.size() < k_maxScriptsPerObject))
+    {
+        const MenuScope menu;
+        draw_script_type_choices(a_object, a_context, a_actions);
+    }
+    if (a_context.scriptTypes.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        ImGui::SetTooltip("%s", a_context.text("Use Script > Build Scripts to load script types.",
+                                               "「スクリプト」→「スクリプトをビルド」で型を読み込みます。"));
+    }
+}
+
+/// @brief 表示中の Transform だけを編集し、Escape は編集中の操作を取り消す
+void draw_authoring_transform(const EditorUiContext &a_context, EditorUiState &a_state,
+                              std::vector<EditorAction> &a_actions)
+{
+    // InputText の所有権を変更せず、実 Scalar と同じ Owner として Escape を観測する
+    const bool cancelInput = a_state.hasEdit && a_state.activeInputId != 0 &&
+                             ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, a_state.activeInputId);
+    for (std::size_t index = 0; index < k_transformFields.size(); ++index)
+    {
+        const auto &field = k_transformFields[index];
+        const EditorDisabledScope disabled(!field.property.access.can_edit_saved_value());
+        edit_transform_field(a_state, a_actions, a_context, field, static_cast<int>(index), cancelInput);
+        if (field.property.kind == PropertyValueKind::Quaternion && a_state.hasInvalidRotationInput)
+        {
+            ImGui::TextWrapped(a_context.text("Enter finite rotation values. The last valid rotation is kept.",
+                                              "有限の回転値を入力してください。直前の有効値を保持しています。"));
+        }
+    }
+    if (cancelInput)
+    {
+        finish_transform_input(a_state, a_actions, EditorActionKind::CancelTransformEdit);
+    }
+}
+
+/// @brief Transform を閉じるとき、非表示になる Scalar の編集を確定する
+void finish_hidden_transform(EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+{
+    const auto inputId = a_state.wasPlaying ? a_state.playTransform.activeInputId : a_state.activeInputId;
+    if (inputId && ImGui::GetActiveID() == inputId)
+    {
+        ImGui::ClearActiveID();
+    }
+    // Play の値は入力時に送信済み。Authoring の Draft は他の Component の操作より先に確定する
+    a_state.playTransform.hasEdit = false;
+    a_state.playTransform.activeField = -1;
+    a_state.playTransform.activeInputId = 0;
+    if (a_state.hasEdit)
+    {
+        finish_transform_input(a_state, a_actions);
+    }
+}
+
+/// @brief Game View の基準矩形、Canvas の子配置と実行時の初期値を編集する
+void draw_game_ui_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                            EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto ui = *a_object.gameUi;
+    const std::array kinds{a_context.text("Canvas", "キャンバス"), a_context.text("Label", "ラベル"),
+                           a_context.text("Button", "ボタン"), a_context.text("Bar", "バー"),
+                           a_context.text("Checkbox", "チェックボックス"), a_context.text("Slider", "スライダー"),
+                           a_context.text("Image", "画像")};
+    int kind = static_cast<int>(ui.kind);
+    draw_inspector_field_label(a_context.text("Type", "種類"));
+    ImGui::SetNextItemWidth(-1.0f);
+    bool changed = ImGui::Combo("##GameUiKind", &kind, kinds.data(), static_cast<int>(kinds.size()));
+    if (changed)
+    {
+        ui.kind = static_cast<GameUiElementKind>(kind);
+        if (ui.kind == GameUiElementKind::Canvas)
+        {
+            ui.size = {1.0f, 1.0f};
+            ui.offset = {};
+        }
+        else
+        {
+            ui.childLayout = GameUiChildLayout::Free;
+        }
+        if (ui.kind != GameUiElementKind::Image)
+        {
+            ui.textureAssetId.clear();
+        }
+    }
+
+    const auto editPair = [&](const char *a_label, const char *a_id, std::array<float, 2> &a_value,
+                              float a_minimum, float a_maximum)
+    {
+        draw_inspector_field_label(a_label);
+        ImGui::SetNextItemWidth(-1.0f);
+        changed = ImGui::SliderFloat2(a_id, a_value.data(), a_minimum, a_maximum, "%.3f",
+                                      ImGuiSliderFlags_AlwaysClamp) || changed;
+    };
+    editPair(a_context.text("Anchor", "アンカー"), "##UiAnchor", ui.anchor, 0.0f, 1.0f);
+    editPair(a_context.text("Offset", "オフセット"), "##UiOffset", ui.offset, -1.0f, 1.0f);
+    editPair(a_context.text("Size", "サイズ"), "##UiSize", ui.size, 0.001f, 1.0f);
+    if (changed)
+    {
+        for (std::size_t axis = 0; axis < ui.offset.size(); ++axis)
+        {
+            const float remaining = 1.0f - ui.size[axis];
+            ui.offset[axis] = std::clamp(ui.offset[axis], -ui.anchor[axis] * remaining,
+                                         (1.0f - ui.anchor[axis]) * remaining);
+        }
+    }
+    if (ui.kind == GameUiElementKind::Canvas)
+    {
+        const std::array layouts{a_context.text("Free", "自由"), a_context.text("Horizontal", "横並び"),
+                                 a_context.text("Vertical", "縦並び")};
+        int layout = static_cast<int>(ui.childLayout);
+        draw_inspector_field_label(a_context.text("Layout", "配置"));
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##UiLayout", &layout, layouts.data(), static_cast<int>(layouts.size())))
+        {
+            ui.childLayout = static_cast<GameUiChildLayout>(layout);
+            changed = true;
+        }
+        if (ui.childLayout != GameUiChildLayout::Free)
+        {
+            draw_inspector_field_label(a_context.text("Spacing", "間隔"));
+            ImGui::SetNextItemWidth(-1.0f);
+            changed = ImGui::SliderFloat("##UiSpacing", &ui.spacing, 0.0f, 0.95f, "%.3f",
+                                         ImGuiSliderFlags_AlwaysClamp) || changed;
+        }
+    }
+    else if (ui.kind == GameUiElementKind::Image)
+    {
+        auto reference = ScriptPropertyValue{"texture", ScriptPropertyKind::Asset, 0, false, ui.textureAssetId};
+        draw_inspector_field_label(a_context.text("Texture", "テクスチャ"));
+        if (draw_inspector_reference("##GameUiTexture", a_context.text("None", "なし"), reference,
+                                     ScriptAssetKind::Texture, {}, a_context, a_state, a_canEdit))
+        {
+            ui.textureAssetId = std::move(reference.text);
+            changed = true;
+        }
+    }
+    else
+    {
+        std::array<char, k_maxGameUiTextBytes + 1> buffer{};
+        std::ranges::copy(ui.text, buffer.begin());
+        draw_inspector_field_label(a_context.text("Text", "テキスト"));
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::InputText("##GameUiText", buffer.data(), buffer.size(), ImGuiInputTextFlags_EnterReturnsTrue))
+        {
+            ui.text = buffer.data();
+            changed = true;
+        }
+        if (ui.kind == GameUiElementKind::Checkbox || ui.kind == GameUiElementKind::Slider ||
+            ui.kind == GameUiElementKind::Bar)
+        {
+            draw_inspector_field_label(a_context.text("Initial Value", "初期値"));
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ui.kind == GameUiElementKind::Checkbox)
+            {
+                auto checked = ui.initialValue >= 0.5f;
+                if (ImGui::Checkbox("##UiDefault", &checked))
+                {
+                    ui.initialValue = checked ? 1.0f : 0.0f;
+                    changed = true;
+                }
+            }
+            else
+            {
+                changed = ImGui::SliderFloat("##UiDefault", &ui.initialValue, 0.0f, 1.0f, "%.3f",
+                                             ImGuiSliderFlags_AlwaysClamp) || changed;
+            }
+        }
+    }
+    if (changed && valid_game_ui_element(ui))
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = std::move(ui);
+    }
+}
+
+/// @brief Collider の使用する寸法と Trigger 設定を表示する。形状変更で別形状の寸法を失わない
+void draw_collider_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto value = *a_object.collider;
+    const std::array shapes{a_context.text("Box", "箱"), a_context.text("Sphere", "球"),
+                            a_context.text("Capsule", "カプセル"), a_context.text("Mesh", "メッシュ"),
+                            a_context.text("Box 2D (XY)", "箱 2D (XY)")};
+    draw_inspector_field_label(a_context.text("Shape", "形状"));
+    ImGui::SetNextItemWidth(-1.0f);
+    bool changed = false;
+    if (ImGui::BeginCombo("##ColliderShape", shapes[static_cast<std::size_t>(value.shape)]))
+    {
+        for (std::size_t index = 0; index < shapes.size(); ++index)
+        {
+            const auto shape = static_cast<SceneColliderShape>(index);
+            const bool canSelect = shape != SceneColliderShape::Mesh ||
+                (a_object.mesh && (!a_object.rigidBody || a_object.rigidBody->motion == SceneRigidBodyMotion::Static));
+            const EditorDisabledScope shapeDisabled(!canSelect);
+            if (ImGui::Selectable(shapes[index], shape == value.shape) && shape != value.shape)
+            {
+                value.shape = shape;
+                if (shape == SceneColliderShape::Mesh)
+                {
+                    value.isTrigger = false;
+                }
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    changed = edit_inspector_vector(a_context.text("Offset", "オフセット"), "##ColliderOffset", value.offset) || changed;
+    if (value.shape == SceneColliderShape::Box || value.shape == SceneColliderShape::Box2D)
+    {
+        changed = edit_inspector_vector(a_context.text("Half Extents", "半サイズ"), "##ColliderHalfExtents",
+                                        value.halfExtents) || changed;
+    }
+    else if (value.shape != SceneColliderShape::Mesh)
+    {
+        changed = edit_inspector_scalar(a_context.text("Radius", "半径"), "##ColliderRadius", value.radius) || changed;
+        if (value.shape == SceneColliderShape::Capsule)
+        {
+            changed = edit_inspector_scalar(a_context.text("Half Height", "円柱の半高"), "##ColliderHalfHeight",
+                                            value.halfHeight) || changed;
+        }
+    }
+    if (value.shape != SceneColliderShape::Mesh)
+    {
+        draw_inspector_field_label(a_context.text("Is Trigger", "トリガー"));
+        changed = ImGui::Checkbox("##ColliderTrigger", &value.isTrigger) || changed;
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = value;
+    }
+}
+
+/// @brief Body の運動方式を編集し、質量と重力は Dynamic を選択したときに表示する
+void draw_rigid_body_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto value = *a_object.rigidBody;
+    int motion = static_cast<int>(value.motion);
+    const std::array motions{a_context.text("Static", "静的"), a_context.text("Kinematic", "キネマティック"),
+                             a_context.text("Dynamic", "動的")};
+    draw_inspector_field_label(a_context.text("Motion", "運動方式"));
+    ImGui::SetNextItemWidth(-1.0f);
+    bool changed = false;
+    {
+        const bool hasMeshCollider = a_object.collider && a_object.collider->shape == SceneColliderShape::Mesh;
+        const EditorDisabledScope meshMotionDisabled(hasMeshCollider);
+        changed = ImGui::Combo("##BodyMotion", &motion, motions.data(), static_cast<int>(motions.size()));
+    }
+    value.motion = static_cast<SceneRigidBodyMotion>(motion);
+    if (value.motion == SceneRigidBodyMotion::Dynamic)
+    {
+        changed = edit_inspector_scalar(a_context.text("Mass (kg)", "質量 (kg)"), "##BodyMass", value.mass) || changed;
+        draw_inspector_field_label(a_context.text("Use Gravity", "重力を使う"));
+        changed = ImGui::Checkbox("##BodyGravity", &value.useGravity) || changed;
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = value;
+    }
+}
+
+/// @brief 光源の位置は Transform に任せ、色・強度・到達距離・影の設定を編集する
+void draw_point_light_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto light = *a_object.pointLight;
+    bool changed = edit_inspector_vector(a_context.text("Color (RGB)", "色（RGB）"), "##PointColor", light.color);
+    changed = edit_inspector_scalar(a_context.text("Intensity", "強度"), "##PointIntensity", light.intensity) || changed;
+    changed = edit_inspector_scalar(a_context.text("Range", "範囲"), "##PointRange", light.range) || changed;
+    draw_inspector_field_label(a_context.text("Cast Shadows", "影を落とす"));
+    changed = ImGui::Checkbox("##PointCastsShadow", &light.castsShadow) || changed;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::SetTooltip("%s", a_context.text("One point light can cast shadows in this scene.",
+                                              "このシーンで影を落とせる点光源は1つです。"));
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = light;
+    }
+}
+
+/// @brief 向きは Transform の回転に任せ、色・強度・影の設定を Scene の編集履歴へ渡す
+void draw_directional_light_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                      std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto light = *a_object.directionalLight;
+    bool changed = edit_inspector_vector(
+        a_context.text("Color (RGB)", "色（RGB）"), "##DirectionalColor", light.color);
+    changed = edit_inspector_scalar(
+        a_context.text("Intensity", "強度"), "##DirectionalIntensity", light.intensity) || changed;
+    draw_inspector_field_label(a_context.text("Cast Shadows", "影を落とす"));
+    changed = ImGui::Checkbox("##DirectionalCastsShadow", &light.castsShadow) || changed;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::SetTooltip("%s", a_context.text("One directional light can cast shadows in this scene.",
+                                              "このシーンで影を落とせる平行光源は1つです。"));
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = light;
+    }
+}
+
+/// @brief 光源の姿勢は Transform に任せ、照射範囲・減衰に使う半角・影の設定を編集する
+void draw_spot_light_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                               std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto light = *a_object.spotLight;
+    bool changed = edit_inspector_vector(a_context.text("Color (RGB)", "色（RGB）"), "##SpotColor", light.color);
+    changed = edit_inspector_scalar(a_context.text("Intensity", "強度"), "##SpotIntensity", light.intensity) || changed;
+    changed = edit_inspector_scalar(a_context.text("Range", "範囲"), "##SpotRange", light.range) || changed;
+    changed = edit_inspector_scalar(a_context.text("Inner Half Angle (°)", "内側半角 (°)"), "##SpotInnerAngle",
+                                    light.innerAngleDegrees) || changed;
+    changed = edit_inspector_scalar(a_context.text("Outer Half Angle (°)", "外側半角 (°)"), "##SpotOuterAngle",
+                                    light.outerAngleDegrees) || changed;
+    draw_inspector_field_label(a_context.text("Cast Shadows", "影を落とす"));
+    changed = ImGui::Checkbox("##SpotCastsShadow", &light.castsShadow) || changed;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::SetTooltip("%s", a_context.text("One spot light can cast shadows in this scene.",
+                                              "このシーンで影を落とせるスポットライトは1つです。"));
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = light;
+    }
+}
+
+/// @brief 音源の型を Catalog で絞り、再生条件を Scene の編集履歴へ渡す
+void draw_audio_source_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                                 EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto audio = *a_object.audioSource;
+    ScriptPropertyValue clip{"audio", ScriptPropertyKind::Asset, 0, false, audio.clipAssetId};
+    bool changed = false;
+    draw_inspector_field_label(a_context.text("Audio Clip", "音声クリップ"));
+    {
+        const EditorDisabledScope disabled(!a_canEdit || !a_context.canManageAssets);
+        changed = draw_inspector_reference("##AudioClip", a_context.text("None", "なし"), clip,
+                                           ScriptAssetKind::Audio, {}, a_context, a_state, a_canEdit);
+        if (changed)
+        {
+            audio.clipAssetId = std::move(clip.text);
+        }
+    }
+    const EditorDisabledScope disabled(!a_canEdit);
+    draw_inspector_field_label(a_context.text("Volume", "音量"));
+    ImGui::SetNextItemWidth(-1);
+    changed = ImGui::SliderFloat("##AudioVolume", &audio.volume, 0.0f, 1.0f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp) || changed;
+    draw_inspector_field_label(a_context.text("Play on Start", "開始時に再生"));
+    changed = ImGui::Checkbox("##AudioPlayOnStart", &audio.playOnStart) || changed;
+    draw_inspector_field_label(a_context.text("Loop", "ループ"));
+    changed = ImGui::Checkbox("##AudioLoop", &audio.isLooping) || changed;
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = std::move(audio);
+    }
+}
+
+/// @brief Effect の永続 ID と Object ごとの自動再生を一回の Scene 編集にまとめる
+void draw_effect_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                            EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    const EditorDisabledScope disabled(!a_canEdit);
+    auto effect = *a_object.effect;
+    draw_inspector_field_label(a_context.text("Effect Asset", "エフェクトアセット"));
+    bool changed = draw_effect_reference(a_context, a_state, effect.effectAssetId, a_canEdit && a_context.canManageAssets);
+    draw_inspector_field_label(a_context.text("Play on Start", "開始時に再生"));
+    changed = ImGui::Checkbox("##EffectPlayOnStart", &effect.playOnStart) || changed;
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = std::move(effect);
+    }
+}
+
+/// @brief 選択 Object の Component を縦に並べ、見出しごとに独立して開閉できるようにする
+void draw_component_sections(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             const SceneDocument &a_document, EditorUiState &a_state,
+                             std::vector<EditorAction> &a_actions)
+{
+    const bool canEdit = !a_context.isPlaying && !a_context.isPlayBusy && !a_document.is_transform_editing();
+    const auto drawSection = [&](bool a_isPresent, const char *a_label, const auto &a_draw, bool *a_keep,
+                                 const auto &a_values)
+    {
+        if (!a_isPresent)
+        {
+            return false;
+        }
+        constexpr bool hasValueMenu = !std::is_same_v<std::decay_t<decltype(a_values)>, std::nullptr_t>;
+        const auto flags = ImGuiTreeNodeFlags_DefaultOpen | (hasValueMenu ? ImGuiTreeNodeFlags_AllowOverlap : 0);
+        const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        const bool isOpen = ImGui::CollapsingHeader(a_label, a_keep, flags);
+        if (a_keep && !*a_keep)
+        {
+            return false;
+        }
+        // 見出しを ID の親にし、常に複数の Component が表示されても入力欄が競合しないようにする
+        ImGui::PushOverrideID(ImGui::GetItemID());
+        struct SectionIdScope final
+        {
+            /// @brief 描画中に例外が出ても ID Stack を復元する
+            ~SectionIdScope() { ImGui::PopID(); }
+        } sectionId;
+        if constexpr (hasValueMenu)
+        {
+            EditorIdScope objectId(a_object.objectId.c_str());
+            using Value = std::decay_t<decltype(a_values())>;
+            const auto *copied = a_state.componentClipboard
+                ? std::get_if<editorComponentValues>(&*a_state.componentClipboard) : nullptr;
+            const bool canPaste = copied && std::holds_alternative<Value>(*copied);
+            if (canEdit && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+            {
+                ImGui::OpenPopup("##ComponentValuesMenu");
+            }
+            const auto &style = ImGui::GetStyle();
+            const float width = ImGui::CalcTextSize("...").x + 2 * style.FramePadding.x;
+            ImGui::SameLine(right - width - (a_keep ? ImGui::GetFrameHeight() : 0.0f));
+            const auto operation = draw_inspector_value_menu(a_context, canEdit, canPaste);
+            if (operation == EditorValueOperation::Copy)
+            {
+                a_state.componentClipboard = editorComponentValues(a_values());
+            }
+            else if (operation == EditorValueOperation::Reset || operation == EditorValueOperation::Paste)
+            {
+                emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+                a_actions.back().componentValues = operation == EditorValueOperation::Reset
+                    ? editorComponentValues(Value{}) : *copied;
+            }
+        }
+        if (isOpen)
+        {
+            a_draw();
+        }
+        return isOpen;
+    };
+
+    const bool isTransformVisible = drawSection(true,
+        a_context.text("Transform###InspectorTransform", "トランスフォーム###InspectorTransform"), [&]
+        {
+            if (a_context.isPlaying)
+            {
+                draw_play_transform(a_object, a_context, a_state, a_actions);
+            }
+            else
+            {
+                draw_authoring_transform(a_context, a_state, a_actions);
+            }
+        }, nullptr, [&] { return a_object.transform.value_or(math::floatTransform{}); });
+    if (!isTransformVisible)
+    {
+        finish_hidden_transform(a_state, a_actions);
+    }
+    const bool canRemove = canEdit;
+    const auto remove = [&](EditorComponentKind a_kind)
+    {
+        emit_editor_action(a_actions, EditorActionKind::RemoveComponent, a_object.objectId);
+        a_actions.back().component = a_kind;
+    };
+    bool keepMesh = true;
+    drawSection(a_object.mesh.has_value(), a_context.text("Mesh###InspectorMesh", "メッシュ###InspectorMesh"), [&]
+    {
+        const auto &id = a_object.mesh->assetId;
+        draw_inspector_field_label(a_context.text("Model", "モデル"));
+        const bool canEditModel = canEdit && a_context.canManageAssets;
+        EditorDisabledScope disabled(!canEditModel);
+        EditorIdScope objectId(a_object.objectId.c_str());
+        ScriptPropertyValue value{"model", ScriptPropertyKind::Asset, 0, false, id == k_cubeMeshId ? std::string{} : id};
+        if (draw_inspector_reference("##Model", a_context.text("Cube", "キューブ"), value,
+                                     ScriptAssetKind::Model, {}, a_context, a_state, canEditModel))
+        {
+            emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+            a_actions.back().componentValues = value.text.empty() ? SceneMeshDescriptor{}
+                                                                  : SceneMeshDescriptor{std::move(value.text)};
+        }
+        else
+        {
+            draw_animation_inspector(a_object, a_context, a_actions);
+        }
+    }, canRemove ? &keepMesh : nullptr, [&] { return *a_object.mesh; });
+    if (!keepMesh)
+    {
+        remove(EditorComponentKind::Mesh);
+    }
+    bool keepCamera = true;
+    drawSection(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
+    {
+        ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
+    }, canRemove ? &keepCamera : nullptr, [&] { return *a_object.camera; });
+    if (!keepCamera)
+    {
+        remove(EditorComponentKind::Camera);
+    }
+    bool keepPointLight = true;
+    drawSection(a_object.pointLight.has_value(),
+        a_context.text("Point Light###InspectorPointLight", "点光源###InspectorPointLight"),
+        [&] { draw_point_light_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepPointLight : nullptr, [&] { return *a_object.pointLight; });
+    if (!keepPointLight)
+    {
+        remove(EditorComponentKind::PointLight);
+    }
+    bool keepDirectionalLight = true;
+    drawSection(a_object.directionalLight.has_value(),
+        a_context.text("Directional Light###InspectorDirectionalLight", "平行光源###InspectorDirectionalLight"),
+        [&] { draw_directional_light_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepDirectionalLight : nullptr, [&] { return *a_object.directionalLight; });
+    if (!keepDirectionalLight)
+    {
+        remove(EditorComponentKind::DirectionalLight);
+    }
+    bool keepSpotLight = true;
+    drawSection(a_object.spotLight.has_value(),
+        a_context.text("Spot Light###InspectorSpotLight", "スポットライト###InspectorSpotLight"),
+        [&] { draw_spot_light_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepSpotLight : nullptr, [&] { return *a_object.spotLight; });
+    if (!keepSpotLight)
+    {
+        remove(EditorComponentKind::SpotLight);
+    }
+    bool keepAudioSource = true;
+    drawSection(a_object.audioSource.has_value(),
+        a_context.text("Audio Source###InspectorAudioSource", "音源###InspectorAudioSource"),
+        [&] { draw_audio_source_inspector(a_object, a_context, a_state, a_actions, canEdit); },
+        canRemove ? &keepAudioSource : nullptr, [&] { return *a_object.audioSource; });
+    if (!keepAudioSource)
+    {
+        remove(EditorComponentKind::AudioSource);
+    }
+    bool keepEffect = true;
+    drawSection(a_object.effect.has_value(),
+        a_context.text("Effect###InspectorEffect", "エフェクト###InspectorEffect"),
+        [&] { draw_effect_inspector(a_object, a_context, a_state, a_actions, canEdit); },
+        canRemove ? &keepEffect : nullptr, [&] { return *a_object.effect; });
+    if (!keepEffect)
+    {
+        remove(EditorComponentKind::Effect);
+    }
+    bool keepLine = true;
+    drawSection(a_object.line.has_value(),
+        a_context.text("Line Renderer###InspectorLine", "ラインレンダラー###InspectorLine"), [&]
+    {
+        EditorDisabledScope disabled(!canEdit);
+        auto line = *a_object.line;
+        float start[]{line.start.x, line.start.y, line.start.z};
+        float end[]{line.end.x, line.end.y, line.end.z};
+        float color[]{line.color.x, line.color.y, line.color.z, line.color.w};
+        draw_inspector_field_label(a_context.text("Start", "始点"));
+        bool changed = ImGui::DragFloat3("##LineStart", start, 0.05f);
+        draw_inspector_field_label(a_context.text("End", "終点"));
+        changed = ImGui::DragFloat3("##LineEnd", end, 0.05f) || changed;
+        draw_inspector_field_label(a_context.text("Color", "色"));
+        changed = ImGui::ColorEdit4("##LineColor", color) || changed;
+        if (changed)
+        {
+            emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+            a_actions.back().componentValues = RenderLine{
+                {start[0], start[1], start[2]}, {end[0], end[1], end[2]}, {color[0], color[1], color[2], color[3]}};
+        }
+    }, canRemove ? &keepLine : nullptr, [&] { return *a_object.line; });
+    if (!keepLine)
+    {
+        remove(EditorComponentKind::LineRenderer);
+    }
+    bool keepGameUi = true;
+    drawSection(a_object.gameUi.has_value(), a_context.text("Game UI###InspectorGameUi", "ゲーム UI###InspectorGameUi"),
+        [&] { draw_game_ui_inspector(a_object, a_context, a_state, a_actions, canEdit); },
+        canRemove ? &keepGameUi : nullptr, [&] { return *a_object.gameUi; });
+    if (!keepGameUi)
+    {
+        remove(EditorComponentKind::GameUi);
+    }
+    const auto *model = material_model(a_object, a_context);
+    const bool hasSlots = model && !model->materialSlots.empty();
+    bool keepMaterial = true;
+    drawSection(a_object.mesh.has_value() && !hasSlots,
+        a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
+        [&] { draw_material_inspector(a_object, a_context, a_state, a_actions, canEdit && a_context.canManageAssets); },
+        canRemove && a_context.canManageAssets && a_object.material ? &keepMaterial : nullptr,
+        [&] { return a_object.material.value_or(SceneMaterialDescriptor{}); });
+    if (!keepMaterial)
+    {
+        request_material(a_actions, a_object.objectId, {});
+    }
+    drawSection(hasSlots || !a_object.materialSlotOverrides.empty(),
+        a_context.text("Material Slots###InspectorMaterialSlots", "マテリアルスロット###InspectorMaterialSlots"),
+        [&]
+        {
+            draw_material_slot_inspector(a_object, model, a_context, a_state, a_actions,
+                                         canEdit && a_context.canManageAssets);
+        }, nullptr, nullptr);
+    bool keepCollider = true;
+    drawSection(a_object.collider.has_value(),
+        a_context.text("Collider###InspectorCollider", "コライダー###InspectorCollider"),
+        [&] { draw_collider_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepCollider : nullptr, [&] { return *a_object.collider; });
+    if (!keepCollider)
+    {
+        remove(EditorComponentKind::Collider);
+    }
+    bool keepRigidBody = true;
+    drawSection(keepCollider && a_object.rigidBody.has_value(),
+        a_context.text("Rigid Body###InspectorRigidBody", "剛体###InspectorRigidBody"),
+        [&] { draw_rigid_body_inspector(a_object, a_context, a_actions, canEdit); },
+        canRemove ? &keepRigidBody : nullptr, [&] { return *a_object.rigidBody; });
+    if (!keepRigidBody)
+    {
+        remove(EditorComponentKind::RigidBody);
+    }
+    drawSection(!a_object.scripts.empty(), a_context.text("Scripts###InspectorScripts", "スクリプト###InspectorScripts"),
+        [&]
+        {
+            const auto &scene = a_context.isPlaying && a_context.playScene ? *a_context.playScene
+                                                                          : a_document.scene().descriptor();
+            draw_script_inspector(a_object, scene.objects, a_context, a_state, a_actions, canEdit);
+        }, nullptr, nullptr);
 }
 } // namespace
 
@@ -287,68 +1389,26 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
     PanelScope panel(a_context.text("Inspector##EditorInspector", "インスペクター###Inspector##EditorInspector"),
                      ImGuiWindowFlags_NoCollapse);
     if (!panel.is_visible())
+    {
+        finish_hidden_transform(a_state, a_actions);
         return Result<void>::success();
+    }
     if (!a_context.isProjectOpen)
     {
+        finish_hidden_transform(a_state, a_actions);
         ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
         return Result<void>::success();
     }
     if (!object)
     {
+        finish_hidden_transform(a_state, a_actions);
         ImGui::TextUnformatted(a_context.text("Select an object.", "オブジェクトを選択してください。"));
         return Result<void>::success();
     }
-    ImGui::TextUnformatted(object->name.c_str());
-    ImGui::Separator();
-    if (a_context.isPlaying)
-    {
-        draw_play_transform(*object, a_context, a_state, a_actions);
-        draw_material_inspector(*object, a_context, a_actions, false);
-        draw_script_inspector(*object, a_context, a_actions);
-        return Result<void>::success();
-    }
-    // InputText の所有権を変更せず、実 Scalar と同じ Owner として Escape を観測する
-    // 内部 API 依存は入力 Panel に限定する。追従条件は Module の README に記載する
-    const bool cancelInput = a_state.hasEdit && a_state.activeInputId != 0 &&
-                             ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, a_state.activeInputId);
-    if (a_state.hasTransform)
-    {
-        EditorDisabledScope disabled(a_context.isPlaying);
-        auto position = edit_transform_field(a_state, a_actions, a_context.text("Position", "位置"), 0,
-                                             a_state.transform.position, 0.01f, cancelInput);
-        if (!position.has_value())
-            return position;
-        auto rotation = edit_transform_field(a_state, a_actions, a_context.text("Rotation (degrees)", "回転（度）"), 1,
-                                             a_state.rotationDegrees, 0.5f, cancelInput);
-        if (!rotation.has_value())
-            return rotation;
-        if (a_state.hasInvalidRotationInput)
-            ImGui::TextWrapped(a_context.text("Enter finite rotation values. The last valid rotation is kept.",
-                                              "有限の回転値を入力してください。直前の有効値を保持しています。"));
-        auto scale = edit_transform_field(a_state, a_actions, a_context.text("Scale", "スケール"), 2,
-                                          a_state.transform.scale, 0.01f, cancelInput);
-        if (!scale.has_value())
-            return scale;
-        ImGui::Spacing();
-        ImGui::TextDisabled(a_context.text("Drag to edit. Double-click for a value.",
-                                           "ドラッグで調整し、ダブルクリックで値を入力できます。"));
-        ImGui::TextDisabled(
-            a_context.text("Escape cancels the current edit.", "Esc キーで編集中の変更を取り消します。"));
-    }
-    if (object->mesh)
-    {
-        ImGui::Separator();
-        ImGui::TextUnformatted(a_context.text("Mesh: Cube", "メッシュ（キューブ）"));
-        draw_material_inspector(*object, a_context, a_actions, a_document.is_transform_editing());
-    }
-    if (object->camera)
-    {
-        ImGui::Separator();
-        ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
-    }
-    if (cancelInput)
-        finish_transform_input(a_state, a_actions, EditorActionKind::CancelTransformEdit);
-    draw_script_inspector(*object, a_context, a_actions);
+    draw_object_name(a_document, *object, a_context, a_state, a_actions);
+    draw_prefab_source(*object, a_context);
+    draw_component_sections(*object, a_context, a_document, a_state, a_actions);
+    draw_add_component(*object, a_context, a_document.is_transform_editing(), a_actions);
     return Result<void>::success();
 }
 } // namespace cue

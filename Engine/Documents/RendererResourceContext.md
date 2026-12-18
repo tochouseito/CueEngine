@@ -74,3 +74,25 @@ GPU 完了前の Allocator Reset は行わず、Device Lost や完了を証明�
 
 この入口は安全な CPU 待機経路であり、Queue 間の依存を GPU 側の Wait に置き換える機能ではない。Resource State 遷移と Queue 依存の配置は引き続き FrameGraph または呼出側が管理する。
 Upload の CPU 書込みは必ず排他の Write Lease で行い、借用期間が終わる前に対応する GPU 提出 Completion を登録する。Default だけに待機規則を限定して Upload の利用中上書きを許可しない。
+
+## 製品 Texture の CPU バッファと GPU 転送
+
+AssetPack の DDS はヘッダと全 Mip の配置を検証し、位置指定 I/O で確保した `MemoryBuffer` を `TextureData` に移す。コピーした `TextureData` は同じ領域を共有し、最後の参照が外れると共通予算へ返す。I/O 中に取消された場合は完了を確認してから返す。編集中の画像や借用入力からデコードした画像は `TextureData` 内の所有配列を使い、描画側はどちらも `mip_bytes()` で参照する。
+
+GPU 転送は DX12 のフットプリントに合わせて各行を Upload 領域へコピーし、Fence 完了まで Upload 領域を保持する。DDS の CPU バッファ、DX12 の Upload／Default Resource、SDK が内部で確保する領域は、それぞれの所有者が回収する。#158 の DDS 移行で共通 CPU 予算に含めるのは、Pack から読み込んで共有する元データの範囲。
+
+## 製品 App のアセット先読みと常駐量
+
+Game Script は `prefetch_asset(id, kind)` で、現在の Scene が後で使う Asset ID を先読みできる。同じ ID に `request_asset(id, kind)` が来ると、同じ処理を共有し、未開始なら通常要求へ昇格する。どちらのハンドルにも `asset_status()`、`cancel_asset()`、`release_asset()` が使える。Scene Instance の破棄でその Scene のハンドルをすべて返す。最後の利用者が外れた保留 I/O は、取消を通知して完了後に回収する。起動 Scene の外から指定する Texture は `.png.cuemeta` の `includeInPackage=true` で Pack に収録できる。
+
+`GameStartup.cueapp` の任意設定は以下のとおり。既存の配布設定で省略した場合は既定値を使う。
+
+| Key | 既定値 | 意味 |
+|---|---:|---|
+| `streamingMaxQueued` | 256 | 未開始要求の上限。読込 Worker は一つ。通常要求は満杯時に未開始の先読みを退避できる |
+| `streamingCpuCacheMiB` | 64 | Manager が再利用のために保持する CPU Asset の上限。0 は Cache 所有を無効化する。Scene などが使用中の参照は維持する |
+| `streamingGpuTextureMiB` | 256 | 現在の Material 世代と再利用用 Texture の Default Heap 予約量上限。0 は Texture を割り当てない |
+
+CPU Cache は古い利用順で保持を解除する。GPU では現世代の描画で必要な Texture を優先し、余った容量にだけ再利用用 Texture を残す。予算を超えた動的 Texture は既定 Material で描画する。Texture の組合せが変わるまで同じ更新を毎 Frame 繰り返さない。提出済み Frame と Copy Fence が保持する旧 GPU 世代は完了後に解放するため、切替中には GPU 常駐量が一時的に現世代の上限を超えることがある。
+
+`asset_status()` の `Ready` は CPU 側の状態を表す。`set_base_color_texture()` を呼んだ後も、GPU への転送と Fence 完了までは既定の Material で描画する。

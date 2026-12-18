@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -12,16 +13,64 @@
 #include <typeinfo>
 #include <utility>
 
+#include <Foundation/GameInput.h>
 #include <Foundation/Result.h>
 #include <Script/Abi.h>
 #include <Script/Components.h>
+#include <Script/InputActionMap.h>
 #include <Script/ScriptApi.h>
+#include <ScriptData/ScriptData.h>
 
 namespace cue
 {
 class Behaviour;
+class GameObjectRef;
 class ScriptModule;
 class ScriptTransform;
+namespace detail
+{
+class ScriptTableAccess;
+}
+
+/// @brief Game View の左上を原点とする 0〜1 の矩形
+struct GameUiRect final
+{
+    float x;
+    float y;
+    float width;
+    float height;
+};
+
+/// @brief 物理 Ray のヒット。Entity の利用時は現在の Callback で resolve する
+struct ScriptRayHit final
+{
+    CueScriptEntity entity{};
+    math::float3 position{};
+    math::float3 normal{};
+    float distance = 0.0f;
+};
+
+/// @brief Object の Clip を開始する位置・速度・遷移時間・ループ設定
+struct ScriptAnimationOptions final
+{
+    float startSeconds = 0.0f;
+    float speed = 1.0f;
+    float transitionSeconds = 0.0f;
+    bool isLooping = true;
+};
+
+static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Texture) == CUE_SCRIPT_ASSET_TEXTURE);
+static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Material) == CUE_SCRIPT_ASSET_MATERIAL);
+static_assert(static_cast<std::uint32_t>(ScriptAssetKind::Model) == CUE_SCRIPT_ASSET_MODEL);
+
+/// @brief CPU Asset の読込状態。Ready の値は GPU へ転送済みとは限らない
+enum class ScriptAssetStatus : std::uint32_t
+{
+    Loading = CUE_SCRIPT_ASSET_LOADING,
+    Ready = CUE_SCRIPT_ASSET_READY,
+    Failed = CUE_SCRIPT_ASSET_FAILED,
+    Cancelled = CUE_SCRIPT_ASSET_CANCELLED,
+};
 
 /// @brief Module 境界の Status を SDK 内の所有 Error に変換する
 [[nodiscard]] Result<void> script_result(CueScriptStatus a_status);
@@ -39,6 +88,8 @@ class GameObject final
 
     /// @brief SDK の Module Adapter が検証済み API と Handle を束ねる
     GameObject(const CueScriptEngineApi &a_api, CueScriptEntity a_entity) noexcept;
+    /// @brief この Thread で実行中の Script Callback からだけ借用できる Object を返す
+    [[nodiscard]] static const GameObject *current() noexcept;
     /// @brief 保存用 Identity と異なる、Process 内の世代付き参照値を返す
     [[nodiscard]] CueScriptEntity handle() const noexcept;
     /// @brief World に照会して Handle の失効を調べる
@@ -70,8 +121,102 @@ class GameObject final
     [[nodiscard]] Result<GameObject> find_by_name(std::string_view a_name) const;
     /// @brief 指定 SceneInstance 内で名前を検索する。欠損・複数一致は失敗とする
     [[nodiscard]] Result<GameObject> find_by_name(CueScriptSceneInstance a_instance, std::string_view a_name) const;
+    /// @brief 同じ Scene Instance 内を永続 Object ID で検索する
+    [[nodiscard]] Result<GameObject> find_by_id(std::string_view a_id) const;
+    /// @brief 指定した Scene Instance 内を永続 Object ID で検索する
+    [[nodiscard]] Result<GameObject> find_by_id(CueScriptSceneInstance a_instance, std::string_view a_id) const;
+    /// @brief Callback 中に世代付きハンドルを解決する。次の Callback まで保持できるのは Handle の値だけ
+    [[nodiscard]] Result<GameObject> resolve(CueScriptEntity a_entity) const;
+    /// @brief 対象が所属する Instance を返す。同じ Scene の別の実体を識別できる
+    [[nodiscard]] Result<CueScriptSceneInstance> scene_instance() const;
+    /// @brief 対象を World の唯一の Main Camera にする。無効な指定では前の選択を維持する
+    [[nodiscard]] Result<void> set_main_camera() const;
+    /// @brief World の Main Camera 選択を解除する
+    [[nodiscard]] Result<void> clear_main_camera() const;
+    /// @brief World の選択値を返す。未選択なら空の Entity Handle を返す
+    [[nodiscard]] Result<CueScriptEntity> main_camera() const;
+    /// @brief Camera の投影設定を検証して置き換える
+    [[nodiscard]] Result<void> set_camera(const ScriptCamera &a_camera) const;
+    /// @brief Script / 描画対象として Entity の有効状態を設定する
+    [[nodiscard]] Result<void> set_active(bool a_active) const;
+    /// @brief World が保持する Entity 自身の有効状態を読み取る
+    [[nodiscard]] Result<bool> is_active() const;
+    /// @brief 更新の確定境界で Entity を削除する。この呼出以降の検索対象からは外れる
+    [[nodiscard]] Result<void> destroy() const;
+    /// @brief 同じ Instance 内の親へ変更する。未指定ならルートに戻し、Local Transform を保つ
+    [[nodiscard]] Result<void> set_parent(CueScriptEntity a_parent = {}) const;
+    /// @brief 親の非所有 Handle を返す。ルートなら空の値を返す
+    [[nodiscard]] Result<CueScriptEntity> parent() const;
+    /// @brief 直近の World 同期で確定した World Transform を返す
+    [[nodiscard]] Result<math::floatTransform> world_transform() const;
+    /// @brief 自身を除く物理 Body に World 空間の Ray を当て、最も近いヒットを返す
+    [[nodiscard]] Result<std::optional<ScriptRayHit>> raycast(math::float3 a_origin, math::float3 a_direction,
+                                                              float a_distance, bool a_includeTriggers = false) const;
+    /// @brief Dynamic Body の重心へ World 空間の力を次の物理 Tick で加える
+    [[nodiscard]] Result<void> add_force(math::float3 a_force) const;
+    /// @brief Dynamic Body の重心へ World 空間の力積を次の物理 Tick で加える
+    [[nodiscard]] Result<void> add_impulse(math::float3 a_impulse) const;
+    /// @brief Callback 中に対象 Mesh の Clip を開始する。遷移時間は現在の Clip とのクロスフェード
+    [[nodiscard]] Result<void> play_animation(std::uint16_t a_clip, ScriptAnimationOptions a_options = {}) const;
+    /// @brief 開始済みの Clip を現在位置で一時停止または再開する
+    [[nodiscard]] Result<void> set_animation_playing(bool a_playing) const;
+    /// @brief 開始済みの Clip の位置を変更し、進行中の遷移を解除する
+    [[nodiscard]] Result<void> seek_animation(float a_seconds) const;
+    /// @brief Scene の Game UI の値を読む。Button は押された Tick だけ 1 を返す
+    [[nodiscard]] Result<float> ui_value() const;
+    /// @brief Checkbox・Slider・Bar の表示値を 0〜1 の範囲で更新する
+    [[nodiscard]] Result<void> set_ui_value(float a_value) const;
+    /// @brief 個別 Object の線形 RGBA を設定する。空なら Material の値を使う
+    [[nodiscard]] Result<void> set_base_color(std::optional<std::array<float, 4>> a_color) const;
+    /// @brief 所属 Scene で読込済みの Material を対象へ割り当てる
+    [[nodiscard]] Result<void> set_material(CueScriptAssetRequest a_request) const;
+    /// @brief 別 Scene を非同期で読み込み、World の更新境界で追加する要求を返す
+    /// 呼出側 Script の所属 Scene が消えた場合は未公開の要求だけを取り消す
+    [[nodiscard]] Result<CueScriptSceneRequest> load_scene(std::string_view a_id) const;
+    /// @brief Prefab を非同期で準備し、独立した Instance として生成する要求を返す
+    /// 未公開の要求は load_scene と同じ寿命を持つ
+    [[nodiscard]] Result<CueScriptSceneRequest> spawn_prefab(std::string_view a_id) const;
+    /// @brief 要求の進行状態を待機せずに取得する。Ready の後に loaded_scene を使用できる
+    [[nodiscard]] Result<ScriptAssetStatus> scene_load_status(CueScriptSceneRequest a_request) const;
+    /// @brief 準備が完了した Scene または Prefab の実体を返す。未完了や失敗時は診断を返す
+    [[nodiscard]] Result<CueScriptSceneInstance> loaded_scene(CueScriptSceneRequest a_request) const;
+    /// @brief 公開前の要求を取消する。公開後の実体には unload_scene を使う
+    [[nodiscard]] Result<void> cancel_scene_load(CueScriptSceneRequest a_request) const;
+    /// @brief 指定 Instance を更新境界で World から外す。別 Instance の参照は保つ
+    [[nodiscard]] Result<void> unload_scene(CueScriptSceneInstance a_instance) const;
     /// @brief Host の診断窓口へ通知する。ファイル出力先を Script 側で決めない
     [[nodiscard]] Result<void> report(std::uint32_t a_severity, std::string_view a_text) const;
+    /// @brief update 中にだけ、所有 Runtime へその Tick の表示要素を渡す
+    /// Button の場合は Game View で押された Tick だけ true を返す
+    [[nodiscard]] Result<bool> submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
+                                              float a_fraction = 0.0f) const;
+
+    /// @brief 現在の Simulation 更新の入力を複写する。同じ Callback 中は繰り返して同じ状態を取得できる
+    [[nodiscard]] Result<GameInputFrame> input() const;
+    /// @brief 実行 Session が所有する Action の状態を取得する。未知の名前は Error を返す
+    [[nodiscard]] Result<InputActionState> try_input_action(std::string_view a_name) const;
+    /// @brief 指定 Slot の物理入力を Session 内で置換する。Project の既定設定は書き換えない
+    [[nodiscard]] Result<void> try_rebind_input(std::string_view a_name, std::size_t a_slot,
+                                               inputActionControl a_control) const;
+
+    /// @brief 現在の Script の Scene から Asset を要求し、待機せずに参照 ID を取得する
+    /// 同じ Asset の読込を共有する。参照 ID は別の Callback でも所属 Scene の生存中は使える
+    [[nodiscard]] Result<CueScriptAssetRequest> request_asset(std::string_view a_id, ScriptAssetKind a_kind) const;
+    /// @brief 現在の Scene の先読みを登録する。通常要求と同じ読込を共有し、Scene の破棄時に参照を解放する
+    /// 上限到達や取消は呼出側が扱う。参照には既存の状態確認・解放 API を使う
+    [[nodiscard]] Result<CueScriptAssetRequest> prefetch_asset(std::string_view a_id, ScriptAssetKind a_kind) const;
+    /// @brief 所属 Scene の参照について、CPU での読込状態を待機せず取得する
+    [[nodiscard]] Result<ScriptAssetStatus> asset_status(CueScriptAssetRequest a_request) const;
+    /// @brief 自分の要求を取り消し、他の Scene が持つ参照と読込を維持する
+    /// 参照 ID は Cancelled の確認に使える。明示解放または Scene の破棄で失効する
+    [[nodiscard]] Result<void> cancel_asset(CueScriptAssetRequest a_request) const;
+    /// @brief 所属 Scene の参照を破棄し、以後は同じ参照 ID を拒否する
+    [[nodiscard]] Result<void> release_asset(CueScriptAssetRequest a_request) const;
+    /// @brief 同じ Scene で CPU 読込済みの Texture を、この Object の Base Color に指定する
+    /// 適用後は Object が参照を保持する。描画用の切替は GPU 転送完了後に反映する
+    [[nodiscard]] Result<void> set_base_color_texture(CueScriptAssetRequest a_request) const;
+    /// @brief この Object の Texture 指定を外し、元の Material の Base Color Texture に戻す
+    [[nodiscard]] Result<void> clear_base_color_texture() const;
 
     /// @brief 起動済みの T を同じ Game Module 内で借用して同期実行する
     /// World の Owner Thread 専用。Behaviour と対象 GameObject は Callback 中のみ有効
@@ -92,8 +237,10 @@ class GameObject final
 
   private:
     friend class Behaviour;
+    friend class GameObjectRef;
     friend class ScriptModule;
     friend class ScriptTransform;
+    friend class detail::ScriptTableAccess;
     static constexpr std::size_t k_maxCallDepth = 32;
 
     /// @brief World の時間と更新番号を同期呼出に引き継ぐ。開始・停止はゼロ
@@ -113,6 +260,8 @@ class GameObject final
         ~CallbackScope();
         /// @brief この呼出の最初の暗黙書き込み失敗を保持する
         void remember(Result<void> a_result);
+        /// @brief 入れ子の呼出を含め、この Thread 上の最も内側の Callback を返す
+        [[nodiscard]] static CallbackScope *current() noexcept { return s_current; }
         /// @brief 明示的な失敗を優先し、成功時には記録された失敗も確認する
         template <typename T> [[nodiscard]] Result<T> finish(Result<T> a_result)
         {
@@ -127,10 +276,13 @@ class GameObject final
         const UpdateContext update;
 
       private:
+        friend class GameObjectRef;
         Behaviour &m_script;
         CallbackScope *m_previousScript;
         CallbackScope *m_previousModule;
+        CallbackScope *m_previousOnThread;
         std::optional<Error> m_error;
+        static thread_local CallbackScope *s_current;
     };
 
     // この Table は SDK 内だけで借用する。型情報や Behaviour を C ABI へ渡さない
@@ -162,6 +314,21 @@ class GameObject final
     [[nodiscard]] Result<ScriptCamera> camera() const;
     /// @brief Component の Asset ID を値へ変換する
     [[nodiscard]] Result<ScriptMeshRenderer> mesh_renderer() const;
+    /// @brief 効果音の ID と個別音量を現在の Callback の音声サービスへ渡す
+    [[nodiscard]] Result<void> play_sound(std::string_view a_clipId, float a_gain) const;
+    /// @brief 実行 Session が所有する Mixer の音量設定を音声サービスへ渡す
+    [[nodiscard]] Result<void> set_audio_volume(ScriptAudioBus a_bus, float a_volume) const;
+    /// @brief 古い ABI の Table を超えて読まず、現在の Asset 操作の利用可否を返す
+    [[nodiscard]] bool has_asset_api() const noexcept;
+    /// @brief ABI v9 の追加 Table が利用できるかを確認する
+    [[nodiscard]] bool has_world_api() const noexcept;
+    /// @brief Scene と Prefab の要求入口を共有する
+    [[nodiscard]] Result<CueScriptSceneRequest> submit_scene(std::string_view a_id, bool a_isPrefab) const;
+    /// @brief Scene 所属と戻り値を検証し、選択した優先度の入口に ID を渡す
+    [[nodiscard]] Result<CueScriptAssetRequest> submit_asset(std::string_view a_id, ScriptAssetKind a_kind,
+                                                             bool a_isPrefetch) const;
+    /// @brief 別 Entity の窓口を使う場合も、呼び出している Script の Scene を資源の所有先にする
+    [[nodiscard]] CueScriptEntity asset_owner() const noexcept;
     /// @brief 再帰の上限を検証し、型と割当を Module 内で解決する
     [[nodiscard]] Result<Behaviour *> find_script(const std::type_info &a_type, std::string_view a_instanceId) const;
     template <typename T> struct CallbackResult
@@ -255,6 +422,7 @@ class GameObject::ScriptReference final : public ScriptApiMethods<T, ScriptRefer
 
     /// @brief 生成された公開関数を対象の Callback Context で同期実行し、戻り値を Result にまとめる
     /// 同じ Game Module の Owner Thread 専用。対象の世代・割当・再帰上限を毎回検証する
+    /// 対象が送出した cue::Error も Result に変換し、呼出側で処理できるようにする
     template <typename Callback>
         requires std::invocable<Callback, T &>
     [[nodiscard]] auto invoke(Callback &&a_callback) const
@@ -272,10 +440,17 @@ class GameObject::ScriptReference final : public ScriptApiMethods<T, ScriptRefer
             return Output::failure({ErrorCategory::InvalidState, "ScriptReference.call.context"});
         }
         const GameObject object(caller->object.m_api, target->entity, target->access);
-        return object.with_script<T>([&](T &a_script) -> decltype(auto)
+        try
         {
-            return std::invoke(std::forward<Callback>(a_callback), a_script);
-        }, target->instanceId);
+            return object.with_script<T>([&](T &a_script) -> decltype(auto)
+            {
+                return std::invoke(std::forward<Callback>(a_callback), a_script);
+            }, target->instanceId);
+        }
+        catch (const Error &error)
+        {
+            return Output::failure(error);
+        }
     }
 
   private:

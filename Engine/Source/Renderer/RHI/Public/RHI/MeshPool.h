@@ -81,8 +81,9 @@ struct MeshPoolConfig final
 {
     std::uint32_t verticesPerPage = 65536;
     std::uint32_t indicesPerPage = 196608;
-    std::uint32_t maxPages = 64;
-    std::uint32_t maxMeshes = 4096;
+    // 0 は利用可能な容量まで増設する。固定の予算が必要な呼出側は上限を指定する
+    std::uint32_t maxPages = 0;
+    std::uint32_t maxMeshes = 0;
 };
 
 /// @brief 静的 Mesh の転送・公開・世代参照・遅延破棄を所有する Backend 契約

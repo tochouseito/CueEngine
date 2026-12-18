@@ -13,7 +13,11 @@ add_library(Cue.EditorHost STATIC
     Private/EditorWindowsServices.cpp
     Private/EditorPlayServices.cpp
     Private/EditorGameSettings.cpp
+    Private/EditorInputSettings.cpp
     Private/EditorAssetBrowser.cpp
+    Private/EditorAssetWorkspace.cpp
+    Private/EditorSceneRecovery.cpp
+    Private/SceneViewDebug.cpp
     Private/EditorGitHead.cpp
     Private/EditorScriptController.cpp
     Private/ImGuiManager.cpp
@@ -26,7 +30,7 @@ target_include_directories(Cue.EditorHost PUBLIC Public)
 target_link_libraries(Cue.EditorHost PUBLIC Cue.WindowsHost Cue.Profiler Cue.Project Cue.SceneRuntime Cue.ProjectBuild Cue.EditorIde Cue.ScriptPlay Cue.RenderData PRIVATE Cue.Editor Cue.Editor.Ui imgui::imgui Cue.Platform.Windows Cue.Foundation.Windows Cue.Renderer.DX12 Cue.Renderer.SceneRender ole32 shell32)
 target_compile_features(Cue.EditorHost PUBLIC cxx_std_20)
 target_link_libraries(Cue.EditorHost PRIVATE Cue.EngineVersion)
-target_link_libraries(Cue.EditorHost PRIVATE Cue.ModelImport)
+target_link_libraries(Cue.EditorHost PRIVATE Cue.Assets Cue.ModelImport)
 
 add_executable(CueEditorHost WIN32 Main.cpp)
 cue_copy_editor_fonts(CueEditorHost)

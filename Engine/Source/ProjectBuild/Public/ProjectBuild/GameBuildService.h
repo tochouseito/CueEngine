@@ -7,6 +7,7 @@
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
 #include <ProjectBuild/BuildTarget.h>
+#include <ProjectBuild/GameAppSettings.h>
 
 namespace cue
 {
@@ -46,9 +47,11 @@ struct GameBuildStatus final
     bool isApplicationRunning = false;
     std::optional<std::uint32_t> applicationExitCode;
     GameBuildPurpose purpose = GameBuildPurpose::App;
+    // IdeProject では Configure 中から対象 Root を返し、同じ Project の IDE 要求を合流できるようにする
     Path workspaceDirectory;
     Path moduleFile;
     Path symbolsFile;
+    GameAppSettings appSettings;
 };
 
 /// @brief Build と製品起動を抽象化する。全操作・破棄は生成 Thread で直列化し、再入しない

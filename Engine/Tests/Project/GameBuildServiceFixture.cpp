@@ -1,4 +1,6 @@
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +17,9 @@
 
 namespace
 {
+constexpr std::string_view k_sceneId = "8d94c2b1-9b6a-435c-ade7-c01f473c3951";
+constexpr std::string_view k_otherSceneId = "9d94c2b1-9b6a-435c-ade7-c01f473c3951";
+
 /// @brief Fixture の所有 Directory 内だけへ短い File を作る
 void write(const std::filesystem::path &a_file, std::string_view a_text)
 {
@@ -72,31 +77,114 @@ std::filesystem::path self()
     const auto length = GetModuleFileNameW(nullptr, file.data(), static_cast<DWORD>(file.size()));
     return std::filesystem::path(std::wstring_view(file.data(), length));
 }
+/// @brief 最小 Pack で使う整数を Little Endian の指定幅で記録する
+void append_le(std::string &a_bytes, std::uint64_t a_value, std::size_t a_width)
+{
+    for (std::size_t index = 0; index < a_width; ++index)
+    {
+        a_bytes.push_back(static_cast<char>(a_value & 0xff));
+        a_value >>= 8;
+    }
+}
+/// @brief Fixture の依存を持たない一件の Asset を索引へ追加する
+void append_entry(std::string &a_bytes, std::string_view a_id, std::uint32_t a_kind, std::uint64_t a_offset,
+                  std::size_t a_size)
+{
+    a_bytes += a_id;
+    append_le(a_bytes, a_kind, 4);
+    append_le(a_bytes, a_offset, 8);
+    append_le(a_bytes, a_size, 8);
+    append_le(a_bytes, 1, 4);
+    append_le(a_bytes, 0, 12);
+}
+
+/// @brief Scene と Shader の検証状態を組み替えられる小さい Pack を作る
+std::string pack_scene(std::string_view a_id, std::string_view a_scene, bool a_usesCookedShaders,
+                       std::string_view a_shader)
+{
+    std::string bytes = a_usesCookedShaders ? "CUEPACK4" : "CUEPACK3";
+    const std::uint64_t count = (a_scene.empty() ? 0u : 1u) + (a_shader.empty() ? 0u : 1u);
+    append_le(bytes, count, 4);
+    append_le(bytes, 0, 4);
+    const auto payloadOffset = 16 + 72 * count;
+    if (!a_scene.empty())
+        append_entry(bytes, a_id, 4, payloadOffset, a_scene.size());
+    if (!a_shader.empty())
+        append_entry(bytes, "f977f8fb-e389-4d00-9469-dfa5f2cde03e", 5, payloadOffset + a_scene.size(), a_shader.size());
+    bytes += a_scene;
+    bytes += a_shader;
+    return bytes;
+}
+
+/// @brief 描画なしの Build Service Fixture 用に、最小の DXBC Container と Shader Key を作る
+std::string shader_payload(bool a_isCorrupt)
+{
+    constexpr std::string_view key = "Hlsl/FullscreenTriangle.hlsl|vs_main|vs_6_0|";
+    std::string bytes;
+    append_le(bytes, key.size(), 4);
+    bytes += key;
+    bytes += a_isCorrupt ? "BAD!" : "DXBC";
+    bytes.append(16, '\0');
+    append_le(bytes, 1, 4);
+    append_le(bytes, 45, 4);
+    append_le(bytes, 1, 4);
+    append_le(bytes, 36, 4);
+    bytes += "DXIL";
+    append_le(bytes, 1, 4);
+    bytes.push_back('x');
+    return bytes;
+}
 /// @brief Package の Schema を本番と同じ形にし、identity 不一致も注入できるようにする
 void package(const std::filesystem::path &a_project, std::string_view a_config, std::string_view a_mode)
 {
     const auto root = a_project.parent_path();
     const auto output = root / L"Build" / L"Windows" / L"x64" / from_utf8(a_config) / L"App";
-    std::filesystem::create_directories(output / L"Content" / L"Scenes");
+    std::filesystem::create_directories(output / L"Content");
     std::filesystem::copy_file(self(), output / L"FixtureApp.exe",
                                std::filesystem::copy_options::overwrite_existing);
     auto scene = read(root / L"Content" / L"Scenes" / L"Start.cuescene");
-    const std::string sceneName = a_mode == "wrong-scene" ? "Other.cuescene" : "Start.cuescene";
-    write(output / L"Content" / L"Scenes" / from_utf8(sceneName), scene);
+    const bool isPacked = a_mode.starts_with("packed");
+    const bool usesCookedShaders = a_mode.starts_with("packed-cooked");
+    std::string sceneField;
+    if (isPacked)
+    {
+        std::filesystem::remove(output / L"Content" / L"Scenes" / L"Start.cuescene");
+        std::filesystem::remove(output / L"Content" / L"Scenes" / L"Other.cuescene");
+        const auto sceneId = a_mode == "packed-wrong-scene" ? k_otherSceneId : k_sceneId;
+        if (sceneId != k_sceneId)
+            scene.replace(scene.find(k_sceneId), k_sceneId.size(), sceneId);
+        const auto payload = a_mode == "packed-scene-missing" ? std::string_view{} : std::string_view(scene);
+        const auto shader = usesCookedShaders && a_mode != "packed-cooked-missing"
+                                ? shader_payload(a_mode == "packed-cooked-corrupt")
+                                : std::string{};
+        write(output / L"Content" / L"Assets.cuepak", pack_scene(sceneId, payload, usesCookedShaders, shader));
+        sceneField = "startupSceneAssetId=" + std::string(sceneId);
+    }
+    else
+    {
+        const std::string sceneName = a_mode == "wrong-scene" ? "Other.cuescene" : "Start.cuescene";
+        write(output / L"Content" / L"Scenes" / from_utf8(sceneName), scene);
+        sceneField = "startupScene=Content/Scenes/" + sceneName;
+    }
     const auto config = a_mode == "wrong-config" ? std::string("Development") : std::string(a_config);
     const std::string identity =
-        "formatVersion=1\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\ngameTarget=FixtureGame\n"
+        "projectId=8f533c49-d416-47ea-98c1-026822b1e6ed\ngameTarget=FixtureGame\n"
         "applicationName=FixtureApp\nplatform=Windows\narchitecture=x64\nconfiguration=" +
         config + '\n';
     write(output / L"GameStartup.cueapp",
-          identity + "startupScene=Content/Scenes/" + sceneName +
+          std::string(isPacked ? "formatVersion=2\n" : "formatVersion=1\n") + identity + sceneField +
               "\nwindowTitle=Fixture\nwindowWidth=640\nwindowHeight=480\ntargetFramesPerSecond=60\n");
     if (a_mode != "missing-marker")
-        write(output / L"GamePackage.cuepackage", identity);
+        write(output / L"GamePackage.cuepackage", "formatVersion=1\n" + identity);
     for (const auto *name : {L"dxcompiler.dll", L"dxil.dll", L"EngineResources/Shader/Hlsl/StaticMesh.hlsl",
                              L"EngineResources/Shader/Hlsl/IndirectStaticMesh.hlsl",
                              L"EngineResources/Shader/Hlsl/FullscreenTriangle.hlsl"})
-        write(output / name, "Fixture resource");
+    {
+        if (usesCookedShaders)
+            std::filesystem::remove(output / name);
+        else
+            write(output / name, "Fixture resource");
+    }
     if (a_mode == "large-log")
     {
         // 短行を多数出し、保持上限と一回の poll の処理予算を確認する

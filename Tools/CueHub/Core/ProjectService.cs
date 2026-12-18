@@ -19,9 +19,15 @@ public sealed class ProjectService(HubStateStore a_store)
         return SafePaths.child(a_parentDirectory, a_projectName);
     }
 
-    public async Task<ProjectRegistration> create_async(EngineRegistration a_engine, string a_directory, string a_name, string a_applicationName, CancellationToken a_cancel)
+    public async Task<ProjectRegistration> create_async(EngineRegistration a_engine, string a_directory, string a_name,
+        string a_applicationName, CancellationToken a_cancel, ProjectScriptMode a_scriptMode = ProjectScriptMode.NativeCpp)
     {
         a_cancel.ThrowIfCancellationRequested();
+        var scriptMode = a_scriptMode switch
+        {
+            ProjectScriptMode.NativeCpp => "native-cpp",
+            _ => throw new InvalidDataException("選択したスクリプト方式には対応していません")
+        };
         var directory = SafePaths.full(a_directory);
         var parent = Directory.GetParent(directory)?.FullName ?? throw new InvalidDataException("プロジェクトの保存先に親フォルダがありません");
         SafePaths.regular_file(a_engine.ProjectTool);
@@ -31,8 +37,16 @@ public sealed class ProjectService(HubStateStore a_store)
         Directory.CreateDirectory(parent);
         SafePaths.no_links(parent);
         a_cancel.ThrowIfCancellationRequested();
-        // 公開済み ProjectTool の必須引数を満たし、Hub からは空 Project だけを作成する
-        var result = await run_tool_async(a_engine, ["create", "--directory", directory, "--name", a_name, "--application-name", a_applicationName, "--template", "Empty3D", "--engine-version", a_engine.Version], a_cancel);
+        string[] arguments = ["create", "--directory", directory, "--name", a_name,
+            "--application-name", a_applicationName, "--template", "Empty3D", "--engine-version", a_engine.Version];
+        var result = await run_tool_async(a_engine, [.. arguments, "--script-mode", scriptMode], a_cancel,
+            a_allowLegacyArguments: a_scriptMode == ProjectScriptMode.NativeCpp);
+        if (!result.Success)
+        {
+            // 旧 Tool は作成前の引数検査で拒否する。従来の Native C++ と同じ場合だけ再試行する
+            a_cancel.ThrowIfCancellationRequested();
+            result = await run_tool_async(a_engine, arguments, a_cancel);
+        }
         return register_result(result, a_engine, true);
     }
 
@@ -187,7 +201,8 @@ public sealed class ProjectService(HubStateStore a_store)
         return new ProjectRegistration { ProjectFile = path, ProjectId = a_result.ProjectId, Name = a_result.Name, EngineVersion = a_result.EngineVersion };
     }
 
-    private static async Task<ProjectToolResult> run_tool_async(EngineRegistration a_engine, IReadOnlyList<string> a_arguments, CancellationToken a_cancel)
+    private static async Task<ProjectToolResult> run_tool_async(EngineRegistration a_engine, IReadOnlyList<string> a_arguments,
+        CancellationToken a_cancel, bool a_allowLegacyArguments = false)
     {
         SafePaths.no_links(a_engine.Root);
         var info = new ProcessStartInfo(SafePaths.regular_file(a_engine.ProjectTool))
@@ -207,6 +222,11 @@ public sealed class ProjectService(HubStateStore a_store)
             var error = read_text_async(process.StandardError, 128 * 1024, timeout.Token);
             await Task.WhenAll(process.WaitForExitAsync(timeout.Token), output, error);
             var result = JsonSerializer.Deserialize<ProjectToolResult>(output.Result, HubStateStore.JsonOptions) ?? throw new InvalidDataException("ProjectTool が応答しませんでした");
+            if (a_allowLegacyArguments && process.ExitCode == 1 &&
+                result is { SchemaVersion: 1, Success: false, ProjectFile: "", ProjectId: "", Message: "ProjectTool.arguments" })
+            {
+                return result;
+            }
             if (process.ExitCode != 0 || !result.Success) throw new InvalidOperationException(result.Message.Length > 0 ? result.Message : error.Result);
             return result;
         }

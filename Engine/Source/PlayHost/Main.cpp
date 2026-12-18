@@ -13,9 +13,15 @@
 // Shell API は Win32 の型宣言後に Include する
 #include <shellapi.h>
 
+#include <Assets/AssetCatalog.h>
+#include <Assets/DiffuseIbl.h>
+#include <Assets/ResourceManager.h>
+#include <Assets/SpecularIbl.h>
 #include <EngineInstallation/EngineInstallation.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <GameRuntime/GameSession.h>
+#include <GameRuntime/GameStartup.h>
+#include <Jobs/JobSystem.h>
 #include <Platform/Diagnostics.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
@@ -25,6 +31,7 @@
 #include <ScriptPlay/PlayServer.h>
 #include <ScriptRuntime/Windows/WindowsGameModule.h>
 #include <WindowsHost/SceneAssets.h>
+#include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
 
 namespace
@@ -162,7 +169,7 @@ int fail(cue::PlayServer &a_server, const cue::Error &a_error)
 /// @brief 更新確定後の描画値と既知 Object の姿勢を複写し、Game / World の参照を Process 外へ渡さない
 cue::Result<cue::PlayViewSnapshot> capture_view(cue::GameSession &a_session, const cue::Scene &a_scene)
 {
-    auto render = a_session.snapshot();
+    auto render = a_session.snapshot(true);
     if (!render.has_value())
         return cue::Result<cue::PlayViewSnapshot>::failure(*render.try_error());
     cue::PlayViewSnapshot view;
@@ -280,6 +287,45 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     }
     if (!scene)
         return fail(a_server, {cue::ErrorCategory::InvalidState, "Play.scene_timeout"});
+    std::unique_ptr<cue::ThreadFactory> resourceThreads;
+    std::unique_ptr<cue::Waiter> parseWaiter;
+    std::unique_ptr<cue::JobSystem> parseJobs;
+    std::unique_ptr<cue::ResourceManager> resources;
+    cue::InputActionMap inputActions;
+    if (a_options.contentRoot)
+    {
+        auto defaults = cue::load_game_input_actions(**installationFiles.try_value(), *a_options.contentRoot);
+        if (!defaults.has_value())
+        {
+            return fail(a_server, *defaults.try_error());
+        }
+        inputActions = defaults.take_value();
+        auto factory = cue::create_windows_thread_factory();
+        if (!factory.has_value())
+        {
+            return fail(a_server, *factory.try_error());
+        }
+        resourceThreads = factory.take_value();
+        auto waiter = cue::create_windows_waiter();
+        if (!waiter.has_value())
+        {
+            return fail(a_server, *waiter.try_error());
+        }
+        parseWaiter = waiter.take_value();
+        auto jobs = cue::JobSystem::create({.workerCount = 1}, *resourceThreads, *parseWaiter);
+        if (!jobs.has_value())
+        {
+            return fail(a_server, *jobs.try_error());
+        }
+        parseJobs = jobs.take_value();
+        auto created = cue::create_project_streaming_manager(**installationFiles.try_value(), *a_options.contentRoot,
+                                                            *resourceThreads);
+        if (!created.has_value())
+        {
+            return fail(a_server, *created.try_error());
+        }
+        resources = created.take_value();
+    }
     auto createdSession =
         cue::GameSession::create(*scene, module.take_value(),
                                  [](std::uint32_t a_severity, std::string_view a_message)
@@ -289,7 +335,8 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                                                         : a_severity == 2 ? cue::LogLevel::Error
                                                                           : cue::LogLevel::Fatal;
                                      cue::report_log("GameScript", std::string(a_message).c_str(), level);
-                                 });
+                                 }, resources.get(), {.jobs = parseJobs.get()}, std::move(inputActions),
+                                 cue::create_windows_session_audio(resources.get()));
     if (!createdSession.has_value())
         return fail(a_server, *createdSession.try_error());
     auto session = createdSession.take_value();
@@ -297,6 +344,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     bool shouldStop = false;
     std::uint64_t ticks = 0;
     std::optional<std::uint64_t> pendingView;
+    cue::GameInputState gameInput;
     // IPC は World の更新中に適用せず、Owner Thread 上の次の更新前で確定する
     const auto processCommands = [&]() -> cue::Result<void>
     {
@@ -315,6 +363,16 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 if (!a_options.isEmbedded || pendingView)
                     return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Play.view.request"});
                 pendingView = command.requestId;
+                continue;
+            }
+            if (command.kind == cue::PlayCommand::Kind::Input)
+            {
+                if (!a_options.isEmbedded)
+                {
+                    return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Play.input.embedded"});
+                }
+                // 同一 Tick の前に届いた押下 / 解放をまとめ、押されている状態だけは次 Tick へ残す
+                gameInput.merge(command.input);
                 continue;
             }
             if (command.kind == cue::PlayCommand::Kind::SetTransform)
@@ -366,7 +424,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         auto registered = controller.register_callbacks(
             [&](std::uint64_t, std::stop_token)
             {
-                auto updated = session->update(std::chrono::nanoseconds(16'666'667));
+                auto updated = session->update(std::chrono::nanoseconds(16'666'667), gameInput.take_frame());
                 if (updated.has_value())
                     ++ticks;
                 return updated;
@@ -413,12 +471,51 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         // 最初の実装は Main と Update を同じ Owner に固定する。Render は所有 Snapshot だけ読む
         std::unique_ptr<cue::ISceneRenderer> renderer;
         cue::SceneAssets assets;
+        cue::SceneRenderViews views;
         if (a_options.contentRoot)
         {
-            auto loaded = cue::load_project_assets(**installationFiles.try_value(), *a_options.contentRoot);
+            auto &files = **installationFiles.try_value();
+            auto catalog = cue::AssetCatalog::load(files, *a_options.contentRoot);
+            if (!catalog.has_value())
+            {
+                return fail(a_server, *catalog.try_error());
+            }
+            auto loaded = cue::load_project_assets(files, *catalog.try_value());
             if (!loaded.has_value())
                 return fail(a_server, *loaded.try_error());
             assets = loaded.take_value();
+            if (const auto &skybox = scene->descriptor().skybox)
+            {
+                auto texture = cue::load_project_skybox(files, *catalog.try_value(), skybox->textureAssetId);
+                if (!texture.has_value())
+                {
+                    return fail(a_server, *texture.try_error());
+                }
+                views.skybox = texture.take_value();
+                views.skyboxRotationRadians = skybox->rotationRadians;
+                views.skyboxIntensity = skybox->intensity;
+                if (skybox->isDiffuseIblEnabled)
+                {
+                    auto coefficients = cue::project_diffuse_ibl(views.skybox->data);
+                    if (!coefficients.has_value())
+                    {
+                        return fail(a_server, *coefficients.try_error());
+                    }
+                    views.diffuseIbl = coefficients.take_value();
+                    views.diffuseIblIntensity = skybox->diffuseIblIntensity;
+                }
+                if (skybox->isSpecularIblEnabled)
+                {
+                    auto filtered = cue::make_specular_ibl_preview(*views.skybox);
+                    if (!filtered.has_value())
+                    {
+                        return fail(a_server, *filtered.try_error());
+                    }
+                    views.skybox = filtered.take_value();
+                    views.hasPrefilteredSkybox = true;
+                    views.specularIblIntensity = skybox->specularIblIntensity;
+                }
+            }
         }
         cue::WindowsHostConfig config;
         config.window = {"CueEngine Play", {1280, 720}};
@@ -455,7 +552,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             auto snapshot = session->snapshot();
             if (!snapshot.has_value())
                 return cue::Result<void>::failure(*snapshot.try_error());
-            return renderer->publish_frame(a_frame.frameIndex, snapshot.take_value());
+            return renderer->publish_frame(a_frame.frameIndex, snapshot.take_value(), views);
         };
         config.callbacks.recordFrame =
             [&](std::uint64_t a_frame, std::stop_token a_stop, const cue::FrameCallback &a_record)

@@ -5,6 +5,11 @@
 
 namespace cue
 {
+Result<std::unique_ptr<IAsyncFile>> IFileSystem::open_async(const Path &)
+{
+    return Result<std::unique_ptr<IAsyncFile>>::failure({ErrorCategory::InvalidState, "FileSystem.open_async.unsupported"});
+}
+
 Result<bool> IFileSystem::exists(const Path &a_path)
 {
     // 未存在と問い合わせ失敗を区別したまま真偽値へ変換する

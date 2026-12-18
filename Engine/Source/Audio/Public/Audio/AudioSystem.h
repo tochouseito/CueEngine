@@ -1,0 +1,39 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+#include <Foundation/Result.h>
+
+namespace cue
+{
+/// @brief Master の音量を全体に適用し、Bgm と Sfx を個別に調整する
+enum class AudioBus : std::uint32_t
+{
+    Master,
+    Bgm,
+    Sfx,
+};
+
+/// @brief Runtime が所有する音声出力
+///
+/// API は複数 Thread から呼び出せる。破棄前に利用者の呼び出しを止める
+class IAudioSystem
+{
+  public:
+    /// @brief 再生を終了し、読み込み中のデータとデバイスを解放する
+    virtual ~IAudioSystem() noexcept = default;
+
+    /// @brief Asset ID で Bgm または Sfx の再生を要求する
+    ///
+    /// Asset ID をコピーし、読み込みとデコードは内部 Thread で処理する
+    /// Result は要求の受付結果。受付後の音源やデバイスの失敗は診断出力に通知する
+    [[nodiscard]] virtual Result<void> play(std::string_view a_clipId, AudioBus a_bus, bool a_isLooping = false,
+                                            float a_gain = 1.0f) = 0;
+
+    /// @brief 指定した Bus のゲインを 0 から 1 の範囲で変更する
+    ///
+    /// 次回の音声処理で再生中の音源にも反映する。値が無効な場合は従来のゲインを保持する
+    [[nodiscard]] virtual Result<void> set_volume(AudioBus a_bus, float a_gain) = 0;
+};
+} // namespace cue

@@ -1,0 +1,351 @@
+[
+    {
+        "id": "a15adfc8-82d3-4df8-bd32-52f891370a11",
+        "file": "Hlsl/SceneHiZ.hlsl",
+        "entry": "vs_occluder",
+        "profile": "vs_6_0",
+        "defines": ["CUE_HIZ_OCCLUDER=1"]
+    },
+    {
+        "id": "6cd170d4-c8a9-4dff-a637-a19f3feb14b2",
+        "file": "Hlsl/SceneHiZ.hlsl",
+        "entry": "build_tiles",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "50d39be6-986b-4489-ac66-0194dadef58b",
+        "file": "Hlsl/SceneHiZ.hlsl",
+        "entry": "reduce_depth",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "75e102a9-6f8a-43b1-8380-0404bfac03e8",
+        "file": "Hlsl/SceneHiZ.hlsl",
+        "entry": "test_visibility",
+        "profile": "cs_6_0",
+        "defines": ["CUE_HIZ_CULL=1"]
+    },
+    {
+        "id": "89293a04-7ab2-4735-9ace-5d46b14fbd21",
+        "file": "Hlsl/SceneHiZ.hlsl",
+        "entry": "test_cells",
+        "profile": "cs_6_0",
+        "defines": ["CUE_HIZ_CULL=1"]
+    },
+    {
+        "id": "2ac75e23-56a1-4396-a6f4-a6c8171275d9",
+        "file": "Hlsl/DirectionalShadow.hlsl",
+        "entry": "vs_directional_shadow",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "5024c794-c77b-4449-b0af-a99f05268c58",
+        "file": "Hlsl/DirectionalShadow.hlsl",
+        "entry": "ps_directional_shadow",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "6826dc23-7a51-46b6-b868-222fa436d91e",
+        "file": "Hlsl/DirectionalShadow.hlsl",
+        "entry": "ps_directional_shadow",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "75c0b347-8640-4d43-889c-a5a37e637b73",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "272a3ec0-1ea6-4f47-a52f-83d2d484abb5",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "vs_skinned",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "8c3e4cc9-3020-4c25-a20a-33f2a300ff34",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "vs_translucent",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "3f65513c-f2ea-459f-a69c-1eb21b1c7ec4",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "d41df8f0-7762-4330-9ff0-2e1e62973c92",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "73fe5aca-095f-4e5f-8c8e-5a2ad78bf66d",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "18e5d1d1-b57e-4c83-9b31-958f75f55564",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "01a27d3e-b27a-741a-9d1f-178ef4671e5d",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "01a27d3e-b280-7236-8062-09d8081f0635",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "d122b980-c45d-4c97-9b6d-85cf9a989c9c",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "4d52f75f-f3f9-4c5c-9b13-bc9e6eaa08ec",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "1f267c96-d1a6-4074-b3c1-adcaf899bba6",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0182",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "cs_particles",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0188",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "cs_particle_order",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0183",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "vs_particles",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0184",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "ps_particles",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0185",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "ps_particles",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0186",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "vs_particle_compose",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "e041fa51-1c07-4b6f-b16b-3e27832a0187",
+        "file": "Hlsl/SceneParticles.hlsl",
+        "entry": "ps_particle_compose",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "01a27801-0522-7c14-aab7-4a9d15db43a2",
+        "file": "Hlsl/ModernVisibility.hlsl",
+        "entry": "vs_visibility",
+        "profile": "vs_6_6"
+    },
+    {
+        "id": "01a27801-0535-7221-9f6a-0de28194c8ab",
+        "file": "Hlsl/ModernVisibility.hlsl",
+        "entry": "ps_visibility",
+        "profile": "ps_6_6"
+    },
+    {
+        "id": "01a27801-0535-7a99-b19b-e5f19b5116f2",
+        "file": "Hlsl/ModernVisibility.hlsl",
+        "entry": "ps_resolve",
+        "profile": "ps_6_6"
+    },
+    {
+        "id": "6c85e857-62b4-4f09-a581-38656879beca",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "ms_main",
+        "profile": "ms_6_5"
+    },
+    {
+        "id": "d2118da5-d129-4718-b1b7-5b77ba98903a",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "as_frustum",
+        "profile": "as_6_5"
+    },
+    {
+        "id": "437c7be6-0c3f-46da-bada-fadd043773eb",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "ms_culled",
+        "profile": "ms_6_5"
+    },
+    {
+        "id": "01a27d0d-3ee2-7559-a57c-8a9cf7b00e95",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "ms_main",
+        "profile": "ms_6_5",
+        "defines": ["CUE_MESH_TRIANGLE_CULL=1"]
+    },
+    {
+        "id": "01a27d0d-3ef0-789c-99ec-14f8edf1796f",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "ms_culled",
+        "profile": "ms_6_5",
+        "defines": ["CUE_MESH_TRIANGLE_CULL=1"]
+    },
+    {
+        "id": "01a27d0f-355d-766e-90f9-1bc1fc846a0a",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "ms_main",
+        "profile": "ms_6_5",
+        "defines": ["CUE_MESH_TRIANGLE_CULL=1", "CUE_MESH_TRIANGLE_SHARED_MASKS=1"]
+    },
+    {
+        "id": "01a27d0f-3567-79fd-bb7d-6566d6a3013e",
+        "file": "Hlsl/MeshShaderForward.hlsl",
+        "entry": "ms_culled",
+        "profile": "ms_6_5",
+        "defines": ["CUE_MESH_TRIANGLE_CULL=1", "CUE_MESH_TRIANGLE_SHARED_MASKS=1"]
+    },
+    {
+        "id": "4772c749-90f9-4e05-82c4-13b60a3154d5",
+        "file": "Hlsl/SceneVisibility.hlsl",
+        "entry": "select_scene_visibility",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "b2d6fe7c-e88a-4c8b-9604-410fc50da689",
+        "file": "Hlsl/SceneVisibility.hlsl",
+        "entry": "build_scene_transforms",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "e1d1d5eb-40fc-493c-a343-1a4afbe71845",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "reset_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "d84f538c-41c3-4755-a21f-303d7ee4f976",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "count_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "4cb15e47-7530-47ea-a2d9-8697d89c21c7",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "prefix_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "8d343678-3796-4e08-b046-04d2f64cefdc",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "fill_batches",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "07c5c68f-19a6-40f7-8258-0bd0cf685549",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "emit_commands",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "9f87d22b-f18f-4880-ad05-a839c00d25d0",
+        "file": "Hlsl/IndirectStaticMesh.hlsl",
+        "entry": "emit_mesh_commands",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "2977f8fb-e389-4d00-9469-dfa5f2cde03e",
+        "file": "Hlsl/FullscreenTriangle.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "5e362fe4-048a-47cc-9a16-d67a1bcdeb6f",
+        "file": "Hlsl/FullscreenTriangle.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "cb92d68f-abca-4b88-8bc1-07635f923c5e",
+        "file": "Hlsl/Skybox.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "31bc3692-7924-4fb3-908f-ea6f9232f858",
+        "file": "Hlsl/Skybox.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "0ac39af2-7c53-44fd-92e6-fceee554dabe",
+        "file": "Hlsl/Vignette.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "fdb060be-368c-4085-9c63-af34980d81e7",
+        "file": "Hlsl/SceneDebug.hlsl",
+        "entry": "vs_lines",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "9d4faf82-10a2-47f1-a217-ccb399987237",
+        "file": "Hlsl/SceneDebug.hlsl",
+        "entry": "ps_lines",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "6578ec80-0bff-434d-8fd9-6b9184a96859",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "vs_main",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "82ee1976-de54-4669-853d-5e378558ab83",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "863cb246-5f17-46a2-bab6-343d4184fb7a",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "vs_image",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "410dcd2b-c5c0-4fa3-828e-d4c590020f3d",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "ps_image",
+        "profile": "ps_6_0"
+    }
+]

@@ -14,21 +14,4 @@ public sealed class EngineCatalogService(HttpClient a_http, HubStateStore a_stor
         return catalog.Engines.OrderByDescending(item => item.PublishedUtc)
             .ThenBy(item => item.Tag, StringComparer.Ordinal).ToArray();
     }
-
-    /// <summary>既存の小規模応答取得用に容量制限を維持する。取消は呼出側へ伝播する</summary>
-    public static async Task<byte[]> read_bounded_async(HttpContent a_content, int a_limit, CancellationToken a_cancel)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(a_limit);
-        if (a_content.Headers.ContentLength > a_limit) throw new InvalidDataException("応答が大きすぎます");
-        await using var stream = await a_content.ReadAsStreamAsync(a_cancel);
-        using var output = new MemoryStream();
-        var buffer = new byte[Math.Min(16384, a_limit)];
-        for (int count; (count = await stream.ReadAsync(buffer, a_cancel)) != 0;)
-        {
-            if (output.Length + count > a_limit) throw new InvalidDataException("応答の上限を超えました");
-            output.Write(buffer, 0, count);
-        }
-        a_cancel.ThrowIfCancellationRequested();
-        return output.ToArray();
-    }
 }

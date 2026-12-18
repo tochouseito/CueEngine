@@ -12,6 +12,7 @@
 #include <Foundation/Result.h>
 #include <Passes/MainFrameGraph.h>
 #include <Platform/Clock.h>
+#include <Platform/Thread.h>
 #include <Platform/Window.h>
 #include <Profiler/Profiler.h>
 #include <RHI/FrameExecution.h>
@@ -25,6 +26,7 @@
 namespace cue
 {
 class IBackend;
+class JobSystem;
 
 /// @brief Host 固有機能の Window 初期化、Main、Update と停止を抽象契約で接続する
 ///
@@ -64,6 +66,13 @@ struct WindowsHostCallbacks final
     // Window の Close 要求を Pump 後の Owner Thread で確認する。false は Window の要求を取り消す
     // 未指定ならそのまま終了する。Editor の未保存確認は Native Message Handler の外で行う
     std::function<Result<bool>()> shouldClose;
+    // Window 表示後、Backend 生成前に専用 Worker で CPU 側の起動資産を準備する
+    // Close 時に停止を通知し、Worker を回収してから初期化を終える。協調取消は成功で戻る
+    // 準備したデータは Owner Thread が後続の Callback で取得し、Worker は Window を操作しない
+    ThreadRoutine prepareStartupContent;
+    // Frame の停止後、JobSystem の破棄前に上位サービスの Worker を回収する
+    // 失敗を返す場合も JobSystem の借用は解除済みとする。Callback は一度だけ呼ぶ
+    std::function<Result<void>()> shutdownRuntimeWorkers;
 };
 
 /// @brief 上位の起動処理から Host へ渡す起動設定の所有値
@@ -89,6 +98,10 @@ struct WindowsHostConfig final
     SimulationConfig simulation;
     // 未指定なら Host が時計を所有する。指定時は全利用 Thread と Host の停止完了まで借用する
     Clock *clock = nullptr;
+    // 初回の Graph Build だけを起動用 Worker で実行する。Graph の Callback / Pass は Thread 移譲可能であること
+    bool isStartupGraphPreparedInBackground = false;
+    // 未指定時は利用可能な CPU から初期の Frame 用 Thread 数を引く。0 は呼出 Thread での直列実行
+    std::optional<std::uint32_t> jobWorkerCount;
 };
 
 /// @brief Windows の Window、Runtime、Renderer Backend を所有し、終了まで Message を処理する
@@ -109,6 +122,7 @@ class WindowsHost final
     /// @brief Window、Renderer Backend、Runtime を作成して表示する
     ///
     /// 構築 Thread から一度だけ呼ぶ。失敗時は部分資源を破棄して停止済みにする
+    /// 起動資産や初回 Graph の準備中に終了要求を受けた場合は、Worker を回収し、最初の step で false を返す
     [[nodiscard]] Result<void> initialize();
 
     /// @brief 初期化 Callback から停止完了まで FileSystem を非所有で借用する
@@ -116,6 +130,13 @@ class WindowsHost final
     [[nodiscard]] IFileSystem *file_system() const noexcept;
     /// @brief 入力・Frame・表示の共通時計を初期化中から停止まで Owner Thread へ借用する
     [[nodiscard]] Clock *clock() const noexcept;
+    /// @brief 現在 Window の Monitor、DPI、解像度と公称 Refresh を Owner Thread へ返す
+    /// 停止後または表示情報取得失敗時は Error を返し、Host 状態は変更しない
+    [[nodiscard]] Result<WindowDisplayInfo> display_info() const;
+    /// @brief 稼働後の最初の呼出しで共通の CPU Job System を用意し、以後は同じ実体を借用する
+    /// 取得は Owner Thread 専用。Frame Callback には借用先を渡し、Host の shutdown と同時に失効する
+    /// 生成失敗では一部の Worker を残さず、稼働中に呼出しを再試行できる
+    [[nodiscard]] Result<JobSystem *> job_system();
     /// @brief FileSystem と同じ借用期間の保存先を返す
     [[nodiscard]] const StoragePaths *storage_paths() const noexcept;
 
@@ -166,6 +187,7 @@ class WindowsHost final
     /// @brief Runtime と Backend を停止してから Window を破棄し、Message を回収する
     ///
     /// 構築 Thread から複数回呼べる。最初の Error を返す
+    /// 処理中の再入や自身を停止しようとする Job からの呼出しでは、停止を開始しない
     /// 上位の停止 Callback が失敗した場合は Backend / Window を保持し、shutdown を再試行する
     [[nodiscard]] Result<void> shutdown();
 
@@ -176,6 +198,7 @@ class WindowsHost final
     {
         Uninitialized,
         Running,
+        StartupCanceled,
         Stopped,
     };
 
@@ -186,6 +209,7 @@ class WindowsHost final
     std::unique_ptr<State> m_state;
     Lifecycle m_lifecycle = Lifecycle::Uninitialized;
     bool m_isStepping = false;
+    bool m_isShuttingDown = false;
     // 安全な Frame 境界まで保持する未適用の設定要求
     std::optional<PerformanceSettings> m_pendingSettings;
     // 性能設定と同じ停止境界で反映する Simulation の変更要求

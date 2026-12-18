@@ -134,7 +134,8 @@ Result<void> FrameController::start()
     {
         // Render Worker より先に Update Worker を起動する
         // Update 用 Worker を起動し、停止 Token を更新 Loop へ渡す
-        auto updateResult = m_threadFactory.start([this](std::stop_token a_token) { return update_loop(a_token); });
+        auto updateResult =
+            m_threadFactory.start([this](std::stop_token a_token) { return update_loop(a_token); }, "Cue.Update");
         if (!updateResult.has_value())
         {
             return Result<void>::failure(*updateResult.try_error());
@@ -142,7 +143,8 @@ Result<void> FrameController::start()
         m_updateThread = updateResult.take_value();
 
         // Render 用 Worker を起動し、更新済み Snapshot を順に描画する
-        auto renderResult = m_threadFactory.start([this](std::stop_token a_token) { return render_loop(a_token); });
+        auto renderResult =
+            m_threadFactory.start([this](std::stop_token a_token) { return render_loop(a_token); }, "Cue.Render");
         if (!renderResult.has_value())
         {
             // 片方だけ動かしたまま返さず、Update を停止・join する

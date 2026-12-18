@@ -5,18 +5,30 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
 
 #include <Foundation/Result.h>
+#include <Script/AsyncRequests.h>
+#include <Script/DataTable.h>
 #include <Script/GameObject.h>
+#include <Script/GameObjectRef.h>
+#include <Script/Require.h>
 #include <Script/ScriptTransform.h>
 #include <ScriptData/ScriptData.h>
 
 namespace cue
 {
 template <typename... Args> class ScriptEvent;
+
+/// @brief 固定 Tick 後の接触通知。other は非所有で Exit では失効している場合がある
+struct ScriptCollision final
+{
+    GameObjectRef other;
+    bool isTrigger = false;
+};
 
 /// @brief ゲーム側で継承する実行単位。生成・破棄は Game Module、呼出順は ScriptSystem が管理する
 /// Callback は World の Owner Thread 上で直列実行する。GameObject の借用を Member に保持しない
@@ -35,11 +47,32 @@ class Behaviour
     virtual void start()
     {
     }
+    /// @brief 初期化の完了後と再有効化時に呼ばれ、現在の Instance へ Event を購読できる
+    /// 同じ更新で開始する対象の start は完了済み。ほかの Instance の on_enable は未実行の場合がある
+    virtual void on_enable()
+    {
+    }
+    /// @brief 有効状態から離れるときに呼ばれる。Module は通知を止め、on_enable の購読を先に解放する
+    virtual void on_disable()
+    {
+    }
     /// @brief 所属 Entity と時間を基底クラスから取得して更新する。未実装は Module 境界で失敗にする
     /// C++ 例外と暗黙 Transform 操作の失敗は Module が回収し、Session へ通知する
     virtual void update()
     {
         throw Error{ErrorCategory::InvalidState, "Behaviour.update_missing"};
+    }
+    /// @brief 形状の組が接触・重複を開始した Tick の物理更新後に受け取る
+    virtual void OnCollisionEnter(const ScriptCollision &)
+    {
+    }
+    /// @brief 前回の Tick から続く接触・重複を物理更新後に受け取る
+    virtual void OnCollisionStay(const ScriptCollision &)
+    {
+    }
+    /// @brief 接触・重複が終わったことを受け取る。破棄済みの相手は other が false になる
+    virtual void OnCollisionExit(const ScriptCollision &)
+    {
     }
     /// @brief 開始した Instance を一度だけ停止する。部分初期化の回収も担当する
     [[nodiscard]] virtual Result<void> stop(GameObject &)
@@ -62,7 +95,85 @@ class Behaviour
         }
         return Result<GameObject>::success(m_callback->object);
     }
-    /// @brief 現在の Script Callback の時間を返す。更新以外はゼロ
+    /// @brief 現在の Callback で自分を操作する。Callback 外の使用は Script の失敗として扱う
+    [[nodiscard]] GameObject game_object() const { return script::require(self()); }
+    /// @brief この Script の所属 Entity を、直接操作できる参照として返す
+    [[nodiscard]] GameObjectRef game_object_ref() const { return GameObjectRef(self()); }
+    /// @brief 自分の Script の診断を Host に届ける。配送の失敗は Script 実行境界へ伝える
+    void report(std::uint32_t a_severity, std::string_view a_message) const
+    {
+        script::require(game_object().report(a_severity, a_message));
+    }
+
+    /// @brief 割り当て済み効果音の再生を予約する。World Owner 上の Callback 中にだけ使う
+    /// 音源の読込完了を待たず、要求時の失敗は現在の Script 実行境界へ伝える
+    void play_sound(const AudioRef &a_clip, float a_gain = 1.0f) const
+    {
+        script::require(game_object().play_sound(a_clip.id, a_gain));
+    }
+
+    /// @brief 実行中の Session の音量を設定する。値は 0〜1 で、永続化はゲーム側が行う
+    /// World Owner 上の Callback 中にだけ使い、失敗は現在の Script 実行境界へ伝える
+    void set_audio_volume(ScriptAudioBus a_bus, float a_volume) const
+    {
+        script::require(game_object().set_audio_volume(a_bus, a_volume));
+    }
+
+    /// @brief 自身を除く最も近い物理 Body のヒットを調べる
+    [[nodiscard]] std::optional<ScriptRayHit> raycast(math::float3 a_origin, math::float3 a_direction,
+                                                      float a_distance, bool a_includeTriggers = false) const
+    {
+        return script::require(game_object().raycast(a_origin, a_direction, a_distance, a_includeTriggers));
+    }
+
+    /// @brief 自身の Dynamic Body に World 空間の力を加える
+    void add_force(math::float3 a_force) const
+    {
+        script::require(game_object().add_force(a_force));
+    }
+
+    /// @brief 自身の Dynamic Body に World 空間の力積を加える
+    void add_impulse(math::float3 a_impulse) const
+    {
+        script::require(game_object().add_impulse(a_impulse));
+    }
+
+    /// @brief 自身の Mesh に指定の Clip を再生する
+    void play_animation(std::uint16_t a_clip, ScriptAnimationOptions a_options = {}) const
+    {
+        script::require(game_object().play_animation(a_clip, a_options));
+    }
+
+    /// @brief 現在位置のまま再生を一時停止または再開する
+    void set_animation_playing(bool a_playing) const
+    {
+        script::require(game_object().set_animation_playing(a_playing));
+    }
+
+    /// @brief 現在の Clip の再生位置を秒で指定する
+    void seek_animation(float a_seconds) const
+    {
+        script::require(game_object().seek_animation(a_seconds));
+    }
+
+    /// @brief update で指定した単一行の文字列を、その Tick の Game View に重ねる
+    void ui_label(GameUiRect a_rect, std::string_view a_text) const
+    {
+        (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_LABEL, a_rect, a_text));
+    }
+
+    /// @brief Game View でボタンが押された更新だけ true を返す
+    [[nodiscard]] bool ui_button(GameUiRect a_rect, std::string_view a_text) const
+    {
+        return script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BUTTON, a_rect, a_text));
+    }
+
+    /// @brief HP などの 0〜1 の割合をゲーム画面に表示する
+    void ui_bar(GameUiRect a_rect, float a_fraction) const
+    {
+        (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BAR, a_rect, {}, a_fraction));
+    }
+    /// @brief 更新と接触通知では固定 Tick の時間を返す。ほかの Callback ではゼロ
     [[nodiscard]] std::chrono::nanoseconds delta_time() const noexcept
     {
         return m_callback ? m_callback->update.deltaTime : std::chrono::nanoseconds{};
@@ -76,6 +187,67 @@ class Behaviour
     [[nodiscard]] std::uint64_t update_tick() const noexcept
     {
         return m_callback ? m_callback->update.tick : 0;
+    }
+    /// @brief 現在の更新で使うゲーム入力を所有値で取得する
+    /// 開始・停止のコールバックでは押下や移動のない状態を返す
+    [[nodiscard]] Result<GameInputFrame> input() const
+    {
+        if (!m_callback)
+        {
+            return Result<GameInputFrame>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.input();
+    }
+    /// @brief 名前付き入力を読み、設定されていない場合などに呼出側で Error を処理できるようにする
+    [[nodiscard]] Result<InputActionState> try_input_action(std::string_view a_name) const
+    {
+        if (!m_callback)
+        {
+            return Result<InputActionState>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.try_input_action(a_name);
+    }
+    /// @brief 軸と押下・解放を一度に取得し、未登録の名前は Script の失敗として扱う
+    [[nodiscard]] InputActionState input_action(std::string_view a_name) const
+    {
+        return script::require(try_input_action(a_name));
+    }
+    /// @brief 一軸の入力値を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] float input_axis(std::string_view a_name) const { return input_vector(a_name).x; }
+    /// @brief 二軸の入力値を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] math::float2 input_vector(std::string_view a_name) const
+    {
+        return input_action(a_name).value;
+    }
+    /// @brief ボタンの保持状態を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] bool input_button_down(std::string_view a_name) const
+    {
+        return input_action(a_name).isDown;
+    }
+    /// @brief 当該更新の押下を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] bool input_button_pressed(std::string_view a_name) const
+    {
+        return input_action(a_name).wasPressed;
+    }
+    /// @brief 当該更新の解放を返す。名前が未登録なら Script の失敗として扱う
+    [[nodiscard]] bool input_button_released(std::string_view a_name) const
+    {
+        return input_action(a_name).wasReleased;
+    }
+    /// @brief Session 内の入力を変更する。設定画面から失敗を処理できるようにする
+    [[nodiscard]] Result<void> try_rebind_input(std::string_view a_name, std::size_t a_slot,
+                                               inputActionControl a_control) const
+    {
+        if (!m_callback)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.try_rebind_input(a_name, a_slot, a_control);
+    }
+    /// @brief Session 内の入力を変更し、失敗時は Script の実行境界へ伝える
+    void rebind_input(std::string_view a_name, std::size_t a_slot, inputActionControl a_control) const
+    {
+        script::require(try_rebind_input(a_name, a_slot, a_control));
     }
     /// @brief 自分の Component を Callback 中に所有値として取得する
     template <typename T> [[nodiscard]] Result<T> get_component() const
@@ -94,6 +266,154 @@ class Behaviour
             return Result<GameObject>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
         }
         return m_callback->object.find_by_name(a_name);
+    }
+    /// @brief 同じ Scene の永続 Object ID を解決する。Inspector の ScriptObjectRef に使える
+    [[nodiscard]] Result<GameObject> find_by_id(std::string_view a_id) const
+    {
+        if (!m_callback)
+        {
+            return Result<GameObject>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.find_by_id(a_id);
+    }
+    /// @brief 所属する Scene 内の名前を解決し、存在しなければ無効な参照にする
+    [[nodiscard]] GameObjectRef find_object(std::string_view a_name) const
+    {
+        return GameObjectRef(find_by_name(a_name));
+    }
+    /// @brief Inspector が保存した Object ID を現在の Scene Instance で解決する
+    [[nodiscard]] GameObjectRef find_object(const ScriptObjectRef &a_object) const
+    {
+        return GameObjectRef(find_by_id(a_object.id));
+    }
+    /// @brief World が選択している Camera の操作窓口を返す。未選択時は無効な参照になる
+    [[nodiscard]] CameraRef main_camera() const
+    {
+        const auto object = game_object();
+        auto camera = object.main_camera();
+        if (const auto *error = camera.try_error())
+        {
+            return CameraRef(Result<GameObject>::failure(*error));
+        }
+        return CameraRef(object.resolve(camera.take_value()));
+    }
+    /// @brief 現在の World のメインカメラ選択を解除する
+    void clear_main_camera() const { script::require(game_object().clear_main_camera()); }
+    /// @brief 自身の Camera を World の Main Camera として選ぶ
+    [[nodiscard]] Result<void> set_main_camera() const
+    {
+        if (!m_callback)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.set_main_camera();
+    }
+    /// @brief 現在の Scene に Asset の非同期要求を登録する。参照 ID は次の Callback でも利用できる
+    [[nodiscard]] Result<CueScriptAssetRequest> request_asset(std::string_view a_id, ScriptAssetKind a_kind) const
+    {
+        if (!m_callback)
+            return Result<CueScriptAssetRequest>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.request_asset(a_id, a_kind);
+    }
+    /// @brief 現在の Scene が後で使う Asset を通常要求より低い優先度で先読みする
+    [[nodiscard]] Result<CueScriptAssetRequest> prefetch_asset(std::string_view a_id, ScriptAssetKind a_kind) const
+    {
+        if (!m_callback)
+        {
+            return Result<CueScriptAssetRequest>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        }
+        return m_callback->object.prefetch_asset(a_id, a_kind);
+    }
+    /// @brief 所属 Scene の Asset が CPU 上で利用可能か、失敗・取消を含めて待機せず確認する
+    [[nodiscard]] Result<ScriptAssetStatus> asset_status(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<ScriptAssetStatus>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.asset_status(a_request);
+    }
+    /// @brief 所属 Scene の要求を取り消す。他の要求が同じ Asset を待っている場合は読込を続ける
+    [[nodiscard]] Result<void> cancel_asset(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.cancel_asset(a_request);
+    }
+    /// @brief 所属 Scene が保有する参照を解放する。解放しなかった参照は Scene の破棄時に回収する
+    [[nodiscard]] Result<void> release_asset(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.release_asset(a_request);
+    }
+    /// @brief CPU 読込済みの Texture を自身へ適用し、描画は GPU 転送の完了を待って切り替える
+    [[nodiscard]] Result<void> set_base_color_texture(CueScriptAssetRequest a_request) const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.set_base_color_texture(a_request);
+    }
+    /// @brief 自身の Texture 指定を外して元の Material へ戻す
+    [[nodiscard]] Result<void> clear_base_color_texture() const
+    {
+        if (!m_callback)
+            return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
+        return m_callback->object.clear_base_color_texture();
+    }
+    /// @brief Scene の非同期準備と公開を要求し、完了をこの Script の Update で受け取る
+    [[nodiscard]] ScriptSceneRequest load_scene_async(const ScriptSceneRef &a_ref, scriptSceneReady a_ready,
+                                                       scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.load_scene(game_object(), a_ref, std::move(a_ready), std::move(a_failed));
+    }
+    /// @brief Prefab を独立した実体として生成し、完了をこの Script の Update で受け取る
+    [[nodiscard]] ScriptSceneRequest spawn_prefab_async(const ScriptPrefabRef &a_ref, scriptSceneReady a_ready,
+                                                        scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.spawn_prefab(game_object(), a_ref, std::move(a_ready), std::move(a_failed));
+    }
+    /// @brief Asset の CPU 読み込みを要求する。要求参照は完了通知後に Engine が回収する
+    [[nodiscard]] ScriptAssetRequest request_asset_async(const ScriptAssetRef &a_ref, ScriptAssetKind a_kind,
+                                                        scriptAssetReady a_ready = {}, scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.request_asset(game_object(), a_ref.id, a_kind, std::move(a_ready), std::move(a_failed),
+                                             false);
+    }
+    /// @brief 通常の要求より低い優先度で Asset を先読みし、結果を同じ更新経路で受け取る
+    [[nodiscard]] ScriptAssetRequest prefetch_asset_async(const ScriptAssetRef &a_ref, ScriptAssetKind a_kind,
+                                                         scriptAssetReady a_ready = {}, scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.request_asset(game_object(), a_ref.id, a_kind, std::move(a_ready), std::move(a_failed),
+                                             true);
+    }
+    /// @brief 型付き Asset を要求し、この Behaviour の Update で読込結果を借用する
+    template <ScriptAssetKind Kind>
+        requires(is_loadable_script_asset_kind(Kind))
+    [[nodiscard]] ScriptAssetRequest load_asset_async(const AssetRef<Kind> &a_ref,
+        std::type_identity_t<std::function<void(const LoadedAsset<Kind> &)>> a_ready = {},
+        scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.request_asset(game_object(), a_ref.id, Kind, adapt_asset_ready<Kind>(std::move(a_ready)),
+                                             std::move(a_failed), false);
+    }
+    /// @brief 型から読み込み種別を決め、Handle が生存している間は CPU の先読み結果を保持する
+    template <ScriptAssetKind Kind>
+        requires(is_loadable_script_asset_kind(Kind))
+    [[nodiscard]] ScriptAssetPrefetch prefetch_asset_async(const AssetRef<Kind> &a_ref,
+        std::type_identity_t<std::function<void(const LoadedAsset<Kind> &)>> a_ready = {},
+        scriptAsyncError a_failed = {})
+    {
+        return m_asyncRequests.prefetch_asset(game_object(), a_ref.id, Kind, adapt_asset_ready<Kind>(std::move(a_ready)),
+                                              std::move(a_failed));
+    }
+    /// @brief 開始前に読込済みのテーブルを現在の World で検証する。ID 欠損や型違いは Error を送出する
+    template <ScriptAssetKind Kind>
+        requires(is_script_table_kind(Kind))
+    [[nodiscard]] auto open_table(const AssetRef<Kind> &a_ref) const
+    {
+        using rowType = typename detail::ScriptTableTraits<Kind>::rowType;
+        const auto object = game_object();
+        (void)script::require(detail::ScriptTableAccess::read(object, a_ref.id, Kind, {}));
+        return ScriptTable<rowType>(a_ref.id, object.handle().world);
     }
     /// @brief 同じ Scene Instance の Object 名で起動済みの T を解決する
     /// Owner Thread の現在の Callback 中だけ利用する。同じ型の割当が複数ある場合は ID を指定する
@@ -119,9 +439,21 @@ class Behaviour
 
   private:
     friend class GameObject::CallbackScope;
+    friend class GameObjectRef;
     friend class ScriptModule;
     friend class ScriptTransform;
     template <typename... Args> friend class ScriptEvent;
+
+    /// @brief 既存の要求経路から型付き Callback へ、同じ借用期間の参照を渡す
+    template <ScriptAssetKind Kind>
+    [[nodiscard]] static scriptAssetReady adapt_asset_ready(std::function<void(const LoadedAsset<Kind> &)> a_ready)
+    {
+        if (!a_ready)
+        {
+            return {};
+        }
+        return [ready = std::move(a_ready)](const ScriptLoadedAsset &a_asset) { ready(LoadedAsset<Kind>(a_asset)); };
+    }
 
     /// @brief 発行側の時間を継承し、購読側の Entity で同期通知する
     template <typename Callback> [[nodiscard]] Result<void> invoke_event(Callback &&a_callback)
@@ -135,20 +467,30 @@ class Behaviour
         const GameObject object(caller->object.m_api, m_entity, m_scriptAccess);
         GameObject::CallScope depth(*m_scriptAccess->callDepth);
         GameObject::CallbackScope callback(*this, object, caller->update);
-        return callback.finish(a_callback());
+        try
+        {
+            return callback.finish(a_callback());
+        }
+        catch (const Error &error)
+        {
+            return Result<void>::failure(error);
+        }
     }
 
-    // 購読者が Callback を所有する。停止・失敗時には Module Adapter が破棄する
+    // 購読者が Callback を所有する。停止・失敗時は全て、無効化では on_enable の購読を破棄する
     struct EventSubscription
     {
         bool isConnected = true;
+        bool isActivationScoped = false;
     };
 
     std::vector<std::shared_ptr<EventSubscription>> m_eventSubscriptions;
+    detail::AsyncRequests m_asyncRequests;
     GameObject::ScriptAccess *m_scriptAccess = nullptr;
     GameObject::CallbackScope *m_callback = nullptr;
     CueScriptEntity m_entity{};
     bool m_acceptsSubscriptions = false;
+    bool m_isRegisteringForActivation = false;
     bool m_isActive = false;
 };
 } // namespace cue

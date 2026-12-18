@@ -5,7 +5,7 @@ target_include_directories(Cue.Platform PUBLIC
     Public
 )
 
-target_link_libraries(Cue.Platform PUBLIC Cue.Foundation)
+target_link_libraries(Cue.Platform PUBLIC Cue.Foundation Cue.Memory)
 
 if(MSVC)
     target_compile_options(Cue.Platform PRIVATE

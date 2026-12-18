@@ -1,7 +1,9 @@
 #include <Editor/EditorApplication.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <thread>
+#include <vector>
 
 #include "EditorTestSupport.h"
 
@@ -60,6 +62,25 @@ int main()
                             editor_object(*app, objectId).scripts.empty());
     CUE_EDITOR_SCRIPT_CHECK(app->undo().has_value() && editor_object(*app, objectId).scripts.size() == 1);
     CUE_EDITOR_SCRIPT_CHECK(!app->set_scripts("missing", {script}).has_value());
+
+    // 同じ型の割当を入れ替えても、保存値と ID の組は保持する
+    auto second = script;
+    second.instanceId = "eaa62feb-cf9c-41eb-9f2b-4f41c397cd25";
+    second.properties.front().number = 120;
+    second.isEnabled = false;
+    const std::vector<ScriptDescriptor> originalOrder{script, second};
+    const std::vector<ScriptDescriptor> reversedOrder{second, script};
+    CUE_EDITOR_SCRIPT_CHECK(app->set_scripts(objectId, originalOrder).has_value());
+    CUE_EDITOR_SCRIPT_CHECK(app->set_scripts(objectId, reversedOrder).has_value());
+    CUE_EDITOR_SCRIPT_CHECK(editor_object(*app, objectId).scripts == reversedOrder);
+    CUE_EDITOR_SCRIPT_CHECK(app->undo().has_value() && editor_object(*app, objectId).scripts == originalOrder);
+    CUE_EDITOR_SCRIPT_CHECK(app->redo().has_value() && editor_object(*app, objectId).scripts == reversedOrder);
+    auto reloaded = Scene::parse(editor_value(app->document().scene().serialize()));
+    CUE_EDITOR_SCRIPT_CHECK(reloaded.has_value());
+    const auto &objects = reloaded.try_value()->descriptor().objects;
+    const auto reloadedObject = std::ranges::find(objects, objectId, &SceneObjectDescriptor::objectId);
+    CUE_EDITOR_SCRIPT_CHECK(reloadedObject != objects.end() && reloadedObject->scripts == reversedOrder);
+
     script.instanceId = "invalid";
     CUE_EDITOR_SCRIPT_CHECK(!app->set_scripts(objectId, {script}).has_value());
     CUE_EDITOR_SCRIPT_CHECK(app->begin_transform_edit(objectId).has_value());

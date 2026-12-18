@@ -185,6 +185,48 @@ int main()
     auto run = activate(*ui, app->document(), display, *panel, "Run");
     CHECK(is_action(run, cue::EditorActionKind::RunGame));
 
+    // UTF-8 名と GPU 予算、照明方式、ヴィネットを確定操作で一括して Host へ渡す
+    cue::GameAppSettings savedSettings;
+    display.build.appSettings = &savedSettings;
+    display.build.defaultWindowTitle = "Dungeon";
+    display.build.defaultExecutableName = "Dungeon";
+    display.build.canEditAppSettings = true;
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "Window title").has_value());
+    io.AddInputCharactersUTF8("おきどころダンジョン");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "Executable name").has_value());
+    io.AddInputCharactersUTF8("4344_おきどころダンジョン");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "GPU texture budget (MiB)").has_value());
+    io.AddInputCharactersUTF8("384");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "Lighting###AppLighting").has_value());
+    // Popup は初回 Frame で寸法を計測してから配置するため、最終座標を待つ
+    CHECK(frame(*ui, app->document(), display).has_value());
+    auto *lighting = popupStack.empty() ? nullptr : popupStack.back().Window;
+    CHECK(lighting && lighting->Active);
+    // Combo の Popup は独立した Window なので、三番目の表示行へ実クリックを送る
+    io.AddMousePosEvent(lighting->DC.CursorStartPos.x + ImGui::CalcTextSize("Deferred").x * 0.5f,
+                        lighting->DC.CursorStartPos.y + 2.0f * ImGui::GetTextLineHeightWithSpacing() +
+                            ImGui::GetTextLineHeight() * 0.5f);
+    CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(0, true);
+    CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMouseButtonEvent(0, false);
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(activate(*ui, app->document(), display, *panel, "Vignette###AppVignette").has_value());
+    auto pendingBuild = activate(*ui, app->document(), display, *panel, "Build");
+    CHECK(pendingBuild.has_value() && pendingBuild.try_value()->empty());
+    auto savedApp = activate(*ui, app->document(), display, *panel, "Save App Settings");
+    CHECK(is_action(savedApp, cue::EditorActionKind::SaveGameAppSettings));
+    const auto &settings = savedApp.try_value()->front().appSettings;
+    CHECK(settings ==
+          cue::GameAppSettings{"おきどころダンジョン", "4344_おきどころダンジョン", 384,
+                               cue::SceneLightingMode::Deferred, false, false, true});
+    CHECK(savedSettings == cue::GameAppSettings{});
+    display.build.appSettings = nullptr;
+
     // ログ内の書式記号は Text として描画し、所有 Buffer は展開しても変更しない
     const std::string log = "日本語 Build output\n%n %s %%\n";
     display.build.logText = log;

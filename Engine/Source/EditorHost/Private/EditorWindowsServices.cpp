@@ -1,7 +1,6 @@
 #include "EditorWindowsServices.h"
 
 #include <algorithm>
-#include <array>
 #include <memory>
 #include <new>
 #include <utility>
@@ -15,7 +14,6 @@
 #include <wrl/client.h>
 
 #include <EditorUi/EditorLanguage.h>
-#include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/FileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
@@ -67,7 +65,7 @@ struct ShellPathDeleter final
 
 /// @brief Dialog の開始 Folder を既存 Scene の親、または Content Root に合わせる
 [[nodiscard]] Result<void> set_initial_location(IFileDialog &a_dialog, bool a_isSave, const Path *a_initialFile,
-                                                const Path *a_contentRoot)
+                                                const Path *a_contentRoot, bool a_isPrefab)
 {
     // Scene の場所が決まっていれば、その Folder と File 名を次回選択の開始位置にする
     const bool hasInitialFile = a_initialFile && !a_initialFile->is_empty();
@@ -97,7 +95,8 @@ struct ShellPathDeleter final
     // 新規保存だけ仮の名前を付け、既存 Scene ならその名前を維持する
     if (hasInitialFile || a_isSave)
     {
-        auto filename = utf8_to_utf16(hasInitialFile ? a_initialFile->filename() : "Untitled.cuescene");
+        auto filename = utf8_to_utf16(hasInitialFile ? a_initialFile->filename()
+                                                     : a_isPrefab ? "Untitled.cueprefab" : "Untitled.cuescene");
         if (!filename.has_value())
         {
             return Result<void>::failure(*filename.try_error());
@@ -112,41 +111,8 @@ struct ShellPathDeleter final
 }
 } // namespace
 
-Result<std::string> create_editor_object_id()
-{
-    // CoCreateGuid は COM Interface を使わず、呼出側の Apartment 初期化を必要としない
-    GUID identifier{};
-    const auto result = CoCreateGuid(&identifier);
-    if (FAILED(result))
-    {
-        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "CoCreateGuid", result});
-    }
-    std::array<wchar_t, 39> formatted{};
-    if (StringFromGUID2(identifier, formatted.data(), static_cast<int>(formatted.size())) != 39)
-    {
-        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "StringFromGUID2"});
-    }
-    // 外側の波括弧を除き、Scene 契約に合わせて英字を小文字へ正規化する
-    std::string text;
-    text.reserve(36);
-    for (std::size_t index = 1; index <= 36; ++index)
-    {
-        auto character = formatted[index];
-        if (character >= L'A' && character <= L'F')
-        {
-            character += L'a' - L'A';
-        }
-        text.push_back(static_cast<char>(character));
-    }
-    if (!is_valid_uuid_text(text))
-    {
-        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "Editor.ObjectId.uuid"});
-    }
-    return Result<std::string>::success(std::move(text));
-}
-
 Result<std::optional<Path>> choose_scene_file(Window &a_window, bool a_isSave, const Path *a_initialFile,
-                                              const Path *a_contentRoot, EditorLanguage a_language)
+                                              const Path *a_contentRoot, EditorLanguage a_language, bool a_isPrefab)
 {
     auto handle = borrow_windows_window_handle(a_window);
     if (!handle.has_value())
@@ -183,23 +149,28 @@ Result<std::optional<Path>> choose_scene_file(Window &a_window, bool a_isSave, c
             {ErrorCategory::PlatformFailure, "Editor.SceneDialog.options", result});
     }
     // 共通 Dialog の操作文言は Windows が表示し、CueEngine 側で指定する文言だけを翻訳する
-    const auto *title = a_isSave ? editor_text(a_language, L"Save Scene", L"シーンを保存")
-                                 : editor_text(a_language, L"Open Scene", L"シーンを開く");
+    const auto *title = a_isPrefab ? editor_text(a_language, L"Save as Prefab", L"Prefab として保存")
+                        : a_isSave ? editor_text(a_language, L"Save Scene", L"シーンを保存")
+                                   : editor_text(a_language, L"Open Scene", L"シーンを開く");
+    const auto *label = a_isPrefab ? editor_text(a_language, L"CueEngine Prefab (*.cueprefab)",
+                                                L"CueEngine Prefab (*.cueprefab)")
+                                  : editor_text(a_language, L"CueEngine Scene (*.cuescene)",
+                                                L"CueEngine シーン (*.cuescene)");
     const COMDLG_FILTERSPEC filter[] = {
-        {editor_text(a_language, L"CueEngine Scene (*.cuescene)", L"CueEngine シーン (*.cuescene)"), L"*.cuescene"}};
+        {label, a_isPrefab ? L"*.cueprefab" : L"*.cuescene"}};
     result = dialog->SetTitle(title);
     if (SUCCEEDED(result))
         result = dialog->SetFileTypes(1, filter);
     if (SUCCEEDED(result))
     {
-        result = dialog->SetDefaultExtension(L"cuescene");
+        result = dialog->SetDefaultExtension(a_isPrefab ? L"cueprefab" : L"cuescene");
     }
     if (FAILED(result))
     {
         return Result<std::optional<Path>>::failure(
             {ErrorCategory::PlatformFailure, "Editor.SceneDialog.file_type", result});
     }
-    auto location = set_initial_location(*dialog.Get(), a_isSave, a_initialFile, a_contentRoot);
+    auto location = set_initial_location(*dialog.Get(), a_isSave, a_initialFile, a_contentRoot, a_isPrefab);
     if (!location.has_value())
     {
         return Result<std::optional<Path>>::failure(*location.try_error());
@@ -269,7 +240,7 @@ Result<std::optional<Path>> choose_project_folder(Window &a_window, const Path *
     if (FAILED(result))
         return Result<std::optional<Path>>::failure(
             {ErrorCategory::PlatformFailure, "Editor.ProjectDialog.options", result});
-    auto location = set_initial_location(*dialog.Get(), false, nullptr, a_initialFolder);
+    auto location = set_initial_location(*dialog.Get(), false, nullptr, a_initialFolder, false);
     if (!location.has_value())
         return Result<std::optional<Path>>::failure(*location.try_error());
     result = dialog->Show(static_cast<HWND>(handle.take_value()));

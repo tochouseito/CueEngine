@@ -31,6 +31,8 @@ DXGI_FORMAT native_format(GpuTextureFormat a_format) noexcept
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case GpuTextureFormat::R32Float:
         return DXGI_FORMAT_R32_FLOAT;
+    case GpuTextureFormat::Rg32Uint:
+        return DXGI_FORMAT_R32G32_UINT;
     case GpuTextureFormat::D32Float:
         return DXGI_FORMAT_D32_FLOAT;
     default:
@@ -86,7 +88,7 @@ Result<D3D12_RESOURCE_DESC> DX12GpuResource::texture2d_desc(GpuTexture2DDesc a_d
         a_desc.mipLevels > std::bit_width(maxDimension) ||
         (a_desc.isDepthStencil != (a_desc.format == GpuTextureFormat::D32Float)) ||
         (a_desc.isDepthStencil &&
-         (a_desc.isRenderTarget || a_desc.isShaderReadable || a_desc.mipLevels != 1 ||
+         (a_desc.isRenderTarget || a_desc.mipLevels != 1 ||
           !std::isfinite(a_desc.clearDepth) || a_desc.clearDepth < 0 || a_desc.clearDepth > 1)) ||
         format == DXGI_FORMAT_UNKNOWN)
     {
@@ -98,7 +100,8 @@ Result<D3D12_RESOURCE_DESC> DX12GpuResource::texture2d_desc(GpuTexture2DDesc a_d
     desc.Height = a_desc.height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = a_desc.mipLevels;
-    desc.Format = format;
+    // DSV の D32 と SRV の R32 を同じ Depth Resource から作れるようにする
+    desc.Format = a_desc.isDepthStencil && a_desc.isShaderReadable ? DXGI_FORMAT_R32_TYPELESS : format;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = a_desc.isDepthStencil   ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
@@ -171,7 +174,7 @@ Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture2d(ID3D1
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     auto resource = std::make_unique<DX12GpuResource>(CreateToken{});
     D3D12_CLEAR_VALUE clearValue{};
-    clearValue.Format = descResult.try_value()->Format;
+    clearValue.Format = a_desc.isDepthStencil ? DXGI_FORMAT_D32_FLOAT : descResult.try_value()->Format;
     // RenderTarget の最適化 Clear 値を生成時の定義へ揃える
     for (std::size_t index = 0; index < a_desc.clearColor.size(); ++index)
     {

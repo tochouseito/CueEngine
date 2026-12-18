@@ -95,24 +95,48 @@ try
         [IO.File]::Copy((Join-Path $engineRoot "ThirdParty/$name"), (Join-Path $payload "ThirdParty/$name"), $false)
     }
 
-    # 既存 SDK で使える ImGui の File だけを vcpkg の所有リストから選ぶ
+    # SDK で再ビルドする Editor と Runtime の依存 File を vcpkg の所有リストから選ぶ
     # Assimp は配布 Editor に静的リンクし、Game SDK に Library や Header を持ち込まない
     $dependencies = Join-Path $engineRoot 'ThirdParty/vcpkg_installed'
-    $imguiLists = @(Get-ChildItem -LiteralPath (Join-Path $dependencies 'vcpkg/info') -Filter 'imgui_*_x64-windows.list' -File)
-    if ($imguiLists.Count -ne 1) { throw 'Installed ImGui file list is missing or ambiguous' }
-    $imguiFiles = @([IO.File]::ReadAllLines((Assert-CuePlainPath $imguiLists[0].FullName)) |
-        Where-Object { $_ -and -not $_.EndsWith('/') })
-    if ($imguiFiles.Count -eq 0) { throw 'Installed ImGui file list is empty' }
-    foreach ($name in $imguiFiles)
+    foreach ($portName in @('imgui', 'imguizmo', 'joltphysics', 'libogg', 'libvorbis', 'meshoptimizer'))
     {
-        if ($name -cnotmatch '^x64-windows/(include|lib|debug/lib|share/imgui)/(?!\.\.?$)[a-zA-Z0-9_.-]+$')
+        $fileLists = @(Get-ChildItem -LiteralPath (Join-Path $dependencies 'vcpkg/info') `
+            -Filter "${portName}_*_x64-windows.list" -File)
+        if ($fileLists.Count -ne 1) { throw "Installed $portName file list is missing or ambiguous" }
+        $files = @([IO.File]::ReadAllLines((Assert-CuePlainPath $fileLists[0].FullName)) |
+            Where-Object { $_ -and -not $_.EndsWith('/') })
+        if ($files.Count -eq 0) { throw "Installed $portName file list is empty" }
+        $allowedPath = '^x64-windows/(include|lib|debug/lib|share/' + [regex]::Escape($portName) +
+            ')/(?!\.\.?$)[a-zA-Z0-9_.-]+$'
+        if ($portName -ceq 'joltphysics')
         {
-            throw "Unexpected file in the ImGui SDK list: $name"
+            # 階層付き Header と CMake Target、両構成の静的 Library を同じ配置で配布する
+            $allowedPath = '^x64-windows/(include/Jolt/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.(h|inl|cmake|natvis|gliffy)|' +
+                '(debug/)?lib/Jolt\.lib|share/Jolt/JoltConfig(-[a-z]+)?\.cmake|' +
+                'share/joltphysics/(copyright|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
         }
-        $dependencySource = Assert-CuePlainPath (Join-Path $dependencies $name)
-        $dependencyTarget = Assert-CuePlainPath (Join-Path $payload "ThirdParty/vcpkg_installed/$name")
-        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dependencyTarget)) | Out-Null
-        [IO.File]::Copy($dependencySource, $dependencyTarget, $false)
+        if ($portName -cin @('libogg', 'libvorbis'))
+        {
+            $audioName = if ($portName -ceq 'libogg') { 'ogg' } else { 'vorbis(file|enc)?' }
+            $headerDirectory = if ($portName -ceq 'libogg') { 'ogg' } else { 'vorbis' }
+            $config = if ($portName -ceq 'libogg') { 'ogg/Ogg' } else { 'Vorbis/Vorbis' }
+            $allowedPath = '^x64-windows/(include/' + $headerDirectory + '/[a-zA-Z0-9_]+\.h|' +
+                '(debug/)?(lib/' + $audioName + '\.lib|bin/' + $audioName + '\.dll)|' +
+                'share/' + $config + '(Config(Version)?|Targets(-[a-z]+)?)\.cmake|' +
+                'share/' + $portName + '/(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json))$'
+            $files = @($files | Where-Object { $_ -cnotmatch '\.(pdb|pc)$' })
+        }
+        foreach ($name in $files)
+        {
+            if ($name -cnotmatch $allowedPath)
+            {
+                throw "Unexpected file in the $portName SDK list: $name"
+            }
+            $dependencySource = Assert-CuePlainPath (Join-Path $dependencies $name)
+            $dependencyTarget = Assert-CuePlainPath (Join-Path $payload "ThirdParty/vcpkg_installed/$name")
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dependencyTarget)) | Out-Null
+            [IO.File]::Copy($dependencySource, $dependencyTarget, $false)
+        }
     }
     $packageDirectory = Join-Path $payload 'ThirdParty/Packages'
     [IO.Directory]::CreateDirectory($packageDirectory) | Out-Null
@@ -125,6 +149,10 @@ try
         if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw 'Verified dependency archive is missing' }
         [IO.File]::Copy($archive, (Join-Path $packageDirectory ([IO.Path]::GetFileName($archive))), $false)
     }
+    # SDK の Source Build では版を固定した Ozz をオフラインで展開する
+    $ozzArchive = Read-CueCache 'CUE_OZZ_ARCHIVE'
+    if (-not (Test-Path -LiteralPath $ozzArchive -PathType Leaf)) { throw 'Verified ozz-animation archive is missing' }
+    [IO.File]::Copy($ozzArchive, (Join-Path $packageDirectory 'OzzAnimation-0.16.0.tar.gz'), $false)
 
     $editorDirectory = Join-Path $payload 'Bin/Editor'
     $toolDirectory = Join-Path $payload 'Bin/Tools'
@@ -132,7 +160,7 @@ try
     [IO.Directory]::CreateDirectory($toolDirectory) | Out-Null
     $binaries = Join-Path $buildRoot 'bin/Development'
     foreach ($name in @('CueEditorHost.exe', 'CuePlayHost.exe', 'VisualStudioBridge.exe', 'VisualStudioBridge.exe.config',
-        'dxcompiler.dll', 'dxil.dll', 'WinPixEventRuntime.dll'))
+        'dxcompiler.dll', 'dxil.dll', 'WinPixEventRuntime.dll', 'ogg.dll', 'vorbis.dll', 'vorbisfile.dll'))
     {
         [IO.File]::Copy((Join-Path $binaries $name), (Join-Path $editorDirectory $name), $false)
     }

@@ -9,6 +9,7 @@
 namespace cue
 {
 class Behaviour;
+class GameObjectRef;
 
 /// @brief Behaviour の Entity にある Local Transform を同期操作する窓口
 /// World の Owner Thread の Script Callback 中に利用する。ECS の Component を借用しない
@@ -117,14 +118,24 @@ class ScriptTransform final
         explicit Rotation(const ScriptTransform &a_transform) noexcept;
     };
 
-    /// @brief 所属 Entity の位置・回転・Scale を所有値として取得する
-    [[nodiscard]] Result<math::floatTransform> get() const;
-    /// @brief 全項目を検証して一度に置き換える。失敗時は旧値を保持する
-    [[nodiscard]] Result<void> set(const math::floatTransform &a_value) const;
-    /// @brief 指定軸の相対移動を一度に反映する。省略軸は移動しない
-    [[nodiscard]] Result<void> translate(float a_x, float a_y = 0.0f, float a_z = 0.0f) const;
-    /// @brief 移動ベクトルを検証し、全軸を一度に反映する
-    [[nodiscard]] Result<void> translate(math::float3 a_offset) const;
+    /// @brief 所属 Entity の Local Transform を所有値として取得し、失敗時は cue::Error を送出する
+    [[nodiscard]] math::floatTransform get() const;
+    /// @brief 代入先が要求する Local Transform を所有値として取得し、失敗時は cue::Error を送出する
+    [[nodiscard]] operator math::floatTransform() const;
+    /// @brief Transform の取得失敗を呼出側で扱えるよう Result を返す
+    [[nodiscard]] Result<math::floatTransform> try_get() const;
+    /// @brief 全項目を一度に置き換え、失敗時は旧値を保持して cue::Error を送出する
+    void set(const math::floatTransform &a_value) const;
+    /// @brief 全項目を一度に置き換え、失敗時は旧値と診断を保つ
+    [[nodiscard]] Result<void> try_set(const math::floatTransform &a_value) const;
+    /// @brief Local Position の指定軸を相対移動し、失敗時は cue::Error を送出する。省略軸は移動しない
+    void translate(float a_x, float a_y = 0.0f, float a_z = 0.0f) const;
+    /// @brief Local Position の全軸を同時に移動し、失敗時は cue::Error を送出する
+    void translate(math::float3 a_offset) const;
+    /// @brief 相対移動を試み、失敗時は旧値と診断を保つ。省略軸は移動しない
+    [[nodiscard]] Result<void> try_translate(float a_x, float a_y = 0.0f, float a_z = 0.0f) const;
+    /// @brief 移動ベクトルを検証し、全軸を一度に反映する。失敗時は旧値を保つ
+    [[nodiscard]] Result<void> try_translate(math::float3 a_offset) const;
 
     Vector position;
     Vector scale;
@@ -132,14 +143,18 @@ class ScriptTransform final
 
   private:
     friend class Behaviour;
+    friend class GameObjectRef;
     /// @brief Behaviour ごとに窓口を生成する。Entity は Callback が決める
     explicit ScriptTransform(Behaviour &a_owner) noexcept;
+    /// @brief 別の Entity の Transform を操作する。対象の世代は操作ごとに確認する
+    explicit ScriptTransform(const GameObjectRef &a_object) noexcept;
     /// @brief 借用中の GameObject を使い、一度の呼出で変更を適用する
     [[nodiscard]] Result<void> change(const CueScriptTransformChange &a_change) const;
     /// @brief 演算子の失敗を現在の Callback の終了結果へ伝える
     void remember(Result<void> a_result) const;
 
-    Behaviour &m_owner;
+    Behaviour *m_owner = nullptr;
+    const GameObjectRef *m_object = nullptr;
 };
 
 namespace math

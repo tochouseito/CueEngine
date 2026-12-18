@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <Foundation/Path.h>
+#include <ScriptData/ScriptData.h>
 
 namespace cue
 {
@@ -17,7 +18,32 @@ enum class EditorAssetKind
     Texture,
     Material,
     ModelSource,
+    FbxModelSource,
     Model,
+    Prefab,
+    TableSource,
+    DataTable,
+    AudioSource,
+    AudioClip,
+    Effect,
+    PanoramaSource,
+};
+
+enum class EditorAssetOperation
+{
+    CreateFolder,
+    Rename,
+    Move,
+    Copy,
+    Trash,
+    Restore,
+};
+
+/// @brief 削除前の Content 相対名と復元時に再検証する Operation ID
+struct EditorAssetTrashEntry final
+{
+    std::string id;
+    std::string original;
 };
 
 /// @brief Asset の表示に必要な所有値。Script の Path は代表の cpp を指す
@@ -44,6 +70,16 @@ struct EditorMaterialChoice final
 {
     std::string assetId;
     std::string name;
+};
+
+/// @brief Script の Scene / Prefab / Asset 参照の一覧に表示する永続 ID と名前
+struct EditorScriptReferenceChoice final
+{
+    ScriptPropertyKind kind;
+    std::string id;
+    std::string name;
+    ScriptAssetKind assetKind = ScriptAssetKind::Any;
+    Path path;
 };
 
 /// @brief Host が検証した削除対象と影響範囲を Frame 中だけ借用する

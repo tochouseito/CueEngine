@@ -1,12 +1,14 @@
 #include <DX12/DX12RenderDevice.h>
 
 #include <cstdint>
+#include <new>
 #include <string_view>
 #include <utility>
 
 #include <d3d12sdklayers.h>
 #include <d3dcommon.h>
 
+#include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Diagnostics.h>
 
 namespace cue::dx12
@@ -46,6 +48,35 @@ HRESULT create_device(IDXGIAdapter1* a_adapter, Microsoft::WRL::ComPtr<ID3D12Dev
 Error gpu_error(const char* a_operation, HRESULT a_result)
 {
     return {ErrorCategory::PlatformFailure, a_operation, static_cast<std::int64_t>(a_result)};
+}
+
+/// @brief RHI へ D3D12 の列挙値を出さず、バージョンの各部分を返す
+GraphicsVersion feature_version(D3D_FEATURE_LEVEL a_level) noexcept
+{
+    const auto encoded = static_cast<std::uint32_t>(a_level);
+    return {encoded >> 12, (encoded >> 8) & 0xfu};
+}
+
+/// @brief 新しい Shader Model を知らない Runtime でも、照会が通る上限まで下げて取得する
+std::optional<GraphicsVersion> query_shader_model(ID3D12Device &a_device) noexcept
+{
+    for (auto model = static_cast<unsigned>(D3D_HIGHEST_SHADER_MODEL); model >= D3D_SHADER_MODEL_5_1;
+         model = model == D3D_SHADER_MODEL_6_0 ? D3D_SHADER_MODEL_5_1 : model - 1)
+    {
+        D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{static_cast<D3D_SHADER_MODEL>(model)};
+        const auto result =
+            a_device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel));
+        if (SUCCEEDED(result))
+        {
+            const auto encoded = static_cast<std::uint32_t>(shaderModel.HighestShaderModel);
+            return GraphicsVersion{encoded >> 4, encoded & 0xfu};
+        }
+        if (result != E_INVALIDARG)
+        {
+            break;
+        }
+    }
+    return std::nullopt;
 }
 } // namespace
 
@@ -250,6 +281,104 @@ bool DX12RenderDevice::is_warp() const noexcept
 bool DX12RenderDevice::is_software_adapter() const noexcept
 {
     return m_isWarp;
+}
+
+Result<RenderDeviceInfo> DX12RenderDevice::query_info() const
+{
+    using infoResult = Result<RenderDeviceInfo>;
+    try
+    {
+        DXGI_ADAPTER_DESC1 desc{};
+        const auto identity = m_adapter->GetDesc1(&desc);
+        if (FAILED(identity))
+        {
+            return infoResult::failure(gpu_error("IDXGIAdapter.GetDesc1", identity));
+        }
+        auto name = utf16_to_utf8(desc.Description);
+        if (!name.has_value())
+        {
+            return infoResult::failure(*name.try_error());
+        }
+
+        RenderDeviceInfo info;
+        info.adapterName = name.take_value();
+        info.featureLevel = feature_version(m_featureLevel);
+        info.nodeCount = m_device->GetNodeCount();
+        info.dedicatedVideoMemoryBytes = desc.DedicatedVideoMemory;
+        info.sharedSystemMemoryBytes = desc.SharedSystemMemory;
+
+        // Driver Package が同じバージョンを使うため、IDXGIDevice を指定して照会する
+        LARGE_INTEGER driver{};
+        if (SUCCEEDED(m_adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver)) && driver.QuadPart != 0)
+        {
+            const auto encoded = static_cast<std::uint64_t>(driver.QuadPart);
+            info.driverVersion = GraphicsDriverVersion{static_cast<std::uint16_t>(encoded >> 48),
+                                                        static_cast<std::uint16_t>(encoded >> 32),
+                                                        static_cast<std::uint16_t>(encoded >> 16),
+                                                        static_cast<std::uint16_t>(encoded)};
+        }
+        info.shaderModel = query_shader_model(*m_device.Get());
+
+        // 新しい照会への非対応と、対応した照会で機能なしと判明した場合を区別する
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))
+        {
+            info.resourceBindingTier = static_cast<std::uint32_t>(options.ResourceBindingTier);
+        }
+        D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))))
+        {
+            info.isUnifiedMemory = architecture.UMA != FALSE;
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))))
+        {
+            info.hasRayTracing = options5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
+        {
+            info.hasMeshShaders = options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        }
+        return infoResult::success(std::move(info));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return infoResult::failure({ErrorCategory::PlatformFailure, "DX12RenderDevice.query_info.allocation"});
+    }
+}
+
+Result<VideoMemoryBudget> DX12RenderDevice::query_memory_budget(VideoMemorySegment a_segment,
+                                                                std::uint32_t a_nodeIndex) const
+{
+    using budgetResult = Result<VideoMemoryBudget>;
+    if (a_nodeIndex >= m_device->GetNodeCount() ||
+        (a_segment != VideoMemorySegment::Local && a_segment != VideoMemorySegment::NonLocal))
+    {
+        return budgetResult::failure({ErrorCategory::InvalidArgument, "DX12RenderDevice.query_memory_budget"});
+    }
+    const auto removed = m_device->GetDeviceRemovedReason();
+    if (FAILED(removed))
+    {
+        return budgetResult::failure(gpu_error("ID3D12Device.GetDeviceRemovedReason", removed));
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
+    const auto queried = m_adapter.As(&adapter);
+    if (FAILED(queried))
+    {
+        return budgetResult::failure(gpu_error("IDXGIAdapter.QueryInterface.Adapter3", queried));
+    }
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+    const auto segment = a_segment == VideoMemorySegment::Local ? DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+                                                                : DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL;
+    const auto result = adapter->QueryVideoMemoryInfo(a_nodeIndex, segment, &memory);
+    if (FAILED(result))
+    {
+        return budgetResult::failure(gpu_error("IDXGIAdapter3.QueryVideoMemoryInfo", result));
+    }
+    return budgetResult::success({memory.Budget, memory.CurrentUsage, memory.AvailableForReservation,
+                                  memory.CurrentReservation});
 }
 
 /// @brief Device 生成時に採用した Feature Level を返す

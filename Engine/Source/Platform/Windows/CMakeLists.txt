@@ -2,8 +2,11 @@
 add_library(Cue.Platform.Windows STATIC
     Private/Diagnostics.cpp
     Private/WindowsPlatform.cpp
+    Private/WindowsGameInput.cpp
     Private/WindowsThreadServices.cpp
+    Private/WindowsEnvironment.cpp
     Private/WindowsFileSystem.cpp
+    Private/WindowsAsyncFile.cpp
     Private/WindowsDebugLogSink.cpp
 )
 
@@ -35,5 +38,5 @@ target_compile_definitions(Cue.Platform.Windows PRIVATE
     $<$<CONFIG:Release>:CUE_SHIPPING=1>
 )
 
-# Window と Message API を使う実装だけが user32 に依存する
-target_link_libraries(Cue.Platform.Windows PRIVATE user32 shell32 ole32)
+# Window Message と Controller の Native API は Windows 実装からだけ利用する
+target_link_libraries(Cue.Platform.Windows PRIVATE user32 shell32 ole32 Xinput9_1_0)

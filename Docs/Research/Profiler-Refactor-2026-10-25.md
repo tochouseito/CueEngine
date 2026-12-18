@@ -18,6 +18,8 @@ WindowsHost が一つの Profiler を所有し、Runtime / FrameController、Gra
 
 `ProfileMetric` は初期化時に登録する共有 Handle。各 Producer の記録点では `add(duration)` だけを呼び、登録配列の Lock、動的確保、ログ、File 出力を行わない。標本数や計測点の間引きは追加しない。
 
+#158 では Registry、系列名、Metric の固定容量標本と共有制御ブロックを `MemoryAllocator` へ接続した。必要に応じて呼出元の `shared_ptr<MemoryAllocator>` を渡せる。`ProfileMetric` が Profiler の終了後も生きている場合は、共有制御ブロックの返却まで Allocator を保持する。取得した Snapshot の文字列と配列は取得側が所有する。
+
 各系列は短い独立 Mutex で保護する。既存の Module Lock は制御状態と複数項目の整合性のため維持する。全体 Snapshot は Registry の参照を複写して Lock を解放してから各系列を読む。複数系列の厳密な同時点 Snapshot は保証しない。
 
 Registry は Producer 破棄後も回収済みの最終値を保持する。Host の `shutdown()` 後も `profiler_snapshot()` を取得できる。借用 `Profiler*` は Producer の生成・再構築を終えるまで生存させる。Host の借用 API は Owner Thread 専用。

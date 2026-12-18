@@ -3,6 +3,19 @@ add_executable(CueImGuiDescriptorLookupProbe ImGuiDescriptorLookupProbe.cpp)
 set(taskPerformanceTargets CueImGuiDescriptorLookupProbe)
 
 if(WIN32)
+    add_executable(CueWorldQueryTimingProbe WorldQueryTimingProbe.cpp)
+    add_executable(CueWorldQueryVectorTimingProbe EXCLUDE_FROM_ALL WorldQueryTimingProbe.cpp)
+    target_compile_definitions(CueWorldQueryVectorTimingProbe PRIVATE CUE_ECS_BENCH_VECTOR)
+    foreach(taskEcsProbe IN ITEMS CueWorldQueryTimingProbe CueWorldQueryVectorTimingProbe)
+        target_link_libraries(${taskEcsProbe} PRIVATE Cue.SceneRuntime Cue.Jobs Cue.Memory Cue.Profiler Cue.Platform.Windows)
+        target_compile_definitions(${taskEcsProbe} PRIVATE "CUE_ECS_BENCH_CONFIG=\"$<CONFIG>\"")
+        if(TARGET Cue.TracyXClient)
+            target_link_libraries(${taskEcsProbe} PRIVATE "$<$<CONFIG:Debug,Development>:Cue.TracyXClient>")
+            target_compile_definitions(${taskEcsProbe} PRIVATE "$<$<CONFIG:Debug,Development>:CUE_ECS_BENCH_TRACY>")
+        endif()
+        list(APPEND taskPerformanceTargets ${taskEcsProbe})
+    endforeach()
+
     add_executable(CueM09FramePacingProbe M09FramePacingProbe.cpp)
     target_link_libraries(CueM09FramePacingProbe PRIVATE Cue.EditorHost imgui::imgui)
 
@@ -15,8 +28,21 @@ if(WIN32)
     add_executable(CueFrameControllerTimingProbe FrameControllerTimingProbe.cpp)
     target_link_libraries(CueFrameControllerTimingProbe PRIVATE Cue.Runtime.Frame Cue.Platform.Windows user32)
 
+    add_executable(CueRenderOptimizationProbe RenderOptimizationProbe.cpp)
+    target_link_libraries(CueRenderOptimizationProbe PRIVATE Cue.Editor Cue.WindowsHost Cue.Renderer.DX12
+        Cue.Foundation.Windows Cue.Platform.Windows Cue.Profiler Cue.Project)
+    target_compile_definitions(CueRenderOptimizationProbe PRIVATE CUE_REPOSITORY_ROOT="${PROJECT_SOURCE_DIR}")
+    cue_copy_shader_runtime(CueRenderOptimizationProbe)
+
     list(APPEND taskPerformanceTargets CueM09FramePacingProbe CueSpikeTimingProbe CueSpikeEtwExport
-        CueFrameControllerTimingProbe)
+        CueFrameControllerTimingProbe CueRenderOptimizationProbe)
+    if(TARGET Cue.TracyXClient)
+        add_executable(CueNativeScriptTimingProbe NativeScriptTimingProbe.cpp)
+        target_link_libraries(CueNativeScriptTimingProbe PRIVATE Cue.SceneRuntime Cue.ScriptRuntime.Windows
+            Cue.Platform.Windows Cue.Foundation.Windows Cue.TracyXClient)
+        target_compile_definitions(CueNativeScriptTimingProbe PRIVATE "$<$<CONFIG:Debug,Development>:CUE_SCRIPT_CPU_PROBE>")
+        list(APPEND taskPerformanceTargets CueNativeScriptTimingProbe)
+    endif()
 endif()
 
 foreach(taskTarget IN LISTS taskPerformanceTargets)

@@ -80,20 +80,27 @@ Result<DX12TextureViewDesc> DX12ViewManager::resolve_desc(ID3D12Resource &a_reso
     {
         return DescResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.texture.resource"});
     }
+    auto viewFormat = native.Format;
+    if (native.Format == DXGI_FORMAT_R32_TYPELESS &&
+        (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0)
+    {
+        // 同じ Depth Resource を DSV と Shader 読み取り用の SRV で型付けする
+        viewFormat = a_type == DX12ViewType::DepthStencil ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R32_FLOAT;
+    }
     if (a_desc.format == DXGI_FORMAT_UNKNOWN)
     {
-        a_desc.format = native.Format;
+        a_desc.format = viewFormat;
     }
     if (a_desc.mipCount == 0)
     {
         a_desc.mipCount = a_type != DX12ViewType::ShaderResource ? 1 : native.MipLevels - a_desc.firstMip;
     }
-    if (a_desc.format != native.Format || a_desc.mipCount > native.MipLevels - a_desc.firstMip ||
+    if (a_desc.format != viewFormat || a_desc.mipCount > native.MipLevels - a_desc.firstMip ||
         (a_type != DX12ViewType::ShaderResource && a_desc.mipCount != 1))
     {
         return DescResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.texture.range"});
     }
-    // Depth は DSV に限定し、Color の RTV / SRV と混用しない
+    // DSV は Depth 形式に限定する
     if (a_type == DX12ViewType::DepthStencil)
         return a_desc.format == DXGI_FORMAT_D32_FLOAT
                    ? DescResult::success(a_desc)
@@ -104,6 +111,7 @@ Result<DX12TextureViewDesc> DX12ViewManager::resolve_desc(ID3D12Resource &a_reso
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
     case DXGI_FORMAT_R32_FLOAT:
         return DescResult::success(a_desc);
     default:

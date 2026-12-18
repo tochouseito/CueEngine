@@ -125,15 +125,22 @@ class EditorMemoryFiles final : public IFileSystem
     {
         return Result<std::vector<Path>>::success({});
     }
-    /// @brief Test に不要な削除を拒否する
-    Result<bool> remove(const Path &) override
+    /// @brief 失敗した新規公開の一時 File を回収する
+    Result<bool> remove(const Path &a_path) override
     {
-        return Result<bool>::failure({ErrorCategory::InvalidState, "Test.remove"});
+        return Result<bool>::success(entries.erase(a_path.utf8()) != 0);
     }
-    /// @brief Test に不要な移動を拒否する
-    Result<void> rename(const Path &, const Path &) override
+    /// @brief 既存の公開先は上書きせず、一時 File の所有内容を移す
+    Result<void> rename(const Path &a_from, const Path &a_to) override
     {
-        return unsupported();
+        const auto source = entries.find(a_from.utf8());
+        if (source == entries.end() || entries.contains(a_to.utf8()))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Test.rename"});
+        }
+        entries.emplace(a_to.utf8(), std::move(source->second));
+        entries.erase(source);
+        return Result<void>::success();
     }
     /// @brief Test に不要な複写を拒否する
     Result<void> copy_file(const Path &, const Path &, bool) override

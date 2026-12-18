@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <Scene/Scene.h>
@@ -38,10 +39,14 @@ class SceneDocument final
     [[nodiscard]] const Scene &scene() const noexcept;
     /// @brief 保存先を借用する。新規 Document は nullptr
     [[nodiscard]] const Path *file() const noexcept;
+    /// @brief Document を Prefab の保存形式で扱うか返す
+    [[nodiscard]] bool is_prefab() const noexcept;
     /// @brief 選択中の永続 ID を返す。空は未選択
     [[nodiscard]] std::string_view selected_object_id() const noexcept;
     /// @brief 最後に File へ公開した保存内容と異なるか返す。電源断への耐久性とは分離する
     [[nodiscard]] bool is_dirty() const noexcept;
+    /// @brief 最後に読み込んだ、または保存した Scene の正規化済み内容を借用する
+    [[nodiscard]] std::string_view saved_text() const noexcept;
     /// @brief Draft 編集中を除き Undo できるか返す
     [[nodiscard]] bool can_undo() const noexcept;
     /// @brief Draft 編集中を除き Redo できるか返す
@@ -56,15 +61,29 @@ class SceneDocument final
     enum class CommandKind
     {
         AddObject,
+        AddObjects,
         DeleteObject,
+        EditObject,
         Transform,
         Scripts,
         Material,
+        AmbientLight,
+        Skybox,
+    };
+    enum class ShadowCasterKind
+    {
+        Directional,
+        Spot,
+        Point,
     };
     struct Command final
     {
         CommandKind kind = CommandKind::Transform;
         SceneObjectDescriptor object;
+        SceneObjectDescriptor objectAfter;
+        std::optional<ShadowCasterKind> reassignedShadow;
+        std::vector<std::string> previousShadowCasters;
+        std::vector<std::pair<std::size_t, SceneObjectDescriptor>> structuralObjects;
         std::size_t objectIndex = 0;
         math::floatTransform before;
         math::floatTransform after;
@@ -72,6 +91,10 @@ class SceneDocument final
         std::vector<ScriptDescriptor> scriptsAfter;
         std::optional<SceneMaterialDescriptor> materialBefore;
         std::optional<SceneMaterialDescriptor> materialAfter;
+        std::optional<SceneAmbientLightDescriptor> ambientLightBefore;
+        std::optional<SceneAmbientLightDescriptor> ambientLightAfter;
+        std::optional<SceneSkyboxDescriptor> skyboxBefore;
+        std::optional<SceneSkyboxDescriptor> skyboxAfter;
         std::uint32_t formatBefore = 1;
         std::uint32_t formatAfter = 1;
         std::string selectedBefore;

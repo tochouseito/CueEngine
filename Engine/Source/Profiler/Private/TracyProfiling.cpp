@@ -68,6 +68,11 @@ void end_zone(Zone &a_zone) noexcept
 }
 } // namespace tracy_profiling_detail
 
+bool tracy_is_connected() noexcept
+{
+    return TracyCIsConnected;
+}
+
 void mark_tracy_frame(std::uint64_t a_frame) noexcept
 {
     if (a_frame == k_unknownTimingFrame || !TracyCIsConnected)
@@ -101,5 +106,63 @@ void trace_tracy_gpu_pass(std::string_view a_pass, std::uint64_t a_frame, std::c
                         static_cast<unsigned long long>(a_frame + 1), milliseconds);
     if (length > 0)
         TracyCMessageC(message, (std::min)(static_cast<std::size_t>(length), sizeof(message) - 1), 0x5BA7F2);
+}
+
+void trace_tracy_draw_candidates(const char *a_view, std::uint64_t a_frame, const char *a_culling,
+                                std::uint32_t a_candidatesBeforeCulling,
+                                std::uint32_t a_candidatesAfterCulling) noexcept
+{
+    if (!TracyCIsConnected)
+    {
+        return;
+    }
+
+    // GPU Pass の Message と同じ 1 始まりの Frame ID で、切替前後の候補数を照合する
+    char message[160]{};
+    const auto length = std::snprintf(message, sizeof(message), "DrawCandidates %s frame %llu mode %s %u -> %u",
+                                      a_view, static_cast<unsigned long long>(a_frame + 1),
+                                      a_culling,
+                                      a_candidatesBeforeCulling, a_candidatesAfterCulling);
+    if (length > 0)
+    {
+        TracyCMessageC(message, (std::min)(static_cast<std::size_t>(length), sizeof(message) - 1), 0x71C7A6);
+    }
+}
+
+void trace_tracy_scene_triangles(const char *a_view, std::uint64_t a_frame, std::uint64_t a_triangles) noexcept
+{
+    if (!TracyCIsConnected)
+    {
+        return;
+    }
+    char message[100]{};
+    const auto length = std::snprintf(message, sizeof(message), "SceneTriangles %s frame %llu %llu",
+        a_view, static_cast<unsigned long long>(a_frame + 1), static_cast<unsigned long long>(a_triangles));
+    if (length > 0)
+    {
+        TracyCMessageC(message, (std::min)(static_cast<std::size_t>(length), sizeof(message) - 1), 0x71C7A6);
+    }
+}
+
+void trace_tracy_scene_work(std::uint64_t a_frame, const char *a_culling, const char *a_indirectBuild,
+                           std::chrono::nanoseconds a_prepareTime, std::chrono::nanoseconds a_indirectTime,
+                           std::uint64_t a_uploadBytes) noexcept
+{
+    if (!TracyCIsConnected)
+    {
+        return;
+    }
+
+    const auto prepareUs = std::chrono::duration_cast<std::chrono::microseconds>(a_prepareTime).count();
+    const auto indirectUs = std::chrono::duration_cast<std::chrono::microseconds>(a_indirectTime).count();
+    char message[220]{};
+    const auto length = std::snprintf(message, sizeof(message),
+        "SceneWork frame %llu mode %s indirect %s prepare_us %lld indirect_us %lld upload_bytes %llu",
+        static_cast<unsigned long long>(a_frame + 1), a_culling, a_indirectBuild, static_cast<long long>(prepareUs),
+        static_cast<long long>(indirectUs), static_cast<unsigned long long>(a_uploadBytes));
+    if (length > 0)
+    {
+        TracyCMessageC(message, (std::min)(static_cast<std::size_t>(length), sizeof(message) - 1), 0x71C7A6);
+    }
 }
 } // namespace cue

@@ -54,10 +54,19 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief RTV と DepthWrite 宣言済み DSV を同時に設定する
     [[nodiscard]] Result<void> set_render_targets(FrameGraphResourceHandle a_color,
                                                   FrameGraphResourceHandle a_depth) override;
+    /// @brief RTV と DepthWrite 宣言済み DSV を設定する。空の Color 配列は Depth 専用 Pipeline 用
+    [[nodiscard]] Result<void> set_render_targets(std::span<const FrameGraphResourceHandle> a_colors,
+                                                  FrameGraphResourceHandle a_depth) override;
+    /// @brief 深度を書き込まない Pass に複数の RTV を設定する
+    [[nodiscard]] Result<void> set_render_targets(std::span<const FrameGraphResourceHandle> a_colors);
 
     /// @brief Pass の ShaderRead 宣言に対応する SRV を Root Table に設定する
     [[nodiscard]] Result<void> bind_texture2d(FrameGraphResourceHandle a_source,
                                               std::uint32_t a_rootParameter) override;
+    /// @brief Graph 外の読み取り専用 Default Buffer を Graphics Root の SRV に設定する
+    /// 呼出側が Shader 読み取り可能な State と提出完了までの寿命を保証する
+    [[nodiscard]] Result<void> bind_external_graphics_srv(const DX12GpuResource &a_buffer,
+                                                         std::uint32_t a_rootParameter);
 
     /// @brief Pass の Read 宣言と Root 定義を検証し、Buffer SRV を設定する
     [[nodiscard]] Result<void> bind_buffer_srv(FrameGraphResourceHandle a_source,
@@ -71,6 +80,10 @@ class DX12FrameGraphContext final : public FrameGraphContext
 
     /// @brief Root と PSO を設定して Command の寿命保持を開始する
     [[nodiscard]] Result<void> set_graphics_pipeline(PipelineStateHandle a_pipeline) override;
+    /// @brief 直接 Indexing を使う Graphics Root より先に、指定された Resource Heap を設定する
+    /// 呼出側は Heap をバインドして描画した Frame の GPU 完了まで保持する
+    [[nodiscard]] Result<void> set_graphics_pipeline(PipelineStateHandle a_pipeline,
+                                                    ID3D12DescriptorHeap &a_resourceHeap);
     /// @brief Compute Root と PSO を設定する
     [[nodiscard]] Result<void> set_compute_pipeline(PipelineStateHandle a_pipeline) override;
     /// @brief Graph の描画範囲内へ Viewport と Scissor を設定する
@@ -86,11 +99,12 @@ class DX12FrameGraphContext final : public FrameGraphContext
     [[nodiscard]] Result<void> copy_texture2d(FrameGraphResourceHandle a_source,
                                               FrameGraphResourceHandle a_destination) override;
 
-    /// @brief CPU が同期済みの Upload Buffer から宣言済み CopyDestination の先頭へ転送する
+    /// @brief CPU が同期済みの Upload Buffer から宣言済み CopyDestination の指定範囲へ転送する
     /// 呼出側は GPU 完了まで転送元を保持する。転送元は固定の GenericRead 状態で使用する
     [[nodiscard]] Result<void> copy_upload_buffer(const DX12GpuResource &a_source,
                                                   FrameGraphResourceHandle a_destination, std::uint64_t a_byteSize,
-                                                  std::uint64_t a_sourceOffset = 0);
+                                                  std::uint64_t a_sourceOffset = 0,
+                                                  std::uint64_t a_destinationOffset = 0);
 
     /// @brief Backend 固有 Pass が必要な場合だけ Native List を借用する
     [[nodiscard]] ID3D12GraphicsCommandList &command_list() const noexcept;
@@ -112,6 +126,12 @@ class DX12FrameGraphContext final : public FrameGraphContext
     [[nodiscard]] ID3D12Resource *indirect_buffer(FrameGraphResourceHandle a_handle) const noexcept;
 
   private:
+    /// @brief Native の設定に成功した場合にだけ Graphics Binding の追跡を更新する
+    [[nodiscard]] Result<void> bind_graphics_pipeline(PipelineStateHandle a_pipeline,
+                                                     ID3D12DescriptorHeap *a_resourceHeap);
+    /// @brief 描画先をすべて検証してから Output Merger を設定する
+    [[nodiscard]] Result<void> bind_render_targets(std::span<const FrameGraphResourceHandle> a_colors,
+                                                   std::optional<FrameGraphResourceHandle> a_depth);
     /// @brief 実行中 Pass の宣言と要求された Resource 使用が一致するか判定する
     [[nodiscard]] bool allows(FrameGraphResourceHandle a_handle, FrameGraphAccess a_access,
                               FrameGraphResourceState a_state) const noexcept;
@@ -127,7 +147,7 @@ class DX12FrameGraphContext final : public FrameGraphContext
     const DX12FrameGraphFrames *m_frames = nullptr;
     DX12PipelineManager *m_pipelines = nullptr;
     PipelineStateHandle m_pipeline;
-    std::optional<GpuTextureFormat> m_pipelineFormat;
+    std::span<const GpuTextureFormat> m_pipelineFormats;
     std::optional<GpuTextureFormat> m_targetFormat;
     std::optional<GpuTextureFormat> m_depthFormat;
     // Root Signature は最大 64 Parameter に制限され、記録時に Allocation せず追跡できる
@@ -135,5 +155,6 @@ class DX12FrameGraphContext final : public FrameGraphContext
     bool m_isComputeBound = false;
     bool m_hasViewport = false;
     bool m_isSrvHeapBound = false;
+    bool m_hasDirectResourceHeapBinding = false;
 };
 } // namespace cue::dx12

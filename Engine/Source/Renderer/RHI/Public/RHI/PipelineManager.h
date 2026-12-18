@@ -56,7 +56,9 @@ enum class ShaderStage
 {
     Vertex,
     Pixel,
-    Compute
+    Compute,
+    Mesh,
+    Amplification
 };
 /// @brief Root Parameter の GPU Binding 方式
 enum class RootParameterType
@@ -74,7 +76,9 @@ enum class ShaderVisibility
 {
     All,
     Vertex,
-    Pixel
+    Pixel,
+    Mesh,
+    Amplification
 };
 /// @brief Primitive の接続方式
 enum class PrimitiveTopology
@@ -136,6 +140,10 @@ struct RootSignatureDesc final
     std::vector<RootParameterDesc> parameters;
     // Root に固定して通常の Binding を不要にする Sampler 群
     std::vector<StaticSamplerDesc> samplers;
+    // Resource の Heap に Graphics Shader から直接アクセスする。利用する Pass が Heap を設定する
+    bool isDirectResourceHeapIndexingEnabled = false;
+    // Mesh Shader のように頂点を Shader 内で取得する経路では無効にする
+    bool isInputAssemblerAllowed = true;
 };
 
 /// @brief HLSL とコンパイル条件を値として所有する
@@ -145,7 +153,7 @@ struct ShaderCompileDesc final
     std::string filePath; // 相対 Path は Engine/Shader を基準に解決する
     std::string entryPoint;
     ShaderStage stage = ShaderStage::Vertex;
-    std::string targetProfile;        // 空なら Stage に対応する Shader Model 6.0
+    std::string targetProfile;        // 空なら通常は Shader Model 6.0、Mesh と Amplification は 6.5
     std::vector<std::string> defines; // NAME または NAME=VALUE
 };
 
@@ -166,7 +174,7 @@ struct VertexInputElement final
     VertexElementFormat format = VertexElementFormat::Float3;
 };
 
-/// @brief 非 MSAA、単一 Color Target の Graphics Pipeline 設定
+/// @brief 非 MSAA の Graphics Pipeline 設定
 struct GraphicsPipelineStateDesc final
 {
     std::string name;
@@ -178,10 +186,27 @@ struct GraphicsPipelineStateDesc final
     CullMode cullMode = CullMode::None;
     bool isWireframe = false;
     bool isAlphaBlendEnabled = false;
+    // 線形色を Accumulation Target へ足す場合に SrcAlpha + One を選ぶ
+    bool isAdditiveBlendEnabled = false;
+    // 出力 RGB がアルファ乗算済みの場合に One + InvSrcAlpha を選ぶ
+    bool isPremultipliedAlphaBlendEnabled = false;
     std::vector<VertexInputElement> inputElements;
     bool isDepthEnabled = false;
     GpuTextureFormat depthFormat = GpuTextureFormat::D32Float;
     bool isFrontCounterClockwise = false;
+    // Depth Test を有効にしたまま既存 Depth への書き込みを止める
+    bool isDepthWriteEnabled = true;
+    bool isDepthEqualAccepted = false;
+    // Line の画素カバレッジを Alpha へ反映する。境界を背景となじませるには Alpha Blend も有効にする
+    bool isLineAntialiasingEnabled = false;
+    // SV_Target1 以降の形式を Shader の出力順に指定する
+    std::vector<GpuTextureFormat> additionalRenderTargetFormats;
+    // 指定時は Vertex Shader と Input Layout を使わず Mesh Shader で Primitive を生成する
+    ShaderBlobHandle meshShader;
+    // Mesh Shader と組み合わせて Group の起動を制御する
+    ShaderBlobHandle amplificationShader;
+    // Pixel Shader と RTV を持たず、Depth を描画先として使う
+    bool isDepthOnly = false;
 };
 
 /// @brief Compute Pipeline の依存 Handle と設定
@@ -209,9 +234,9 @@ class IPipelineManager
 
     /// @brief Root の構成を検証して生成し、失敗時は何も公開しない
     [[nodiscard]] virtual Result<RootSignatureHandle> create_root_signature(RootSignatureDesc a_desc) = 0;
-    /// @brief HLSL をコンパイルして Blob を保持し、診断を Error へ返す
+    /// @brief 設定した形式と Variant の Shader Blob を保持し、診断を Error へ返す
     [[nodiscard]] virtual Result<ShaderBlobHandle> create_shader_blob(ShaderCompileDesc a_desc) = 0;
-    /// @brief 同じ Manager の Root と VS／PS を使って Graphics PSO を生成する
+    /// @brief 同じ Manager の Root、VS または MS、PS を使って Graphics PSO を生成する
     [[nodiscard]] virtual Result<PipelineStateHandle> create_graphics_pipeline(GraphicsPipelineStateDesc a_desc) = 0;
     /// @brief 同じ Manager の Root と CS を使って Compute PSO を生成する
     [[nodiscard]] virtual Result<PipelineStateHandle> create_compute_pipeline(ComputePipelineStateDesc a_desc) = 0;

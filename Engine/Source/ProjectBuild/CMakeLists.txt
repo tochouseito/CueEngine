@@ -1,7 +1,12 @@
 # Project の Build 成果物解決は Authoring Tool とし、Runtime / Game SDK から依存させない
-add_library(Cue.ProjectBuild STATIC Private/GameBuild.cpp Private/BuildTarget.cpp Private/WindowsBuildPlatform.cpp)
+add_library(Cue.ProjectBuild STATIC
+    Private/GameBuild.cpp
+    Private/BuildTarget.cpp
+    Private/GameAppSettings.cpp
+    Private/WindowsBuildPlatform.cpp
+)
 target_include_directories(Cue.ProjectBuild PUBLIC Public)
-target_link_libraries(Cue.ProjectBuild PUBLIC Cue.Project PRIVATE Cue.Platform)
+target_link_libraries(Cue.ProjectBuild PUBLIC Cue.Project Cue.RenderData PRIVATE Cue.Platform)
 target_compile_features(Cue.ProjectBuild PUBLIC cxx_std_20)
 target_compile_definitions(Cue.ProjectBuild PRIVATE
     $<$<CONFIG:Debug>:CUE_GAME_BUILD_DEBUG=1>

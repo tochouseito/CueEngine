@@ -1,9 +1,19 @@
 #include "EditorUiPanels.h"
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <numbers>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
+
+#include <imgui_internal.h>
+#include <ImGuizmo.h>
 
 #include <Math/Quaternion.h>
 
@@ -29,20 +39,42 @@ void draw_activity_spinner()
 /// @brief Hover 中の Camera 操作だけを所有要求へ変換し、ゲーム側の Camera / 入力は変更しない
 void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
 {
-    if (!ImGui::IsItemHovered() || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
-        ImGui::IsAnyItemActive())
+    if (!ImGui::IsWindowHovered() || ImGui::IsAnyItemActive() || (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled))
+    {
         return;
+    }
+
+    constexpr float k_mouseSensitivity = 0.1f;
+    constexpr float k_turnPerPixel = math::degrees_to_radians(k_mouseSensitivity);
+    constexpr float k_pitchLimit = math::degrees_to_radians(89.0f);
+    constexpr float k_wheelStep = 1.1f;
     const auto &io = ImGui::GetIO();
     auto camera = a_context.sceneViewCamera.value_or(a_context.sceneCameraTransform);
-    const bool isRotating = ImGui::IsMouseDown(ImGuiMouseButton_Right);
+    // 押した Frame の差分を捨て、Drag の開始位置までの移動で Camera が跳ばないようにする
+    const bool startsDrag = ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                            ImGui::IsMouseClicked(ImGuiMouseButton_Middle);
+    const auto delta = startsDrag ? ImVec2{} : io.MouseDelta;
     bool hasChanged = false;
-    if (isRotating && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0))
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Right) && (delta.x != 0 || delta.y != 0))
     {
-        auto yaw = math::rotation_axis_angle(math::float3{0, 1, 0}, -io.MouseDelta.x * 0.003f);
-        auto pitch = math::rotation_axis_angle(math::float3{1, 0, 0}, -io.MouseDelta.y * 0.003f);
-        if (yaw.has_value() && pitch.has_value())
+        const auto forward = math::rotate(camera.rotation, math::float3{0, 0, -1});
+        if (const auto *axis = forward.try_value())
         {
-            auto rotation = math::normalize(*yaw.try_value() * camera.rotation * *pitch.try_value());
+            // 旧 DebugCamera の見回し方向を、前方が -Z の CueEngine の Camera に合わせる
+            const float horizontal = std::hypot(axis->x, axis->z);
+            const float pitch = std::clamp(std::atan2(axis->y, horizontal) - delta.y * k_turnPerPixel,
+                                           -k_pitchLimit, k_pitchLimit);
+            float yaw = std::atan2(-axis->x, -axis->z);
+            if (horizontal < 0.00001f)
+            {
+                // 真上・真下から開始するときは、Camera の右軸から水平角を復元する
+                const auto right = math::rotate(camera.rotation, math::float3{1, 0, 0});
+                if (const auto *rightAxis = right.try_value())
+                {
+                    yaw = std::atan2(-rightAxis->z, rightAxis->x);
+                }
+            }
+            auto rotation = math::rotation_euler_xyz(math::float3{pitch, yaw - delta.x * k_turnPerPixel, 0});
             if (rotation.has_value())
             {
                 camera.rotation = rotation.take_value();
@@ -50,19 +82,12 @@ void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAct
             }
         }
     }
-    math::float3 movement;
-    if (isRotating && !io.WantTextInput)
+    math::float3 movement{0, 0, -io.MouseWheel * k_wheelStep};
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Middle))
     {
-        movement.x =
-            static_cast<float>(ImGui::IsKeyDown(ImGuiKey_D)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_A));
-        movement.y =
-            static_cast<float>(ImGui::IsKeyDown(ImGuiKey_E)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_Q));
-        movement.z =
-            static_cast<float>(ImGui::IsKeyDown(ImGuiKey_S)) - static_cast<float>(ImGui::IsKeyDown(ImGuiKey_W));
-        const float speed = io.KeyShift ? 8.0f : 3.0f;
-        movement = movement * (speed * std::clamp(io.DeltaTime, 0.0f, 0.1f));
+        movement.x = -delta.x * k_mouseSensitivity;
+        movement.y = delta.y * k_mouseSensitivity;
     }
-    movement.z -= io.MouseWheel * 0.5f;
     if (movement != math::float3{})
     {
         auto rotated = math::rotate(camera.rotation, movement);
@@ -73,11 +98,13 @@ void navigate_scene_view(const EditorUiContext &a_context, std::vector<EditorAct
         }
     }
     if (hasChanged && camera.to_matrix().has_value())
+    {
         emit_editor_action(a_actions, EditorActionKind::SetSceneViewCamera, {}, camera);
+    }
 }
-} // namespace
 
-void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction> &a_actions)
+/// @brief Dock されていない場合も両方の View を並べて表示できる初期位置を決める
+void set_view_panel_position(const EditorUiContext &a_context, bool a_isGameView)
 {
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
@@ -85,52 +112,802 @@ void draw_scene_view(const EditorUiContext &a_context, std::vector<EditorAction>
     const float left = (std::min)(240.0f, width * 0.22f);
     const float right = (std::min)(300.0f, width * 0.27f);
     const float top = editor_panel_top();
-    set_initial_panel(viewport->WorkPos.x + left, top, (std::max)(width - left - right, 64.0f),
+    const float centerWidth = (std::max)(width - left - right, 128.0f);
+    const float panelWidth = a_context.gameTextureId ? centerWidth * 0.5f : centerWidth;
+    const float x = viewport->WorkPos.x + left + (a_isGameView ? panelWidth : 0.0f);
+    set_initial_panel(x, top, panelWidth,
                       (std::max)(height - (top - viewport->Pos.y) - 32 - a_context.reservedBottomHeight, 64.0f));
+}
+
+/// @brief 描画先と同じ Aspect で表示し、完全に Clip された画像は描画要求から外す
+bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId)
+{
+    const float aspect = (std::max)(a_context.displayWidth, 1.0f) / (std::max)(a_context.displayHeight, 1.0f);
+    return draw_editor_view_image(a_textureId, aspect);
+}
+
+/// @brief 透視除算が可能な Clip 座標を Scene View の画像内座標へ移す
+[[nodiscard]] ImVec2 overlay_position(const math::float4 &a_clip, ImVec2 a_min, ImVec2 a_max)
+{
+    return {a_min.x + (0.5f + 0.5f * a_clip.x / a_clip.w) * (a_max.x - a_min.x),
+            a_min.y + (0.5f - 0.5f * a_clip.y / a_clip.w) * (a_max.y - a_min.y)};
+}
+
+/// @brief World の点を投影する。画像端で切り取って描く図形は左右上下の範囲外も許容する
+[[nodiscard]] std::optional<ImVec2> project_overlay(const math::float3 &a_world, const math::float4x4 &a_viewProjection,
+                                                   ImVec2 a_min, ImVec2 a_max, bool a_clipToImage = true)
+{
+    const auto clip = math::float4{a_world.x, a_world.y, a_world.z, 1.0f} * a_viewProjection;
+    if (!math::is_finite(clip) || clip.w <= 0.0001f || clip.z < 0.0f || clip.z > clip.w ||
+        (a_clipToImage && (std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w)))
+    {
+        return std::nullopt;
+    }
+    return overlay_position(clip, a_min, a_max);
+}
+
+/// @brief ImGuizmo に渡す 16 Float を、Engine の行列の行順に連続領域へ並べる
+[[nodiscard]] std::array<float, 16> gizmo_matrix_values(const math::float4x4 &a_matrix)
+{
+    std::array<float, 16> result{};
+    for (std::size_t row = 0; row < a_matrix.values.size(); ++row)
+    {
+        std::ranges::copy(a_matrix.values[row], result.data() + row * 4);
+    }
+    return result;
+}
+
+/// @brief 混在 Scale の親子階層でも、操作で使った成分だけを保存用 Local TRS に戻す
+[[nodiscard]] std::optional<math::floatTransform> apply_gizmo_matrix(
+    const EditorSceneViewSelection &a_selection, const EditorUiState &a_state, const std::array<float, 16> &a_matrix)
+{
+    using Mode = EditorUiState::SceneGizmoMode;
+    auto local = a_selection.local;
+    if (a_state.sceneGizmoMode == Mode::Translate)
+    {
+        auto parentBasis = a_selection.parentWorld;
+        const auto &parentPosition = parentBasis.values[3];
+        const math::float4 offset{a_matrix[12] - parentPosition[0], a_matrix[13] - parentPosition[1],
+                                  a_matrix[14] - parentPosition[2], 0.0f};
+        parentBasis.values[3] = {0.0f, 0.0f, 0.0f, 1.0f};
+        const auto inverse = math::inverse(parentBasis);
+        if (!inverse.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto position = offset * *inverse.try_value();
+        local.position = {position.x, position.y, position.z};
+    }
+    else if (a_state.sceneGizmoMode == Mode::Rotate)
+    {
+        math::float4x4 world = {};
+        for (std::size_t row = 0; row < world.values.size(); ++row)
+        {
+            std::copy_n(a_matrix.data() + row * 4, 4, world.values[row].begin());
+        }
+        const auto rotated = math::decompose_transform(world);
+        const auto oldLocalRotation = math::normalize(a_selection.local.rotation);
+        if (!rotated.has_value() || !oldLocalRotation.has_value())
+        {
+            return std::nullopt;
+        }
+        const auto parent = a_selection.worldRotation * math::conjugate(*oldLocalRotation.try_value());
+        auto rotation = math::normalize(math::conjugate(parent) * rotated.try_value()->rotation);
+        if (!rotation.has_value())
+        {
+            return std::nullopt;
+        }
+        local.rotation = rotation.take_value();
+    }
+    else
+    {
+        // Gizmo の単位 Scale から求めた倍率を Drag 開始時の符号付き Local Scale に掛ける
+        local.scale = {a_state.gizmoStartScale.x * std::hypot(a_matrix[0], a_matrix[1], a_matrix[2]),
+                       a_state.gizmoStartScale.y * std::hypot(a_matrix[4], a_matrix[5], a_matrix[6]),
+                       a_state.gizmoStartScale.z * std::hypot(a_matrix[8], a_matrix[9], a_matrix[10])};
+    }
+    return local.to_matrix().has_value() ? std::optional{local} : std::nullopt;
+}
+
+constexpr ImVec2 k_toolbarPadding{7.0f, 5.0f};
+constexpr float k_toolbarInset = 7.0f;
+
+/// @brief 行の幅の計測と実際の Widget で同じ Label を使う
+struct SceneToolbarLabels final
+{
+    std::array<const char *, 3> display;
+    std::array<const char *, 3> transform;
+    std::array<const char *, 2> axes{"World", "Local"};
+};
+
+/// @brief Checkbox と RadioButton の表示幅を求める。Label の内部 ID は計測に含めない
+[[nodiscard]] float toolbar_control_width(const char *a_label)
+{
+    return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(a_label, nullptr, true).x;
+}
+
+/// @brief 行の幅を超えた Widget を次の行に回す。計測と描画で同じ位置決めを使う
+template <typename Draw>
+int toolbar_row(std::span<const char *const> a_labels, float a_width, Draw a_draw)
+{
+    float occupied = 0.0f;
+    int rows = 1;
+    for (std::size_t index = 0; index < a_labels.size(); ++index)
+    {
+        const float width = toolbar_control_width(a_labels[index]);
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const bool sameLine = occupied > 0.0f && occupied + spacing + width <= a_width;
+        if (occupied > 0.0f && !sameLine)
+        {
+            ++rows;
+        }
+        occupied = sameLine ? occupied + spacing + width : width;
+        a_draw(index, sameLine);
+    }
+    return rows;
+}
+
+/// @brief 操作部を左上に収める。狭い画像では行を増やし、収まらない高さは画像端で Clip する
+[[nodiscard]] std::optional<ImRect> toolbar_bounds(const ImRect &a_image, const SceneToolbarLabels &a_labels,
+                                                  bool a_hasTransform)
+{
+    const float availableWidth = a_image.GetWidth() - 2.0f * k_toolbarInset;
+    const float availableHeight = a_image.GetHeight() - 2.0f * k_toolbarInset;
+    if (availableWidth < 4.0f || availableHeight < 4.0f)
+    {
+        return std::nullopt;
+    }
+    const auto rowWidth = [](std::span<const char *const> a_labels)
+    {
+        float width = ImGui::GetStyle().ItemSpacing.x * static_cast<float>(a_labels.size() - 1);
+        for (const auto *label : a_labels)
+        {
+            width += toolbar_control_width(label);
+        }
+        return width;
+    };
+    float desiredWidth = rowWidth(a_labels.display);
+    if (a_hasTransform)
+    {
+        desiredWidth = (std::max)({desiredWidth, rowWidth(a_labels.transform), rowWidth(a_labels.axes)});
+    }
+    const float width = (std::min)(availableWidth, std::ceil(desiredWidth) + 2.0f * k_toolbarPadding.x);
+    const float contentWidth = width - 2.0f * k_toolbarPadding.x;
+    const auto measure = [](std::size_t, bool) {};
+    int rows = toolbar_row(a_labels.display, contentWidth, measure);
+    if (a_hasTransform)
+    {
+        rows += toolbar_row(a_labels.transform, contentWidth, measure);
+        rows += toolbar_row(a_labels.axes, contentWidth, measure);
+    }
+    const float height = (std::min)(availableHeight,
+        2.0f * k_toolbarPadding.y + static_cast<float>(rows) * ImGui::GetFrameHeightWithSpacing() -
+            ImGui::GetStyle().ItemSpacing.y);
+    const ImVec2 min{a_image.Min.x + k_toolbarInset, a_image.Min.y + k_toolbarInset};
+    return ImRect{min, {min.x + width, min.y + height}};
+}
+
+/// @brief Scene View 画像の上に、独立した入力領域として表示・操作の切替を置く
+void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a_state, const ImRect &a_bounds,
+                              const SceneToolbarLabels &a_labels, bool a_hasTransform)
+{
+    using Mode = EditorUiState::SceneGizmoMode;
+    ImGui::SetCursorScreenPos(a_bounds.Min);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(17, 23, 33, 224));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, k_toolbarPadding);
+    const bool visible = ImGui::BeginChild("SceneViewTools", a_bounds.GetSize(), ImGuiChildFlags_AlwaysUseWindowPadding,
+                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                           ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings);
+    struct ToolbarScope final
+    {
+        /// @brief 重ねた子 Window と、その描画用 Style を閉じる
+        ~ToolbarScope()
+        {
+            ImGui::EndChild();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor();
+        }
+    } toolbar;
+    if (!visible)
+    {
+        return;
+    }
+    const float width = a_bounds.GetWidth() - 2.0f * k_toolbarPadding.x;
+    const std::array displayValues{&a_state.showSceneGizmos, &a_state.isSceneWireframe, &a_state.showSceneBones};
+    toolbar_row(a_labels.display, width, [&](std::size_t a_index, bool a_sameLine)
+    {
+        if (a_sameLine)
+        {
+            ImGui::SameLine();
+        }
+        ImGui::Checkbox(a_labels.display[a_index], displayValues[a_index]);
+    });
+    if (!a_hasTransform)
+    {
+        return;
+    }
+    const EditorDisabledScope disabled(a_context.isPlayBusy || !a_state.gizmoObjectId.empty());
+    constexpr std::array modes{Mode::Translate, Mode::Rotate, Mode::Scale};
+    constexpr std::array shortcuts{"W", "E", "R"};
+    toolbar_row(a_labels.transform, width, [&](std::size_t a_index, bool a_sameLine)
+    {
+        if (a_sameLine)
+        {
+            ImGui::SameLine();
+        }
+        if (ImGui::RadioButton(a_labels.transform[a_index], a_state.sceneGizmoMode == modes[a_index]))
+        {
+            a_state.sceneGizmoMode = modes[a_index];
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        {
+            ImGui::SetTooltip("%s", shortcuts[a_index]);
+        }
+    });
+
+    // ImGuizmo の Scale は常に Local 軸に沿う。移動・回転へ戻すと直前の設定を使う
+    const bool isScaling = a_state.sceneGizmoMode == Mode::Scale;
+    const EditorDisabledScope localOnly(isScaling);
+    toolbar_row(a_labels.axes, width, [&](std::size_t a_index, bool a_sameLine)
+    {
+        if (a_sameLine)
+        {
+            ImGui::SameLine();
+        }
+        const bool local = a_index == 1;
+        if (ImGui::RadioButton(a_labels.axes[a_index], local == (isScaling || a_state.isSceneGizmoLocal)))
+        {
+            a_state.isSceneGizmoLocal = local;
+        }
+    });
+}
+
+/// @brief 画角外の端点を Clip 空間で切り、視錐台のうち画像に見える線分だけを返す
+[[nodiscard]] std::optional<std::array<ImVec2, 2>> project_camera_edge(
+    const math::float3 &a_from, const math::float3 &a_to, const math::float4x4 &a_viewProjection,
+    ImVec2 a_min, ImVec2 a_max)
+{
+    const auto from = math::float4{a_from.x, a_from.y, a_from.z, 1.0f} * a_viewProjection;
+    const auto to = math::float4{a_to.x, a_to.y, a_to.z, 1.0f} * a_viewProjection;
+    if (!math::is_finite(from) || !math::is_finite(to))
+    {
+        return std::nullopt;
+    }
+    const auto distances = [](const math::float4 &a_clip)
+    {
+        return std::array{a_clip.w - 0.0001f, a_clip.w + a_clip.x, a_clip.w - a_clip.x, a_clip.w + a_clip.y,
+                          a_clip.w - a_clip.y, a_clip.z, a_clip.w - a_clip.z};
+    };
+    const auto fromDistances = distances(from);
+    const auto toDistances = distances(to);
+    float first = 0.0f;
+    float last = 1.0f;
+    for (std::size_t index = 0; index < fromDistances.size(); ++index)
+    {
+        const float start = fromDistances[index];
+        const float end = toDistances[index];
+        if (start < 0.0f && end < 0.0f)
+        {
+            return std::nullopt;
+        }
+        if (start < 0.0f)
+        {
+            first = (std::max)(first, start / (start - end));
+        }
+        else if (end < 0.0f)
+        {
+            last = (std::min)(last, start / (start - end));
+        }
+    }
+    if (first > last)
+    {
+        return std::nullopt;
+    }
+    const auto start = from + (to - from) * first;
+    const auto end = from + (to - from) * last;
+    if (!math::is_finite(start) || !math::is_finite(end) || start.w <= 0.0f || end.w <= 0.0f)
+    {
+        return std::nullopt;
+    }
+    return std::array{overlay_position(start, a_min, a_max), overlay_position(end, a_min, a_max)};
+}
+
+/// @brief 線の近傍だけを拾うため、ポインターから線分への二乗距離を返す
+[[nodiscard]] float camera_edge_distance_squared(ImVec2 a_point, std::span<const ImVec2, 2> a_segment)
+{
+    const ImVec2 offset{a_point.x - a_segment[0].x, a_point.y - a_segment[0].y};
+    const ImVec2 edge{a_segment[1].x - a_segment[0].x, a_segment[1].y - a_segment[0].y};
+    const float lengthSquared = edge.x * edge.x + edge.y * edge.y;
+    const float position = lengthSquared > 0.0f
+                               ? std::clamp((edge.x * offset.x + edge.y * offset.y) / lengthSquared, 0.0f, 1.0f)
+                               : 0.0f;
+    const float dx = offset.x - edge.x * position;
+    const float dy = offset.y - edge.y * position;
+    return dx * dx + dy * dy;
+}
+
+/// @brief Far 面の上辺から Camera の上方向へ伸びる三角マーカーを投影する
+[[nodiscard]] std::optional<std::array<ImVec2, 3>> project_camera_up_marker(
+    const std::array<math::float3, 8> &a_corners, const math::float4x4 &a_viewProjection, ImVec2 a_min, ImVec2 a_max)
+{
+    const auto halfRight = (a_corners[6] - a_corners[7]) * 0.5f;
+    const auto halfUp = (a_corners[7] - a_corners[4]) * 0.5f;
+    const float halfWidth = math::length(halfRight);
+    if (halfWidth <= 0.0f)
+    {
+        return std::nullopt;
+    }
+    // 過去 Engine の比率で Far 面の上辺中央に付け、Camera をロールすると一緒に回る
+    const auto center = a_corners[7] + halfRight;
+    const auto halfBase = halfRight * (0.38f * (std::min)(1.0f, math::length(halfUp) / halfWidth));
+    const auto left = project_overlay(center - halfBase, a_viewProjection, a_min, a_max, false);
+    const auto right = project_overlay(center + halfBase, a_viewProjection, a_min, a_max, false);
+    const auto apex = project_overlay(center + halfUp * 0.52f, a_viewProjection, a_min, a_max, false);
+    if (!left || !right || !apex)
+    {
+        return std::nullopt;
+    }
+    const float winding = (apex->x - left->x) * (right->y - left->y) -
+                          (apex->y - left->y) * (right->x - left->x);
+    if (!std::isfinite(winding) || std::abs(winding) < 1.0f)
+    {
+        return std::nullopt;
+    }
+    // ImGui の塗りつぶしと縁のアンチエイリアスが表裏どちらからも同じになる順序で渡す
+    return winding > 0.0f ? std::array{*left, *apex, *right} : std::array{*right, *apex, *left};
+}
+
+/// @brief Camera の原点にアイコンを重ね、アイコンや視錐台から Camera を選べるようにする
+[[nodiscard]] std::string_view draw_scene_markers(const EditorUiContext &a_context, ImDrawList &a_drawList,
+                                                 ImVec2 a_min, ImVec2 a_max, bool a_allowPick)
+{
+    const auto &camera = *a_context.sceneViewDebugCamera;
+    const auto viewProjection = camera.view * camera.projection;
+    const auto mouse = ImGui::GetIO().MousePos;
+    // Hierarchy と同じ Glyph を使い、Camera までの距離にかかわらず画面上の大きさを揃える
+    constexpr auto k_icon = editor_icon::k_camera;
+    const auto *iconEnd = k_icon.data() + k_icon.size();
+    auto *font = ImGui::GetFont();
+    const float iconSize = ImGui::GetFontSize() * 1.35f;
+    const auto iconExtent = font->CalcTextSizeA(iconSize, FLT_MAX, 0.0f, k_icon.data(), iconEnd);
+    const float badgeRadius = (std::max)(iconExtent.x, iconExtent.y) * 0.5f + 3.0f;
+    std::string_view originHit;
+    std::string_view upMarkerHit;
+    std::string_view edgeHit;
+    float nearestEdgeSquared = 4.0f * 4.0f;
+    for (const auto &marker : a_context.sceneViewCameraMarkers)
+    {
+        const bool isSelected = a_context.sceneViewSelection &&
+                                a_context.sceneViewSelection->objectId == marker.objectId;
+        const auto color = isSelected ? IM_COL32(255, 158, 43, 255) : IM_COL32(115, 201, 255, 255);
+        if (const auto point = project_overlay(marker.position, viewProjection, a_min, a_max))
+        {
+            const ImVec2 iconPosition{point->x - iconExtent.x * 0.5f, point->y - iconExtent.y * 0.5f};
+            a_drawList.AddCircleFilled(*point, badgeRadius, IM_COL32(15, 20, 28, 230));
+            a_drawList.AddText(font, iconSize, iconPosition, color, k_icon.data(), iconEnd);
+            const float dx = mouse.x - point->x;
+            const float dy = mouse.y - point->y;
+            if (a_allowPick && dx * dx + dy * dy <= badgeRadius * badgeRadius)
+            {
+                originHit = marker.objectId;
+            }
+        }
+        if (!marker.frustumCorners)
+        {
+            continue;
+        }
+        const auto &corners = *marker.frustumCorners;
+        if (const auto triangle = project_camera_up_marker(corners, viewProjection, a_min, a_max))
+        {
+            const auto &[left, apex, right] = *triangle;
+            a_drawList.AddTriangleFilled(left, apex, right, color);
+            if (a_allowPick && ImTriangleContainsPoint(left, apex, right, mouse))
+            {
+                upMarkerHit = marker.objectId;
+            }
+        }
+        if (!a_allowPick)
+        {
+            continue;
+        }
+        const auto checkEdge = [&](const math::float3 &a_start, const math::float3 &a_end)
+        {
+            if (const auto edge = project_camera_edge(a_start, a_end, viewProjection, a_min, a_max))
+            {
+                const float distanceSquared = camera_edge_distance_squared(mouse, *edge);
+                if (distanceSquared < nearestEdgeSquared)
+                {
+                    nearestEdgeSquared = distanceSquared;
+                    edgeHit = marker.objectId;
+                }
+            }
+        };
+        for (std::size_t index = 0; index < 4; ++index)
+        {
+            const std::size_t next = (index + 1) % 4;
+            checkEdge(corners[index], corners[next]);
+            checkEdge(corners[index + 4], corners[next + 4]);
+            checkEdge(corners[index], corners[index + 4]);
+            checkEdge(marker.position, corners[index]);
+        }
+    }
+    if (!originHit.empty())
+    {
+        return originHit;
+    }
+    return upMarkerHit.empty() ? edgeHit : upMarkerHit;
+}
+
+/// @brief ImGuizmo の操作を一回の Begin / Preview / Commit にまとめ、入力を使った場合に true を返す
+[[nodiscard]] bool manipulate_scene_object(const EditorUiContext &a_context, EditorUiState &a_state,
+                                           std::vector<EditorAction> &a_actions, ImDrawList &a_drawList,
+                                           ImVec2 a_min, ImVec2 a_max, bool a_isToolbarInput)
+{
+    if (!a_context.sceneViewSelection || a_context.sceneViewSelection->objectId.empty() ||
+        a_context.isPlaying || a_context.isPlayBusy)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        return false;
+    }
+    const auto &selected = *a_context.sceneViewSelection;
+    const bool isEditing = !a_state.gizmoObjectId.empty();
+    if (isEditing && selected.objectId != a_state.gizmoObjectId)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        return true;
+    }
+    if (isEditing && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CancelTransformEdit);
+        return true;
+    }
+    if (isEditing)
+    {
+        ImGui::KeepAliveID(a_state.gizmoActiveId);
+    }
+
+    using Mode = EditorUiState::SceneGizmoMode;
+    const bool isCameraMoving = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                                ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+    if (!isEditing && !a_isToolbarInput && !isCameraMoving && ImGui::IsItemHovered() && !ImGui::IsAnyItemActive() &&
+        !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_W, false))
+        {
+            a_state.sceneGizmoMode = Mode::Translate;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_E, false))
+        {
+            a_state.sceneGizmoMode = Mode::Rotate;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+        {
+            a_state.sceneGizmoMode = Mode::Scale;
+        }
+    }
+    ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
+    if (a_state.shouldReleaseGizmo)
+    {
+        ImGuizmo::Enable(false);
+        a_state.shouldReleaseGizmo = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    }
+    const auto &position = selected.world.values[3];
+    math::floatTransform pose{{position[0], position[1], position[2]}, selected.worldRotation};
+    auto world = pose.to_matrix();
+    if (!world.has_value())
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        return isEditing;
+    }
+    const auto &camera = *a_context.sceneViewDebugCamera;
+    // ImGuizmo は Camera 空間の +Z で深度方向を判定する。投影結果は同じまま基底を反転する
+    const auto flipZ = math::scale_matrix(math::float3{1.0f, 1.0f, -1.0f});
+    const auto view = gizmo_matrix_values(camera.view * flipZ);
+    const auto projection = gizmo_matrix_values(flipZ * camera.projection);
+    auto model = gizmo_matrix_values(*world.try_value());
+    const bool isImageClick = !ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsItemHovered();
+    ImGuizmo::Enable(isEditing || (!a_isToolbarInput && !a_state.shouldReleaseGizmo && !a_state.hasEdit &&
+                                  !ImGui::IsAnyItemActive() && !isCameraMoving && isImageClick));
+    ImGuizmo::SetOrthographic(false);
+    ImGuizmo::SetDrawlist(&a_drawList);
+    ImGuizmo::SetRect(a_min.x, a_min.y, a_max.x - a_min.x, a_max.y - a_min.y);
+    ImGuizmo::PushID(selected.objectId.data(), selected.objectId.data() + selected.objectId.size());
+    struct GizmoIdScope final
+    {
+        /// @brief Action 確保の失敗でも ImGuizmo の ID Stack を復元する
+        ~GizmoIdScope() { ImGuizmo::PopID(); }
+    } gizmoId;
+    const auto operation = a_state.sceneGizmoMode == Mode::Translate ? ImGuizmo::TRANSLATE
+                           : a_state.sceneGizmoMode == Mode::Rotate  ? ImGuizmo::ROTATE
+                                                                   : ImGuizmo::SCALE;
+    const auto mode = a_state.isSceneGizmoLocal ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
+    const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data());
+    // Widget は別 Window で Mouse Release を処理しない場合があるため、UI 側でも確定を判定する
+    const bool isUsing = ImGuizmo::IsUsing() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    if (!isEditing && (isUsing || changed))
+    {
+        emit_editor_action(a_actions, EditorActionKind::BeginTransformEdit, selected.objectId);
+        a_state.gizmoObjectId = selected.objectId;
+        a_state.gizmoStartScale = selected.local.scale;
+        // Image と ImGuizmo 自体は Active ID を取らないため、未 Dock の Window が Drag されないようにする
+        a_state.gizmoActiveId = ImGui::GetID("##SceneGizmoDrag");
+        ImGui::SetActiveID(a_state.gizmoActiveId, ImGui::GetCurrentWindow());
+        ImGui::KeepAliveID(a_state.gizmoActiveId);
+    }
+    if (changed && !a_state.gizmoObjectId.empty())
+    {
+        if (const auto local = apply_gizmo_matrix(selected, a_state, model))
+        {
+            emit_editor_action(a_actions, EditorActionKind::PreviewTransform, selected.objectId, *local);
+        }
+    }
+    if (!isUsing)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+    }
+    return isUsing || isEditing || changed;
+}
+
+/// @brief 操作部から始まった Mouse 操作を、ポインターが画像側へ移動しても解放まで遮る
+[[nodiscard]] bool is_toolbar_pointer_input(EditorUiState &a_state, const std::optional<ImRect> &a_toolbar)
+{
+    const bool isHovered = a_toolbar && a_toolbar->Contains(ImGui::GetIO().MousePos);
+    bool blocked = isHovered;
+    auto &capture = a_state.sceneToolbarMouseCapture;
+    for (std::size_t index = 0; index < capture.size(); ++index)
+    {
+        const auto button = static_cast<ImGuiMouseButton>(index);
+        capture[index] |= isHovered && ImGui::IsMouseClicked(button);
+        blocked |= capture[index];
+        capture[index] &= ImGui::IsMouseDown(button);
+    }
+    return blocked;
+}
+
+/// @brief 押下中の画像入力を手放し、他の Item がすでに得た Active ID は保護する
+void clear_scene_pick(EditorUiState::ScenePickInput &a_pick)
+{
+    if (a_pick.activeId != 0 && ImGui::GetActiveID() == a_pick.activeId)
+    {
+        ImGui::ClearActiveID();
+    }
+    a_pick = {};
+}
+
+/// @brief 画像内の短いクリックだけを選択へ変換する。押下中は Panel の移動を抑える
+void pick_scene_object(EditorUiState &a_state, std::vector<EditorAction> &a_actions, const ImRect &a_image,
+                       bool a_isImageHovered, bool a_isBlocked, std::string_view a_hoveredCamera)
+{
+    auto &pick = a_state.scenePick;
+    constexpr auto button = ImGuiMouseButton_Left;
+    if (a_isBlocked || (pick.activeId && ImGui::GetActiveID() != pick.activeId))
+    {
+        clear_scene_pick(pick);
+        return;
+    }
+    if (!pick.activeId)
+    {
+        if (a_isImageHovered && ImGui::IsMouseClicked(button) && !ImGui::IsAnyItemActive())
+        {
+            const auto mouse = ImGui::GetIO().MouseClickedPos[button];
+            pick.ndc = {2.0f * (mouse.x - a_image.Min.x) / a_image.GetWidth() - 1.0f,
+                        1.0f - 2.0f * (mouse.y - a_image.Min.y) / a_image.GetHeight()};
+            pick.cameraObjectId = a_hoveredCamera;
+            pick.activeId = ImGui::GetID("##SceneViewPick");
+            ImGui::SetActiveID(pick.activeId, ImGui::GetCurrentWindow());
+            ImGui::KeepAliveID(pick.activeId);
+        }
+        return;
+    }
+    if (ImGui::IsMouseDown(button))
+    {
+        ImGui::KeepAliveID(pick.activeId);
+        return;
+    }
+
+    const auto &io = ImGui::GetIO();
+    const auto start = io.MouseClickedPos[button];
+    const float dx = io.MousePos.x - start.x;
+    const float dy = io.MousePos.y - start.y;
+    // 解放と同じ Frame に動いた距離も、押下中の最大距離と合わせて確認する
+    const bool isClick = ImGui::IsMouseReleased(button) && a_isImageHovered &&
+                         dx * dx + dy * dy <= io.MouseDragThreshold * io.MouseDragThreshold &&
+                         !ImGui::IsMouseDragPastThreshold(button);
+    const auto ndc = pick.ndc;
+    auto cameraObjectId = std::move(pick.cameraObjectId);
+    clear_scene_pick(pick);
+    if (!isClick)
+    {
+        return;
+    }
+    finish_transform_input(a_state, a_actions);
+    EditorAction action;
+    action.kind = EditorActionKind::PickSceneObject;
+    action.objectId = std::move(cameraObjectId);
+    action.scenePickNdc = ndc;
+    a_actions.push_back(std::move(action));
+}
+} // namespace
+
+void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind)
+{
+    if (a_state.gizmoObjectId.empty())
+    {
+        return;
+    }
+    emit_editor_action(a_actions, a_kind, a_state.gizmoObjectId);
+    a_state.gizmoObjectId.clear();
+    if (ImGui::GetActiveID() == a_state.gizmoActiveId)
+    {
+        ImGui::ClearActiveID();
+    }
+    a_state.gizmoActiveId = 0;
+    a_state.shouldReleaseGizmo = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    a_state.needsSync = true;
+    ImGuizmo::Enable(false);
+}
+
+bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
+                     bool a_isInputBlocked)
+{
+    a_isInputBlocked = a_isInputBlocked || a_context.isBuildConfirmationRequested;
+    set_view_panel_position(a_context, false);
     PanelScope panel(a_context.text("Scene View##EditorSceneView", "シーンビュー###Scene View##EditorSceneView"),
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
     if (!panel.is_visible())
-        return;
+    {
+        clear_scene_pick(a_state.scenePick);
+        if (!a_isInputBlocked)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        }
+        return false;
+    }
+    if (!a_context.isProjectOpen)
+    {
+        clear_scene_pick(a_state.scenePick);
+        if (!a_isInputBlocked)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        }
+        ImGui::TextUnformatted(a_context.text("Open a project from File > Open Project...",
+                                              "「ファイル」→「プロジェクトを開く...」から開いてください。"));
+        return false;
+    }
+    if (!a_context.isSceneViewEnabled || a_context.sceneTextureId == 0)
+    {
+        clear_scene_pick(a_state.scenePick);
+        if (!a_isInputBlocked)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+        }
+        ImGui::TextUnformatted(a_context.text("Scene View unavailable.", "シーンビューを利用できません。"));
+        return false;
+    }
+    const bool isVisible = draw_view_image(a_context, a_context.sceneTextureId);
+    const ImRect image{ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+    const bool isImageHovered = isVisible && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+                                                                 ImGuiHoveredFlags_NoNavOverride);
+    const SceneToolbarLabels labels{
+        {a_context.text("Gizmos###SceneGizmos", "ギズモ###SceneGizmos"),
+         a_context.text("Wireframe###SceneWireframe", "ワイヤーフレーム###SceneWireframe"),
+         a_context.text("Bones###SceneBones", "ボーン###SceneBones")},
+        {a_context.text("Move###GizmoMove", "移動###GizmoMove"),
+         a_context.text("Rotate###GizmoRotate", "回転###GizmoRotate"),
+         a_context.text("Scale###GizmoScale", "拡縮###GizmoScale")}};
+    const bool hasTransform = a_state.showSceneGizmos && a_context.sceneViewSelection && !a_context.isPlaying;
+    const auto toolbar = isVisible ? toolbar_bounds(image, labels, hasTransform) : std::nullopt;
+    const bool isToolbarInput = is_toolbar_pointer_input(a_state, toolbar);
+    const bool isCameraInput = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                               ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
+                               ImGui::IsMouseReleased(ImGuiMouseButton_Right) ||
+                               ImGui::IsMouseReleased(ImGuiMouseButton_Middle) || ImGui::GetIO().MouseWheel != 0.0f;
+    const bool isPickBlocked = !isVisible || a_isInputBlocked || a_context.isPlayBusy || isToolbarInput ||
+                               isCameraInput || ImGui::IsDragDropActive() || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+    const bool isPickPress = isImageHovered && !isPickBlocked && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (isPickPress && ImGui::GetInputTextState(ImGui::GetActiveID()))
+    {
+        // Scene View より後に描く検索欄もこのクリックで編集を終える。Drag 中の別 Widget は奪わない
+        ImGui::ClearActiveID();
+    }
+    bool isGizmoManipulating = false;
+    std::string_view hoveredCamera;
+    if (isVisible && a_state.showSceneGizmos && a_context.sceneViewDebugCamera)
+    {
+        auto &drawList = *ImGui::GetWindowDrawList();
+        drawList.PushClipRect(image.Min, image.Max, true);
+        struct ClipScope final
+        {
+            ImDrawList &drawList;
+            /// @brief Action 確保の失敗でも Scene View の Clip を復元する
+            ~ClipScope() { drawList.PopClipRect(); }
+        } clip{drawList};
+        hoveredCamera = draw_scene_markers(a_context, drawList, image.Min, image.Max, isPickPress);
+        if (!a_isInputBlocked)
+        {
+            isGizmoManipulating = manipulate_scene_object(a_context, a_state, a_actions, drawList, image.Min, image.Max,
+                                                          isToolbarInput);
+        }
+    }
+    else if (!a_isInputBlocked)
+    {
+        finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
+    }
+    pick_scene_object(a_state, a_actions, image, isImageHovered, isPickBlocked || isGizmoManipulating, hoveredCamera);
+    if (isVisible && !a_isInputBlocked && !isToolbarInput && !isGizmoManipulating && ImGui::IsItemHovered())
+    {
+        navigate_scene_view(a_context, a_actions);
+    }
+    if (toolbar)
+    {
+        draw_scene_gizmo_toolbar(a_context, a_state, *toolbar, labels, hasTransform);
+    }
+    return isVisible;
+}
+
+bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, std::optional<math::float2> &a_pointer,
+                    std::optional<std::array<float, 4>> &a_clientRect)
+{
+    set_view_panel_position(a_context, true);
+    if (a_focusOnPlay)
+    {
+        ImGui::SetNextWindowFocus();
+    }
+    PanelScope panel(a_context.text("Game View##EditorGameView", "ゲームビュー###Game View##EditorGameView"),
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar |
+                         (a_context.isPlaying ? ImGuiWindowFlags_NoNavInputs : 0));
+    if (!panel.is_visible())
+    {
+        return false;
+    }
     if (!a_context.isProjectOpen)
     {
         ImGui::TextUnformatted(a_context.text("Open a project from File > Open Project...",
                                               "「ファイル」→「プロジェクトを開く...」から開いてください。"));
-        return;
+        return false;
     }
-    if (!a_context.isSceneViewEnabled || a_context.sceneTextureId == 0)
+    if (!a_context.isSceneViewEnabled)
     {
-        ImGui::TextUnformatted(a_context.text("Scene View unavailable.", "シーンビューを利用できません。"));
-        return;
+        ImGui::TextUnformatted(a_context.text("Game View unavailable.", "ゲームビューを利用できません。"));
+        return false;
     }
-    {
-        EditorDisabledScope disabled(!a_context.sceneViewCamera);
-        if (ImGui::SmallButton(a_context.text("Scene camera", "シーンカメラ###Scene camera")))
-            emit_editor_action(a_actions, EditorActionKind::ResetSceneViewCamera);
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled(a_context.sceneViewCamera ? a_context.text("Editor camera", "エディターカメラ")
-                                                  : a_context.text("Scene camera", "シーンカメラ"));
     if (a_context.isPlaying)
     {
-        ImGui::SameLine();
         ImGui::TextUnformatted(a_context.script.isWaitingForDebugger
                                    ? a_context.text("Waiting for debugger", "デバッガーの接続待ち")
                                : a_context.isPlayBusy ? a_context.text("Play transition...", "再生状態を切り替え中...")
                                                       : a_context.text("Playing", "再生中"));
+        ImGui::TextDisabled(a_context.text("Click the image to send game input.",
+                                           "画像をクリックするとゲームに入力できます。"));
     }
-    ImGui::TextDisabled(a_context.text("RMB + WASD/QE: move | RMB drag: look | Wheel: dolly",
-                                       "右ボタン＋WASD/QE で移動、右ドラッグで視点変更、ホイールで前後移動"));
-    const auto available = ImGui::GetContentRegionAvail();
-    if (available.x <= 0 || available.y <= 0)
-        return;
-    const float aspect = width / height;
-    ImVec2 size{available.x, available.x / aspect};
-    if (size.y > available.y)
-        size = {available.y * aspect, available.y};
-    const auto cursor = ImGui::GetCursorPos();
-    ImGui::SetCursorPos({cursor.x + (available.x - size.x) * 0.5f, cursor.y + (available.y - size.y) * 0.5f});
-    ImGui::Image(ImTextureRef(static_cast<ImTextureID>(a_context.sceneTextureId)), size);
-    navigate_scene_view(a_context, a_actions);
+    const bool isVisible = draw_view_image(a_context, a_context.gameTextureId);
+    if (isVisible && a_context.isPlaying && !a_context.isPlayBusy && ImGui::IsItemHovered() &&
+        !ImGui::IsAnyItemActive())
+    {
+        // Image は Active ID を持たないため、クリックで Game View に明示的に Focus を移す
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+        {
+            ImGui::SetWindowFocus();
+        }
+        if (ImGui::IsWindowFocused())
+        {
+            // Game View の余白と DPI を除き、描画画像の左上からの位置を子プロセスへ渡す
+            const ImRect image{ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+            const auto mouse = ImGui::GetIO().MousePos;
+            a_pointer = math::float2{std::clamp((mouse.x - image.Min.x) / image.GetWidth(), 0.0f, 1.0f),
+                                      std::clamp((mouse.y - image.Min.y) / image.GetHeight(), 0.0f, 1.0f)};
+            // OS の押下と ImGui の押下通知は異なる Frame に届くことがある。画像の Client 内矩形で合わせる
+            const auto *viewport = ImGui::GetWindowViewport();
+            if (viewport->Size.x > 0.0f && viewport->Size.y > 0.0f && image.GetWidth() > 0.0f && image.GetHeight() > 0.0f)
+            {
+                a_clientRect = std::array{(image.Min.x - viewport->Pos.x) / viewport->Size.x,
+                                          (image.Min.y - viewport->Pos.y) / viewport->Size.y,
+                                          image.GetWidth() / viewport->Size.x, image.GetHeight() / viewport->Size.y};
+            }
+        }
+    }
+    return isVisible;
 }
 
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state)

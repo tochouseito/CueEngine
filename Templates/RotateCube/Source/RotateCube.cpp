@@ -8,6 +8,20 @@ namespace
 class RotateCubeBehaviour final : public cue::Behaviour
 {
   public:
+    /// @brief 使用する Camera を明示する。Scene の展開で選択状態は変わらない
+    void start() override
+    {
+        auto camera = find_by_name("Camera");
+        if (!camera.has_value())
+        {
+            throw *camera.try_error();
+        }
+        auto selected = camera.try_value()->set_main_camera();
+        if (!selected.has_value())
+        {
+            throw *selected.try_error();
+        }
+    }
     /// @brief 公開 Schema の設定を受け取る。変更途中の実行 Instance を黙って継続しない
     [[nodiscard]] cue::Result<void> set_property(std::string_view a_id,
                                                  const cue::ScriptPropertyValue &a_value) override

@@ -2,34 +2,87 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <cstddef>
+#include <initializer_list>
+#include <limits>
 #include <new>
+#include <utility>
 
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12RenderDevice.h>
+#include <Foundation/Uuid.h>
+#include <Jobs/JobSystem.h>
 
 namespace cue::dx12
 {
+/// @brief GPU の参照終了後に、Worker が転送元だけを破棄する
+struct RetiredSceneUploads final
+{
+    SceneUploadReservation textures;
+    SceneUploadReservation records;
+    // 既定 Slot は転送されないため、拡張 Table の Slot 数で Material の 1 枚も収まる
+    std::array<std::unique_ptr<DX12GpuResource>, k_extendedSceneTextureCount> buffers;
+
+    /// @brief 全 Buffer を実際に返してから、新たな転送に容量を譲る
+    void release() noexcept
+    {
+        for (auto &buffer : buffers)
+        {
+            buffer.reset();
+        }
+        textures.shrink(0);
+        records.shrink(0);
+    }
+};
+
+/// @brief 提出した Copy の宛先と転送元を Command の完了まで維持する
+struct SceneMaterialTransfer final
+{
+    std::shared_ptr<const SceneMaterialSet> materials;
+    SceneUploadReservation textureReservation;
+    SceneUploadReservation recordReservation;
+    std::vector<DX12TextureUpload> textures;
+    std::unique_ptr<DX12GpuResource> staging;
+    std::shared_ptr<RetiredSceneUploads> retirement;
+};
+
 namespace
 {
-constexpr std::size_t k_maxMaterialAssets = 4095;
-constexpr std::uint64_t k_textureByteBudget = 256ull * 1024 * 1024;
+static_assert(sizeof(MetallicRoughness) == 8 && offsetof(MetallicRoughness, roughness) == 4);
+static_assert(sizeof(SceneMaterialRecord) == 40 && offsetof(SceneMaterialRecord, textureIndex) == 16 &&
+              offsetof(SceneMaterialRecord, metallicRoughnessBinding) == 20 &&
+               offsetof(SceneMaterialRecord, metallicRoughness) == 24 &&
+               offsetof(SceneMaterialRecord, alphaMode) == 32 && offsetof(SceneMaterialRecord, alphaCutoff) == 36);
 
-/// @brief StructuredBuffer の各要素の Layout と対応する描画値
-struct MaterialRecord final
+/// @brief 用途に関係なく同じ UUID・同じ内容の Texture を一度だけ準備する
+[[nodiscard]] Result<void> register_texture_source(sceneTextureSources &a_sources,
+    const std::shared_ptr<const TextureResource> &a_resource)
 {
-    std::array<float, 4> baseColor;
-    std::uint32_t textureIndex = 0;
-};
-static_assert(sizeof(MaterialRecord) == 20 && offsetof(MaterialRecord, textureIndex) == 16);
+    using R = Result<void>;
+    if (!a_resource)
+    {
+        return R::success();
+    }
+    const auto &assetId = a_resource->assetId;
+    if (!is_valid_uuid_text(assetId))
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_id:" + assetId});
+    }
+    const auto [texture, inserted] = a_sources.try_emplace(assetId, a_resource);
+    if (!inserted && !same_scene_texture(*texture->second, *a_resource))
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_conflict:" + assetId});
+    }
+    return R::success();
+}
 
-/// @brief 提出が始まった Copy の宛先と転送元を Command の完了まで維持する
-struct MaterialTransfer final
+/// @brief 同じ描画世代の Table から Shader が参照する Slot を求める
+[[nodiscard]] std::uint32_t texture_index(const DX12TextureTable &a_table,
+    const std::shared_ptr<const TextureResource> &a_texture) noexcept
 {
-    std::shared_ptr<SceneMaterialSet> materials;
-    std::vector<std::unique_ptr<DX12GpuResource>> staging;
-};
+    return a_texture ? a_table.shader_index(a_table.find(a_texture->assetId)) : 0;
+}
 
 /// @brief 描画時の読み取りへ引き渡せるよう Copy の前後を COMMON で揃える
 void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D3D12_RESOURCE_STATES a_before,
@@ -41,96 +94,13 @@ void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D
     a_list.ResourceBarrier(1, &barrier);
 }
 
-/// @brief 2D Texture の Row Pitch を埋めた転送を記録し、SRV を固定 Slot に登録する
-Result<void> transfer_texture(ID3D12Device &a_device, ID3D12GraphicsCommandList &a_list, DX12GpuResource &a_staging,
-                              const SceneTextureRgba8 &a_data, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &a_layout,
-                              ID3D12Resource &a_destination, D3D12_CPU_DESCRIPTOR_HANDLE a_view)
-{
-    const std::size_t rowSize = std::size_t(a_data.width) * 4;
-    const std::size_t rowPitch = a_layout.Footprint.RowPitch;
-    // Footprint が要求する Padding をまとめて初期化し、Map は Texture ごとに一度だけ呼ぶ
-    std::vector<std::byte> padded(static_cast<std::size_t>(a_staging.buffer_size()));
-    for (std::uint32_t row = 0; row < a_data.height; ++row)
-    {
-        std::memcpy(padded.data() + row * rowPitch, a_data.pixels.data() + row * rowSize, rowSize);
-    }
-    auto written = a_staging.write(0, padded);
-    if (!written.has_value())
-        return written;
-
-    D3D12_TEXTURE_COPY_LOCATION source{};
-    source.pResource = a_staging.resource();
-    source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    source.PlacedFootprint = a_layout;
-    D3D12_TEXTURE_COPY_LOCATION destination{};
-    destination.pResource = &a_destination;
-    destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    // Copy Queue の Texture layout は COMMON のまま暗黙に Copy 書込みへ昇格し、提出完了で復帰する
-    a_list.CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-    view.Format = a_destination.GetDesc().Format;
-    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    view.Texture2D.MipLevels = 1;
-    a_device.CreateShaderResourceView(&a_destination, &view, a_view);
-    return Result<void>::success();
-}
-
-/// @brief 読取専用の RGBA8 Texture と対応する転送資源を作り、Copy の参照へ追加する
-Result<void> upload_texture(ID3D12Device &a_device, ID3D12GraphicsCommandList &a_list, MaterialTransfer &a_transfer,
-                            const SceneTextureRgba8 &a_texture, D3D12_CPU_DESCRIPTOR_HANDLE a_view,
-                            std::uint64_t &a_allocatedTextureBytes)
+/// @brief Material レコードの新しい世代を転送可能な状態にする
+[[nodiscard]] Result<void> prepare_records(ID3D12Device &a_device, SceneMaterialSet &a_materials,
+                                          SceneMaterialTransfer &a_transfer)
 {
     using R = Result<void>;
-    if (a_texture.width == 0 || a_texture.height == 0 ||
-        a_texture.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        a_texture.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        a_texture.pixels.size() != std::uint64_t(a_texture.width) * a_texture.height * 4)
-        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_size"});
-
-    D3D12_RESOURCE_DESC description{};
-    description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    description.Width = a_texture.width;
-    description.Height = a_texture.height;
-    description.DepthOrArraySize = 1;
-    description.MipLevels = 1;
-    description.SampleDesc.Count = 1;
-    description.Format = a_texture.isSrgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    std::uint64_t size = 0;
-    a_device.GetCopyableFootprints(&description, 0, 1, 0, &footprint, nullptr, nullptr, &size);
-    if (size == 0 || size > k_textureByteBudget - a_allocatedTextureBytes)
-        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_budget"});
-
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-    const auto created = a_device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                           IID_PPV_ARGS(&texture));
-    if (FAILED(created))
-        return R::failure({ErrorCategory::PlatformFailure, "SceneMaterials.create_texture", created});
-    texture->SetName(L"CueEngine Base Color Texture");
-    auto staging = DX12GpuResource::create_buffer(a_device, {size, GpuMemoryUsage::Upload},
-                                                  L"CueEngine Base Color Upload");
-    if (!staging.has_value())
-        return R::failure(*staging.try_error());
-    a_transfer.materials->textures.push_back(std::move(texture));
-    a_transfer.staging.push_back(staging.take_value());
-    auto uploaded = transfer_texture(a_device, a_list, *a_transfer.staging.back(), a_texture, footprint,
-                                     *a_transfer.materials->textures.back().Get(), a_view);
-    if (uploaded.has_value())
-        a_allocatedTextureBytes += size;
-    return uploaded;
-}
-
-/// @brief Root SRV が参照する Material の連続レコードを Default Heap へ転送する
-Result<void> upload_records(ID3D12Device &a_device, ID3D12GraphicsCommandList &a_list, MaterialTransfer &a_transfer,
-                            std::span<const MaterialRecord> a_records)
-{
-    using R = Result<void>;
-    const auto bytes = std::as_bytes(a_records);
+    // Root SRV が読む連続レコード用に、新しい Default Buffer と転送元の Upload Buffer を用意する
+    const auto bytes = std::as_bytes(std::span{a_materials.values});
     auto destination = DX12GpuResource::create_buffer(a_device, {bytes.size()}, L"CueEngine Material Table");
     if (!destination.has_value())
         return R::failure(*destination.try_error());
@@ -141,125 +111,283 @@ Result<void> upload_records(ID3D12Device &a_device, ID3D12GraphicsCommandList &a
     auto written = (*staging.try_value())->write(0, bytes);
     if (!written.has_value())
         return written;
-    a_transfer.materials->records = destination.take_value();
-    a_transfer.staging.push_back(staging.take_value());
-    auto &target = *a_transfer.materials->records->resource();
-    transition(a_list, target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    a_list.CopyBufferRegion(&target, 0, a_transfer.staging.back()->resource(), 0, bytes.size());
-    transition(a_list, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    a_materials.records = destination.take_value();
+    a_transfer.staging = staging.take_value();
     return R::success();
 }
 
-/// @brief Tier 1 でも Table 全域を参照可能にし、未登録 Slot を Null Descriptor で埋める
-Result<void> initialize_heap(ID3D12Device &a_device, SceneMaterialSet &a_materials)
+/// @brief Texture と Material の変更分を同じ Copy Queue に提出し、完了点を所有して返す
+[[nodiscard]] Result<commandCompletion> submit_transfers(DX12Backend &a_backend,
+    const std::shared_ptr<SceneMaterialTransfer> &a_transfer, SceneAssetTransferCounts &a_transfers)
 {
-    D3D12_DESCRIPTOR_HEAP_DESC desc{};
-    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    desc.NumDescriptors = k_sceneTextureCount;
-    const auto created = a_device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(&a_materials.heap));
-    if (FAILED(created))
-        return Result<void>::failure({ErrorCategory::PlatformFailure, "SceneMaterials.create_heap", created});
-    a_materials.heap->SetName(L"CueEngine Scene Texture Descriptors");
-    D3D12_SHADER_RESOURCE_VIEW_DESC emptyView{};
-    emptyView.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    emptyView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    emptyView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    emptyView.Texture2D.MipLevels = 1;
-    const auto stride = a_device.GetDescriptorHandleIncrementSize(desc.Type);
-    auto handle = a_materials.heap->GetCPUDescriptorHandleForHeapStart();
-    for (std::uint32_t index = 0; index < k_sceneTextureCount; ++index)
+    using R = Result<commandCompletion>;
+    auto queueResult = a_backend.get_queue_pool()->acquire(QueueType::Copy);
+    if (!queueResult.has_value())
+        return R::failure(*queueResult.try_error());
+    auto queue = queueResult.take_value();
+    auto &commands = *a_backend.get_command_pool();
+    auto commandResult = commands.acquire(QueueType::Copy);
+    if (!commandResult.has_value())
+        return R::failure(*commandResult.try_error());
+    auto command = commandResult.take_value();
+    auto *native = dynamic_cast<DX12GpuCommandContext *>(command.get());
+    if (!native)
+        return R::failure({ErrorCategory::InvalidState, "SceneMaterials.command"});
+
+    // Copy が GPU に渡った後にエラーが起きても、CommandPool が完了まで資源を保持する
+    auto retained = native->retain(a_transfer);
+    if (!retained.has_value())
+        return R::failure(*retained.try_error());
+    auto &list = *native->command_list();
+    for (const auto &texture : a_transfer->textures)
+        texture.record(list);
+    if (a_transfer->staging)
     {
-        a_device.CreateShaderResourceView(nullptr, &emptyView, handle);
-        handle.ptr += stride;
+        auto &target = *a_transfer->materials->records->resource();
+        transition(list, target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list.CopyBufferRegion(&target, 0, a_transfer->staging->resource(), 0, a_transfer->staging->buffer_size());
+        transition(list, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     }
-    return Result<void>::success();
+    auto closed = command->close();
+    if (!closed.has_value())
+        return R::failure(std::move(*closed.try_error()));
+    auto submitted = commands.submit(*queue, *command);
+    if (!submitted.has_value())
+        return R::failure(*submitted.try_error());
+    a_transfers.textures += a_transfer->textures.size();
+    if (a_transfer->staging)
+        ++a_transfers.materialBuffers;
+    return submitted;
 }
 } // namespace
 
-/// @brief Copy Queue の完了点で Texture と Material の同じ世代をまとめて公開する
-Result<std::shared_ptr<const SceneMaterialSet>> create_scene_materials(DX12Backend &a_backend,
-                                                                      std::span<const SceneMaterialDesc> a_materials)
+void SceneMaterialUpdate::release_staging() noexcept
 {
-    using R = Result<std::shared_ptr<const SceneMaterialSet>>;
-    if (a_materials.size() > k_maxMaterialAssets)
-        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.capacity"});
+    if (!transfer)
+        return;
+    // Command Pool 側が同じ提出レコードを保持中でも、Copy の完了後なら Upload Buffer を直ちに返せる
+    transfer->textures.clear();
+    transfer->staging.reset();
+    transfer->textureReservation.shrink(0);
+    transfer->recordReservation.shrink(0);
+    transfer->materials.reset();
+    transfer->retirement.reset();
+    transfer.reset();
+}
+
+Result<bool> SceneMaterialUpdate::retire_staging(JobSystem &a_jobs)
+{
+    using R = Result<bool>;
+    if (!transfer)
+    {
+        return R::success(true);
+    }
     try
     {
-        const auto &resources = *a_backend.get_resource_context();
-        auto &device = *resources.device.device();
-        auto transfer = std::make_shared<MaterialTransfer>();
-        transfer->materials = std::make_shared<SceneMaterialSet>();
-        auto heap = initialize_heap(device, *transfer->materials);
-        if (!heap.has_value())
-            return R::failure(*heap.try_error());
-        auto queueResult = a_backend.get_queue_pool()->acquire(QueueType::Copy);
-        if (!queueResult.has_value())
-            return R::failure(*queueResult.try_error());
-        auto queue = queueResult.take_value();
-        auto &commands = *a_backend.get_command_pool();
-        auto commandResult = commands.acquire(QueueType::Copy);
-        if (!commandResult.has_value())
-            return R::failure(*commandResult.try_error());
-        auto command = commandResult.take_value();
-        auto *native = dynamic_cast<DX12GpuCommandContext *>(command.get());
-        if (!native)
-            return R::failure({ErrorCategory::InvalidState, "SceneMaterials.command"});
-        auto retained = native->retain(transfer);
-        if (!retained.has_value())
-            return R::failure(*retained.try_error());
+        if (!transfer->retirement)
+        {
+            auto retired = std::make_shared<RetiredSceneUploads>();
+            retired->textures = std::move(transfer->textureReservation);
+            retired->records = std::move(transfer->recordReservation);
+            std::size_t index = 0;
+            for (auto &texture : transfer->textures)
+            {
+                retired->buffers[index++] = std::move(texture.staging);
+            }
+            retired->buffers[index] = std::move(transfer->staging);
+            transfer->retirement = std::move(retired);
+        }
+        // 満杯時に Job の捕捉が破棄されても、次回の提出まで転送元と予約を保持する
+        auto queued = a_jobs.submit([retired = transfer->retirement](std::stop_token)
+        {
+            retired->release();
+            return Result<void>::success();
+        });
+        if (!queued.has_value())
+        {
+            const auto &error = *queued.try_error();
+            return error.operation == "JobSystem.submit.full" ? R::success(false) : R::failure(error);
+        }
+        release_staging();
+        return R::success(true);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "SceneMaterials.retirement_allocation"});
+    }
+}
 
-        const auto stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        const auto viewStart = transfer->materials->heap->GetCPUDescriptorHandleForHeapStart();
-        std::uint64_t allocatedTextureBytes = 0;
-        std::map<const SceneTextureRgba8 *, std::uint32_t> textureSlots;
-        std::vector<MaterialRecord> records{{{1, 1, 1, 1}, 0}};
-        records.reserve(a_materials.size() + 1);
+Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
+    const DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
+    std::span<const SceneMaterialDesc> a_materials, bool a_keepUnusedTextures, std::stop_token a_stop,
+    const std::shared_ptr<SceneUploadBudget> &a_budget)
+{
+    using R = Result<SceneMaterialUpdate>;
+    // ID 0 は既定 Material に割り当て、GPU の Index と CPU Buffer が表現できる範囲を超えない
+    if (a_materials.size() > (std::numeric_limits<std::uint32_t>::max)() ||
+        a_materials.size() >= std::vector<SceneMaterialRecord>{}.max_size())
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.capacity"});
+    }
+    try
+    {
+        // Material の Asset ID と Texture の内容を確認してから GPU 資源を準備する
+        auto materials = std::make_shared<SceneMaterialSet>();
+        sceneTextureSources textureSources;
         for (const auto &material : a_materials)
         {
+            if (a_stop.stop_requested())
+            {
+                return R::failure({ErrorCategory::InvalidState, "SceneMaterials.prepare.cancelled"});
+            }
             if (material.assetId.empty() || !std::ranges::all_of(material.baseColor, [](float a_value)
-                { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }))
+                { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }) ||
+                 (material.metallicRoughness && !is_valid_metallic_roughness(*material.metallicRoughness)) ||
+                 !is_valid_material_alpha(material.alpha))
                 return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.definition:" + material.assetId});
-            if (!transfer->materials->ids.emplace(material.assetId, static_cast<std::uint32_t>(records.size())).second)
+            const auto index = static_cast<std::uint32_t>(materials->ids.size()) + 1;
+            if (!materials->ids.emplace(material.assetId, index).second)
                 return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.duplicate_id:" + material.assetId});
 
-            std::uint32_t textureIndex = 0;
-            if (material.texture)
+            // sRGB 変換された値や、B Channel を持たない形式を係数へ乗算しない
+            const auto &factorTexture = material.metallicRoughnessTexture;
+            if (factorTexture && (!material.metallicRoughness ||
+                factorTexture->data.colorSpace != TextureColorSpace::Linear ||
+                factorTexture->data.format == TextureFormat::Bc4 || factorTexture->data.format == TextureFormat::Bc5))
             {
-                const auto [slot, isNew] = textureSlots.try_emplace(
-                    material.texture.get(), static_cast<std::uint32_t>(textureSlots.size()) + 1);
-                textureIndex = slot->second;
-                if (textureIndex >= k_sceneTextureCount)
-                    return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.texture_capacity"});
-                if (isNew)
+                return R::failure({ErrorCategory::InvalidArgument,
+                                   "SceneMaterials.metallic_roughness_texture:" + material.assetId});
+            }
+            for (const auto *resource : {&material.texture, &factorTexture})
+            {
+                auto registered = register_texture_source(textureSources, *resource);
+                if (!registered.has_value())
                 {
-                    const D3D12_CPU_DESCRIPTOR_HANDLE view{viewStart.ptr + std::size_t(stride) * textureIndex};
-                    auto uploaded = upload_texture(device, *native->command_list(), *transfer, *material.texture,
-                                                   view, allocatedTextureBytes);
-                    if (!uploaded.has_value())
-                        return R::failure(*uploaded.try_error());
+                    return R::failure(std::move(*registered.try_error()));
                 }
             }
-            records.push_back({material.baseColor, textureIndex});
         }
-        auto uploaded = upload_records(device, *native->command_list(), *transfer, records);
-        if (!uploaded.has_value())
-            return R::failure(*uploaded.try_error());
-        auto closed = command->close();
-        if (!closed.has_value())
-            return R::failure(*closed.try_error());
-        auto submitted = commands.submit(*queue, *command);
-        if (!submitted.has_value())
-            return R::failure(*submitted.try_error());
-        auto waited = (*submitted.try_value())->wait();
-        if (!waited.has_value())
-            return R::failure(*waited.try_error());
-        transfer->staging.clear();
-        return R::success(std::move(transfer->materials));
+
+        auto textureUpdate = a_texturePool.prepare(a_device, textureSources,
+                                                   !a_keepUnusedTextures || a_materials.empty(), a_stop, a_budget);
+        if (!textureUpdate.has_value())
+            return R::failure(*textureUpdate.try_error());
+        auto textures = textureUpdate.take_value();
+        materials->textures = std::move(textures.table);
+
+        // CPU では Texture の世代を扱い、GPU に渡す Material Record では SRV Slot へ変換する
+        materials->values.reserve(a_materials.size() + 1);
+        materials->values.push_back({{1, 1, 1, 1}, 0});
+        for (const auto &material : a_materials)
+        {
+            const bool hasMetallicRoughness = material.metallicRoughness.has_value();
+            const auto binding = hasMetallicRoughness
+                ? 1 + texture_index(*materials->textures, material.metallicRoughnessTexture) : 0;
+            materials->values.push_back({material.baseColor, texture_index(*materials->textures, material.texture),
+                                         binding,
+                                          material.metallicRoughness.value_or(MetallicRoughness{}),
+                                          static_cast<std::uint32_t>(material.alpha.mode), material.alpha.cutoff});
+            materials->hasMetallicRoughness |= hasMetallicRoughness;
+        }
+
+        const bool recordsChanged = !a_previous || a_previous->values != materials->values;
+        if (!recordsChanged)
+        {
+            if (a_previous->textures == materials->textures && a_previous->ids == materials->ids)
+                return R::success({a_previous, {}, {}});
+            materials->records = a_previous->records;
+        }
+
+        // SRV が同じ Slot のまま Texture だけ差し替わる場合は、既存の Material Buffer を再利用する
+        if (recordsChanged || !textures.uploads.empty())
+        {
+            auto transfer = std::make_shared<SceneMaterialTransfer>();
+            transfer->materials = materials;
+            transfer->textures = std::move(textures.uploads);
+            transfer->textureReservation = std::move(textures.reservation);
+            if (recordsChanged)
+            {
+                auto reservation = SceneUploadReservation::create(a_budget,
+                    materials->values.size() * sizeof(SceneMaterialRecord));
+                if (!reservation.has_value())
+                {
+                    return R::failure(std::move(*reservation.try_error()));
+                }
+                transfer->recordReservation = reservation.take_value();
+                auto prepared = prepare_records(a_device, *materials, *transfer);
+                if (!prepared.has_value())
+                    return R::failure(*prepared.try_error());
+            }
+            return R::success({std::move(materials), {}, std::move(transfer)});
+        }
+        return R::success({std::move(materials), {}, {}});
     }
     catch (const std::bad_alloc &)
     {
         return R::failure({ErrorCategory::PlatformFailure, "SceneMaterials.create_allocation"});
     }
+}
+
+Result<void> submit_scene_materials(DX12Backend &a_backend, SceneMaterialUpdate &a_update,
+                                   SceneAssetTransferCounts &a_transfers)
+{
+    using R = Result<void>;
+    try
+    {
+        if (a_update.transfer)
+        {
+            auto submitted = submit_transfers(a_backend, a_update.transfer, a_transfers);
+            if (!submitted.has_value())
+            {
+                return R::failure(std::move(*submitted.try_error()));
+            }
+            a_update.completion = submitted.take_value();
+        }
+        return R::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "SceneMaterials.submit_allocation"});
+    }
+}
+
+Result<SceneMaterialUpdate> submit_scene_materials(DX12Backend &a_backend,
+    const DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
+    std::span<const SceneMaterialDesc> a_materials, SceneAssetTransferCounts &a_transfers, bool a_keepUnusedTextures,
+    const std::shared_ptr<SceneUploadBudget> &a_budget)
+{
+    auto &device = *a_backend.get_resource_context()->device.device();
+    auto prepared = prepare_scene_materials(device, a_texturePool, a_previous, a_materials, a_keepUnusedTextures,
+                                            {}, a_budget);
+    if (!prepared.has_value())
+    {
+        return prepared;
+    }
+    auto submitted = submit_scene_materials(a_backend, *prepared.try_value(), a_transfers);
+    if (!submitted.has_value())
+    {
+        return Result<SceneMaterialUpdate>::failure(std::move(*submitted.try_error()));
+    }
+    return prepared;
+}
+
+Result<std::shared_ptr<const SceneMaterialSet>> create_scene_materials(DX12Backend &a_backend,
+    const DX12TexturePool &a_texturePool, const std::shared_ptr<const SceneMaterialSet> &a_previous,
+    std::span<const SceneMaterialDesc> a_materials, SceneAssetTransferCounts &a_transfers, bool a_keepUnusedTextures)
+{
+    using R = Result<std::shared_ptr<const SceneMaterialSet>>;
+    auto submitted =
+        submit_scene_materials(a_backend, a_texturePool, a_previous, a_materials, a_transfers, a_keepUnusedTextures);
+    if (!submitted.has_value())
+        return R::failure(std::move(*submitted.try_error()));
+    auto update = submitted.take_value();
+    if (update.completion)
+    {
+        auto waited = update.completion->wait();
+        if (!waited.has_value())
+            return R::failure(std::move(*waited.try_error()));
+    }
+    update.release_staging();
+    return R::success(std::move(update.materials));
 }
 } // namespace cue::dx12

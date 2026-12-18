@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -96,6 +97,10 @@ public:
     /// @brief Render Thread で Present API と DXGI 統計の所有値を取得する
     [[nodiscard]] PresentationTiming timing() const noexcept;
 
+    /// @brief Owner Window の Monitor / mode 変更を次の Present 統計取得へ通知する
+    /// Message Thread から呼べる。Render Thread は次の Present で旧統計世代を破棄する
+    void notify_display_change() noexcept;
+
     /// @brief GPU 完了後に BackBuffer と RTV を新しい非零寸法で作り直す
     ///
     /// 呼出前に Graph、外部 View と Command の旧 BackBuffer 参照を解除する
@@ -134,5 +139,6 @@ private:
   std::optional<DXGI_FRAME_STATISTICS> m_previousStatistics;
   HWND m_window = nullptr;
   HMONITOR m_monitor = nullptr;
+  std::atomic<bool> m_displayChangePending = true;
 };
 } // namespace cue::dx12

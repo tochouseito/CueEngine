@@ -1,14 +1,26 @@
+#include <SceneRuntime/GameUiLayout.h>
+#include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <Assets/AssetId.h>
+#include <Assets/EffectAsset.h>
+#include <Assets/PrefabData.h>
+#include <Foundation/GameInput.h>
 #include <Runtime/Components/CameraComponent.h>
+#include <Runtime/Components/EffectComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
+#include <Scene/Prefab.h>
 
 #include "SceneFixtures.h"
 
@@ -24,7 +36,7 @@ namespace
         }                                                                                                              \
     } while (false)
 
-/// @brief Camera / Mesh の Schema を復元し、未知・部分設定・Transform 欠落を拒否する
+/// @brief Camera / Mesh の Schema を復元し、Transform が省略された Object に単位姿勢を補う
 bool verify_components()
 {
     const std::string text =
@@ -58,22 +70,41 @@ bool verify_components()
     }
     auto noTransform = scene.try_value()->descriptor();
     noTransform.objects[0].transform.reset();
-    CHECK(!cue::Scene::create(std::move(noTransform)).has_value());
+    auto completed = cue::Scene::create(std::move(noTransform));
+    CHECK(completed.has_value() && completed.try_value()->descriptor().objects[0].transform);
     auto duplicate = text + "camera.near=1\n";
     CHECK(!cue::Scene::parse(duplicate).has_value());
 
     auto created = cue::World::create();
     CHECK(created.has_value());
     auto world = created.take_value();
-    auto instance = cue::instantiate_scene(*scene.try_value(), *world);
+    auto instance = cue::instantiate_scene(*completed.try_value(), *world);
     CHECK(instance.has_value() && world->initialize().has_value());
     auto entity = world->find_by_id(*instance.try_value(), cue::tests::k_cubeId);
     CHECK(entity.has_value());
     auto camera = world->get_component<cue::CameraComponent>(*entity.try_value());
     auto mesh = world->get_component<cue::MeshRendererComponent>(*entity.try_value());
+    auto transform = world->get_component<cue::TransformComponent>(*entity.try_value());
     CHECK(camera.has_value() && mesh.has_value());
+    CHECK(transform.has_value() && (*transform.try_value())->local().position == cue::math::float3{} &&
+          (*transform.try_value())->local().scale == (cue::math::float3{1, 1, 1}));
     CHECK((*camera.try_value())->projection().nearClip == object.camera->nearClip &&
           (*mesh.try_value())->mesh_id() == cue::k_cubeMeshId);
+
+    // 実行中の描画設定も保存値と同じ範囲で検証し、不正な変更では現行値を残す
+    auto &view = **camera.try_value();
+    CHECK(view.set_projection({0.75f, 0.2f, 100.0f}).has_value());
+    CHECK(!view.set_projection({0.75f, 100.0f, 0.2f}).has_value() && view.projection().nearClip == 0.2f);
+    auto &renderable = **mesh.try_value();
+    const std::array color{0.25f, 0.5f, 1.0f, 1.0f};
+    CHECK(renderable.set_base_color(color).has_value());
+    CHECK(!renderable.set_base_color(std::array{1.0f, 0.0f, std::numeric_limits<float>::infinity(), 1.0f}).has_value());
+    CHECK(renderable.base_color() == color);
+    CHECK(renderable.set_base_color({}).has_value() && !renderable.base_color());
+    constexpr std::string_view materialId = "5afc3054-baa7-4024-8c94-8464e5b1d843";
+    CHECK(renderable.set_material_override(materialId).has_value());
+    CHECK(!renderable.set_material_override("invalid").has_value() && renderable.material_override() == materialId);
+    CHECK(renderable.set_material_override({}).has_value() && renderable.material_override().empty());
     CHECK(world->shutdown().has_value());
 
     // 同じ Mesh Key で Project の UUID を保存し、World でも ID を解決せず保持する
@@ -82,11 +113,31 @@ bool verify_components()
     modelScene.replace(modelScene.find(cue::k_cubeMeshId), cue::k_cubeMeshId.size(), modelId);
     auto imported = cue::Scene::parse(modelScene);
     CHECK(imported.has_value());
-    auto persisted = imported.try_value()->serialize();
+    CHECK(!imported.try_value()->descriptor().objects[0].mesh->modelMeshIndex);
+    CHECK(!cue::Scene::parse(modelScene + "mesh.modelMeshIndex=0\n").has_value());
+    auto selectedDescriptor = imported.try_value()->descriptor();
+    selectedDescriptor.objects[0].mesh->modelMeshIndex = 0;
+    auto selected = cue::Scene::create(std::move(selectedDescriptor));
+    CHECK(selected.has_value() && selected.try_value()->descriptor().formatVersion == 11);
+    auto persisted = selected.try_value()->serialize();
     CHECK(persisted.has_value());
     auto reloaded = cue::Scene::parse(*persisted.try_value());
     CHECK(reloaded.has_value() && reloaded.try_value()->descriptor().objects[0].mesh &&
-          reloaded.try_value()->descriptor().objects[0].mesh->assetId == modelId);
+          reloaded.try_value()->descriptor().objects[0].mesh->assetId == modelId &&
+          reloaded.try_value()->descriptor().objects[0].mesh->modelMeshIndex == 0);
+    CHECK(!cue::Scene::parse(*persisted.try_value() + "mesh.modelMeshIndex=2\n").has_value());
+    auto invalid = reloaded.try_value()->descriptor();
+    invalid.objects[0].mesh->assetId = cue::k_cubeMeshId;
+    CHECK(!cue::Scene::create(std::move(invalid)).has_value());
+
+    // 同じ Object を Prefab として保存しても Model 内の Mesh Index を保つ
+    auto prefab = cue::Prefab::create(reloaded.try_value()->descriptor());
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=7\n"));
+    auto restoredPrefab = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(restoredPrefab.has_value() &&
+          restoredPrefab.try_value()->objects().descriptor().objects[0].mesh->modelMeshIndex == 0);
     auto importedWorld = cue::World::create();
     CHECK(importedWorld.has_value());
     world = importedWorld.take_value();
@@ -95,7 +146,631 @@ bool verify_components()
     auto model = world->find_by_id(*modelInstance.try_value(), cue::tests::k_cubeId);
     CHECK(model.has_value());
     auto modelMesh = world->get_component<cue::MeshRendererComponent>(*model.try_value());
-    CHECK(modelMesh.has_value() && (*modelMesh.try_value())->mesh_id() == modelId);
+    CHECK(modelMesh.has_value() && (*modelMesh.try_value())->mesh_id() == modelId &&
+          (*modelMesh.try_value())->model_mesh_index() == 0);
+    auto snapshot = cue::extract_render_scene(*world);
+    CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1 &&
+          snapshot.try_value()->objects[0].modelMeshIndex == 0);
+    CHECK(world->shutdown().has_value());
+
+    auto animatedDescriptor = reloaded.try_value()->descriptor();
+    const cue::AnimationPlayback playback{1, 0.5f, 2.0f, true, false, 0, 0.25f};
+    animatedDescriptor.objects[0].mesh->animation = playback;
+    const cue::RenderLine line{{0.0f, -1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.2f, 0.4f, 0.6f, 1.0f}};
+    animatedDescriptor.objects[0].line = line;
+    animatedDescriptor.objects[0].transform = cue::math::floatTransform{{2.0f, 0.0f, 0.0f}};
+    animatedDescriptor.objects[0].transform->scale.y = 2.0f;
+    auto animated = cue::Scene::create(animatedDescriptor);
+    CHECK(animated.has_value() && animated.try_value()->descriptor().formatVersion == 21);
+    auto animatedText = animated.try_value()->serialize();
+    CHECK(animatedText.has_value());
+    auto animatedReload = cue::Scene::parse(*animatedText.try_value());
+    CHECK(animatedReload.has_value() && animatedReload.try_value()->descriptor().objects[0].mesh->animation == playback);
+    CHECK(animatedReload.try_value()->descriptor().objects[0].line == line);
+    auto animatedPrefab = cue::Prefab::create(animatedDescriptor);
+    CHECK(animatedPrefab.has_value());
+    auto animatedPrefabText = animatedPrefab.try_value()->serialize();
+    CHECK(animatedPrefabText.has_value() && animatedPrefabText.try_value()->starts_with("prefabVersion=14\n"));
+    auto animatedPrefabReload = cue::Prefab::parse(*animatedPrefabText.try_value());
+    CHECK(animatedPrefabReload.has_value() &&
+          animatedPrefabReload.try_value()->objects().descriptor().objects[0].mesh->animation == playback);
+    CHECK(animatedPrefabReload.try_value()->objects().descriptor().objects[0].line == line);
+
+    auto animatedWorld = cue::World::create();
+    CHECK(animatedWorld.has_value());
+    world = animatedWorld.take_value();
+    auto animatedInstance = cue::instantiate_scene(*animatedReload.try_value(), *world);
+    CHECK(animatedInstance.has_value() && world->initialize().has_value());
+    auto animatedSnapshot = cue::extract_render_scene(*world);
+    CHECK(animatedSnapshot.has_value() && animatedSnapshot.try_value()->lines.size() == 1 &&
+          animatedSnapshot.try_value()->objects.size() == 1);
+    CHECK(animatedSnapshot.try_value()->lines[0] ==
+          (cue::RenderLine{{2.0f, -2.0f, 0.0f}, {2.0f, 2.0f, 0.0f}, line.color}));
+    CHECK(animatedSnapshot.try_value()->objects[0].animation &&
+          animatedSnapshot.try_value()->objects[0].animation->playback == playback);
+    auto animatedEntity = world->find_by_id(*animatedInstance.try_value(), cue::tests::k_cubeId);
+    CHECK(animatedEntity.has_value());
+    auto animatedMesh = world->get_component<cue::MeshRendererComponent>(*animatedEntity.try_value());
+    CHECK(animatedMesh.has_value());
+    auto &player = **animatedMesh.try_value();
+    player.advance_animation(0.25);
+    CHECK(player.play_animation(2, 0.0f, 1.0f, true, 0.5f).has_value());
+    CHECK(player.animation()->playback.fromClip == 1 && player.animation()->fromStartSeconds == 1.0);
+    player.advance_animation(0.125);
+    CHECK(player.set_animation_playing(false).has_value());
+    player.advance_animation(0.25);
+    CHECK(player.animation()->elapsedSeconds == 0.125);
+    CHECK(player.seek_animation(0.25f).has_value() && !player.animation()->playback.fromClip &&
+          player.animation()->playback.startSeconds == 0.25f);
+    CHECK(world->shutdown().has_value());
+    return true;
+}
+
+/// @brief SkyBox は v18 で保存し、製品索引は同じ Texture ID を一つだけ持つ
+bool verify_skybox_schema()
+{
+    auto legacy = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(legacy.has_value() && !legacy.try_value()->descriptor().skybox);
+    auto descriptor = legacy.try_value()->descriptor();
+    const cue::SceneSkyboxDescriptor skybox{"d2df3714-e31d-4b90-b779-b39c23f550cb", 1.25f, 2.0f};
+    descriptor.skybox = skybox;
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value() && scene.try_value()->descriptor().formatVersion == 18);
+    const auto text = scene.try_value()->serialize();
+    CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=18\n"));
+    auto restored = cue::Scene::parse(*text.try_value());
+    CHECK(restored.has_value() && restored.try_value()->descriptor().skybox == skybox);
+    CHECK(!cue::Prefab::create(descriptor).has_value());
+
+    const auto sceneId = cue::AssetId::parse(descriptor.sceneId, cue::AssetKind::Scene);
+    auto skyboxId = cue::AssetId::parse(skybox.textureAssetId, cue::AssetKind::Texture);
+    auto wrongKindId = cue::AssetId::parse(skybox.textureAssetId, cue::AssetKind::Material);
+    CHECK(sceneId.has_value() && skyboxId.has_value() && wrongKindId.has_value());
+    const auto bytes = std::as_bytes(std::span{*text.try_value()});
+    const std::array dependencies{skyboxId.take_value()};
+    const std::array wrongDependencies{wrongKindId.take_value()};
+    const std::array duplicateDependencies{dependencies.front(), dependencies.front()};
+    CHECK(cue::Scene::parse_packed(bytes, *sceneId.try_value(), dependencies).has_value());
+    CHECK(!cue::Scene::parse_packed(bytes, *sceneId.try_value(), {}).has_value());
+    CHECK(!cue::Scene::parse_packed(bytes, *sceneId.try_value(), wrongDependencies).has_value());
+    CHECK(!cue::Scene::parse_packed(bytes, *sceneId.try_value(), duplicateDependencies).has_value());
+
+    for (const auto &[from, to] :
+         {std::pair{"formatVersion=18", "formatVersion=17"},
+          std::pair{"skybox.rotationRadians=1.25", "skybox.rotationRadians=nan"},
+          std::pair{"skybox.intensity=2", "skybox.intensity=-1"},
+          std::pair{"skybox.intensity=2", ""},
+          std::pair{"skybox.intensity=2", "skybox.intensity=2\nskybox.intensity=1"}})
+    {
+        auto invalid = *text.try_value();
+        const auto position = invalid.find(from);
+        CHECK(position != std::string::npos);
+        invalid.replace(position, std::char_traits<char>::length(from), to);
+        CHECK(!cue::Scene::parse(invalid).has_value());
+    }
+    descriptor.skybox->isDiffuseIblEnabled = true;
+    descriptor.skybox->diffuseIblIntensity = 0.75f;
+    auto authored = cue::Scene::create(descriptor);
+    CHECK(authored.has_value() && authored.try_value()->descriptor().formatVersion == 19);
+    const auto authoringText = authored.try_value()->serialize();
+    CHECK(authoringText.has_value() &&
+          authoringText.try_value()->find("skybox.diffuseIblCoefficients=") == std::string::npos);
+    const auto reopened = cue::Scene::parse(*authoringText.try_value());
+    CHECK(reopened.has_value() && reopened.try_value()->descriptor().skybox == descriptor.skybox);
+
+    descriptor.skybox->cookedDiffuseIbl.emplace();
+    descriptor.skybox->cookedDiffuseIbl->at(3) = {-0.5f, 2.0f, 0.0f};
+    const auto cooked = cue::Scene::create(descriptor);
+    CHECK(cooked.has_value());
+    const auto cookedText = cooked.try_value()->serialize();
+    CHECK(cookedText.has_value());
+    const auto packed = cue::Scene::parse_packed(std::as_bytes(std::span{*cookedText.try_value()}),
+                                              *sceneId.try_value(), dependencies);
+    CHECK(packed.has_value() && packed.try_value()->descriptor().skybox == descriptor.skybox);
+    descriptor.skybox->isSpecularIblEnabled = true;
+    descriptor.skybox->specularIblIntensity = 0.25f;
+    descriptor.skybox->hasCookedSpecularIbl = true;
+    const auto specular = cue::Scene::create(descriptor);
+    CHECK(specular.has_value() && specular.try_value()->descriptor().formatVersion == 20);
+    const auto specularText = specular.try_value()->serialize();
+    CHECK(specularText.has_value());
+    const auto reopenedSpecular = cue::Scene::parse(*specularText.try_value());
+    CHECK(reopenedSpecular.has_value() && reopenedSpecular.try_value()->descriptor().skybox == descriptor.skybox);
+    return true;
+}
+
+/// @brief 旧 Scene に照明を追加したときの版更新と、編集・製品向けの保存契約を検証する
+bool verify_lighting_schema()
+{
+    auto legacy = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(legacy.has_value() && legacy.try_value()->descriptor().formatVersion == 1);
+    auto descriptor = legacy.try_value()->descriptor();
+    CHECK(!descriptor.ambientLight && !descriptor.objects.front().pointLight);
+    const cue::SceneAmbientLightDescriptor ambient{{0.25f, 0.5f, 1.0f}, 0.5f};
+    const cue::ScenePointLightDescriptor point{{1.0f, 0.5f, 0.25f}, 2.0f, 3.5f};
+    descriptor.ambientLight = ambient;
+    descriptor.objects.front().pointLight = point;
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value() && scene.try_value()->descriptor().formatVersion == 8);
+    auto text = scene.try_value()->serialize();
+    CHECK(text.has_value());
+    auto restored = cue::Scene::parse(*text.try_value());
+    CHECK(restored.has_value() && restored.try_value()->descriptor().ambientLight == ambient &&
+          restored.try_value()->descriptor().objects.front().pointLight == point);
+
+    for (const auto &[from, to] :
+         {std::pair{"formatVersion=8", "formatVersion=7"}, std::pair{"ambientLight.intensity=0.5", ""},
+          std::pair{"ambientLight.color=0.25,0.5,1", "ambientLight.color=0.25,0.5,2"},
+          std::pair{"pointLight.color=1,0.5,0.25", "pointLight.color=nan,0.5,0.25"},
+          std::pair{"pointLight.intensity=2", "pointLight.intensity=-1"},
+          std::pair{"pointLight.range=3.5", "pointLight.range=0"},
+          std::pair{"pointLight.range=3.5", ""},
+          std::pair{"pointLight.range=3.5", "pointLight.range=3.5\npointLight.range=2"}})
+    {
+        std::string invalid(*text.try_value());
+        const auto position = invalid.find(from);
+        CHECK(position != std::string::npos);
+        invalid.replace(position, std::char_traits<char>::length(from), to);
+        CHECK(!cue::Scene::parse(invalid).has_value());
+    }
+
+    CHECK(!cue::Prefab::create(descriptor).has_value());
+    descriptor.ambientLight.reset();
+    auto prefab = cue::Prefab::create(descriptor);
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=4\n"));
+    auto restoredPrefab = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(restoredPrefab.has_value() &&
+          restoredPrefab.try_value()->objects().descriptor().objects.front().pointLight == point);
+    auto oldPrefab = prefabText.take_value();
+    oldPrefab[std::string_view("prefabVersion=").size()] = '3';
+    CHECK(!cue::Prefab::parse(oldPrefab).has_value());
+
+    // 点光源の影を有効にした場合だけ版を進め、旧版に混入した項目や Boolean 以外の値を拒否する
+    auto shadowPoint = point;
+    shadowPoint.castsShadow = true;
+    descriptor.objects.front().pointLight = shadowPoint;
+    auto shadowScene = cue::Scene::create(descriptor);
+    CHECK(shadowScene.has_value());
+    auto shadowText = shadowScene.try_value()->serialize();
+    CHECK(shadowText.has_value() && shadowText.try_value()->starts_with("formatVersion=16\n"));
+    auto restoredShadow = cue::Scene::parse(*shadowText.try_value());
+    CHECK(restoredShadow.has_value() && restoredShadow.try_value()->descriptor().objects.front().pointLight == shadowPoint);
+    constexpr std::string_view k_shadowSetting = "pointLight.castsShadow=true";
+    auto invalidShadow = *shadowText.try_value();
+    const auto shadowPosition = invalidShadow.find(k_shadowSetting);
+    CHECK(shadowPosition != std::string::npos);
+    invalidShadow.replace(shadowPosition, k_shadowSetting.size(), "pointLight.castsShadow=1");
+    CHECK(!cue::Scene::parse(invalidShadow).has_value());
+    shadowText.try_value()->replace(0, std::string_view("formatVersion=16").size(), "formatVersion=15");
+    CHECK(!cue::Scene::parse(*shadowText.try_value()).has_value());
+    shadowText.try_value()->erase(shadowPosition, k_shadowSetting.size() + 1);
+    auto priorScene = cue::Scene::parse(*shadowText.try_value());
+    CHECK(priorScene.has_value() && priorScene.try_value()->descriptor().objects.front().pointLight == point);
+
+    auto shadowPrefab = cue::Prefab::create(std::move(descriptor));
+    CHECK(shadowPrefab.has_value());
+    auto shadowPrefabText = shadowPrefab.try_value()->serialize();
+    CHECK(shadowPrefabText.has_value() && shadowPrefabText.try_value()->starts_with("prefabVersion=12\n"));
+    auto restoredShadowPrefab = cue::Prefab::parse(*shadowPrefabText.try_value());
+    CHECK(restoredShadowPrefab.has_value() &&
+          restoredShadowPrefab.try_value()->objects().descriptor().objects.front().pointLight == shadowPoint);
+    shadowPrefabText.try_value()->replace(0, std::string_view("prefabVersion=12").size(), "prefabVersion=11");
+    CHECK(!cue::Prefab::parse(*shadowPrefabText.try_value()).has_value());
+    const auto prefabShadowPosition = shadowPrefabText.try_value()->find(k_shadowSetting);
+    CHECK(prefabShadowPosition != std::string::npos);
+    shadowPrefabText.try_value()->erase(prefabShadowPosition, k_shadowSetting.size() + 1);
+    auto priorPrefab = cue::Prefab::parse(*shadowPrefabText.try_value());
+    CHECK(priorPrefab.has_value() && priorPrefab.try_value()->objects().descriptor().objects.front().pointLight == point);
+
+    auto worldResult = cue::World::create();
+    CHECK(worldResult.has_value());
+    auto world = worldResult.take_value();
+    auto instance = cue::instantiate_scene(*restoredShadow.try_value(), *world);
+    CHECK(instance.has_value() && world->initialize().has_value());
+    auto snapshot = cue::extract_render_scene(*world);
+    CHECK(snapshot.has_value() && snapshot.try_value()->pointLights.size() == 1 &&
+          snapshot.try_value()->pointLights.front().castsShadow == 1u);
+    CHECK(world->shutdown().has_value());
+    return true;
+}
+
+/// @brief 同一 Object の点光源と平行光源を独立して保存し、旧版で読めない項目は拒否する
+bool verify_directional_light_schema()
+{
+    auto legacy = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(legacy.has_value());
+    auto descriptor = legacy.try_value()->descriptor();
+    const cue::SceneAmbientLightDescriptor ambient{{0.125f, 0.25f, 0.5f}, 0.25f};
+    const cue::ScenePointLightDescriptor point{{0.75f, 0.25f, 0.125f}, 1.25f, 4.0f};
+    const cue::SceneDirectionalLightDescriptor first{{0.25f, 0.5f, 1.0f}, 0.75f};
+    const cue::SceneDirectionalLightDescriptor second{{1.0f, 0.25f, 0.125f}, 0.5f};
+    descriptor.ambientLight = ambient;
+    descriptor.objects[0].pointLight = point;
+    descriptor.objects[0].directionalLight = first;
+    cue::SceneObjectDescriptor fill;
+    fill.objectId = "46ca2ead-3eac-4676-902f-0f7abad92826";
+    fill.name = "Fill Light";
+    fill.directionalLight = second;
+    descriptor.objects.push_back(std::move(fill));
+
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value() && scene.try_value()->descriptor().formatVersion == 12);
+    auto packed = scene.try_value()->serialize();
+    CHECK(packed.has_value() && packed.try_value()->starts_with("formatVersion=12\n"));
+    auto id = cue::AssetId::parse(descriptor.sceneId, cue::AssetKind::Scene);
+    CHECK(id.has_value());
+    const auto bytes = std::as_bytes(std::span(packed.try_value()->data(), packed.try_value()->size()));
+    auto restored = cue::Scene::parse_packed(bytes, *id.try_value(), {});
+    CHECK(restored.has_value() && restored.try_value()->descriptor().ambientLight == ambient);
+    const auto &objects = restored.try_value()->descriptor().objects;
+    CHECK(objects[0].pointLight == point && objects[0].directionalLight == first);
+    CHECK(!objects[1].pointLight && objects[1].directionalLight == second);
+
+    for (const auto &[from, to] :
+         {std::pair{"formatVersion=12", "formatVersion=11"},
+          std::pair{"directionalLight.intensity=0.75", ""},
+          std::pair{"directionalLight.intensity=0.75", "directionalLight.intensity=-1"},
+          std::pair{"directionalLight.color=0.25,0.5,1", "directionalLight.color=0.25,0.5,2"},
+          std::pair{"directionalLight.intensity=0.75", "directionalLight.intensity=0.75\ndirectionalLight.intensity=1"}})
+    {
+        auto invalid = *packed.try_value();
+        const auto position = invalid.find(from);
+        CHECK(position != std::string::npos);
+        invalid.replace(position, std::char_traits<char>::length(from), to);
+        CHECK(!cue::Scene::parse(invalid).has_value());
+    }
+
+    descriptor.ambientLight.reset();
+    auto prefab = cue::Prefab::create(descriptor);
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=8\n"));
+    auto restoredPrefab = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(restoredPrefab.has_value());
+    const auto &prefabObjects = restoredPrefab.try_value()->objects().descriptor().objects;
+    CHECK(prefabObjects[0].pointLight == point && prefabObjects[0].directionalLight == first);
+    CHECK(prefabObjects[1].directionalLight == second);
+    (*prefabText.try_value())[std::string_view("prefabVersion=").size()] = '7';
+    CHECK(!cue::Prefab::parse(*prefabText.try_value()).has_value());
+
+    // 影を有効にした Light だけが新しい版の Scene と Prefab で設定を維持する
+    descriptor.objects[0].directionalLight->castsShadow = true;
+    auto shadowScene = cue::Scene::create(descriptor);
+    CHECK(shadowScene.has_value());
+    auto shadowText = shadowScene.try_value()->serialize();
+    CHECK(shadowText.has_value() && shadowText.try_value()->starts_with("formatVersion=13\n"));
+    const auto shadowBytes = std::as_bytes(std::span(shadowText.try_value()->data(), shadowText.try_value()->size()));
+    auto packedShadow = cue::Scene::parse_packed(shadowBytes, *id.try_value(), {});
+    CHECK(packedShadow.has_value() && packedShadow.try_value()->descriptor().objects[0].directionalLight->castsShadow &&
+          !packedShadow.try_value()->descriptor().objects[1].directionalLight->castsShadow);
+    const auto shadowPosition = shadowText.try_value()->find("castsShadow=true");
+    CHECK(shadowPosition != std::string::npos);
+    auto invalidShadow = *shadowText.try_value();
+    invalidShadow.replace(shadowPosition, std::string_view("castsShadow=true").size(), "castsShadow=1");
+    CHECK(!cue::Scene::parse(invalidShadow).has_value());
+    (*shadowText.try_value())[std::string_view("formatVersion=1").size()] = '2';
+    CHECK(!cue::Scene::parse(*shadowText.try_value()).has_value());
+
+    auto shadowPrefab = cue::Prefab::create(std::move(descriptor));
+    CHECK(shadowPrefab.has_value());
+    auto shadowPrefabText = shadowPrefab.try_value()->serialize();
+    CHECK(shadowPrefabText.has_value() && shadowPrefabText.try_value()->starts_with("prefabVersion=9\n"));
+    auto roundTripPrefab = cue::Prefab::parse(*shadowPrefabText.try_value());
+    CHECK(roundTripPrefab.has_value() &&
+          roundTripPrefab.try_value()->objects().descriptor().objects[0].directionalLight->castsShadow);
+    (*shadowPrefabText.try_value())[std::string_view("prefabVersion=").size()] = '8';
+    CHECK(!cue::Prefab::parse(*shadowPrefabText.try_value()).has_value());
+    return true;
+}
+
+/// @brief スポットライトの円錐と影設定の保存、旧版の互換性、World への実体化を検証する
+bool verify_spot_light_schema()
+{
+    auto legacy = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(legacy.has_value() && !legacy.try_value()->descriptor().objects.front().spotLight);
+    auto descriptor = legacy.try_value()->descriptor();
+    const cue::SceneSpotLightDescriptor spot{{0.5f, 0.75f, 1.0f}, 1.5f, 6.0f, 10.0f, 25.0f};
+    descriptor.objects.front().spotLight = spot;
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value());
+    auto text = scene.try_value()->serialize();
+    CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=14\n"));
+    auto restored = cue::Scene::parse(*text.try_value());
+    CHECK(restored.has_value() && restored.try_value()->descriptor().objects.front().spotLight == spot);
+    for (const auto &[from, to] : {std::pair{"formatVersion=14", "formatVersion=13"},
+        std::pair{"spotLight.range=6", "spotLight.range=-1"},
+        std::pair{"spotLight.innerAngleDegrees=10", "spotLight.innerAngleDegrees=25"},
+        std::pair{"spotLight.outerAngleDegrees=25", "spotLight.outerAngleDegrees=90"},
+        std::pair{"spotLight.outerAngleDegrees=25", ""}})
+    {
+        auto invalid = *text.try_value();
+        const auto position = invalid.find(from);
+        CHECK(position != std::string::npos);
+        invalid.replace(position, std::char_traits<char>::length(from), to);
+        CHECK(!cue::Scene::parse(invalid).has_value());
+    }
+    CHECK(!cue::is_valid_spot_light_angles(0.0f, 0.0001f));
+
+    auto prefab = cue::Prefab::create(descriptor);
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=10\n"));
+    auto restoredPrefab = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(restoredPrefab.has_value() &&
+          restoredPrefab.try_value()->objects().descriptor().objects.front().spotLight == spot);
+    prefabText.try_value()->replace(0, std::string_view("prefabVersion=10").size(), "prefabVersion=9");
+    CHECK(!cue::Prefab::parse(*prefabText.try_value()).has_value());
+
+    // 影を有効にしたときだけ版を進め、旧版に混入した影設定や Boolean 以外の値を拒否する
+    auto shadowSpot = spot;
+    shadowSpot.castsShadow = true;
+    descriptor.objects.front().spotLight = shadowSpot;
+    auto shadowScene = cue::Scene::create(descriptor);
+    CHECK(shadowScene.has_value());
+    auto shadowText = shadowScene.try_value()->serialize();
+    CHECK(shadowText.has_value() && shadowText.try_value()->starts_with("formatVersion=15\n"));
+    auto restoredShadow = cue::Scene::parse(*shadowText.try_value());
+    CHECK(restoredShadow.has_value() && restoredShadow.try_value()->descriptor().objects.front().spotLight == shadowSpot);
+    constexpr std::string_view k_shadowSetting = "spotLight.castsShadow=true";
+    auto invalidShadow = *shadowText.try_value();
+    const auto shadowPosition = invalidShadow.find(k_shadowSetting);
+    CHECK(shadowPosition != std::string::npos);
+    invalidShadow.replace(shadowPosition, k_shadowSetting.size(), "spotLight.castsShadow=1");
+    CHECK(!cue::Scene::parse(invalidShadow).has_value());
+    shadowText.try_value()->replace(0, std::string_view("formatVersion=15").size(), "formatVersion=14");
+    CHECK(!cue::Scene::parse(*shadowText.try_value()).has_value());
+
+    auto shadowPrefab = cue::Prefab::create(std::move(descriptor));
+    CHECK(shadowPrefab.has_value());
+    auto shadowPrefabText = shadowPrefab.try_value()->serialize();
+    CHECK(shadowPrefabText.has_value() && shadowPrefabText.try_value()->starts_with("prefabVersion=11\n"));
+    auto restoredShadowPrefab = cue::Prefab::parse(*shadowPrefabText.try_value());
+    CHECK(restoredShadowPrefab.has_value() &&
+          restoredShadowPrefab.try_value()->objects().descriptor().objects.front().spotLight == shadowSpot);
+    shadowPrefabText.try_value()->replace(0, std::string_view("prefabVersion=11").size(), "prefabVersion=10");
+    CHECK(!cue::Prefab::parse(*shadowPrefabText.try_value()).has_value());
+
+    auto worldResult = cue::World::create();
+    CHECK(worldResult.has_value());
+    auto world = worldResult.take_value();
+    auto instance = cue::instantiate_scene(*restoredShadow.try_value(), *world);
+    CHECK(instance.has_value() && world->initialize().has_value());
+    auto snapshot = cue::extract_render_scene(*world);
+    CHECK(snapshot.has_value() && snapshot.try_value()->spotLights.size() == 1);
+    const auto &light = snapshot.try_value()->spotLights.front();
+    const auto angles = cue::spot_light_angle_cosines(spot.innerAngleDegrees, spot.outerAngleDegrees);
+    CHECK(angles && light.color == spot.color && light.intensity == spot.intensity && light.range == spot.range &&
+          light.cosInnerAngle == angles->inner && light.cosOuterAngle == angles->outer &&
+          light.direction == (cue::math::float3{0.0f, 0.0f, -1.0f}) && light.castsShadow == 1u);
+    CHECK(world->shutdown().has_value());
+    return true;
+}
+
+/// @brief Scene と Prefab が音源の有無・保存設定を区別し、Pack 上も正しい型の依存先を要求する
+bool verify_audio_source_schema()
+{
+    auto legacy = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(legacy.has_value());
+    auto descriptor = legacy.try_value()->descriptor();
+    CHECK(!descriptor.objects.front().audioSource);
+
+    const cue::SceneAudioSourceDescriptor audio{"46ca2ead-3eac-4676-902f-0f7abad92826", 0.5f, false, true};
+    descriptor.objects.front().audioSource = audio;
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value() && scene.try_value()->descriptor().formatVersion == 9);
+    auto text = scene.try_value()->serialize();
+    CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=9\n"));
+    auto restored = cue::Scene::parse(*text.try_value());
+    CHECK(restored.has_value() && restored.try_value()->descriptor().objects.front().audioSource == audio);
+
+    auto id = cue::AssetId::parse(descriptor.sceneId, cue::AssetKind::Scene);
+    auto audioId = cue::AssetId::parse(audio.clipAssetId, cue::AssetKind::Audio);
+    auto wrongKind = cue::AssetId::parse(audio.clipAssetId, cue::AssetKind::Material);
+    CHECK(id.has_value() && audioId.has_value() && wrongKind.has_value());
+    const auto bytes = std::as_bytes(std::span(text.try_value()->data(), text.try_value()->size()));
+    CHECK(cue::Scene::parse_packed(bytes, *id.try_value(), std::span(audioId.try_value(), 1)).has_value());
+    CHECK(!cue::Scene::parse_packed(bytes, *id.try_value(), std::span(wrongKind.try_value(), 1)).has_value());
+    CHECK(!cue::Scene::parse_packed(bytes, *id.try_value(), {}).has_value());
+
+    for (const auto &[from, to] :
+         {std::pair{"formatVersion=9", "formatVersion=8"}, std::pair{"audio.volume=0.5", "audio.volume=2"},
+          std::pair{"audio.volume=0.5", "audio.volume=nan"}, std::pair{"audio.playOnStart=false", ""},
+          std::pair{"audio.loop=true", "audio.loop=1"}, std::pair{"audio.loop=true", "audio.loop=true\naudio.loop=false"}})
+    {
+        auto invalid = *text.try_value();
+        const auto position = invalid.find(from);
+        CHECK(position != std::string::npos);
+        invalid.replace(position, std::char_traits<char>::length(from), to);
+        CHECK(!cue::Scene::parse(invalid).has_value());
+    }
+
+    auto prefab = cue::Prefab::create(descriptor);
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=5\n"));
+    auto restoredPrefab = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(restoredPrefab.has_value() &&
+          restoredPrefab.try_value()->objects().descriptor().objects.front().audioSource == audio);
+    (*prefabText.try_value())[std::string_view("prefabVersion=").size()] = '4';
+    CHECK(!cue::Prefab::parse(*prefabText.try_value()).has_value());
+
+    // Editor で音源の取り込み前に空の Component を保存できるようにする
+    descriptor.objects.front().audioSource.emplace();
+    auto withEmpty = cue::Scene::create(std::move(descriptor));
+    CHECK(withEmpty.has_value());
+    auto emptyText = withEmpty.try_value()->serialize();
+    CHECK(emptyText.has_value());
+    auto emptyAudio = cue::Scene::parse(*emptyText.try_value());
+    CHECK(emptyAudio.has_value() &&
+          emptyAudio.try_value()->descriptor().objects.front().audioSource == cue::SceneAudioSourceDescriptor{});
+    return true;
+}
+
+/// @brief Effect 参照を Scene / Prefab で復元し、World の経過時間だけを描画 Snapshot へ渡す
+bool verify_effect_schema()
+{
+    constexpr std::string_view k_effectId = "6c83dfb8-5e7f-48f5-a947-2b2e0924a9f1";
+    auto source = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(source.has_value());
+    auto descriptor = source.try_value()->descriptor();
+    descriptor.objects.front().effect = cue::SceneEffectDescriptor{std::string(k_effectId), true};
+    auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value() && scene.try_value()->descriptor().formatVersion == 17);
+    auto text = scene.try_value()->serialize();
+    CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=17\n"));
+    auto restored = cue::Scene::parse(*text.try_value());
+    CHECK(restored.has_value() && restored.try_value()->descriptor().objects.front().effect ==
+          descriptor.objects.front().effect);
+    // Cook 済み Scene と Prefab も本文と索引の Effect ID が一致するときだけ公開する
+    auto sceneId = cue::AssetId::parse(descriptor.sceneId, cue::AssetKind::Scene);
+    auto effectId = cue::AssetId::parse(k_effectId, cue::AssetKind::Effect);
+    CHECK(sceneId.has_value() && effectId.has_value());
+    const auto sceneBytes = std::as_bytes(std::span{*text.try_value()});
+    const std::array dependencies{*effectId.try_value()};
+    CHECK(cue::Scene::parse_packed(sceneBytes, *sceneId.try_value(), dependencies).has_value());
+    CHECK(!cue::Scene::parse_packed(sceneBytes, *sceneId.try_value(), {}).has_value());
+    auto oldVersion = *text.try_value();
+    oldVersion.replace(0, std::string_view("formatVersion=17").size(), "formatVersion=16");
+    CHECK(!cue::Scene::parse(oldVersion).has_value());
+    auto missingAutoplay = *text.try_value();
+    const auto autoplay = missingAutoplay.find("effect.playOnStart=true\n");
+    CHECK(autoplay != std::string::npos);
+    missingAutoplay.erase(autoplay, std::string_view("effect.playOnStart=true\n").size());
+    CHECK(!cue::Scene::parse(missingAutoplay).has_value());
+
+    auto prefab = cue::Prefab::create(descriptor);
+    CHECK(prefab.has_value());
+    auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=13\n"));
+    CHECK(cue::Prefab::parse(*prefabText.try_value()).has_value());
+    const auto prefabBytes = std::as_bytes(std::span{*prefabText.try_value()});
+    cue::PrefabResource prefabResource{descriptor.sceneId, {prefabBytes.begin(), prefabBytes.end()}, {}};
+    CHECK(!cue::Prefab::parse_resource(prefabResource).has_value());
+    prefabResource.dependencies.push_back(effectId.take_value());
+    CHECK(cue::Prefab::parse_resource(prefabResource).has_value());
+    prefabText.try_value()->replace(0, std::string_view("prefabVersion=13").size(), "prefabVersion=12");
+    CHECK(!cue::Prefab::parse(*prefabText.try_value()).has_value());
+
+    auto worldResult = cue::World::create();
+    CHECK(worldResult.has_value());
+    auto world = worldResult.take_value();
+    auto instance = cue::instantiate_scene(*scene.try_value(), *world);
+    CHECK(instance.has_value() && world->initialize().has_value());
+    auto entity = world->find_by_id(*instance.try_value(), cue::tests::k_cubeId);
+    CHECK(entity.has_value());
+    auto component = world->get_component<cue::EffectComponent>(*entity.try_value());
+    CHECK(component.has_value() && (*component.try_value())->effectAssetId == k_effectId);
+    unsigned resolved = 0;
+    std::array<cue::EffectEmitterDesc, 2> emitters;
+    emitters[0].count = 5;
+    emitters[0].lifetime = 0.25f;
+    emitters[1].count = 10;
+    emitters[1].lifetime = 1.0f;
+    emitters[1].playback.startDelay = 0.15f;
+    emitters[1].blendMode = cue::EffectBlendMode::Alpha;
+    const cue::effectEmitterResolver lookup = [&](std::string_view a_id)
+        -> cue::Result<std::span<const cue::EffectEmitterDesc>>
+    {
+        using emittersResult = cue::Result<std::span<const cue::EffectEmitterDesc>>;
+        ++resolved;
+        if (a_id != k_effectId)
+        {
+            return emittersResult::failure({cue::ErrorCategory::InvalidArgument, "EffectTest.asset_id"});
+        }
+        return emittersResult::success(emitters);
+    };
+    auto snapshot = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Preview,
+                                              std::nullopt, std::nullopt, lookup);
+    CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.size() == 2 &&
+          snapshot.try_value()->effectEmitters.front().origin == cue::math::float3{1.0f, 2.0f, 3.0f} &&
+          snapshot.try_value()->effectEmitters.front().count == 5 &&
+          snapshot.try_value()->effectEmitters.front().blendMode == cue::EffectBlendMode::Additive &&
+          snapshot.try_value()->effectEmitters.back().count == 10 &&
+          snapshot.try_value()->effectEmitters.back().blendMode == cue::EffectBlendMode::Alpha &&
+          snapshot.try_value()->effectEmitters.back().playback.startDelay == 0.15f &&
+          snapshot.try_value()->effectEmitters.front().seed != snapshot.try_value()->effectEmitters.back().seed &&
+          resolved == 1);
+    (*component.try_value())->ageSeconds = 0.75f;
+    snapshot = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Preview,
+                                         std::nullopt, std::nullopt, lookup);
+    CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.size() == 1 &&
+          snapshot.try_value()->effectEmitters.front().ageSeconds == 0.75f &&
+          snapshot.try_value()->effectEmitters.front().count == 10 && resolved == 2);
+    (*component.try_value())->ageSeconds = 2.0f;
+    snapshot = cue::extract_render_scene(*world, false, cue::SceneCameraSource::Preview,
+                                         std::nullopt, std::nullopt, lookup);
+    CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.empty());
+    CHECK(world->shutdown().has_value());
+    return true;
+}
+/// @brief 保存された Canvas の配置、画像の Pack 依存、Checkbox と Slider の入力を確認する
+bool verify_authored_game_ui()
+{
+    auto scene = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(scene.has_value());
+    auto descriptor = scene.try_value()->descriptor();
+    auto &canvas = descriptor.objects[0];
+    canvas.gameUi = cue::GameUiElement{};
+    canvas.gameUi->kind = cue::GameUiElementKind::Canvas;
+    canvas.gameUi->size = {1.0f, 1.0f};
+    canvas.gameUi->childLayout = cue::GameUiChildLayout::Vertical;
+    constexpr auto textureId = "042c7dd9-b917-4ed2-b113-d8c1138abf00";
+    const auto parentId = canvas.objectId;
+    const auto append = [&](std::string a_id, cue::GameUiElementKind a_kind)
+    {
+        cue::SceneObjectDescriptor object;
+        object.objectId = std::move(a_id);
+        object.name = "Widget";
+        object.parentObjectId = parentId;
+        object.gameUi = cue::GameUiElement{};
+        object.gameUi->kind = a_kind;
+        if (a_kind == cue::GameUiElementKind::Image)
+        {
+            object.gameUi->textureAssetId = textureId;
+        }
+        descriptor.objects.push_back(std::move(object));
+    };
+    append("a37567ef-d26a-4028-9e87-021db2fbf929", cue::GameUiElementKind::Checkbox);
+    append("24e09bd3-c719-49a0-8f28-662d9446357a", cue::GameUiElementKind::Slider);
+    append("eaca574a-09e3-4610-852c-c432d0fce6b3", cue::GameUiElementKind::Image);
+    auto prepared = cue::Scene::create(std::move(descriptor));
+    CHECK(prepared.has_value() && prepared.try_value()->descriptor().formatVersion == 21u);
+    auto encoded = prepared.try_value()->serialize();
+    auto id = cue::AssetId::parse(prepared.try_value()->descriptor().sceneId, cue::AssetKind::Scene);
+    auto texture = cue::AssetId::parse(textureId, cue::AssetKind::Texture);
+    CHECK(encoded.has_value() && id.has_value() && texture.has_value());
+    const auto bytes = std::as_bytes(std::span(*encoded.try_value()));
+    CHECK(!cue::Scene::parse_packed(bytes, *id.try_value(), {}).has_value());
+    const std::array dependencies{texture.take_value()};
+    auto decoded = cue::Scene::parse_packed(bytes, *id.try_value(), dependencies);
+    CHECK(decoded.has_value() && decoded.try_value()->descriptor().objects.back().gameUi->textureAssetId == textureId);
+
+    auto created = cue::World::create();
+    CHECK(created.has_value());
+    auto world = created.take_value();
+    auto instance = cue::instantiate_scene(*decoded.try_value(), *world);
+    CHECK(instance.has_value() && world->initialize().has_value());
+    cue::GameInputFrame input{};
+    input.isCaptured = input.hasPointerPress = input.hasPointer = true;
+    input.buttons[static_cast<std::size_t>(cue::GameMouseButton::Left)] = cue::k_inputDown | cue::k_inputPressed;
+    input.pointerX = input.pointerPressX = 0.75f;
+    input.pointerY = input.pointerPressY = 0.1f;
+    std::optional<cue::EntityHandle> capture;
+    auto clicked = cue::update_game_ui(*world, input, capture);
+    CHECK(clicked.has_value() && *clicked.try_value() && !capture);
+    auto widgets = cue::extract_game_ui(*world);
+    CHECK(widgets.has_value() && widgets.try_value()->size() == 3);
+    CHECK((*widgets.try_value())[0].kind == cue::GameUiKind::Checkbox && (*widgets.try_value())[0].fraction == 1.0f);
+    input.pointerY = input.pointerPressY = 0.5f;
+    clicked = cue::update_game_ui(*world, input, capture);
+    widgets = cue::extract_game_ui(*world);
+    CHECK(clicked.has_value() && *clicked.try_value() && capture && widgets.has_value());
+    CHECK((*widgets.try_value())[1].kind == cue::GameUiKind::Slider &&
+          std::abs((*widgets.try_value())[1].fraction - 0.75f) < 0.0001f);
+    CHECK((*widgets.try_value())[2].kind == cue::GameUiKind::Image &&
+          (*widgets.try_value())[2].textureAssetId == textureId);
     CHECK(world->shutdown().has_value());
     return true;
 }
@@ -104,5 +779,7 @@ bool verify_components()
 /// @brief Scene の描画 Component と World への実体化を Renderer なしで確認する
 int main()
 {
-    return verify_components() ? 0 : 1;
+    return verify_components() && verify_skybox_schema() && verify_lighting_schema() && verify_directional_light_schema() &&
+        verify_spot_light_schema() && verify_audio_source_schema() && verify_effect_schema() &&
+        verify_authored_game_ui() ? 0 : 1;
 }

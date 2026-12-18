@@ -13,6 +13,8 @@
 
 namespace cue
 {
+class MemoryAllocator;
+
 namespace profiler_detail
 {
 struct MetricState;
@@ -82,8 +84,11 @@ struct ProfilerSnapshot final
 class Profiler final
 {
   public:
-    /// @brief 空の Registry を作る。構築時の Allocation 失敗は呼出側の生成境界へ伝播する
+    /// @brief 独立した予算を所有する空の Registry を作る。Allocation 失敗は呼出側へ伝播する
     Profiler();
+    /// @brief 登録領域を共通予算へ接続する。Allocator は Handle の最終解放まで共有所有する
+    /// nullptr は std::invalid_argument。容量不足は std::bad_alloc として伝播する
+    explicit Profiler(std::shared_ptr<MemoryAllocator> a_allocator);
     /// @brief Registry だけを解放する。取得済み Handle の記録領域は最後の所有者まで残る
     ~Profiler();
     Profiler(const Profiler &) = delete;
@@ -100,6 +105,7 @@ class Profiler final
 
   private:
     struct State;
-    std::unique_ptr<State> m_state;
+    std::shared_ptr<MemoryAllocator> m_allocator;
+    std::shared_ptr<State> m_state;
 };
 } // namespace cue

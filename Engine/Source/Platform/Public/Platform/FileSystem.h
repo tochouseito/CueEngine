@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <Foundation/Path.h>
+#include <Platform/AsyncFile.h>
 
 namespace cue
 {
@@ -135,6 +136,9 @@ class IFileSystem
     [[nodiscard]] virtual Result<void> copy_file(const Path &a_from, const Path &a_to, bool a_overwrite) = 0;
     /// @brief File を開き、成功時のみ一意所有の Handle を公開する
     [[nodiscard]] virtual Result<std::unique_ptr<IFile>> open(const Path &a_path, const FileOpenDesc &a_desc = {}) = 0;
+    /// @brief 読取り専用の既存ファイルを開き、位置指定の非同期読込に使える Handle を返す
+    /// Open 自体は同期実行する。非対応の実装は失敗を返す
+    [[nodiscard]] virtual Result<std::unique_ptr<IAsyncFile>> open_async(const Path &a_path);
     /// @brief 上限まで読み、EOF 前の Size 変化と Close 失敗を Error にする
     [[nodiscard]] Result<std::vector<std::byte>> read_all(const Path &a_path,
                                                           std::size_t a_maxBytes = 64 * 1024 * 1024);

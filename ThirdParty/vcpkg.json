@@ -11,12 +11,20 @@
                 "win32-binding",
                 "dx12-binding"
             ]
-        }
+        },
+        "imguizmo",
+        "joltphysics",
+        "libvorbis",
+        "meshoptimizer"
     ],
     "overrides": [
         {
             "name": "imgui",
             "version": "1.92.9"
+        },
+        {
+            "name": "joltphysics",
+            "version": "5.5.0"
         }
     ]
 }

@@ -184,6 +184,44 @@ int wmain(int a_count, wchar_t **a_arguments)
         "sourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=FixtureGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
+    auto appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == cue::GameAppSettings{});
+    CHECK(appSettings.try_value()->gpuTextureBudgetMiB == 256);
+    const cue::GameAppSettings japanese{"おきどころダンジョン", "4344_おきどころダンジョン", 384};
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), japanese).has_value());
+    CHECK(!cue::save_game_app_settings(files, *project.try_value(), {"", "../別フォルダ"}).has_value());
+    CHECK(!cue::validate_game_app_settings({"", "COM¹.日本語"}).has_value());
+    CHECK(!cue::validate_game_app_settings({"改行\n付き", "Valid"}).has_value());
+    CHECK(!cue::save_game_app_settings(files, *project.try_value(), {"", "", 65537}).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == japanese);
+    for (const auto mode : {cue::SceneLightingMode::ClusteredForward, cue::SceneLightingMode::Deferred})
+    {
+        auto lighting = japanese;
+        lighting.lightingMode = mode;
+        CHECK(cue::save_game_app_settings(files, *project.try_value(), lighting).has_value());
+        appSettings = cue::load_game_app_settings(files, *project.try_value());
+        CHECK(appSettings.has_value() && *appSettings.try_value() == lighting);
+    }
+    // 二つの製品 LOD 設定は片方だけを選んでも、既存のビルド設定と独立して復元する
+    for (const bool useScreenEdge : {false, true})
+    {
+        auto lod = japanese;
+        lod.useScreenEdgeLod = useScreenEdge;
+        lod.useBillboardLod = !useScreenEdge;
+        CHECK(cue::save_game_app_settings(files, *project.try_value(), lod).has_value());
+        appSettings = cue::load_game_app_settings(files, *project.try_value());
+        CHECK(appSettings.has_value() && *appSettings.try_value() == lod);
+    }
+    auto vignette = japanese;
+    vignette.isVignetteEnabled = true;
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), vignette).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == vignette);
+    CHECK(!cue::validate_game_app_settings({"", "", 256, static_cast<cue::SceneLightingMode>(-1)}).has_value());
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), {}).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == cue::GameAppSettings{});
     cue::GameBuildTools tools{engine, *helper.try_value(), toolchain, vcpkg};
     auto created = cue::create_windows_game_build_service(tools);
     CHECK(created.has_value());
@@ -277,9 +315,32 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(wait(*service, cue::GameBuildState::Failed));
         CHECK(!service->launch().has_value());
     }
-    CHECK(write(files, mode, "success"));
+    CHECK(write(files, mode, "packed-wrong-scene"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation == "GameBuild.package_scene_identity");
+    CHECK(write(files, mode, "packed-scene-missing"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation.starts_with("AssetPack.scene_missing:"));
+    CHECK(write(files, mode, "packed"));
     CHECK(service->start(*project.try_value(), target).has_value());
     CHECK(wait(*service, cue::GameBuildState::Succeeded));
+    auto copiedScene = files.exists(path(service->status().outputDirectory.join("Content/Scenes/Start.cuescene")));
+    CHECK(copiedScene.has_value() && !*copiedScene.try_value());
+    CHECK(write(files, mode, "packed-cooked-missing"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation == "GameBuild.cooked_shaders_missing");
+    CHECK(write(files, mode, "packed-cooked-corrupt"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation.starts_with("AssetPack.shader_bytecode:"));
+    CHECK(write(files, mode, "packed-cooked"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Succeeded));
+    auto compiler = files.exists(path(service->status().outputDirectory.join("dxcompiler.dll")));
+    CHECK(compiler.has_value() && !*compiler.try_value());
     // 完了後に失われた Marker を、前回の成功状態だけで起動しない
     CHECK(files.remove(path(service->status().outputDirectory.join("GamePackage.cuepackage"))).has_value());
     CHECK(!service->launch().has_value());

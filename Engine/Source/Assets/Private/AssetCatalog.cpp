@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cmath>
 #include <functional>
+#include <mutex>
 #include <new>
 #include <utility>
 
@@ -18,9 +18,23 @@ namespace
 {
 constexpr std::size_t k_maxDefinitionBytes = 4096;
 constexpr std::string_view k_metaExtension = ".cuemeta";
-constexpr std::array<std::string_view, 4> k_textureKeys{"version", "assetId", "type", "colorSpace"};
-constexpr std::array<std::string_view, 5> k_materialKeys{"version", "assetId", "type", "baseColor",
-                                                       "baseColorTexture"};
+constexpr std::array<std::string_view, 5> k_textureKeys{"version", "assetId", "type", "colorSpace",
+                                                      "includeInPackage"};
+constexpr std::array<std::string_view, 12> k_materialKeys{"version", "assetId", "type", "baseColor",
+                                                        "baseColorTexture", "metallic", "roughness",
+                                                        "metallicRoughnessTexture", "alphaMode", "alphaCutoff",
+                                                        "alphaModeOverride", "alphaCutoffOverride"};
+constexpr std::array<std::string_view, 1> k_legacyVersions{"1"};
+constexpr std::array<std::string_view, 4> k_materialVersions{"1", "2", "3", "4"};
+constexpr std::array<std::string_view, 5> k_audioKeys{"formatVersion", "assetId", "source",
+                                                    "loopStartFrame", "loopEndFrame"};
+constexpr std::array<std::string_view, 4> k_effectKeys{"formatVersion", "assetId", "type", "emitterCount"};
+constexpr std::array<std::string_view, 16> k_effectEmitterKeys{
+    "name", "count", "lifetime", "speed", "size", "color", "textureAssetId",
+    "startDelay", "emissionDuration", "emissionRate", "loop", "blend", "renderMode", "drag", "noise", "attractor"};
+using effectEmitterFields = std::array<std::string_view, k_effectEmitterKeys.size()>;
+constexpr std::array<std::string_view, 4> k_effectRenderModes{"sprite", "mesh", "trail", "ribbon"};
+constexpr std::uint64_t k_maxAudioSize = 1024ull * 1024 * 1024;
 
 /// @brief UTF-8 の内容を保ったまま設定値の周囲にある ASCII 空白を除く
 std::string_view trim(std::string_view a_value) noexcept
@@ -31,21 +45,18 @@ std::string_view trim(std::string_view a_value) noexcept
                                           : a_value.substr(first, a_value.find_last_not_of(spacing) - first + 1);
 }
 
-/// @brief v1 設定の各項目を一度だけ読み、項目不足・未知項目・重複を上書きで隠さない
-template <std::size_t Size>
-Result<std::array<std::string_view, Size>> read_fields(std::string_view a_text,
-                                                       const std::array<std::string_view, Size> &a_keys)
+/// @brief 版ごとの項目対応表へ UTF-8 の値を一度だけ格納し、無効値や重複を拒否する
+template <typename FindSlot>
+Result<void> read_definition_fields(std::string_view a_text, std::size_t a_maxBytes, FindSlot a_findSlot)
 {
-    using FieldsResult = Result<std::array<std::string_view, Size>>;
-    if (a_text.size() > k_maxDefinitionBytes || !is_valid_utf8_text(a_text))
+    if (a_text.size() > a_maxBytes || !is_valid_utf8_text(a_text))
     {
-        return FieldsResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_text"});
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_text"});
     }
     if (a_text.starts_with("\xef\xbb\xbf"))
     {
         a_text.remove_prefix(3);
     }
-    std::array<std::string_view, Size> fields{};
     while (!a_text.empty())
     {
         const auto end = a_text.find('\n');
@@ -58,27 +69,64 @@ Result<std::array<std::string_view, Size>> read_fields(std::string_view a_text,
         const auto separator = line.find('=');
         if (separator == std::string_view::npos)
         {
-            return FieldsResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_line"});
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_line"});
         }
         const auto key = trim(line.substr(0, separator));
         const auto value = trim(line.substr(separator + 1));
-        const auto found = std::find(a_keys.begin(), a_keys.end(), key);
-        if (found == a_keys.end() || value.empty())
+        auto *field = a_findSlot(key);
+        if (!field || value.empty())
         {
-            return FieldsResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_field"});
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_field"});
         }
-        auto &field = fields[static_cast<std::size_t>(found - a_keys.begin())];
-        if (!field.empty())
+        if (!field->empty())
         {
-            return FieldsResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_field"});
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_field"});
         }
-        field = value;
+        *field = value;
     }
-    if (fields[0] != "1" || !is_valid_asset_id(fields[1]))
+    return Result<void>::success();
+}
+
+/// @brief キーに対応する借用値の格納先を検索する
+template <std::size_t Size>
+std::string_view *find_field(std::string_view a_key, const std::array<std::string_view, Size> &a_keys,
+                             std::array<std::string_view, Size> &a_fields)
+{
+    const auto found = std::ranges::find(a_keys, a_key);
+    return found == a_keys.end() ? nullptr : &a_fields[static_cast<std::size_t>(found - a_keys.begin())];
+}
+
+/// @brief 許可した版の設定だけを読み、共通ヘッダを検証する
+template <std::size_t Size>
+Result<std::array<std::string_view, Size>> read_fields(std::string_view a_text,
+                                                       const std::array<std::string_view, Size> &a_keys,
+                                                       std::span<const std::string_view> a_versions = k_legacyVersions)
+{
+    using FieldsResult = Result<std::array<std::string_view, Size>>;
+    std::array<std::string_view, Size> fields{};
+    const auto read = read_definition_fields(a_text, k_maxDefinitionBytes, [&](std::string_view a_key)
+    { return find_field(a_key, a_keys, fields); });
+    if (!read.has_value())
+    {
+        return FieldsResult::failure(*read.try_error());
+    }
+    if (std::ranges::find(a_versions, fields[0]) == a_versions.end() || !is_valid_asset_id(fields[1]))
     {
         return FieldsResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.version_or_id"});
     }
     return FieldsResult::success(fields);
+}
+
+/// @brief 途中まで有効な文字列や非有限値を係数として受理しない
+bool read_unit_float(std::string_view a_text, float &a_value) noexcept
+{
+    if (a_text.empty())
+    {
+        return false;
+    }
+    const auto *end = a_text.data() + a_text.size();
+    const auto parsed = std::from_chars(a_text.data(), end, a_value, std::chars_format::general);
+    return parsed.ec == std::errc{} && parsed.ptr == end && 0.0f <= a_value && a_value <= 1.0f;
 }
 
 /// @brief UI と Cook で共通に扱う線形 RGBA を有限の 0–1 値として読む
@@ -91,16 +139,7 @@ bool read_base_color(std::string_view a_list, std::array<float, 4> &a_color) noe
         {
             return false;
         }
-        const auto value = trim(a_list.substr(0, comma));
-        if (value.empty())
-        {
-            return false;
-        }
-        const auto *end = value.data() + value.size();
-        auto &component = a_color[index];
-        const auto parsed = std::from_chars(value.data(), end, component, std::chars_format::general);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(component) || component < 0.0f ||
-            component > 1.0f)
+        if (!read_unit_float(trim(a_list.substr(0, comma)), a_color[index]))
         {
             return false;
         }
@@ -110,6 +149,60 @@ bool read_base_color(std::string_view a_list, std::array<float, 4> &a_color) noe
         }
     }
     return true;
+}
+
+/// @brief ロケールの小数点に依存せず係数を同じ float に復元できる形で保存する
+void append_float(std::string &a_text, float a_value)
+{
+    std::array<char, 32> number{};
+    const auto converted = std::to_chars(number.data(), number.data() + number.size(), a_value);
+    a_text.append(number.data(), converted.ptr);
+}
+
+/// @brief Alpha のモードとしきい値を一組で検証する。旧形式は呼出側で既定値を使う
+std::optional<MaterialAlpha> read_material_alpha(std::string_view a_mode, std::string_view a_cutoff) noexcept
+{
+    if ((a_mode != "opaque" && a_mode != "masked" && a_mode != "translucent") || a_cutoff.empty())
+    {
+        return std::nullopt;
+    }
+    MaterialAlpha alpha;
+    if (a_mode == "masked")
+    {
+        alpha.mode = MaterialAlphaMode::Masked;
+    }
+    else if (a_mode == "translucent")
+    {
+        alpha.mode = MaterialAlphaMode::Translucent;
+    }
+    const auto *end = a_cutoff.data() + a_cutoff.size();
+    const auto parsed = std::from_chars(a_cutoff.data(), end, alpha.cutoff, std::chars_format::general);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !is_valid_material_alpha(alpha))
+    {
+        return std::nullopt;
+    }
+    return alpha;
+}
+
+/// @brief Import 時の設定と手動設定で同じ数値表現を使う
+void append_material_alpha(std::string &a_text, const MaterialAlpha &a_alpha, bool a_isOverride)
+{
+    a_text += a_isOverride ? "alphaModeOverride=" : "alphaMode=";
+    switch (a_alpha.mode)
+    {
+    case MaterialAlphaMode::Masked:
+        a_text += "masked\n";
+        break;
+    case MaterialAlphaMode::Translucent:
+        a_text += "translucent\n";
+        break;
+    case MaterialAlphaMode::Opaque:
+        a_text += "opaque\n";
+        break;
+    }
+    a_text += a_isOverride ? "alphaCutoffOverride=" : "alphaCutoff=";
+    append_float(a_text, a_alpha.cutoff);
+    a_text += '\n';
 }
 
 /// @brief ファイル拡張子だけは大文字小文字に依存せず分類する
@@ -129,7 +222,280 @@ std::string_view bytes_as_text(std::span<const std::byte> a_bytes) noexcept
                            : std::string_view(reinterpret_cast<const char *>(a_bytes.data()), a_bytes.size());
 }
 
-/// @brief サイドカー名から隣接 PNG を求め、型と色空間を照合する
+/// @brief 対応 Codec を拡張子から決める。Decoder の生成時に音源自身の形式も検証する
+std::optional<AudioEncoding> audio_encoding(const Path &a_path)
+{
+    if (has_extension(a_path, ".wav"))
+    {
+        return AudioEncoding::WavPcm;
+    }
+    if (has_extension(a_path, ".ogg"))
+    {
+        return AudioEncoding::OggVorbis;
+    }
+    return std::nullopt;
+}
+
+/// @brief 任意のループ位置を十進の PCM Frame 番号として読む
+bool read_loop_frame(std::string_view a_text, std::uint64_t &a_frame) noexcept
+{
+    if (a_text.empty())
+    {
+        a_frame = 0;
+        return true;
+    }
+    const auto *end = a_text.data() + a_text.size();
+    const auto parsed = std::from_chars(a_text.data(), end, a_frame);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+/// @brief .cuesound の Source が解決先 Directory の内側を表す正規相対 Path か確認する
+bool is_audio_source_path(const Path &a_path, std::string_view a_text) noexcept
+{
+    if (a_path.is_absolute() || a_path.utf8() != a_text || a_text.find_first_of("\\:") != std::string_view::npos)
+    {
+        return false;
+    }
+    while (!a_text.empty())
+    {
+        const auto separator = a_text.find('/');
+        const auto component = a_text.substr(0, separator);
+        // Windows の末尾空白や Dot の別表記で Directory の制約を迂回させない
+        if (component.empty() || component.ends_with(' ') || component.ends_with('.'))
+        {
+            return false;
+        }
+        if (separator == std::string_view::npos)
+        {
+            break;
+        }
+        a_text.remove_prefix(separator + 1);
+    }
+    return true;
+}
+
+/// @brief Path が期待した File または Directory か検査し、OS の診断を伝える
+Result<void> verify_audio_path(IFileSystem &a_files, const Path &a_path, FileType a_type)
+{
+    const auto info = a_files.stat(a_path);
+    if (!info.has_value())
+    {
+        return Result<void>::failure(*info.try_error());
+    }
+    if (!*info.try_value() || (*info.try_value())->type != a_type)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_path:" + a_path.utf8()});
+    }
+    return Result<void>::success();
+}
+
+/// @brief 定義を Source と照合し、Source 内の Link と範囲外 Path を拒否する
+Result<AudioAsset> parse_audio_asset(IFileSystem &a_files, const Path &a_definition,
+                                    std::string_view a_text)
+{
+    auto fields = read_fields(a_text, k_audioKeys);
+    if (!fields.has_value())
+    {
+        return Result<AudioAsset>::failure(*fields.try_error());
+    }
+    const auto &[version, id, sourceText, startText, endText] = *fields.try_value();
+    const auto relative = Path::create(sourceText);
+    if (!relative.has_value() || !is_audio_source_path(*relative.try_value(), sourceText))
+    {
+        return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_source"});
+    }
+    const auto encoding = audio_encoding(*relative.try_value());
+    const auto base = a_definition.parent();
+    auto source = base.join(*relative.try_value());
+    if (!encoding || !source.has_value())
+    {
+        return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_source"});
+    }
+    AudioAsset asset{std::string(id), a_definition, source.take_value(), *encoding};
+    if (!read_loop_frame(startText, asset.loopStartFrame) || !read_loop_frame(endText, asset.loopEndFrame) ||
+        (asset.loopEndFrame != 0 && asset.loopStartFrame >= asset.loopEndFrame))
+    {
+        return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_loop"});
+    }
+    for (auto parent = asset.source.parent(); parent.utf8() != base.utf8(); parent = parent.parent())
+    {
+        const auto directory = verify_audio_path(a_files, parent, FileType::Directory);
+        if (!directory.has_value())
+        {
+            return Result<AudioAsset>::failure(*directory.try_error());
+        }
+    }
+    const auto valid = verify_audio_path(a_files, asset.source, FileType::Regular);
+    return valid.has_value() ? Result<AudioAsset>::success(std::move(asset))
+                             : Result<AudioAsset>::failure(*valid.try_error());
+}
+
+/// @brief 小さな定義だけを読み、音源を走査時に全読込しない
+Result<AudioAsset> read_audio_asset(IFileSystem &a_files, const Path &a_definition)
+{
+    auto bytes = a_files.read_all(a_definition, k_maxDefinitionBytes);
+    return bytes.has_value()
+        ? parse_audio_asset(a_files, a_definition, bytes_as_text(*bytes.try_value()))
+        : Result<AudioAsset>::failure(*bytes.try_error());
+}
+
+/// @brief Import と編集でループ位置を同じ定義 Schema に保存する
+std::string audio_definition(const AudioAsset &a_asset, std::string_view a_source)
+{
+    return "formatVersion=1\nassetId=" + a_asset.assetId + "\nsource=" + std::string(a_source) +
+           "\nloopStartFrame=" + std::to_string(a_asset.loopStartFrame) +
+           "\nloopEndFrame=" + std::to_string(a_asset.loopEndFrame) + '\n';
+}
+
+/// @brief 開いた同期 File の Cursor と寿命を複製可能な Reader 内で管理する
+struct AudioFile final
+{
+    std::unique_ptr<IFile> file;
+    std::mutex access;
+};
+
+/// @brief 位置指定の読込を完全転送か Error として返し、取消後は結果を破棄する
+Result<std::vector<std::byte>> read_audio_file(AudioFile &a_file, std::uint64_t a_size, std::uint64_t a_offset,
+                                               std::size_t a_count, std::stop_token a_stop)
+{
+    using readResult = Result<std::vector<std::byte>>;
+    if (a_offset > a_size || a_count > a_size - a_offset)
+    {
+        return readResult::failure({ErrorCategory::InvalidArgument, "AudioClip.range"});
+    }
+    try
+    {
+        const std::lock_guard lock(a_file.access);
+        if (a_stop.stop_requested())
+        {
+            return readResult::failure({ErrorCategory::InvalidState, "AudioClip.cancelled"});
+        }
+        std::vector<std::byte> bytes(a_count);
+        if (bytes.empty())
+        {
+            return readResult::success(std::move(bytes));
+        }
+        const auto seek = a_file.file->seek(static_cast<std::int64_t>(a_offset), SeekOrigin::Begin);
+        if (!seek.has_value())
+        {
+            return readResult::failure(*seek.try_error());
+        }
+        if (*seek.try_value() != a_offset)
+        {
+            return readResult::failure({ErrorCategory::PlatformFailure, "AudioClip.seek"});
+        }
+        std::span remaining(bytes);
+        while (!remaining.empty() && !a_stop.stop_requested())
+        {
+            const auto read = a_file.file->read(remaining);
+            if (!read.has_value())
+            {
+                return readResult::failure(*read.try_error());
+            }
+            const auto completed = *read.try_value();
+            if (completed == 0 || completed > remaining.size())
+            {
+                return readResult::failure({ErrorCategory::InvalidArgument, "AudioClip.truncated"});
+            }
+            remaining = remaining.subspan(completed);
+        }
+        return a_stop.stop_requested() ? readResult::failure({ErrorCategory::InvalidState, "AudioClip.cancelled"})
+                                       : readResult::success(std::move(bytes));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return readResult::failure({ErrorCategory::PlatformFailure, "AudioClip.allocation"});
+    }
+}
+
+/// @brief Clip が参照する元データを開き、短いシグネチャのみ確認して Reader を渡す
+Result<AudioClip> open_audio_file(IFileSystem &a_files, const AudioAsset &a_asset, std::stop_token a_stop)
+{
+    if (a_stop.stop_requested())
+    {
+        return Result<AudioClip>::failure({ErrorCategory::InvalidState, "AudioClip.cancelled"});
+    }
+    const auto regular = verify_audio_path(a_files, a_asset.source, FileType::Regular);
+    if (!regular.has_value())
+    {
+        return Result<AudioClip>::failure(*regular.try_error());
+    }
+    // 読込中は同じ File を維持しつつ、Editor での別世代へのファイル置換を許可する
+    auto file = a_files.open(a_asset.source, {.isDeleteShared = true});
+    if (!file.has_value())
+    {
+        return Result<AudioClip>::failure(*file.try_error());
+    }
+    const auto extent = (*file.try_value())->size();
+    if (!extent.has_value())
+    {
+        return Result<AudioClip>::failure(*extent.try_error());
+    }
+    const auto size = *extent.try_value();
+    const auto minimum = a_asset.encoding == AudioEncoding::WavPcm ? 44u : 27u;
+    if (size < minimum || size > k_maxAudioSize)
+    {
+        return Result<AudioClip>::failure({ErrorCategory::InvalidArgument, "AudioClip.size"});
+    }
+    auto source = std::make_shared<AudioFile>();
+    source->file = file.take_value();
+    const auto header = read_audio_file(*source, size, 0, 12, a_stop);
+    if (!header.has_value())
+    {
+        return Result<AudioClip>::failure(*header.try_error());
+    }
+    const auto signature = bytes_as_text(*header.try_value());
+    if (a_asset.encoding == AudioEncoding::WavPcm
+            ? !signature.starts_with("RIFF") || signature.substr(8) != "WAVE"
+            : !signature.starts_with("OggS"))
+    {
+        return Result<AudioClip>::failure({ErrorCategory::InvalidArgument, "AudioClip.signature"});
+    }
+    return Result<AudioClip>::success({
+        a_asset.encoding, size, a_asset.loopStartFrame, a_asset.loopEndFrame,
+        [source = std::move(source), size](std::uint64_t a_offset, std::size_t a_count, std::stop_token a_token)
+        {
+            return read_audio_file(*source, size, a_offset, a_count, a_token);
+        },
+    });
+}
+
+/// @brief 一覧の型判定だけに必要な DDS Header を読み、画素データの転送を避ける
+Result<bool> read_texture_shape(IFileSystem &a_files, const Path &a_source)
+{
+    if (!is_dds_texture_source(a_source))
+    {
+        return Result<bool>::success(false);
+    }
+    auto file = a_files.open(a_source);
+    if (!file.has_value())
+    {
+        return Result<bool>::failure(*file.try_error());
+    }
+    std::array<std::byte, k_ddsHeaderSize> header{};
+    std::size_t offset = 0;
+    while (offset < header.size())
+    {
+        auto read = (*file.try_value())->read(std::span{header}.subspan(offset));
+        if (!read.has_value())
+        {
+            return Result<bool>::failure(*read.try_error());
+        }
+        if (*read.try_value() == 0)
+        {
+            break;
+        }
+        offset += *read.try_value();
+    }
+    auto closed = (*file.try_value())->close();
+    if (!closed.has_value())
+    {
+        return Result<bool>::failure(*closed.try_error());
+    }
+    return Result<bool>::success(is_cubemap_dds(std::span{header}.first(offset)));
+}
+
+/// @brief サイドカー名から隣接する元画像を求め、型・色空間・任意の製品収録指定を照合する
 Result<TextureAsset> read_texture(IFileSystem &a_files, const Path &a_meta, std::string_view a_text)
 {
     auto fields = read_fields(a_text, k_textureKeys);
@@ -137,13 +503,15 @@ Result<TextureAsset> read_texture(IFileSystem &a_files, const Path &a_meta, std:
     {
         return Result<TextureAsset>::failure(*fields.try_error());
     }
-    const auto &[version, id, type, colorSpace] = *fields.try_value();
-    if (type != "Texture" || (colorSpace != "sRGB" && colorSpace != "Linear"))
+    const auto &[version, id, type, colorSpace, includeInPackage] = *fields.try_value();
+    if (type != "Texture" || (colorSpace != "sRGB" && colorSpace != "Linear") ||
+        (!includeInPackage.empty() && includeInPackage != "true" && includeInPackage != "false"))
     {
         return Result<TextureAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_fields"});
     }
     auto source = a_meta.parent().join(a_meta.stem());
-    if (!source.has_value() || !has_extension(*source.try_value(), ".png"))
+    if (!source.has_value() ||
+        (!has_extension(*source.try_value(), ".png") && !is_dds_texture_source(*source.try_value())))
     {
         return Result<TextureAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_source_type"});
     }
@@ -154,10 +522,17 @@ Result<TextureAsset> read_texture(IFileSystem &a_files, const Path &a_meta, std:
     }
     if (!*info.try_value() || (*info.try_value())->type != FileType::Regular)
     {
-        return Result<TextureAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_source_missing"});
+        return Result<TextureAsset>::failure(
+            {ErrorCategory::InvalidArgument, "AssetCatalog.texture_source_missing: " + source.try_value()->utf8()});
     }
-    return Result<TextureAsset>::success(
-        {std::string(id), source.take_value(), colorSpace == "sRGB" ? TextureColorSpace::Srgb : TextureColorSpace::Linear});
+    auto shape = read_texture_shape(a_files, *source.try_value());
+    if (!shape.has_value())
+    {
+        return Result<TextureAsset>::failure(*shape.try_error());
+    }
+    return Result<TextureAsset>::success({std::string(id), source.take_value(),
+                                          colorSpace == "sRGB" ? TextureColorSpace::Srgb : TextureColorSpace::Linear,
+                                          includeInPackage == "true", *shape.try_value()});
 }
 
 struct CatalogEntries final
@@ -165,6 +540,9 @@ struct CatalogEntries final
     std::vector<TextureAsset> textures;
     std::vector<MaterialAsset> materials;
     std::vector<ModelAsset> models;
+    std::vector<DataTableAsset> tables;
+    std::vector<AudioAsset> audio;
+    std::vector<EffectAsset> effects;
 };
 
 /// @brief ID 順の索引を参照し、一時文字列を確保せず検索する
@@ -245,12 +623,33 @@ Result<CatalogEntries> scan_catalog(IFileSystem &a_files, const Path &a_root)
                 values.models.push_back(model.take_value());
                 continue;
             }
+            if (has_extension(path, ".cuetable"))
+            {
+                auto table = read_data_table_asset(a_files, path);
+                if (!table.has_value())
+                {
+                    return Result<CatalogEntries>::failure(*table.try_error());
+                }
+                values.tables.push_back(table.take_value());
+                continue;
+            }
+            if (has_extension(path, ".cuesound"))
+            {
+                auto audio = read_audio_asset(a_files, path);
+                if (!audio.has_value())
+                {
+                    return Result<CatalogEntries>::failure(*audio.try_error());
+                }
+                values.audio.push_back(audio.take_value());
+                continue;
+            }
             const bool isMeta = has_extension(path, k_metaExtension);
-            if (!isMeta && !has_extension(path, ".cuemat"))
+            const bool isEffect = has_extension(path, ".cuefx");
+            if (!isMeta && !isEffect && !has_extension(path, ".cuemat"))
             {
                 continue;
             }
-            auto bytes = a_files.read_all(path, k_maxDefinitionBytes);
+            auto bytes = a_files.read_all(path, isEffect ? k_maxEffectAssetBytes : k_maxDefinitionBytes);
             if (!bytes.has_value())
             {
                 return Result<CatalogEntries>::failure(*bytes.try_error());
@@ -265,6 +664,17 @@ Result<CatalogEntries> scan_catalog(IFileSystem &a_files, const Path &a_root)
                 }
                 values.textures.push_back(texture.take_value());
             }
+            else if (isEffect)
+            {
+                auto effect = parse_effect_asset(content, path);
+                if (!effect.has_value())
+                {
+                    auto error = *effect.try_error();
+                    error.operation += ": " + path.utf8();
+                    return Result<CatalogEntries>::failure(std::move(error));
+                }
+                values.effects.push_back(effect.take_value());
+            }
             else
             {
                 auto material = parse_material_asset(content, path);
@@ -277,10 +687,27 @@ Result<CatalogEntries> scan_catalog(IFileSystem &a_files, const Path &a_root)
         }
     }
     if (!sort_unique_ids(values.textures) || !sort_unique_ids(values.materials) || !sort_unique_ids(values.models) ||
+        !sort_unique_ids(values.tables) || !sort_unique_ids(values.audio) || !sort_unique_ids(values.effects) ||
         std::ranges::any_of(values.materials, [&](const MaterialAsset &a_material)
         { return find_asset(values.textures, a_material.assetId) != nullptr; }) ||
         std::ranges::any_of(values.models, [&](const ModelAsset &a_model)
-        { return find_asset(values.textures, a_model.assetId) || find_asset(values.materials, a_model.assetId); }))
+        { return find_asset(values.textures, a_model.assetId) || find_asset(values.materials, a_model.assetId); }) ||
+        std::ranges::any_of(values.tables, [&](const DataTableAsset &a_table)
+        {
+            return find_asset(values.textures, a_table.assetId) || find_asset(values.materials, a_table.assetId) ||
+                   find_asset(values.models, a_table.assetId);
+        }) ||
+        std::ranges::any_of(values.audio, [&](const AudioAsset &a_audio)
+        {
+            return find_asset(values.textures, a_audio.assetId) || find_asset(values.materials, a_audio.assetId) ||
+                   find_asset(values.models, a_audio.assetId) || find_asset(values.tables, a_audio.assetId);
+        }) ||
+        std::ranges::any_of(values.effects, [&](const EffectAsset &a_effect)
+        {
+            return find_asset(values.textures, a_effect.assetId) || find_asset(values.materials, a_effect.assetId) ||
+                   find_asset(values.models, a_effect.assetId) || find_asset(values.tables, a_effect.assetId) ||
+                   find_asset(values.audio, a_effect.assetId);
+        }))
     {
         return Result<CatalogEntries>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
     }
@@ -343,17 +770,345 @@ Result<void> publish_metadata(IFileSystem &a_files, const Path &a_meta, std::str
 }
 } // namespace
 
-/// @brief UTF-8 定義から描画用の色と型付き参照を所有する
+Result<void> validate_effect_emitter(const EffectEmitterDesc &a_emitter)
+{
+    if (a_emitter.count == 0 || a_emitter.count > k_maxEffectParticleCount ||
+        !(0.0f < a_emitter.lifetime && a_emitter.lifetime <= k_maxEffectLifetime) ||
+        !(0.0f <= a_emitter.speed && a_emitter.speed <= k_maxEffectSpeed) ||
+        !(0.0f < a_emitter.size && a_emitter.size <= k_maxEffectSize) ||
+        !is_valid_effect_playback(a_emitter.playback) || !is_valid_effect_blend_mode(a_emitter.blendMode) ||
+        !is_valid_effect_motion(a_emitter.motion) || !is_valid_effect_render_mode(a_emitter.renderMode) ||
+        !std::ranges::all_of(a_emitter.color, [](float a_value) { return 0.0f <= a_value && a_value <= 1.0f; }) ||
+        (a_emitter.textureAssetId && !is_valid_asset_id(*a_emitter.textureAssetId)) ||
+        a_emitter.name.empty() || a_emitter.name.size() > k_maxEffectEmitterNameBytes ||
+        a_emitter.name != trim(a_emitter.name) || !is_valid_utf8_text(a_emitter.name) ||
+        std::ranges::any_of(a_emitter.name, [](unsigned char a_byte) { return a_byte < 0x20 || a_byte == 0x7f; }))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.emitter"});
+    }
+    return Result<void>::success();
+}
+
+Result<void> validate_effect_emitters(std::span<const EffectEmitterDesc> a_emitters)
+{
+    if (a_emitters.empty() || a_emitters.size() > k_maxEffectEmittersPerAsset)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.emitter_count"});
+    }
+    std::uint32_t particles = 0;
+    for (const auto &emitter : a_emitters)
+    {
+        auto valid = validate_effect_emitter(emitter);
+        if (!valid.has_value())
+        {
+            return valid;
+        }
+        particles += emitter.count;
+    }
+    return particles <= k_maxEffectParticlesPerAsset ? Result<void>::success()
+        : Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.particle_limit"});
+}
+
+Result<void> validate_effect_asset(const EffectAsset &a_effect)
+{
+    return is_valid_asset_id(a_effect.assetId) ? validate_effect_emitters(a_effect.emitters)
+        : Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.asset_id"});
+}
+
+std::vector<std::string_view> effect_texture_asset_ids(const EffectAsset &a_effect)
+{
+    std::vector<std::string_view> ids;
+    for (const auto &emitter : a_effect.emitters)
+    {
+        if (emitter.textureAssetId)
+        {
+            ids.push_back(*emitter.textureAssetId);
+        }
+    }
+    std::ranges::sort(ids);
+    const auto duplicates = std::ranges::unique(ids);
+    ids.erase(duplicates.begin(), duplicates.end());
+    return ids;
+}
+
+namespace
+{
+/// @brief 項目末尾まで数値として解釈できる場合だけ受理する
+template <typename T>
+bool read_effect_number(std::string_view a_value, T &a_target)
+{
+    if (a_value.empty())
+    {
+        return false;
+    }
+    const auto *end = a_value.data() + a_value.size();
+    const auto parsed = std::from_chars(a_value.data(), end, a_target);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+/// @brief 各版で有効な設定だけを読み取り、必須項目の欠落を拒否する
+Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmitterDesc &a_emitter,
+                                 bool a_hasPlayback, bool a_hasName, bool a_hasBlend, bool a_hasMotion)
+{
+    const auto &[name, count, lifetime, speed, size, color, textureId, startDelay,
+                 emissionDuration, emissionRate, loop, blend, renderMode, drag, noise, attractor] = a_fields;
+    const bool hasName = !name.empty();
+    if (hasName != a_hasName || !read_effect_number(count, a_emitter.count) ||
+        !read_effect_number(lifetime, a_emitter.lifetime) || !read_effect_number(speed, a_emitter.speed) ||
+        !read_effect_number(size, a_emitter.size) || !read_base_color(color, a_emitter.color))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.fields"});
+    }
+    if (a_hasName)
+    {
+        a_emitter.name = name;
+    }
+    if (!textureId.empty())
+    {
+        a_emitter.textureAssetId.emplace(textureId);
+    }
+    if (a_hasPlayback)
+    {
+        auto &playback = a_emitter.playback;
+        if (!read_effect_number(startDelay, playback.startDelay) ||
+            !read_effect_number(emissionDuration, playback.emissionDuration) ||
+            !read_effect_number(emissionRate, playback.emissionRate) || (loop != "true" && loop != "false"))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.playback_fields"});
+        }
+        playback.isLooping = loop == "true";
+    }
+    else if (!startDelay.empty() || !emissionDuration.empty() || !emissionRate.empty() || !loop.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.playback_version"});
+    }
+    if (a_hasBlend ? blend != "additive" && blend != "alpha" : !blend.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.blend_mode"});
+    }
+    a_emitter.blendMode = blend == "alpha" ? EffectBlendMode::Alpha : EffectBlendMode::Additive;
+    if (a_hasMotion)
+    {
+        const auto mode = std::ranges::find(k_effectRenderModes, renderMode);
+        if (mode == k_effectRenderModes.end() ||
+            !read_effect_number(drag, a_emitter.motion.drag) || !read_effect_number(noise, a_emitter.motion.noise) ||
+            !read_effect_number(attractor, a_emitter.motion.attractor))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.motion"});
+        }
+        a_emitter.renderMode = static_cast<EffectRenderMode>(mode - k_effectRenderModes.begin());
+    }
+    else if (!renderMode.empty() || !drag.empty() || !noise.empty() || !attractor.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.motion_version"});
+    }
+    return Result<void>::success();
+}
+
+/// @brief 旧形式では空の Prefix を使い、複数 Emitter では同じ設定値を Index 付きで保存する
+void append_effect_emitter(std::string &a_text, const EffectEmitterDesc &a_emitter, std::string_view a_prefix,
+                           bool a_hasPlayback, bool a_hasBlend, bool a_hasMotion)
+{
+    const auto field = [&](std::string_view a_key)
+    {
+        a_text += a_prefix;
+        a_text += a_key;
+        a_text += '=';
+    };
+    if (!a_prefix.empty())
+    {
+        field("name");
+        a_text += a_emitter.name + '\n';
+    }
+    field("count");
+    a_text += std::to_string(a_emitter.count) + '\n';
+    field("lifetime");
+    append_float(a_text, a_emitter.lifetime);
+    a_text += '\n';
+    field("speed");
+    append_float(a_text, a_emitter.speed);
+    a_text += '\n';
+    field("size");
+    append_float(a_text, a_emitter.size);
+    a_text += '\n';
+    field("color");
+    for (std::size_t index = 0; index < a_emitter.color.size(); ++index)
+    {
+        append_float(a_text, a_emitter.color[index]);
+        a_text += index + 1 == a_emitter.color.size() ? '\n' : ',';
+    }
+    if (a_emitter.textureAssetId)
+    {
+        field("textureAssetId");
+        a_text += *a_emitter.textureAssetId + '\n';
+    }
+    if (a_hasPlayback)
+    {
+        const auto &playback = a_emitter.playback;
+        field("startDelay");
+        append_float(a_text, playback.startDelay);
+        a_text += '\n';
+        field("emissionDuration");
+        append_float(a_text, playback.emissionDuration);
+        a_text += '\n';
+        field("emissionRate");
+        a_text += std::to_string(playback.emissionRate) + '\n';
+        field("loop");
+        a_text += playback.isLooping ? "true\n" : "false\n";
+    }
+    if (a_hasBlend)
+    {
+        field("blend");
+        a_text += a_emitter.blendMode == EffectBlendMode::Alpha ? "alpha\n" : "additive\n";
+    }
+    if (a_hasMotion)
+    {
+        field("renderMode");
+        a_text += k_effectRenderModes[static_cast<std::size_t>(a_emitter.renderMode)];
+        a_text += '\n';
+        field("drag");
+        append_float(a_text, a_emitter.motion.drag);
+        a_text += '\n';
+        field("noise");
+        append_float(a_text, a_emitter.motion.noise);
+        a_text += '\n';
+        field("attractor");
+        append_float(a_text, a_emitter.motion.attractor);
+        a_text += '\n';
+    }
+}
+} // namespace
+
+Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
+{
+    using effectResult = Result<EffectAsset>;
+    try
+    {
+        std::array<std::string_view, k_effectKeys.size()> fields{};
+        effectEmitterFields legacy{};
+        std::array<effectEmitterFields, k_maxEffectEmittersPerAsset> indexed{};
+        std::size_t indexedCount = 0;
+        const auto read = read_definition_fields(a_text, k_maxEffectAssetBytes,
+            [&](std::string_view a_key) -> std::string_view *
+            {
+                constexpr std::string_view prefix = "emitter.";
+                if (!a_key.starts_with(prefix))
+                {
+                    if (auto *field = find_field(a_key, k_effectKeys, fields))
+                    {
+                        return field;
+                    }
+                    return find_field(a_key, k_effectEmitterKeys, legacy);
+                }
+                a_key.remove_prefix(prefix.size());
+                const auto separator = a_key.find('.');
+                const auto number = a_key.substr(0, separator);
+                std::size_t index = 0;
+                if (separator == std::string_view::npos || (number.size() > 1 && number.front() == '0') ||
+                    !read_effect_number(number, index) || index >= indexed.size())
+                {
+                    return nullptr;
+                }
+                indexedCount = (std::max)(indexedCount, index + 1);
+                return find_field(a_key.substr(separator + 1), k_effectEmitterKeys, indexed[index]);
+            });
+        if (!read.has_value())
+        {
+            return effectResult::failure(*read.try_error());
+        }
+        const auto &[version, id, type, count] = fields;
+        const bool hasMotion = version == "5";
+        const bool hasBlend = hasMotion || version == "4";
+        const bool hasIndexedEmitters = hasBlend || version == "3";
+        if ((!hasIndexedEmitters && version != "1" && version != "2") || !is_valid_asset_id(id) ||
+            type != "Effect")
+        {
+            return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.header"});
+        }
+        EffectAsset effect{std::string(id), std::move(a_source)};
+        if (hasIndexedEmitters)
+        {
+            std::size_t emitterCount = 0;
+            if (!read_effect_number(count, emitterCount) || emitterCount == 0 || emitterCount != indexedCount ||
+                std::ranges::any_of(legacy, [](std::string_view a_field) { return !a_field.empty(); }))
+            {
+                return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.emitter_fields"});
+            }
+            effect.emitters.resize(emitterCount);
+            for (std::size_t index = 0; index < emitterCount; ++index)
+            {
+                const auto parsed = read_effect_emitter(indexed[index], effect.emitters[index], true, true,
+                                                         hasBlend, hasMotion);
+                if (!parsed.has_value())
+                {
+                    return effectResult::failure(*parsed.try_error());
+                }
+            }
+        }
+        else
+        {
+            if (!count.empty() || indexedCount != 0 || a_text.size() > k_maxDefinitionBytes)
+            {
+                return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.emitter_version"});
+            }
+            const auto parsed = read_effect_emitter(legacy, effect.emitters.front(), version == "2", false, false, false);
+            if (!parsed.has_value())
+            {
+                return effectResult::failure(*parsed.try_error());
+            }
+        }
+        const auto valid = validate_effect_asset(effect);
+        return valid.has_value() ? effectResult::success(std::move(effect)) : effectResult::failure(*valid.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return effectResult::failure({ErrorCategory::PlatformFailure, "EffectAsset.allocation"});
+    }
+}
+
+std::string serialize_effect_asset(const EffectAsset &a_effect)
+{
+    // 従来形式で表現できる定義は保存しても旧版との互換性を維持する
+    const bool hasMotion = std::ranges::any_of(a_effect.emitters, [](const EffectEmitterDesc &a_emitter)
+    {
+        return a_emitter.motion != EffectMotion{} || a_emitter.renderMode != EffectRenderMode::Sprite;
+    });
+    const bool hasBlend = hasMotion || std::ranges::any_of(a_effect.emitters, [](const EffectEmitterDesc &a_emitter)
+    {
+        return a_emitter.blendMode == EffectBlendMode::Alpha;
+    });
+    const bool hasIndexedEmitters =
+        hasBlend || a_effect.emitters.size() != 1 || a_effect.emitters.front().name != k_defaultEffectEmitterName;
+    const bool hasPlayback = hasIndexedEmitters || a_effect.emitters.front().playback != EffectPlayback{};
+    std::string text = "formatVersion=";
+    text += hasMotion ? "5\n" : hasBlend ? "4\n" : hasIndexedEmitters ? "3\n" : hasPlayback ? "2\n" : "1\n";
+    text += "assetId=" + a_effect.assetId + "\ntype=Effect\n";
+    if (!hasIndexedEmitters)
+    {
+        append_effect_emitter(text, a_effect.emitters.front(), {}, hasPlayback, false, false);
+        return text;
+    }
+    text += "emitterCount=" + std::to_string(a_effect.emitters.size()) + '\n';
+    for (std::size_t index = 0; index < a_effect.emitters.size(); ++index)
+    {
+        append_effect_emitter(text, a_effect.emitters[index], "emitter." + std::to_string(index) + '.', true,
+                              hasBlend, hasMotion);
+    }
+    return text;
+}
+
+/// @brief UTF-8 定義から描画用の色・係数・型付き参照を所有する
 Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_source)
 {
     try
     {
-        auto fields = read_fields(a_text, k_materialKeys);
+        auto fields = read_fields(a_text, k_materialKeys, k_materialVersions);
         if (!fields.has_value())
         {
             return Result<MaterialAsset>::failure(*fields.try_error());
         }
-        const auto &[version, id, type, baseColor, textureId] = *fields.try_value();
+        const auto &[version, id, type, baseColor, textureId, metallic, roughness, surfaceMapId,
+                     alphaMode, alphaCutoff, overrideMode, overrideCutoff] = *fields.try_value();
         MaterialAsset material;
         if (type != "Material" || !read_base_color(baseColor, material.baseColor) ||
             (!textureId.empty() && !is_valid_asset_id(textureId)))
@@ -366,6 +1121,55 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         {
             material.baseColorTexture.emplace(textureId);
         }
+        if (version == "2" || version == "3" || (version == "4" && (!metallic.empty() || !roughness.empty())))
+        {
+            MetallicRoughness values;
+            if (!read_unit_float(metallic, values.metallic) || !read_unit_float(roughness, values.roughness))
+            {
+                return Result<MaterialAsset>::failure(
+                    {ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness"});
+            }
+            material.metallicRoughness = values;
+        }
+        else if (!metallic.empty() || !roughness.empty())
+        {
+            return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
+        }
+        if (version == "3" || (version == "4" && !surfaceMapId.empty()))
+        {
+            if (!material.metallicRoughness || !is_valid_asset_id(surfaceMapId) || surfaceMapId == textureId)
+            {
+                return Result<MaterialAsset>::failure(
+                    {ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness_texture"});
+            }
+            material.metallicRoughnessTexture.emplace(surfaceMapId);
+        }
+        else if (!surfaceMapId.empty())
+        {
+            return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
+        }
+        if (version == "4")
+        {
+            const auto alpha = read_material_alpha(alphaMode, alphaCutoff);
+            if (!alpha)
+            {
+                return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_alpha"});
+            }
+            material.alpha = *alpha;
+            if (!overrideMode.empty() || !overrideCutoff.empty())
+            {
+                material.alphaOverride = read_material_alpha(overrideMode, overrideCutoff);
+                if (!material.alphaOverride)
+                {
+                    return Result<MaterialAsset>::failure(
+                        {ErrorCategory::InvalidArgument, "AssetCatalog.material_alpha_override"});
+                }
+            }
+        }
+        else if (!alphaMode.empty() || !alphaCutoff.empty() || !overrideMode.empty() || !overrideCutoff.empty())
+        {
+            return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
+        }
         return Result<MaterialAsset>::success(std::move(material));
     }
     catch (const std::bad_alloc &)
@@ -373,6 +1177,79 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         return Result<MaterialAsset>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
     }
 }
+
+std::string serialize_material_asset(const MaterialAsset &a_material)
+{
+    const auto version = material_asset_format_version(a_material);
+    std::string text = "version=" + std::to_string(version) + "\nassetId=";
+    text += a_material.assetId + "\ntype=Material\nbaseColor=";
+    for (std::size_t index = 0; index < a_material.baseColor.size(); ++index)
+    {
+        if (index != 0)
+        {
+            text += ',';
+        }
+        append_float(text, a_material.baseColor[index]);
+    }
+    text += '\n';
+    if (a_material.baseColorTexture)
+    {
+        text += "baseColorTexture=" + *a_material.baseColorTexture + '\n';
+    }
+    if (const auto &values = a_material.metallicRoughness)
+    {
+        text += "metallic=";
+        append_float(text, values->metallic);
+        text += "\nroughness=";
+        append_float(text, values->roughness);
+        text += '\n';
+    }
+    if (a_material.metallicRoughnessTexture)
+    {
+        text += "metallicRoughnessTexture=" + *a_material.metallicRoughnessTexture + '\n';
+    }
+    if (version == 4u)
+    {
+        append_material_alpha(text, a_material.alpha, false);
+        if (a_material.alphaOverride)
+        {
+            append_material_alpha(text, *a_material.alphaOverride, true);
+        }
+    }
+    return text;
+}
+
+namespace
+{
+/// @brief パックされた粗さと金属度の値をリニアで扱い、ベースカラーとの共有を防ぐ
+Result<void> verify_metallic_roughness_texture(const AssetCatalog &a_catalog, const MaterialAsset &a_material)
+{
+    const auto &map = a_material.metallicRoughnessTexture;
+    if (!map)
+    {
+        return Result<void>::success();
+    }
+    if (!a_material.metallicRoughness || a_material.baseColorTexture == map)
+    {
+        return Result<void>::failure(
+            {ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness_texture"});
+    }
+    const auto texture = a_catalog.texture(*map);
+    const auto reference = ": " + a_material.source.utf8() + " [metallicRoughnessTexture] -> " + *map;
+    if (!texture.has_value())
+    {
+        auto error = *texture.try_error();
+        error.operation += reference;
+        return Result<void>::failure(std::move(error));
+    }
+    if ((*texture.try_value())->colorSpace != TextureColorSpace::Linear)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                      "AssetCatalog.metallicRoughnessTexture.requires_linear" + reference});
+    }
+    return Result<void>::success();
+}
+} // namespace
 
 /// @brief 定義と依存を検証し、完成した索引だけを呼出元へ渡す
 Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_contentRoot)
@@ -388,6 +1265,14 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
         catalog.m_textures = std::move(entries.try_value()->textures);
         catalog.m_materials = std::move(entries.try_value()->materials);
         catalog.m_models = std::move(entries.try_value()->models);
+        catalog.m_tables = std::move(entries.try_value()->tables);
+        catalog.m_audio = std::move(entries.try_value()->audio);
+        catalog.m_effects = std::move(entries.try_value()->effects);
+        auto tablesValid = validate_data_table_links(catalog.m_tables);
+        if (!tablesValid.has_value())
+        {
+            return Result<AssetCatalog>::failure(*tablesValid.try_error());
+        }
         for (const auto &material : catalog.m_materials)
         {
             if (material.baseColorTexture)
@@ -395,18 +1280,41 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
                 const auto texture = catalog.texture(*material.baseColorTexture);
                 if (!texture.has_value())
                 {
-                    return Result<AssetCatalog>::failure(*texture.try_error());
+                    auto error = *texture.try_error();
+                    error.operation += ": " + material.source.utf8() + " [baseColorTexture] -> " +
+                                       *material.baseColorTexture;
+                    return Result<AssetCatalog>::failure(std::move(error));
+                }
+            }
+            const auto map = verify_metallic_roughness_texture(catalog, material);
+            if (!map.has_value())
+            {
+                return Result<AssetCatalog>::failure(*map.try_error());
+            }
+        }
+        for (const auto &effect : catalog.m_effects)
+        {
+            for (const auto textureId : effect_texture_asset_ids(effect))
+            {
+                const auto texture = catalog.texture(textureId);
+                if (!texture.has_value())
+                {
+                    auto error = *texture.try_error();
+                    error.operation += ": " + effect.source.utf8() + " [textureAssetId] -> " + std::string(textureId);
+                    return Result<AssetCatalog>::failure(std::move(error));
                 }
             }
         }
         for (const auto &model : catalog.m_models)
         {
-            if (model.materialAssetId)
+            for (const auto id : detail::model_material_ids(model))
             {
-                const auto material = catalog.material(*model.materialAssetId);
+                const auto material = catalog.material(id);
                 if (!material.has_value())
                 {
-                    return Result<AssetCatalog>::failure(*material.try_error());
+                    auto error = *material.try_error();
+                    error.operation += ": " + model.source.utf8() + " [materialAssetId] -> " + std::string(id);
+                    return Result<AssetCatalog>::failure(std::move(error));
                 }
             }
         }
@@ -416,6 +1324,51 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
     {
         return Result<AssetCatalog>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
     }
+}
+
+Result<void> AssetCatalog::lookup(const AssetId &a_id) const
+{
+    if (a_id.is_builtin())
+        return Result<void>::success();
+    switch (a_id.kind())
+    {
+    case AssetKind::Texture:
+    {
+        const auto found = texture(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Material:
+    {
+        const auto found = material(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Model:
+    {
+        const auto found = model(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Scene:
+        // 編集用 Scene の情報は Project が所有し、Cook 後に Pack の索引へ載せる
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.scene_requires_project"});
+    case AssetKind::Shader:
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.shader_requires_pack"});
+    case AssetKind::Prefab:
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.prefab_requires_pack"});
+    case AssetKind::Table:
+        return find_asset(m_tables, a_id.text()) ? Result<void>::success() :
+            Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.missing_table"});
+    case AssetKind::Audio:
+    {
+        const auto found = audio(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    case AssetKind::Effect:
+    {
+        const auto found = effect(a_id.text());
+        return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
+    }
+    }
+    return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.asset_kind"});
 }
 
 /// @brief Texture の ID を照会し、関連する別型の登録があれば型不一致とする
@@ -429,10 +1382,10 @@ Result<const TextureAsset *> AssetCatalog::texture(std::string_view a_assetId) c
     {
         return Result<const TextureAsset *>::success(asset);
     }
+    const bool hasOtherAsset = find_asset(m_materials, a_assetId) || find_asset(m_models, a_assetId) ||
+                               find_asset(m_audio, a_assetId) || find_asset(m_effects, a_assetId);
     return Result<const TextureAsset *>::failure(
-        {ErrorCategory::InvalidArgument,
-         find_asset(m_materials, a_assetId) || find_asset(m_models, a_assetId) ? "AssetCatalog.type_mismatch"
-                                                                               : "AssetCatalog.missing_texture"});
+        {ErrorCategory::InvalidArgument, hasOtherAsset ? "AssetCatalog.type_mismatch" : "AssetCatalog.missing_texture"});
 }
 
 /// @brief Material の ID を照会し、関連する別型の登録があれば型不一致とする
@@ -446,10 +1399,10 @@ Result<const MaterialAsset *> AssetCatalog::material(std::string_view a_assetId)
     {
         return Result<const MaterialAsset *>::success(asset);
     }
+    const bool hasOtherAsset = find_asset(m_textures, a_assetId) || find_asset(m_models, a_assetId) ||
+                               find_asset(m_audio, a_assetId) || find_asset(m_effects, a_assetId);
     return Result<const MaterialAsset *>::failure(
-        {ErrorCategory::InvalidArgument,
-         find_asset(m_textures, a_assetId) || find_asset(m_models, a_assetId) ? "AssetCatalog.type_mismatch"
-                                                                               : "AssetCatalog.missing_material"});
+        {ErrorCategory::InvalidArgument, hasOtherAsset ? "AssetCatalog.type_mismatch" : "AssetCatalog.missing_material"});
 }
 
 /// @brief Model の ID を照会し、関連する別型の登録があれば型不一致とする
@@ -463,10 +1416,63 @@ Result<const ModelAsset *> AssetCatalog::model(std::string_view a_assetId) const
     {
         return Result<const ModelAsset *>::success(asset);
     }
+    const bool hasOtherAsset = find_asset(m_textures, a_assetId) || find_asset(m_materials, a_assetId) ||
+                               find_asset(m_audio, a_assetId) || find_asset(m_effects, a_assetId);
     return Result<const ModelAsset *>::failure(
-        {ErrorCategory::InvalidArgument,
-         find_asset(m_textures, a_assetId) || find_asset(m_materials, a_assetId) ? "AssetCatalog.type_mismatch"
-                                                                                  : "AssetCatalog.missing_model"});
+        {ErrorCategory::InvalidArgument, hasOtherAsset ? "AssetCatalog.type_mismatch" : "AssetCatalog.missing_model"});
+}
+
+Result<const AudioAsset *> AssetCatalog::audio(std::string_view a_assetId) const
+{
+    using assetResult = Result<const AudioAsset *>;
+    if (!is_valid_asset_id(a_assetId))
+    {
+        return assetResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_id"});
+    }
+    if (const auto *asset = find_asset(m_audio, a_assetId))
+    {
+        return assetResult::success(asset);
+    }
+    const bool hasOtherAsset = find_asset(m_textures, a_assetId) || find_asset(m_materials, a_assetId) ||
+                               find_asset(m_models, a_assetId) || find_asset(m_tables, a_assetId) ||
+                               find_asset(m_effects, a_assetId);
+    return assetResult::failure({ErrorCategory::InvalidArgument,
+                                 hasOtherAsset ? "AssetCatalog.type_mismatch" : "AssetCatalog.missing_audio"});
+}
+
+Result<const EffectAsset *> AssetCatalog::effect(std::string_view a_assetId) const
+{
+    using effectResult = Result<const EffectAsset *>;
+    if (!is_valid_asset_id(a_assetId))
+    {
+        return effectResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.invalid_id"});
+    }
+    if (const auto *asset = find_asset(m_effects, a_assetId))
+    {
+        return effectResult::success(asset);
+    }
+    const bool hasOtherAsset = find_asset(m_textures, a_assetId) || find_asset(m_materials, a_assetId) ||
+                               find_asset(m_models, a_assetId) || find_asset(m_tables, a_assetId) ||
+                               find_asset(m_audio, a_assetId);
+    return effectResult::failure({ErrorCategory::InvalidArgument,
+                                  hasOtherAsset ? "AssetCatalog.type_mismatch" : "AssetCatalog.missing_effect"});
+}
+
+Result<AudioClip> AssetCatalog::read_audio(IFileSystem &a_files, std::string_view a_assetId, std::stop_token a_stop) const
+{
+    try
+    {
+        const auto found = audio(a_assetId);
+        if (!found.has_value())
+        {
+            return Result<AudioClip>::failure(*found.try_error());
+        }
+        return open_audio_file(a_files, **found.try_value(), a_stop);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<AudioClip>::failure({ErrorCategory::PlatformFailure, "AudioClip.allocation"});
+    }
 }
 
 /// @brief 索引で検証済みの Texture を ID 順に公開する
@@ -487,13 +1493,34 @@ std::span<const ModelAsset> AssetCatalog::models() const noexcept
     return m_models;
 }
 
-/// @brief PNG の境界と重複 ID を検証してから新規サイドカーを公開する
+std::span<const DataTableAsset> AssetCatalog::tables() const noexcept
+{
+    return m_tables;
+}
+
+std::span<const AudioAsset> AssetCatalog::audio_clips() const noexcept
+{
+    return m_audio;
+}
+
+std::span<const EffectAsset> AssetCatalog::effects() const noexcept
+{
+    return m_effects;
+}
+
+bool is_dds_texture_source(const Path &a_source)
+{
+    return has_extension(a_source, ".dds");
+}
+
+/// @brief Source の境界と重複 ID を検証してから新規サイドカーを公開する
 Result<TextureAsset> import_texture(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
                                     std::string_view a_assetId, TextureColorSpace a_colorSpace)
 {
     try
     {
-        if (!a_contentRoot.is_absolute() || !a_source.is_absolute() || !has_extension(a_source, ".png") ||
+        if (!a_contentRoot.is_absolute() || !a_source.is_absolute() ||
+            (!has_extension(a_source, ".png") && !is_dds_texture_source(a_source)) ||
             !is_valid_asset_id(a_assetId) ||
             (a_colorSpace != TextureColorSpace::Srgb && a_colorSpace != TextureColorSpace::Linear))
         {
@@ -545,7 +1572,8 @@ Result<TextureAsset> import_texture(IFileSystem &a_files, const Path &a_contentR
             return Result<TextureAsset>::success(*existing);
         }
         if (find_asset(textures, a_assetId) || find_asset(entries.try_value()->materials, a_assetId) ||
-            find_asset(entries.try_value()->models, a_assetId))
+            find_asset(entries.try_value()->models, a_assetId) || find_asset(entries.try_value()->tables, a_assetId) ||
+            find_asset(entries.try_value()->audio, a_assetId) || find_asset(entries.try_value()->effects, a_assetId))
         {
             return Result<TextureAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
         }
@@ -554,8 +1582,13 @@ Result<TextureAsset> import_texture(IFileSystem &a_files, const Path &a_contentR
         {
             return Result<TextureAsset>::failure(*meta.try_error());
         }
+        auto shape = read_texture_shape(a_files, a_source);
+        if (!shape.has_value())
+        {
+            return Result<TextureAsset>::failure(*shape.try_error());
+        }
         const auto colorSpace = a_colorSpace == TextureColorSpace::Srgb ? "sRGB" : "Linear";
-        TextureAsset asset{std::string(a_assetId), a_source, a_colorSpace};
+        TextureAsset asset{std::string(a_assetId), a_source, a_colorSpace, false, *shape.try_value()};
         const auto contents = "version=1\nassetId=" + asset.assetId + "\ntype=Texture\ncolorSpace=" + colorSpace + '\n';
         auto published = publish_metadata(a_files, *meta.try_value(), a_assetId, contents);
         return published.has_value() ? Result<TextureAsset>::success(std::move(asset))
@@ -564,6 +1597,463 @@ Result<TextureAsset> import_texture(IFileSystem &a_files, const Path &a_contentR
     catch (const std::bad_alloc &)
     {
         return Result<TextureAsset>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+
+Result<void> set_texture_color_space(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                     TextureColorSpace a_colorSpace)
+{
+    try
+    {
+        if (a_colorSpace != TextureColorSpace::Srgb && a_colorSpace != TextureColorSpace::Linear)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_color_space"});
+        }
+        const auto catalog = AssetCatalog::load(a_files, a_contentRoot);
+        if (!catalog.has_value())
+        {
+            return Result<void>::failure(*catalog.try_error());
+        }
+        const auto textures = catalog.try_value()->textures();
+        const auto texture = std::ranges::find(textures, a_source.utf8(),
+                                               [](const TextureAsset &a_value) { return a_value.source.utf8(); });
+        if (texture == textures.end())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.texture_not_registered"});
+        }
+        if (texture->colorSpace == a_colorSpace)
+        {
+            return Result<void>::success();
+        }
+        const auto materials = catalog.try_value()->materials();
+        const auto material = std::ranges::find_if(materials, [&](const MaterialAsset &a_material)
+        {
+            return a_colorSpace == TextureColorSpace::Linear ? a_material.baseColorTexture == texture->assetId
+                                                             : a_material.metallicRoughnessTexture == texture->assetId;
+        });
+        if (material != materials.end())
+        {
+            const auto field = a_colorSpace == TextureColorSpace::Linear ? "baseColorTexture" : "metallicRoughnessTexture";
+            const auto requirement = a_colorSpace == TextureColorSpace::Linear ? ".requires_srgb: " : ".requires_linear: ";
+            return Result<void>::failure({ErrorCategory::InvalidArgument, std::string("AssetCatalog.") + field +
+                requirement + material->source.utf8() + " [" + field + "] -> " + texture->source.utf8()});
+        }
+        const auto meta = texture->source.parent().join(texture->source.filename() + std::string(k_metaExtension));
+        if (!meta.has_value())
+        {
+            return Result<void>::failure(*meta.try_error());
+        }
+        const auto color = a_colorSpace == TextureColorSpace::Srgb ? "sRGB" : "Linear";
+        auto contents = "version=1\nassetId=" + texture->assetId + "\ntype=Texture\ncolorSpace=" + color + '\n';
+        if (texture->isPackageRequested)
+        {
+            contents += "includeInPackage=true\n";
+        }
+        const auto saved = a_files.replace_file(*meta.try_value(), std::as_bytes(std::span(contents)));
+        return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+
+namespace
+{
+/// @brief Catalog が検証した定義を複製して編集し、他の項目を保持して一回の置換で公開する
+template <typename Update>
+Result<void> update_material(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source, Update a_update)
+{
+    try
+    {
+        const auto catalog = AssetCatalog::load(a_files, a_contentRoot);
+        if (!catalog.has_value())
+        {
+            return Result<void>::failure(*catalog.try_error());
+        }
+        const auto materials = catalog.try_value()->materials();
+        const auto material = std::ranges::find(materials, a_source.utf8(),
+                                                [](const MaterialAsset &a_value) { return a_value.source.utf8(); });
+        if (material == materials.end())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_not_registered"});
+        }
+        auto updated = *material;
+        a_update(updated);
+        auto map = verify_metallic_roughness_texture(*catalog.try_value(), updated);
+        if (!map.has_value())
+        {
+            return map;
+        }
+        const auto contents = serialize_material_asset(updated);
+        const auto saved = a_files.replace_file(updated.source, std::as_bytes(std::span(contents)));
+        return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+
+/// @brief 色の変更で未定義域の値を保存しない
+bool is_valid_base_color(const std::array<float, 4> &a_color) noexcept
+{
+    return std::ranges::all_of(a_color, [](float a_value) { return 0.0f <= a_value && a_value <= 1.0f; });
+}
+
+/// @brief 旧 API で PBR を解除したときは、PBR 専用のマップも解除する
+void assign_metallic_roughness(MaterialAsset &a_material, std::optional<MetallicRoughness> a_values) noexcept
+{
+    a_material.metallicRoughness = a_values;
+    if (!a_values)
+    {
+        a_material.metallicRoughnessTexture.reset();
+    }
+}
+} // namespace
+
+Result<void> set_material_base_color(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                     const std::array<float, 4> &a_color)
+{
+    if (!is_valid_base_color(a_color))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_base_color"});
+    }
+    return update_material(a_files, a_contentRoot, a_source,
+                           [&](MaterialAsset &a_material) { a_material.baseColor = a_color; });
+}
+
+Result<void> set_material_metallic_roughness(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                            std::optional<MetallicRoughness> a_values)
+{
+    if (a_values && !is_valid_metallic_roughness(*a_values))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness"});
+    }
+    return update_material(a_files, a_contentRoot, a_source,
+                           [&](MaterialAsset &a_material) { assign_metallic_roughness(a_material, a_values); });
+}
+
+Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                     const std::array<float, 4> &a_color, std::optional<MetallicRoughness> a_values)
+{
+    if (!is_valid_base_color(a_color))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_base_color"});
+    }
+    if (a_values && !is_valid_metallic_roughness(*a_values))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness"});
+    }
+    return update_material(a_files, a_contentRoot, a_source, [&](MaterialAsset &a_material)
+    {
+        a_material.baseColor = a_color;
+        assign_metallic_roughness(a_material, a_values);
+    });
+}
+
+Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                     const std::array<float, 4> &a_color, std::optional<MetallicRoughness> a_values,
+                                     std::optional<std::string> a_metallicRoughnessTexture,
+                                     const std::optional<MaterialAlpha> *a_alphaOverride)
+{
+    if (!is_valid_base_color(a_color))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_base_color"});
+    }
+    if (a_values && !is_valid_metallic_roughness(*a_values))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness"});
+    }
+    if (a_alphaOverride && *a_alphaOverride && !is_valid_material_alpha(**a_alphaOverride))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_alpha_override"});
+    }
+    return update_material(a_files, a_contentRoot, a_source, [&](MaterialAsset &a_material)
+    {
+        a_material.baseColor = a_color;
+        a_material.metallicRoughness = a_values;
+        a_material.metallicRoughnessTexture = std::move(a_metallicRoughnessTexture);
+        if (a_alphaOverride)
+        {
+            a_material.alphaOverride = *a_alphaOverride;
+        }
+    });
+}
+
+Result<void> set_model_lod_levels(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                 std::span<const ModelLodLevel> a_levels)
+{
+    using R = Result<void>;
+    if (!is_valid_model_lod_levels(a_levels))
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "ModelAsset.lod_levels"});
+    }
+    try
+    {
+        const auto catalog = AssetCatalog::load(a_files, a_contentRoot);
+        if (!catalog.has_value())
+        {
+            return R::failure(*catalog.try_error());
+        }
+        const auto models = catalog.try_value()->models();
+        const auto found = std::ranges::find(models, a_source.utf8(),
+            [](const ModelAsset &a_model) { return a_model.source.utf8(); });
+        if (found == models.end())
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "ModelAsset.lod_model_not_registered"});
+        }
+        auto model = read_model_asset(a_files, found->source);
+        if (!model.has_value())
+        {
+            return R::failure(*model.try_error());
+        }
+        auto &value = *model.try_value();
+        if (value.asset.assetId != found->assetId)
+        {
+            return R::failure({ErrorCategory::InvalidState, "ModelAsset.lod_model_changed"});
+        }
+        if (std::ranges::equal(value.asset.lodLevels, a_levels))
+        {
+            return R::success();
+        }
+        if (value.asset.meshes.empty())
+        {
+            // 旧 Model は全 Geometry に一つの既定 Material を持つ。区分を一つだけ作り元の描画を保つ
+            value.asset.materialSlots.push_back({"default", "Default", std::move(value.asset.materialAssetId)});
+            value.asset.materialAssetId.reset();
+            value.asset.meshes.push_back({"Default", 0, static_cast<std::uint32_t>(value.mesh.positions().size()),
+                                          {{0, value.mesh.index_count(), "default"}}});
+        }
+        value.asset.lodLevels.assign(a_levels.begin(), a_levels.end());
+        const auto encoded = encode_model_asset(value.asset, value.mesh);
+        if (!encoded.has_value())
+        {
+            return R::failure(*encoded.try_error());
+        }
+        const auto saved = a_files.replace_file(value.asset.source, *encoded.try_value());
+        return saved.has_value() ? R::success() : R::failure(*saved.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "ModelAsset.allocation"});
+    }
+}
+
+Result<AudioAsset> import_audio(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
+                                std::string_view a_assetId, std::uint64_t a_loopStartFrame,
+                                std::uint64_t a_loopEndFrame)
+{
+    try
+    {
+        const auto encoding = audio_encoding(a_source);
+        if (!a_contentRoot.is_absolute() || !a_source.is_absolute() || !encoding || !is_valid_asset_id(a_assetId))
+        {
+            return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_import_arguments"});
+        }
+        const auto &root = a_contentRoot.utf8();
+        const auto prefix = root.ends_with('/') ? root : root + '/';
+        if (!a_source.utf8().starts_with(prefix) || a_source.utf8().size() <= prefix.size())
+        {
+            return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.outside_root"});
+        }
+        // Source の親をすべて検査し、Content 内の Junction や Symlink から外へ出ないようにする
+        for (auto parent = a_source.parent();; parent = parent.parent())
+        {
+            const auto directory = verify_audio_path(a_files, parent, FileType::Directory);
+            if (!directory.has_value())
+            {
+                return Result<AudioAsset>::failure(*directory.try_error());
+            }
+            if (parent.utf8() == root)
+            {
+                break;
+            }
+        }
+        auto entries = scan_catalog(a_files, a_contentRoot);
+        if (!entries.has_value())
+        {
+            return Result<AudioAsset>::failure(*entries.try_error());
+        }
+        const auto &catalog = *entries.try_value();
+        const auto existing = std::ranges::find_if(catalog.audio, [&](const AudioAsset &a_asset)
+        { return a_asset.source.utf8() == a_source.utf8(); });
+        if (existing != catalog.audio.end())
+        {
+            return Result<AudioAsset>::success(*existing);
+        }
+        if (find_asset(catalog.audio, a_assetId) || find_asset(catalog.textures, a_assetId) ||
+            find_asset(catalog.materials, a_assetId) || find_asset(catalog.models, a_assetId) ||
+            find_asset(catalog.tables, a_assetId) || find_asset(catalog.effects, a_assetId))
+        {
+            return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
+        }
+        const auto definition = a_source.parent().join(a_source.stem() + ".cuesound");
+        if (!definition.has_value())
+        {
+            return Result<AudioAsset>::failure(*definition.try_error());
+        }
+        const auto contents = audio_definition({std::string(a_assetId), *definition.try_value(), a_source,
+                                                 *encoding, a_loopStartFrame, a_loopEndFrame}, a_source.filename());
+        auto parsed = parse_audio_asset(a_files, *definition.try_value(), contents);
+        if (!parsed.has_value())
+        {
+            return parsed;
+        }
+        if (parsed.try_value()->source.utf8() != a_source.utf8())
+        {
+            return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_source"});
+        }
+        const auto clip = open_audio_file(a_files, *parsed.try_value(), {});
+        if (!clip.has_value())
+        {
+            return Result<AudioAsset>::failure(*clip.try_error());
+        }
+        const auto published = publish_metadata(a_files, *definition.try_value(), a_assetId, contents);
+        return published.has_value() ? std::move(parsed) : Result<AudioAsset>::failure(*published.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<AudioAsset>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+
+Result<AudioAsset> set_audio_loop(IFileSystem &a_files, const AudioAsset &a_asset, std::uint64_t a_loopStartFrame,
+                                  std::uint64_t a_loopEndFrame)
+{
+    try
+    {
+        if (!a_asset.definition.is_absolute() || !has_extension(a_asset.definition, ".cuesound") ||
+            (a_loopEndFrame != 0 && a_loopStartFrame >= a_loopEndFrame))
+        {
+            return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_loop"});
+        }
+        const auto regular = verify_audio_path(a_files, a_asset.definition, FileType::Regular);
+        if (!regular.has_value())
+        {
+            return Result<AudioAsset>::failure(*regular.try_error());
+        }
+        auto loaded = read_audio_asset(a_files, a_asset.definition);
+        if (!loaded.has_value())
+        {
+            return loaded;
+        }
+        auto asset = loaded.take_value();
+        if (asset.assetId != a_asset.assetId || asset.source.utf8() != a_asset.source.utf8())
+        {
+            return Result<AudioAsset>::failure({ErrorCategory::InvalidState, "AssetCatalog.audio_definition_changed"});
+        }
+        asset.loopStartFrame = a_loopStartFrame;
+        asset.loopEndFrame = a_loopEndFrame;
+        const auto base = asset.definition.parent();
+        const auto relative = std::string_view(asset.source.utf8()).substr(
+            base.utf8().size() + (base.utf8().ends_with('/') ? 0u : 1u));
+        const auto text = audio_definition(asset, relative);
+        const auto saved = a_files.replace_file(asset.definition, std::as_bytes(std::span(text.data(), text.size())));
+        return saved.has_value() ? Result<AudioAsset>::success(std::move(asset))
+                                 : Result<AudioAsset>::failure(*saved.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<AudioAsset>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+Result<EffectAsset> create_effect_asset(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_file,
+                                       std::string_view a_assetId)
+{
+    using effectResult = Result<EffectAsset>;
+    try
+    {
+        if (!a_contentRoot.is_absolute() || !a_file.is_absolute() || !has_extension(a_file, ".cuefx") ||
+            !is_valid_asset_id(a_assetId))
+        {
+            return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.create_arguments"});
+        }
+        const auto &root = a_contentRoot.utf8();
+        const auto prefix = root.ends_with('/') ? root : root + '/';
+        if (!a_file.utf8().starts_with(prefix) || a_file.utf8().size() <= prefix.size())
+        {
+            return effectResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.outside_root"});
+        }
+        // 選んだフォルダが Link へ差し替わっていれば、Asset を Content の外へ書き出さない
+        for (auto parent = a_file.parent();; parent = parent.parent())
+        {
+            auto info = a_files.stat(parent);
+            if (!info.has_value())
+            {
+                return effectResult::failure(*info.try_error());
+            }
+            if (!*info.try_value() || (*info.try_value())->type != FileType::Directory)
+            {
+                return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.parent:" + parent.utf8()});
+            }
+            if (parent.utf8() == root)
+            {
+                break;
+            }
+        }
+        const auto entries = scan_catalog(a_files, a_contentRoot);
+        if (!entries.has_value())
+        {
+            return effectResult::failure(*entries.try_error());
+        }
+        const auto &catalog = *entries.try_value();
+        if (find_asset(catalog.effects, a_assetId) || find_asset(catalog.textures, a_assetId) ||
+            find_asset(catalog.materials, a_assetId) || find_asset(catalog.models, a_assetId) ||
+            find_asset(catalog.tables, a_assetId) || find_asset(catalog.audio, a_assetId))
+        {
+            return effectResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
+        }
+        EffectAsset effect{std::string(a_assetId), a_file};
+        const auto text = serialize_effect_asset(effect);
+        const auto published = publish_metadata(a_files, a_file, a_assetId, text);
+        return published.has_value() ? effectResult::success(std::move(effect))
+                                     : effectResult::failure(*published.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return effectResult::failure({ErrorCategory::PlatformFailure, "EffectAsset.allocation"});
+    }
+}
+
+Result<void> save_effect_asset(IFileSystem &a_files, const Path &a_contentRoot, const EffectAsset &a_effect)
+{
+    try
+    {
+        const auto valid = validate_effect_asset(a_effect);
+        if (!valid.has_value())
+        {
+            return Result<void>::failure(*valid.try_error());
+        }
+        const auto catalog = AssetCatalog::load(a_files, a_contentRoot);
+        if (!catalog.has_value())
+        {
+            return Result<void>::failure(*catalog.try_error());
+        }
+        const auto current = catalog.try_value()->effect(a_effect.assetId);
+        if (!current.has_value())
+        {
+            return Result<void>::failure(*current.try_error());
+        }
+        if ((*current.try_value())->source.utf8() != a_effect.source.utf8())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "EffectAsset.definition_changed"});
+        }
+        for (const auto textureId : effect_texture_asset_ids(a_effect))
+        {
+            const auto texture = catalog.try_value()->texture(textureId);
+            if (!texture.has_value())
+            {
+                return Result<void>::failure(*texture.try_error());
+            }
+        }
+        const auto text = serialize_effect_asset(a_effect);
+        const auto saved = a_files.replace_file(a_effect.source, std::as_bytes(std::span(text)));
+        return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "EffectAsset.allocation"});
     }
 }
 } // namespace cue

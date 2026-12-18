@@ -29,6 +29,8 @@ struct MainFrameGraphConfig final
     // 再構築する Graph ごとに新しい Pass を渡す。displayPass 指定時は初回の実体を優先する
     // 生成した Pass の setup / describe_resources も構築の呼出 Thread で実行される
     std::function<std::unique_ptr<FrameGraphPass>()> displayPassFactory;
+    // View ごとの Pass が可視性に応じて Clear する構成では既定 Clear を登録しない
+    bool isFinalColorClearEnabled = true;
 };
 
 /// @brief 表示 Pass を所有する Graph と、Backend が物理化する Resource Handle
@@ -45,7 +47,8 @@ struct FrameGraphComposition final
 /// 構築は同一 Thread で行い、失敗時は注入した Pass と途中生成物も破棄する
 [[nodiscard]] inline Result<FrameGraphComposition> create_main_frame_graph(GpuTexture2DDesc a_colorDesc,
                                                                            const FrameGraphBuildContext &a_context,
-                                                                           MainFrameGraphConfig a_config = {})
+                                                                           MainFrameGraphConfig a_config = {},
+                                                                           const frameGraphBuildProgress &a_progress = {})
 {
     using GraphResult = Result<FrameGraphComposition>;
     // FinalColor の宣言と生成用 Context を持つ Builder を用意する
@@ -73,12 +76,16 @@ struct FrameGraphComposition final
     try
     {
         // FinalColor の最初の書込みとして Clear Pass を先頭に置く
-        auto clear = std::make_unique<ClearFinalColorPass>(a_colorDesc.clearColor);
-        const auto *clearPass = clear.get();
-        auto clearResult = graph->add_pass(std::move(clear));
-        if (!clearResult.has_value())
+        const FrameGraphPass *clearPass = nullptr;
+        if (a_config.isFinalColorClearEnabled)
         {
-            return GraphResult::failure(*clearResult.try_error());
+            auto clear = std::make_unique<ClearFinalColorPass>(a_colorDesc.clearColor);
+            clearPass = clear.get();
+            auto clearResult = graph->add_pass(std::move(clear));
+            if (!clearResult.has_value())
+            {
+                return GraphResult::failure(*clearResult.try_error());
+            }
         }
         // Clear、呼出側の追加描画、選択した表示の順に一つの Graph へ所有権を移す
         // 利用側が追加する描画 Pass を Clear と表示の間へ登録する
@@ -111,14 +118,15 @@ struct FrameGraphComposition final
         {
             return GraphResult::failure(*presentResult.try_error());
         }
-        auto buildResult = graph->build();
+        auto buildResult = graph->build(a_progress);
         // 全 Pass の宣言後に論理実行計画を確定する
         if (!buildResult.has_value())
         {
             return GraphResult::failure(*buildResult.try_error());
         }
         const auto *plan = graph->plan();
-        if (!plan || plan->passes().size() < 2 || graph->pass(plan->passes().front().handle) != clearPass ||
+        if (!plan || plan->passes().empty() ||
+            (clearPass && (plan->passes().size() < 2 || graph->pass(plan->passes().front().handle) != clearPass)) ||
             graph->pass(plan->passes().back().handle) != displayPass)
         {
             return GraphResult::failure({ErrorCategory::InvalidState, "create_main_frame_graph.plan"});

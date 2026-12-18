@@ -474,7 +474,11 @@ Result<std::vector<std::unique_ptr<DX12GpuResource>>> DX12PlacedResourceAllocato
                     clearValue.Color[channel] = a_clearColors[index][channel];
                 }
                 if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0)
+                {
+                    // 最適化 Clear の形式は Typeless Resource でも DSV と一致させる
+                    clearValue.Format = DXGI_FORMAT_D32_FLOAT;
                     clearValue.DepthStencil = {a_clearColors[index][0], 0};
+                }
                 optimizedClear = &clearValue;
             }
             // 確保済み Heap の指定 Offset に GPU Resource を配置する

@@ -7,6 +7,7 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <ImGuizmo.h>
 
 #include <Editor/SceneDocument.h>
 
@@ -16,6 +17,85 @@ namespace cue
 {
 namespace
 {
+/// @brief 環境設定を表示し、Editor 共通の操作は既存の Action として返す
+[[nodiscard]] Result<void> draw_preferences(const EditorUiContext &a_context, EditorUiState &a_state,
+                                            std::vector<EditorAction> &a_actions)
+{
+    if (!a_state.isPreferencesVisible)
+    {
+        return Result<void>::success();
+    }
+
+    ImGui::SetNextWindowSize({640.0f, 480.0f}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, {0.5f, 0.5f});
+    if (std::exchange(a_state.shouldFocusPreferences, false))
+    {
+        ImGui::SetNextWindowFocus();
+    }
+    PanelScope panel(a_context.text("Preferences###EditorPreferences", "環境設定###EditorPreferences"),
+                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse, &a_state.isPreferencesVisible);
+    EditorDisabledScope disabled(a_context.isBuildConfirmationRequested);
+    if (!panel.is_visible() || !a_state.isPreferencesVisible || !ImGui::BeginTabBar("PreferencesTabs"))
+    {
+        return Result<void>::success();
+    }
+    struct TabBarScope final
+    {
+        /// @brief 操作要求の追加や Graphics 描画が失敗しても Tab Bar を閉じる
+        ~TabBarScope()
+        {
+            ImGui::EndTabBar();
+        }
+    } tabs;
+
+    if (ImGui::BeginTabItem(a_context.text("General###PreferencesGeneral", "一般###PreferencesGeneral")))
+    {
+        ImGui::TextUnformatted(a_context.text("Language", "言語"));
+        auto language = a_context.language;
+        // 切り替え前の言語に関わらず、各言語名はその言語の表記で表示する
+        if (ImGui::RadioButton("English", language == EditorLanguage::English))
+        {
+            language = EditorLanguage::English;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("日本語", language == EditorLanguage::Japanese))
+        {
+            language = EditorLanguage::Japanese;
+        }
+        ImGui::EndTabItem();
+        if (language != a_context.language)
+        {
+            finish_transform_input(a_state, a_actions);
+            EditorAction action;
+            action.kind = EditorActionKind::SetLanguage;
+            action.language = language;
+            a_actions.push_back(std::move(action));
+        }
+    }
+    struct TabItemScope final
+    {
+        /// @brief Host の描画結果にかかわらず、選択中の Tab を閉じる
+        ~TabItemScope()
+        {
+            ImGui::EndTabItem();
+        }
+    };
+    auto result = Result<void>::success();
+    if (a_context.drawGraphicsPreferences &&
+        ImGui::BeginTabItem(a_context.text("Graphics###PreferencesGraphics", "グラフィックス###PreferencesGraphics")))
+    {
+        TabItemScope tab;
+        result = a_context.drawGraphicsPreferences();
+    }
+    if (a_context.drawInputPreferences &&
+        ImGui::BeginTabItem("Input Manager###PreferencesInputManager"))
+    {
+        TabItemScope tab;
+        a_context.drawInputPreferences();
+    }
+    return result;
+}
+
 /// @brief 標準 Panel の配置を一つの DockSpace に作り、非表示の Panel にも初回表示位置を割り当てる
 void build_editor_layout(ImGuiID a_dockId, ImVec2 a_size)
 {
@@ -31,12 +111,17 @@ void build_editor_layout(ImGuiID a_dockId, ImVec2 a_size)
     const auto folders = ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Left, 0.24f, nullptr, &assets);
     ImGui::DockBuilderDockWindow("Hierarchy###Objects##EditorObjects", hierarchy);
     ImGui::DockBuilderDockWindow("Scene View##EditorSceneView", top);
+    ImGui::DockBuilderDockWindow("Game View##EditorGameView", top);
     ImGui::DockBuilderDockWindow("Inspector##EditorInspector", inspector);
     ImGui::DockBuilderDockWindow("Project Folders###EditorProjectFolders", folders);
     ImGui::DockBuilderDockWindow("Assets###EditorAssets", assets);
     ImGui::DockBuilderDockWindow("Log###EditorLog", assets);
     ImGui::DockBuilderDockWindow("Build##EditorBuild", assets);
     ImGui::DockBuilderFinish(a_dockId);
+    if (auto *node = ImGui::DockBuilderGetNode(top))
+    {
+        node->SelectedTabId = ImHashStr("#TAB", 0, ImHashStr("Scene View##EditorSceneView"));
+    }
     // 初期配置では作成順に関係なくファイル一覧を最初に表示する
     if (auto *node = ImGui::DockBuilderGetNode(assets))
         node->SelectedTabId = ImHashStr("#TAB", 0, ImHashStr("Assets###EditorAssets"));
@@ -75,35 +160,41 @@ void draw_editor_dockspace(const EditorUiContext &a_context, EditorUiState &a_st
                                     ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
         if (a_state.shouldResetLayout || !hasSavedLayout)
             build_editor_layout(dockId, ImGui::GetContentRegionAvail());
-        else if (!ImGui::FindWindowSettingsByID(ImHashStr("Log###EditorLog")))
+        else
         {
-            // 旧 Layout の選択中 Tab を維持し、Log を開いたときは Assets と同じ Dock を使う
-            a_state.isLogVisible = false;
-            const auto *assets = ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
-            if (assets && assets->DockId && ImGui::DockBuilderGetNode(assets->DockId))
-                ImGui::DockBuilderDockWindow("Log###EditorLog", assets->DockId);
+            if (!ImGui::FindWindowSettingsByID(ImHashStr("Log###EditorLog")))
+            {
+                // 旧 Layout の選択中 Tab を維持し、Log を開いたときは Assets と同じ Dock を使う
+                a_state.isLogVisible = false;
+                const auto *assets = ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
+                if (assets && assets->DockId && ImGui::DockBuilderGetNode(assets->DockId))
+                {
+                    ImGui::DockBuilderDockWindow("Log###EditorLog", assets->DockId);
+                }
+            }
+            if (!ImGui::FindWindowSettingsByID(ImHashStr("Game View##EditorGameView")))
+            {
+                const auto *scene = ImGui::FindWindowSettingsByID(ImHashStr("Scene View##EditorSceneView"));
+                if (scene && scene->DockId && ImGui::DockBuilderGetNode(scene->DockId))
+                {
+                    ImGui::DockBuilderDockWindow("Game View##EditorGameView", scene->DockId);
+                }
+            }
         }
         a_state.hasInitializedLayout = true;
         a_state.shouldResetLayout = false;
     }
     ImGui::DockSpace(dockId, {0, 0}, ImGuiDockNodeFlags_None);
 }
-/// @brief Document がない起動状態を表示し、内部用の Scene や World を生成しない
-void draw_empty_project_panels(const EditorUiContext &a_context)
+/// @brief Document がない起動状態でも Inspector を表示する
+void draw_empty_inspector(const EditorUiContext &a_context)
 {
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
     const float height = (std::max)(a_context.displayHeight, 1.0f);
     const float top = editor_panel_top();
     const float panelHeight = (std::max)(height - (top - viewport->Pos.y) - 32, 64.0f);
-    const float leftWidth = (std::min)(240.0f, width * 0.22f);
     const float rightWidth = (std::min)(300.0f, width * 0.27f);
-    set_initial_panel(viewport->WorkPos.x, top, leftWidth, panelHeight);
-    {
-        PanelScope panel(hierarchy_panel_title(a_context), ImGuiWindowFlags_NoCollapse);
-        if (panel.is_visible())
-            ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
-    }
     set_initial_panel(viewport->WorkPos.x + width - rightWidth, top, rightWidth, panelHeight);
     {
         PanelScope panel(a_context.text("Inspector##EditorInspector", "インスペクター###Inspector##EditorInspector"),
@@ -166,9 +257,18 @@ void draw_unsaved_confirmation(const EditorUiContext &a_context, bool &a_wasRequ
                 ImGui::EndPopup();
             }
         } popup;
-        ImGui::TextUnformatted(a_context.text("This scene has unsaved changes.", "シーンに未保存の変更があります。"));
-        ImGui::TextUnformatted(isBuild ? a_context.text("Save before building the project startup scene?",
-                                                        "起動シーンをビルドする前に、変更を保存しますか？")
+        if (a_context.hasUnsavedSceneChanges || !a_context.hasUnsavedInputChanges)
+        {
+            ImGui::TextUnformatted(a_context.text("This scene has unsaved changes.",
+                                                   "シーンに未保存の変更があります。"));
+        }
+        if (a_context.hasUnsavedInputChanges)
+        {
+            ImGui::TextUnformatted(a_context.text("Input Manager has unsaved changes.",
+                                                   "Input Manager に未保存の変更があります。"));
+        }
+        ImGui::TextUnformatted(isBuild ? a_context.text("Save changes before building the game?",
+                                                        "ゲームをビルドする前に、変更を保存しますか？")
                                        : a_context.text("Save before continuing?", "続行する前に変更を保存しますか？"));
         if (isBuild)
             ImGui::TextUnformatted(
@@ -346,9 +446,22 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
 {
     if (!ImGui::GetCurrentContext() || !m_state)
         return Result<std::vector<EditorAction>>::failure({ErrorCategory::InvalidState, "EditorUi.draw.context"});
+    m_state->viewVisibility = {};
+    m_state->gameViewPointer.reset();
+    m_state->gameViewClientRect.reset();
     try
     {
         auto context = a_context;
+        if (context.projectFile != m_state->clipboardProject)
+        {
+            m_state->clipboardProject = context.projectFile;
+            m_state->componentClipboard.reset();
+            m_state->editingAudioClip = {};
+            m_state->editingMaterial = {};
+            m_state->editingModelLod = {};
+            m_state->modelLodLevels.clear();
+            m_state->effectEditor = {};
+        }
         if (!a_document)
         {
             // 呼出側の表示値が残っていても、Document のない Frame では編集要求を生成しない
@@ -368,6 +481,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         }
         std::vector<EditorAction> actions;
         actions.reserve(16);
+        m_state->effectEditor.isVisible = false;
         if ((context.hasAssetBrowser && m_state->isAssetBrowserVisible) ||
             (context.isProjectOpen && m_state->isLogVisible))
             context.reservedBottomHeight = (std::min)(240.0f, context.displayHeight * 0.30f);
@@ -375,6 +489,17 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         // Modal の初回 Frame も無効化し、Popup がまだ開く前の背景入力を処理しない
         const bool isInputBlocked =
             context.isUnsavedConfirmationRequested || wasScriptCreationRequested || context.scriptRemoval;
+        const bool focusGameView = context.isPlaying && !m_state->wasGameViewPlaying && !isInputBlocked;
+        m_state->wasGameViewPlaying = context.isPlaying;
+        std::optional<math::float2> gameViewPointer;
+        std::optional<std::array<float, 4>> gameViewClientRect;
+        if (m_state->showSceneGizmos && context.isSceneViewEnabled && context.sceneViewDebugCamera &&
+            context.sceneViewSelection && !context.isPlaying)
+        {
+            // 当たり判定の所有状態を Frame ごとに更新する。描画先は Scene View 側で指定し直す
+            ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
+            ImGuizmo::BeginFrame();
+        }
         ImGui::BeginDisabled(isInputBlocked);
         struct DisabledScope final
         {
@@ -391,18 +516,31 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             {
                 // 未選択の起動 Shell は表示だけを維持し、仮 Document を編集対象として公開しない
                 EditorDisabledScope noProject(!context.isProjectOpen);
-                draw_object_list(*a_document, context, *m_state, actions);
+                draw_object_list(a_document, context, *m_state, actions);
                 auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
                 if (!inspector.has_value())
                     return Result<std::vector<EditorAction>>::failure(*inspector.try_error());
-                draw_scene_view(context, actions);
             }
             else
             {
-                draw_empty_project_panels(context);
-                draw_scene_view(context, actions);
+                draw_object_list(nullptr, context, *m_state, actions);
+                draw_empty_inspector(context);
+            }
+            m_state->viewVisibility.isSceneVisible = draw_scene_view(context, *m_state, actions, isInputBlocked);
+            m_state->viewVisibility.showSceneGizmos = m_state->showSceneGizmos;
+            m_state->viewVisibility.isSceneWireframe = m_state->isSceneWireframe;
+            m_state->viewVisibility.showSceneBones = m_state->showSceneBones;
+            m_state->viewVisibility.showSceneShadowAtlas = m_state->showSceneShadowAtlas;
+            if (context.gameTextureId != 0)
+            {
+                m_state->viewVisibility.isGameVisible =
+                    draw_game_view(context, focusGameView, gameViewPointer, gameViewClientRect);
             }
             draw_asset_browser(context, *m_state, actions);
+            if (context.isProjectOpen)
+            {
+                draw_effect_editor(context, *m_state, actions);
+            }
             draw_editor_log(context, *m_state);
             if (a_document && context.isProjectOpen)
                 draw_build_panel(context, *m_state, actions);
@@ -410,6 +548,11 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             draw_editor_toolbar(a_document, context, *m_state, actions, !isInputBlocked);
             // Panel より後に Menu を構築し、旧 Layout から移行する Frame でも入力領域を確保する
             draw_scene_menu(a_document, *m_state, actions, context, !isInputBlocked);
+            auto preferences = draw_preferences(context, *m_state, actions);
+            if (!preferences.has_value())
+            {
+                return Result<std::vector<EditorAction>>::failure(*preferences.try_error());
+            }
         }
         if (isInputBlocked)
             actions.clear();
@@ -419,6 +562,14 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         draw_script_removal(context, *m_state, actions);
         draw_unsaved_confirmation(context, m_state->wasUnsavedConfirmationRequested, m_state->hasUnsavedResponse,
                                   m_state->shouldCloseUnsavedPopup, actions);
+        // Menu や新規 Modal が同一 Frame に開いた場合も、ゲームへ操作を転送しない
+        if (!isInputBlocked && !context.isBuildConfirmationRequested &&
+            m_state->gizmoObjectId.empty() && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
+            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        {
+            m_state->gameViewPointer = gameViewPointer;
+            m_state->gameViewClientRect = gameViewClientRect;
+        }
         return Result<std::vector<EditorAction>>::success(std::move(actions));
     }
     catch (const std::bad_alloc &)
@@ -427,19 +578,65 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
     }
 }
 
+bool EditorUi::is_game_input_captured() const noexcept
+{
+    return game_view_pointer().has_value();
+}
+
+std::optional<math::float2> EditorUi::game_view_pointer() const noexcept
+{
+    return m_state ? m_state->gameViewPointer : std::nullopt;
+}
+
+std::optional<math::float2> EditorUi::game_view_pointer_press(math::float2 a_clientPosition) const noexcept
+{
+    if (!m_state || !m_state->gameViewClientRect)
+    {
+        return std::nullopt;
+    }
+    const auto &[left, top, width, height] = *m_state->gameViewClientRect;
+    const math::float2 point{(a_clientPosition.x - left) / width, (a_clientPosition.y - top) / height};
+    if (!(point.x >= 0.0f && point.x < 1.0f && point.y >= 0.0f && point.y < 1.0f))
+    {
+        return std::nullopt;
+    }
+    return point;
+}
+
+EditorViewVisibility EditorUi::view_visibility() const noexcept
+{
+    return m_state ? m_state->viewVisibility : EditorViewVisibility{};
+}
+
+const EditorEffectPreview *EditorUi::effect_preview() const noexcept
+{
+    return m_state && m_state->effectEditor.isVisible ? &m_state->effectEditor.preview : nullptr;
+}
+
 void EditorUi::reset() noexcept
 {
     if (!m_state)
         return;
     m_state->selectedId.clear();
-    m_state->hasTransform = false;
     m_state->hasEdit = false;
     m_state->activeField = -1;
     m_state->activeInputId = 0;
     m_state->needsSync = true;
     m_state->hasInvalidRotationInput = false;
+    m_state->appSettingsInput = {};
+    m_state->shouldReleaseGizmo |= !m_state->gizmoObjectId.empty();
+    m_state->gizmoObjectId.clear();
+    m_state->gizmoActiveId = 0;
+    m_state->scenePick = {};
+    m_state->sceneToolbarMouseCapture = {};
     m_state->playTransform = {};
+    m_state->hierarchy = {};
     m_state->wasPlaying = false;
+    m_state->wasGameViewPlaying = false;
+    m_state->viewVisibility = {};
+    m_state->effectEditor.isVisible = false;
+    m_state->gameViewPointer.reset();
+    m_state->gameViewClientRect.reset();
     m_state->shouldCloseScriptCreationPopup |= m_state->isScriptCreationRequested;
     m_state->isScriptCreationRequested = false;
     m_state->shouldOpenScriptCreationPopup = false;
@@ -459,12 +656,14 @@ void emit_editor_action(std::vector<EditorAction> &a_actions, EditorActionKind a
 
 void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind)
 {
-    if (!a_state.hasEdit)
-        return;
-    emit_editor_action(a_actions, a_kind, a_state.selectedId);
-    a_state.hasEdit = false;
-    a_state.activeField = -1;
-    a_state.activeInputId = 0;
-    a_state.needsSync = true;
+    if (a_state.hasEdit)
+    {
+        emit_editor_action(a_actions, a_kind, a_state.selectedId);
+        a_state.hasEdit = false;
+        a_state.activeField = -1;
+        a_state.activeInputId = 0;
+        a_state.needsSync = true;
+    }
+    finish_scene_gizmo(a_state, a_actions, a_kind);
 }
 } // namespace cue

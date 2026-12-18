@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +16,11 @@
 
 namespace cue
 {
+/// @brief Build 中に完了 Pass 数と総数を受け取り、継続する場合は true を返す
+///
+/// Build の呼出 Thread で直列に呼ぶ。Graph への再入と例外の送出は禁止
+using frameGraphBuildProgress = std::function<bool(std::size_t, std::size_t)>;
+
 /// @brief Pass の記録中だけ Command、Frame 情報、Backend 操作を借用する
 ///
 /// Resource Handle は同じ Graph の Plan に属するものを渡す。非対応の操作は Result で失敗する
@@ -52,6 +58,11 @@ class FrameGraphContext
     [[nodiscard]] virtual Result<void> clear_depth(FrameGraphResourceHandle a_depth, float a_value = 1.0f);
     /// @brief Color と Depth の描画先を一組として設定する
     [[nodiscard]] virtual Result<void> set_render_targets(FrameGraphResourceHandle a_color,
+                                                          FrameGraphResourceHandle a_depth);
+    /// @brief 宣言済み Color Target を Shader の出力順に Depth と同時に設定する
+    ///
+    /// Handle の列は呼び出し中だけ借用する。対応しない Backend は記録せず失敗する
+    [[nodiscard]] virtual Result<void> set_render_targets(std::span<const FrameGraphResourceHandle> a_colors,
                                                           FrameGraphResourceHandle a_depth);
 
     /// @brief ShaderRead と宣言した Texture の SRV を Graphics Root Table に設定する
@@ -131,6 +142,9 @@ class FrameGraphPass
     /// @brief Backend Context に Command を記録する
     [[nodiscard]] virtual Result<void> execute(FrameGraphContext &a_context) = 0;
 
+    /// @brief 記録した GPU 枠の提出と完了点の登録が成功した場合にだけ通知する
+    virtual void on_frame_submitted(std::uint32_t) noexcept {}
+
   protected:
     FrameGraphPass() = default;
 };
@@ -187,8 +201,8 @@ class FrameGraph final
     /// @brief Build 前の Pass を追加し、所有権を Graph へ移す
     [[nodiscard]] Result<void> add_pass(std::unique_ptr<FrameGraphPass> a_pass);
 
-    /// @brief setup、宣言、依存検証を行い Plan を確定する。失敗時は Graph を破棄して再生成する
-    [[nodiscard]] Result<void> build();
+    /// @brief setup、宣言、依存検証を行い Plan を確定する。失敗・取消時は Graph を破棄して再生成する
+    [[nodiscard]] Result<void> build(const frameGraphBuildProgress &a_progress = {});
 
     /// @brief Plan に含まれる Pass が実行可能なままか検証する
     [[nodiscard]] Result<void> validate_enabled() const;
@@ -201,6 +215,9 @@ class FrameGraph final
                                                                       IQueueContext &a_queue,
                                                                       IFrameGraphRecorder &a_recorder,
                                                                       std::function<bool()> a_shouldCancel = {});
+
+    /// @brief Backend が手動提出を行う場合、完了点を登録した後に Pass の記録結果を確定する
+    void notify_frame_submitted(std::uint32_t a_frameIndex) noexcept;
 
     /// @brief Build 済み Plan を Graph 生存中だけ借用する
     [[nodiscard]] const FrameGraphPlan *plan() const noexcept;
@@ -216,7 +233,7 @@ class FrameGraph final
 
   private:
     /// @brief Pass の宣言と Plan 確定を行い、生成失敗は呼出側の Build 境界で回収する
-    [[nodiscard]] Result<void> build_passes();
+    [[nodiscard]] Result<void> build_passes(const frameGraphBuildProgress &a_progress);
 
     std::unique_ptr<FrameGraphBuilder> m_builder;
     std::vector<std::unique_ptr<FrameGraphPass>> m_passes;

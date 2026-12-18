@@ -8,11 +8,14 @@
 #include <unordered_map>
 #include <utility>
 
+#include <Assets/AssetCatalog.h>
 #include <Editor/SceneDocument.h>
 #include <EditorIde/ScriptSource.h>
+#include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
 #include <Project/Project.h>
 #include <ProjectBuild/GameBuild.h>
+#include <Scene/Prefab.h>
 
 namespace cue
 {
@@ -118,17 +121,45 @@ Result<EditorAssetFolder> scan_folder(IFileSystem &a_files, const Path &a_path,
                  !std::ranges::any_of(a_scripts, [&](const auto &a_script) { return is_script_file(path, a_script); }))
         {
             const auto extension = path.extension();
-            if (a_isContent && has_asset_extension(extension, ".cuemeta"))
+            if (a_isContent && (has_asset_extension(extension, ".cuemeta") ||
+                                has_asset_extension(extension, ".cuenodes")))
+            {
                 continue;
+            }
             auto kind = extension == ".cuescene" ? EditorAssetKind::Scene : EditorAssetKind::File;
-            if (a_isContent && has_asset_extension(extension, ".png"))
+            if (a_isContent && (has_asset_extension(extension, ".png") || has_asset_extension(extension, ".dds")))
+            {
                 kind = EditorAssetKind::Texture;
+            }
+            else if (a_isContent && (has_asset_extension(extension, ".hdr") || has_asset_extension(extension, ".jpg") ||
+                                     has_asset_extension(extension, ".jpeg")))
+            {
+                kind = EditorAssetKind::PanoramaSource;
+            }
             else if (a_isContent && has_asset_extension(extension, ".cuemat"))
                 kind = EditorAssetKind::Material;
-            else if (a_isContent && has_asset_extension(extension, ".obj"))
+            else if (a_isContent && has_asset_extension(extension, ".cuefx"))
+            {
+                kind = EditorAssetKind::Effect;
+            }
+            else if (a_isContent && (has_asset_extension(extension, ".obj") || has_asset_extension(extension, ".glb")))
                 kind = EditorAssetKind::ModelSource;
+            else if (a_isContent && has_asset_extension(extension, ".fbx"))
+            {
+                kind = EditorAssetKind::FbxModelSource;
+            }
             else if (a_isContent && has_asset_extension(extension, ".cuemodel"))
                 kind = EditorAssetKind::Model;
+            else if (a_isContent && extension == ".cueprefab")
+                kind = EditorAssetKind::Prefab;
+            else if (a_isContent && has_asset_extension(extension, ".csv"))
+                kind = EditorAssetKind::TableSource;
+            else if (a_isContent && has_asset_extension(extension, ".cuetable"))
+                kind = EditorAssetKind::DataTable;
+            else if (a_isContent && (has_asset_extension(extension, ".wav") || has_asset_extension(extension, ".ogg")))
+                kind = EditorAssetKind::AudioSource;
+            else if (a_isContent && has_asset_extension(extension, ".cuesound"))
+                kind = EditorAssetKind::AudioClip;
             folder.assets.push_back({path, path.filename(), kind});
         }
     }
@@ -238,7 +269,7 @@ bool collect_uses(const SceneDescriptor &a_scene, std::string_view a_typeId, std
     return hasChanges;
 }
 
-/// @brief Content 内の通常 Scene を検証し、変更が必要なものだけを候補へ加える
+/// @brief Content 内の Scene と Prefab を検証し、変更が必要なものだけを候補へ加える
 Result<void> inspect_scenes(IFileSystem &a_files, const Path &a_folder, const Path &a_content, const Path *a_open,
                             EditorScriptRemoval &a_removal, std::size_t &a_entries, std::size_t &a_bytes,
                             std::size_t a_depth)
@@ -266,14 +297,26 @@ Result<void> inspect_scenes(IFileSystem &a_files, const Path &a_folder, const Pa
                 return scanned;
             continue;
         }
-        if (path.extension() != ".cuescene")
+        const auto extension = path.extension();
+        const bool isPrefab = extension == ".cueprefab";
+        if (!isPrefab && extension != ".cuescene")
             continue;
         if ((**info.try_value()).type != FileType::Regular)
             return Result<void>::failure(asset_error("EditorAssets.scene_kind:" + path.utf8()));
         auto text = read_text(a_files, path, Scene::k_maxFileBytes);
         if (!text.has_value())
             return Result<void>::failure(*text.try_error());
-        auto scene = Scene::parse(*text.try_value());
+        const auto parse = [isPrefab](std::string_view a_text) -> Result<Scene>
+        {
+            if (isPrefab)
+            {
+                const auto prefab = Prefab::parse(a_text);
+                return prefab.has_value() ? Result<Scene>::success(prefab.try_value()->objects())
+                                          : Result<Scene>::failure(*prefab.try_error());
+            }
+            return Scene::parse(a_text);
+        };
+        auto scene = parse(*text.try_value());
         if (!scene.has_value())
             return Result<void>::failure(
                 asset_error("EditorAssets.scene:" + path.utf8() + ": " + scene.try_error()->operation));
@@ -282,7 +325,7 @@ Result<void> inspect_scenes(IFileSystem &a_files, const Path &a_folder, const Pa
         if (!collect_uses(descriptor, a_removal.typeId, label, a_removal.uses))
             continue;
         auto replacement = remove_scene_lines(*text.try_value(), descriptor, a_removal.typeId);
-        auto checked = Scene::parse(replacement);
+        auto checked = parse(replacement);
         if (!checked.has_value())
             return Result<void>::failure(*checked.try_error());
         const auto bytes = text.try_value()->size() + replacement.size();
@@ -352,7 +395,118 @@ Result<std::unique_ptr<IFile>> lock_asset_operation(IFileSystem &a_files, const 
         return Result<std::unique_ptr<IFile>>::failure(*kind.try_error());
     return a_files.open(*path.try_value(), {FileAccess::ReadWrite, FileCreation::OpenAlways, false, false, false});
 }
+/// @brief Asset header 内の永続 ID を借用する。Object の行は候補にしない
+std::string_view find_reference_id(std::string_view a_text, std::string_view a_key)
+{
+    if (a_text.starts_with("\xef\xbb\xbf"))
+    {
+        a_text.remove_prefix(3);
+    }
+    while (!a_text.empty())
+    {
+        const auto newline = a_text.find('\n');
+        const auto line = trim_line(a_text.substr(0, newline));
+        if (line.starts_with('['))
+        {
+            break;
+        }
+        const auto separator = line.find('=');
+        if (separator != std::string_view::npos && trim_line(line.substr(0, separator)) == a_key)
+        {
+            const auto id = trim_line(line.substr(separator + 1));
+            return is_valid_uuid_text(id) ? id : std::string_view{};
+        }
+        if (newline == std::string_view::npos)
+        {
+            break;
+        }
+        a_text.remove_prefix(newline + 1);
+    }
+    return {};
+}
+
+/// @brief 通常は Asset の先頭だけを読み、ヘッダーが長い場合は既存の Scene 上限まで読み直す
+std::string read_reference_id(IFileSystem &a_files, const Path &a_file, std::string_view a_key)
+{
+    std::array<std::byte, 4096> buffer{};
+    auto opened = a_files.open(a_file);
+    if (!opened.has_value())
+    {
+        return {};
+    }
+    auto count = (*opened.try_value())->read(buffer);
+    if (!count.has_value() || *count.try_value() == 0)
+    {
+        return {};
+    }
+    const std::string_view prefix(reinterpret_cast<const char *>(buffer.data()), *count.try_value());
+    const auto validPrefix = *count.try_value() == buffer.size()
+        ? prefix.substr(0, prefix.find_last_of('\n')) : prefix;
+    const auto id = find_reference_id(validPrefix, a_key);
+    if (!id.empty() || *count.try_value() != buffer.size())
+    {
+        return std::string(id);
+    }
+    opened.take_value().reset();
+    auto full = read_text(a_files, a_file, Scene::k_maxFileBytes);
+    return full.has_value() ? std::string(find_reference_id(*full.try_value(), a_key)) : std::string{};
+}
+
+/// @brief Content Tree 内の Scene と Prefab を表示名つき ID にする
+void collect_scene_choices(IFileSystem &a_files, const EditorAssetFolder &a_folder,
+                           std::vector<EditorScriptReferenceChoice> &a_choices)
+{
+    for (const auto &folder : a_folder.folders)
+    {
+        collect_scene_choices(a_files, folder, a_choices);
+    }
+    for (const auto &asset : a_folder.assets)
+    {
+        const auto extension = asset.path.extension();
+        const bool isScene = extension == ".cuescene";
+        if (!isScene && extension != ".cueprefab")
+        {
+            continue;
+        }
+        auto id = read_reference_id(a_files, asset.path, isScene ? "sceneId" : "prefabId");
+        if (!id.empty())
+        {
+            a_choices.push_back({isScene ? ScriptPropertyKind::Scene : ScriptPropertyKind::Prefab,
+                                 std::move(id), asset.name, ScriptAssetKind::Any, asset.path});
+        }
+    }
+}
 } // namespace
+
+std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
+    IFileSystem &a_files, const EditorAssetFolder &a_content, const AssetCatalog &a_catalog)
+{
+    std::vector<EditorScriptReferenceChoice> choices;
+    collect_scene_choices(a_files, a_content, choices);
+    const auto append = [&](const auto &a_assets, ScriptAssetKind a_kind)
+    {
+        for (const auto &asset : a_assets)
+        {
+            choices.push_back({ScriptPropertyKind::Asset, asset.assetId, asset.source.filename(), a_kind, asset.source});
+        }
+    };
+    append(a_catalog.textures(), ScriptAssetKind::Texture);
+    append(a_catalog.materials(), ScriptAssetKind::Material);
+    append(a_catalog.models(), ScriptAssetKind::Model);
+    for (const auto &audio : a_catalog.audio_clips())
+    {
+        choices.push_back({ScriptPropertyKind::Asset, audio.assetId, audio.source.filename(),
+                           ScriptAssetKind::Audio, audio.definition});
+    }
+    for (const auto &table : a_catalog.tables())
+    {
+        const auto kind = table.snapshot.kind == DataTableKind::Items ? ScriptAssetKind::ItemsTable :
+            table.snapshot.kind == DataTableKind::Enemies ? ScriptAssetKind::EnemiesTable : ScriptAssetKind::ItemNamesTable;
+        choices.push_back({ScriptPropertyKind::Asset, table.assetId, table.source.stem(), kind, table.definition});
+    }
+    std::ranges::sort(choices, {}, &EditorScriptReferenceChoice::name);
+    return choices;
+}
 
 Result<std::vector<EditorAssetFolder>> scan_editor_assets(IFileSystem &a_files, const Project &a_project)
 {

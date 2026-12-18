@@ -147,16 +147,24 @@ int verify_module(const cue::Path &a_host, const cue::Path &a_module, cue::Scrip
     CUE_CONFIGURATION_CHECK(client->view_snapshot()->render.objects[0].world != restartedMatrix);
     CUE_CONFIGURATION_CHECK(stop(*client));
 
-    // Result と C++ 例外を両方確認し、どちらも親へ C++ オブジェクトを投げず診断値で届くことを確かめる
-    for (const auto mode : {3, 8})
+    // 開始・更新・暗黙書き込みの障害を ABI 越しの診断値として観測する
+    struct FailureCase final
     {
-        auto failedScene = make_scene(mode);
+        int mode;
+        std::string_view diagnostic;
+    };
+    constexpr FailureCase failures[]{{3, "Failure.update"},
+                                     {8, "Script.unhandled_exception"},
+                                     {9, "Failure.start"},
+                                     {10, "Math.Transform.to_matrix.non_finite"}};
+    for (const auto &failure : failures)
+    {
+        auto failedScene = make_scene(failure.mode);
         CUE_CONFIGURATION_CHECK(failedScene.has_value());
         CUE_CONFIGURATION_CHECK(client->start(*failedScene.try_value()).has_value());
         CUE_CONFIGURATION_CHECK(
             wait_until(*client, [&] { return client->state() == cue::PlayState::Failed; }, cue::PlayState::Failed));
-        const auto expected = mode == 3 ? "Failure.update" : "Script.unhandled_exception";
-        CUE_CONFIGURATION_CHECK(client->error().find(expected) != std::string_view::npos);
+        CUE_CONFIGURATION_CHECK(client->error().find(failure.diagnostic) != std::string_view::npos);
         CUE_CONFIGURATION_CHECK(!client->view_snapshot());
     }
     // 失敗した DLL の Instance / Process が次の正常 Session に持ち越されない

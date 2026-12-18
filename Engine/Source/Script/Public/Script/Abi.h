@@ -10,9 +10,26 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 3u
+#define CUE_SCRIPT_ABI_VERSION 18u
+#define CUE_SCRIPT_ABI_VERSION_17 17u
+#define CUE_SCRIPT_ABI_VERSION_16 16u
+#define CUE_SCRIPT_ABI_VERSION_15 15u
+#define CUE_SCRIPT_ABI_VERSION_14 14u
+#define CUE_SCRIPT_ABI_VERSION_13 13u
+#define CUE_SCRIPT_ABI_VERSION_12 12u
+#define CUE_SCRIPT_ABI_VERSION_11 11u
+#define CUE_SCRIPT_ABI_VERSION_10 10u
+#define CUE_SCRIPT_ABI_VERSION_9 9u
+#define CUE_SCRIPT_ABI_VERSION_8 8u
+#define CUE_SCRIPT_ABI_VERSION_7 7u
+#define CUE_SCRIPT_ABI_VERSION_6 6u
+#define CUE_SCRIPT_ABI_VERSION_5 5u
+#define CUE_SCRIPT_ABI_VERSION_4 4u
+#define CUE_SCRIPT_ABI_VERSION_3 3u
 #define CUE_SCRIPT_ABI_VERSION_2 2u
 #define CUE_SCRIPT_MESH_ID_CAPACITY 256u
+#define CUE_SCRIPT_INPUT_KEY_CAPACITY 128u
+#define CUE_SCRIPT_INPUT_BUTTON_CAPACITY 5u
 
 #ifdef __cplusplus
 extern "C"
@@ -25,6 +42,32 @@ extern "C"
         const char *data;
         uint32_t size;
     } CueScriptString;
+
+    enum
+    {
+        CUE_SCRIPT_UI_LABEL = 0,
+        CUE_SCRIPT_UI_BUTTON = 1,
+        CUE_SCRIPT_UI_BAR = 2
+    };
+
+    enum
+    {
+        CUE_SCRIPT_AUDIO_MASTER = 0,
+        CUE_SCRIPT_AUDIO_BGM = 1,
+        CUE_SCRIPT_AUDIO_SFX = 2
+    };
+
+    // 画面左上が原点の正規化矩形と呼出中だけ借用する文字列
+    typedef struct CueScriptUiWidget
+    {
+        uint32_t kind;
+        float x;
+        float y;
+        float width;
+        float height;
+        float fraction;
+        CueScriptString text;
+    } CueScriptUiWidget;
 
     // code は 0=成功、1=入力、2=Platform、3=Fatal。文字列は必ず終端する
     typedef struct CueScriptStatus
@@ -40,12 +83,133 @@ extern "C"
         uint64_t generation;
     } CueScriptEntity;
 
+    enum
+    {
+        CUE_SCRIPT_COLLISION_ENTER = 0,
+        CUE_SCRIPT_COLLISION_STAY = 1,
+        CUE_SCRIPT_COLLISION_EXIT = 2
+    };
+
+    // ABI 15 の物理通知。Exit の other は World ですでに失効している場合がある
+    typedef struct CueScriptCollisionEvent
+    {
+        CueScriptEntity other;
+        uint32_t phase;
+        uint32_t isTrigger;
+    } CueScriptCollisionEvent;
+
+    // ABI 18 の Raycast 結果。entity.world が 0 ならヒットなし
+    typedef struct CueScriptRayHit
+    {
+        CueScriptEntity entity;
+        float position[3];
+        float normal[3];
+        float distance;
+    } CueScriptRayHit;
+
     typedef struct CueScriptSceneInstance
     {
         uint64_t world;
         uint32_t index;
         uint64_t generation;
     } CueScriptSceneInstance;
+
+    // Asset の CPU 読込を一つの Scene Instance が参照する。保存や別 World への持ち越しには使わない
+    typedef struct CueScriptAssetRequest
+    {
+        uint64_t world;
+        uint64_t value;
+    } CueScriptAssetRequest;
+
+    // Scene / Prefab 一件の要求。完了後の Instance と区別し、別 World には持ち越さない
+    typedef struct CueScriptSceneRequest
+    {
+        uint64_t world;
+        uint64_t value;
+    } CueScriptSceneRequest;
+
+    // Key / Button は GameInput の値順。各 Byte は down=1, pressed=2, released=4 の組合せ
+    typedef struct CueScriptInput
+    {
+        uint8_t keys[CUE_SCRIPT_INPUT_KEY_CAPACITY];
+        uint8_t buttons[CUE_SCRIPT_INPUT_BUTTON_CAPACITY];
+        int32_t mouseDeltaX;
+        int32_t mouseDeltaY;
+        int32_t wheelX;
+        int32_t wheelY;
+        uint32_t isCaptured;
+    } CueScriptInput;
+
+    // 入力の既存 ABI を保ったまま、Controller の状態だけを v18 の末尾から取得する
+    enum
+    {
+        CUE_SCRIPT_GAMEPAD_CAPACITY = 4,
+        CUE_SCRIPT_GAMEPAD_BUTTON_CAPACITY = 16,
+        CUE_SCRIPT_GAMEPAD_AXIS_CAPACITY = 6
+    };
+
+    typedef struct CueScriptGamepadInput
+    {
+        uint32_t isConnected;
+        uint8_t buttons[CUE_SCRIPT_GAMEPAD_BUTTON_CAPACITY];
+        float axes[CUE_SCRIPT_GAMEPAD_AXIS_CAPACITY];
+    } CueScriptGamepadInput;
+
+    // 名前付き Action の二軸値と down / pressed / released を ABI v10 で返す
+    typedef struct CueScriptInputAction
+    {
+        float x;
+        float y;
+        uint32_t flags;
+    } CueScriptInputAction;
+
+    enum
+    {
+        CUE_SCRIPT_INPUT_CONTROL_KEY = 0,
+        CUE_SCRIPT_INPUT_CONTROL_MOUSE_BUTTON = 1,
+        CUE_SCRIPT_INPUT_CONTROL_MOUSE_AXIS = 2,
+        // code は上位 8 bit が Controller Slot、下位 8 bit が GamepadControlCode
+        CUE_SCRIPT_INPUT_CONTROL_GAMEPAD = 3
+    };
+
+    enum
+    {
+        CUE_SCRIPT_ASSET_TEXTURE = 0,
+        CUE_SCRIPT_ASSET_MATERIAL = 1,
+        CUE_SCRIPT_ASSET_MODEL = 2,
+        CUE_SCRIPT_ASSET_LOADING = 0,
+        CUE_SCRIPT_ASSET_READY = 1,
+        CUE_SCRIPT_ASSET_FAILED = 2,
+        CUE_SCRIPT_ASSET_CANCELLED = 3
+    };
+
+    enum
+    {
+        CUE_SCRIPT_TABLE_ITEMS = 4,
+        CUE_SCRIPT_TABLE_ITEM_NAMES = 5,
+        CUE_SCRIPT_TABLE_ENEMIES = 6
+    };
+
+    // ABI 14 の読込結果。text は現在の Game Session から借用する。found=0 の場合、行は返さない
+    typedef struct CueScriptTableRow
+    {
+        CueScriptString text;
+        int32_t attack;
+        int32_t price;
+        uint32_t found;
+    } CueScriptTableRow;
+
+    // ABI 16 の読込結果。text と en は Session から呼出中だけ借用する。英語列がなければ en は空
+    typedef struct CueScriptTableRowV2
+    {
+        CueScriptString text;
+        CueScriptString en;
+        int32_t attack;
+        int32_t price;
+        int32_t hp;
+        int32_t attackIntervalMs;
+        uint32_t found;
+    } CueScriptTableRowV2;
 
     typedef struct CueScriptTransform
     {
@@ -99,6 +263,19 @@ extern "C"
         uint32_t boolean;
     } CueScriptPropertyValue;
 
+    // ABI 9 の追加値。旧 ABI の by-value 引数は拡張しない
+    typedef struct CueScriptPropertyData
+    {
+        CueScriptString text;
+        float vector[4];
+    } CueScriptPropertyData;
+
+    typedef struct CueScriptPropertyOption
+    {
+        CueScriptString id;
+        CueScriptString displayName;
+    } CueScriptPropertyOption;
+
     typedef struct CueScriptTypeInfo
     {
         CueScriptString typeId;
@@ -112,6 +289,14 @@ extern "C"
         CueScriptString propertyId;
         CueScriptString displayName;
         CueScriptPropertyValue defaultValue;
+        // ABI 6 から追加する。旧 Module はここまでの従来領域だけを書き込む
+        uint32_t isEditable;
+        uint32_t isPersistent;
+        // ABI 9 の Module は追加の既定値と列挙選択肢数を書き込む
+        CueScriptPropertyData data;
+        uint32_t optionCount;
+        // ABI 13 で追加する。Asset の候補を絞る種別で、3 は汎用の Asset 参照
+        uint32_t assetKind;
     } CueScriptPropertyInfo;
 
     typedef uint64_t CueScriptInstance;
@@ -134,6 +319,62 @@ extern "C"
                                                        CueScriptInstance *);
         CueScriptStatus(CUE_SCRIPT_CALL *get_scene_instance)(void *, CueScriptEntity, CueScriptSceneInstance *);
         CueScriptStatus(CUE_SCRIPT_CALL *change_transform)(void *, CueScriptEntity, const CueScriptTransformChange *);
+        CueScriptStatus(CUE_SCRIPT_CALL *request_asset)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                         CueScriptAssetRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *asset_status)(void *, CueScriptEntity, CueScriptAssetRequest, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *cancel_asset)(void *, CueScriptEntity, CueScriptAssetRequest);
+        CueScriptStatus(CUE_SCRIPT_CALL *release_asset)(void *, CueScriptEntity, CueScriptAssetRequest);
+        // 発行元 Scene の参照を描画対象へ割り当てる。空の Request は既定 Material へ戻す
+        CueScriptStatus(CUE_SCRIPT_CALL *set_base_color_texture)(void *, CueScriptEntity, CueScriptEntity,
+                                                                   CueScriptAssetRequest);
+        // 末尾の任意機能。structSize に含まれる場合だけ、通常要求より低い優先度で読み始める
+        CueScriptStatus(CUE_SCRIPT_CALL *prefetch_asset)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                          CueScriptAssetRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *read_input)(void *, CueScriptInput *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_main_camera)(void *, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_main_camera)(void *, CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_camera)(void *, CueScriptEntity, const CueScriptCamera *);
+        CueScriptStatus(CUE_SCRIPT_CALL *find_by_id)(void *, CueScriptSceneInstance, CueScriptString,
+                                                   CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_active)(void *, CueScriptEntity, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *destroy_entity)(void *, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_parent)(void *, CueScriptEntity, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_parent)(void *, CueScriptEntity, CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_world_transform)(void *, CueScriptEntity, CueScriptTransform *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_base_color)(void *, CueScriptEntity, const float *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_material)(void *, CueScriptEntity, CueScriptEntity, CueScriptAssetRequest);
+        CueScriptStatus(CUE_SCRIPT_CALL *request_scene)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                       CueScriptSceneRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *scene_load_status)(void *, CueScriptEntity, CueScriptSceneRequest, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *loaded_scene)(void *, CueScriptEntity, CueScriptSceneRequest,
+                                                      CueScriptSceneInstance *);
+        CueScriptStatus(CUE_SCRIPT_CALL *cancel_scene_load)(void *, CueScriptEntity, CueScriptSceneRequest);
+        CueScriptStatus(CUE_SCRIPT_CALL *unload_scene)(void *, CueScriptEntity, CueScriptSceneInstance);
+        CueScriptStatus(CUE_SCRIPT_CALL *read_input_action)(void *, CueScriptString, CueScriptInputAction *);
+        CueScriptStatus(CUE_SCRIPT_CALL *rebind_input_action)(void *, CueScriptString, uint32_t, uint32_t, uint32_t);
+        // ABI 12 の Object 状態取得。古い Module はここまでの Table を借用する
+        CueScriptStatus(CUE_SCRIPT_CALL *get_active)(void *, CueScriptEntity, uint32_t *);
+        // ABI 14 のテーブル照会。行 ID が空の場合はテーブル ID と種別だけを検証する
+        CueScriptStatus(CUE_SCRIPT_CALL *read_table_row)(void *, CueScriptString, uint32_t, CueScriptString,
+                                                         CueScriptTableRow *);
+        // ABI 16 のテーブル照会。既存の行構造と公開済み関数の配置は維持する
+        CueScriptStatus(CUE_SCRIPT_CALL *read_table_row_v2)(void *, CueScriptString, uint32_t, CueScriptString,
+                                                            CueScriptTableRowV2 *);
+        CueScriptStatus(CUE_SCRIPT_CALL *game_ui)(void *, const CueScriptUiWidget *, uint32_t *);
+        // ABI 17 の音声操作。ID は呼出中だけ借用し、再生・読込の完了は待たない
+        CueScriptStatus(CUE_SCRIPT_CALL *play_sound)(void *, CueScriptString, float);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_audio_volume)(void *, uint32_t, float);
+        // ABI 18 の物理操作。既存 Table の配置を変えず末尾に追加する
+        CueScriptStatus(CUE_SCRIPT_CALL *raycast)(void *, CueScriptEntity, const float *, const float *, float,
+                                                  uint32_t, CueScriptRayHit *);
+        CueScriptStatus(CUE_SCRIPT_CALL *add_force)(void *, CueScriptEntity, const float *);
+        CueScriptStatus(CUE_SCRIPT_CALL *add_impulse)(void *, CueScriptEntity, const float *);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_ui_value)(void *, CueScriptEntity, float *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_ui_value)(void *, CueScriptEntity, float);
+        CueScriptStatus(CUE_SCRIPT_CALL *play_animation)(void *, CueScriptEntity, uint32_t, float, float, float, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_animation_playing)(void *, CueScriptEntity, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *seek_animation)(void *, CueScriptEntity, float);
+        CueScriptStatus(CUE_SCRIPT_CALL *read_gamepads)(void *, CueScriptGamepadInput *, uint32_t);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -156,6 +397,16 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *stop)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
         CueScriptStatus(CUE_SCRIPT_CALL *destroy)(void *, CueScriptInstance);
         CueScriptStatus(CUE_SCRIPT_CALL *set_active)(void *, CueScriptInstance, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_extended_property)(void *, CueScriptInstance, CueScriptString, uint32_t,
+                                                                const CueScriptPropertyData *);
+        CueScriptStatus(CUE_SCRIPT_CALL *property_option)(void *, uint32_t, uint32_t, uint32_t,
+                                                          CueScriptPropertyOption *);
+        // ABI 11 の Lifecycle 入口。Engine は全 Script の start が済んだ後に enable を呼ぶ
+        CueScriptStatus(CUE_SCRIPT_CALL *enable)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
+        CueScriptStatus(CUE_SCRIPT_CALL *disable)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity);
+        // ABI 15 の入口。Jolt の型やポインタを使用せず固定 Tick の実行文脈を渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *collision)(void *, CueScriptInstance, const CueScriptEngineApi *,
+                                                    CueScriptEntity, CueScriptUpdateContext, CueScriptCollisionEvent);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

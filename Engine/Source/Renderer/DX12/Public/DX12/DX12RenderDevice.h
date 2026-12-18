@@ -63,6 +63,13 @@ public:
     /// @brief RHI 契約で Software Adapter の選択結果を返す
     [[nodiscard]] bool is_software_adapter() const noexcept override;
 
+    /// @brief DXGI Adapter と D3D12 Device の取得結果を RHI の所有値へ変換する
+    [[nodiscard]] Result<RenderDeviceInfo> query_info() const override;
+
+    /// @brief 指定 Node の現在予算を問い合わせ、非対応や Device 喪失は Error として区別する
+    [[nodiscard]] Result<VideoMemoryBudget> query_memory_budget(VideoMemorySegment a_segment,
+                                                                std::uint32_t a_nodeIndex = 0) const override;
+
     /// @brief Device 生成に成功した最高の Feature Level を返す
     [[nodiscard]] D3D_FEATURE_LEVEL feature_level() const noexcept;
 

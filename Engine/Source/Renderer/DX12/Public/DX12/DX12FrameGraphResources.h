@@ -24,7 +24,7 @@ class DX12RenderDevice;
 /// 一つの Graph Plan を一つの直列 Queue で実行する前提。外部 Resource は所有しない
 /// Alias Slot の Resource は専用 ResourcePool が所有し、Graph が配置順を管理する
 /// Pool Lease は Graph の GPU 完了まで保持し、shutdown で待機後に返す
-/// Resource と Barrier の Pointer は本体の shutdown まで有効。GPU 提出後は毎回 mark_submitted を呼ぶ
+/// 共通の Resource と Barrier は shutdown まで、可変 Buffer は次回の増設まで有効
 class DX12FrameGraphResources final
 {
     struct CreateToken final
@@ -47,10 +47,14 @@ public:
     DX12FrameGraphResources(const DX12FrameGraphResources&) = delete;
     DX12FrameGraphResources& operator=(const DX12FrameGraphResources&) = delete;
 
-    /// @brief 論理 Handle に対応する一時 Resource を shutdown まで借用する
+    /// @brief 論理 Handle に対応する一時 Resource を借用する
     ///
     /// 別 Graph、外部 Resource、不正な Handle では nullptr を返す
     [[nodiscard]] DX12GpuResource* resource(FrameGraphResourceHandle a_handle) const noexcept;
+
+    /// @brief この GPU 枠の完了後に、記録する Frame に必要な可変 Buffer を確保する
+    /// 失敗した場合は新しい Buffer を公開せず、次の記録まで既存の容量を保持する
+    [[nodiscard]] Result<void> prepare_buffers(const FrameGraphPlan& a_plan);
 
     /// @brief Pass の最初の Resource 使用前に記録する Barrier 群を借用する
     [[nodiscard]] std::span<const D3D12_RESOURCE_BARRIER> barriers_before_pass(std::size_t a_passIndex) const noexcept;
@@ -73,6 +77,9 @@ private:
     std::unique_ptr<DX12GpuResourcePool> m_pool;
     std::vector<DX12GpuResource*> m_poolResources;
     std::vector<gpuResourceLease> m_poolLeases;
+    DX12RenderDevice* m_device = nullptr;
+    std::vector<std::uint32_t> m_growingIndices;
+    std::vector<std::unique_ptr<DX12GpuResource>> m_growingBuffers;
     std::vector<std::vector<D3D12_RESOURCE_BARRIER>> m_barriers;
     std::shared_ptr<ICommandCompletion> m_completion;
     std::uint64_t m_graphId = 0;

@@ -20,6 +20,10 @@ const Path *SceneDocument::file() const noexcept
 {
     return m_file ? &*m_file : nullptr;
 }
+bool SceneDocument::is_prefab() const noexcept
+{
+    return m_file && m_file->utf8().ends_with(".cueprefab");
+}
 std::string_view SceneDocument::selected_object_id() const noexcept
 {
     return m_selected;
@@ -27,6 +31,10 @@ std::string_view SceneDocument::selected_object_id() const noexcept
 bool SceneDocument::is_dirty() const noexcept
 {
     return !m_hasSavedBaseline || m_text != m_savedText;
+}
+std::string_view SceneDocument::saved_text() const noexcept
+{
+    return m_savedText;
 }
 bool SceneDocument::can_undo() const noexcept
 {

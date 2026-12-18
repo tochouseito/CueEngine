@@ -69,9 +69,9 @@ bool native_state(FrameGraphResourceState a_state, D3D12_RESOURCE_STATES &a_nati
 }
 
 /// @brief 外部 Texture の論理 Format と Native Format の一致を検証する
-bool matches_format(GpuTextureFormat a_format, DXGI_FORMAT a_native) noexcept
+bool matches_format(GpuTexture2DDesc a_desc, DXGI_FORMAT a_native) noexcept
 {
-    switch (a_format)
+    switch (a_desc.format)
     {
     case GpuTextureFormat::Rgba8Unorm:
         return a_native == DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -81,8 +81,10 @@ bool matches_format(GpuTextureFormat a_format, DXGI_FORMAT a_native) noexcept
         return a_native == DXGI_FORMAT_R16G16B16A16_FLOAT;
     case GpuTextureFormat::R32Float:
         return a_native == DXGI_FORMAT_R32_FLOAT;
+    case GpuTextureFormat::Rg32Uint:
+        return a_native == DXGI_FORMAT_R32G32_UINT;
     case GpuTextureFormat::D32Float:
-        return a_native == DXGI_FORMAT_D32_FLOAT;
+        return a_native == (a_desc.isShaderReadable ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_D32_FLOAT);
     default:
         return false;
     }
@@ -144,7 +146,7 @@ bool matches_resource(const FrameGraphResourcePlan &a_planned, ID3D12Resource &a
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != a_planned.textureDesc.width ||
             desc.Height != a_planned.textureDesc.height || desc.MipLevels != a_planned.textureDesc.mipLevels ||
             desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 ||
-            !matches_format(a_planned.textureDesc.format, desc.Format))
+            !matches_format(a_planned.textureDesc, desc.Format))
         {
             return false;
         }
@@ -238,6 +240,11 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
     {
         return RecordResult::failure(
             {ErrorCategory::PlatformFailure, "ID3D12GraphicsCommandList.GetDevice", deviceResult});
+    }
+    auto buffers = a_resources.prepare_buffers(a_plan);
+    if (!buffers.has_value())
+    {
+        return buffers;
     }
     try
     {

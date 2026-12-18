@@ -48,5 +48,7 @@ struct StoragePaths final
 /// Company / Application 名の検証、取得失敗、相対 Override は Error にする。CWD に Fallback しない
 [[nodiscard]] Result<StoragePaths> resolve_storage_paths(IFileSystem &a_files, const StoragePathsConfig &a_config);
 /// @brief 解決済み保存先を作成する。途中失敗では作成済み Directory が残り得る
-[[nodiscard]] Result<void> create_storage_directories(IFileSystem &a_files, const StoragePaths &a_paths);
+/// PSO の利用者が遅延作成を行う場合、そのキャッシュ先は検証だけを行う
+[[nodiscard]] Result<void> create_storage_directories(IFileSystem &a_files, const StoragePaths &a_paths,
+                                                      bool a_isPsoCacheRequired = true);
 } // namespace cue

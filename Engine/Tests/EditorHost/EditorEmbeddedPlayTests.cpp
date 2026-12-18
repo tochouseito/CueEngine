@@ -24,12 +24,13 @@ constexpr const char *k_cubeId = "9a00d731-7759-424c-9ade-fd086d624551";
         }                                                                                                              \
     } while (false)
 
-/// @brief 未保存の Cube / Camera / 障害注入 Script を持つ Scene を作る
+/// @brief 未保存の Cube / Camera・照明・障害注入 Script を持つ Scene を作る
 cue::Result<cue::Scene> make_scene(double a_mode)
 {
     cue::SceneDescriptor descriptor;
     descriptor.sceneId = "8d94c2b1-9b6a-435c-ade7-c01f473c3951";
     descriptor.name = "Embedded Play Test";
+    descriptor.ambientLight = cue::SceneAmbientLightDescriptor{{0.5f, 0.75f, 1.0f}, 0.3f};
     cue::SceneObjectDescriptor cube;
     cube.objectId = k_cubeId;
     cube.name = "Cube";
@@ -48,13 +49,26 @@ cue::Result<cue::Scene> make_scene(double a_mode)
     camera.transform->position = {0, 0, 3};
     camera.camera.emplace();
     descriptor.objects.push_back(std::move(camera));
+    auto &light = descriptor.objects.emplace_back();
+    light.objectId = "b443d41d-3909-4895-b70e-82ae77e95df2";
+    light.name = "Point Light";
+    light.parentObjectId = descriptor.objects[1].objectId;
+    light.transform->position = {1, 2, 3};
+    // 正常 Play のケースだけ 6 面の影描画も有効にする
+    light.pointLight = cue::ScenePointLightDescriptor{{1.0f, 0.5f, 0.25f}, 1.5f, 7.0f, a_mode == 6};
+    light.spotLight = cue::SceneSpotLightDescriptor{{0.25f, 0.5f, 1.0f}, 1.25f, 8.0f, 10.0f, 25.0f, true};
+    auto &sun = descriptor.objects.emplace_back();
+    sun.objectId = "0910fe60-2188-4159-834d-06806381800a";
+    sun.name = "Sun";
+    sun.directionalLight = cue::SceneDirectionalLightDescriptor{{1.0f, 1.0f, 1.0f}, 1.0f, true};
     return cue::Scene::create(std::move(descriptor));
 }
 
 /// @brief Editor の描画と Pipe を進め、子の停止・障害でも Editor step 自体が成功することを確認する
-bool wait_editor(cue::EditorHost &a_host, const std::function<bool()> &a_ready)
+bool wait_editor(cue::EditorHost &a_host, const std::function<bool()> &a_ready,
+                 std::chrono::seconds a_timeout = std::chrono::seconds(12))
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    const auto deadline = std::chrono::steady_clock::now() + a_timeout;
     while (std::chrono::steady_clock::now() < deadline)
     {
         auto stepped = a_host.step();
@@ -87,6 +101,8 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     config.scriptModule = a_module;
     config.gameConfiguration = cue::current_game_build_configuration();
     config.imgui.settingsFile.clear();
+    // 正常な Play では二つの画像を並べ、同じ UI 記録で両方の SRV を参照する
+    config.imgui.isDockingEnabled = a_mode != 6;
     config.logging.isFileEnabled = false;
     config.buildUi = [] { return cue::Result<void>::success(); };
     config.createBackend = [](cue::IFileSystem *a_files, cue::Clock &a_clock)
@@ -97,11 +113,37 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     };
     cue::EditorHost host(std::move(config));
     CUE_EMBEDDED_CHECK(host.initialize().has_value());
-    CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }));
+    // 初回描画での WARP の描画資源と Shader の準備を、子 Process の停止確認の期限に含めない
+    const auto initialFrame = host.step();
+    CUE_EMBEDDED_CHECK(initialFrame.has_value() && *initialFrame.try_value());
+    // 初期表示中は次の Frame でも WARP の準備に時間がかかるため、初回の Describe にだけ余裕を持たせる
+    CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Stopped ||
+                       wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; },
+                                   std::chrono::seconds(30)));
     CUE_EMBEDDED_CHECK(host.start_play().has_value());
     CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_view_snapshot() != nullptr; }));
     CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Running);
     CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objects.size() == 1);
+    CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objectIds.size() == 1 &&
+                       host.play_view_snapshot()->render.objectIds.front() == k_cubeId);
+    const auto &lighting = host.play_view_snapshot()->render;
+    CUE_EMBEDDED_CHECK(lighting.ambientLight && lighting.ambientLight->intensity == 0.3f &&
+                       lighting.ambientLight->color == (cue::math::float3{0.5f, 0.75f, 1.0f}));
+    CUE_EMBEDDED_CHECK(lighting.pointLights.size() == 1);
+    const auto &light = lighting.pointLights.front();
+    CUE_EMBEDDED_CHECK(light.position == (cue::math::float3{1, 2, 6}) && light.range == 7.0f &&
+                       light.color == (cue::math::float3{1.0f, 0.5f, 0.25f}) && light.intensity == 1.5f &&
+                       light.castsShadow == (a_mode == 6 ? 1u : 0u));
+    // 子 Process の Snapshot を受け取っても、同じ平行光を Shadow Map の担当にする
+    CUE_EMBEDDED_CHECK(lighting.directionalLights.size() == 1 && lighting.directionalLights.front().castsShadow == 1u);
+    CUE_EMBEDDED_CHECK(lighting.spotLights.size() == 1);
+    const auto &spot = lighting.spotLights.front();
+    const auto angles = cue::spot_light_angle_cosines(10.0f, 25.0f);
+    CUE_EMBEDDED_CHECK(angles && spot.position == light.position && spot.range == 8.0f &&
+                       spot.color == (cue::math::float3{0.25f, 0.5f, 1.0f}) && spot.intensity == 1.25f &&
+                       spot.direction == (cue::math::float3{0.0f, 0.0f, -1.0f}) &&
+                       spot.cosInnerAngle == angles->inner && spot.cosOuterAngle == angles->outer &&
+                       spot.castsShadow == 1u);
 
     if (a_mode == 6)
     {
@@ -176,7 +218,16 @@ int test_protocol(const cue::Path &a_fixture)
     for (const auto &[name, expected] :
          {std::pair{"bad-view-nan.dll", "Play.view_protocol"},
           std::pair{"bad-view-count.dll", "Play.view_protocol"},
+          std::pair{"bad-view-id-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-material.dll", "Play.view_protocol"},
+          std::pair{"bad-view-light-range.dll", "Play.view_protocol"},
+          std::pair{"bad-view-point-shadow.dll", "Play.view_protocol"},
+          std::pair{"bad-view-directional-direction.dll", "Play.view_protocol"},
+          std::pair{"bad-view-spot-angle.dll", "Play.view_protocol"},
+          std::pair{"bad-view-spot-shadow.dll", "Play.view_protocol"},
+          std::pair{"bad-view-effect-lifetime.dll", "Play.view_protocol"},
+          std::pair{"bad-view-effect-loop.dll", "Play.view_protocol"},
+          std::pair{"bad-view-effect-blend.dll", "Play.view_protocol"},
           std::pair{"bad-view-request.dll", "Play.message_protocol"},
           std::pair{"bad-transform-ack.dll", "Play.transform_ack_protocol"}})
     {
@@ -211,7 +262,10 @@ int main(int a_count, char **a_arguments)
     if (const auto failed = test_protocol(*protocol.try_value()))
         return failed;
     for (const double mode : {6, 4, 5, 7})
+    {
+        std::fprintf(stderr, "Embedded Play mode %.0f\n", mode);
         if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), mode))
             return failed;
+    }
     return 0;
 }

@@ -8,6 +8,8 @@ struct Candidate
     uint transformIndex;
     uint groupIndex;
     uint materialId;
+    // StaticMesh と共有する描画候補のレコード幅を維持する
+    float4 baseColorOverride;
 };
 
 struct MeshRange
@@ -15,6 +17,7 @@ struct MeshRange
     uint indexCount;
     uint firstIndex;
     int baseVertex;
+    uint pageAndIndexFormat;
 };
 
 struct Page
@@ -42,11 +45,25 @@ struct IndirectDraw
     uint firstInstance;
 };
 
+// Root Constants 5 個と DISPATCH_MESH を連続して格納する
+struct IndirectMeshDispatch
+{
+    uint instanceStart;
+    uint firstMeshlet;
+    uint meshletCount;
+    int baseVertex;
+    uint instanceCount;
+    uint3 groups;
+};
+
 cbuffer FrameCounts : register(b0)
 {
     uint candidateCount;
     uint groupCount;
     uint pageCount;
+    uint cullsMeshletsOnGpu;
+    uint usesHiZVisibility;
+    uint usesGpuSelection;
 };
 
 StructuredBuffer<TransformRecord> transforms : register(t0);
@@ -54,20 +71,45 @@ StructuredBuffer<Candidate> candidates : register(t1);
 StructuredBuffer<MeshRange> meshes : register(t2);
 StructuredBuffer<Page> pages : register(t3);
 StructuredBuffer<Batch> filledBatches : register(t4);
+StructuredBuffer<uint2> meshletRanges : register(t5);
+StructuredBuffer<uint> hiZVisibility : register(t6);
+StructuredBuffer<uint> chosenGroups : register(t7);
 RWStructuredBuffer<Batch> batches : register(u0);
 RWStructuredBuffer<uint> instanceIndices : register(u1);
 RWStructuredBuffer<IndirectDraw> commands : register(u2);
 RWByteAddressBuffer commandCounts : register(u3);
+RWStructuredBuffer<IndirectMeshDispatch> meshCommands : register(u4);
+RWByteAddressBuffer meshCommandCounts : register(u5);
 
 static const uint k_depthBinCount = 8;
+static const uint k_invalidGroup = 0xffffffffu;
 
 // 不透明描画の順序付けに使う。画面外やカメラ後方の候補もバッチへ入れる
-uint batch_index(Candidate candidate)
+uint batch_index(Candidate candidate, uint group)
 {
     const float4 center = transforms[candidate.transformIndex].worldViewProjection[3];
     const float depth = center.w > 0.0f ? saturate(center.z / center.w) : 0.0f;
     const uint depthBin = min((uint)(depth * k_depthBinCount), k_depthBinCount - 1);
-    return candidate.groupIndex * k_depthBinCount + depthBin;
+    return group * k_depthBinCount + depthBin;
+}
+
+// 集計と散布で同じ可視性と LOD を使い、候補番号は描画コマンドから引けるよう維持する
+uint visible_group(uint index, Candidate candidate)
+{
+    [branch]
+    if (usesHiZVisibility != 0)
+    {
+        if (hiZVisibility[index] == 0)
+        {
+            return k_invalidGroup;
+        }
+    }
+    [branch]
+    if (usesGpuSelection != 0)
+    {
+        return chosenGroups[index];
+    }
+    return candidate.groupIndex;
 }
 
 // 直前の GPU 枠の結果が現在のバッチに残らないよう、使用範囲を初期化する
@@ -86,7 +128,12 @@ void count_batches(uint3 threadId : SV_DispatchThreadID)
 {
     if (threadId.x < candidateCount)
     {
-        InterlockedAdd(batches[batch_index(candidates[threadId.x])].count, 1);
+        const Candidate candidate = candidates[threadId.x];
+        const uint group = visible_group(threadId.x, candidate);
+        if (group != k_invalidGroup)
+        {
+            InterlockedAdd(batches[batch_index(candidate, group)].count, 1);
+        }
     }
 }
 
@@ -118,23 +165,29 @@ void fill_batches(uint3 threadId : SV_DispatchThreadID)
 {
     if (threadId.x < candidateCount)
     {
-        const uint batch = batch_index(candidates[threadId.x]);
+        const Candidate candidate = candidates[threadId.x];
+        const uint group = visible_group(threadId.x, candidate);
+        if (group == k_invalidGroup)
+        {
+            return;
+        }
+        const uint batch = batch_index(candidate, group);
         uint offset;
         InterlockedAdd(batches[batch].written, 1, offset);
         instanceIndices[batches[batch].instanceStart + offset] = threadId.x;
     }
 }
 
-// VB/IB が同じ Page の範囲内で、空でないバッチを連続した間接コマンドへ変換する
-[numthreads(64, 1, 1)]
-void emit_commands(uint3 threadId : SV_DispatchThreadID)
+// 空でない Batch を二つの Command Signature のいずれかへ振り分ける
+void emit_page_commands(uint a_pageIndex, bool a_usesMeshShader)
 {
-    if (threadId.x >= pageCount)
+    if (a_pageIndex >= pageCount)
     {
         return;
     }
-    const Page page = pages[threadId.x];
+    const Page page = pages[a_pageIndex];
     uint count = 0;
+    uint meshCount = 0;
     for (uint depthBin = 0; depthBin < k_depthBinCount; ++depthBin)
     {
         const uint end = (page.firstGroup + page.groupCount) * k_depthBinCount;
@@ -144,7 +197,33 @@ void emit_commands(uint3 threadId : SV_DispatchThreadID)
             const Batch batch = filledBatches[index];
             if (batch.count > 0)
             {
-                const MeshRange mesh = meshes[index / k_depthBinCount];
+                const uint groupIndex = index / k_depthBinCount;
+                const MeshRange mesh = meshes[groupIndex];
+                if (a_usesMeshShader)
+                {
+                    const uint2 range = meshletRanges[groupIndex];
+                    // Grid 上限を超える Batch は Indexed Draw に残す
+                    if (range.y != 0 && batch.count <= (1024u * 4095u) / max(range.y, 1u))
+                    {
+                        const uint groups = batch.count * range.y;
+                        IndirectMeshDispatch command;
+                        command.instanceStart = batch.instanceStart;
+                        command.firstMeshlet = range.x;
+                        command.meshletCount = range.y;
+                        command.baseVertex = mesh.baseVertex;
+                        command.instanceCount = batch.count;
+                        command.groups = groups <= 65535u ? uint3(groups, 1u, 1u)
+                                                          : uint3(1024u, (groups + 1023u) / 1024u, 1u);
+                        if (cullsMeshletsOnGpu != 0)
+                        {
+                            // 1 AS Group が 64 Meshlet を判定する
+                            command.groups = uint3((groups + 63u) / 64u, 1u, 1u);
+                        }
+                        meshCommands[page.firstCommand + meshCount] = command;
+                        ++meshCount;
+                        continue;
+                    }
+                }
                 IndirectDraw draw;
                 draw.instanceStart = batch.instanceStart;
                 draw.indexCount = mesh.indexCount;
@@ -157,5 +236,21 @@ void emit_commands(uint3 threadId : SV_DispatchThreadID)
             }
         }
     }
-    commandCounts.Store(threadId.x * 4, count);
+    commandCounts.Store(a_pageIndex * 4, count);
+    if (a_usesMeshShader)
+    {
+        meshCommandCounts.Store(a_pageIndex * 4, meshCount);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void emit_commands(uint3 threadId : SV_DispatchThreadID)
+{
+    emit_page_commands(threadId.x, false);
+}
+
+[numthreads(64, 1, 1)]
+void emit_mesh_commands(uint3 threadId : SV_DispatchThreadID)
+{
+    emit_page_commands(threadId.x, true);
 }

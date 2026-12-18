@@ -1,29 +1,280 @@
 #pragma once
 
+#include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
 
+#include <Math/Vector2.h>
+#include <Math/Vector3.h>
+#include <Math/Vector4.h>
 #include <Script/Behaviour.h>
 
 namespace cue
 {
+using scriptPropertySetter = std::function<Result<void>(Behaviour &, const ScriptPropertyValue &)>;
+
 /// @brief 型情報と生成関数を同じ Module で所有する。Factory の例外は ABI Adapter が捕捉する
 struct ScriptRegistration final
 {
     ScriptTypeDescriptor descriptor;
     std::unique_ptr<Behaviour> (*create)() = nullptr;
     const std::type_info *type = nullptr;
+    // 自動登録を使う型だけ、descriptor.properties と同じ順で Setter を所有する
+    std::vector<scriptPropertySetter> setters;
 };
 
 /// @brief 派生型の Factory を登録する。C++ の所有権を Module の外へ移さない
 template <std::derived_from<Behaviour> T>
 [[nodiscard]] ScriptRegistration make_script_registration(ScriptTypeDescriptor a_descriptor)
 {
-    return {std::move(a_descriptor), []() -> std::unique_ptr<Behaviour> { return std::make_unique<T>(); }, &typeid(T)};
+    return {std::move(a_descriptor), []() -> std::unique_ptr<Behaviour> { return std::make_unique<T>(); }, &typeid(T),
+            {}};
+}
+
+/// @brief C++ メンバーへの設定を、同じ型の登録時だけ使用できるように保持する
+template <std::derived_from<Behaviour> T> struct ScriptPropertyBinding final
+{
+    ScriptPropertyDescriptor descriptor;
+    scriptPropertySetter setter;
+};
+
+namespace detail
+{
+/// @brief 明示の Inspector 表示名を優先し、省略時は保存 ID から表示名を組み立てる
+[[nodiscard]] std::string script_property_label(std::string_view a_id, std::string a_label);
+
+/// @brief Property の Metadata と Setter を同じ順序で登録へ移す
+template <std::derived_from<Behaviour> T>
+void append_script_property(ScriptRegistration &a_registration, ScriptPropertyBinding<T> a_binding)
+{
+    a_registration.descriptor.properties.push_back(std::move(a_binding.descriptor));
+    a_registration.setters.push_back(std::move(a_binding.setter));
+}
+
+/// @brief Scalar を型変換し、検証を終えてから公開メンバーへ代入する
+/// 数値の検証には保存形式の double を渡し、float への丸めで拒否条件が変わらないようにする
+template <std::derived_from<Behaviour> T, typename V, typename Validate>
+    requires(std::same_as<V, bool> || std::same_as<V, float> || std::same_as<V, double>)
+[[nodiscard]] ScriptPropertyBinding<T> bind_scalar_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, V a_default, Validate a_validate,
+    ScriptPropertyAccess a_access)
+{
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName)};
+    descriptor.access = a_access;
+    if constexpr (std::same_as<V, bool>)
+    {
+        descriptor.kind = ScriptPropertyKind::Boolean;
+        descriptor.defaultBoolean = a_default;
+    }
+    else
+    {
+        descriptor.defaultNumber = a_default;
+    }
+    return {std::move(descriptor),
+            [a_member, a_validate](Behaviour &a_instance, const ScriptPropertyValue &a_value)
+            {
+                const auto value = [&]()
+                {
+                    if constexpr (std::same_as<V, bool>)
+                    {
+                        return a_value.boolean;
+                    }
+                    else
+                    {
+                        return a_value.number;
+                    }
+                }();
+                if constexpr (!std::same_as<V, bool>)
+                {
+                    if (!std::isfinite(value) || std::abs(value) > (std::numeric_limits<V>::max)())
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_number_range"});
+                    }
+                }
+                if (!a_member || !a_validate(value))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_value"});
+                }
+                static_cast<T &>(a_instance).*a_member = static_cast<V>(value);
+                return Result<void>::success();
+            }};
+}
+} // namespace detail
+
+/// @brief C++ メンバーと公開項目を結び、任意の検証を終えてから代入する
+template <std::derived_from<Behaviour> T, typename V>
+    requires(std::same_as<V, bool> || std::same_as<V, float> || std::same_as<V, double>)
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
+    std::type_identity_t<bool (*)(std::conditional_t<std::same_as<V, bool>, bool, double>)> a_validate = nullptr,
+    ScriptPropertyAccess a_access = {})
+{
+    return detail::bind_scalar_script_property(std::move(a_id), std::move(a_displayName), a_member, a_default,
+                                               [a_validate](auto a_value) { return !a_validate || a_validate(a_value); },
+                                               a_access);
+}
+
+/// @brief 永続 ID を保存する参照と、値でコピーできる文字列・ベクトルをメンバーへ結び付ける
+template <std::derived_from<Behaviour> T, typename V>
+    requires(std::same_as<V, std::string> || std::same_as<V, math::float2> || std::same_as<V, math::float3> ||
+             std::same_as<V, math::float4> || std::same_as<V, ScriptSceneRef> || std::same_as<V, ScriptPrefabRef> ||
+             std::same_as<V, ScriptAssetRef> || std::same_as<V, ScriptObjectRef> ||
+             requires { requires std::same_as<V, AssetRef<V::assetKind>>; })
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_property(
+    std::string a_id, std::string a_displayName, V T::*a_member, std::type_identity_t<V> a_default,
+    std::type_identity_t<bool (*)(const V &)> a_validate = nullptr, ScriptPropertyAccess a_access = {})
+{
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName)};
+    descriptor.access = a_access;
+    if constexpr (std::same_as<V, std::string>)
+    {
+        descriptor.kind = ScriptPropertyKind::String;
+        descriptor.defaultText = std::move(a_default);
+    }
+    else if constexpr (std::same_as<V, math::float2>)
+    {
+        descriptor.kind = ScriptPropertyKind::Vector2;
+        descriptor.defaultVector = {a_default.x, a_default.y};
+    }
+    else if constexpr (std::same_as<V, math::float3>)
+    {
+        descriptor.kind = ScriptPropertyKind::Vector3;
+        descriptor.defaultVector = {a_default.x, a_default.y, a_default.z};
+    }
+    else if constexpr (std::same_as<V, math::float4>)
+    {
+        descriptor.kind = ScriptPropertyKind::Vector4;
+        descriptor.defaultVector = {a_default.x, a_default.y, a_default.z, a_default.w};
+    }
+    else
+    {
+        if constexpr (std::same_as<V, ScriptSceneRef>)
+        {
+            descriptor.kind = ScriptPropertyKind::Scene;
+        }
+        else if constexpr (std::same_as<V, ScriptPrefabRef>)
+        {
+            descriptor.kind = ScriptPropertyKind::Prefab;
+        }
+        else if constexpr (std::same_as<V, ScriptAssetRef>)
+        {
+            descriptor.kind = ScriptPropertyKind::Asset;
+        }
+        else if constexpr (requires { V::assetKind; })
+        {
+            descriptor.kind = ScriptPropertyKind::Asset;
+            descriptor.assetKind = V::assetKind;
+        }
+        else
+        {
+            descriptor.kind = ScriptPropertyKind::Object;
+        }
+        descriptor.defaultText = std::move(a_default.id);
+    }
+    return {std::move(descriptor),
+            [a_member, a_validate](Behaviour &a_instance, const ScriptPropertyValue &a_value)
+            {
+                auto value = [&]() -> V
+                {
+                    if constexpr (std::same_as<V, std::string>)
+                    {
+                        return a_value.text;
+                    }
+                    else if constexpr (std::same_as<V, math::float2>)
+                    {
+                        return {a_value.vector[0], a_value.vector[1]};
+                    }
+                    else if constexpr (std::same_as<V, math::float3>)
+                    {
+                        return {a_value.vector[0], a_value.vector[1], a_value.vector[2]};
+                    }
+                    else if constexpr (std::same_as<V, math::float4>)
+                    {
+                        return {a_value.vector[0], a_value.vector[1], a_value.vector[2], a_value.vector[3]};
+                    }
+                    else
+                    {
+                        return {a_value.text};
+                    }
+                }();
+                if (!a_member || (a_validate && !a_validate(value)))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_value"});
+                }
+                static_cast<T &>(a_instance).*a_member = std::move(value);
+                return Result<void>::success();
+            }};
+}
+
+/// @brief 保存する選択肢 ID と C++ Enum 値の対応。Enum の数値を保存形式に露出しない
+template <typename E>
+    requires std::is_enum_v<E>
+struct ScriptEnumOption final
+{
+    std::string id;
+    std::string displayName;
+    E value;
+};
+
+/// @brief 列挙型を Inspector の選択肢として登録する。既定値にも選択肢の宣言が必要
+template <std::derived_from<Behaviour> T, typename E>
+    requires std::is_enum_v<E>
+[[nodiscard]] ScriptPropertyBinding<T> bind_script_enum(
+    std::string a_id, std::string a_displayName, E T::*a_member, std::type_identity_t<E> a_default,
+    std::initializer_list<ScriptEnumOption<E>> a_options, ScriptPropertyAccess a_access = {})
+{
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName), ScriptPropertyKind::Enum};
+    descriptor.access = a_access;
+    std::vector<std::pair<std::string, E>> values;
+    for (const auto &option : a_options)
+    {
+        if (option.value == a_default && descriptor.defaultText.empty())
+        {
+            descriptor.defaultText = option.id;
+        }
+        descriptor.options.push_back({option.id, option.displayName});
+        values.emplace_back(option.id, option.value);
+    }
+    return {std::move(descriptor),
+            [a_member, values = std::move(values)](Behaviour &a_instance, const ScriptPropertyValue &a_value)
+            {
+                for (const auto &[id, value] : values)
+                {
+                    if (a_member && id == a_value.text)
+                    {
+                        static_cast<T &>(a_instance).*a_member = value;
+                        return Result<void>::success();
+                    }
+                }
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_option"});
+            }};
+}
+
+/// @brief 一つの宣言から Metadata と Setter を同じ順序で作り、選択した Module に閉じ込める
+template <std::derived_from<Behaviour> T>
+[[nodiscard]] ScriptRegistration make_script_registration(std::string a_id, std::string a_displayName,
+                                                          std::uint32_t a_schemaVersion,
+                                                          std::initializer_list<ScriptPropertyBinding<T>> a_properties)
+{
+    auto registration =
+        make_script_registration<T>({std::move(a_id), std::move(a_displayName), a_schemaVersion, {}});
+    registration.descriptor.properties.reserve(a_properties.size());
+    registration.setters.reserve(a_properties.size());
+    for (const auto &property : a_properties)
+    {
+        detail::append_script_property(registration, property);
+    }
+    return registration;
 }
 
 /// @brief Game Module 内の登録・Instance を所有し、Version 付き C ABI で操作する

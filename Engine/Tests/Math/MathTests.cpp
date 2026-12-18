@@ -206,11 +206,21 @@ template <cue::math::Real T> int test_rotation_round_trips()
             {amount, -amount, amount * T{3}}, *rotation.try_value(), {T{-2}, T{3}, T{0.5}}};
         auto world = transform.to_matrix();
         CUE_MATH_CHECK(world.has_value());
+        auto decomposed = cue::math::decompose_transform(*world.try_value());
+        CUE_MATH_CHECK(decomposed.has_value());
+        auto recomposed = decomposed.try_value()->to_matrix();
+        CUE_MATH_CHECK(recomposed.has_value() &&
+                       cue::math::nearly_equal(*world.try_value(), *recomposed.try_value(), tolerance));
         auto inverse = cue::math::inverse(*world.try_value());
         CUE_MATH_CHECK(inverse.has_value());
         CUE_MATH_CHECK(
             cue::math::nearly_equal(*world.try_value() * *inverse.try_value(), cue::math::Matrix4x4<T>{}, tolerance));
     }
+    auto shear = cue::math::Matrix4x4<T>{};
+    shear.values[0][1] = T{0.5};
+    CUE_MATH_CHECK(!cue::math::decompose_transform(shear).has_value());
+    CUE_MATH_CHECK(!cue::math::rebase_transform(cue::math::Matrix4x4<T>{},
+                                               cue::math::scale_matrix(Vector3<T>{T{0}, T{1}, T{1}})).has_value());
     // 型 T の内部 Storage と乗算が float へ切り詰められていないことを確認する
     if constexpr (std::same_as<T, double>)
     {

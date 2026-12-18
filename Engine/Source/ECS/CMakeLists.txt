@@ -7,7 +7,7 @@ add_library(Cue.ECS STATIC
     LICENSE.txt
 )
 target_include_directories(Cue.ECS PUBLIC Public)
-target_link_libraries(Cue.ECS PUBLIC Cue.Foundation)
+target_link_libraries(Cue.ECS PUBLIC Cue.Foundation Cue.Memory)
 target_compile_features(Cue.ECS PUBLIC cxx_std_20)
 
 if(MSVC)

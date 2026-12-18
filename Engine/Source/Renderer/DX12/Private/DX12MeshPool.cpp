@@ -1,11 +1,14 @@
 #include <DX12/DX12MeshPool.h>
 
+#include "DX12MeshUpload.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -104,11 +107,137 @@ template <class V> std::vector<float> pack_vertices(std::span<const V> a_values)
 }
 } // namespace
 
+Result<DX12PreparedMeshUpload> prepare_mesh_upload(ID3D12Device &a_device, const MeshData &a_mesh,
+    std::stop_token a_stop, const std::shared_ptr<SceneUploadBudget> &a_budget,
+    std::uint32_t a_baseIndexCount, std::span<const std::uint32_t> a_lodIndices)
+{
+    using R = Result<DX12PreparedMeshUpload>;
+    // 移動元 MeshData の誤利用と Native View の表現上限を準備前に拒否する
+    if (a_mesh.positions().empty() || a_mesh.index_count() == 0 ||
+        a_mesh.positions().size() > (std::numeric_limits<std::uint32_t>::max)() / 12)
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "DX12MeshPool.upload.mesh"});
+    }
+    const auto cancelled = []()
+    {
+        return R::failure({ErrorCategory::InvalidState, "DX12MeshPool.upload.cancelled"});
+    };
+    try
+    {
+        if (a_stop.stop_requested())
+        {
+            return cancelled();
+        }
+        const auto format = a_mesh.index_format();
+        const bool usesShortIndices = format == MeshIndexFormat::Uint16;
+        const std::uint64_t indexWidth = usesShortIndices ? 2 : 4;
+        const auto sourceCount = a_mesh.index_count();
+        const auto extraCount = std::uint64_t(a_lodIndices.size());
+        const auto indexCount = std::uint64_t(sourceCount) + extraCount;
+        const auto baseIndexCount = a_baseIndexCount == 0 ? sourceCount : a_baseIndexCount;
+        if (indexCount > (std::numeric_limits<std::uint32_t>::max)() / indexWidth ||
+            baseIndexCount > sourceCount || baseIndexCount % 3 != 0 ||
+            (baseIndexCount != sourceCount && extraCount != 0) || extraCount % 3 != 0 ||
+            std::ranges::any_of(a_lodIndices, [&](auto a_index)
+            {
+                return a_index >= a_mesh.positions().size() ||
+                       (usesShortIndices && a_index > (std::numeric_limits<std::uint16_t>::max)());
+            }))
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "DX12MeshPool.upload.lod_indices"});
+        }
+        const auto indexBytes = indexCount * indexWidth;
+        const auto extraBytes = extraCount * indexWidth;
+        const auto vertexBytes = 12ull * a_mesh.positions().size() + 12ull * a_mesh.normals().size() +
+                                 8ull * a_mesh.uv0().size();
+        const auto uploadBytes = vertexBytes + indexBytes;
+        // LOD を詰めた CPU Geometry は Meshlet の生成でも借用するため、この段階では予算を返さない
+        const auto retainedBytes = baseIndexCount < sourceCount ? uploadBytes * 2 : uploadBytes;
+        auto reservation = SceneUploadReservation::create(a_budget, retainedBytes + vertexBytes +
+                                                                     (usesShortIndices ? extraBytes : 0));
+        if (!reservation.has_value())
+        {
+            return R::failure(std::move(*reservation.try_error()));
+        }
+        DX12PreparedMeshUpload prepared{Microsoft::WRL::ComPtr<ID3D12Device>(&a_device), reservation.take_value(), {},
+                                        format, static_cast<std::uint32_t>(a_mesh.positions().size()),
+                                        static_cast<std::uint32_t>(indexCount), baseIndexCount};
+        {
+            const auto positions = pack_vertices(a_mesh.positions());
+            if (a_stop.stop_requested())
+            {
+                return cancelled();
+            }
+            const auto normals = pack_vertices(a_mesh.normals());
+            if (a_stop.stop_requested())
+            {
+                return cancelled();
+            }
+            const auto uv = pack_vertices(a_mesh.uv0());
+            const std::array<std::span<const std::byte>, 4> source = {
+                std::as_bytes(std::span{positions}), std::as_bytes(std::span{normals}), std::as_bytes(std::span{uv}),
+                format == MeshIndexFormat::Uint16 ? std::as_bytes(a_mesh.indices16()) : std::as_bytes(a_mesh.indices32())};
+            for (std::size_t index = 0; index < source.size(); ++index)
+            {
+                if (a_stop.stop_requested())
+                {
+                    return cancelled();
+                }
+                if (source[index].empty())
+                {
+                    continue;
+                }
+                const auto length = source[index].size() + (index == 3 ? extraBytes : 0);
+                auto staging = DX12GpuResource::create_buffer(a_device, {length, GpuMemoryUsage::Upload},
+                    L"CueEngine Mesh Upload Stream " + std::to_wstring(index));
+                if (!staging.has_value())
+                {
+                    return R::failure(*staging.try_error());
+                }
+                prepared.staging[index] = staging.take_value();
+                auto written = prepared.staging[index]->write(0, source[index]);
+                if (!written.has_value())
+                {
+                    return R::failure(*written.try_error());
+                }
+                if (index == 3 && extraBytes != 0)
+                {
+                    // 元の頂点列を共有する LOD は、IB の末尾にだけ Index を続ける
+                    std::vector<std::uint16_t> compact;
+                    auto bytes = std::as_bytes(a_lodIndices);
+                    if (usesShortIndices)
+                    {
+                        compact.resize(a_lodIndices.size());
+                        std::ranges::transform(a_lodIndices, compact.begin(),
+                            [](auto a_index) { return static_cast<std::uint16_t>(a_index); });
+                        bytes = std::as_bytes(std::span<const std::uint16_t>(compact));
+                    }
+                    auto appended = prepared.staging[index]->write(source[index].size(), bytes);
+                    if (!appended.has_value())
+                    {
+                        return R::failure(*appended.try_error());
+                    }
+                }
+            }
+        }
+        prepared.reservation.shrink(retainedBytes);
+        return R::success(std::move(prepared));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "DX12MeshPool.upload.allocation"});
+    }
+}
+
 struct DX12MeshPool::State final
 {
     struct Upload final
     {
+        SceneUploadReservation reservation;
         std::array<std::unique_ptr<DX12GpuResource>, 4> staging;
+        SceneUploadReservation auxiliaryReservation;
+        std::unique_ptr<DX12GpuResource> auxiliaryStaging;
+        std::shared_ptr<DX12GpuResource> auxiliaryDestination;
         std::shared_ptr<SharedCommandCompletion> completion;
     };
     struct Page final
@@ -125,6 +254,7 @@ struct DX12MeshPool::State final
         std::unique_ptr<Upload> upload;
         std::vector<std::shared_ptr<ICommandCompletion>> reads;
         std::size_t cpuLeases = 0;
+        bool isPublished = false;
     };
     struct Slot final
     {
@@ -151,6 +281,8 @@ struct DX12MeshPool::State final
     std::uint64_t poolId = 0;
     std::uint64_t nextPageId = 1;
     bool isStopped = false;
+    std::size_t retiredSlots = 0;
+    std::uint64_t reclaimedRanges = 0;
     std::vector<Record> records;
     std::vector<std::shared_ptr<Page>> pages;
 
@@ -252,32 +384,36 @@ struct DX12MeshPool::State final
             slot.reset();
             record.generation =
                 record.generation == (std::numeric_limits<std::uint64_t>::max)() ? 0 : record.generation + 1;
+            --retiredSlots;
+            ++reclaimedRanges;
             ++collected;
         }
         return Result<std::size_t>::success(collected);
     }
 
     /// @brief 新しい属性構成の Committed Page を部分公開せず生成する
-    Result<std::shared_ptr<Page>> create_page(const MeshData &a_mesh)
+    Result<std::shared_ptr<Page>> create_page(const DX12PreparedMeshUpload &a_upload)
     {
         auto page = std::make_shared<Page>();
         page->id = nextPageId;
-        page->format = a_mesh.index_format();
-        page->hasNormals = !a_mesh.normals().empty();
-        page->hasUv = !a_mesh.uv0().empty();
-        page->vertexCapacity =
-            (std::max)(config.verticesPerPage, static_cast<std::uint32_t>(a_mesh.positions().size()));
-        page->indexCapacity = (std::max)(config.indicesPerPage, a_mesh.index_count());
+        page->format = a_upload.format;
+        page->hasNormals = static_cast<bool>(a_upload.staging[1]);
+        page->hasUv = static_cast<bool>(a_upload.staging[2]);
+        page->vertexCapacity = (std::max)(config.verticesPerPage, a_upload.vertexCount);
+        page->indexCapacity = (std::max)(config.indicesPerPage, a_upload.indexCount);
         const std::uint32_t indexStride = page->format == MeshIndexFormat::Uint16 ? 2 : 4;
         constexpr auto k_maxViewBytes = (std::numeric_limits<std::uint32_t>::max)();
         if (page->vertexCapacity > k_maxViewBytes / 12 || page->indexCapacity > k_maxViewBytes / indexStride ||
             nextPageId == (std::numeric_limits<std::uint64_t>::max)())
             return Result<std::shared_ptr<Page>>::failure(
                 {ErrorCategory::InvalidArgument, "DX12MeshPool.page.capacity"});
+        // 16bit Index の最後の一要素も、Shader 側で境界を越えず DWORD として読めるようにする
+        const auto indexBytes = std::uint64_t(page->indexCapacity) * indexStride;
+        const auto paddedIndexBytes = (indexBytes + 3u) & ~std::uint64_t{3};
         const std::array<std::uint64_t, 4> sizes = {std::uint64_t(page->vertexCapacity) * 12,
                                                     page->hasNormals ? std::uint64_t(page->vertexCapacity) * 12 : 0,
                                                     page->hasUv ? std::uint64_t(page->vertexCapacity) * 8 : 0,
-                                                    std::uint64_t(page->indexCapacity) * indexStride};
+                                                    paddedIndexBytes};
         constexpr std::array names = {L" Position", L" Normal", L" UV0", L" Index"};
         for (std::size_t index = 0; index < sizes.size(); ++index)
         {
@@ -351,7 +487,7 @@ Result<std::unique_ptr<DX12MeshPool>> DX12MeshPool::create(DX12RenderDevice &a_d
 {
     using PoolResult = Result<std::unique_ptr<DX12MeshPool>>;
     constexpr auto k_maxViewBytes = (std::numeric_limits<std::uint32_t>::max)();
-    if (!a_config.verticesPerPage || !a_config.indicesPerPage || !a_config.maxMeshes || !a_config.maxPages ||
+    if (!a_config.verticesPerPage || !a_config.indicesPerPage ||
         a_config.verticesPerPage > k_maxViewBytes / 12 || a_config.indicesPerPage > k_maxViewBytes / 4)
         return PoolResult::failure({ErrorCategory::InvalidArgument, "DX12MeshPool.create.config"});
     try
@@ -366,8 +502,6 @@ Result<std::unique_ptr<DX12MeshPool>> DX12MeshPool::create(DX12RenderDevice &a_d
         state.poolId = issue_pool_id();
         if (state.poolId == 0)
             return PoolResult::failure({ErrorCategory::Fatal, "DX12MeshPool.create.identity_exhausted"});
-        state.records.resize(a_config.maxMeshes);
-        state.pages.reserve(a_config.maxPages);
         return PoolResult::success(std::move(pool));
     }
     catch (const std::bad_alloc &)
@@ -388,33 +522,90 @@ DX12MeshPool::~DX12MeshPool()
 
 Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
 {
+    return upload(a_mesh, false);
+}
+
+Result<MeshHandle> DX12MeshPool::upload_unpublished(const MeshData &a_mesh)
+{
+    return upload(a_mesh, true);
+}
+
+Result<MeshHandle> DX12MeshPool::upload_unpublished(DX12PreparedMeshUpload a_upload)
+{
+    return submit_upload(std::move(a_upload), true);
+}
+
+void DX12MeshPool::publish_upload_pages()
+{
+    const std::lock_guard lock(m_state->mutex);
+    for (const auto &page : m_state->pages)
+    {
+        page->isPublished = true;
+    }
+}
+
+Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh, bool a_preservePublishedPages)
+{
+    {
+        const std::lock_guard lock(m_state->mutex);
+        if (m_state->isStopped)
+        {
+            return Result<MeshHandle>::failure({ErrorCategory::InvalidState, "DX12MeshPool.upload.stopped"});
+        }
+    }
+    auto prepared = prepare_mesh_upload(*m_state->device.Get(), a_mesh);
+    if (!prepared.has_value())
+    {
+        return Result<MeshHandle>::failure(std::move(*prepared.try_error()));
+    }
+    return submit_upload(prepared.take_value(), a_preservePublishedPages);
+}
+
+Result<MeshHandle> DX12MeshPool::submit_upload(DX12PreparedMeshUpload a_upload, bool a_preservePublishedPages)
+{
     auto &state = *m_state;
     const std::lock_guard lock(state.mutex);
     if (state.isStopped)
         return Result<MeshHandle>::failure({ErrorCategory::InvalidState, "DX12MeshPool.upload.stopped"});
-    // 移動元 MeshData の誤利用と Native View の表現上限を記録前に拒否する
-    if (a_mesh.positions().empty() || a_mesh.index_count() == 0 ||
-        a_mesh.positions().size() > (std::numeric_limits<std::uint32_t>::max)() / 12)
-        return Result<MeshHandle>::failure({ErrorCategory::InvalidArgument, "DX12MeshPool.upload.mesh"});
+    if (a_upload.device.Get() != state.device.Get() || !a_upload.staging[0] || !a_upload.staging[3] ||
+        a_upload.baseIndexCount == 0 || a_upload.baseIndexCount > a_upload.indexCount ||
+        static_cast<bool>(a_upload.auxiliaryStaging) != static_cast<bool>(a_upload.auxiliaryDestination) ||
+        (a_upload.auxiliaryStaging &&
+         a_upload.auxiliaryStaging->buffer_size() != a_upload.auxiliaryDestination->buffer_size()))
+    {
+        return Result<MeshHandle>::failure({ErrorCategory::InvalidArgument, "DX12MeshPool.upload.prepared"});
+    }
     try
     {
         auto collected = state.collect_slots();
         if (!collected.has_value())
             return Result<MeshHandle>::failure(*collected.try_error());
-        const auto recordIterator = std::find_if(state.records.begin(), state.records.end(), [](const auto &a_record)
-                                                 { return !a_record.slot && a_record.generation != 0; });
-        if (recordIterator == state.records.end())
-            return Result<MeshHandle>::failure({ErrorCategory::InvalidState, "DX12MeshPool.upload.mesh_capacity"});
+        const auto available = std::find_if(state.records.begin(), state.records.end(), [](const auto &a_record)
+                                            { return !a_record.slot && a_record.generation != 0; });
+        const auto recordIndex = static_cast<std::size_t>(available - state.records.begin());
+        if (available == state.records.end())
+        {
+            // 容量を使い切った場合だけ Slot を増やし、既存 Handle の Index は維持する
+            if ((state.config.maxMeshes != 0 && recordIndex >= state.config.maxMeshes) ||
+                recordIndex > (std::numeric_limits<std::uint32_t>::max)() || recordIndex == state.records.max_size())
+            {
+                return Result<MeshHandle>::failure({ErrorCategory::InvalidState, "DX12MeshPool.upload.mesh_capacity"});
+            }
+            state.records.emplace_back();
+        }
+        auto &record = state.records[recordIndex];
 
-        const auto vertexCount = static_cast<std::uint32_t>(a_mesh.positions().size());
-        const auto indexCount = a_mesh.index_count();
+        const auto vertexCount = a_upload.vertexCount;
+        const auto indexCount = a_upload.indexCount;
         std::shared_ptr<State::Page> page;
         for (const auto &candidate : state.pages)
         {
             // Buffer の State は Page 全体なので、別範囲への転送でも既存の Read と競合する
-            if (!candidate->upload && candidate->reads.empty() && candidate->cpuLeases == 0 &&
-                candidate->format == a_mesh.index_format() && candidate->hasNormals == !a_mesh.normals().empty() &&
-                candidate->hasUv == !a_mesh.uv0().empty() &&
+            // 未記録の Frame も公開済み Page を使うため、Fence と Lease の有無だけでは判断できない
+            if ((!a_preservePublishedPages || !candidate->isPublished || candidate.use_count() == 1) &&
+                !candidate->upload && candidate->reads.empty() && candidate->cpuLeases == 0 &&
+                candidate->format == a_upload.format && candidate->hasNormals == static_cast<bool>(a_upload.staging[1]) &&
+                candidate->hasUv == static_cast<bool>(a_upload.staging[2]) &&
                 find_range(candidate->freeVertices, vertexCount) < candidate->freeVertices.size() &&
                 find_range(candidate->freeIndices, indexCount) < candidate->freeIndices.size())
             {
@@ -422,25 +613,36 @@ Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
                 break;
             }
         }
-        bool isNewPage = false;
-        if (!page)
+        const bool isNewPage = !page;
+        auto replacementPage = state.pages.size();
+        if (isNewPage)
         {
-            if (state.pages.size() == state.config.maxPages)
+            // 完全に回収済みの Page を差し替え、Scene の切替で異なる Layout の空 Page が増え続けるのを防ぐ
+            const auto empty = std::find_if(state.pages.begin(), state.pages.end(), [](const auto &a_page)
+                { return a_page.use_count() == 1 && !a_page->upload && a_page->reads.empty(); });
+            if (empty != state.pages.end())
             {
-                // 全 Mesh が回収済みの Page だけを置き換え、異なる Layout でも容量を再利用する
-                const auto empty =
-                    std::find_if(state.pages.begin(), state.pages.end(), [](const auto &a_page)
-                                 { return a_page.use_count() == 1 && !a_page->upload && a_page->reads.empty(); });
-                if (empty == state.pages.end())
+                replacementPage = static_cast<std::size_t>(empty - state.pages.begin());
+            }
+            else
+            {
+                const auto size = state.pages.size();
+                const auto limit = state.pages.max_size();
+                if ((state.config.maxPages != 0 && size >= state.config.maxPages) || size == limit)
+                {
                     return Result<MeshHandle>::failure(
                         {ErrorCategory::InvalidState, "DX12MeshPool.upload.page_capacity"});
-                state.pages.erase(empty);
+                }
+                // GPU 提出より前に所有先を確保し、提出後の Page 登録を非割り当てにする
+                if (size == state.pages.capacity())
+                {
+                    state.pages.reserve(size + (std::min)((std::max)(size, std::size_t{1}), limit - size));
+                }
             }
-            auto created = state.create_page(a_mesh);
+            auto created = state.create_page(a_upload);
             if (!created.has_value())
                 return Result<MeshHandle>::failure(*created.try_error());
             page = created.take_value();
-            isNewPage = true;
         }
         const auto vertexRange = find_range(page->freeVertices, vertexCount);
         const auto indexRange = find_range(page->freeIndices, indexCount);
@@ -450,7 +652,8 @@ Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
         slot->indices = {page->freeIndices[indexRange].first, indexCount};
         slot->draw.pageId = page->id;
         slot->draw.indexFormat = page->format;
-        slot->draw.indexCount = indexCount;
+        // 従来の借用 API は LOD0 を返す。転送・回収に使う領域は追加 Index まで所有する
+        slot->draw.indexCount = a_upload.baseIndexCount;
         slot->draw.firstIndex = slot->indices.first;
         slot->draw.baseVertex = static_cast<std::int32_t>(slot->vertices.first);
         constexpr std::array<std::uint32_t, 3> strides = {12, 12, 8};
@@ -460,34 +663,17 @@ Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
                                               static_cast<std::uint32_t>(page->buffers[index]->buffer_size()),
                                               strides[index]};
         const std::uint32_t indexStride = page->format == MeshIndexFormat::Uint16 ? 2 : 4;
-        slot->draw.indices = {page->buffers[3].get(), static_cast<std::uint32_t>(page->buffers[3]->buffer_size()),
-                              indexStride};
+        slot->draw.indices = {page->buffers[3].get(), page->indexCapacity * indexStride, indexStride};
 
-        // CPU 元 Data を GPU の転送形式へ詰め、全一時資源と Token を提出前に所有する
-        const auto positions = pack_vertices(a_mesh.positions());
-        const auto normals = pack_vertices(a_mesh.normals());
-        const auto uv = pack_vertices(a_mesh.uv0());
-        const std::array<std::span<const std::byte>, 4> source = {
-            std::as_bytes(std::span{positions}), std::as_bytes(std::span{normals}), std::as_bytes(std::span{uv}),
-            page->format == MeshIndexFormat::Uint16 ? std::as_bytes(a_mesh.indices16())
-                                                    : std::as_bytes(a_mesh.indices32())};
+        // Copy 提出前に転送元と完了点を所有し、提出成功後は Page に引き継ぐ
         auto job = std::make_unique<State::Upload>();
+        job->reservation = std::move(a_upload.reservation);
+        job->staging = std::move(a_upload.staging);
+        job->auxiliaryReservation = std::move(a_upload.auxiliaryReservation);
+        job->auxiliaryStaging = std::move(a_upload.auxiliaryStaging);
+        job->auxiliaryDestination = std::move(a_upload.auxiliaryDestination);
         job->completion = std::make_shared<SharedCommandCompletion>();
         slot->upload = job->completion;
-        for (std::size_t index = 0; index < source.size(); ++index)
-        {
-            if (source[index].empty())
-                continue;
-            auto staging = DX12GpuResource::create_buffer(
-                *state.device.Get(), {source[index].size(), GpuMemoryUsage::Upload},
-                L"CueEngine Mesh Upload " + std::to_wstring(page->id) + L" Stream " + std::to_wstring(index));
-            if (!staging.has_value())
-                return Result<MeshHandle>::failure(*staging.try_error());
-            job->staging[index] = staging.take_value();
-            auto written = job->staging[index]->write(0, source[index]);
-            if (!written.has_value())
-                return Result<MeshHandle>::failure(*written.try_error());
-        }
         // SwapChain の Graphics Lease を奪わず、独立した Copy Queue に提出する
         auto queueResult = state.queues->acquire(QueueType::Copy);
         if (!queueResult.has_value())
@@ -511,9 +697,10 @@ Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
         const std::array<std::uint64_t, 4> offsets = {
             std::uint64_t(slot->vertices.first) * 12, std::uint64_t(slot->vertices.first) * 12,
             std::uint64_t(slot->vertices.first) * 8, std::uint64_t(slot->indices.first) * indexStride};
-        for (std::size_t index = 0; index < source.size(); ++index)
+        for (std::size_t index = 0; index < job->staging.size(); ++index)
         {
-            if (source[index].empty())
+            const auto &staging = job->staging[index];
+            if (!staging)
                 continue;
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -523,9 +710,15 @@ Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             native->command_list()->ResourceBarrier(1, &barrier);
             native->command_list()->CopyBufferRegion(page->buffers[index]->resource(), offsets[index],
-                                                     job->staging[index]->resource(), 0, source[index].size());
+                                                     staging->resource(), 0, staging->buffer_size());
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
             native->command_list()->ResourceBarrier(1, &barrier);
+        }
+        if (job->auxiliaryStaging)
+        {
+            // Buffer の暗黙昇格と Copy Queue の Decay を利用し、完了後に Graphics から読み取る
+            native->command_list()->CopyBufferRegion(job->auxiliaryDestination->resource(), 0,
+                job->auxiliaryStaging->resource(), 0, job->auxiliaryStaging->buffer_size());
         }
         auto closed = command->close();
         if (!closed.has_value())
@@ -537,16 +730,23 @@ Result<MeshHandle> DX12MeshPool::upload(const MeshData &a_mesh)
         // ここから先は Allocation しない。転送資源を保持してから Handle を公開する
         job->completion->set(submitted.take_value());
         page->upload = std::move(job);
+        page->isPublished = !a_preservePublishedPages;
         consume_range(page->freeVertices, vertexRange, vertexCount);
         consume_range(page->freeIndices, indexRange, indexCount);
         if (isNewPage)
         {
-            state.pages.push_back(page);
+            if (replacementPage == state.pages.size())
+            {
+                state.pages.push_back(std::move(page));
+            }
+            else
+            {
+                state.pages[replacementPage] = std::move(page);
+            }
             ++state.nextPageId;
         }
-        recordIterator->slot = std::move(slot);
-        return Result<MeshHandle>::success({static_cast<std::uint32_t>(recordIterator - state.records.begin()),
-                                            recordIterator->generation, state.poolId});
+        record.slot = std::move(slot);
+        return Result<MeshHandle>::success({static_cast<std::uint32_t>(recordIndex), record.generation, state.poolId});
     }
     catch (const std::bad_alloc &)
     {
@@ -573,6 +773,8 @@ Result<MeshStatus> DX12MeshPool::status(MeshHandle a_handle)
             return Result<MeshStatus>::failure(*pageReady.try_error());
         if (!*pageReady.try_value())
             return Result<MeshStatus>::success(MeshStatus::Uploading);
+        // 最後の Mesh も、次の転送や退役を待たずに完了済みの Upload Buffer を返す
+        slot->page->upload.reset();
     }
     return Result<MeshStatus>::success(MeshStatus::Ready);
 }
@@ -629,14 +831,35 @@ Result<void> DX12MeshPool::retire(MeshHandle a_handle)
     if (!slot)
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12MeshPool.retire.handle"});
     slot->isRetired = true;
+    ++m_state->retiredSlots;
     return Result<void>::success();
 }
 
 Result<std::size_t> DX12MeshPool::collect()
 {
+    return collect_pending(false);
+}
+
+Result<std::size_t> DX12MeshPool::collect_retired()
+{
+    return collect_pending(true);
+}
+
+std::uint64_t DX12MeshPool::reclaimed_range_count() const
+{
+    const std::lock_guard lock(m_state->mutex);
+    return m_state->reclaimedRanges;
+}
+
+Result<std::size_t> DX12MeshPool::collect_pending(bool a_retiredOnly)
+{
     const std::lock_guard lock(m_state->mutex);
     if (m_state->isStopped)
         return Result<std::size_t>::failure({ErrorCategory::InvalidState, "DX12MeshPool.collect.stopped"});
+    if (a_retiredOnly && m_state->retiredSlots == 0)
+    {
+        return Result<std::size_t>::success(0);
+    }
     try
     {
         return m_state->collect_slots();
@@ -659,6 +882,7 @@ Result<void> DX12MeshPool::shutdown()
         return waited;
     m_state->records.clear();
     m_state->pages.clear();
+    m_state->retiredSlots = 0;
     return Result<void>::success();
 }
 } // namespace cue::dx12

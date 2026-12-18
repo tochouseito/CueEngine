@@ -37,9 +37,7 @@ Project/Build/<Platform>/<Architecture>/<Configuration>/App/
   <applicationName>.exe
   GameStartup.cueapp
   GamePackage.cuepackage
-  Content/<startupScene>
-  EngineResources/Shader/...
-  dxcompiler.dll / dxil.dll
+  Content/Assets.cuepak (起動 Scene・描画資産・DXIL)
   WinPixEventRuntime.dll (Debug / Development のみ)
   Runtime の License File
 ```
@@ -48,20 +46,30 @@ Link の直接出力は Project の Intermediate 配下とし、App へ配布物
 配布先は旧 `Player` から `App` へ統一する。既存の `Player` Directory は移動・削除せず、次回 Build で `App` を生成する。
 Build Target は `Cue.GameAppPackage`、Script の単独製品指定は `-AppOnly` を使う。
 パッケージの公開は `Cue.GameApp` のリンク後処理に集約する。起動 Scene、Shader、ランタイムの変更は生成した小さな C++ ファイルに伝え、App の再リンクを通して反映する。出力内容が同じ場合は完成マーカーを書き直さない。
-生成 Solution の F5 は配布フォルダの exe を起動する。Visual Studio の Open Folder がリンク出力を直接起動する場合に備え、そのフォルダにも起動設定と Scene を配置する。
+生成 Solution の F5 は配布フォルダの exe を起動する。Visual Studio の Open Folder がリンク出力を直接起動する場合に備え、そのフォルダにも起動設定とパックを配置する。
 SDK の構成 Option は `CUE_GAME_BUILD_APP`、Editor が管理する製品 Preset は `cue-app` とする。
 ゲーム DLL / Library、Editor / PlayHost、Source は App に含めない。
 Release は PIX を Link せず、PIX DLL とその License も配布しない。
 Debug / Development は PIX Marker と解析用 Runtime を維持する。
 PDB / Import Library / 静的 Library は開発用の出力に保持し、App には配置しない。
-HLSL と DXC は現行の実行時 Shader Compile に必要なため、Release でも保持する。
+製品ビルドは SDK の固定 DXC で HLSL を Cook し、DXIL をパックへ収録する。実行時はその DXIL を使って PSO を生成する。
 所有印と所有 File 一覧は再 Package の安全な更新に使うため、Release でも保持する。
 OS / DirectX / C++ Runtime など外部 Runtime の導入条件までは静的ゲームリンクで解消しない。
 
 `GameStartup.cueapp` は実行開始 Scene・Window・FPS と Build 識別情報を持つ機械生成設定。
 実行 File の Directory を基準に読む。CWD / Repository の配置を前提にしない。
-Platform Host は Build 時の識別値との一致と必須 Shader / Compiler の存在を検証する。
+Platform Host は Build 時の識別値との一致を確認し、パック内の起動 Scene と Shader を解決する。
 GameStartup Parser は Platform を勝手に選択しない。
+
+Cook 済み Shader を使う製品 App では、初回 FrameGraph の Build を起動用 Worker で実行する。
+登録された Pass が必要な Root Signature と PSO を要求し、完成した Graph を最初の Frame へ引き継ぐ。
+Main Thread は Window Title の進捗更新と Message 処理を続ける。終了要求は Pass の境界で反映し、Worker を join してから Device を破棄する。
+起動後に初めて必要になる PSO は、同じ PipelineManager で要求時に生成する。
+
+PipelineManager は機能上の設定と Shader Bytecode の識別値を使い、同じ Device 内で Root Signature を最大256件、PSO を最大512件共有する。
+Handle は要求ごとに発行する。Cache から外れても、既存の Handle や記録・提出済み Command が保持する実体は生存する。
+製品 App の永続 Cache はユーザー領域の `cache/pso` に保存する。PSO の設定、GPU、Driver、D3D12 Runtime の識別を照合し、破損・不一致・保存不能は通常生成に戻す。
+Blob は1件16 MiB、保存先全体で64 MiB・256件を上限とし、Cache に必要な環境を特定できない場合は通常生成する。
 
 Package は専用 App Directory の所有印と所有 File 一覧を使う。
 既存の他用途 Directory や Link を拒否し、以前自分が配置した不要 File だけを回収する。

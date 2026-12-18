@@ -4,13 +4,17 @@
 #include <chrono>
 #include <limits>
 #include <new>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <Assets/BuiltinMesh.h>
+#include <Assets/ModelAsset.h>
 #include <Foundation/ScopedFlag.h>
 #include <Foundation/Uuid.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
+#include <Scene/Prefab.h>
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 
@@ -47,6 +51,56 @@ std::string comparison_path(std::string a_text)
     while (a_text.size() > 1 && a_text.back() == '/')
         a_text.pop_back();
     return a_text;
+}
+
+/// @brief 同じ階層を別の場所から取り込んでも、元の連番から新しい表示名を採番する
+std::string unique_object_name(std::span<const SceneObjectDescriptor> a_objects, std::string_view a_name,
+                               const SceneObjectDescriptor *a_except = nullptr)
+{
+    const auto collides = [&](std::string_view a_candidate)
+    {
+        return std::ranges::any_of(a_objects, [&](const SceneObjectDescriptor &a_object)
+        {
+            return &a_object != a_except && a_object.name == a_candidate;
+        });
+    };
+    std::string name(a_name);
+    if (collides(name))
+    {
+        const auto suffixStart = a_name.rfind('(');
+        if (suffixStart != std::string_view::npos && suffixStart > 0 && a_name.ends_with(')') &&
+            suffixStart + 2 < a_name.size() &&
+            a_name.substr(suffixStart + 1, a_name.size() - suffixStart - 2).find_first_not_of("0123456789") ==
+                std::string_view::npos)
+        {
+            a_name = a_name.substr(0, suffixStart);
+        }
+        for (std::size_t suffix = 1; collides(name); ++suffix)
+        {
+            name = std::string(a_name) + '(' + std::to_string(suffix) + ')';
+        }
+    }
+    return name;
+}
+
+/// @brief Prefab で解決できる Object 参照だけを保存する
+Result<void> validate_prefab_references(const SceneDescriptor &a_descriptor)
+{
+    for (const auto &object : a_descriptor.objects)
+    {
+        for (const auto &script : object.scripts)
+        {
+            for (const auto &property : script.properties)
+            {
+                if (property.kind == ScriptPropertyKind::Object && !property.text.empty() &&
+                    find_object(a_descriptor, property.text) == a_descriptor.objects.size())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.prefab.external_reference"});
+                }
+            }
+        }
+    }
+    return Result<void>::success();
 }
 } // namespace
 
@@ -129,29 +183,151 @@ bool EditorApplication::has_preview() const noexcept
 {
     return std::this_thread::get_id() == m_owner && !m_isStopped && !m_isMutating && m_world != nullptr;
 }
-Result<SceneRenderSnapshot> EditorApplication::preview_snapshot()
+Result<SceneRenderSnapshot> EditorApplication::preview_snapshot(
+    bool a_includeObjectIds, EditorPreviewCamera a_camera,
+    const effectEmitterResolver &a_resolveEffect)
 {
     auto synchronized = synchronize_preview();
     if (!synchronized.has_value())
         return Result<SceneRenderSnapshot>::failure(*synchronized.try_error());
     const ScopedFlag mutation(m_isMutating);
-    return extract_render_scene(*m_world);
+    // Scene 編集で World が再生成されても、永続 ID から現在の Entity を解決する
+    const auto &scene = m_document->scene().descriptor();
+    std::optional<EntityHandle> selected;
+    if (a_camera == EditorPreviewCamera::GameView && !m_gameViewCameraId.empty())
+    {
+        const auto index = find_object(scene, m_gameViewCameraId);
+        if (index < scene.objects.size() && scene.objects[index].camera)
+        {
+            auto entity = m_world->find_by_id(*m_instance, m_gameViewCameraId);
+            if (!entity.has_value())
+            {
+                return Result<SceneRenderSnapshot>::failure(*entity.try_error());
+            }
+            selected = entity.take_value();
+        }
+    }
+    const auto source = a_camera == EditorPreviewCamera::FirstActive ? SceneCameraSource::Preview
+                                                                    : SceneCameraSource::Selected;
+    auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, source, std::nullopt, selected,
+                                         a_resolveEffect);
+    if (!snapshot.has_value())
+    {
+        return snapshot;
+    }
+    // Scene View は独自 Camera を使うため、Game View の Camera が未割当でも環境光を所有値で渡す
+    if (const auto &ambient = scene.ambientLight)
+    {
+        snapshot.try_value()->ambientLight = RenderAmbientLight{ambient->color, ambient->intensity};
+    }
+    if (a_camera == EditorPreviewCamera::GameView && !snapshot.try_value()->camera)
+    {
+        m_gameViewCameraId.clear();
+    }
+    return snapshot;
 }
-Result<math::floatTransform> EditorApplication::read_preview_transform(std::string_view a_objectId) const
+
+Result<void> EditorApplication::select_game_view_camera(std::string_view a_objectId)
 {
     auto access = check_access();
     if (!access.has_value())
-        return Result<math::floatTransform>::failure(*access.try_error());
-    if (!m_world || !m_instance)
-        return Result<math::floatTransform>::failure(operation_error("Editor.preview.missing"));
+    {
+        return access;
+    }
+    if (a_objectId.empty())
+    {
+        m_gameViewCameraId.clear();
+        return Result<void>::success();
+    }
+    const auto &scene = m_document->scene().descriptor();
+    const auto index = find_object(scene, a_objectId);
+    if (!m_world || !m_instance || index == scene.objects.size() || !scene.objects[index].camera)
+    {
+        return Result<void>::failure(operation_error("Editor.game_view.camera_unavailable"));
+    }
     auto entity = m_world->find_by_id(*m_instance, a_objectId);
     if (!entity.has_value())
-        return Result<math::floatTransform>::failure(*entity.try_error());
-    auto transform = m_world->get_component<TransformComponent>(*entity.try_value());
-    if (!transform.has_value())
-        return Result<math::floatTransform>::failure(*transform.try_error());
-    return Result<math::floatTransform>::success((*transform.try_value())->local());
+    {
+        return Result<void>::failure(*entity.try_error());
+    }
+    auto active = m_world->is_active(*entity.try_value());
+    if (!active.has_value())
+    {
+        return Result<void>::failure(*active.try_error());
+    }
+    if (!*active.try_value())
+    {
+        return Result<void>::failure(operation_error("Editor.game_view.camera_unavailable"));
+    }
+    try
+    {
+        m_gameViewCameraId.assign(a_objectId);
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.game_view.camera_selection_allocation"});
+    }
 }
+
+std::string_view EditorApplication::game_view_camera_id() const noexcept
+{
+    return m_gameViewCameraId;
+}
+Result<const TransformComponent *> EditorApplication::find_preview_transform(std::string_view a_objectId) const
+{
+    using transformResult = Result<const TransformComponent *>;
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return transformResult::failure(*access.try_error());
+    }
+    if (!m_world || !m_instance)
+    {
+        return transformResult::failure(operation_error("Editor.preview.missing"));
+    }
+    auto entity = m_world->find_by_id(*m_instance, a_objectId);
+    if (!entity.has_value())
+    {
+        return transformResult::failure(*entity.try_error());
+    }
+    return m_world->get_component<const TransformComponent>(*entity.try_value());
+}
+
+Result<math::floatTransform> EditorApplication::read_preview_transform(std::string_view a_objectId) const
+{
+    auto transform = find_preview_transform(a_objectId);
+    return transform.has_value() ? Result<math::floatTransform>::success((*transform.try_value())->local())
+                                 : Result<math::floatTransform>::failure(*transform.try_error());
+}
+
+Result<math::floatTransform> EditorApplication::read_preview_world_pose(std::string_view a_objectId) const
+{
+    auto transform = find_preview_transform(a_objectId);
+    return transform.has_value() ? Result<math::floatTransform>::success((*transform.try_value())->world_pose())
+                                 : Result<math::floatTransform>::failure(*transform.try_error());
+}
+
+Result<math::float4x4> EditorApplication::preview_world_matrix(std::size_t a_index) const
+{
+    using matrixResult = Result<math::float4x4>;
+    const auto &scene = m_document->scene();
+    const auto &objects = scene.descriptor().objects;
+    const auto parents = scene.parents();
+    // Transform のない Object は同期処理と同様に祖先の座標系を継承する
+    while (a_index < objects.size())
+    {
+        if (objects[a_index].transform)
+        {
+            auto transform = find_preview_transform(objects[a_index].objectId);
+            return transform.has_value() ? matrixResult::success((*transform.try_value())->world_matrix())
+                                         : matrixResult::failure(*transform.try_error());
+        }
+        a_index = parents.empty() ? objects.size() : parents[a_index].value_or(objects.size());
+    }
+    return matrixResult::success(math::float4x4{});
+}
+
 std::optional<SceneInstanceHandle> EditorApplication::preview_instance() const noexcept
 {
     return std::this_thread::get_id() == m_owner && !m_isStopped ? m_instance : std::nullopt;
@@ -170,18 +346,6 @@ Result<void> EditorApplication::check_access() const
 
 Result<EditorApplication::PreparedPreview> EditorApplication::prepare_preview(const Scene &a_scene)
 {
-    // 描画対象を持つ Document は Preview 可能な Camera を要求し、旧 Document の公開状態を守る
-    std::size_t cameras = 0;
-    bool hasMesh = false;
-    for (const auto &object : a_scene.descriptor().objects)
-    {
-        if (!object.isActive)
-            continue;
-        cameras += object.camera.has_value() ? 1 : 0;
-        hasMesh = hasMesh || object.mesh.has_value();
-    }
-    if ((hasMesh && cameras != 1) || cameras > 1)
-        return Result<PreparedPreview>::failure({ErrorCategory::InvalidArgument, "Editor.preview.camera_count"});
     auto world = m_config.createWorld ? m_config.createWorld() : World::create();
     if (!world.has_value())
         return Result<PreparedPreview>::failure(*world.try_error());
@@ -285,6 +449,7 @@ Result<void> EditorApplication::new_scene(std::string_view a_name)
             return Result<void>::failure(*preview.try_error());
         replace_preview(preview.take_value());
         m_document = std::move(document);
+        m_gameViewCameraId.clear();
         return Result<void>::success();
     }
     catch (const std::bad_alloc &)
@@ -297,9 +462,9 @@ Result<void> EditorApplication::new_scene(std::string_view a_name)
     }
 }
 
-Result<Path> EditorApplication::validate_file(IFileSystem &a_files, const Path &a_file, bool a_isSaving)
+Result<Path> EditorApplication::validate_file(IFileSystem &a_files, const Path &a_file, bool a_isSaving, bool a_isPrefab)
 {
-    if (a_file.is_empty() || a_file.extension() != ".cuescene")
+    if (a_file.is_empty() || a_file.extension() != (a_isPrefab ? ".cueprefab" : ".cuescene"))
         return Result<Path>::failure({ErrorCategory::InvalidArgument, "Editor.scene_file.extension"});
     auto absolute = a_files.absolute_path(a_file);
     if (!absolute.has_value())
@@ -350,10 +515,22 @@ Result<void> EditorApplication::open_scene(IFileSystem &a_files, const Path &a_f
     const ScopedFlag mutation(m_isMutating);
     try
     {
-        auto path = validate_file(a_files, a_file, false);
+        const bool isPrefab = a_file.extension() == ".cueprefab";
+        auto path = validate_file(a_files, a_file, false, isPrefab);
         if (!path.has_value())
             return Result<void>::failure(*path.try_error());
-        auto scene = Scene::load(a_files, *path.try_value());
+        // Prefab も Scene と同じ Object 定義を持つため、Inspector と Preview を共有する
+        const auto load = [&]() -> Result<Scene>
+        {
+            if (isPrefab)
+            {
+                const auto prefab = Prefab::load(a_files, *path.try_value());
+                return prefab.has_value() ? Result<Scene>::success(prefab.try_value()->objects())
+                                          : Result<Scene>::failure(*prefab.try_error());
+            }
+            return Scene::load(a_files, *path.try_value());
+        };
+        auto scene = load();
         if (!scene.has_value())
             return Result<void>::failure(*scene.try_error());
         auto text = scene.try_value()->serialize();
@@ -367,6 +544,7 @@ Result<void> EditorApplication::open_scene(IFileSystem &a_files, const Path &a_f
             return Result<void>::failure(*preview.try_error());
         replace_preview(preview.take_value());
         m_document = std::move(document);
+        m_gameViewCameraId.clear();
         return Result<void>::success();
     }
     catch (const std::bad_alloc &)
@@ -376,6 +554,46 @@ Result<void> EditorApplication::open_scene(IFileSystem &a_files, const Path &a_f
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.open_scene.callback"});
+    }
+}
+
+Result<void> EditorApplication::restore_scene(Scene a_scene, std::optional<Path> a_original)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit || (a_original && (!a_original->is_absolute() || a_original->extension() != ".cuescene")) ||
+        (a_original && m_config.contentRoot &&
+         !comparison_path(a_original->utf8()).starts_with(comparison_path(m_config.contentRoot->utf8()) + '/')))
+    {
+        return Result<void>::failure(operation_error("Editor.restore_scene.invalid_document"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto text = a_scene.serialize();
+        if (!text.has_value())
+        {
+            return Result<void>::failure(*text.try_error());
+        }
+        auto document = std::make_unique<SceneDocument>(SceneDocument::ConstructionKey{}, std::move(a_scene),
+                                                        text.take_value(), std::move(a_original), false);
+        document->m_revision = m_document->m_revision + 1;
+        auto preview = prepare_preview(document->scene());
+        if (!preview.has_value())
+        {
+            return Result<void>::failure(*preview.try_error());
+        }
+        replace_preview(preview.take_value());
+        m_document = std::move(document);
+        m_gameViewCameraId.clear();
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.restore_scene"});
     }
 }
 
@@ -389,13 +607,41 @@ Result<FileSaveOutcome> EditorApplication::save_scene(IFileSystem &a_files, cons
     const ScopedFlag mutation(m_isMutating);
     try
     {
-        auto path = validate_file(a_files, a_file, true);
+        const bool isPrefab = m_document->is_prefab();
+        auto path = validate_file(a_files, a_file, true, isPrefab);
         if (!path.has_value())
             return Result<FileSaveOutcome>::failure(*path.try_error());
+        if (isPrefab && path.try_value()->utf8() != m_document->file()->utf8())
+        {
+            return Result<FileSaveOutcome>::failure(operation_error("Editor.prefab.save_as"));
+        }
         // 公開後に Allocation 失敗を起こさないよう保存基準を先に所有する
         std::string savedText = m_document->m_text;
         std::optional<Path> savedPath = path.take_value();
-        auto saved = a_files.replace_file(*savedPath, std::as_bytes(std::span{savedText}));
+        auto save = [&]() -> Result<FileSaveOutcome>
+        {
+            if (!isPrefab)
+            {
+                return a_files.replace_file(*savedPath, std::as_bytes(std::span{savedText}));
+            }
+            const auto validation = validate_prefab_references(m_document->m_scene.descriptor());
+            if (!validation.has_value())
+            {
+                return Result<FileSaveOutcome>::failure(*validation.try_error());
+            }
+            const auto prefab = Prefab::create(m_document->m_scene.descriptor());
+            if (!prefab.has_value())
+            {
+                return Result<FileSaveOutcome>::failure(*prefab.try_error());
+            }
+            const auto text = prefab.try_value()->serialize();
+            if (!text.has_value())
+            {
+                return Result<FileSaveOutcome>::failure(*text.try_error());
+            }
+            return a_files.replace_file(*savedPath, std::as_bytes(std::span{*text.try_value()}));
+        };
+        auto saved = save();
         if (!saved.has_value())
             return saved;
         m_document->m_file.swap(savedPath);
@@ -417,6 +663,212 @@ Result<FileSaveOutcome> EditorApplication::save_scene(IFileSystem &a_files, cons
 Result<std::string> EditorApplication::add_cube()
 {
     return add_mesh_object("Cube", k_cubeMeshId);
+}
+
+Result<FileSaveOutcome> EditorApplication::create_prefab(IFileSystem &a_files, const Path &a_file,
+                                                         std::string_view a_objectId)
+{
+    using SaveResult = Result<FileSaveOutcome>;
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return SaveResult::failure(*access.try_error());
+    }
+    if (m_document->m_edit)
+    {
+        return SaveResult::failure(operation_error("Editor.prefab.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto path = validate_file(a_files, a_file, true, true);
+        if (!path.has_value())
+        {
+            return SaveResult::failure(*path.try_error());
+        }
+        const auto &current = m_document->scene().descriptor();
+        const auto count = current.objects.size();
+        const auto root = find_object(current, a_objectId);
+        if (root == count)
+        {
+            return SaveResult::failure({ErrorCategory::InvalidArgument, "Editor.prefab.object"});
+        }
+        auto id = generate_id();
+        if (!id.has_value())
+        {
+            return SaveResult::failure(*id.try_error());
+        }
+        SceneDescriptor descriptor{.sceneId = *id.try_value(), .name = current.objects[root].name};
+        const auto parents = m_document->scene().parents();
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            auto ancestor = index;
+            while (ancestor != count && ancestor != root)
+            {
+                ancestor = parents.empty() ? count : parents[ancestor].value_or(count);
+            }
+            if (ancestor == root)
+            {
+                auto object = current.objects[index];
+                if (index == root)
+                {
+                    object.parentObjectId.reset();
+                }
+                descriptor.objects.push_back(std::move(object));
+            }
+        }
+        // Prefab の Object 参照は配置先 Instance で解決する。範囲外の参照は黙って捨てない
+        const auto validation = validate_prefab_references(descriptor);
+        if (!validation.has_value())
+        {
+            return SaveResult::failure(*validation.try_error());
+        }
+        const auto prefab = Prefab::create(std::move(descriptor));
+        if (!prefab.has_value())
+        {
+            return SaveResult::failure(*prefab.try_error());
+        }
+        const auto text = prefab.try_value()->serialize();
+        if (!text.has_value())
+        {
+            return SaveResult::failure(*text.try_error());
+        }
+        auto temporary = path.try_value()->parent().join("." + *id.try_value() + ".prefab-tmp");
+        if (!temporary.has_value())
+        {
+            return SaveResult::failure(*temporary.try_error());
+        }
+        auto saved = a_files.replace_file(*temporary.try_value(), std::as_bytes(std::span{*text.try_value()}));
+        if (!saved.has_value())
+        {
+            return saved;
+        }
+        // 新規 Asset の ID で既存 Prefab を置き換えない。rename で上書きせずに公開する
+        const auto published = a_files.rename(*temporary.try_value(), *path.try_value());
+        if (!published.has_value())
+        {
+            const auto removed = a_files.remove(*temporary.try_value());
+            if (!removed.has_value())
+            {
+                auto error = *published.try_error();
+                error.operation += " / " + removed.try_error()->operation;
+                return SaveResult::failure(std::move(error));
+            }
+            return SaveResult::failure(*published.try_error());
+        }
+        return SaveResult::success({false});
+    }
+    catch (const std::bad_alloc &)
+    {
+        return SaveResult::failure({ErrorCategory::PlatformFailure, "Editor.prefab.create.allocation"});
+    }
+    catch (...)
+    {
+        return SaveResult::failure({ErrorCategory::PlatformFailure, "Editor.prefab.create.callback"});
+    }
+}
+
+Result<void> EditorApplication::place_prefab(IFileSystem &a_files, const Path &a_file)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.prefab.editing"));
+    }
+    if (m_document->is_prefab())
+    {
+        return Result<void>::failure(operation_error("Editor.prefab.place_requires_scene"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto path = validate_file(a_files, a_file, false, true);
+        if (!path.has_value())
+        {
+            return Result<void>::failure(*path.try_error());
+        }
+        const auto prefab = Prefab::load(a_files, *path.try_value());
+        if (!prefab.has_value())
+        {
+            return Result<void>::failure(*prefab.try_error());
+        }
+        const auto &prefabDescriptor = prefab.try_value()->objects().descriptor();
+        const auto &objects = prefabDescriptor.objects;
+        auto descriptor = m_document->scene().descriptor();
+        std::unordered_map<std::string_view, std::string> ids;
+        ids.reserve(objects.size());
+        for (const auto &object : objects)
+        {
+            auto id = generate_id();
+            if (!id.has_value())
+            {
+                return Result<void>::failure(*id.try_error());
+            }
+            ids.emplace(object.objectId, id.take_value());
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AddObjects;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.structuralObjects.reserve(objects.size());
+        for (const auto &source : objects)
+        {
+            auto object = source;
+            object.objectId = ids.at(source.objectId);
+            if (object.parentObjectId)
+            {
+                object.parentObjectId = ids.at(*source.parentObjectId);
+            }
+            else
+            {
+                // 配置単位のルートに参照を残し、編集する姿勢は Scene の Object に保持する
+                object.prefabSourceId = prefabDescriptor.sceneId;
+                if (command.selectedAfter.empty())
+                {
+                    command.selectedAfter = object.objectId;
+                }
+                // 同じ Prefab を配置しても、ルートの名前を Hierarchy で区別できる
+                object.name = unique_object_name(descriptor.objects, object.name);
+            }
+            for (auto &script : object.scripts)
+            {
+                auto id = generate_id();
+                if (!id.has_value())
+                {
+                    return Result<void>::failure(*id.try_error());
+                }
+                script.instanceId = id.take_value();
+                for (auto &property : script.properties)
+                {
+                    if (property.kind != ScriptPropertyKind::Object || property.text.empty())
+                    {
+                        continue;
+                    }
+                    const auto target = ids.find(property.text);
+                    if (target == ids.end())
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.prefab.external_reference"});
+                    }
+                    property.text = target->second;
+                }
+            }
+            command.structuralObjects.emplace_back(descriptor.objects.size(), object);
+            descriptor.objects.push_back(std::move(object));
+        }
+        return apply_added_objects(std::move(descriptor), std::move(command));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.prefab.place.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.prefab.place.callback"});
+    }
 }
 
 Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, std::string_view a_meshId,
@@ -475,6 +927,321 @@ Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, 
     }
 }
 
+Result<bool> EditorApplication::place_mesh_group(std::string_view a_name, std::span<const EditorMeshGroupPart> a_parts)
+{
+    try
+    {
+        std::vector<EditorMeshGroupNode> nodes;
+        nodes.reserve(a_parts.size());
+        for (const auto &part : a_parts)
+        {
+            nodes.push_back({part.name, {}, {}, {SceneMeshDescriptor{std::string(part.meshId)}}});
+        }
+        return place_mesh_nodes(a_name, nodes);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<bool>::failure({ErrorCategory::PlatformFailure, "Editor.mesh_group.allocation"});
+    }
+}
+
+Result<bool> EditorApplication::place_mesh_nodes(std::string_view a_name, std::span<const EditorMeshGroupNode> a_nodes)
+{
+    using R = Result<bool>;
+    const auto access = check_access();
+    if (!access.has_value())
+    {
+        return R::failure(*access.try_error());
+    }
+    if (m_document->m_edit || m_document->is_prefab())
+    {
+        return R::failure(operation_error("Editor.mesh_group.unavailable"));
+    }
+
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        const auto &current = m_document->scene().descriptor();
+        if (a_nodes.empty())
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "Editor.mesh_group.empty"});
+        }
+
+        // 再取り込み時も既存のグループや手動配置を残し、同じ Mesh を自動で重ねない
+        std::unordered_set<std::string_view> placedMeshes;
+        placedMeshes.reserve(current.objects.size());
+        for (const auto &object : current.objects)
+        {
+            if (object.mesh)
+            {
+                placedMeshes.emplace(object.mesh->assetId);
+            }
+        }
+        for (std::size_t index = 0; index < a_nodes.size(); ++index)
+        {
+            const auto &node = a_nodes[index];
+            if (node.parentIndex && *node.parentIndex >= index)
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "Editor.mesh_group.parent"});
+            }
+            if (std::ranges::any_of(node.meshes, [&](const SceneMeshDescriptor &a_mesh)
+                                    { return placedMeshes.contains(a_mesh.assetId); }))
+            {
+                return R::success(false);
+            }
+        }
+
+        auto rootId = generate_id();
+        if (!rootId.has_value())
+        {
+            return R::failure(*rootId.try_error());
+        }
+        SceneObjectDescriptor root;
+        root.objectId = rootId.take_value();
+        root.name = unique_object_name(current.objects, a_name);
+        root.transform.emplace();
+
+        // 生成した全 Node を一回の編集にまとめ、World の構築が通ってから公開する
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AddObjects;
+        command.formatBefore = current.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.selectedAfter = root.objectId;
+        command.structuralObjects.reserve(a_nodes.size() + 1);
+        auto descriptor = current;
+        descriptor.objects.reserve(current.objects.size() + a_nodes.size() + 1);
+        command.structuralObjects.emplace_back(descriptor.objects.size(), root);
+        descriptor.objects.push_back(std::move(root));
+        std::vector<std::string> nodeIds;
+        nodeIds.reserve(a_nodes.size());
+        for (const auto &node : a_nodes)
+        {
+            auto id = generate_id();
+            if (!id.has_value())
+            {
+                return R::failure(*id.try_error());
+            }
+            SceneObjectDescriptor object;
+            object.objectId = id.take_value();
+            nodeIds.push_back(object.objectId);
+            object.name = node.name;
+            object.parentObjectId = node.parentIndex ? nodeIds[*node.parentIndex] : command.selectedAfter;
+            object.transform = node.localTransform;
+            if (!node.meshes.empty())
+            {
+                object.mesh = node.meshes.front();
+            }
+            command.structuralObjects.emplace_back(descriptor.objects.size(), object);
+            descriptor.objects.push_back(std::move(object));
+
+            // Page をまたぐ部分は単位 Transform の子として、編集 Node と同じ姿勢を共有する
+            for (std::size_t meshIndex = 1; meshIndex < node.meshes.size(); ++meshIndex)
+            {
+                auto meshId = generate_id();
+                if (!meshId.has_value())
+                {
+                    return R::failure(*meshId.try_error());
+                }
+                SceneObjectDescriptor child;
+                child.objectId = meshId.take_value();
+                child.name = "Mesh Part " + std::to_string(meshIndex + 1);
+                child.parentObjectId = nodeIds.back();
+                child.transform.emplace();
+                child.mesh = node.meshes[meshIndex];
+                command.structuralObjects.emplace_back(descriptor.objects.size(), child);
+                descriptor.objects.push_back(std::move(child));
+            }
+        }
+
+        auto applied = apply_added_objects(std::move(descriptor), std::move(command));
+        if (!applied.has_value())
+        {
+            return R::failure(*applied.try_error());
+        }
+        return R::success(true);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "Editor.mesh_group.allocation"});
+    }
+    catch (...)
+    {
+        return R::failure({ErrorCategory::PlatformFailure, "Editor.mesh_group.callback"});
+    }
+}
+
+Result<void> EditorApplication::apply_added_objects(SceneDescriptor a_descriptor, SceneDocument::Command a_command)
+{
+    std::string selected = a_command.selectedAfter;
+    auto applied = apply_scene_structure(std::move(a_descriptor));
+    if (!applied.has_value())
+    {
+        return applied;
+    }
+    a_command.formatAfter = m_document->scene().descriptor().formatVersion;
+    m_document->m_selected.swap(selected);
+    m_document->append_command(std::move(a_command));
+    return Result<void>::success();
+}
+
+bool *EditorApplication::shadow_caster_flag(SceneObjectDescriptor &a_object,
+                                            SceneDocument::ShadowCasterKind a_kind) noexcept
+{
+    switch (a_kind)
+    {
+    case SceneDocument::ShadowCasterKind::Directional:
+        return a_object.directionalLight ? &a_object.directionalLight->castsShadow : nullptr;
+    case SceneDocument::ShadowCasterKind::Spot:
+        return a_object.spotLight ? &a_object.spotLight->castsShadow : nullptr;
+    case SceneDocument::ShadowCasterKind::Point:
+        return a_object.pointLight ? &a_object.pointLight->castsShadow : nullptr;
+    }
+    return nullptr;
+}
+
+Result<void> EditorApplication::apply_object_edit(SceneDescriptor a_descriptor, std::size_t a_index,
+                                                  std::optional<SceneDocument::ShadowCasterKind> a_assignShadowCaster)
+{
+    SceneDocument::Command command;
+    command.kind = SceneDocument::CommandKind::EditObject;
+    command.object = m_document->m_scene.descriptor().objects[a_index];
+    command.objectAfter = a_descriptor.objects[a_index];
+    command.formatBefore = a_descriptor.formatVersion;
+    command.selectedBefore = m_document->m_selected;
+    command.selectedAfter = m_document->m_selected;
+    if (a_assignShadowCaster)
+    {
+        command.reassignedShadow = a_assignShadowCaster;
+        // 同種の光源から以前の担当を外し、Undo で元に戻せるよう同じ履歴に記録する
+        const auto *selected = &a_descriptor.objects[a_index];
+        for (auto &object : a_descriptor.objects)
+        {
+            if (auto *flag = shadow_caster_flag(object, *a_assignShadowCaster); &object != selected && flag && *flag)
+            {
+                command.previousShadowCasters.push_back(object.objectId);
+                *flag = false;
+            }
+        }
+    }
+    auto applied = apply_scene_structure(std::move(a_descriptor));
+    if (!applied.has_value())
+    {
+        return applied;
+    }
+    command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+    m_document->append_command(std::move(command));
+    return Result<void>::success();
+}
+
+Result<void> EditorApplication::rename_object(std::string_view a_objectId, std::string_view a_name)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.rename_object.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.rename_object.id"});
+        }
+        auto &object = descriptor.objects[index];
+        if (object.name == a_name)
+        {
+            return Result<void>::success();
+        }
+        auto name = unique_object_name(descriptor.objects, a_name, &object);
+        if (object.name == name)
+        {
+            return Result<void>::success();
+        }
+        object.name = std::move(name);
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.rename_object.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.rename_object.callback"});
+    }
+}
+
+Result<void> EditorApplication::reparent_object(std::string_view a_objectId, std::string_view a_parentId)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.reparent_object.editing"));
+    }
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto count = descriptor.objects.size();
+        const auto index = find_object(descriptor, a_objectId);
+        const auto parent = a_parentId.empty() ? count : find_object(descriptor, a_parentId);
+        if (index == count || (!a_parentId.empty() && parent == count))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.reparent_object.id"});
+        }
+        const auto parents = m_document->m_scene.parents();
+        if ((parents.empty() ? count : parents[index].value_or(count)) == parent)
+        {
+            return Result<void>::success();
+        }
+        for (auto ancestor = parent; ancestor != count;
+             ancestor = parents.empty() ? count : parents[ancestor].value_or(count))
+        {
+            if (ancestor == index)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.reparent_object.cycle"});
+            }
+        }
+
+        const auto oldWorld = preview_world_matrix(index);
+        if (!oldWorld.has_value())
+        {
+            return Result<void>::failure(*oldWorld.try_error());
+        }
+        const auto parentWorld = preview_world_matrix(parent);
+        if (!parentWorld.has_value())
+        {
+            return Result<void>::failure(*parentWorld.try_error());
+        }
+        auto local = math::rebase_transform(*oldWorld.try_value(), *parentWorld.try_value());
+        if (!local.has_value())
+        {
+            return Result<void>::failure(*local.try_error());
+        }
+        auto &object = descriptor.objects[index];
+        object.transform = local.take_value();
+        object.parentObjectId = parent == count ? std::nullopt : std::optional{descriptor.objects[parent].objectId};
+        const ScopedFlag mutation(m_isMutating);
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.reparent_object.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.reparent_object.callback"});
+    }
+}
+
 Result<void> EditorApplication::delete_object(std::string_view a_objectId)
 {
     auto access = check_access();
@@ -490,15 +1257,37 @@ Result<void> EditorApplication::delete_object(std::string_view a_objectId)
         if (index == descriptor.objects.size())
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.delete_object.id"});
 
-        // 元の位置・Component・Script の割当も Undo で復元できるよう保存する
+        // 元の並びと子孫の定義を一度に復元できるよう、削除する行をまとめて記録する
         SceneDocument::Command command;
         command.kind = SceneDocument::CommandKind::DeleteObject;
-        command.object = std::move(descriptor.objects[index]);
-        command.objectIndex = index;
         command.selectedBefore = m_document->m_selected;
-        if (command.object.objectId != command.selectedBefore)
-            command.selectedAfter = command.selectedBefore;
-        descriptor.objects.erase(descriptor.objects.begin() + index);
+        command.selectedAfter = command.selectedBefore;
+        const auto count = descriptor.objects.size();
+        const auto parents = m_document->m_scene.parents();
+        std::vector<SceneObjectDescriptor> remaining;
+        remaining.reserve(count);
+        for (std::size_t member = 0; member < count; ++member)
+        {
+            auto ancestor = member;
+            while (ancestor != count && ancestor != index)
+            {
+                ancestor = parents.empty() ? count : parents[ancestor].value_or(count);
+            }
+            auto &removed = descriptor.objects[member];
+            if (ancestor == index)
+            {
+                if (removed.objectId == command.selectedAfter)
+                {
+                    command.selectedAfter.clear();
+                }
+                command.structuralObjects.emplace_back(member, std::move(removed));
+            }
+            else
+            {
+                remaining.push_back(std::move(removed));
+            }
+        }
+        descriptor.objects = std::move(remaining);
 
         auto applied = apply_scene_structure(std::move(descriptor));
         if (!applied.has_value())
@@ -627,6 +1416,488 @@ Result<void> EditorApplication::set_transform(std::string_view a_objectId, const
     }
 }
 
+Result<void> EditorApplication::add_component(std::string_view a_objectId, EditorComponentKind a_kind)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.add_component.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.object"});
+        }
+        auto &object = descriptor.objects[index];
+        const auto duplicate = []
+        { return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.duplicate"}); };
+        switch (a_kind)
+        {
+        case EditorComponentKind::Mesh:
+            if (object.mesh)
+            {
+                return duplicate();
+            }
+            object.mesh.emplace();
+            break;
+        case EditorComponentKind::Camera:
+            if (object.camera)
+            {
+                return duplicate();
+            }
+            object.camera.emplace();
+            break;
+        case EditorComponentKind::Collider:
+            if (object.collider)
+            {
+                return duplicate();
+            }
+            object.collider.emplace();
+            break;
+        case EditorComponentKind::RigidBody:
+            if (!object.collider)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.collider_required"});
+            }
+            if (object.rigidBody)
+            {
+                return duplicate();
+            }
+            object.rigidBody.emplace();
+            if (object.collider->shape == SceneColliderShape::Mesh)
+            {
+                object.rigidBody->motion = SceneRigidBodyMotion::Static;
+            }
+            break;
+        case EditorComponentKind::PointLight:
+            if (object.pointLight)
+            {
+                return duplicate();
+            }
+            object.pointLight.emplace();
+            break;
+        case EditorComponentKind::DirectionalLight:
+            if (object.directionalLight)
+            {
+                return duplicate();
+            }
+            object.directionalLight.emplace();
+            break;
+        case EditorComponentKind::SpotLight:
+            if (object.spotLight)
+            {
+                return duplicate();
+            }
+            object.spotLight.emplace();
+            break;
+        case EditorComponentKind::AudioSource:
+            if (object.audioSource)
+            {
+                return duplicate();
+            }
+            object.audioSource.emplace();
+            break;
+        case EditorComponentKind::Effect:
+            if (object.effect)
+            {
+                return duplicate();
+            }
+            object.effect.emplace();
+            break;
+        case EditorComponentKind::LineRenderer:
+            if (object.line)
+            {
+                return duplicate();
+            }
+            object.line.emplace();
+            break;
+        case EditorComponentKind::GameUi:
+            if (object.gameUi)
+            {
+                return duplicate();
+            }
+            object.gameUi.emplace();
+            object.gameUi->text = object.name;
+            break;
+        default:
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_component.kind"});
+        }
+
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.add_component.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.add_component.callback"});
+    }
+}
+
+Result<void> EditorApplication::remove_component(std::string_view a_objectId, EditorComponentKind a_kind)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.remove_component.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.object"});
+        }
+        auto &object = descriptor.objects[index];
+        const auto missing = []
+        { return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.missing"}); };
+        switch (a_kind)
+        {
+        case EditorComponentKind::Mesh:
+            if (!object.mesh)
+            {
+                return missing();
+            }
+            object.mesh.reset();
+            // Material は Mesh と一緒に外し、Undo でも一度に復元する
+            object.material.reset();
+            object.materialSlotOverrides.clear();
+            break;
+        case EditorComponentKind::Camera:
+            if (!object.camera)
+            {
+                return missing();
+            }
+            object.camera.reset();
+            break;
+        case EditorComponentKind::Collider:
+            if (!object.collider)
+            {
+                return missing();
+            }
+            object.collider.reset();
+            // Collider なしの剛体を保存せず、Undo では形状と剛体を一度に復元する
+            object.rigidBody.reset();
+            break;
+        case EditorComponentKind::PointLight:
+            if (!object.pointLight)
+            {
+                return missing();
+            }
+            object.pointLight.reset();
+            break;
+        case EditorComponentKind::DirectionalLight:
+            if (!object.directionalLight)
+            {
+                return missing();
+            }
+            object.directionalLight.reset();
+            break;
+        case EditorComponentKind::SpotLight:
+            if (!object.spotLight)
+            {
+                return missing();
+            }
+            object.spotLight.reset();
+            break;
+        case EditorComponentKind::AudioSource:
+            if (!object.audioSource)
+            {
+                return missing();
+            }
+            object.audioSource.reset();
+            break;
+        case EditorComponentKind::Effect:
+            if (!object.effect)
+            {
+                return missing();
+            }
+            object.effect.reset();
+            break;
+        case EditorComponentKind::LineRenderer:
+            if (!object.line)
+            {
+                return missing();
+            }
+            object.line.reset();
+            break;
+        case EditorComponentKind::GameUi:
+            if (!object.gameUi)
+            {
+                return missing();
+            }
+            object.gameUi.reset();
+            break;
+        case EditorComponentKind::RigidBody:
+            if (!object.rigidBody)
+            {
+                return missing();
+            }
+            object.rigidBody.reset();
+            break;
+        default:
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.remove_component.kind"});
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.remove_component.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.remove_component.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_component_values(std::string_view a_objectId,
+                                                     const editorComponentValues &a_values)
+{
+    if (const auto *transform = std::get_if<math::floatTransform>(&a_values))
+    {
+        return set_transform(a_objectId, *transform);
+    }
+    if (const auto *material = std::get_if<SceneMaterialDescriptor>(&a_values))
+    {
+        return set_material(a_objectId, material->assetId);
+    }
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.component_values.editing"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.component_values.object"});
+        }
+        auto &object = descriptor.objects[index];
+        if (const auto *mesh = std::get_if<SceneMeshDescriptor>(&a_values); mesh && object.mesh)
+        {
+            const bool isGeometryChanged = object.mesh->assetId != mesh->assetId ||
+                                           object.mesh->modelMeshIndex != mesh->modelMeshIndex;
+            if (!isGeometryChanged && object.mesh->animation == mesh->animation)
+            {
+                return Result<void>::success();
+            }
+            object.mesh = *mesh;
+            // Slot の ID はモデルに属するため、別モデルへ切り替えるときは旧割り当てを除く
+            if (isGeometryChanged)
+            {
+                object.materialSlotOverrides.clear();
+            }
+        }
+        else if (const auto *camera = std::get_if<SceneCameraDescriptor>(&a_values); camera && object.camera)
+        {
+            const auto &before = *object.camera;
+            if (camera->verticalFovRadians == before.verticalFovRadians && camera->nearClip == before.nearClip &&
+                camera->farClip == before.farClip)
+            {
+                return Result<void>::success();
+            }
+            object.camera = *camera;
+        }
+        else if (const auto *collider = std::get_if<SceneColliderDescriptor>(&a_values); collider && object.collider)
+        {
+            if (*object.collider == *collider)
+            {
+                return Result<void>::success();
+            }
+            object.collider = *collider;
+        }
+        else if (const auto *rigidBody = std::get_if<SceneRigidBodyDescriptor>(&a_values); rigidBody && object.rigidBody)
+        {
+            if (*object.rigidBody == *rigidBody)
+            {
+                return Result<void>::success();
+            }
+            object.rigidBody = *rigidBody;
+        }
+        else if (const auto *light = std::get_if<ScenePointLightDescriptor>(&a_values); light && object.pointLight)
+        {
+            if (*object.pointLight == *light)
+            {
+                return Result<void>::success();
+            }
+            const auto assignShadowCaster = light->castsShadow && !object.pointLight->castsShadow
+                ? std::optional{SceneDocument::ShadowCasterKind::Point} : std::nullopt;
+            object.pointLight = *light;
+            return apply_object_edit(std::move(descriptor), index, assignShadowCaster);
+        }
+        else if (const auto *light = std::get_if<SceneDirectionalLightDescriptor>(&a_values);
+                 light && object.directionalLight)
+        {
+            if (*object.directionalLight == *light)
+            {
+                return Result<void>::success();
+            }
+            const auto assignShadowCaster = light->castsShadow && !object.directionalLight->castsShadow
+                ? std::optional{SceneDocument::ShadowCasterKind::Directional} : std::nullopt;
+            object.directionalLight = *light;
+            return apply_object_edit(std::move(descriptor), index, assignShadowCaster);
+        }
+        else if (const auto *light = std::get_if<SceneSpotLightDescriptor>(&a_values); light && object.spotLight)
+        {
+            if (*object.spotLight == *light)
+            {
+                return Result<void>::success();
+            }
+            const auto assignShadowCaster = light->castsShadow && !object.spotLight->castsShadow
+                ? std::optional{SceneDocument::ShadowCasterKind::Spot} : std::nullopt;
+            object.spotLight = *light;
+            return apply_object_edit(std::move(descriptor), index, assignShadowCaster);
+        }
+        else if (const auto *audio = std::get_if<SceneAudioSourceDescriptor>(&a_values); audio && object.audioSource)
+        {
+            if (*object.audioSource == *audio)
+            {
+                return Result<void>::success();
+            }
+            object.audioSource = *audio;
+        }
+        else if (const auto *effect = std::get_if<SceneEffectDescriptor>(&a_values); effect && object.effect)
+        {
+            if (*object.effect == *effect)
+            {
+                return Result<void>::success();
+            }
+            object.effect = *effect;
+        }
+        else if (const auto *line = std::get_if<RenderLine>(&a_values); line && object.line)
+        {
+            if (*object.line == *line)
+            {
+                return Result<void>::success();
+            }
+            object.line = *line;
+        }
+        else if (const auto *ui = std::get_if<GameUiElement>(&a_values); ui && object.gameUi)
+        {
+            if (*object.gameUi == *ui)
+            {
+                return Result<void>::success();
+            }
+            object.gameUi = *ui;
+        }
+        else
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.component_values.missing"});
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.component_values.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_ambient_light(std::optional<SceneAmbientLightDescriptor> a_ambientLight)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit || m_document->is_prefab())
+    {
+        return Result<void>::failure(operation_error("Editor.ambient_light.unavailable"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->scene().descriptor();
+        if (descriptor.ambientLight == a_ambientLight)
+        {
+            return Result<void>::success();
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AmbientLight;
+        command.ambientLightBefore = descriptor.ambientLight;
+        command.ambientLightAfter = a_ambientLight;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.selectedAfter = m_document->m_selected;
+        descriptor.ambientLight = a_ambientLight;
+        auto applied = apply_scene_structure(std::move(descriptor));
+        if (!applied.has_value())
+        {
+            return applied;
+        }
+        command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+        m_document->append_command(std::move(command));
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.ambient_light.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_skybox(std::optional<SceneSkyboxDescriptor> a_skybox)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit || m_document->is_prefab())
+    {
+        return Result<void>::failure(operation_error("Editor.skybox.unavailable"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->scene().descriptor();
+        if (descriptor.skybox == a_skybox)
+        {
+            return Result<void>::success();
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::Skybox;
+        command.skyboxBefore = descriptor.skybox;
+        command.skyboxAfter = a_skybox;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = m_document->m_selected;
+        command.selectedAfter = m_document->m_selected;
+        descriptor.skybox = std::move(a_skybox);
+        auto applied = apply_scene_structure(std::move(descriptor));
+        if (!applied.has_value())
+        {
+            return applied;
+        }
+        command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+        m_document->append_command(std::move(command));
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.skybox.callback"});
+    }
+}
+
 Result<void> EditorApplication::set_material(std::string_view a_objectId, std::string_view a_assetId)
 {
     auto access = check_access();
@@ -669,6 +1940,61 @@ Result<void> EditorApplication::set_material(std::string_view a_objectId, std::s
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_material.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_material_slot(std::string_view a_objectId, std::string_view a_slotId,
+                                                   std::string_view a_assetId)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.set_material_slot.editing"));
+    }
+    if (!is_valid_model_material_slot_id(a_slotId) || (!a_assetId.empty() && !is_valid_uuid_text(a_assetId)))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.set_material_slot.id"});
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->m_scene.descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size() || !descriptor.objects[index].mesh)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.set_material_slot.object"});
+        }
+        auto &slots = descriptor.objects[index].materialSlotOverrides;
+        const auto found = std::ranges::find(slots, a_slotId, &SceneMaterialSlotOverride::slotId);
+        if (a_assetId == (found != slots.end() ? std::string_view(found->materialAssetId) : std::string_view{}))
+        {
+            return Result<void>::success();
+        }
+        if (a_assetId.empty())
+        {
+            slots.erase(found);
+        }
+        else if (found == slots.end())
+        {
+            slots.push_back({std::string(a_slotId), std::string(a_assetId)});
+        }
+        else
+        {
+            found->materialAssetId = a_assetId;
+        }
+        return apply_object_edit(std::move(descriptor), index);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_material_slot.allocation"});
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.set_material_slot.callback"});
     }
 }
 
@@ -726,12 +2052,84 @@ Result<void> EditorApplication::set_scripts(std::string_view a_objectId, std::ve
     }
 }
 
+Result<void> EditorApplication::set_script_values(std::string_view a_objectId, std::string_view a_instanceId,
+                                                  const ScriptTypeDescriptor &a_type,
+                                                  std::optional<std::span<const ScriptPropertyValue>> a_values)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit)
+    {
+        return Result<void>::failure(operation_error("Editor.script_values.editing"));
+    }
+    try
+    {
+        const auto &descriptor = m_document->scene().descriptor();
+        const auto index = find_object(descriptor, a_objectId);
+        if (index == descriptor.objects.size())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.script_values.object"});
+        }
+        auto scripts = descriptor.objects[index].scripts;
+        const auto script = std::ranges::find(scripts, a_instanceId, &ScriptDescriptor::instanceId);
+        if (script == scripts.end())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.script_values.instance"});
+        }
+        auto binding = validate_script_binding(*script, a_type);
+        if (!binding.has_value())
+        {
+            return binding;
+        }
+        if (a_values)
+        {
+            for (const auto &value : *a_values)
+            {
+                auto applied = apply_script_property_edit(*script, a_type, value);
+                if (!applied.has_value())
+                {
+                    return applied;
+                }
+            }
+        }
+        else
+        {
+            // 参照の既定値も保存し、Asset Cook が Scene の依存を収集できるようにする
+            for (const auto &property : a_type.properties)
+            {
+                if (property.can_edit())
+                {
+                    auto applied = apply_script_property_edit(*script, a_type, property.default_value());
+                    if (!applied.has_value())
+                    {
+                        return applied;
+                    }
+                }
+            }
+        }
+        return set_scripts(a_objectId, std::move(scripts));
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.script_values.callback"});
+    }
+}
+
 void EditorApplication::forget_script_history(std::string_view a_typeId) noexcept
 {
     const auto isRemoved = [a_typeId](const ScriptDescriptor &a_script) { return a_script.typeId == a_typeId; };
     for (auto &command : m_document->m_history)
     {
+        // Object 全体の履歴からも消し、別の Component 操作の Undo / Redo で型を復活させない
         std::erase_if(command.object.scripts, isRemoved);
+        std::erase_if(command.objectAfter.scripts, isRemoved);
+        for (auto &removed : command.structuralObjects)
+        {
+            std::erase_if(removed.second.scripts, isRemoved);
+        }
         std::erase_if(command.scriptsBefore, isRemoved);
         std::erase_if(command.scriptsAfter, isRemoved);
     }
@@ -854,7 +2252,72 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
     else
     {
         auto descriptor = m_document->m_scene.descriptor();
-        if (command.kind == SceneDocument::CommandKind::Scripts || command.kind == SceneDocument::CommandKind::Material)
+        if (command.kind == SceneDocument::CommandKind::AmbientLight)
+        {
+            descriptor.ambientLight = a_isRedo ? command.ambientLightAfter : command.ambientLightBefore;
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
+        else if (command.kind == SceneDocument::CommandKind::Skybox)
+        {
+            descriptor.skybox = a_isRedo ? command.skyboxAfter : command.skyboxBefore;
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
+        else if (command.kind == SceneDocument::CommandKind::DeleteObject ||
+                 command.kind == SceneDocument::CommandKind::AddObjects)
+        {
+            const bool isRemoving = a_isRedo == (command.kind == SceneDocument::CommandKind::DeleteObject);
+            if (isRemoving)
+            {
+                for (auto removed = command.structuralObjects.rbegin(); removed != command.structuralObjects.rend();
+                     ++removed)
+                {
+                    if (removed->first >= descriptor.objects.size() ||
+                        descriptor.objects[removed->first].objectId != removed->second.objectId)
+                    {
+                        return Result<void>::failure(operation_error("Editor.history.object_missing"));
+                    }
+                    descriptor.objects.erase(descriptor.objects.begin() + removed->first);
+                }
+            }
+            else
+            {
+                for (const auto &[position, object] : command.structuralObjects)
+                {
+                    if (position > descriptor.objects.size())
+                    {
+                        return Result<void>::failure(operation_error("Editor.history.object_index"));
+                    }
+                    descriptor.objects.insert(descriptor.objects.begin() + position, object);
+                }
+            }
+        }
+        else if (command.kind == SceneDocument::CommandKind::EditObject)
+        {
+            const auto object = find_object(descriptor, command.object.objectId);
+            if (object == descriptor.objects.size())
+            {
+                return Result<void>::failure(operation_error("Editor.history.object_missing"));
+            }
+            descriptor.objects[object] = a_isRedo ? command.objectAfter : command.object;
+            // 復元先の種類を履歴から選び、異なる種類の光源の担当はそのまま保つ
+            if (command.reassignedShadow)
+            {
+                for (const auto &previousId : command.previousShadowCasters)
+                {
+                    const auto previous = find_object(descriptor, previousId);
+                    auto *flag = previous < descriptor.objects.size()
+                        ? shadow_caster_flag(descriptor.objects[previous], *command.reassignedShadow) : nullptr;
+                    if (!flag)
+                    {
+                        return Result<void>::failure(operation_error("Editor.history.shadow_caster_missing"));
+                    }
+                    *flag = !a_isRedo;
+                }
+            }
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
+        else if (command.kind == SceneDocument::CommandKind::Scripts ||
+                 command.kind == SceneDocument::CommandKind::Material)
         {
             const auto object = find_object(descriptor, command.object.objectId);
             if (object == descriptor.objects.size())
@@ -866,7 +2329,7 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             // 最初の Script / Material 追加を Undo する場合は保存基準の形式まで戻す
             descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
         }
-        else if (command.kind == SceneDocument::CommandKind::DeleteObject ? !a_isRedo : a_isRedo)
+        else if (a_isRedo)
         {
             if (command.objectIndex > descriptor.objects.size())
                 return Result<void>::failure(operation_error("Editor.history.object_index"));
@@ -880,7 +2343,8 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             descriptor.objects.erase(descriptor.objects.begin() + object);
         }
         // Material 付きの最初の Object を取り消した場合も元の Scene 形式に戻す
-        if (command.kind == SceneDocument::CommandKind::AddObject)
+        if (command.kind == SceneDocument::CommandKind::AddObject ||
+            command.kind == SceneDocument::CommandKind::AddObjects)
             descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
         auto applied = apply_scene_structure(std::move(descriptor));
         if (!applied.has_value())

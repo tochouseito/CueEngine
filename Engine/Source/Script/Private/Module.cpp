@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -10,6 +11,36 @@
 
 namespace cue
 {
+std::string detail::script_property_label(std::string_view a_id, std::string a_label)
+{
+    if (!a_label.empty())
+    {
+        return a_label;
+    }
+    // 保存 ID は ASCII の識別子。camelCase を分けて語頭だけを大文字へ変える
+    a_label.reserve(a_id.size());
+    char previous = ' ';
+    for (const char character : a_id)
+    {
+        if (character == '_' || character == '-')
+        {
+            previous = ' ';
+            continue;
+        }
+        const bool isUpper = character >= 'A' && character <= 'Z';
+        const bool wasLowerOrDigit = (previous >= 'a' && previous <= 'z') || (previous >= '0' && previous <= '9');
+        const bool startsWord = previous == ' ' || (isUpper && wasLowerOrDigit);
+        if (startsWord && !a_label.empty())
+        {
+            a_label.push_back(' ');
+        }
+        const bool isLower = character >= 'a' && character <= 'z';
+        a_label.push_back(startsWord && isLower ? static_cast<char>(character - 'a' + 'A') : character);
+        previous = character;
+    }
+    return a_label;
+}
+
 namespace
 {
 /// @brief 外部入力に使う固定長 Error を確保なしで作る
@@ -34,17 +65,6 @@ bool valid_engine(const CueScriptEngineApi *a_api) noexcept
            a_api->get_camera && a_api->get_mesh_renderer && a_api->find_script && a_api->get_scene_instance &&
            a_api->change_transform;
 }
-/// @brief ABI Property を検証して意味のある成分だけを採用する
-bool valid_property(CueScriptPropertyValue a_value) noexcept
-{
-    return (a_value.kind == static_cast<std::uint32_t>(ScriptPropertyKind::Number) && std::isfinite(a_value.number)) ||
-           (a_value.kind == static_cast<std::uint32_t>(ScriptPropertyKind::Boolean) && a_value.boolean <= 1);
-}
-/// @brief SDK が保持する Property を C ABI の固定幅値へ変換する
-CueScriptPropertyValue default_value(const ScriptPropertyDescriptor &a_property) noexcept
-{
-    return {static_cast<std::uint32_t>(a_property.kind), a_property.defaultNumber, a_property.defaultBoolean ? 1u : 0u};
-}
 } // namespace
 
 struct ScriptModule::State final
@@ -54,6 +74,7 @@ struct ScriptModule::State final
         std::uint32_t typeIndex = 0;
         std::unique_ptr<Behaviour> behaviour;
         bool hasStarted = false;
+        bool hasEnteredEnable = false;
         bool hasStopped = false;
         bool hasFailed = false;
     };
@@ -103,36 +124,59 @@ struct ScriptModule::State final
         return Result<Behaviour *>::success(found->second.behaviour.get());
     }
 
-    /// @brief 停止または失敗した Script への通知を直ちに失効させる
-    static void clear_subscriptions(Behaviour &a_behaviour) noexcept
+    /// @brief 無効化、停止、失敗した Script への通知と新規購読を止める
+    static void mute_subscriptions(Behaviour &a_behaviour) noexcept
     {
         a_behaviour.m_acceptsSubscriptions = false;
         a_behaviour.m_isActive = false;
+    }
+
+    /// @brief 停止・失敗時は既存の全購読を解放する
+    static void clear_subscriptions(Behaviour &a_behaviour) noexcept
+    {
+        mute_subscriptions(a_behaviour);
         a_behaviour.m_eventSubscriptions.clear();
     }
 
+    /// @brief 診断を上書きせず、失敗した Script の非同期要求と購読を停止する
+    static void fail_callback(Instance &a_instance, const GameObject *a_object) noexcept
+    {
+        a_instance.hasFailed = true;
+        clear_subscriptions(*a_instance.behaviour);
+        if (a_object)
+        {
+            try
+            {
+                (void)a_instance.behaviour->m_asyncRequests.close(*a_object);
+            }
+            catch (...)
+            {
+                // 最初の Script 例外を ABI の診断として返す
+            }
+        }
+    }
+
     /// @brief ゲーム Callback の失敗を終端として記録し、停止以外の再実行を抑止する
-    template <typename Callback> static CueScriptStatus invoke(Instance &a_instance, Callback &&a_callback) noexcept
+    template <typename Callback>
+    static CueScriptStatus invoke(Instance &a_instance, Callback &&a_callback,
+                                  const GameObject *a_object = nullptr) noexcept
     {
         try
         {
             auto result = a_callback();
             if (result.has_value())
                 return {};
-            a_instance.hasFailed = true;
-            clear_subscriptions(*a_instance.behaviour);
+            fail_callback(a_instance, a_object);
             return script_status(*result.try_error());
         }
         catch (const Error &a_error)
         {
-            a_instance.hasFailed = true;
-            clear_subscriptions(*a_instance.behaviour);
+            fail_callback(a_instance, a_object);
             return script_status(a_error);
         }
         catch (...)
         {
-            a_instance.hasFailed = true;
-            clear_subscriptions(*a_instance.behaviour);
+            fail_callback(a_instance, a_object);
             return script_exception_status();
         }
     }
@@ -166,28 +210,62 @@ struct ScriptModule::State final
         if (a_type >= state.registrations.size() || a_index >= state.registrations[a_type].descriptor.properties.size())
             return invalid_status("Script.property_info.index");
         const auto &property = state.registrations[a_type].descriptor.properties[a_index];
-        *a_info = {borrow(property.propertyId), borrow(property.displayName), default_value(property)};
+        *a_info = {borrow(property.propertyId), borrow(property.displayName),
+                   {static_cast<std::uint32_t>(property.kind), property.defaultNumber, property.defaultBoolean ? 1u : 0u},
+                   property.access.isEditable ? 1u : 0u, property.access.isPersistent ? 1u : 0u,
+                   {borrow(property.defaultText), {}}, static_cast<std::uint32_t>(property.options.size()),
+                   static_cast<std::uint32_t>(property.assetKind)};
+        std::copy(property.defaultVector.begin(), property.defaultVector.end(), a_info->data.vector);
         return {};
     }
-    /// @brief ID と型を検証した後だけ SDK の Setter を実行する
-    static CueScriptStatus assign(State &a_state, Instance &a_instance, CueScriptString a_id,
-                                  CueScriptPropertyValue a_value)
+
+    /// @brief Enum の表示名と ID を不変の Module Metadata から借用する
+    static CueScriptStatus CUE_SCRIPT_CALL property_option(void *a_context, std::uint32_t a_type,
+                                                           std::uint32_t a_property, std::uint32_t a_option,
+                                                           CueScriptPropertyOption *a_value) noexcept
     {
-        if (!a_id.data || !a_id.size || a_id.size > 128 || !valid_property(a_value) || a_instance.hasStopped ||
-            a_instance.hasFailed)
+        if (!a_context || !a_value)
+        {
+            return invalid_status("Script.property_option.arguments");
+        }
+        const auto &registrations = static_cast<State *>(a_context)->registrations;
+        if (a_type >= registrations.size() || a_property >= registrations[a_type].descriptor.properties.size())
+        {
+            return invalid_status("Script.property_option.property");
+        }
+        const auto &options = registrations[a_type].descriptor.properties[a_property].options;
+        if (a_option >= options.size())
+        {
+            return invalid_status("Script.property_option.index");
+        }
+        *a_value = {borrow(options[a_option].id), borrow(options[a_option].displayName)};
+        return {};
+    }
+
+    /// @brief ID と型を検証した後だけ SDK の Setter を実行する
+    static CueScriptStatus assign(State &a_state, Instance &a_instance, const ScriptPropertyValue &a_value)
+    {
+        if (a_instance.hasStopped || a_instance.hasFailed)
+        {
             return invalid_status("Script.set_property.arguments");
-        const std::string_view id{a_id.data, a_id.size};
-        const auto &properties = a_state.registrations[a_instance.typeIndex].descriptor.properties;
+        }
+        const auto &registration = a_state.registrations[a_instance.typeIndex];
+        const auto &properties = registration.descriptor.properties;
         const auto found = std::find_if(properties.begin(), properties.end(),
-                                        [&](const auto &a_property) { return a_property.propertyId == id; });
-        if (found == properties.end() || static_cast<std::uint32_t>(found->kind) != a_value.kind)
+            [&](const auto &a_property) { return a_property.propertyId == a_value.propertyId; });
+        if (found == properties.end() || !script_property_accepts(*found, a_value))
+        {
             return invalid_status("Script.set_property.schema");
-        ScriptPropertyValue value{};
-        value.propertyId = id;
-        value.kind = found->kind;
-        value.number = a_value.number;
-        value.boolean = a_value.boolean != 0;
-        return invoke(a_instance, [&]() { return a_instance.behaviour->set_property(id, value); });
+        }
+        return invoke(a_instance, [&]()
+                      {
+                          if (!registration.setters.empty())
+                          {
+                              const auto index = static_cast<std::size_t>(found - properties.begin());
+                              return registration.setters[index](*a_instance.behaviour, a_value);
+                          }
+                          return a_instance.behaviour->set_property(a_value.propertyId, a_value);
+                      });
     }
     /// @brief Factory と既定値の適用が全て成功してから Token を公開する
     static CueScriptStatus CUE_SCRIPT_CALL create(void *a_context, std::uint32_t a_type,
@@ -206,7 +284,7 @@ struct ScriptModule::State final
                 return invalid_status("Script.create.null_instance");
             for (const auto &property : state.registrations[a_type].descriptor.properties)
             {
-                auto assigned = assign(state, instance, borrow(property.propertyId), default_value(property));
+                auto assigned = assign(state, instance, property.default_value());
                 if (assigned.code)
                     return assigned;
             }
@@ -226,13 +304,52 @@ struct ScriptModule::State final
     {
         try
         {
-            if (!a_context)
+            const auto kind = static_cast<ScriptPropertyKind>(a_value.kind);
+            if (!a_context || !a_id.data || !a_id.size || a_id.size > 128 ||
+                (kind != ScriptPropertyKind::Number && kind != ScriptPropertyKind::Boolean) || a_value.boolean > 1)
+            {
                 return invalid_status("Script.set_property.context");
+            }
             auto &state = *static_cast<State *>(a_context);
             const auto found = state.instances.find(a_token);
             if (found == state.instances.end())
                 return invalid_status("Script.set_property.instance");
-            return assign(state, found->second, a_id, a_value);
+            return assign(state, found->second,
+                          {std::string(a_id.data, a_id.size), kind, a_value.number, a_value.boolean != 0});
+        }
+        catch (...)
+        {
+            return script_exception_status();
+        }
+    }
+
+    /// @brief 借用された ABI 9 の追加値を検証し、Module が所有する値として Setter へ渡す
+    static CueScriptStatus CUE_SCRIPT_CALL set_extended_property(void *a_context, CueScriptInstance a_token,
+                                                                CueScriptString a_id, std::uint32_t a_kind,
+                                                                const CueScriptPropertyData *a_value) noexcept
+    {
+        try
+        {
+            const auto kind = static_cast<ScriptPropertyKind>(a_kind);
+            if (!a_context || !a_id.data || !a_id.size || a_id.size > 128 || !a_value ||
+                kind == ScriptPropertyKind::Number || kind == ScriptPropertyKind::Boolean ||
+                a_value->text.size > k_maxScriptPropertyTextBytes || (a_value->text.size && !a_value->text.data))
+            {
+                return invalid_status("Script.set_extended_property.arguments");
+            }
+            auto &state = *static_cast<State *>(a_context);
+            const auto found = state.instances.find(a_token);
+            if (found == state.instances.end())
+            {
+                return invalid_status("Script.set_property.instance");
+            }
+            ScriptPropertyValue value{std::string(a_id.data, a_id.size), kind};
+            if (a_value->text.size)
+            {
+                value.text.assign(a_value->text.data, a_value->text.size);
+            }
+            std::copy_n(a_value->vector, value.vector.size(), value.vector.begin());
+            return assign(state, found->second, value);
         }
         catch (...)
         {
@@ -262,7 +379,7 @@ struct ScriptModule::State final
                 script.start();
                 // void の入口でも暗黙 Transform 操作の失敗を ABI の Status へ伝える
                 return callback.finish(Result<void>::success());
-            });
+            }, &object);
         }
         catch (...)
         {
@@ -289,15 +406,60 @@ struct ScriptModule::State final
             {
                 auto &script = *found->second.behaviour;
                 GameObject::CallbackScope callback(script, object, context);
-                script.update();
+                if (script.m_asyncRequests.update(object))
+                {
+                    script.update();
+                }
                 // 正常復帰だけでは成功とせず、Callback が記録した最初の失敗も回収する
                 return callback.finish(Result<void>::success());
-            });
+            }, &object);
         }
         catch (...)
         {
             return script_exception_status();
         }
+    }
+    /// @brief 物理更新を終えた有効な Instance へ接触結果を配送する
+    static CueScriptStatus CUE_SCRIPT_CALL collision(void *a_context, CueScriptInstance a_token,
+                                                     const CueScriptEngineApi *a_api, CueScriptEntity a_entity,
+                                                     CueScriptUpdateContext a_update,
+                                                     CueScriptCollisionEvent a_collision) noexcept
+    {
+        if (!a_context || !valid_engine(a_api) || a_update.deltaNanoseconds < 0 ||
+            a_collision.phase > CUE_SCRIPT_COLLISION_EXIT || a_collision.isTrigger > 1u)
+        {
+            return invalid_status("Script.collision.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || !found->second.hasEnteredEnable ||
+            found->second.hasStopped || found->second.hasFailed)
+        {
+            return invalid_status("Script.collision.lifecycle");
+        }
+        const GameObject object(*a_api, a_entity, &state.access);
+        const GameObject::UpdateContext context{std::chrono::nanoseconds(a_update.deltaNanoseconds), a_update.tick};
+        return invoke(found->second, [&]()
+        {
+            auto &script = *found->second.behaviour;
+            GameObject::CallbackScope callback(script, object, context);
+            const ScriptCollision result{
+                GameObjectRef(Result<GameObject>::success(GameObject(*a_api, a_collision.other, &state.access))),
+                a_collision.isTrigger != 0u};
+            switch (a_collision.phase)
+            {
+            case CUE_SCRIPT_COLLISION_ENTER:
+                script.OnCollisionEnter(result);
+                break;
+            case CUE_SCRIPT_COLLISION_STAY:
+                script.OnCollisionStay(result);
+                break;
+            case CUE_SCRIPT_COLLISION_EXIT:
+                script.OnCollisionExit(result);
+                break;
+            }
+            return callback.finish(Result<void>::success());
+        }, &object);
     }
     /// @brief 開始が失敗した場合も一度だけ停止する。後始末の失敗で再呼出しをしない
     static CueScriptStatus CUE_SCRIPT_CALL stop(void *a_context, CueScriptInstance a_token,
@@ -320,8 +482,10 @@ struct ScriptModule::State final
             {
                 auto &script = *found->second.behaviour;
                 GameObject::CallbackScope callback(script, object, {});
-                return callback.finish(script.stop(object));
-            });
+                auto released = script.m_asyncRequests.close(object);
+                auto stopped = script.stop(object);
+                return callback.finish(stopped.has_value() ? std::move(released) : std::move(stopped));
+            }, &object);
         }
         catch (...)
         {
@@ -350,7 +514,7 @@ struct ScriptModule::State final
         }
     }
 
-    /// @brief 無効化中は購読を保持しつつ通知を止める。再有効化後に同じ購読を使う
+    /// @brief 旧 ABI の有効状態だけを更新し、既存の購読と Lifecycle 入口には触れない
     static CueScriptStatus CUE_SCRIPT_CALL set_active(void *a_context, CueScriptInstance a_token,
                                                        std::uint32_t a_active) noexcept
     {
@@ -366,6 +530,85 @@ struct ScriptModule::State final
         }
         found->second.behaviour->m_isActive = a_active != 0;
         return {};
+    }
+
+    /// @brief 開始済み Instance を有効にし、Context を借用して on_enable を一度呼ぶ
+    static CueScriptStatus CUE_SCRIPT_CALL enable(void *a_context, CueScriptInstance a_token,
+                                                   const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
+    {
+        if (!a_context || !valid_engine(a_api))
+        {
+            return invalid_status("Script.enable.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || found->second.hasStopped ||
+            found->second.hasFailed)
+        {
+            return invalid_status("Script.enable.lifecycle");
+        }
+        auto &instance = found->second;
+        if (instance.hasEnteredEnable)
+        {
+            return {};
+        }
+        // 途中で失敗した状態も on_disable で後始末できるよう、Callback の前に記録する
+        instance.hasEnteredEnable = true;
+        auto &script = *instance.behaviour;
+        script.m_isActive = true;
+        script.m_acceptsSubscriptions = true;
+        script.m_isRegisteringForActivation = true;
+        script.m_asyncRequests.reopen();
+        const GameObject object(*a_api, a_entity, &state.access);
+        const auto status = invoke(instance, [&]()
+        {
+            GameObject::CallbackScope callback(script, object, {});
+            script.on_enable();
+            return callback.finish(Result<void>::success());
+        }, &object);
+        script.m_isRegisteringForActivation = false;
+        return status;
+    }
+
+    /// @brief 通知を先に停止し、有効化に入った Instance の後始末を一度だけ実行する
+    static CueScriptStatus CUE_SCRIPT_CALL disable(void *a_context, CueScriptInstance a_token,
+                                                    const CueScriptEngineApi *a_api, CueScriptEntity a_entity) noexcept
+    {
+        if (!a_context || !valid_engine(a_api))
+        {
+            return invalid_status("Script.disable.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || found->second.hasStopped)
+        {
+            return invalid_status("Script.disable.lifecycle");
+        }
+        auto &instance = found->second;
+        auto &script = *instance.behaviour;
+        mute_subscriptions(script);
+        // start や update で登録した購読は再有効化で再開し、on_enable の購読だけ取り除く
+        std::erase_if(script.m_eventSubscriptions, [](const auto &a_subscription)
+        {
+            if (!a_subscription->isActivationScoped)
+            {
+                return false;
+            }
+            a_subscription->isConnected = false;
+            return true;
+        });
+        const bool shouldNotify = std::exchange(instance.hasEnteredEnable, false);
+        const GameObject object(*a_api, a_entity, &state.access);
+        return invoke(instance, [&]()
+        {
+            GameObject::CallbackScope callback(script, object, {});
+            auto released = script.m_asyncRequests.close(object);
+            if (shouldNotify)
+            {
+                script.on_disable();
+            }
+            return callback.finish(std::move(released));
+        }, &object);
     }
 };
 
@@ -392,6 +635,14 @@ Result<std::unique_ptr<ScriptModule>> ScriptModule::create(std::vector<ScriptReg
             if (!registration.create || !typeIds.insert(type.typeId).second)
                 return Result<std::unique_ptr<ScriptModule>>::failure(
                     {ErrorCategory::InvalidArgument, "ScriptModule.type"});
+            if (!registration.setters.empty() &&
+                (registration.setters.size() != type.properties.size() ||
+                 std::any_of(registration.setters.begin(), registration.setters.end(),
+                             [](const auto &a_setter) { return !a_setter; })))
+            {
+                return Result<std::unique_ptr<ScriptModule>>::failure(
+                    {ErrorCategory::InvalidArgument, "ScriptModule.property_bindings"});
+            }
         }
         auto state = std::make_unique<State>();
         state->registrations = std::move(a_registrations);
@@ -422,7 +673,12 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::update,
              State::stop,
              State::destroy,
-             State::set_active};
+             State::set_active,
+             State::set_extended_property,
+             State::property_option,
+             State::enable,
+             State::disable,
+             State::collision};
     return {};
 }
 } // namespace cue

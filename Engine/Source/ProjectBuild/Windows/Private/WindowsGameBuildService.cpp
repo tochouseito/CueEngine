@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <Assets/AssetId.h>
+#include <Assets/AssetPack.h>
 #include <EngineInstallation/EngineInstallation.h>
 #include <EngineInstallation/EngineVersion.h>
 #include <Foundation/Utf8.h>
@@ -41,6 +43,29 @@ Result<void> require_type(IFileSystem &a_files, const Path &a_path, FileType a_t
         return Result<void>::failure(*info.try_error());
     if (!*info.try_value() || (**info.try_value()).type != a_type)
         return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.file_kind:" + a_path.utf8()});
+    return Result<void>::success();
+}
+
+/// @brief 旧 Pack の Runtime Compile に必要な配置を検証し、途中の Link も拒否する
+Result<void> validate_legacy_shader_resources(IFileSystem &a_files, const Path &a_directory)
+{
+    for (const auto *name : {"dxcompiler.dll", "dxil.dll", "EngineResources/Shader/Hlsl/StaticMesh.hlsl",
+                             "EngineResources/Shader/Hlsl/IndirectStaticMesh.hlsl",
+                             "EngineResources/Shader/Hlsl/FullscreenTriangle.hlsl"})
+    {
+        auto required = a_directory.join(name);
+        if (!required.has_value())
+            return Result<void>::failure(*required.try_error());
+        auto checked = require_type(a_files, *required.try_value(), FileType::Regular);
+        if (!checked.has_value())
+            return checked;
+        for (auto parent = required.try_value()->parent(); parent.utf8() != a_directory.utf8(); parent = parent.parent())
+        {
+            auto directory = require_type(a_files, parent, FileType::Directory);
+            if (!directory.has_value())
+                return directory;
+        }
+    }
     return Result<void>::success();
 }
 
@@ -221,6 +246,8 @@ class WindowsGameBuildService final : public IGameBuildService
     GameBuildStatus m_status;
     std::optional<Project> m_project;
     Path m_tree;
+    // 取消で残った生成 Stamp は、Project の再読込後も次の Configure 成功まで利用しない
+    Path m_unconfirmedIdeTree;
     // 例外・停止失敗の最終 RAII 回収でも、Build Job を閉じてから Project の排他を解放する
     detail::BuildHandle m_lock;
     detail::BuildProcess m_build;
@@ -368,11 +395,17 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         if (!output.has_value())
             return Result<void>::failure(*output.try_error());
         Path executable;
+        GameAppSettings appSettings;
         if (a_purpose == GameBuildPurpose::App)
         {
+            auto saved = load_game_app_settings(*m_files, a_project);
+            if (!saved.has_value())
+                return Result<void>::failure(*saved.try_error());
+            appSettings = saved.take_value();
             const auto *platform = find_game_build_platform(a_target.platform);
-            auto file = output.try_value()->join(a_project.descriptor().applicationName +
-                                                 std::string(platform->applicationSuffix));
+            const auto &name = appSettings.executableName.empty() ? a_project.descriptor().applicationName
+                                                                  : appSettings.executableName;
+            auto file = output.try_value()->join(name + std::string(platform->applicationSuffix));
             if (!file.has_value())
                 return Result<void>::failure(*file.try_error());
             auto replaceable = check_replaceable(*m_files, *file.try_value());
@@ -380,8 +413,10 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
                 return replaceable;
             executable = file.take_value();
         }
-        // Engine を Root としていた旧 Cache は残し、Source Root が異なる新契約の Tree を使う
-        const auto treeSuffix = "WorkspaceV1/" + detail::build_path_identity(m_tools.engineRoot) + '/' +
+        // CMake の Source Root が変わる Assets 配置は、従来の生成先と分ける
+        const auto &configureRoot = a_purpose == GameBuildPurpose::App ? a_project.root() : a_project.ide_workspace();
+        const auto *workspaceVersion = configureRoot.utf8() == a_project.root().utf8() ? "WorkspaceV1/" : "WorkspaceV2/";
+        const auto treeSuffix = workspaceVersion + detail::build_path_identity(m_tools.engineRoot) + '/' +
                                 a_target.platform + '/' + a_target.architecture;
         auto ideTree = a_project.root().join("Intermediate/IDE/" + treeSuffix);
         auto appTree = a_project.root().join("Intermediate/EditorBuild/" + treeSuffix);
@@ -397,57 +432,70 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         auto lock = detail::acquire_build_lock(a_project.root());
         if (!lock.has_value())
             return Result<void>::failure(*lock.try_error());
-        auto workspace =
-            detail::prepare_game_workspace(*m_files, a_project, m_tools.engineRoot, *ideTree.try_value(),
-                                           *appTree.try_value(), a_target.platform, a_target.architecture);
+        Path distributionPrefix;
+        if (m_installation)
+        {
+            auto prefix = m_tools.engineRoot.join("ThirdParty/vcpkg_installed/x64-windows");
+            if (!prefix.has_value())
+            {
+                return Result<void>::failure(*prefix.try_error());
+            }
+            distributionPrefix = prefix.take_value();
+        }
+        auto workspace = detail::prepare_game_workspace(
+            *m_files, a_project, configureRoot, m_tools.engineRoot, *ideTree.try_value(), *appTree.try_value(),
+            a_target.platform, a_target.architecture, m_installation ? Path{} : m_tools.toolchainFile, distributionPrefix);
         if (!workspace.has_value())
             return workspace;
         auto directory = prepare_directory(*m_files, tree);
         if (!directory.has_value())
             return directory;
-        // Configure の Root と作業 Directory をゲーム側に揃え、Engine は SDK 依存として渡す
+        GameBuildStatus status;
+        status.target = a_target;
+        status.purpose = a_purpose;
+        status.outputDirectory = output.take_value();
+        status.executable = std::move(executable);
+        status.appSettings = std::move(appSettings);
+        if (a_purpose != GameBuildPurpose::App)
+        {
+            status.workspaceDirectory = configureRoot;
+        }
+        if (a_purpose == GameBuildPurpose::IdeProject)
+        {
+            if (m_unconfirmedIdeTree.utf8() != tree.utf8() &&
+                detail::is_game_workspace_current(*m_files, a_project, tree, m_tools.cmakeExecutable, m_tools.engineRoot))
+            {
+                status.state = GameBuildState::Succeeded;
+                status.log = "[Workspace reused] " + tree.utf8() + '\n';
+                m_status = std::move(status);
+                return Result<void>::success();
+            }
+        }
+        // Visual Studio が単独で再構成する場合も、同じ Preset から SDK と依存を解決する
         std::vector<std::string> arguments{"--preset",
                                            a_purpose == GameBuildPurpose::App ? "cue-app" : "cue-engine",
                                            "-S",
-                                           a_project.root().utf8(),
+                                           configureRoot.utf8(),
                                            "-B",
                                            tree.utf8(),
-                                           "-DCUE_GAME_PROJECT=" + a_project.file().utf8(),
-                                           "-DCUE_ENGINE_ROOT=" + m_tools.engineRoot.utf8(),
-                                           "-DCUE_GAME_PLATFORM=" + a_target.platform,
-                                           "-DCUE_GAME_ARCHITECTURE=" + a_target.architecture,
-                                           std::string("-DCUE_GAME_BUILD_APP=") +
-                                               (a_purpose == GameBuildPurpose::App ? "ON" : "OFF"),
-                                           "-DCMAKE_TOOLCHAIN_FILE=" + m_tools.toolchainFile.utf8(),
-                                           "-DBUILD_TESTING=OFF",
-                                           "-DCUE_BUILD_PERFORMANCE_TOOLS=OFF"};
-        if (m_installation)
-        {
-            auto prefix = m_tools.engineRoot.join("ThirdParty/vcpkg_installed/x64-windows");
-            if (!prefix.has_value())
-                return Result<void>::failure(*prefix.try_error());
-            // 配布 SDK の固定依存を使い、生成元の Toolchain / Registry を探索しない
-            arguments.push_back("-DCMAKE_TOOLCHAIN_FILE=");
-            arguments.push_back("-DCMAKE_PREFIX_PATH=" + prefix.try_value()->utf8());
-            arguments.push_back("-DCUE_DISTRIBUTION_BUILD=ON");
-        }
+                                           "-DCUE_GAME_PROJECT=" + a_project.file().utf8()};
         auto process =
-            detail::start_build_process(m_tools.cmakeExecutable, arguments, a_project.root(), m_tools.vcpkgRoot);
+            detail::start_build_process(m_tools.cmakeExecutable, arguments, configureRoot, m_tools.vcpkgRoot);
         if (!process.has_value())
             return Result<void>::failure(*process.try_error());
         // 全準備の成功後に旧結果を切り替え、開始前の入力失敗では再利用可能な結果を保つ
         m_project = a_project;
         m_tree = tree;
+        if (a_purpose != GameBuildPurpose::App)
+        {
+            m_unconfirmedIdeTree = tree;
+        }
         m_lock = lock.take_value();
         m_build = process.take_value();
         m_pendingLog.clear();
         m_isCancelRequested = false;
-        m_status = {};
-        m_status.target = a_target;
-        m_status.purpose = a_purpose;
-        m_status.outputDirectory = output.take_value();
-        m_status.executable = std::move(executable);
-        m_status.state = GameBuildState::Configuring;
+        status.state = GameBuildState::Configuring;
+        m_status = std::move(status);
         append_log("[Configure] " + m_tree.utf8() + '\n');
         return Result<void>::success();
     }
@@ -480,41 +528,74 @@ Result<void> WindowsGameBuildService::validate_app()
 {
     if (!m_project)
         return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.no_request"});
+    auto settings = load_game_app_settings(*m_files, *m_project);
+    if (!settings.has_value())
+        return Result<void>::failure(*settings.try_error());
+    if (*settings.try_value() != m_status.appSettings)
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.app_settings_changed"});
     auto startup = load_game_startup(*m_files, m_status.outputDirectory);
     if (!startup.has_value())
         return Result<void>::failure(*startup.try_error());
     const auto &value = *startup.try_value();
     const auto &project = m_project->descriptor();
-    auto expectedScene = project.startupScene
-                             ? Path::create("Content/" + project.startupScene->utf8())
-                             : Result<Path>::failure({ErrorCategory::InvalidState, "GameBuild.startup_scene"});
-    if (value.projectId != project.projectId || value.gameTarget != *project.gameTarget ||
+    const auto &expectedTitle = m_status.appSettings.windowTitle.empty() ? project.name : m_status.appSettings.windowTitle;
+    const auto expectedTextureBudget =
+        static_cast<std::uint64_t>(m_status.appSettings.gpuTextureBudgetMiB) * 1024 * 1024;
+    const auto *projectScene = m_project->startup_scene_file();
+    if (!project.gameTarget || !project.startupScene || !projectScene ||
+        value.projectId != project.projectId || value.gameTarget != *project.gameTarget ||
         value.applicationName != project.applicationName || value.platform != m_status.target.platform ||
         value.architecture != m_status.target.architecture ||
-        value.configuration != game_build_configuration_name(m_status.target.configuration) ||
-        !expectedScene.has_value() || value.startupScene.utf8() != expectedScene.try_value()->utf8())
+        value.windowTitle != expectedTitle || value.streamingGpuTextureBytes != expectedTextureBudget ||
+        value.lightingMode != m_status.appSettings.lightingMode ||
+        value.useScreenEdgeLod != m_status.appSettings.useScreenEdgeLod ||
+        value.useBillboardLod != m_status.appSettings.useBillboardLod ||
+        value.isVignetteEnabled != m_status.appSettings.isVignetteEnabled ||
+        value.configuration != game_build_configuration_name(m_status.target.configuration))
         return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_identity"});
     auto executable = require_type(*m_files, m_status.executable, FileType::Regular);
     if (!executable.has_value())
         return executable;
-    for (const auto *name : {"dxcompiler.dll", "dxil.dll", "EngineResources/Shader/Hlsl/StaticMesh.hlsl",
-                             "EngineResources/Shader/Hlsl/IndirectStaticMesh.hlsl",
-                             "EngineResources/Shader/Hlsl/FullscreenTriangle.hlsl"})
+    if (!value.startupSceneAssetId.empty())
     {
-        auto required = m_status.outputDirectory.join(name);
-        if (!required.has_value())
-            return Result<void>::failure(*required.try_error());
-        auto checked = require_type(*m_files, *required.try_value(), FileType::Regular);
-        if (!checked.has_value())
-            return checked;
-        for (auto parent = required.try_value()->parent(); parent.utf8() != m_status.outputDirectory.utf8();
-             parent = parent.parent())
-        {
-            auto directory = require_type(*m_files, parent, FileType::Directory);
-            if (!directory.has_value())
-                return directory;
-        }
+        // Package の起動設定を現在の制作 Scene と照合し、再指定前の成果物を起動しない
+        auto source = Scene::load(*m_files, *projectScene);
+        if (!source.has_value())
+            return Result<void>::failure(*source.try_error());
+        if (source.try_value()->descriptor().sceneId != value.startupSceneAssetId)
+            return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_scene_identity"});
+
+        auto id = AssetId::parse(value.startupSceneAssetId, AssetKind::Scene);
+        if (!id.has_value())
+            return Result<void>::failure(*id.try_error());
+        auto packFile = m_status.outputDirectory.join(k_gameAssetPack);
+        if (!packFile.has_value())
+            return Result<void>::failure(*packFile.try_error());
+        auto pack = AssetPack::open(*m_files, *packFile.try_value());
+        if (!pack.has_value())
+            return Result<void>::failure(*pack.try_error());
+        auto scene = Scene::load(*pack.try_value(), *id.try_value());
+        if (!scene.has_value())
+            return Result<void>::failure(*scene.try_error());
+        if (!pack.try_value()->uses_cooked_shaders())
+            return validate_legacy_shader_resources(*m_files, m_status.outputDirectory);
+
+        // Cook 済み Pack は配布 File に頼らず、Variant の索引と DXIL の格納状態を検証する
+        auto shaders = pack.try_value()->read_shaders();
+        if (!shaders.has_value())
+            return Result<void>::failure(*shaders.try_error());
+        if (shaders.try_value()->empty())
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.cooked_shaders_missing"});
+        return Result<void>::success();
     }
+
+    // 既存 App の設定では Content 内の相対 Path を制作 Project の起動指定と照合する
+    auto expectedScene = Path::create("Content/" + project.startupScene->utf8());
+    if (!expectedScene.has_value() || value.startupScene.utf8() != expectedScene.try_value()->utf8())
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_identity"});
+    auto resources = validate_legacy_shader_resources(*m_files, m_status.outputDirectory);
+    if (!resources.has_value())
+        return resources;
     auto scenePath = m_status.outputDirectory.join(value.startupScene);
     if (!scenePath.has_value())
         return Result<void>::failure(*scenePath.try_error());
@@ -601,7 +682,7 @@ Result<void> WindowsGameBuildService::poll()
         {
             if (m_status.purpose != GameBuildPurpose::App)
             {
-                m_status.workspaceDirectory = m_project->root();
+                m_unconfirmedIdeTree = {};
                 if (m_status.purpose == GameBuildPurpose::IdeProject)
                 {
                     m_status.state = GameBuildState::Succeeded;
@@ -618,8 +699,9 @@ Result<void> WindowsGameBuildService::poll()
                 "--target",
                 m_status.purpose == GameBuildPurpose::App ? "Cue.GameAppPackage" : "Cue.GameProjectBuild",
                 "--parallel"};
-            auto process =
-                detail::start_build_process(m_tools.cmakeExecutable, arguments, m_project->root(), m_tools.vcpkgRoot);
+            const auto &buildRoot = m_status.workspaceDirectory.is_empty() ? m_project->root()
+                                                                          : m_status.workspaceDirectory;
+            auto process = detail::start_build_process(m_tools.cmakeExecutable, arguments, buildRoot, m_tools.vcpkgRoot);
             if (!process.has_value())
                 return fail(*process.try_error());
             m_build = process.take_value();

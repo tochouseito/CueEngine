@@ -2,22 +2,58 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
 #include <ECS/ECSManager.h>
+#include <Foundation/GameInput.h>
+#include <RenderData/GameUi.h>
+#include <Runtime/CollisionEvent.h>
+#include <Runtime/PhysicsQuery.h>
 #include <Runtime/WorldHandle.h>
 #include <Runtime/WorldSystem.h>
+#include <Script/InputActionMap.h>
 #include <ScriptData/ScriptData.h>
 #include <ScriptRuntime/ScriptModule.h>
 
 namespace cue
 {
+class ResourceManager;
 class Scene;
 class World;
 
 /// @brief Host の診断配送先。World Owner 上で同期実行し、借用文字列を呼出し後に保持しない
 using scriptDiagnosticCallback = std::function<void(std::uint32_t, std::string_view)>;
+
+/// @brief GameSession が所有する Scene 管理を World Owner 上の Script から借りる
+struct ScriptSceneServices final
+{
+    std::function<Result<std::uint64_t>(SceneInstanceHandle, std::string_view)> request;
+    std::function<Result<std::uint64_t>(SceneInstanceHandle, std::string_view)> requestPrefab;
+    std::function<Result<std::uint32_t>(std::uint64_t)> status;
+    std::function<Result<SceneInstanceHandle>(std::uint64_t)> instance;
+    std::function<Result<void>(std::uint64_t)> cancel;
+    std::function<Result<void>(SceneInstanceHandle)> unload;
+    std::function<Result<void>(SceneInstanceHandle, std::shared_ptr<const struct MaterialResource>)> retainMaterial;
+};
+
+/// @brief GameSession の Mixer 操作を World Owner 上で同期要求する。実際の再生の完了は待たない
+/// 呼出中だけ Asset ID を借用する。非同期再生側へ渡す場合は、その側が ID を所有する
+struct ScriptAudioServices final
+{
+    std::function<Result<void>(std::string_view, float)> playSound;
+    std::function<Result<void>(ScriptAudioBus, float)> setVolume;
+};
+
+/// @brief Session が所有する物理機能を同じ World の Callback 中だけ借りる
+struct ScriptPhysicsServices final
+{
+    std::function<Result<std::optional<PhysicsRayHit>>(World &, const PhysicsRay &)> raycast;
+    std::function<Result<void>(World &, EntityHandle, math::float3)> addForce;
+    std::function<Result<void>(World &, EntityHandle, math::float3)> addImpulse;
+};
 
 /// @brief 一 Entity の Script 設定を所有する。実行 Instance は ScriptSystem が別に管理する
 /// Owner Thread でだけ変更する。構造変更と同じ Callback 中には設定を変更しない
@@ -50,14 +86,31 @@ class ScriptSystem final : public WorldSystem
     /// @brief 正常な停止は World::shutdown が行う。残った ABI Token も Module より先に破棄する
     ~ScriptSystem() override;
     /// @brief Module を一意所有する System を作る。World::add_system へ渡して使う
+    /// Asset Manager が指定された場合は System の停止と破棄まで借用する
     [[nodiscard]] static Result<std::unique_ptr<ScriptSystem>> create(std::unique_ptr<RuntimeGameModule> a_module,
-                                                                      scriptDiagnosticCallback a_report = {});
-    /// @brief 全割当を検証・生成する。非 Active / 無効な Script も型の不一致を検出する
+                                                                      scriptDiagnosticCallback a_report = {},
+                                                                      ResourceManager *a_assets = nullptr,
+                                                                      ScriptSceneServices a_scenes = {},
+                                                                      InputActionMap a_inputActions = {},
+                                                                      ScriptAudioServices a_audio = {});
+    /// @brief 全割当を検証・生成し、対象の start を終えてから on_enable を呼ぶ
+    /// 非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
+    /// @brief 追加 Scene の Script 設定を現在の Module と照合する。失敗時は World を変更しない
+    [[nodiscard]] Result<void> validate_scene(const Scene &a_scene) const;
     /// @brief 追加・削除を照合し、有効な Script を登録順で更新する
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
-    /// @brief 開始済み Script を逆順で一度だけ停止し、失敗しても全 Token の回収を試みる
-    /// Entity の削除後も呼ばれるため、stop の GameObject は既に無効な場合がある
+    /// @brief 更新後の接触を有効な双方の Script に通知する。World Owner 上の同じ固定 Tick から呼ぶ
+    /// 借用する Event は呼出中だけ参照し、失敗は World の回収に委ねる
+    [[nodiscard]] Result<void> dispatch_collision_events(World &a_world, std::span<const CollisionEvent> a_events);
+    /// @brief World Owner が更新の直前に所有値を設定する。更新後は空の値に戻す
+    void set_input_frame(const GameInputFrame &a_input) noexcept;
+    /// @brief World の初期化前に同じ World の物理窓口を設定する
+    void set_physics_services(ScriptPhysicsServices a_physics) noexcept;
+    /// @brief World Owner が直近 Tick の表示値を次の Tick まで借用する
+    [[nodiscard]] std::span<const GameUiWidget> game_ui() const noexcept;
+    /// @brief 有効な Script を無効化してから逆順で一度だけ停止し、失敗しても全 Token の回収を試みる
+    /// Entity の削除後も呼ばれるため、on_disable や stop の GameObject は既に無効な場合がある
     [[nodiscard]] Result<void> shutdown(World &a_world) override;
     /// @brief Owner の Update 前境界で設定を適用する。成功値は DLL setter も受理したことを表す
     /// Play Inspector 用。失敗後は Session を停止し、編集用 Scene へは書き戻さない

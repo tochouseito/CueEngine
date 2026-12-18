@@ -1,0 +1,256 @@
+#include <SceneRuntime/GameUiLayout.h>
+
+#include <algorithm>
+#include <array>
+#include <new>
+#include <utility>
+
+#include <Foundation/GameInput.h>
+#include <Runtime/Components/GameUiComponent.h>
+#include <Runtime/World.h>
+
+namespace cue
+{
+namespace
+{
+using uiRect = std::array<float, 4>;
+constexpr uiRect k_screen{0, 0, 1, 1};
+
+/// @brief World の更新と描画が共有する解決済み Element。ECS の参照を保持しない
+struct UiNode final
+{
+    EntityHandle entity;
+    GameUiElement element;
+    float value;
+    bool isHovered;
+    std::optional<std::size_t> parent;
+    std::optional<uiRect> rect;
+};
+
+/// @brief 丸めで右端・下端を超えない画面座標に収める
+[[nodiscard]] uiRect bound_to_screen(uiRect a_rect)
+{
+    a_rect[0] = std::clamp(a_rect[0], 0.0f, 1.0f);
+    a_rect[1] = std::clamp(a_rect[1], 0.0f, 1.0f);
+    a_rect[2] = std::clamp(a_rect[2], 0.0f, 1.0f - a_rect[0]);
+    a_rect[3] = std::clamp(a_rect[3], 0.0f, 1.0f - a_rect[1]);
+    return a_rect;
+}
+
+/// @brief 親の矩形を先に求め、子の Anchor または Canvas 配列を画面座標にする
+[[nodiscard]] uiRect arrange(std::vector<UiNode> &a_nodes, std::size_t a_index)
+{
+    auto &node = a_nodes[a_index];
+    if (node.rect)
+    {
+        return *node.rect;
+    }
+    const auto parent = node.parent ? arrange(a_nodes, *node.parent) : k_screen;
+    const auto &element = node.element;
+    const auto layout = node.parent ? a_nodes[*node.parent].element.childLayout : GameUiChildLayout::Free;
+    uiRect result = parent;
+    if (layout == GameUiChildLayout::Free)
+    {
+        result = {parent[0] + (element.anchor[0] * (1 - element.size[0]) + element.offset[0]) * parent[2],
+                  parent[1] + (element.anchor[1] * (1 - element.size[1]) + element.offset[1]) * parent[3],
+                  parent[2] * element.size[0], parent[3] * element.size[1]};
+    }
+    else
+    {
+        std::size_t count = 0;
+        std::size_t before = 0;
+        for (std::size_t sibling = 0; sibling < a_nodes.size(); ++sibling)
+        {
+            if (a_nodes[sibling].parent == node.parent)
+            {
+                ++count;
+                before += sibling < a_index ? 1u : 0u;
+            }
+        }
+        const std::size_t axis = layout == GameUiChildLayout::Horizontal ? 0u : 1u;
+        const float spacing = a_nodes[*node.parent].element.spacing;
+        const float gap = count > 1 ? parent[axis + 2] * spacing / static_cast<float>(count - 1) : 0.0f;
+        const float slot = count > 1 ? parent[axis + 2] * (1.0f - spacing) / static_cast<float>(count)
+                                     : parent[axis + 2];
+        result[axis] += (slot + gap) * static_cast<float>(before);
+        result[axis + 2] = slot;
+    }
+    node.rect = bound_to_screen(result);
+    return *node.rect;
+}
+
+/// @brief Active な Element を集め、最も近い UI 親と確定した矩形を保持する
+[[nodiscard]] Result<std::vector<UiNode>> arrange_ui(World &a_world)
+{
+    using uiResult = Result<std::vector<UiNode>>;
+    try
+    {
+        std::vector<UiNode> nodes;
+        auto collected = a_world.for_each<const GameUiComponent>(
+            [&](EntityHandle a_entity, const GameUiComponent &a_component) -> Result<void>
+            {
+                if (nodes.size() == k_maxGameUiWidgets)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "GameUi.element_capacity"});
+                }
+                nodes.push_back({a_entity, a_component.element, a_component.value, a_component.isHovered, {}, {}});
+                return Result<void>::success();
+            });
+        if (!collected.has_value())
+        {
+            return uiResult::failure(*collected.try_error());
+        }
+        std::ranges::sort(nodes, {}, [](const UiNode &a_node) { return a_node.entity.index; });
+        for (auto &node : nodes)
+        {
+            auto child = node.entity;
+            for (;;)
+            {
+                const auto parent = a_world.parent(child);
+                if (!parent.has_value())
+                {
+                    return uiResult::failure(*parent.try_error());
+                }
+                if (!*parent.try_value())
+                {
+                    break;
+                }
+                child = **parent.try_value();
+                const auto found = std::ranges::lower_bound(nodes, child.index, {},
+                                                            [](const UiNode &a_node) { return a_node.entity.index; });
+                if (found != nodes.end() && found->entity == child)
+                {
+                    node.parent = static_cast<std::size_t>(found - nodes.begin());
+                    break;
+                }
+            }
+        }
+        for (std::size_t index = 0; index < nodes.size(); ++index)
+        {
+            (void)arrange(nodes, index);
+        }
+        return uiResult::success(std::move(nodes));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return uiResult::failure({ErrorCategory::PlatformFailure, "GameUi.layout.allocation"});
+    }
+}
+
+/// @brief 操作を受ける要素だけを重なりの判定に残す
+[[nodiscard]] bool is_interactive(GameUiElementKind a_kind) noexcept
+{
+    return a_kind == GameUiElementKind::Button || a_kind == GameUiElementKind::Checkbox ||
+           a_kind == GameUiElementKind::Slider;
+}
+
+/// @brief 左上を含み、右下を除く領域で入力を判定する
+[[nodiscard]] bool contains(const uiRect &a_rect, float a_x, float a_y) noexcept
+{
+    return a_x >= a_rect[0] && a_x < a_rect[0] + a_rect[2] &&
+           a_y >= a_rect[1] && a_y < a_rect[1] + a_rect[3];
+}
+} // namespace
+
+Result<std::vector<GameUiWidget>> extract_game_ui(World &a_world)
+{
+    using widgetResult = Result<std::vector<GameUiWidget>>;
+    auto layout = arrange_ui(a_world);
+    if (!layout.has_value())
+    {
+        return widgetResult::failure(*layout.try_error());
+    }
+    try
+    {
+        std::vector<GameUiWidget> widgets;
+        const auto nodes = layout.take_value();
+        widgets.reserve(nodes.size());
+        for (const auto &node : nodes)
+        {
+            if (node.element.kind != GameUiElementKind::Canvas && valid_game_ui_rect(*node.rect))
+            {
+                // Canvas を除く保存値と Draw 種別の順序は同じ
+                const auto kind = static_cast<GameUiKind>(static_cast<unsigned>(node.element.kind) - 1u);
+                widgets.push_back({kind, *node.rect, node.element.text, node.value, node.isHovered,
+                                   node.element.textureAssetId});
+            }
+        }
+        return widgetResult::success(std::move(widgets));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return widgetResult::failure({ErrorCategory::PlatformFailure, "GameUi.snapshot.allocation"});
+    }
+}
+
+Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::optional<EntityHandle> &a_capture)
+{
+    auto layout = arrange_ui(a_world);
+    if (!layout.has_value())
+    {
+        return Result<bool>::failure(*layout.try_error());
+    }
+    const auto nodes = layout.take_value();
+    const auto find = [&](float a_x, float a_y) -> std::optional<EntityHandle>
+    {
+        for (const auto &node : nodes)
+        {
+            if (is_interactive(node.element.kind) && contains(*node.rect, a_x, a_y))
+            {
+                return node.entity;
+            }
+        }
+        return std::nullopt;
+    };
+    if (!a_input.isCaptured || a_input.didReset || !a_input.is_down(GameMouseButton::Left))
+    {
+        a_capture.reset();
+    }
+    const auto hovered = a_input.isCaptured && a_input.hasPointer ? find(a_input.pointerX, a_input.pointerY)
+                                                                 : std::nullopt;
+    const auto pressed = a_input.isCaptured && !a_input.didReset && a_input.hasPointerPress &&
+                         a_input.was_pressed(GameMouseButton::Left)
+        ? find(a_input.pointerPressX, a_input.pointerPressY) : std::nullopt;
+    bool consumed = false;
+    for (const auto &node : nodes)
+    {
+        auto component = a_world.get_component<GameUiComponent>(node.entity);
+        if (!component.has_value())
+        {
+            return Result<bool>::failure(*component.try_error());
+        }
+        auto &ui = **component.try_value();
+        ui.isHovered = hovered == node.entity;
+        const bool isPressed = pressed == node.entity;
+        switch (node.element.kind)
+        {
+        case GameUiElementKind::Button:
+            ui.value = isPressed ? 1.0f : 0.0f;
+            consumed = consumed || isPressed;
+            break;
+        case GameUiElementKind::Checkbox:
+            if (isPressed)
+            {
+                ui.value = ui.value >= 0.5f ? 0.0f : 1.0f;
+                consumed = true;
+            }
+            break;
+        case GameUiElementKind::Slider:
+            if (isPressed)
+            {
+                a_capture = node.entity;
+            }
+            if ((isPressed || a_capture == node.entity) && (*node.rect)[2] > 0)
+            {
+                const auto x = isPressed ? a_input.pointerPressX : a_input.pointerX;
+                ui.value = std::clamp((x - (*node.rect)[0]) / (*node.rect)[2], 0.0f, 1.0f);
+                consumed = true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return Result<bool>::success(consumed);
+}
+} // namespace cue
