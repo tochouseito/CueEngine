@@ -1569,6 +1569,8 @@ bool verify_skeletal_animation(cue::ISceneRenderer &a_renderer, const Capture &a
     auto second = a_snapshot.objects.front();
     second.world.values[3][1] = -0.85f;
     a_snapshot.objects.push_back(std::move(second));
+    // Line AA の被覆率は Adapter ごとに異なる。無彩色に近い背景と Mesh の上で色成分の差を検出する
+    constexpr unsigned int k_lineColorDifference = 24;
     const auto count_bones = [](const Capture &a_view, std::uint32_t a_x, std::uint32_t a_y)
     {
         std::uint32_t count = 0;
@@ -1580,7 +1582,10 @@ bool verify_skeletal_animation(cue::ISceneRenderer &a_renderer, const Capture &a
                 if (pixel.has_value())
                 {
                     const auto &rgb = *pixel.try_value();
-                    count += rgb[0] > 180 && rgb[1] > 140 && rgb[2] < 140 ? 1u : 0u;
+                    if (rgb[0] > rgb[2] + k_lineColorDifference && rgb[1] > rgb[2] + k_lineColorDifference)
+                    {
+                        ++count;
+                    }
                 }
             }
         }
@@ -1598,14 +1603,9 @@ bool verify_skeletal_animation(cue::ISceneRenderer &a_renderer, const Capture &a
     views.boneDebugObject.reset();
     CHECK(sample(5, 0.5, bones) && count_bones(a_scene, 34, 36) == 0);
 
-    // 一体目は旧時刻の姿勢、同じ Model の二体目は個別の停止位置を両方の View に使う
-    a_snapshot.objects[1].animation = cue::AnimationPlaybackFrame{{0, 0.5f, 1.0f, false, false}};
-    views.boneDebugObject = 1;
-    a_snapshot.lines = {{{-0.5f, 0.8f, 0.4f}, {0.5f, 0.8f, 0.4f}, {0.0f, 1.0f, 0.0f, 1.0f}}};
-    CHECK(sample(6, 0.0, bones) && bones[0][0] == initial[0][0] && bones[1][0] == initial[1][0]);
-    CHECK(count_bones(a_scene, 14, 36) == 0 && count_bones(a_scene, 34, 36) > 2);
-    const auto hasWorldLine = [](const Capture &a_view)
+    const auto count_world_line = [](const Capture &a_view)
     {
+        std::uint32_t count = 0;
         for (std::uint32_t y = 0; y < 32; ++y)
         {
             for (std::uint32_t x = 12; x < 52; ++x)
@@ -1614,16 +1614,24 @@ bool verify_skeletal_animation(cue::ISceneRenderer &a_renderer, const Capture &a
                 if (pixel.has_value())
                 {
                     const auto &rgb = *pixel.try_value();
-                    if (rgb[1] > 130 && rgb[0] < 70 && rgb[2] < 100)
+                    if (rgb[1] > rgb[0] + k_lineColorDifference && rgb[1] > rgb[2] + k_lineColorDifference)
                     {
-                        return true;
+                        ++count;
                     }
                 }
             }
         }
-        return false;
+        return count;
     };
-    CHECK(hasWorldLine(a_scene) && hasWorldLine(a_game));
+    CHECK(count_world_line(a_scene) == 0 && count_world_line(a_game) == 0);
+
+    // 一体目は旧時刻の姿勢、同じ Model の二体目は個別の停止位置を両方の View に使う
+    a_snapshot.objects[1].animation = cue::AnimationPlaybackFrame{{0, 0.5f, 1.0f, false, false}};
+    views.boneDebugObject = 1;
+    a_snapshot.lines = {{{-0.5f, 0.8f, 0.4f}, {0.5f, 0.8f, 0.4f}, {0.0f, 1.0f, 0.0f, 1.0f}}};
+    CHECK(sample(6, 0.0, bones) && bones[0][0] == initial[0][0] && bones[1][0] == initial[1][0]);
+    CHECK(count_bones(a_scene, 14, 36) == 0 && count_bones(a_scene, 34, 36) > 2);
+    CHECK(count_world_line(a_scene) >= 6 && count_world_line(a_game) >= 6);
     return true;
 }
 

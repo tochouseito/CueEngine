@@ -116,10 +116,10 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     // 初回描画での WARP の描画資源と Shader の準備を、子 Process の停止確認の期限に含めない
     const auto initialFrame = host.step();
     CUE_EMBEDDED_CHECK(initialFrame.has_value() && *initialFrame.try_value());
-    // 初期表示中は次の Frame でも WARP の準備に時間がかかるため、初回の Describe にだけ余裕を持たせる
+    // 最初の WARP 描画で影の Pipeline を準備する Frame を跨いで、Describe の終了を確認する。
     CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Stopped ||
                        wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; },
-                                   std::chrono::seconds(30)));
+                                   std::chrono::seconds(90)));
     CUE_EMBEDDED_CHECK(host.start_play().has_value());
     CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_view_snapshot() != nullptr; }));
     CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Running);

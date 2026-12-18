@@ -662,7 +662,7 @@ if(WIN32)
         Cue.EditorHost Cue.Renderer.DX12 Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Editor.ProjectSwitch COMMAND CueEditorProjectSwitchTests)
     # Single と Worker の各ケースが WARP Renderer を初期化する。
-    set_tests_properties(Cue.Editor.ProjectSwitch PROPERTIES TIMEOUT 240)
+    set_tests_properties(Cue.Editor.ProjectSwitch PROPERTIES TIMEOUT 300)
     cue_copy_shader_runtime(CueEditorProjectSwitchTests)
     add_executable(CueEditorSceneViewDebugTests EditorHost/EditorSceneViewDebugTests.cpp)
     target_include_directories(CueEditorSceneViewDebugTests PRIVATE ../Source/EditorHost/Private)
@@ -835,7 +835,8 @@ if(WIN32)
     add_test(NAME Cue.Editor.EmbeddedPlay COMMAND CueEditorEmbeddedPlayTests
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> $<TARGET_FILE:CuePlayProtocolFixture>)
     # WARP で初回描画を含む複数の Editor Host を起動し、Play の正常・異常経路を検証する
-    set_tests_properties(Cue.Editor.EmbeddedPlay PROPERTIES TIMEOUT 120)
+    # 障害ごとに WARP と影描画の Pipeline を再初期化する。
+    set_tests_properties(Cue.Editor.EmbeddedPlay PROPERTIES TIMEOUT 300)
     cue_copy_shader_runtime(CueEditorEmbeddedPlayTests)
     cue_copy_editor_fonts(CueEditorEmbeddedPlayTests)
 
