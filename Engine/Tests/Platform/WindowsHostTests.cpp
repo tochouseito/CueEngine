@@ -579,7 +579,18 @@ int test_display_settings(bool a_tryExclusive)
         return cue::Result<void>::success();
     };
     cue::WindowsHost host(std::move(config));
-    if (!host.initialize().has_value() || !window)
+    const auto logError = [](const cue::Error &a_error)
+    {
+        std::fprintf(stderr, "Display operation=%s category=%u native=%lld\n", a_error.operation.c_str(),
+                     static_cast<unsigned>(a_error.category), static_cast<long long>(a_error.nativeCode));
+    };
+    const auto initialized = host.initialize();
+    if (!initialized.has_value())
+    {
+        logError(*initialized.try_error());
+        return 1;
+    }
+    if (!window)
     {
         return 1;
     }
@@ -588,26 +599,93 @@ int test_display_settings(bool a_tryExclusive)
     using R = cue::HardwareReason;
     const auto initial = host.hardware_snapshot();
     const auto gpu = initial.status(F::GraphicsDevice);
+    const auto logFeature = [](const char *a_name, cue::HardwareFeatureStatus a_status)
+    {
+        std::fprintf(stderr, "Display %s supported=%d available=%d requested=%d enabled=%d reason=%u\n", a_name,
+                     a_status.isSupported, a_status.isAvailable, a_status.isRequested, a_status.isEnabled,
+                     static_cast<unsigned>(a_status.reason));
+    };
     if (!gpu.isRequested || (!gpu.isEnabled && gpu.reason != R::SoftwareFallback) ||
         !initial.status(F::HighResolutionTimer).isRequested || initial.status(F::Tearing).isEnabled ||
         !initial.status(F::Keyboard).isRequested || !initial.status(F::Mouse).isRequested)
     {
+        logFeature("GPU", gpu);
+        logFeature("Timer", initial.status(F::HighResolutionTimer));
+        logFeature("Tearing", initial.status(F::Tearing));
+        logFeature("Keyboard", initial.status(F::Keyboard));
+        logFeature("Mouse", initial.status(F::Mouse));
         return 11;
     }
-    const auto apply = [&](cue::DisplaySettings a_value)
+    const auto step = [&]()
     {
-        if (!host.request_display_settings(a_value).has_value())
+        const auto result = host.step();
+        if (!result.has_value())
         {
+            logError(*result.try_error());
             return false;
         }
-        for (int i = 0; i < 60 && host.has_pending_performance_settings(); ++i)
+        if (!*result.try_value())
         {
-            if (!host.step().has_value())
+            std::fprintf(stderr, "Display window closed during step\n");
+            return false;
+        }
+        return true;
+    };
+    const auto apply = [&](cue::DisplaySettings a_value)
+    {
+        std::fprintf(stderr, "Display request mode=%u size=%ux%u monitor=%u vsync=%d tearing=%d\n",
+                     static_cast<unsigned>(a_value.mode), a_value.width, a_value.height, a_value.monitor,
+                     a_value.isVSyncEnabled, a_value.isTearingAllowed);
+        const auto requested = host.request_display_settings(a_value);
+        if (!requested.has_value())
+        {
+            logError(*requested.try_error());
+            return false;
+        }
+        // WARP や仮想デスクトップでは Pump 回数から表示枠の準備完了を判断できない
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (host.has_pending_performance_settings() && std::chrono::steady_clock::now() < deadline)
+        {
+            if (!step())
             {
                 return false;
             }
         }
-        return !host.has_pending_performance_settings() && host.step().has_value() && host.step().has_value();
+        if (host.has_pending_performance_settings())
+        {
+            std::fprintf(stderr, "Display timed out draining the previous settings\n");
+            return false;
+        }
+        // Resize 通知の処理だけで step が戻る場合もある。新設定で描画が完了してから寸法を検査する
+        const auto before = host.frame_progress();
+        if (!before.has_value())
+        {
+            logError(*before.try_error());
+            return false;
+        }
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!step())
+            {
+                return false;
+            }
+            const auto progress = host.frame_progress();
+            if (!progress.has_value())
+            {
+                logError(*progress.try_error());
+                return false;
+            }
+            if (progress.try_value()->renderedFrames > before.try_value()->renderedFrames)
+            {
+                const auto size = window->client_size();
+                const auto display = host.display_settings();
+                std::fprintf(stderr, "Display applied mode=%u client=%ux%u monitor=%u\n",
+                             static_cast<unsigned>(display.mode), size.width, size.height, display.monitor);
+                return true;
+            }
+        }
+        std::fprintf(stderr, "Display timed out waiting for the first rendered frame\n");
+        return false;
     };
     if (!apply({640, 360, 60, cue::DisplayMode::Borderless, 0, 0, 4, 3}) ||
         host.display_settings().mode != cue::DisplayMode::Borderless)
@@ -619,6 +697,7 @@ int test_display_settings(bool a_tryExclusive)
         const auto handle = cue::borrow_windows_window_handle(*window);
         if (!handle.has_value())
         {
+            logError(*handle.try_error());
             return 9;
         }
         // 排他テストを明示した場合だけ前面化を試し、他の画面が前面なら失敗の要因を記録する
@@ -626,8 +705,7 @@ int test_display_settings(bool a_tryExclusive)
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
         while (GetForegroundWindow() != hwnd && std::chrono::steady_clock::now() < deadline)
         {
-            auto step = host.step();
-            if (!step.has_value() || !*step.try_value())
+            if (!step())
             {
                 return 10;
             }
@@ -638,6 +716,7 @@ int test_display_settings(bool a_tryExclusive)
         const auto output = window->display_info();
         if (!output.has_value())
         {
+            logError(*output.try_error());
             return 6;
         }
         const auto size = output.try_value()->resolution;
@@ -661,6 +740,7 @@ int test_display_settings(bool a_tryExclusive)
     const auto vsync = host.hardware_snapshot().status(F::Tearing);
     if (vsync.isAvailable || vsync.isEnabled || (vsync.isSupported && vsync.reason != R::Incompatible))
     {
+        logFeature("VSync Tearing", vsync);
         return 12;
     }
     if (!apply({480, 360, 90, cue::DisplayMode::Windowed, 0, 0, 16, 9, false, true}))
@@ -671,13 +751,22 @@ int test_display_settings(bool a_tryExclusive)
     if (!tearing.isRequested || tearing.isEnabled != tearing.isAvailable ||
         (!tearing.isEnabled && tearing.reason != R::Unsupported && tearing.reason != R::InitializationFailed))
     {
+        logFeature("Windowed Tearing", tearing);
         return 14;
     }
-    if (!apply({640, 480, 60, cue::DisplayMode::Windowed, 256}) || host.display_settings().monitor != 0)
+    if (!apply({640, 480, 60, cue::DisplayMode::Windowed, 256}) || host.display_settings().monitor != 0 ||
+        host.display_settings().width != window->client_size().width || host.display_settings().width > 640 ||
+        host.display_settings().height != window->client_size().height || host.display_settings().height > 480)
     {
         return 4;
     }
-    return host.shutdown().has_value() ? 0 : 5;
+    const auto stopped = host.shutdown();
+    if (!stopped.has_value())
+    {
+        logError(*stopped.try_error());
+        return 5;
+    }
+    return 0;
 }
 
 /// @brief GPU を明示的に停止し、単一 Thread でも二枠を投入してから Pump へ戻ることを確認する
@@ -984,11 +1073,13 @@ int main(int a_count, char **a_arguments)
 {
     if (a_count == 2 && std::string_view(a_arguments[1]) == "--display")
     {
-        return test_display_settings(false);
+        const int result = test_display_settings(false);
+        return result == 0 ? 0 : report_failure("display", result);
     }
     if (a_count == 2 && std::string_view(a_arguments[1]) == "--display-exclusive")
     {
-        return test_display_settings(true);
+        const int result = test_display_settings(true);
+        return result == 0 ? 0 : report_failure("display exclusive", result);
     }
     if (a_count == 2 && std::string_view(a_arguments[1]) == "--startup-content")
     {

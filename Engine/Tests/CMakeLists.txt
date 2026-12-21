@@ -567,7 +567,7 @@ if(WIN32)
     target_link_libraries(CuePerformanceSettingsIntegrationTests PRIVATE Cue.EditorHost Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.EditorHost.PerformanceSettings COMMAND CuePerformanceSettingsIntegrationTests)
     # 各設定切替で描画 Graph を再構築するため、WARP での合計時間を確保する。
-    set_tests_properties(Cue.EditorHost.PerformanceSettings PROPERTIES TIMEOUT 300)
+    set_tests_properties(Cue.EditorHost.PerformanceSettings PROPERTIES TIMEOUT 600)
 
     # Editor 起動時の Workspace 生成が、追跡済み Sample の Directory に書き込まないようにする
     set(taskProjectFixtures "${CMAKE_CURRENT_BINARY_DIR}/ProjectFixtures")
@@ -581,12 +581,11 @@ if(WIN32)
     add_test(NAME Cue.EditorHost.Process COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain
              "${taskEditorSample}/RotateCube.cueproj")
     add_test(NAME Cue.EditorHost.NoProject COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain)
-    set_tests_properties(Cue.EditorHost.NoProject PROPERTIES TIMEOUT 15)
     # GPU Resize の成否と区別し、Worker 表示中の Window 状態変更と終了応答を確認する
     add_test(NAME Cue.EditorHost.ResizeMinimizeRestore
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --resize
              "${taskEditorSample}/RotateCube.cueproj")
-    set_tests_properties(Cue.EditorHost.ResizeMinimizeRestore PROPERTIES TIMEOUT 240)
+    set_tests_properties(Cue.EditorHost.ResizeMinimizeRestore PROPERTIES TIMEOUT 270)
     # 実行 File の配置先とは別の CWD から、相対 Project 引数で起動する
     add_test(NAME Cue.EditorHost.ProjectRelative
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain "RotateCube/RotateCube.cueproj")
@@ -608,8 +607,9 @@ if(WIN32)
     add_test(NAME Cue.EditorHost.ProjectUnicode
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --sustain
                      "${taskProjectFixture}/回転 Cube.cueproj")
-    set_tests_properties(Cue.EditorHost.Process Cue.EditorHost.ProjectRelative Cue.EditorHost.ProjectUnicode
-        PROPERTIES TIMEOUT 150)
+    # Window の表示と応答を合わせて 120 秒、終了まで 60 秒の上限に起動分の余裕を持たせる
+    set_tests_properties(Cue.EditorHost.Process Cue.EditorHost.NoProject Cue.EditorHost.ProjectRelative
+        Cue.EditorHost.ProjectUnicode PROPERTIES TIMEOUT 210)
     add_test(NAME Cue.EditorHost.ProjectMissingArgument
              COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --project-failure)
     add_test(NAME Cue.EditorHost.ProjectMissingFile

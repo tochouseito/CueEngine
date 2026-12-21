@@ -16,6 +16,9 @@
 
 namespace
 {
+// WARP では初回描画と描画枠数の切り替え時に Pipeline の準備を待つ
+constexpr auto k_rendererReadyTimeout = std::chrono::seconds(120);
+
 /// @brief 設定適用の境界と次の描画まで Pump を継続する
 bool advance_until(cue::EditorHost &a_host, std::uint64_t a_after, std::chrono::milliseconds a_timeout)
 {
@@ -82,9 +85,7 @@ int test_reconfiguration()
         std::fprintf(stderr, "initialize editor failed: %s\n", initialized.try_error()->operation.c_str());
         return 1;
     }
-    // 最初の描画と枠の再構成では、WARP での Pipeline 準備も含めて Frame の進行を待つ。
-    constexpr auto k_sceneFrameTimeout = std::chrono::seconds(30);
-    if (!advance_until(host, 0, k_sceneFrameTimeout))
+    if (!advance_until(host, 0, k_rendererReadyTimeout))
     {
         return 1;
     }
@@ -106,7 +107,7 @@ int test_reconfiguration()
             auto before = host.frame_progress();
             if (!before.has_value() || !host.request_performance_settings(request).has_value() ||
                 !host.has_pending_performance_settings() ||
-                !advance_until(host, before.try_value()->submittedFrames, k_sceneFrameTimeout))
+                !advance_until(host, before.try_value()->submittedFrames, k_rendererReadyTimeout))
             {
                 return 2;
             }
@@ -210,7 +211,7 @@ int test_explicit_settings_without_persistence()
         auto applied = host.performance_settings();
         const auto changed = cue::performance_preset(cue::PerformancePreset::LowLatency);
         if (!applied.has_value() || *applied.try_value() != initial ||
-            !host.request_performance_settings(changed).has_value() || !advance_until(host, 0, std::chrono::seconds(3)))
+            !host.request_performance_settings(changed).has_value() || !advance_until(host, 0, k_rendererReadyTimeout))
         {
             return 5;
         }
@@ -291,7 +292,9 @@ int test_simulation_settings()
                    : cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Test.interpolation"});
     };
     cue::EditorHost host(std::move(config));
-    if (!host.initialize().has_value() || !advance_until(host, 10, std::chrono::seconds(3)))
+    // 初回描画の準備時間と、準備後の固定更新の進行を分けて確認する
+    if (!host.initialize().has_value() || !advance_until(host, 0, k_rendererReadyTimeout) ||
+        !advance_until(host, 10, std::chrono::seconds(3)))
     {
         return 1;
     }

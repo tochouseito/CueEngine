@@ -107,7 +107,8 @@ void refresh_input_devices(HardwareManager &a_hardware) noexcept
 }
 
 /// @brief Window Owner で枠を切り替える。排他の場合もまず対象モニターに移して DXGI に渡す
-[[nodiscard]] Result<WindowSize> place_game_window(HWND a_window, const DisplaySettings &a_display)
+[[nodiscard]] Result<WindowSize> place_game_window(HWND a_window, const DisplaySettings &a_display,
+                                                  bool a_fitWorkArea = false)
 {
     using SizeResult = Result<WindowSize>;
     WindowDpiScope dpi;
@@ -158,8 +159,11 @@ void refresh_input_devices(HardwareManager &a_hardware) noexcept
                 return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.frame", GetLastError()});
             }
             const auto &work = info.rcWork;
-            const LONG w = bounds.right - bounds.left;
-            const LONG h = bounds.bottom - bounds.top;
+            // 代替表示では要求寸法を上限にし、枠を含めて小さな画面にも収める
+            const LONG w = a_fitWorkArea ? std::min(bounds.right - bounds.left, work.right - work.left)
+                                         : bounds.right - bounds.left;
+            const LONG h = a_fitWorkArea ? std::min(bounds.bottom - bounds.top, work.bottom - work.top)
+                                         : bounds.bottom - bounds.top;
             const LONG x = work.left + (work.right - work.left - w) / 2;
             const LONG y = std::max(work.top, work.top + (work.bottom - work.top - h) / 2);
             bounds = {x, y, x + w, y + h};
@@ -171,7 +175,8 @@ void refresh_input_devices(HardwareManager &a_hardware) noexcept
         }
         RECT client{};
         if (GetClientRect(a_window, &client) && client.right > 0 && client.bottom > 0 &&
-            (!framed || (client.right == LONG(a_display.width) && client.bottom == LONG(a_display.height))))
+            (!framed || a_fitWorkArea ||
+             (client.right == LONG(a_display.width) && client.bottom == LONG(a_display.height))))
         {
             return SizeResult::success({std::uint32_t(client.right), std::uint32_t(client.bottom)});
         }
@@ -1820,13 +1825,13 @@ Result<void> WindowsHost::apply_pending_settings()
                 swap.display.mode = DisplayMode::Windowed;
                 swap.display.monitor = 0;
                 swap.display.refreshHz = 0;
-                swap.display.width = 1280;
-                swap.display.height = 720;
-                placed = place_game_window(window, swap.display);
+                placed = place_game_window(window, swap.display, true);
                 if (!placed.has_value())
                 {
                     return Result<void>::failure(*placed.try_error());
                 }
+                swap.display.width = placed.try_value()->width;
+                swap.display.height = placed.try_value()->height;
             }
             const auto size = placed.take_value();
             swap.width = size.width;

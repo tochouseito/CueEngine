@@ -60,6 +60,16 @@ HRESULT query_shader_model(ID3D12Device &a_device, GraphicsVersion &a_version) n
     return DXGI_ERROR_UNSUPPORTED;
 }
 
+/// @brief 画面出力を持つ Basic Render Driver は Software Flag が付かない場合も実 GPU の候補から除く
+constexpr bool is_software_adapter_desc(UINT a_flags, std::wstring_view a_description) noexcept
+{
+    return (a_flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || a_description == L"Microsoft Basic Render Driver";
+}
+
+static_assert(is_software_adapter_desc(0, L"Microsoft Basic Render Driver"));
+static_assert(is_software_adapter_desc(DXGI_ADAPTER_FLAG_SOFTWARE, L"Software Adapter"));
+static_assert(!is_software_adapter_desc(0, L"Hardware Adapter"));
+
 /// @brief Device 喪失やメモリ不足を非対応として別 Adapter や WARP で隠さない
 constexpr bool is_device_failure(HRESULT a_status) noexcept
 {
@@ -196,7 +206,7 @@ Result<std::unique_ptr<DX12RenderDevice>> DX12RenderDevice::create(AdapterSelect
             {
                 return DeviceResult::failure(gpu_error("IDXGIAdapter.GetDesc1", result));
             }
-            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+            if (is_software_adapter_desc(desc.Flags, desc.Description))
             {
                 continue;
             }

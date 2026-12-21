@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <RHI/RenderDevice.h>
@@ -24,7 +25,8 @@ int main()
     // 選択した Adapter の種類と Device の LUID が同じ実体を指すことを確認する
     DXGI_ADAPTER_DESC1 desc{};
     if (FAILED(renderDevice->adapter()->GetDesc1(&desc)) ||
-        renderDevice->is_warp() != ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0))
+        renderDevice->is_warp() != ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                                    std::wstring_view(desc.Description) == L"Microsoft Basic Render Driver"))
     {
         return 3;
     }

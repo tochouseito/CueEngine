@@ -99,10 +99,9 @@ int exercise_window_states(HWND a_window, HANDLE a_process, DWORD a_timeout)
 }
 
 /// @brief WARP の初回 Pipeline 構築を跨ぎ、Window の Message Pump が再び応答できるまで待つ。
-bool wait_for_window_response(HWND a_window, HANDLE a_process, DWORD a_timeout)
+bool wait_for_window_response(HWND a_window, HANDLE a_process, ULONGLONG a_deadline)
 {
-    const auto deadline = GetTickCount64() + a_timeout;
-    while (GetTickCount64() < deadline)
+    while (GetTickCount64() < a_deadline)
     {
         if (WaitForSingleObject(a_process, 0) != WAIT_TIMEOUT || !IsWindow(a_window))
         {
@@ -131,6 +130,7 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     const bool isResizeMode = a_argumentCount >= 3 && std::wcscmp(a_arguments[2], L"--resize") == 0;
     const bool isSustainMode = a_argumentCount >= 3 && std::wcscmp(a_arguments[2], L"--sustain") == 0;
     const bool isProjectWindow = a_argumentCount == 4 && !isFailureMode;
+    const bool isEditorWindow = isProjectWindow || isSustainMode;
     if (a_argumentCount >= 3 && !isResizeMode && !isSustainMode && !isFailureMode)
     {
         return 1;
@@ -158,9 +158,12 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
         return 2;
     }
 
-    // 製品 Process の表示 Window を期限付きで待つ
+    // Editor は Project 指定の有無を問わず、Window 表示前にも WARP の初期化が走る
+    // Window 検出と Message Pump の応答には同じ起動期限を使う
+    const auto startupBegin = GetTickCount64();
+    const auto startupDeadline = startupBegin + (isEditorWindow ? 120'000 : 5'000);
     WindowSearch search{process.dwProcessId};
-    for (int attempt = 0; attempt < 200 && !search.handle; ++attempt)
+    while (!search.handle && GetTickCount64() < startupDeadline)
     {
         if (WaitForSingleObject(process.hProcess, 0) != WAIT_TIMEOUT)
         {
@@ -174,6 +177,10 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     }
 
     int result = search.handle ? 0 : 3;
+    if (!search.handle)
+    {
+        std::fprintf(stderr, "Host window not found after %llu ms\n", GetTickCount64() - startupBegin);
+    }
     if (result == 0 && isFailureMode)
     {
         // Project 検証失敗は起動 Error の Dialog だけを表示し、通常の Editor Window を生成しない
@@ -195,7 +202,7 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
         }
     }
     // 起動 Scene の Renderer が初期化されると、Window が応答できるようになる。
-    if (result == 0 && isProjectWindow && !wait_for_window_response(search.handle, process.hProcess, 60'000))
+    if (result == 0 && isEditorWindow && !wait_for_window_response(search.handle, process.hProcess, startupDeadline))
     {
         std::fputs("Editor window did not respond after initialization\n", stderr);
         result = 11;
@@ -216,7 +223,7 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     {
         result = 3;
     }
-    const DWORD closeTimeout = isProjectWindow ? 60'000 : 5'000;
+    const DWORD closeTimeout = isEditorWindow ? 60'000 : 5'000;
     if (result == 0 && WaitForSingleObject(process.hProcess, closeTimeout) != WAIT_OBJECT_0)
     {
         std::fprintf(stderr, "Host did not exit within %lu ms after WM_CLOSE\n", closeTimeout);
