@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <span>
+#include <string_view>
 
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12PipelineManager.h>
@@ -22,28 +23,42 @@ struct Ray final
     std::uint32_t mask = 0xff;
 };
 static_assert(sizeof(Ray) == 36);
+
+/// @brief CTest の非対応コード 77 と失敗した行番号を区別する
+[[nodiscard]] int failure(int a_line)
+{
+    std::fprintf(stderr, "RayScene failed at line %d\n", a_line);
+    return 1;
+}
 } // namespace
 
 /// @brief 二つの BLAS と三つの Instance で距離、マスク、変換、入力資源の引継ぎを検証する
-int main()
+int main(int a_count, char **a_args)
 {
     using namespace cue;
     using namespace cue::dx12;
-    auto deviceResult = DX12RenderDevice::create();
+    const bool useWarp = a_count == 2 && std::string_view(a_args[1]) == "--warp";
+    if (a_count != 1 && !useWarp)
+    {
+        return failure(__LINE__);
+    }
+    std::fprintf(stderr, "RayScene: creating device (%s)\n", useWarp ? "WARP" : "hardware preferred");
+    auto deviceResult = DX12RenderDevice::create(useWarp ? AdapterSelection::Warp : AdapterSelection::HardwarePreferred);
     if (!deviceResult.has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     auto device = deviceResult.take_value();
     auto details = device->query_info();
     if (!details.has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
-    std::printf("Adapter: %s\n", details.try_value()->adapterName.c_str());
+    std::fprintf(stderr, "Adapter: %s, software=%d, inline=%d\n", details.try_value()->adapterName.c_str(),
+                 device->is_warp(), details.try_value()->hasInlineRayTracing.value_or(false));
     if (!details.try_value()->hasInlineRayTracing.value_or(false))
     {
-        std::printf("DXR 1.1 or Shader Model 6.5 unavailable.\n");
+        std::fprintf(stderr, "RayScene requires a hardware adapter with DXR 1.1 and Shader Model 6.5.\n");
         return 77;
     }
     auto &native = *device->device();
@@ -52,18 +67,18 @@ int main()
     auto manager = DX12PipelineManager::create(*device);
     if (!queues.has_value() || !commands.has_value() || !manager.has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     auto queue = (*queues.try_value())->acquire(QueueType::Graphics);
     auto command = (*commands.try_value())->acquire(QueueType::Graphics);
     if (!queue.has_value() || !command.has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     auto *context = dynamic_cast<DX12GpuCommandContext *>(command.try_value()->get());
     if (!context)
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
 
     // 先頭に未使用要素を置いた VB／IB。二つの区画で 16／32 bit Index を使い分ける
@@ -75,7 +90,7 @@ int main()
         !(*vb.try_value())->write(0, std::as_bytes(std::span{k_vertices})).has_value() ||
         !(*ib.try_value())->write(0, std::as_bytes(std::span{k_indices})).has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     DX12RayGeometry triangle{(*vb.try_value())->resource(), (*ib.try_value())->resource(), 12, 2, 3, 3};
     std::array geometries{triangle, triangle};
@@ -93,13 +108,14 @@ int main()
     if (DX12RayScene::build(*context, bad, instances).has_value() ||
         DX12RayScene::build(*context, geometries, invalid).has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
+    std::fprintf(stderr, "RayScene: building acceleration structures\n");
     auto sceneResult = DX12RayScene::build(*context, geometries, instances);
     if (!sceneResult.has_value())
     {
         std::printf("%s\n", sceneResult.try_error()->operation.c_str());
-        return __LINE__;
+        return failure(__LINE__);
     }
     vb.try_value()->reset();
     ib.try_value()->reset();
@@ -109,12 +125,13 @@ int main()
     if (scene->refit(*context, std::span{instances}.first(2)).has_value() ||
         scene->refit(*context, invalid).has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
+    std::fprintf(stderr, "RayScene: refitting TLAS\n");
     auto updated = scene->refit(*context, instances);
     if (!updated.has_value() || (*updated.try_value())->top_level().resource() == scene->top_level().resource())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     scene = updated.take_value();
 
@@ -136,25 +153,26 @@ int main()
     if (!input.has_value() || !output.has_value() || !readback.has_value() ||
         !(*input.try_value())->write(0, std::as_bytes(std::span{rays})).has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     auto pipelines = manager.take_value();
     auto root = pipelines->create_root_signature(
         {"Ray Search", {{RootParameterType::ShaderResource}, {RootParameterType::ShaderResource, ShaderVisibility::All, 1},
                         {RootParameterType::UnorderedAccess}, {RootParameterType::Constants}}});
+    std::fprintf(stderr, "RayScene: compiling query shader\n");
     auto shader = pipelines->create_shader_blob(
         {"Ray Search", "Hlsl/SceneRayQuery.hlsl", "cs_main", ShaderStage::Compute, "cs_6_5"});
     if (!root.has_value() || !shader.has_value())
     {
         std::printf("%s\n", root.has_value() ? shader.try_error()->operation.c_str() : root.try_error()->operation.c_str());
-        return __LINE__;
+        return failure(__LINE__);
     }
     auto pipeline = pipelines->create_compute_pipeline({"Ray Search", *root.try_value(), *shader.try_value()});
     if (!pipeline.has_value() || !pipelines->bind_compute(*context, *pipeline.try_value()).has_value() ||
         scene->bind_compute(*context, *pipelines, *pipeline.try_value(), 2).has_value() ||
         !scene->bind_compute(*context, *pipelines, *pipeline.try_value(), 0).has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     scene.reset();
     auto *list = context->command_list();
@@ -172,14 +190,16 @@ int main()
     list->CopyResource((*readback.try_value())->resource(), result);
     if (!context->close().has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
+    std::fprintf(stderr, "RayScene: submitting queries\n");
     auto fence = (*commands.try_value())->submit(**queue.try_value(), *context);
+    std::fprintf(stderr, "RayScene: reading back results\n");
     std::array<std::uint32_t, 5> actual{};
     if (!fence.has_value() || !(*fence.try_value())->wait().has_value() ||
         !(*readback.try_value())->read(0, std::as_writable_bytes(std::span{actual})).has_value())
     {
-        return __LINE__;
+        return failure(__LINE__);
     }
     std::printf("DXR instance IDs: %u %u %u %u %u\n", actual[0], actual[1], actual[2], actual[3], actual[4]);
     return actual == expected ? 0 : __LINE__;

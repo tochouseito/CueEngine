@@ -386,7 +386,10 @@ Result<RenderDeviceInfo> DX12RenderDevice::query_info() const
         if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))))
         {
             info.hasRayTracing = options5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
-            info.hasInlineRayTracing = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 && info.shaderModel &&
+            // WARP は Tier 1.1 を報告しても既知の交差を見落とす場合がある
+            // 生の DXR 対応状況は維持し、Scene の Inline RayQuery は実 GPU に限定する
+            info.hasInlineRayTracing = !m_isWarp && options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
+                                       info.shaderModel &&
                                        (info.shaderModel->major > 6 ||
                                         (info.shaderModel->major == 6 && info.shaderModel->minor >= 5));
             info.renderPassTier = static_cast<std::uint32_t>(options5.RenderPassesTier);

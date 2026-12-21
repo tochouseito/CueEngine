@@ -94,7 +94,7 @@ int main()
     }
     auto warpInfo = ownedDevice->query_info();
     if (!warpInfo.has_value() || !warpInfo.try_value()->shaderModel || warpInfo.try_value()->shaderModel->major < 6 ||
-        warpInfo.try_value()->adapterName.empty() ||
+        warpInfo.try_value()->adapterName.empty() || warpInfo.try_value()->hasInlineRayTracing.value_or(false) ||
         warpInfo.try_value()->dedicatedVideoMemoryBytes != warpDesc.DedicatedVideoMemory)
     {
         return 12;

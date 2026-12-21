@@ -326,7 +326,8 @@ if(WIN32)
     add_executable(CueDX12RaySceneTests Renderer/DX12RaySceneTests.cpp)
     target_link_libraries(CueDX12RaySceneTests PRIVATE Cue.Renderer.DX12)
     add_test(NAME Cue.Renderer.DX12.RayScene COMMAND CueDX12RaySceneTests)
-    set_tests_properties(Cue.Renderer.DX12.RayScene PROPERTIES SKIP_RETURN_CODE 77)
+    # 実機の応答が途絶えたときは原因の試験名と進捗を残して失敗させる
+    set_tests_properties(Cue.Renderer.DX12.RayScene PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     set_tests_properties(Cue.Renderer.DX12.RenderDevice PROPERTIES TIMEOUT 15)
 
     # WARP の実 Window で Back Buffer、RTV、VSync とティアリング設定を検証する
