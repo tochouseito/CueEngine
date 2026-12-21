@@ -1,5 +1,7 @@
 #include <GameRuntime/GameStartup.h>
 
+#include <RenderData/ScenePostProcessFormat.h>
+
 #include <cstdio>
 #include <span>
 #include <string>
@@ -61,6 +63,21 @@ int test_parse()
     CHECK(config.has_value());
     CHECK(config.try_value()->windowTitle == "回転 Cube" &&
           config.try_value()->startupScene.utf8() == "Content/Scenes/Main.cuescene");
+    CHECK(config.try_value()->display == cue::DisplaySettings{});
+    const auto display = cue::parse_game_startup(packed_config() + "display=1280,720,60,2,1,120,4,3,1,0\n");
+    CHECK(display.has_value() && display.try_value()->display.mode == cue::DisplayMode::Fullscreen &&
+          display.try_value()->display.refreshHz == 120 && display.try_value()->display.isVSyncEnabled);
+    for (const auto *bad : {"1920,720,60,0,0,0,0,0,0,0", "1280,720,60,3,0,0,0,0,0,0",
+                            "1280,720,60,1,0,120,0,0,0,0", "1280,720,60,0,0,0,4,0,0,0",
+                            "1280,720,60,0,0,0,4,3,1,1", "1280,720,60,2,0,0,0,0,0,1",
+                            "1280,720,60,0,0,0,0,0,0,0,0"})
+    {
+        CHECK(!cue::parse_game_startup(packed_config() + "display=" + bad + "\n").has_value());
+    }
+    const auto narrow = cue::fit_display(1920, 1080, 4, 3);
+    CHECK(narrow.x == 240 && narrow.y == 0 && narrow.width == 1440 && narrow.height == 1080);
+    const auto wide = cue::fit_display(1600, 1200, 16, 9);
+    CHECK(wide.x == 0 && wide.y == 150 && wide.width == 1600 && wide.height == 900);
     auto packed = cue::parse_game_startup(packed_config());
     CHECK(packed.has_value() && packed.try_value()->startupScene.utf8().empty() &&
           packed.try_value()->startupSceneAssetId == "8d94c2b1-9b6a-435c-ade7-c01f473c3951");
@@ -72,6 +89,67 @@ int test_parse()
     CHECK(!config.try_value()->useScreenEdgeLod && !config.try_value()->useBillboardLod);
     CHECK(!packed.try_value()->useScreenEdgeLod && !packed.try_value()->useBillboardLod);
     CHECK(!config.try_value()->isVignetteEnabled && !packed.try_value()->isVignetteEnabled);
+    cue::ScenePostProcess post;
+    post.exposureEv = -2.0f;
+    post.cloudCover = 0.75f;
+    post.toneMapping = true;
+    post.autoExposure = true;
+    post.lightShafts = 0.25f;
+    const auto postLine = "postProcess=" + cue::serialize_scene_post_process(post);
+    const auto customPost = cue::parse_game_startup(packed_config() + postLine + "\n");
+    CHECK(customPost.has_value() && customPost.try_value()->postProcess == post);
+    CHECK(!cue::parse_game_startup(packed_config() + postLine + ",0\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + "postProcess=1,0,0\n").has_value());
+    // 旧プロジェクトの等倍固定と、内部解像度を指定する拡張形式の両方を受け取る
+    CHECK(postLine.starts_with("postProcess=1,"));
+    post.renderScale = 0.85f;
+    post.minimumRenderScale = 0.6f;
+    post.dynamicResolution = true;
+    post.gpuBudgetMs = 12.5f;
+    const auto dynamic = "postProcess=" + cue::serialize_scene_post_process(post);
+    CHECK(dynamic.starts_with("postProcess=2,"));
+    const auto scaled = cue::parse_game_startup(packed_config() + dynamic + "\n");
+    CHECK(scaled.has_value() && scaled.try_value()->postProcess == post);
+    CHECK(!cue::parse_game_startup(packed_config() + dynamic + ",0\n").has_value());
+    // 旧版の設定は現行の既定値で補い、追加の画質設定だけを変えても製品へ引き継ぐ
+    post.occlusionRadius = 1.25f;
+    post.reflectionDistance = 75;
+    post.historyWeight = 0.78f;
+    post.bloomSpread = 0.5f;
+    post.lensDirt = 0.2f;
+    const auto quality = "postProcess=" + cue::serialize_scene_post_process(post);
+    CHECK(quality.starts_with("postProcess=3,"));
+    const auto restored = cue::parse_game_startup(packed_config() + quality + "\n");
+    CHECK(restored.has_value() && restored.try_value()->postProcess == post);
+    CHECK(!cue::parse_game_startup(packed_config() + quality.substr(0, quality.rfind(',')) + "\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + quality + ",0\n").has_value());
+    // 霧と水面は実数、方式と品質は列挙番号のまま再現する
+    post.weather.fogMode = 2;
+    post.weather.fogBase = -3;
+    post.weather.windAzimuth = -92;
+    post.weather.ocean = true;
+    post.weather.celestialLighting = true;
+    post.weather.rainfall = 0.5f;
+    const auto weather = "postProcess=" + cue::serialize_scene_post_process(post);
+    CHECK(weather.starts_with("postProcess=4,"));
+    const auto loaded = cue::parse_game_startup(packed_config() + weather + "\n");
+    CHECK(loaded.has_value() && loaded.try_value()->postProcess == post);
+    CHECK(!cue::parse_game_startup(packed_config() + weather + ",0\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + weather.substr(0, weather.rfind(',')) + "\n").has_value());
+    post.weather.fogMode = 3;
+    CHECK(!post.is_valid());
+    post.weather.fogMode = 0;
+    post.weather.fogStart = post.weather.fogEnd;
+    CHECK(!post.is_valid());
+    post.weather = {};
+    post.historyWeight = 1;
+    CHECK(!post.is_valid());
+    post.historyWeight = 0.9f;
+    post.minimumRenderScale = 0.9f;
+    CHECK(!post.is_valid());
+    post.minimumRenderScale = 0.6f;
+    post.gpuBudgetMs = 0;
+    CHECK(!post.is_valid());
     for (const auto flag : {std::string_view{"true"}, std::string_view{"false"}})
     {
         auto text = packed_config() + "vignette=";
@@ -91,6 +169,12 @@ int test_parse()
         const auto configured = cue::parse_game_startup(text);
         CHECK(configured.has_value() && configured.try_value()->lightingMode == mode);
     }
+    const auto resources = cue::parse_game_startup(packed_config() + "sceneResources=0,384,0\n");
+    CHECK(resources.has_value() && !resources.try_value()->sceneResources.enableShadowAtlas &&
+          resources.try_value()->sceneResources.uploadMiB == 384 && resources.try_value()->sceneResources.reuseMiB == 0);
+    CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,65537,0\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,23,01\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=2,32,0\n").has_value());
     const auto streaming = cue::parse_game_startup(packed_config() +
         "streamingMaxQueued=3\nstreamingCpuCacheMiB=16\nstreamingGpuTextureMiB=0\n");
     CHECK(streaming.has_value() && streaming.try_value()->streamingMaxQueued == 3 &&

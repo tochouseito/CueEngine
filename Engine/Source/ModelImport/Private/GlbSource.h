@@ -36,6 +36,15 @@ struct GlbSkinSource final
     std::vector<GlbSkinNode> nodes;
 };
 
+/// @brief GLB の表面設定と埋め込み画像を色空間の異なる用途ごとに区別して渡す
+struct GlbSurface final
+{
+    SurfaceLayers layers;
+    std::span<const std::byte> normal;
+    std::span<const std::byte> emissive;
+    std::span<const std::byte> occlusion;
+};
+
 /// @brief GLB の永続 Slot を識別する元データ。PNG の Bytes は Assimp Scene の寿命まで借用する
 struct GlbMaterial final
 {
@@ -46,6 +55,7 @@ struct GlbMaterial final
     MetallicRoughness metallicRoughness;
     std::span<const std::byte> metallicRoughnessPng;
     MaterialAlpha alpha;
+    GlbSurface surface;
 };
 
 /// @brief 単一の GLB を開く。Scene は Importer が所有し、入力 Bytes は呼出中だけ借りる

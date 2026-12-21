@@ -8,6 +8,10 @@
 #include <DX12/DX12FrameGraphFrames.h>
 #include <DX12/DX12GpuResource.h>
 #include <DX12/DX12PipelineManager.h>
+#include <Profiler/TracyProfiling.h>
+#include <Profiler/TransferTrace.h>
+
+#include "DX12GpuDiagnostics.h"
 
 namespace cue::dx12
 {
@@ -15,8 +19,27 @@ namespace cue::dx12
 DX12FrameGraphContext::DX12FrameGraphContext(const DX12FrameGraphRecordContext &a_record) noexcept
     : FrameGraphContext(a_record.width, a_record.height, a_record.frameIndex, a_record.command),
       m_command(&a_record.command), m_resources(&a_record.resources), m_plan(&a_record.plan), m_pass(&a_record.pass),
-      m_frames(&a_record.frames), m_pipelines(&a_record.pipelines)
+      m_frames(&a_record.frames), m_pipelines(&a_record.pipelines), m_diagnostics(a_record.diagnostics),
+      m_passIndex(a_record.passIndex)
 {
+}
+
+/// @brief この枠での間接引数の統計の有効性を返す
+bool DX12FrameGraphContext::captures_statistics() const noexcept
+{
+    return m_frames->captures_statistics(frame_index());
+}
+
+/// @brief 宣言済みの間接引数だけを計測に使用する
+Result<void> DX12FrameGraphContext::capture_draws(FrameGraphResourceHandle a_counts, std::uint32_t a_pages,
+                                                  std::uint32_t a_candidates)
+{
+    auto *counts = indirect_buffer(a_counts);
+    if (!counts)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.capture_draws"});
+    }
+    return m_frames->capture_draws(frame_index(), m_passIndex, *counts, a_pages, a_candidates);
 }
 
 /// @brief 実行中 Pass の Resource 使用宣言だけを許可する
@@ -77,6 +100,21 @@ Result<void> DX12FrameGraphContext::clear_depth(FrameGraphResourceHandle a_depth
     if (!dsv.has_value())
         return Result<void>::failure(*dsv.try_error());
     command_list().ClearDepthStencilView(*dsv.try_value(), D3D12_CLEAR_FLAG_DEPTH, a_value, 0, 0, nullptr);
+    return Result<void>::success();
+}
+
+/// @brief 描画可能な State にある Texture だけを全体破棄する
+Result<void> DX12FrameGraphContext::discard_attachment(FrameGraphResourceHandle a_target)
+{
+    auto *target = resource(a_target);
+    if (!target || m_command->type() != QueueType::Graphics || m_command->state() != CommandState::Recording ||
+        !m_command->command_list() ||
+        (!allows(a_target, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget) &&
+         !allows(a_target, FrameGraphAccess::Write, FrameGraphResourceState::DepthWrite)))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12FrameGraphContext.discard_attachment"});
+    }
+    command_list().DiscardResource(target, nullptr);
     return Result<void>::success();
 }
 
@@ -277,11 +315,61 @@ Result<void> DX12FrameGraphContext::bind_buffer_srv(FrameGraphResourceHandle a_s
     return Result<void>::success();
 }
 
+/// @brief 外部所有の履歴も Draw 前の Root Parameter 検証に含める
+Result<void> DX12FrameGraphContext::bind_external_graphics_uav(const DX12GpuResource &a_buffer,
+                                                               std::uint32_t a_rootParameter)
+{
+    if (m_isComputeBound)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.external_uav"});
+    }
+    return bind_external_buffer_uav(a_buffer, a_rootParameter);
+}
+
+/// @brief Graph をまたがず同一 Queue で順序を保証する履歴を Compute と Graphics で共用する
+Result<void> DX12FrameGraphContext::bind_external_buffer_uav(const DX12GpuResource &a_buffer,
+                                                            std::uint32_t a_rootParameter)
+{
+    if (!can_bind() || a_buffer.kind() != GpuResourceKind::Buffer ||
+        a_buffer.memory_usage() != GpuMemoryUsage::Default || !a_buffer.resource() ||
+        (a_buffer.resource()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.external_uav"});
+    }
+    auto valid = m_pipelines->validate_root_parameter(m_pipeline, a_rootParameter, RootParameterType::UnorderedAccess);
+    if (!valid.has_value())
+    {
+        return Result<void>::failure(*valid.try_error());
+    }
+    const auto address = a_buffer.resource()->GetGPUVirtualAddress();
+    if (m_isComputeBound)
+    {
+        command_list().SetComputeRootUnorderedAccessView(a_rootParameter, address);
+    }
+    else
+    {
+        command_list().SetGraphicsRootUnorderedAccessView(a_rootParameter, address);
+    }
+    m_boundParameters |= std::uint64_t{1} << a_rootParameter;
+    return Result<void>::success();
+}
+
 /// @brief 呼出側が保持する読み取り専用 Buffer を設定し、Draw の Binding 検証に反映する
 Result<void> DX12FrameGraphContext::bind_external_graphics_srv(const DX12GpuResource &a_buffer,
                                                                std::uint32_t a_rootParameter)
 {
-    if (!can_bind() || m_isComputeBound || a_buffer.kind() != GpuResourceKind::Buffer ||
+    if (m_isComputeBound)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.external_srv"});
+    }
+    return bind_external_buffer_srv(a_buffer, a_rootParameter);
+}
+
+/// @brief 所有者が状態を保証した Buffer を設定し、Draw と Dispatch の Binding 検証に反映する
+Result<void> DX12FrameGraphContext::bind_external_buffer_srv(const DX12GpuResource &a_buffer,
+                                                             std::uint32_t a_rootParameter)
+{
+    if (!can_bind() || a_buffer.kind() != GpuResourceKind::Buffer ||
         a_buffer.memory_usage() != GpuMemoryUsage::Default || !a_buffer.resource())
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.external_srv"});
@@ -291,7 +379,14 @@ Result<void> DX12FrameGraphContext::bind_external_graphics_srv(const DX12GpuReso
     {
         return Result<void>::failure(*root.try_error());
     }
-    command_list().SetGraphicsRootShaderResourceView(a_rootParameter, a_buffer.resource()->GetGPUVirtualAddress());
+    if (m_isComputeBound)
+    {
+        command_list().SetComputeRootShaderResourceView(a_rootParameter, a_buffer.resource()->GetGPUVirtualAddress());
+    }
+    else
+    {
+        command_list().SetGraphicsRootShaderResourceView(a_rootParameter, a_buffer.resource()->GetGPUVirtualAddress());
+    }
     m_boundParameters |= std::uint64_t{1} << a_rootParameter;
     return Result<void>::success();
 }
@@ -334,6 +429,35 @@ Result<void> DX12FrameGraphContext::bind_buffer_uav(FrameGraphResourceHandle a_b
     return Result<void>::success();
 }
 
+/// @brief Root の型と Queue を確認した後にだけ、専用の UAV を確保する
+Result<void> DX12FrameGraphContext::bind_gpu_diagnostics(std::uint32_t a_rootParameter)
+{
+    if (!can_bind() || !m_diagnostics || m_command->type() == QueueType::Copy || !m_pipelines->device())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "GPU.Diagnostics.unavailable"});
+    }
+    auto root = m_pipelines->validate_root_parameter(m_pipeline, a_rootParameter, RootParameterType::UnorderedAccess);
+    if (!root.has_value())
+    {
+        return Result<void>::failure(*root.try_error());
+    }
+    auto address = m_diagnostics->begin(*m_pipelines->device(), command_list(), m_passIndex);
+    if (!address.has_value())
+    {
+        return Result<void>::failure(*address.try_error());
+    }
+    if (m_isComputeBound)
+    {
+        command_list().SetComputeRootUnorderedAccessView(a_rootParameter, address.take_value());
+    }
+    else
+    {
+        command_list().SetGraphicsRootUnorderedAccessView(a_rootParameter, address.take_value());
+    }
+    m_boundParameters |= std::uint64_t{1} << a_rootParameter;
+    return Result<void>::success();
+}
+
 /// @brief 宣言された個数をまとめて設定し、未初期化の Root Constants を残さない
 Result<void> DX12FrameGraphContext::set_root_constants(std::uint32_t a_rootParameter,
                                                        std::span<const std::uint32_t> a_values)
@@ -368,16 +492,18 @@ Result<void> DX12FrameGraphContext::set_graphics_pipeline(PipelineStateHandle a_
 }
 
 Result<void> DX12FrameGraphContext::set_graphics_pipeline(PipelineStateHandle a_pipeline,
-                                                         ID3D12DescriptorHeap &a_resourceHeap)
+                                                         ID3D12DescriptorHeap &a_resourceHeap,
+                                                         const DX12SamplerBinding *a_sampler)
 {
-    return bind_graphics_pipeline(a_pipeline, &a_resourceHeap);
+    return bind_graphics_pipeline(a_pipeline, &a_resourceHeap, a_sampler);
 }
 
 Result<void> DX12FrameGraphContext::bind_graphics_pipeline(PipelineStateHandle a_pipeline,
-                                                          ID3D12DescriptorHeap *a_resourceHeap)
+                                                          ID3D12DescriptorHeap *a_resourceHeap,
+                                                          const DX12SamplerBinding *a_sampler)
 {
     // PSO を Command に保持させてから Graphics 状態を設定する
-    auto result = m_pipelines->bind_graphics(*m_command, a_pipeline, a_resourceHeap);
+    auto result = m_pipelines->bind_graphics(*m_command, a_pipeline, a_resourceHeap, a_sampler);
     if (!result.has_value())
     {
         return Result<void>::failure(*result.try_error());
@@ -386,7 +512,7 @@ Result<void> DX12FrameGraphContext::bind_graphics_pipeline(PipelineStateHandle a
     m_pipelineFormats = result.take_value();
     m_targetFormat.reset();
     m_depthFormat.reset();
-    m_boundParameters = 0;
+    m_boundParameters = a_sampler ? std::uint64_t{1} << a_sampler->rootParameter : 0;
     m_isComputeBound = false;
     m_hasDirectResourceHeapBinding = a_resourceHeap != nullptr;
     if (m_hasDirectResourceHeapBinding)
@@ -427,6 +553,30 @@ Result<void> DX12FrameGraphContext::set_viewport_scissor(std::uint32_t a_width, 
     }
     const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(a_width), static_cast<float>(a_height), 0.0f, 1.0f};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(a_width), static_cast<LONG>(a_height)};
+    command_list().RSSetViewports(1, &viewport);
+    command_list().RSSetScissorRects(1, &scissor);
+    m_hasViewport = true;
+    return Result<void>::success();
+}
+
+Result<void> DX12FrameGraphContext::set_output_viewport(FrameGraphResourceHandle a_target, std::uint32_t a_x,
+                                                         std::uint32_t a_y, std::uint32_t a_width,
+                                                         std::uint32_t a_height)
+{
+    auto *texture = resource(a_target);
+    if (!texture || !allows(a_target, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget) ||
+        !a_width || !a_height || m_command->type() != QueueType::Graphics ||
+        m_command->state() != CommandState::Recording)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12FrameGraphContext.output_viewport"});
+    }
+    const auto desc = texture->GetDesc();
+    if (std::uint64_t{a_x} + a_width > desc.Width || std::uint64_t{a_y} + a_height > desc.Height)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.output_bounds"});
+    }
+    const D3D12_VIEWPORT viewport{float(a_x), float(a_y), float(a_width), float(a_height), 0, 1};
+    const D3D12_RECT scissor{LONG(a_x), LONG(a_y), LONG(a_x + a_width), LONG(a_y + a_height)};
     command_list().RSSetViewports(1, &viewport);
     command_list().RSSetScissorRects(1, &scissor);
     m_hasViewport = true;
@@ -501,6 +651,20 @@ Result<void> DX12FrameGraphContext::copy_texture2d(FrameGraphResourceHandle a_so
         return Result<void>::failure({ErrorCategory::InvalidState, "DX12FrameGraphContext.copy_texture2d.shape"});
     }
     command_list().CopyResource(destination, source);
+#if defined(CUE_ENABLE_TRACYX)
+    if (tracy_is_connected())
+    {
+        // 配置用の行末 Padding を含めず、Mip ごとの有効 Byte 数だけ数える
+        const auto count = static_cast<UINT>(sourceDesc.MipLevels) * sourceDesc.DepthOrArraySize;
+        for (UINT index = 0; index < count; ++index)
+        {
+            UINT rows = 0;
+            UINT64 bytes = 0;
+            m_pipelines->device()->GetCopyableFootprints(&sourceDesc, index, 1, 0, nullptr, &rows, &bytes, nullptr);
+            trace_copy_recorded(bytes * rows);
+        }
+    }
+#endif
     return Result<void>::success();
 }
 
@@ -528,6 +692,7 @@ Result<void> DX12FrameGraphContext::copy_upload_buffer(const DX12GpuResource &a_
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphContext.copy_upload_buffer.range"});
     }
     command_list().CopyBufferRegion(destination, a_destinationOffset, a_source.resource(), a_sourceOffset, a_byteSize);
+    trace_copy_recorded(a_byteSize);
     return Result<void>::success();
 }
 

@@ -64,6 +64,10 @@ cbuffer FrameCounts : register(b0)
     uint cullsMeshletsOnGpu;
     uint usesHiZVisibility;
     uint usesGpuSelection;
+    uint captureStatistics;
+    uint reserved;
+    float4 nearSplits;
+    float4 farSplits;
 };
 
 StructuredBuffer<TransformRecord> transforms : register(t0);
@@ -88,6 +92,14 @@ static const uint k_invalidGroup = 0xffffffffu;
 uint batch_index(Candidate candidate, uint group)
 {
     const float4 center = transforms[candidate.transformIndex].worldViewProjection[3];
+    // W は透視投影前のカメラ奥行き。Page、LOD、Material の区画内だけを並べ替える
+    if (nearSplits.x > 0.0f)
+    {
+        const uint4 nearBins = uint4(center.w >= nearSplits);
+        const uint3 farBins = uint3(center.w >= farSplits.xyz);
+        return group * k_depthBinCount + nearBins.x + nearBins.y + nearBins.z + nearBins.w +
+               farBins.x + farBins.y + farBins.z;
+    }
     const float depth = center.w > 0.0f ? saturate(center.z / center.w) : 0.0f;
     const uint depthBin = min((uint)(depth * k_depthBinCount), k_depthBinCount - 1);
     return group * k_depthBinCount + depthBin;
@@ -188,6 +200,7 @@ void emit_page_commands(uint a_pageIndex, bool a_usesMeshShader)
     const Page page = pages[a_pageIndex];
     uint count = 0;
     uint meshCount = 0;
+    uint3 totals = 0;
     for (uint depthBin = 0; depthBin < k_depthBinCount; ++depthBin)
     {
         const uint end = (page.firstGroup + page.groupCount) * k_depthBinCount;
@@ -199,6 +212,13 @@ void emit_page_commands(uint a_pageIndex, bool a_usesMeshShader)
             {
                 const uint groupIndex = index / k_depthBinCount;
                 const MeshRange mesh = meshes[groupIndex];
+                if (captureStatistics != 0)
+                {
+                    totals.x += batch.count;
+                    const uint faces = mesh.indexCount / 3u;
+                    totals.z = faces > (0xffffffffu - totals.z) / batch.count
+                        ? 0xffffffffu : totals.z + faces * batch.count;
+                }
                 if (a_usesMeshShader)
                 {
                     const uint2 range = meshletRanges[groupIndex];
@@ -206,6 +226,10 @@ void emit_page_commands(uint a_pageIndex, bool a_usesMeshShader)
                     if (range.y != 0 && batch.count <= (1024u * 4095u) / max(range.y, 1u))
                     {
                         const uint groups = batch.count * range.y;
+                        if (captureStatistics != 0)
+                        {
+                            totals.y = groups > 0xffffffffu - totals.y ? 0xffffffffu : totals.y + groups;
+                        }
                         IndirectMeshDispatch command;
                         command.instanceStart = batch.instanceStart;
                         command.firstMeshlet = range.x;
@@ -237,6 +261,11 @@ void emit_page_commands(uint a_pageIndex, bool a_usesMeshShader)
         }
     }
     commandCounts.Store(a_pageIndex * 4, count);
+    if (captureStatistics != 0)
+    {
+        // 先頭のページ別コマンド数は既存の ExecuteIndirect のまま、末尾に統計を並べる
+        commandCounts.Store4((pageCount + 4u * a_pageIndex) * 4u, uint4(totals, count + meshCount));
+    }
     if (a_usesMeshShader)
     {
         meshCommandCounts.Store(a_pageIndex * 4, meshCount);

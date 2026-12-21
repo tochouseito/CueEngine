@@ -82,6 +82,104 @@ bool validate_indirect_buffer(cue::dx12::DX12RenderDevice& a_device)
     return output && (output->resource()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
+/// @brief 待機せずに完了、未完了、Device Lost を再現する
+class BufferCompletion final : public cue::ICommandCompletion
+{
+public:
+    /// @brief 描画 Queue を使用する
+    cue::QueueType type() const noexcept override
+    {
+        return cue::QueueType::Graphics;
+    }
+    /// @brief 破棄前の再利用条件を制御する
+    cue::Result<bool> completion_status() const override
+    {
+        return failed ? cue::Result<bool>::failure({cue::ErrorCategory::Fatal, "BufferCompletion.lost"})
+                      : cue::Result<bool>::success(done);
+    }
+    /// @brief 所有者の終了時だけ安全な解放を許可する
+    cue::Result<void> wait() override
+    {
+        done = true;
+        return cue::Result<void>::success();
+    }
+    bool done = false;
+    bool failed = false;
+};
+
+/// @brief 旧 Buffer は Fence が成功するまで保持し、容量・用途が一致するときだけ再利用する
+bool validate_buffer_reuse(cue::dx12::DX12RenderDevice& a_device)
+{
+    auto started = cue::FrameGraphBuilder::create();
+    if (!started.has_value())
+    {
+        return false;
+    }
+    auto builder = started.take_value();
+    std::uint64_t size = 256 * 1024;
+    std::uint64_t plainSize = 16;
+    auto output = builder->create_growing_buffer("UAV", {16, cue::GpuMemoryUsage::Default, true},
+                                                [&size] { return size; }, true);
+    auto plain = builder->create_growing_buffer("Plain", {16}, [&plainSize] { return plainSize; }, true);
+    auto pass = builder->add_pass("Write");
+    if (!output.has_value() || !plain.has_value() || !pass.has_value() ||
+        !builder->use(*pass.try_value(), *output.try_value(), cue::FrameGraphAccess::Write,
+                      cue::FrameGraphResourceState::UnorderedAccess).has_value() ||
+        !builder->use(*pass.try_value(), *plain.try_value(), cue::FrameGraphAccess::Write,
+                      cue::FrameGraphResourceState::CopyDestination).has_value())
+    {
+        return false;
+    }
+    auto built = builder->build();
+    if (!built.has_value())
+    {
+        return false;
+    }
+    const auto& plan = *built.try_value();
+    auto created = cue::dx12::DX12FrameGraphResources::create(a_device, plan);
+    if (!created.has_value())
+    {
+        return false;
+    }
+    auto graph = created.take_value();
+    auto fence = std::make_shared<BufferCompletion>();
+    if (!graph->prepare_buffers(plan).has_value() || !graph->mark_submitted(fence).has_value())
+    {
+        return false;
+    }
+    const auto handle = output.take_value();
+    const auto* original = graph->resource(handle);
+    size = 16;
+    if (!original || graph->prepare_buffers(plan).has_value() || graph->resource(handle) != original)
+    {
+        return false;
+    }
+    fence->failed = true;
+    auto lost = graph->prepare_buffers(plan);
+    if (lost.has_value() || lost.try_error()->operation != "BufferCompletion.lost" || graph->cached_buffer_bytes())
+    {
+        return false;
+    }
+    fence->failed = false;
+    fence->done = true;
+    if (!graph->prepare_buffers(plan).has_value() || !graph->cached_buffer_bytes())
+    {
+        return false;
+    }
+    plainSize = 256 * 1024;
+    if (!graph->prepare_buffers(plan).has_value() || graph->resource(*plain.try_value()) == original)
+    {
+        return false;
+    }
+    size = plainSize;
+    if (!graph->prepare_buffers(plan).has_value() || graph->resource(handle) != original)
+    {
+        return false;
+    }
+    graph->set_reuse_budget(0);
+    return graph->cached_buffer_bytes() == 0 && graph->resource(handle) == original;
+}
+
 /// @brief WARP で Alias の同一 Offset、Activation 順、GPU Copy と Fence 回収を検証する
 int main()
 {
@@ -153,7 +251,7 @@ int main()
     {
         infoQueue->ClearStoredMessages();
     }
-    if (!validate_indirect_buffer(*device))
+    if (!validate_indirect_buffer(*device) || !validate_buffer_reuse(*device))
     {
         return 25;
     }

@@ -14,6 +14,7 @@
 
 #include <Memory/MemoryAllocator.h>
 #include <Platform/FileSystem.h>
+#include <Platform/Windows/WindowsFileSystem.h>
 
 #include "../Support/TemporaryFiles.h"
 
@@ -246,16 +247,26 @@ int main()
     for (std::size_t index = 0; index < small.size(); ++index)
         small[index] = static_cast<std::byte>(index);
     CHECK(fixture.files->write_all(path, small).has_value());
-    if (const auto result = test_ranges(*fixture.files, path, small); result != 0)
-        return result;
-    if (const auto result = test_errors(*fixture.files, fixture.root, path); result != 0)
-        return result;
-    if (const auto result = test_request_ownership(*fixture.files, path, small); result != 0)
-        return result;
+    // ドライバーを差し替えず、同期読込を明示して同じ契約を検証する
+    auto fallback = cue::create_windows_file_system(cue::WindowsRangeReadMode::Synchronous);
+    CHECK(fallback.has_value());
+    auto synchronous = fallback.take_value();
+    const auto missing = fixture.root.join("missing.bin");
+    CHECK(missing.has_value() && !synchronous->open_async(*missing.try_value()).has_value());
+    CHECK(!synchronous->uses_synchronous_read_fallback());
+    for (auto *files : {fixture.files.get(), synchronous.get()})
+    {
+        CHECK(test_ranges(*files, path, small) == 0);
+        CHECK(test_errors(*files, fixture.root, path) == 0);
+        CHECK(test_request_ownership(*files, path, small) == 0);
+    }
+    CHECK(synchronous->uses_synchronous_read_fallback());
 
     std::vector<std::byte> large(2 * 1024 * 1024);
     for (std::size_t index = 0; index < large.size(); ++index)
         large[index] = static_cast<std::byte>((index * 17) & 255);
     CHECK(fixture.files->write_all(path, large).has_value());
-    return test_cancellation(*fixture.files, path, large);
+    CHECK(test_cancellation(*fixture.files, path, large) == 0);
+    CHECK(test_cancellation(*synchronous, path, large) == 0);
+    return 0;
 }

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include <Assets/AssetIdentifiers.h>
 #include <Assets/AssetId.h>
 #include <Assets/AudioClip.h>
 #include <Assets/DataTable.h>
@@ -23,12 +24,6 @@
 namespace cue
 {
 class IFileSystem;
-
-/// @brief 同じ永続 ID をプロジェクト索引と製品パック索引に使う
-[[nodiscard]] inline bool is_valid_asset_id(std::string_view a_text) noexcept
-{
-    return is_valid_uuid_text(a_text);
-}
 
 /// @brief 隣接する .cuemeta から解決した PNG／DDS の所有情報
 struct TextureAsset final
@@ -53,6 +48,20 @@ struct AudioAsset final
     std::uint64_t loopEndFrame = 0;
 };
 
+/// @brief .cuemat v5 の追加 Map と線形係数。AO と質感 Map は同一の画像を参照できる
+struct MaterialSurface final
+{
+    std::optional<std::string> normalTexture;
+    std::optional<std::string> emissiveTexture;
+    std::optional<std::string> occlusionTexture;
+    SurfaceLayers layers;
+    std::optional<std::string> anisotropyTexture;
+    std::optional<std::string> coatNormalTexture;
+
+    /// @brief 係数または参照 ID に変更があるかを判定する
+    [[nodiscard]] constexpr bool operator==(const MaterialSurface &) const noexcept = default;
+};
+
 /// @brief .cuemat の Material 定義と参照テクスチャの永続 ID
 struct MaterialAsset final
 {
@@ -65,6 +74,7 @@ struct MaterialAsset final
     MaterialAlpha alpha;
     // 再 Import で元の Alpha が変わっても、Inspector で確定した手動設定を優先する
     std::optional<MaterialAlpha> alphaOverride;
+    MaterialSurface surface;
 };
 
 /// @brief Editor と製品 Runtime が描画へ渡す設定を同じ優先順位で解決する
@@ -76,6 +86,18 @@ struct MaterialAsset final
 /// @brief Material 定義の保存版を求め、Pack の索引と本文で同じ値を使う
 [[nodiscard]] constexpr std::uint32_t material_asset_format_version(const MaterialAsset &a_material) noexcept
 {
+    // 拡張値を使わない既存 Material の形式と Asset ID を維持する
+    const auto &surface = a_material.surface;
+    const auto &layers = surface.layers;
+    if (surface.anisotropyTexture || surface.coatNormalTexture || layers.anisotropyRotationDegrees != 0 ||
+        layers.coatNormalScale != 1 || layers.sheenColor != SurfaceLayers{}.sheenColor || layers.sheenRoughness != 0.5f)
+    {
+        return 6u;
+    }
+    if (a_material.surface != MaterialSurface{})
+    {
+        return 5u;
+    }
     if (a_material.alpha != MaterialAlpha{} || a_material.alphaOverride)
     {
         return 4u;
@@ -83,7 +105,7 @@ struct MaterialAsset final
     return a_material.metallicRoughnessTexture ? 3u : (a_material.metallicRoughness ? 2u : 1u);
 }
 
-/// @brief UTF-8 の Material v1–v4 を検証して所有値に変換する。Texture の参照整合は索引で検証する
+/// @brief UTF-8 の Material v1–v6 を検証して所有値に変換する。Texture の参照整合は索引で検証する
 [[nodiscard]] Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_source = {});
 
 /// @brief 検証済み Material の所有値を Editor と製品 Pack に共通の UTF-8 表現へ戻す
@@ -107,13 +129,14 @@ struct MaterialAsset final
                                                    std::optional<MetallicRoughness> a_values);
 
 /// @brief 色・係数・リニアの係数 Map を検証し、一回の置換で保存する。Map 未指定で参照を解除する
-/// Alpha の引数は呼出中だけ借用する。nullptr は既存の手動設定を維持し、空の値は手動設定を解除する
+/// Alpha と表面設定は呼出中だけ借用する。nullptr は既存の設定を維持し、空の値は手動設定を解除する
 /// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
 [[nodiscard]] Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot,
                                                    const Path &a_source, const std::array<float, 4> &a_color,
                                                    std::optional<MetallicRoughness> a_values,
                                                    std::optional<std::string> a_metallicRoughnessTexture,
-                                                   const std::optional<MaterialAlpha> *a_alphaOverride = nullptr);
+                                                   const std::optional<MaterialAlpha> *a_alphaOverride = nullptr,
+                                                   const MaterialSurface *a_surface = nullptr);
 
 /// @brief Content 内の Texture／Material／Model を同じ永続 ID 空間で管理する読み取り専用索引
 /// 参照・Span は索引の破棄、Move、代入まで借用する。公開後の読み取りは並行実行できる

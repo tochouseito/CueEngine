@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -22,6 +23,8 @@
 #include <Assets/DiffuseIbl.h>
 #include <Assets/EffectAsset.h>
 #include <Assets/SpecularIbl.h>
+#include <DX12/DX12Backend.h>
+#include <DX12/DX12PipelineManager.h>
 #include <Editor/EditorApplication.h>
 #include <EditorHost/ImGuiPass.h>
 #include <EditorHost/PerformanceSettingsEditing.h>
@@ -38,7 +41,9 @@
 #include <RHI/Backend.h>
 #include <RHI/RenderDevice.h>
 #include <Platform/Windows/WindowsEnvironment.h>
+#include <SceneRender/SceneHardware.h>
 #include <SceneRender/SceneRenderer.h>
+#include <SceneRender/SceneResolution.h>
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <ScriptPlay/PlayClient.h>
 #include <WindowsHost/PanoramaImport.h>
@@ -59,6 +64,175 @@ namespace cue
 {
 namespace
 {
+/// @brief 型の許容範囲と同じ範囲で画面効果を編集し、無効な効果の従属値は保持する
+void draw_post_process_controls(EditorLanguage a_language, ScenePostProcess &a_post, bool &a_vignette)
+{
+    const auto text = [a_language](const char *a_english, const char *a_japanese)
+    { return editor_text(a_language, a_english, a_japanese); };
+    const auto slider = [](const char *a_label, float &a_value, float a_min, float a_max)
+    {
+        ImGui::SliderFloat(a_label, &a_value, a_min, a_max, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    };
+    if (ImGui::TreeNodeEx(text("Exposure and bloom###PostExposure", "露出とブルーム###PostExposure"),
+                          ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        ImGui::Checkbox(text("Tone mapping###toneMapping", "トーンマッピング###toneMapping"), &a_post.toneMapping);
+        ImGui::Checkbox(text("Auto exposure###autoExposure", "自動露出###autoExposure"), &a_post.autoExposure);
+        slider(text("Exposure (EV)###exposureEv", "露出補正 (EV)###exposureEv"),
+               a_post.exposureEv, -12.0f, 12.0f);
+        slider(text("Bloom###bloom", "ブルーム###bloom"),
+               a_post.bloom, 0.0f, 4.0f);
+        ImGui::BeginDisabled(a_post.bloom == 0.0f);
+        slider(text("Bloom threshold###threshold", "輝度の閾値###threshold"),
+               a_post.threshold, 0.0f, 64.0f);
+        slider(text("Bloom spread###spread", "光の広がり###spread"), a_post.bloomSpread, 0, 1);
+        slider(text("Lens dirt###lensDirt", "レンズの汚れ###lensDirt"), a_post.lensDirt, 0, 2);
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx(text("Image quality###PostQuality", "画質###PostQuality"),
+                          ImGuiTreeNodeFlags_None))
+    {
+        slider(text("Render scale###renderScale", "内部解像度の倍率###renderScale"), a_post.renderScale, 0.5f, 1.0f);
+        a_post.minimumRenderScale = (std::min)(a_post.minimumRenderScale, a_post.renderScale);
+        ImGui::Checkbox(text("Dynamic resolution###dynamicScale", "動的解像度###dynamicScale"), &a_post.dynamicResolution);
+        if (a_post.dynamicResolution)
+        {
+            slider(text("Minimum scale###minScale", "最低倍率###minScale"), a_post.minimumRenderScale, 0.5f,
+                   a_post.renderScale);
+            slider(text("GPU budget (ms)###gpuBudget", "GPU 予算 (ms)###gpuBudget"), a_post.gpuBudgetMs, 1, 100);
+        }
+        ImGui::Checkbox(text("Edge smoothing###edgeSmoothing", "輪郭の平滑化###edgeSmoothing"), &a_post.edgeSmoothing);
+        ImGui::Checkbox(text("Temporal AA###taa", "時間的アンチエイリアス###taa"), &a_post.temporalSmoothing);
+        ImGui::BeginDisabled(!a_post.temporalSmoothing);
+        slider(text("History weight###historyWeight", "履歴の重み###historyWeight"), a_post.historyWeight, 0, 0.98f);
+        ImGui::EndDisabled();
+        slider(text("Sharpen###sharpening", "鮮鋭化###sharpening"),
+               a_post.sharpening, 0.0f, 1.0f);
+        slider(text("SSAO###ambientOcclusion", "環境遮蔽###ambientOcclusion"),
+               a_post.ambientOcclusion, 0.0f, 1.0f);
+        slider(text("SSAO radius###aoRadius", "遮蔽の半径###aoRadius"), a_post.occlusionRadius, 0.01f, 10);
+        slider(text("Screen reflections###reflections", "スクリーン空間反射###reflections"),
+               a_post.reflections, 0.0f, 1.0f);
+        ImGui::BeginDisabled(a_post.reflections == 0);
+        slider(text("SSR ray length###ssrLength", "反射の探索距離###ssrLength"), a_post.reflectionDistance, 0.1f, 250);
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+    auto &weather = a_post.weather;
+    if (ImGui::TreeNodeEx(text("Sky and atmosphere###PostSky", "空と大気###PostSky"),
+                          ImGuiTreeNodeFlags_None))
+    {
+        ImGui::Checkbox(text("Procedural sky###proceduralSky", "空の自動生成###proceduralSky"), &a_post.proceduralSky);
+        slider(text("Sun altitude###sunElevation", "太陽高度###sunElevation"),
+               a_post.sunElevation, -90.0f, 90.0f);
+        slider(text("Sun azimuth###sunAzimuth", "太陽方位###sunAzimuth"), weather.sunAzimuth, -180.0f, 180.0f);
+        ImGui::Checkbox(text("Light scene with sun and moon###celestialLighting", "太陽と月を光源に追加###celestialLighting"), &weather.celestialLighting);
+        slider(text("Sun intensity###sunPower", "太陽の強度###sunPower"), weather.sunPower, 0.0f, 20.0f);
+        slider(text("Moon intensity###moonPower", "月の強度###moonPower"), weather.moonPower, 0.0f, 4.0f);
+        ImGui::BeginDisabled(!a_post.proceduralSky);
+        slider(text("Turbidity###haze", "大気の濁度###haze"), weather.haze, 1.0f, 10.0f);
+        slider(text("Ground albedo###groundAlbedo", "地面の反射率###groundAlbedo"), weather.groundAlbedo, 0.0f, 1.0f);
+        slider(text("Star brightness###starPower", "星の明るさ###starPower"), weather.starPower, 0.0f, 10.0f);
+        slider(text("Star threshold###starCutoff", "星の閾値###starCutoff"), weather.starCutoff, 0.95f, 1.0f);
+        slider(text("Cloud cover###cloudCover", "雲量###cloudCover"),
+               a_post.cloudCover, 0.0f, 1.0f);
+        slider(text("Cloud base###cloudBase", "雲底高度###cloudBase"), weather.cloudBase, 5.0f, 5000.0f);
+        slider(text("Cloud depth###cloudDepth", "雲の厚さ###cloudDepth"), weather.cloudDepth, 1.0f, 2000.0f);
+        ImGui::EndDisabled();
+        slider(text("Height fog###fogDensity", "高さ霧の密度###fogDensity"),
+               a_post.fogDensity, 0.0f, 1.0f);
+        ImGui::BeginDisabled(a_post.fogDensity == 0.0f);
+        slider(text("Height falloff###fogFalloff", "高さ減衰###fogFalloff"),
+               a_post.fogFalloff, 0.0f, 4.0f);
+        int fogMode = static_cast<int>(weather.fogMode);
+        if (ImGui::Combo(text("Fog model###fogMode", "霧の方式###fogMode"), &fogMode,
+                         text("Height\0Ray march\0Froxel\0", "高さ霧\0レイマーチ\0フロクセル\0")))
+        {
+            weather.fogMode = static_cast<std::uint32_t>(fogMode);
+        }
+        slider(text("Base height###fogBase", "基準高度###fogBase"), weather.fogBase, -1000.0f, 3000.0f);
+        slider(text("Start distance###fogStart", "開始距離###fogStart"), weather.fogStart, 0,
+               (std::min)(1000.0f, weather.fogEnd - 0.01f));
+        slider(text("End distance###fogEnd", "終了距離###fogEnd"), weather.fogEnd,
+               (std::max)(1.0f, weather.fogStart + 0.01f), 5000);
+        slider(text("Minimum opacity###minimumFog", "最小濃度###minimumFog"), weather.minimumFog, 0.0f, 1.0f);
+        float fogColor[] = {weather.fogRed, weather.fogGreen, weather.fogBlue};
+        if (ImGui::ColorEdit3(text("Fog color###fogColor", "霧の色###fogColor"), fogColor))
+        {
+            weather.fogRed = fogColor[0];
+            weather.fogGreen = fogColor[1];
+            weather.fogBlue = fogColor[2];
+        }
+        slider(text("Light scattering###scattering", "散乱強度###scattering"), weather.scattering, 0.0f, 5.0f);
+        ImGui::EndDisabled();
+        slider(text("Lens flare###flare", "レンズフレア###flare"),
+               a_post.flare, 0.0f, 2.0f);
+        slider(text("Light shafts###lightShafts", "光芒###lightShafts"),
+               a_post.lightShafts, 0.0f, 1.0f);
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx(text("Weather and ocean###Weather", "天候と海###Weather")))
+    {
+        int quality = static_cast<int>(weather.quality);
+        if (ImGui::Combo(text("Volume quality###weatherQuality", "雲と霧の品質###weatherQuality"), &quality,
+                         text("Low\0Medium\0High\0", "低\0中\0高\0")))
+        {
+            weather.quality = static_cast<std::uint32_t>(quality);
+        }
+        slider(text("Wind speed###windSpeed", "風速###windSpeed"), weather.windSpeed, 0.0f, 40.0f);
+        slider(text("Wind azimuth###windAzimuth", "風向###windAzimuth"), weather.windAzimuth, -180.0f, 180.0f);
+        slider(text("Precipitation###rainfall", "降雨量###rainfall"), weather.rainfall, 0.0f, 1.0f);
+        ImGui::BeginDisabled(weather.rainfall == 0);
+        slider(text("Wetness###wetness", "濡れ具合###wetness"), weather.wetness, 0.0f, 1.0f);
+        slider(text("Splash###splash", "跳ね返り###splash"), weather.splash, 0.0f, 1.0f);
+        ImGui::EndDisabled();
+        ImGui::Checkbox(text("Ocean###ocean", "海面###ocean"), &weather.ocean);
+        ImGui::BeginDisabled(!weather.ocean);
+        slider(text("Water level###seaLevel", "海面の高さ###seaLevel"), weather.seaLevel, -1000.0f, 1000.0f);
+        slider(text("Wave height###waves", "波の強さ###waves"), weather.waves, 0.0f, 4.0f);
+        slider(text("Foam###foam", "白波###foam"), weather.foam, 0.0f, 1.0f);
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx(text("Camera and lens###PostLens", "カメラとレンズ###PostLens"),
+                          ImGuiTreeNodeFlags_None))
+    {
+        slider(text("Blur radius###aperture", "ボケ半径###aperture"),
+               a_post.aperture, 0.0f, 24.0f);
+        ImGui::BeginDisabled(a_post.aperture == 0.0f);
+        ImGui::DragFloat(text("Focus distance###focusDistance", "ピント距離###focusDistance"),
+                         &a_post.focusDistance, (std::max)(0.01f, a_post.focusDistance * 0.01f),
+                         0.01f, 10000.0f, "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::EndDisabled();
+        slider(text("Motion blur###motionBlur", "モーションブラー###motionBlur"),
+               a_post.motionBlur, 0.0f, 2.0f);
+        slider(text("Distortion###distortion", "レンズ歪み###distortion"),
+               a_post.distortion, -0.4f, 0.4f);
+        slider(text("Chromatic aberration###chromaticAberration", "色収差###chromaticAberration"),
+               a_post.chromaticAberration, 0.0f, 0.1f);
+        slider(text("Lens droplets###rain", "レンズの水滴###rain"),
+               a_post.rain, 0.0f, 1.0f);
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx(text("Finishing###PostFinish", "仕上げ###PostFinish"),
+                          ImGuiTreeNodeFlags_None))
+    {
+        ImGui::Checkbox(text("Vignette###SceneVignette", "ヴィネット###SceneVignette"), &a_vignette);
+        ImGui::BeginDisabled(!a_vignette);
+        slider(text("Vignette amount###vignetteStrength", "ヴィネット強度###vignetteStrength"),
+               a_post.vignetteStrength, 0.0f, 1.0f);
+        slider(text("Vignette start###vignetteStart", "ヴィネット範囲###vignetteStart"),
+               a_post.vignetteStart, 0.0f, 1.99f);
+        ImGui::EndDisabled();
+        slider(text("Grain###filmGrain", "フィルム粒子###filmGrain"),
+               a_post.filmGrain, 0.0f, 1.0f);
+        slider(text("Scanlines###scanlines", "走査線###scanlines"),
+               a_post.scanlines, 0.0f, 1.0f);
+        ImGui::TreePop();
+    }
+}
+
 /// @brief Snapshot の組立てに必要な保存値を Catalog から借用する
 [[nodiscard]] Result<std::span<const EffectEmitterDesc>> resolve_effect_emitters(const AssetCatalog &a_catalog,
                                                                                 std::string_view a_assetId)
@@ -186,9 +360,14 @@ struct RenderAssetIds final
 }
 
 /// @brief 再読込済みの直接参照を記録し、失敗した同じ要求は次の操作まで繰り返さない
-[[nodiscard]] RenderAssetIds requested_asset_ids(std::span<const RenderObjectData> a_objects)
+[[nodiscard]] RenderAssetIds requested_asset_ids(std::span<const RenderObjectData> a_objects,
+                                                  std::span<const RenderDecalData> a_decals)
 {
     RenderAssetIds ids;
+    for (const auto &decal : a_decals)
+    {
+        ids.materials.insert(decal.materialId);
+    }
     for (const auto &object : a_objects)
     {
         ids.meshes.insert(object.meshId);
@@ -393,6 +572,16 @@ class EditorImGuiRenderer final : public IImGuiRenderer
 
 } // namespace
 
+/// @brief Main と Render の境界で一件の Shader 再読込要求とその結果を受け渡す
+struct EditorHost::ShaderReload final
+{
+    enum class State { Idle, Requested, Completed };
+    std::atomic<State> state = State::Idle;
+    const dx12::DX12ResourceContext *resources = nullptr;
+    IFileSystem *files = nullptr;
+    std::optional<Result<std::size_t>> result;
+};
+
 /// @brief 編集正本と Panel の一時状態を所有し、Native Window は稼働中だけ借用する
 struct EditorHost::EditingState final
 {
@@ -401,12 +590,25 @@ struct EditorHost::EditingState final
     {
         DocumentChangeKind kind;
         std::optional<Path> file;
-        bool shouldSaveInputSettings = false;
+        bool shouldSaveProjectEdits = false;
     };
     std::unique_ptr<EditorApplication> application;
     std::unique_ptr<EditorUi> ui;
     Window *window = nullptr;
     std::vector<EditorAction> actions;
+    std::optional<EditorSceneViewSurface> lastSurface;
+    struct PendingPick final
+    {
+        std::shared_ptr<ScenePickQuery> query;
+        ScenePickRequest input;
+        EditorSceneViewCamera camera;
+        std::vector<std::string> objectIds;
+        std::string sceneId;
+        std::uint64_t revision;
+        bool isPlay;
+    };
+    std::optional<PendingPick> pendingPick;
+    bool useGpuPicking = true;
     std::string error;
     std::string notice;
     EditorLanguage language = EditorLanguage::English;
@@ -415,9 +617,19 @@ struct EditorHost::EditingState final
     SceneLightingMode lightingMode = SceneLightingMode::Forward;
     SceneDiffuseModel diffuseModel = SceneDiffuseModel::Lambert;
     bool isVignetteEnabled = false;
+    ScenePostProcess postProcess{};
+    std::chrono::steady_clock::time_point weatherStart = std::chrono::steady_clock::now();
+    SceneResolution resolution;
+    std::string lastRenderScene;
+    bool lastRenderWasPlay = false;
+    SceneShadowSettings shadows{};
     SceneClusterGrid clusterGrid;
+    SceneLightList lightList = SceneLightList::CpuClusters;
     SceneMeshMode meshMode = SceneMeshMode::Classic;
     SceneGeometryMode geometryMode = SceneGeometryMode::VertexShader;
+    SceneShadingRateSettings shadingRate{};
+    SceneTextureFilter textureFilter = SceneTextureFilter::Trilinear;
+    SceneRayLighting rayLighting{};
     bool gpuMeshletFrustumCulling = false;
     bool gpuMeshletConeCulling = false;
     bool gpuMeshletOcclusionCulling = false;
@@ -431,13 +643,17 @@ struct EditorHost::EditingState final
     float lodBias = 0.0f;
     bool useOcclusionCulling = false;
     bool useGpuOcclusionCulling = false;
+    SceneHiZBudget hiZBudget{};
     bool useGpuCellOcclusionCulling = false;
+    bool useTemporalHiZ = false;
+    bool useLogDepthBatches = false;
     float gpuOcclusionCellSize = 8.0f;
     EditorInputSettings inputSettings;
     bool isCloseConfirmed = false;
     bool isDiagnosticsVisible = false;
     std::optional<PendingChange> pendingChange;
-    bool hasSceneRecovery = false;
+    std::vector<std::pair<std::string, std::string>> sceneRecoveries;
+    std::string activeRecoverySlot;
     std::optional<std::uint64_t> sceneRecoveryRevision;
     std::chrono::steady_clock::time_point nextSceneRecovery{};
     std::vector<EditorAssetFolder> assetFolders;
@@ -475,6 +691,13 @@ struct EditorHost::EditingState final
     std::optional<math::floatTransform> sceneViewCamera;
     GameBuildTarget buildTarget;
     GameAppSettings appSettings;
+    bool canSaveAppSettings = true;
+    bool previewAppRendering = false;
+    GameDisplayPreview gameDisplay;
+    // 音声は Play のプロセスが所有する。停止時に未照会へ戻す
+    HardwareManager playHardware;
+    DisplaySettings lastPlayDisplay;
+    DisplaySettings displayBeforePlay;
     std::string buildStatusText;
     std::unique_ptr<EditorScriptController> scripts;
     std::string scriptStatusText;
@@ -512,7 +735,9 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                                  : editorUiCallback{[this]() -> Result<void>
                                                     {
                                                         if (m_editing && !m_editing->isDiagnosticsVisible)
+                                                        {
                                                             return Result<void>::success();
+                                                        }
                                                         // UI 開始前に取得した同じ計測 Snapshot で FPS と区間を表示する
                                                         return build_test_window(
                                                             m_frameTiming, m_uiTiming, m_graphPerformance,
@@ -537,14 +762,25 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                   [this](IBackend &a_backend, std::uint32_t a_cpuFrames, std::uint32_t a_gpuFrames)
                   {
                       // GPU Backend の生成後に CPU Snapshot の転送枠を用意する
+                      if (auto *backend = dynamic_cast<dx12::DX12Backend *>(&a_backend);
+                          backend && backend->get_resource_context())
+                      {
+                          m_shaderReload = std::make_unique<ShaderReload>();
+                          m_shaderReload->resources = backend->get_resource_context();
+                          m_shaderReload->files = m_windows.file_system();
+                      }
                       auto result = m_imgui->initialize_renderer(a_backend, a_gpuFrames);
                       if (!result.has_value())
+                      {
                           return result;
+                      }
                       if (has_preview() || m_enableProjectOpening)
                       {
                           auto renderer = create_scene_renderer(a_backend, editor_texture_budget(a_backend));
                           if (!renderer.has_value())
+                          {
                               return Result<void>::failure(*renderer.try_error());
+                          }
                           m_sceneRenderer = renderer.take_value();
                       }
                       return m_imgui->enable_frame_transfer(a_cpuFrames);
@@ -552,6 +788,15 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                   [this](std::uint64_t a_frame, std::stop_token a_token) { return build_ui(a_frame, a_token); },
                   [this](std::uint64_t a_frame, std::stop_token a_token, const FrameCallback &a_record)
                   {
+                      // 同じ Frame 内で新旧 PSO を混ぜないよう、最初の Pass を記録する前にだけ交換する
+                      if (!a_token.stop_requested() && m_shaderReload &&
+                          m_shaderReload->state.load(std::memory_order_acquire) == ShaderReload::State::Requested)
+                      {
+                          auto &request = *m_shaderReload;
+                          const auto &resources = *request.resources;
+                          request.result.emplace(resources.pipelines.reload_shaders(resources.device, request.files));
+                          request.state.store(ShaderReload::State::Completed, std::memory_order_release);
+                      }
                       // この Frame の UI が記録されたかを描画 Scope の結果として保持する
                       const auto record = [&]()
                       { return m_imgui->render_frame(a_frame, a_token, a_record, &m_wasInputRendered); };
@@ -568,7 +813,9 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                       {
                           auto discarded = m_sceneRenderer->discard_pending();
                           if (!discarded.has_value())
+                          {
                               return discarded;
+                          }
                       }
                       return m_imgui->reconfigure_renderer(a_backend, a_cpuFrames, a_gpuFrames);
                   },
@@ -586,7 +833,9 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                   [this]() -> Result<bool>
                   {
                       if (!m_editing || m_editing->isCloseConfirmed)
+                      {
                           return Result<bool>::success(true);
+                      }
                       // Windows Close は一度取り消して Frame を継続し、ImGui の応答後に再要求する
                       auto confirmed = begin_document_change(DocumentChangeKind::Exit);
                       if (!confirmed.has_value())
@@ -638,6 +887,12 @@ MainFrameGraphConfig EditorHost::prepare_graph(MainFrameGraphConfig a_config)
         a_config.isFinalColorClearEnabled = false;
     }
     const bool clearsPrimary = !a_config.isFinalColorClearEnabled;
+    // 初回構築または Resize でドライバーが任意機能を拒否したら、その機能を除いて作り直す
+    a_config.recoverBuild = [this, previous = std::move(a_config.recoverBuild)](const Error &a_error)
+    {
+        return (m_sceneRenderer && m_sceneRenderer->recover_setup_failure(a_error)) ||
+               (previous && previous(a_error));
+    };
     a_config.configure = [this, configure = std::move(configure), clearsPrimary](
                              FrameGraph &a_graph, FrameGraphResourceHandle a_finalColor) -> Result<void>
     {
@@ -645,10 +900,14 @@ MainFrameGraphConfig EditorHost::prepare_graph(MainFrameGraphConfig a_config)
         {
             auto configured = configure(a_graph, a_finalColor);
             if (!configured.has_value())
+            {
                 return configured;
+            }
         }
         if (!m_sceneRenderer)
+        {
             return Result<void>::success();
+        }
         return m_sceneRenderer->add_passes(a_graph,
             {.hasSecondaryView = m_hasSceneView,
              .shouldClearPrimaryColor = clearsPrimary,
@@ -656,7 +915,10 @@ MainFrameGraphConfig EditorHost::prepare_graph(MainFrameGraphConfig a_config)
              .enableDeferred = true,
              .enableModern = m_sceneRenderer->supports_modern(),
              .enableMeshShader = m_sceneRenderer->supports_mesh_shader(),
-             .enableEffectPreview = m_hasSceneView});
+             .enableEffectPreview = m_hasSceneView,
+             .enablePostProcessing = m_hasSceneView,
+             .enableRayLighting = m_hasSceneView && m_sceneRenderer->supports_inline_ray_tracing(),
+             .enablePrimaryPicking = m_hasSceneView});
     };
     // 表示 Pass が未指定のときだけ Editor の ImGuiPass を注入する
     if (m_hasSceneView)
@@ -687,13 +949,19 @@ EditorHost::~EditorHost()
 Result<void> EditorHost::initialize()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.initialize"});
+    }
     if (m_hasInitializeAttempt || m_isClosed || m_isInitializing || m_isStepping)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.initialize"});
+    }
     ScopedFlag initializing(m_isInitializing);
     m_hasInitializeAttempt = true;
     if (m_initialGameConfiguration && game_build_configuration_name(*m_initialGameConfiguration).empty())
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.game_configuration"});
+    }
     if (m_scene || m_project || m_enableProjectOpening)
     {
         m_editing = std::make_unique<EditingState>();
@@ -706,25 +974,37 @@ Result<void> EditorHost::initialize()
             {
                 config.contentRoot = m_project->content_directory();
                 if (const auto *file = m_project->startup_scene_file())
+                {
                     config.sceneFile = *file;
+                }
             }
             auto created = EditorApplication::create(std::move(m_scene), std::move(config));
             if (!created.has_value())
+            {
                 return Result<void>::failure(*created.try_error());
+            }
             m_editing->application = created.take_value();
         }
         auto ui = EditorUi::create();
         if (!ui.has_value())
+        {
             return Result<void>::failure(*ui.try_error());
+        }
         m_editing->ui = ui.take_value();
         // Native Target を初期選択にする。未対応環境を Windows として補完しない
         auto target = current_native_game_build_target();
         if (target.has_value())
+        {
             m_editing->buildTarget = target.take_value();
+        }
         else
+        {
             m_editing->buildStatusText = target.try_error()->operation;
+        }
         if (!m_gameBuildService)
+        {
             m_editing->buildStatusText = m_gameBuildUnavailableReason;
+        }
         m_scene.reset();
     }
     auto windows = m_windows.initialize();
@@ -732,27 +1012,37 @@ Result<void> EditorHost::initialize()
     {
         auto stopped = m_editing->application ? m_editing->application->shutdown() : Result<void>::success();
         if (!stopped.has_value())
+        {
             report_log_error("CueEditorHost scene cleanup", *stopped.try_error(), LogLevel::Error);
+        }
         m_editing.reset();
     }
     if (windows.has_value() && m_editing)
     {
         if (m_initialGameConfiguration)
+        {
             m_editing->gameConfiguration = *m_initialGameConfiguration;
+        }
         else if (m_project)
         {
             auto saved = load_editor_game_configuration(*m_windows.file_system(), *m_project);
             if (saved.has_value())
+            {
                 m_editing->gameConfiguration = *saved.try_value();
+            }
             else
+            {
                 m_editing->error = saved.try_error()->operation;
+            }
         }
     }
     if (windows.has_value() && m_editing && m_project && m_gameBuildService && m_ideService)
     {
         auto controller = create_script_controller(*m_project);
         if (!controller.has_value())
+        {
             return Result<void>::failure(*controller.try_error());
+        }
         m_editing->scripts = controller.take_value();
     }
     if (windows.has_value() && m_project)
@@ -760,19 +1050,27 @@ Result<void> EditorHost::initialize()
         reload_game_app_settings();
         auto observed = observe_git_head();
         if (!observed.has_value())
+        {
             m_editing->error = observed.try_error()->operation;
+        }
         inspect_scene_recovery();
     }
     if (windows.has_value() && m_editing && !m_editing->scripts)
+    {
         m_editing->scriptStatusText = m_ideUnavailableReason;
+    }
     if (windows.has_value() && m_editing && has_play_configuration())
     {
         // 下位 Host の FileSystem が利用可能になってから検証する。未 Build でも Editor は継続する
         auto prepared = prepare_play();
         if (prepared.has_value())
+        {
             prepared = m_editing->play->describe();
+        }
         if (!prepared.has_value())
+        {
             m_editing->error = prepared.try_error()->operation;
+        }
     }
     if (windows.has_value() && m_editing)
     {
@@ -802,9 +1100,13 @@ bool EditorHost::has_active_project_operations(bool a_allowWorkspaceConfigure) c
             return true;
     }
     if (m_ideService && m_ideService->status().state == IdeState::Running)
+    {
         return true;
+    }
     if (m_editing && m_editing->scripts && m_editing->scripts->status().isBusy)
+    {
         return true;
+    }
     if (m_editing && m_editing->play)
     {
         const auto state = m_editing->play->state();
@@ -836,9 +1138,13 @@ bool EditorHost::has_pending_project_confirmation() const noexcept
 Result<void> EditorHost::request_open_project(const Path &a_projectFile)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.project.owner"});
+    }
     if (!can_open_project())
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.project.busy"});
+    }
     return prepare_project_change(a_projectFile, false);
 }
 
@@ -850,7 +1156,9 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
         auto &files = *m_windows.file_system();
         auto absolute = files.absolute_path(a_projectFile);
         if (!absolute.has_value())
+        {
             return Result<void>::failure(*absolute.try_error());
+        }
         auto gitHead = read_editor_git_head(files, absolute.try_value()->parent());
         if ((!gitHead.has_value() && gitHead.try_error()->operation == "EditorGit.index_locked") ||
             (a_isGitReload && (!gitHead.has_value() || *gitHead.try_value() != m_editing->gitHead)))
@@ -858,7 +1166,9 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
         // 候補の設定と Scene を検証する間は旧 Project / World / Undo を変更しない
         auto project = Project::load(files, *absolute.try_value());
         if (!project.has_value())
+        {
             return Result<void>::failure(*project.try_error());
+        }
         if (project.try_value()->descriptor().engineVersion &&
             *project.try_value()->descriptor().engineVersion != CUE_ENGINE_VERSION)
             return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.project_engine_version"});
@@ -870,13 +1180,17 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
         {
             auto loaded = Scene::load(files, *file);
             if (!loaded.has_value())
+            {
                 return Result<void>::failure(*loaded.try_error());
+            }
             scene = loaded.take_value();
             config.sceneFile = *file;
         }
         auto application = EditorApplication::create(std::move(scene), std::move(config));
         if (!application.has_value())
+        {
             return Result<void>::failure(*application.try_error());
+        }
         if (a_isGitReload && m_editing->sceneBeforeCheckout)
         {
             // Scene の削除や Content Root 変更では、先に検証した起動 Scene を使う
@@ -905,14 +1219,14 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
             const auto textureIds = scene_texture_references(snapshot.try_value()->effectEmitters, {},
                                                               snapshot.try_value()->gameUi);
             auto assets = load_project_assets(files, *catalog.try_value(), &prepared->textureCache, {}, objects,
-                                              textureIds);
+                                              textureIds, snapshot.try_value()->decals);
             if (!assets.has_value())
             {
                 return Result<void>::failure(*assets.try_error());
             }
             prepared->renderAssets = assets.take_value();
             prepared->registeredRenderAssets = render_asset_ids(prepared->renderAssets);
-            prepared->requestedRenderAssets = requested_asset_ids(objects);
+            prepared->requestedRenderAssets = requested_asset_ids(objects, snapshot.try_value()->decals);
             for (const auto id : textureIds)
             {
                 prepared->requestedRenderAssets.effectTextures.emplace(id);
@@ -921,23 +1235,33 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
         }
         prepared->isGitReload = a_isGitReload;
         if (gitHead.has_value())
+        {
             prepared->gitHead = gitHead.take_value();
+        }
         prepared->project = std::make_unique<Project>(project.take_value());
         prepared->application = application.take_value();
         auto savedConfiguration = load_editor_game_configuration(files, *prepared->project);
         if (savedConfiguration.has_value())
+        {
             prepared->gameConfiguration = *savedConfiguration.try_value();
+        }
         else
+        {
             prepared->settingsError = savedConfiguration.try_error()->operation;
+        }
         auto controller = create_script_controller(*prepared->project, false);
         if (!controller.has_value())
+        {
             return Result<void>::failure(*controller.try_error());
+        }
         prepared->scripts = controller.take_value();
         if (prepared->gitHead)
         {
             auto latest = read_editor_git_head(files, prepared->project->root());
             if (!latest.has_value() || *latest.try_value() != prepared->gitHead)
+            {
                 return Result<void>::failure({ErrorCategory::InvalidState, "EditorGit.checkout_in_progress"});
+            }
         }
         if (a_isGitReload)
         {
@@ -966,10 +1290,14 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
 Result<void> EditorHost::confirm_open_project(ProjectOpenSaveChoice a_choice)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.project.owner"});
+    }
     if (!has_pending_project_confirmation() || !m_pendingProject || m_isClosed || m_isPreparingProject)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.project.confirmation"});
-    const bool shouldSaveInput = m_editing->pendingChange->shouldSaveInputSettings;
+    }
+    const bool includeProject = m_editing->pendingChange->shouldSaveProjectEdits;
     m_editing->pendingChange.reset();
     m_editing->ui->reset();
     if (a_choice == ProjectOpenSaveChoice::Cancel)
@@ -984,9 +1312,11 @@ Result<void> EditorHost::confirm_open_project(ProjectOpenSaveChoice a_choice)
         auto previousCandidate = std::move(m_pendingProject);
         {
             ScopedFlag confirming(m_isPreparingProject);
-            auto saved = save_document_changes(shouldSaveInput);
+            auto saved = save_document_changes(includeProject);
             if (!saved.has_value() || !*saved.try_value())
+            {
                 return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
+            }
         }
         return request_open_project(previousCandidate->project->file());
     }
@@ -999,7 +1329,9 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
 {
     using controllerResult = Result<std::unique_ptr<EditorScriptController>>;
     if (!m_gameBuildService || !m_ideService)
+    {
         return controllerResult::success(nullptr);
+    }
     try
     {
         EditorScriptCallbacks callbacks;
@@ -1016,11 +1348,15 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
             record_git_script_build();
             auto prepared = prepare_play();
             if (!prepared.has_value())
+            {
                 return prepared;
+            }
             auto candidate = a_scene.descriptor();
             const auto parents = a_scene.parents();
             std::vector<std::optional<std::size_t>> playParents(parents.begin(), parents.end());
-            auto started = m_editing->play->start_debug(a_scene);
+            m_editing->gameDisplay.scriptRevision = 0;
+            m_editing->lastPlayDisplay = m_editing->displayBeforePlay = m_editing->gameDisplay.active;
+            auto started = m_editing->play->start_debug(a_scene, m_editing->gameDisplay.active, hardware_status());
             if (started.has_value())
             {
                 m_editing->playScene = std::move(candidate);
@@ -1033,10 +1369,14 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
         {
             auto executable = directory.try_value()->join("CuePlayHost.exe");
             if (executable.has_value())
+            {
                 callbacks.playExecutable = executable.take_value();
+            }
         }
         if (a_useOverrides && m_playExecutable)
+        {
             callbacks.playExecutable = *m_playExecutable;
+        }
         return controllerResult::success(std::make_unique<EditorScriptController>(
             a_project, *m_windows.file_system(), *m_gameBuildService, *m_ideService, std::move(callbacks)));
     }
@@ -1062,7 +1402,9 @@ Result<void> EditorHost::apply_project_change()
         if (!head.has_value() || *head.try_value() != m_pendingProject->gitHead)
         {
             if (m_pendingProject->isGitReload)
+            {
                 m_editing->isGitReloadPending = true;
+            }
             m_pendingProject.reset();
             return Result<void>::failure({ErrorCategory::InvalidState, "EditorGit.checkout_in_progress"});
         }
@@ -1094,6 +1436,7 @@ Result<void> EditorHost::apply_project_change()
     editing.playObjectIndices.clear();
     editing.appliedViewTick.reset();
     editing.sceneViewCamera.reset();
+    editing.lastSurface.reset();
     m_playExecutable.reset();
     m_scriptModule.reset();
     const bool isGitReload = m_pendingProject->isGitReload;
@@ -1124,7 +1467,7 @@ Result<void> EditorHost::apply_project_change()
     editing.needsAssetRefresh = true;
     auto settingsError = std::move(m_pendingProject->settingsError);
     m_pendingProject.reset();
-    editing.ui->reset();
+    editing.ui->reset_project();
     editing.actions.clear();
     editing.error = std::move(settingsError);
     reload_game_app_settings();
@@ -1138,22 +1481,34 @@ Result<void> EditorHost::apply_project_change()
     editing.scriptStatusText.clear();
     auto target = current_native_game_build_target();
     if (target.has_value())
+    {
         editing.buildTarget = target.take_value();
+    }
     if (!m_gameBuildService)
+    {
         editing.buildStatusText = m_gameBuildUnavailableReason;
+    }
     if (!editing.scripts)
+    {
         editing.scriptStatusText = m_ideUnavailableReason;
+    }
     auto title = set_editor_project_title(*editing.window, m_project->descriptor().name);
     if (!title.has_value())
+    {
         editing.error = title.try_error()->operation;
+    }
     // 起動時と同じ検証経路で新 Project の型情報を取得する。未 Build でも編集は継続する
     if (has_play_configuration() && !needs_git_script_build())
     {
         auto prepared = prepare_play();
         if (prepared.has_value())
+        {
             prepared = editing.play->describe();
+        }
         if (!prepared.has_value())
+        {
             editing.error = prepared.try_error()->operation;
+        }
     }
     // 切替先が公開され、旧 Project の Process と排他が回収された後でだけ開始する
     auto workspace = prepare_script_workspace();
@@ -1167,10 +1522,14 @@ Result<void> EditorHost::apply_project_change()
 Result<void> EditorHost::observe_git_head()
 {
     if (!m_project || !m_editing || !m_windows.file_system())
+    {
         return Result<void>::success();
+    }
     auto head = read_editor_git_head(*m_windows.file_system(), m_project->root());
     if (!head.has_value())
+    {
         return Result<void>::failure(*head.try_error());
+    }
     auto &editing = *m_editing;
     if (*head.try_value() && editing.gitHead && *head.try_value() != editing.gitHead)
     {
@@ -1179,55 +1538,73 @@ Result<void> EditorHost::observe_git_head()
     }
     // Git 管理の開始時は現在のブランチを初回の比較基準にする
     if (*head.try_value())
+    {
         editing.gitHead = head.take_value();
+    }
     return Result<void>::success();
 }
 
 void EditorHost::poll_git_reload()
 {
     if (!m_editing || !m_project || m_isClosed)
+    {
         return;
+    }
     auto &editing = *m_editing;
     const auto now = std::chrono::steady_clock::now();
     if (now < editing.nextGitCheck)
+    {
         return;
+    }
     editing.nextGitCheck = now + std::chrono::milliseconds(250);
     auto observed = observe_git_head();
     if (!observed.has_value() || !editing.isGitReloadPending)
+    {
         return;
+    }
     // 切替先の読込に失敗しても、切替元の編集を保存可能な状態へ戻さない
     if (editing.application)
     {
         if (const auto *file = editing.application->document().file())
+        {
             editing.sceneBeforeCheckout = *file;
+        }
         editing.application.reset();
         editing.pendingChange.reset();
         m_pendingProject.reset();
         m_isProjectChangeConfirmed = false;
         editing.actions.clear();
-        editing.ui->reset();
+        editing.ui->reset_project();
         editing.error.clear();
         editing.notice = editor_text(editing.language, "Git checkout detected. Reloading project...",
                                      "Git の切り替えを検出しました。プロジェクトを再読み込み中...");
         auto title = set_editor_project_title(*editing.window, {});
         if (!title.has_value())
+        {
             editing.error = title.try_error()->operation;
+        }
         if (editing.scripts && editing.scripts->status().isBusy)
         {
             auto cancelled = editing.scripts->cancel();
             if (!cancelled.has_value())
+            {
                 editing.error = cancelled.try_error()->operation;
+            }
         }
         auto stopped = stop_play();
         if (!stopped.has_value())
+        {
             editing.error = stopped.try_error()->operation;
+        }
         if (m_gameBuildService &&
             (m_gameBuildService->status().state == GameBuildState::Configuring ||
              m_gameBuildService->status().state == GameBuildState::Building))
         {
             auto cancelled = m_gameBuildService->cancel();
             if (!cancelled.has_value())
+            {
                 editing.error = cancelled.try_error()->operation;
+            }
         }
     }
     if (has_active_project_operations())
@@ -1239,25 +1616,35 @@ void EditorHost::poll_git_reload()
     }
     auto prepared = prepare_project_change(m_project->file(), true);
     if (!prepared.has_value() && prepared.try_error()->operation == "EditorGit.checkout_in_progress")
+    {
         return;
+    }
     editing.isGitReloadPending = false;
     if (!prepared.has_value())
     {
         editing.notice.clear();
         const auto &operation = prepared.try_error()->operation;
         if (operation == "EditorHost.project_engine_version")
+        {
             editing.error = "Engine version changed. Open this project from CueHub.";
+        }
         else
+        {
             editing.error = "Could not reload project after Git checkout. " + operation;
+        }
     }
 }
 
 const Scene *EditorHost::scene() const noexcept
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return nullptr;
+    }
     if ((m_enableProjectOpening && !m_project) || (m_editing && !m_editing->application))
+    {
         return nullptr;
+    }
     return m_editing && m_editing->application ? &m_editing->application->document().scene()
                                                : (m_scene ? &*m_scene : nullptr);
 }
@@ -1270,9 +1657,13 @@ bool EditorHost::has_preview() const noexcept
 Result<SceneRenderSnapshot> EditorHost::preview_snapshot()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<SceneRenderSnapshot>::failure({ErrorCategory::WrongThread, "EditorHost.preview.owner"});
+    }
     if (!m_editing || !m_editing->application)
+    {
         return Result<SceneRenderSnapshot>::failure({ErrorCategory::InvalidState, "EditorHost.preview.missing"});
+    }
     if (const auto *catalog = m_editing->assetCatalog.get())
     {
         return m_editing->application->preview_snapshot(false, EditorPreviewCamera::FirstActive,
@@ -1283,9 +1674,13 @@ Result<SceneRenderSnapshot> EditorHost::preview_snapshot()
 Result<math::floatTransform> EditorHost::read_preview_transform(std::string_view a_objectId) const
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<math::floatTransform>::failure({ErrorCategory::WrongThread, "EditorHost.preview.owner"});
+    }
     if (!m_editing || !m_editing->application)
+    {
         return Result<math::floatTransform>::failure({ErrorCategory::InvalidState, "EditorHost.preview.missing"});
+    }
     return m_editing->application->read_preview_transform(a_objectId);
 }
 
@@ -1321,7 +1716,9 @@ Result<bool> EditorHost::step()
         if (!changed.has_value())
         {
             if (changed.try_error()->category == ErrorCategory::Fatal)
+            {
                 return Result<bool>::failure(*changed.try_error());
+            }
             m_editing->error = changed.try_error()->operation;
         }
     }
@@ -1336,7 +1733,9 @@ Result<bool> EditorHost::step()
         {
             auto refreshed = refresh_editor_assets();
             if (!refreshed.has_value())
+            {
                 editing.error = refreshed.try_error()->operation;
+            }
         }
     }
     poll_scene_recovery();
@@ -1365,6 +1764,26 @@ Result<bool> EditorHost::step()
             input.hasPointerPress = press.has_value();
             input.pointerPressX = press ? press->x : 0.0f;
             input.pointerPressY = press ? press->y : 0.0f;
+            // プレビューの変更時だけ子プロセスへ送る。ビルド設定には書き戻さない
+            const auto &preview = m_editing->gameDisplay.active;
+            if (m_editing->lastPlayDisplay != preview)
+            {
+                auto sent = play->submit_display(preview);
+                if (sent.has_value())
+                {
+                    m_editing->lastPlayDisplay = preview;
+                }
+                else
+                {
+                    m_editing->error = sent.try_error()->operation;
+                }
+            }
+            // 前回から変化したときだけ、子側の次の Update に状態を引き渡す
+            auto sentHardware = play->submit_hardware(hardware_status());
+            if (const auto *error = sentHardware.try_error())
+            {
+                m_editing->error = error->operation;
+            }
             auto queued = play->submit_input(input);
             if (!queued.has_value())
             {
@@ -1461,14 +1880,18 @@ Result<void> EditorHost::shutdown()
     {
         auto cancelled = m_editing->scripts->cancel();
         if (!cancelled.has_value())
+        {
             report_log_error("Editor script cleanup", *cancelled.try_error(), LogLevel::Error);
+        }
     }
     auto ide = m_ideService ? m_ideService->shutdown() : Result<void>::success();
     // Build の子孫だけを停止する。独立起動した製品は継続し、監視 Handle を解放する
     auto build = m_gameBuildService ? m_gameBuildService->shutdown() : Result<void>::success();
     auto windows = m_windows.shutdown();
     if (!windows.has_value())
+    {
         return windows;
+    }
     // Worker と Pass が停止した後で、Main 所有の Preview World を回収する
     if (m_editing)
     {
@@ -1495,6 +1918,19 @@ Result<void> EditorHost::initialize_ui(Window &a_window)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.file_system"});
     }
+    // 起動時に新規 Scene と保存先だけを受け取った場合も、初回保存前の外部変更を検出する
+    if (m_editing && m_editing->application)
+    {
+        auto &app = *m_editing->application;
+        if (app.document().file() && app.document().saved_text().empty())
+        {
+            auto captured = app.capture_initial_scene_file(*files);
+            if (!captured.has_value())
+            {
+                return captured;
+            }
+        }
+    }
     m_imguiConfig.fileSystem = files;
     m_imguiConfig.clock = m_windows.clock();
     // ImGui の相対設定 Path を Host の保存先へ解決する
@@ -1520,9 +1956,13 @@ Result<void> EditorHost::initialize_ui(Window &a_window)
         // Project を開く前から、前回の Editor 言語で表示する
         auto language = load_editor_language(*files, paths->dataRoot);
         if (language.has_value())
+        {
             m_editing->language = language.take_value();
+        }
         else
+        {
             m_editing->error = language.try_error()->operation;
+        }
     }
     return Result<void>::success();
 }
@@ -1558,6 +1998,23 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     m_frameTiming = frameTiming.take_value();
     m_uiTiming = uiTiming.take_value();
     traceStatistics.finish();
+    if (m_editing && m_shaderReload &&
+        m_shaderReload->state.load(std::memory_order_acquire) == ShaderReload::State::Completed)
+    {
+        const auto &result = *m_shaderReload->result;
+        if (const auto *count = result.try_value())
+        {
+            m_editing->notice = std::string(editor_text(m_editing->language, "Shaders reloaded. PSOs ",
+                                                        "シェーダー再読込完了。PSO 数 ")) + std::to_string(*count);
+        }
+        else
+        {
+            m_editing->notice.clear();
+            m_editing->error = result.try_error()->operation;
+        }
+        m_shaderReload->result.reset();
+        m_shaderReload->state.store(ShaderReload::State::Idle, std::memory_order_release);
+    }
     EditorViewVisibility viewVisibility;
     math::floatTransform sceneCameraPose{{0, 0, 3}};
     std::optional<EditorSceneViewCamera> sceneViewCamera;
@@ -1573,11 +2030,14 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             auto result = m_buildUi();
             ImGui::EndDisabled();
             if (!result.has_value() || !m_editing)
+            {
                 return result;
+            }
             // UI は不変 Document を借り、操作要求だけを所有値として返す
             const auto display = ImGui::GetIO().DisplaySize;
             EditorUiContext context;
             context.language = m_editing->language;
+            context.gameDisplay = &m_editing->gameDisplay;
             context.drawGraphicsPreferences = [this] { return build_graphics_preferences_ui(); };
             context.drawInputPreferences = [this]
             {
@@ -1592,6 +2052,9 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                                               can_begin_project_operation(true));
             };
             context.sceneTextureId = k_sceneViewTextureId;
+            context.hasSceneGBuffer = (m_editing->previewAppRendering ? m_editing->appSettings.lightingMode
+                                                                    : m_editing->lightingMode) == SceneLightingMode::Deferred;
+            context.usesSceneMeshShader = hardware_status().status(HardwareFeature::MeshShader).isEnabled;
             context.gameTextureId = m_hasSceneView && m_sceneRenderer ? k_gameViewTextureId : 0;
             context.effectTextureId = m_hasSceneView && m_sceneRenderer ? k_effectViewTextureId : 0;
             context.effectTextureAspectRatio = viewAspect;
@@ -1599,6 +2062,12 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             context.displayHeight = display.y;
             context.errorText = m_editing->error;
             context.noticeText = m_editing->notice;
+            if (!m_editing->canSaveAppSettings && context.errorText.empty())
+            {
+                context.errorText = editor_text(
+                    m_editing->language, "App settings changed or could not be read. Reopen the project before saving.",
+                    "アプリ設定が変更されたか読めません。上書きを中止しました。プロジェクトを開き直してください。");
+            }
             context.isSceneViewEnabled = m_hasSceneView;
             context.isProjectOpen = m_editing->application && (!m_enableProjectOpening || m_project);
             context.canOpenProject = can_open_project();
@@ -1648,14 +2117,19 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             }
             context.isSceneViewEnabled = context.isSceneViewEnabled && context.isProjectOpen;
             context.isUnsavedConfirmationRequested = m_editing->pendingChange.has_value();
-            context.hasSceneRecovery = m_editing->hasSceneRecovery;
+            context.sceneRecoveries = m_editing->sceneRecoveries;
             context.hasUnsavedSceneChanges = m_editing->application && m_editing->application->document().is_dirty();
-            context.hasUnsavedInputChanges =
-                m_editing->pendingChange && m_editing->pendingChange->shouldSaveInputSettings;
+            if (m_editing->pendingChange && m_editing->pendingChange->shouldSaveProjectEdits)
+            {
+                context.hasUnsavedInputChanges = m_editing->inputSettings.is_dirty();
+                context.hasUnsavedEffectChanges = m_editing->ui->has_unsaved_effect();
+            }
             context.isBuildConfirmationRequested = has_pending_game_build_confirmation();
             context.script.statusText = m_editing->scriptStatusText;
             if (!m_editing->scripts && context.script.statusText.empty())
+            {
                 context.script.statusText = context.text("IDE service is not configured", "IDE 連携は設定されていません");
+            }
             context.script.configuration = m_editing->gameConfiguration;
             context.script.canSelectConfiguration = can_select_game_configuration();
             context.script.canCreate = can_edit_script_sources();
@@ -1667,21 +2141,25 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.build.appSettings = &m_editing->appSettings;
                 context.build.defaultWindowTitle = m_project->descriptor().name;
                 context.build.defaultExecutableName = m_project->descriptor().applicationName;
-                context.build.canEditAppSettings = can_open_project();
+                context.build.canEditAppSettings = can_open_project() && m_editing->canSaveAppSettings;
             }
             context.build.statusText = m_editing->buildStatusText;
             if (!m_gameBuildService && context.build.statusText.empty())
                 context.build.statusText =
                     context.text("Build service is not configured", "ビルド機能は設定されていません");
             if (m_project && m_project->startup_scene_file())
+            {
                 context.build.startupScene = m_project->startup_scene_file()->utf8();
+            }
             context.isEditingPrefab = m_editing->application && m_editing->application->document().is_prefab();
             context.canPlay = has_play_configuration() && !needs_git_script_build() && !context.isEditingPrefab;
             if (m_editing->play)
             {
                 const auto state = m_editing->play->state();
                 if (state != PlayState::Failed && state != PlayState::Describing)
+                {
                     context.scriptTypes = m_editing->play->types();
+                }
                 context.isPlaying = state == PlayState::Starting || state == PlayState::Running ||
                                     state == PlayState::Stopping || state == PlayState::WaitingForDebugger;
                 context.isPlayBusy = state == PlayState::Describing || state == PlayState::Starting ||
@@ -1741,6 +2219,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             {
                 sceneViewCamera = scene_view_debug_camera(sceneCameraPose, viewAspect);
                 context.sceneViewDebugCamera = sceneViewCamera;
+                context.lastSurface = m_editing->lastSurface;
                 const auto &document = m_editing->application->document();
                 const auto *scene = context.isPlaying ? context.playScene : &document.scene().descriptor();
                 if (scene && context.sceneViewDebugCamera)
@@ -1776,7 +2255,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                                                         status.purpose == GameBuildPurpose::IdeProject;
                 context.build.canCancel = isBuilding;
                 context.build.isApplicationRunning = status.isApplicationRunning;
-                context.build.canBuild = m_project && m_project->descriptor().gameTarget &&
+                context.build.canBuild = m_project && m_editing->canSaveAppSettings && m_project->descriptor().gameTarget &&
                                          m_project->startup_scene_file() && !isBuilding &&
                                          !status.isApplicationRunning && !context.isPlaying && !context.isPlayBusy;
                 context.build.canRun = status.state == GameBuildState::Succeeded &&
@@ -1822,12 +2301,16 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             return Result<void>::success();
         });
     if (!built.has_value())
+    {
         return built;
+    }
     // Panel の借用と ImGui Lock が解放されてから、編集正本と Preview を確定する
     std::optional<ScenePickRequest> scenePick;
     auto applied = apply_editor_actions(scenePick);
     if (!applied.has_value())
+    {
         return applied;
+    }
     if (m_sceneRenderer)
     {
         SceneRenderSnapshot frameScene;
@@ -1835,28 +2318,59 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         // Frame ごとに選択を固定し、Render Thread が後から変更された設定を読まないようにする
         if (m_editing)
         {
-            views.frustumCulling = m_editing->frustumCulling;
-            views.indirectBuild = m_editing->indirectBuild;
-            views.lightingMode = m_editing->lightingMode;
-            views.diffuseModel = m_editing->diffuseModel;
-            views.isVignetteEnabled = m_editing->isVignetteEnabled;
-            views.clusterGrid = m_editing->clusterGrid;
-            views.meshMode = m_editing->meshMode;
-            views.geometryMode = m_editing->geometryMode;
-            views.gpuMeshletFrustumCulling = m_editing->gpuMeshletFrustumCulling;
-            views.gpuMeshletConeCulling = m_editing->gpuMeshletConeCulling;
-            views.gpuMeshletOcclusionCulling = m_editing->gpuMeshletOcclusionCulling;
-            views.gpuMeshletTriangleCulling = m_editing->gpuMeshletTriangleCulling;
-            views.useIncrementalUploads = m_editing->useIncrementalUploads;
-            views.lod = m_editing->lod;
-            views.useAuthoredLods = m_editing->useAuthoredLods;
-            views.useScreenEdgeLod = m_editing->useScreenEdgeLod;
-            views.useBillboardLod = m_editing->useBillboardLod;
-            views.lodBias = m_editing->lodBias;
-            views.useOcclusionCulling = m_editing->useOcclusionCulling;
-            views.useGpuOcclusionCulling = m_editing->useGpuOcclusionCulling;
-            views.useGpuCellOcclusionCulling = m_editing->useGpuCellOcclusionCulling;
-            views.gpuOcclusionCellSize = m_editing->gpuOcclusionCellSize;
+            const auto &display = m_editing->gameDisplay.active;
+            const auto rect = fit_display(display.width, display.height, display.aspectWidth, display.aspectHeight);
+            views.gameWidth = rect.width;
+            views.gameHeight = rect.height;
+            if (m_editing->previewAppRendering)
+            {
+                // 両 View に渡すコピーにだけ製品の保存済み設定と既定値を適用する
+                const auto &settings = m_editing->appSettings;
+                views.lightingMode = settings.lightingMode;
+                views.useScreenEdgeLod = settings.useScreenEdgeLod;
+                views.useBillboardLod = settings.useBillboardLod;
+                views.isVignetteEnabled = settings.isVignetteEnabled;
+                views.postProcess = settings.postProcess;
+                views.dynamicScale = m_editing->resolution.update(views.postProcess, m_graphPerformance);
+            }
+            else
+            {
+                views.frustumCulling = m_editing->frustumCulling;
+                views.indirectBuild = m_editing->indirectBuild;
+                views.lightingMode = m_editing->lightingMode;
+                views.diffuseModel = m_editing->diffuseModel;
+                views.isVignetteEnabled = m_editing->isVignetteEnabled;
+                views.postProcess = m_editing->postProcess;
+                views.dynamicScale = m_editing->resolution.update(views.postProcess, m_graphPerformance);
+                views.clusterGrid = m_editing->clusterGrid;
+                views.lightList = m_editing->lightList;
+                views.meshMode = m_editing->meshMode;
+                views.geometryMode = m_editing->geometryMode;
+                views.shadingRate = m_editing->shadingRate;
+                views.textureFilter = m_editing->textureFilter;
+                views.shadows = m_editing->shadows;
+                views.rayLighting = m_editing->rayLighting;
+                views.gpuMeshletFrustumCulling = m_editing->gpuMeshletFrustumCulling;
+                views.gpuMeshletConeCulling = m_editing->gpuMeshletConeCulling;
+                views.gpuMeshletOcclusionCulling = m_editing->gpuMeshletOcclusionCulling;
+                views.gpuMeshletTriangleCulling = m_editing->gpuMeshletTriangleCulling;
+                views.useIncrementalUploads = m_editing->useIncrementalUploads;
+                views.lod = m_editing->lod;
+                views.useAuthoredLods = m_editing->useAuthoredLods;
+                views.useScreenEdgeLod = m_editing->useScreenEdgeLod;
+                views.useBillboardLod = m_editing->useBillboardLod;
+                views.lodBias = m_editing->lodBias;
+                views.useOcclusionCulling = m_editing->useOcclusionCulling;
+                views.useGpuOcclusionCulling = m_editing->useGpuOcclusionCulling;
+                views.hiZBudget = m_editing->hiZBudget;
+                views.useGpuCellOcclusionCulling = m_editing->useGpuCellOcclusionCulling;
+                views.useTemporalHiZ = m_editing->useTemporalHiZ;
+                views.useLogDepthBatches = m_editing->useLogDepthBatches;
+                views.gpuOcclusionCellSize = m_editing->gpuOcclusionCellSize;
+            }
+            // 両 View に渡すコピーだけを補正する。非表示の Scene のワイヤー設定は適用しない
+            views.isWireframe = viewVisibility.isSceneVisible && viewVisibility.isSceneWireframe;
+            apply_scene_hardware(views, hardware_status(false));
         }
         bool hasFrameScene = false;
         if (m_hasSceneView)
@@ -1921,8 +2435,14 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         else if (has_preview())
         {
             // Project 選択後だけ World を同期する。未選択 Frame は Camera / Mesh のない所有値を渡す
-            const bool includeObjectIds = viewVisibility.isSceneVisible &&
-                (viewVisibility.showSceneGizmos || viewVisibility.showSceneBones || scenePick.has_value());
+            // 編集中は天候だけを進め、スキンやゲームの再生時刻から切り離す
+            views.weatherTimeSeconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - m_editing->weatherStart).count();
+            const bool includeObjectIds = views.postProcess.needs_motion() ||
+                viewVisibility.sceneDisplay == SceneDisplay::Motion || viewVisibility.sceneDisplay == SceneDisplay::EntityId ||
+                (viewVisibility.isSceneVisible &&
+                (viewVisibility.showSceneGizmos || viewVisibility.showSceneBones || scenePick.has_value() ||
+                 m_editing->pendingPick.has_value()));
             const auto camera = m_hasSceneView ? EditorPreviewCamera::GameView : EditorPreviewCamera::FirstActive;
             effectEmitterResolver resolveEffect;
             if (const auto *catalog = m_editing->assetCatalog.get())
@@ -1931,7 +2451,9 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             }
             auto snapshot = m_editing->application->preview_snapshot(includeObjectIds, camera, resolveEffect);
             if (!snapshot.has_value())
+            {
                 return Result<void>::failure(*snapshot.try_error());
+            }
             frameScene = snapshot.take_value();
             hasFrameScene = true;
         }
@@ -1940,14 +2462,16 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             // UI と同じ Frame の姿勢を使用し、操作後の Camera は次の Frame に反映する
             auto view = math::view_from_transform(sceneCameraPose);
             if (!view.has_value())
+            {
                 return Result<void>::failure(*view.try_error());
+            }
             views.primaryCamera = RenderCameraData{view.take_value()};
         }
         if (isPlayActive && m_editing && m_editing->window)
         {
             const auto size = m_editing->window->client_size();
             const float aspect = float((std::max)(size.width, 1u)) / float((std::max)(size.height, 1u));
-            auto valid = validate_editor_play_view(frameScene, aspect);
+            auto valid = validate_editor_play_view(frameScene, views.gameHeight ? float(views.gameWidth) / views.gameHeight : aspect);
             if (valid.has_value() && views.primaryCamera)
             {
                 valid = validate_editor_play_view(frameScene, aspect, &*views.primaryCamera);
@@ -1958,7 +2482,9 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 m_editing->error = valid.try_error()->operation;
                 auto stopped = stop_play();
                 if (!stopped.has_value())
+                {
                     m_editing->error += ": " + stopped.try_error()->operation;
+                }
                 frameScene = {};
                 hasFrameScene = false;
             }
@@ -1970,7 +2496,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             {
                 const auto textureIds = scene_texture_references(frameScene.effectEmitters, views.effectPreviewEmitters,
                                                                   frameScene.gameUi);
-                auto refreshed = refresh_render_assets(frameScene.objects, textureIds);
+                auto refreshed = refresh_render_assets(frameScene.objects, textureIds, frameScene.decals);
                 if (!refreshed.has_value())
                 {
                     m_editing->error = refreshed.try_error()->operation;
@@ -2036,6 +2562,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             {
                 frameScene.objectIds.resize(retained);
             }
+            std::erase_if(frameScene.decals, [&](const auto &a_decal)
+            {
+                return !m_editing->registeredRenderAssets.materials.contains(a_decal.materialId);
+            });
             for (auto &object : frameScene.objects)
             {
                 const auto isMissingMaterial = [&](std::string_view a_id)
@@ -2061,24 +2591,86 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 });
             }
         }
+        if (m_editing && (!views.primaryCamera || !sceneViewCamera || !hasFrameScene || scenePick ||
+                          !m_editing->useGpuPicking || m_editing->pendingChange || m_pendingProject))
+        {
+            m_editing->pendingPick.reset();
+        }
         if (views.primaryCamera && m_editing && m_editing->application)
         {
-            views.isWireframe = viewVisibility.isSceneWireframe;
             views.showShadowAtlas = viewVisibility.showSceneShadowAtlas;
+            views.primaryDisplay = viewVisibility.sceneDisplay;
             auto &app = *m_editing->application;
-            if (scenePick && sceneViewCamera && hasFrameScene && !m_editing->pendingChange && !m_pendingProject &&
-                !app.document().is_transform_editing())
+            const auto applyPick = [&](std::string_view a_id, bool a_toggle)
             {
-                // 画面に重なった Camera ガイドより描画 Mesh を優先し、ImGui の Lock 外で選択を共有する
-                const auto selected = pick_scene_view_object(frameScene, *sceneViewCamera, scenePick->ndc,
-                                                              m_editing->meshBounds, scenePick->cameraFallbackId);
-                if (selected)
+                if (!a_id.empty() || !a_toggle)
                 {
-                    const auto selection = app.select_object(*selected);
+                    const auto mode = a_toggle ? EditorSelectionMode::Toggle : EditorSelectionMode::Replace;
+                    const auto selection = app.select_object(a_id, mode);
                     if (const auto *error = selection.try_error())
                     {
                         m_editing->error = error->operation;
                     }
+                }
+            };
+            const auto cpuPick = [&](const ScenePickRequest &a_input)
+            {
+                const auto selected = pick_scene_view_object(frameScene, *sceneViewCamera, a_input.ndc,
+                    m_editing->meshBounds, a_input.cameraFallbackId, &m_editing->lastSurface);
+                if (selected)
+                {
+                    applyPick(*selected, a_input.toggleSelection);
+                }
+            };
+            auto &pending = m_editing->pendingPick;
+            if (pending)
+            {
+                // 操作・Scene・視点が変わった場合、古い画素で新しい選択を上書きしない
+                if (pending->isPlay != isPlayActive || app.document().is_transform_editing() ||
+                    pending->revision != app.document().revision() ||
+                    pending->sceneId != app.document().scene().descriptor().sceneId ||
+                    pending->camera.view != sceneViewCamera->view || pending->camera.projection != sceneViewCamera->projection)
+                {
+                    pending.reset();
+                }
+                else
+                {
+                    const bool released = pending->query.use_count() == 1;
+                    if (pending->query->ready.load(std::memory_order_acquire))
+                    {
+                        const auto index = pending->query->objectIndex;
+                        if (!index || *index < pending->objectIds.size())
+                        {
+                            const auto &id = index ? pending->objectIds[*index] : pending->input.cameraFallbackId;
+                            m_editing->lastSurface = scene_pick_surface(pending->camera, *pending->query);
+                            applyPick(id, pending->input.toggleSelection);
+                        }
+                        pending.reset();
+                    }
+                    else if (released)
+                    {
+                        // 非対応の描画方式、または Graph 再構築で GPU が読み戻せなかった場合
+                        cpuPick(pending->input);
+                        pending.reset();
+                    }
+                }
+            }
+            if (scenePick && sceneViewCamera && hasFrameScene && !m_editing->pendingChange && !m_pendingProject &&
+                !app.document().is_transform_editing())
+            {
+                if (m_editing->useGpuPicking && !views.isWireframe && views.primaryDisplay != SceneDisplay::Overdraw &&
+                    views.geometryMode != SceneGeometryMode::MeshShader && !frameScene.objects.empty() &&
+                    frameScene.objectIds.size() == frameScene.objects.size())
+                {
+                    views.primaryPick = std::make_shared<ScenePickQuery>();
+                    views.primaryPick->ndc = scenePick->ndc;
+                    pending.emplace(EditingState::PendingPick{views.primaryPick, std::move(*scenePick),
+                        *sceneViewCamera, {}, app.document().scene().descriptor().sceneId, app.document().revision(),
+                        isPlayActive});
+                }
+                else
+                {
+                    cpuPick(*scenePick);
                 }
             }
             if (viewVisibility.showSceneGizmos || viewVisibility.showSceneBones)
@@ -2088,7 +2680,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                                                  : &document.scene().descriptor();
                 const auto parents = isPlayActive
                     ? std::span<const std::optional<std::size_t>>(m_editing->playParents) : document.scene().parents();
-                const SceneViewDebugScene debugScene{scene, parents, document.selected_object_id()};
+                const SceneViewDebugScene debugScene{scene, parents, document.selected_object_id(),
+                                                     document.secondary_selection()};
                 if (viewVisibility.showSceneGizmos)
                 {
                     auto debug = build_scene_view_debug(views, frameScene, debugScene, m_editing->meshBounds,
@@ -2185,23 +2778,50 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 editing.hasCheckedSkyboxSpecularIbl = false;
             }
         }
+        if (m_editing && m_editing->application)
+        {
+            const auto &id = m_editing->application->document().scene().descriptor().sceneId;
+            views.resetHistory = id != m_editing->lastRenderScene || m_editing->lastRenderWasPlay != isPlayActive;
+            m_editing->lastRenderScene = id;
+            m_editing->lastRenderWasPlay = isPlayActive;
+        }
+        if (views.primaryPick)
+        {
+            // 描画順が後から変わってもクリック時の添字を必ず同じ永続 ID へ戻す
+            // ID の照合が必要な描画ではクリックした Frame も Snapshot の ID を維持する
+            if (views.primaryDisplay == SceneDisplay::EntityId || views.primaryDisplay == SceneDisplay::Motion ||
+                views.postProcess.needs_motion())
+            {
+                m_editing->pendingPick->objectIds = frameScene.objectIds;
+            }
+            else
+            {
+                m_editing->pendingPick->objectIds = std::move(frameScene.objectIds);
+            }
+        }
         auto published = m_sceneRenderer->publish_frame(a_frame, std::move(frameScene), std::move(views));
         if (!published.has_value())
+        {
             return published;
+        }
     }
     return m_imgui->publish_frame(a_frame, a_stopToken);
 }
 
 /// @brief 保存先選択と原子的保存を接続し、取消・公開失敗では終了を許可しない
-Result<bool> EditorHost::save_editor_scene(bool a_chooseFile)
+Result<bool> EditorHost::save_editor_scene(bool a_chooseFile, bool a_confirmed)
 {
     if (!m_editing || !m_editing->application)
+    {
         return Result<bool>::failure({ErrorCategory::InvalidState, "EditorHost.save.no_project"});
+    }
     if (m_gameBuildService)
     {
         const auto state = m_gameBuildService->status().state;
         if (state == GameBuildState::Configuring || state == GameBuildState::Building)
+        {
             return Result<bool>::failure({ErrorCategory::InvalidState, "EditorHost.build.save_locked"});
+        }
     }
     auto &editing = *m_editing;
     auto &app = *editing.application;
@@ -2214,31 +2834,48 @@ Result<bool> EditorHost::save_editor_scene(bool a_chooseFile)
     {
         auto committed = app.commit_transform_edit();
         if (!committed.has_value())
+        {
             return Result<bool>::failure(*committed.try_error());
+        }
         editing.ui->reset();
     }
     std::optional<Path> destination;
-    if (!a_chooseFile && app.document().file())
+    const bool needsConfirmation = app.document().needs_overwrite_confirmation();
+    const bool useFileDialog = a_chooseFile || !app.document().file() || (needsConfirmation && !a_confirmed);
+    if (!useFileDialog)
+    {
         destination = *app.document().file();
+    }
     else
     {
         auto chosen = choose_scene_file(*editing.window, true, app.document().file(),
                                         m_project ? &m_project->content_directory() : nullptr, editing.language);
         if (!chosen.has_value())
+        {
             return Result<bool>::failure(*chosen.try_error());
+        }
         destination = chosen.take_value();
     }
     if (!destination)
+    {
         return Result<bool>::success(false);
+    }
     // 保存 Dialog の表示中にも外部で Checkout できるため、公開の直前に HEAD を確認する
     auto gitHead = observe_git_head();
     if (!gitHead.has_value() && (editing.gitHead || gitHead.try_error()->operation == "EditorGit.index_locked"))
+    {
         return Result<bool>::failure(*gitHead.try_error());
+    }
     if (editing.isGitReloadPending)
+    {
         return Result<bool>::failure({ErrorCategory::InvalidState, "EditorGit.reload_pending"});
-    auto saved = app.save_scene(*m_windows.file_system(), *destination);
+    }
+    // 保存 Dialog は FOS_OVERWRITEPROMPT で既存 File の置換を確認済み
+    auto saved = app.save_scene(*m_windows.file_system(), *destination, useFileDialog || (needsConfirmation && a_confirmed));
     if (!saved.has_value())
+    {
         return Result<bool>::failure(*saved.try_error());
+    }
     clear_owned_scene_recovery();
     // 通常の保存成否は公開成功で判定し、電源断耐性の保証と混同しない
     editing.notice = app.document().is_prefab()
@@ -2252,18 +2889,19 @@ Result<bool> EditorHost::save_editor_scene(bool a_chooseFile)
 void EditorHost::inspect_scene_recovery()
 {
     auto &editing = *m_editing;
-    editing.hasSceneRecovery = false;
+    editing.sceneRecoveries.clear();
+    editing.activeRecoverySlot.clear();
     editing.sceneRecoveryRevision.reset();
     editing.nextSceneRecovery = {};
-    auto found = has_scene_recovery(*m_windows.file_system(), *m_project,
+    auto found = list_scene_recoveries(*m_windows.file_system(), *m_project,
                                     editing.gitHead ? std::string_view(*editing.gitHead) : std::string_view{});
     if (!found.has_value())
     {
         editing.error = found.try_error()->operation;
         return;
     }
-    editing.hasSceneRecovery = *found.try_value();
-    if (editing.hasSceneRecovery)
+    editing.sceneRecoveries = found.take_value();
+    if (!editing.sceneRecoveries.empty())
     {
         editing.notice = editor_text(editing.language, "An unsaved scene is available in File > Scene Recovery",
                                      "ファイル > シーンの復旧 から未保存のシーンを復旧できます");
@@ -2276,19 +2914,20 @@ void EditorHost::clear_owned_scene_recovery()
     {
         return;
     }
-    auto removed = remove_scene_recovery(*m_windows.file_system(), *m_project);
+    auto removed = remove_scene_recovery(*m_windows.file_system(), *m_project, m_editing->activeRecoverySlot);
     if (!removed.has_value())
     {
         m_editing->error = removed.try_error()->operation;
         return;
     }
     m_editing->sceneRecoveryRevision.reset();
+    m_editing->activeRecoverySlot.clear();
 }
 
 void EditorHost::poll_scene_recovery()
 {
     if (!m_editing || !m_project || !m_windows.file_system() || !m_editing->application || m_editing->isGitReloadPending ||
-        m_editing->isCloseConfirmed || m_editing->hasSceneRecovery)
+        m_editing->isCloseConfirmed)
     {
         return;
     }
@@ -2306,7 +2945,7 @@ void EditorHost::poll_scene_recovery()
         clear_owned_scene_recovery();
         return;
     }
-    if (document.revision() == 0 || document.is_prefab() || document.is_transform_editing() ||
+    if (document.revision() == 0 || document.is_transform_editing() ||
         editing.sceneRecoveryRevision == document.revision())
     {
         return;
@@ -2316,8 +2955,20 @@ void EditorHost::poll_scene_recovery()
     {
         return;
     }
+    // 未処理の復旧記録と別枠にし、前の文書や別の Editor の記録を上書きしない
+    if (editing.activeRecoverySlot.empty() && !editing.sceneRecoveryRevision)
+    {
+        auto id = create_windows_uuid();
+        if (!id.has_value())
+        {
+            editing.error = id.try_error()->operation;
+            return;
+        }
+        editing.activeRecoverySlot = id.take_value();
+    }
     auto saved = write_scene_recovery(*m_windows.file_system(), *m_project, document,
-                                      editing.gitHead ? std::string_view(*editing.gitHead) : std::string_view{});
+                                      editing.gitHead ? std::string_view(*editing.gitHead) : std::string_view{},
+                                      editing.activeRecoverySlot);
     if (saved.has_value())
     {
         editing.sceneRecoveryRevision = document.revision();
@@ -2332,45 +2983,106 @@ void EditorHost::poll_scene_recovery()
 Result<bool> EditorHost::begin_document_change(DocumentChangeKind a_kind, std::optional<Path> a_file)
 {
     if (!m_editing)
+    {
         return Result<bool>::success(true);
+    }
     // 二度目の Close や同じ Frame の要求で、最初に保留した操作を上書きしない
     if (m_editing->pendingChange)
+    {
         return Result<bool>::success(false);
+    }
     // OS の Close が先に来た場合は削除確認を終了し、保存確認へ制御を渡す
     m_editing->scriptRemoval.reset();
     // 未選択画面は保存対象を持たず、最初の Project をそのまま開く
     if (!m_editing->application)
+    {
         return Result<bool>::success(true);
+    }
     auto &app = *m_editing->application;
     if (app.document().is_transform_editing())
     {
         auto committed = app.commit_transform_edit();
         if (!committed.has_value())
+        {
             return Result<bool>::failure(*committed.try_error());
+        }
         // Title Bar からの Close も UI の入力状態を確定し、取消後に古い Draft を残さない
         m_editing->ui->reset();
     }
-    const bool shouldSaveInput = (a_kind == DocumentChangeKind::Exit || a_kind == DocumentChangeKind::OpenProject ||
-                                  a_kind == DocumentChangeKind::BuildGame) &&
-                                 m_editing->inputSettings.is_dirty();
-    if (!app.document().is_dirty() && !shouldSaveInput)
+    const bool includeProject = a_kind == DocumentChangeKind::Exit || a_kind == DocumentChangeKind::OpenProject ||
+                                a_kind == DocumentChangeKind::BuildGame;
+    if (!app.document().is_dirty() &&
+        !(includeProject && (m_editing->inputSettings.is_dirty() || m_editing->ui->has_unsaved_effect())))
+    {
         return Result<bool>::success(true);
-    m_editing->pendingChange = EditingState::PendingChange{a_kind, std::move(a_file), shouldSaveInput};
+    }
+    m_editing->pendingChange = EditingState::PendingChange{a_kind, std::move(a_file), includeProject};
     return Result<bool>::success(false);
 }
 
-Result<bool> EditorHost::save_document_changes(bool a_includeInputSettings)
+Result<void> EditorHost::save_editor_effect(EffectAsset a_effect)
+{
+    if (!m_project || !m_editing || !m_windows.file_system())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "EditorEffect.no_project"});
+    }
+    auto observed = observe_git_head();
+    if (!observed.has_value())
+    {
+        return observed;
+    }
+    if (m_editing->isGitReloadPending)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "EditorGit.reload_pending"});
+    }
+    // 同じ ID と Path の外部編集を上書きしない。失敗した入力は次の試行まで保持する
+    auto &files = *m_windows.file_system();
+    auto bytes = files.read_all(a_effect.source, k_maxEffectAssetBytes);
+    if (!bytes.has_value())
+    {
+        return Result<void>::failure(*bytes.try_error());
+    }
+    const auto &data = *bytes.try_value();
+    auto current = parse_effect_asset(
+        std::string_view(data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size()), a_effect.source);
+    if (!current.has_value() || !m_editing->ui->matches_effect_baseline(*current.try_value()))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "EditorEffect.external_change"});
+    }
+    auto saved = save_effect_asset(files, m_project->content_directory(), a_effect);
+    if (saved.has_value())
+    {
+        m_editing->ui->accept_saved_effect(std::move(a_effect));
+        m_editing->needsAssetRefresh = true;
+    }
+    return saved;
+}
+
+Result<bool> EditorHost::save_document_changes(bool a_includeProjectEdits)
 {
     auto &editing = *m_editing;
     if (editing.application && editing.application->document().is_dirty())
     {
-        auto saved = save_editor_scene(false);
+        auto saved = save_editor_scene(false, true);
         if (!saved.has_value() || !*saved.try_value())
         {
             return saved;
         }
     }
-    if (a_includeInputSettings && editing.inputSettings.is_dirty())
+    if (a_includeProjectEdits && editing.ui->has_unsaved_effect())
+    {
+        auto draft = editing.ui->effect_to_save();
+        if (!draft.has_value())
+        {
+            return Result<bool>::failure(*draft.try_error());
+        }
+        auto saved = save_editor_effect(draft.take_value());
+        if (!saved.has_value())
+        {
+            return Result<bool>::failure(*saved.try_error());
+        }
+    }
+    if (a_includeProjectEdits && editing.inputSettings.is_dirty())
     {
         auto *files = m_windows.file_system();
         if (!files || !m_project)
@@ -2403,12 +3115,16 @@ Result<void> EditorHost::execute_document_change(DocumentChangeKind a_kind, cons
     if (a_kind == DocumentChangeKind::OpenProject)
     {
         if (!m_pendingProject)
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.project.not_prepared"});
+        }
         m_isProjectChangeConfirmed = true;
         return Result<void>::success();
     }
     if (a_kind == DocumentChangeKind::BuildGame)
+    {
         return start_game_build();
+    }
     if (a_kind == DocumentChangeKind::Exit)
     {
         auto requested = request_editor_close(*editing.window);
@@ -2420,9 +3136,13 @@ Result<void> EditorHost::execute_document_change(DocumentChangeKind a_kind, cons
         return requested;
     }
     if (a_kind == DocumentChangeKind::OpenScene && !a_file)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.open_scene.file"});
+    }
     if (!editing.application)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.scene.no_project"});
+    }
     auto changed = a_kind == DocumentChangeKind::OpenScene
                        ? editing.application->open_scene(*m_windows.file_system(), *a_file)
                        : editing.application->new_scene();
@@ -2431,6 +3151,7 @@ Result<void> EditorHost::execute_document_change(DocumentChangeKind a_kind, cons
         clear_owned_scene_recovery();
         editing.needsRenderAssetRefresh = true;
         editing.sceneViewCamera.reset();
+        editing.lastSurface.reset();
         editing.ui->reset();
         // 保存してから新規作成した場合も、新しい Document の未保存表示を隠さない
         editing.notice.clear();
@@ -2452,7 +3173,9 @@ const EditorScriptStatus *EditorHost::script_status() const noexcept
 Result<void> EditorHost::open_ide()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.ide.owner"});
+    }
     if (m_isClosed || !m_editing || !m_editing->application || !m_editing->scripts || m_editing->isGitReloadPending ||
         m_editing->pendingChange || m_pendingProject)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.unavailable"});
@@ -2462,7 +3185,9 @@ Result<void> EditorHost::open_ide()
 Result<void> EditorHost::edit_script(std::string_view a_typeId)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.ide.owner"});
+    }
     if (m_isClosed || !m_editing || !m_editing->application || !m_editing->scripts || m_editing->isGitReloadPending ||
         m_editing->pendingChange || m_pendingProject)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.unavailable"});
@@ -2472,7 +3197,9 @@ Result<void> EditorHost::edit_script(std::string_view a_typeId)
 Result<void> EditorHost::build_scripts()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.ide.owner"});
+    }
     if (m_isClosed || !m_editing || !m_editing->application || !m_editing->scripts || m_editing->isGitReloadPending ||
         m_editing->pendingChange || m_pendingProject)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.unavailable"});
@@ -2482,7 +3209,9 @@ Result<void> EditorHost::build_scripts()
 Result<void> EditorHost::debug_play()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.ide.owner"});
+    }
     if (m_isClosed || !m_editing || !m_editing->application || !m_editing->scripts || m_editing->isGitReloadPending ||
         m_editing->pendingChange || m_pendingProject)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.unavailable"});
@@ -2491,7 +3220,9 @@ Result<void> EditorHost::debug_play()
     {
         auto committed = app.commit_transform_edit();
         if (!committed.has_value())
+        {
             return committed;
+        }
         m_editing->ui->reset();
     }
     return m_editing->scripts->debug_play(app.document().scene());
@@ -2500,23 +3231,33 @@ Result<void> EditorHost::debug_play()
 Result<void> EditorHost::cancel_script_operation()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.ide.owner"});
+    }
     if (m_isClosed || !m_editing || !m_editing->scripts)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.unavailable"});
+    }
     return m_editing->scripts->cancel();
 }
 
 void EditorHost::poll_script_operations()
 {
     if (!m_editing || !m_editing->scripts || m_isClosed)
+    {
         return;
+    }
     auto progressed = m_editing->scripts->poll();
     if (!progressed.has_value())
+    {
         m_editing->error = progressed.try_error()->operation;
+    }
     const auto &status = m_editing->scripts->status();
     m_editing->scriptStatusText = m_editing->scripts->status_message(m_editing->language);
     if (status.error)
+    {
         m_editing->scriptStatusText += ": " + status.error->operation;
+    }
 }
 
 bool EditorHost::has_pending_game_build_confirmation() const noexcept
@@ -2528,18 +3269,26 @@ bool EditorHost::has_pending_game_build_confirmation() const noexcept
 Result<void> EditorHost::request_game_build(GameBuildTarget a_target)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.build.owner"});
+    }
     if (!m_editing || !m_editing->application || m_editing->isGitReloadPending || m_isClosed ||
         !m_windows.file_system() || !m_project || !m_project->descriptor().gameTarget ||
         !m_project->startup_scene_file() || !m_gameBuildService)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.unavailable"});
     if (m_editing->pendingChange || m_pendingProject)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.confirmation_pending"});
+    }
     if (m_editing->scripts && m_editing->scripts->status().isBusy)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.busy"});
+    }
     auto validated = validate_game_build_target(a_target);
     if (!validated.has_value())
+    {
         return validated;
+    }
     const auto &status = m_gameBuildService->status();
     if (status.state == GameBuildState::Configuring || status.state == GameBuildState::Building ||
         status.isApplicationRunning)
@@ -2555,14 +3304,18 @@ Result<void> EditorHost::request_game_build(GameBuildTarget a_target)
     m_editing->buildTarget = std::move(a_target);
     auto confirmed = begin_document_change(DocumentChangeKind::BuildGame);
     if (!confirmed.has_value())
+    {
         return Result<void>::failure(*confirmed.try_error());
+    }
     return *confirmed.try_value() ? start_game_build() : Result<void>::success();
 }
 
 Result<void> EditorHost::start_game_build()
 {
     if (!m_editing || !m_gameBuildService || !m_project)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.unavailable"});
+    }
     // 保存済みの Project startupScene を配布する。編集中 Scene を勝手に起動 Scene へ置き換えない
     auto started = m_gameBuildService->start(*m_project, m_editing->buildTarget);
     if (started.has_value())
@@ -2578,6 +3331,8 @@ Result<void> EditorHost::start_game_build()
 void EditorHost::reload_game_app_settings()
 {
     auto settings = load_game_app_settings(*m_windows.file_system(), *m_project);
+    m_editing->canSaveAppSettings = settings.has_value();
+    m_editing->previewAppRendering = false;
     if (settings.has_value())
     {
         m_editing->appSettings = settings.take_value();
@@ -2587,30 +3342,44 @@ void EditorHost::reload_game_app_settings()
         m_editing->appSettings = {};
         m_editing->error = settings.try_error()->operation;
     }
+    // Project を切り替えた時に以前の View の効果を残さない
+    m_editing->gameDisplay = {m_editing->appSettings.display, m_editing->appSettings.display};
+    m_editing->postProcess = m_editing->appSettings.postProcess;
+    m_editing->isVignetteEnabled = m_editing->appSettings.isVignetteEnabled;
 }
 
 Result<void> EditorHost::confirm_game_build(GameBuildSaveChoice a_choice)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.build.owner"});
+    }
     if (!has_pending_game_build_confirmation() || m_isClosed)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.no_confirmation"});
+    }
     if (a_choice != GameBuildSaveChoice::Save && a_choice != GameBuildSaveChoice::SavedFiles &&
         a_choice != GameBuildSaveChoice::Cancel)
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.build.save_choice"});
     // 取消や保存失敗でも応答は消費する。後の Frame で古い Build を再開しない
-    const bool shouldSaveInput = m_editing->pendingChange->shouldSaveInputSettings;
+    const bool includeProject = m_editing->pendingChange->shouldSaveProjectEdits;
     m_editing->pendingChange.reset();
     m_editing->ui->reset();
     if (a_choice == GameBuildSaveChoice::Cancel)
+    {
         return Result<void>::success();
+    }
     if (a_choice == GameBuildSaveChoice::Save)
     {
-        auto saved = save_document_changes(shouldSaveInput);
+        auto saved = save_document_changes(includeProject);
         if (!saved.has_value())
+        {
             return Result<void>::failure(*saved.try_error());
+        }
         if (!*saved.try_value())
+        {
             return Result<void>::success();
+        }
     }
     return start_game_build();
 }
@@ -2618,20 +3387,30 @@ Result<void> EditorHost::confirm_game_build(GameBuildSaveChoice a_choice)
 Result<void> EditorHost::cancel_game_build()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.build.owner"});
+    }
     if (!m_editing || m_isClosed || !m_gameBuildService)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.unavailable"});
+    }
     if (has_pending_game_build_confirmation())
+    {
         return confirm_game_build(GameBuildSaveChoice::Cancel);
+    }
     if (m_editing->scripts && m_editing->scripts->status().isBusy)
+    {
         return cancel_script_operation();
+    }
     return m_gameBuildService->cancel();
 }
 
 Result<void> EditorHost::run_game()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.build.owner"});
+    }
     if (!m_editing || !m_editing->application || !m_project || m_isClosed || !m_gameBuildService ||
         m_editing->pendingChange || m_pendingProject || m_editing->isGitReloadPending)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.unavailable"});
@@ -2654,10 +3433,14 @@ Result<void> EditorHost::run_game()
 void EditorHost::poll_game_build()
 {
     if (!m_gameBuildService || !m_editing || m_isClosed)
+    {
         return;
+    }
     auto polled = m_gameBuildService->poll();
     if (!polled.has_value())
+    {
         m_editing->error = polled.try_error()->operation;
+    }
     const auto &status = m_gameBuildService->status();
     const bool isConfigureOnly = status.purpose == GameBuildPurpose::IdeProject;
     const char *label = editor_text(m_editing->language, "Ready", "準備完了");
@@ -2692,7 +3475,9 @@ void EditorHost::poll_game_build()
     }
     m_editing->buildStatusText = label;
     if (status.error)
+    {
         m_editing->buildStatusText += ": " + status.error->operation;
+    }
     if (status.applicationExitCode)
         m_editing->buildStatusText +=
             std::string(editor_text(m_editing->language, " / Game exited: ", " / ゲームの終了コード: ")) +
@@ -2702,7 +3487,9 @@ void EditorHost::poll_game_build()
 bool EditorHost::has_play_configuration() const noexcept
 {
     if (m_pendingProject || !m_editing || !m_editing->application || m_editing->isGitReloadPending)
+    {
         return false;
+    }
     return m_playExecutable.has_value() || m_scriptModule.has_value() ||
            (m_project && m_project->descriptor().gameTarget.has_value());
 }
@@ -2710,7 +3497,9 @@ bool EditorHost::has_play_configuration() const noexcept
 bool EditorHost::needs_git_script_build() const noexcept
 {
     if (!m_editing || !m_project)
+    {
         return false;
+    }
     const auto found = m_editing->staleBranchBuilds.find(m_project->file().utf8());
     return found != m_editing->staleBranchBuilds.end() &&
            found->second[static_cast<std::size_t>(m_editing->gameConfiguration)];
@@ -2719,13 +3508,17 @@ bool EditorHost::needs_git_script_build() const noexcept
 void EditorHost::record_git_script_build() noexcept
 {
     if (!m_project || !m_editing)
+    {
         return;
+    }
     const auto found = m_editing->staleBranchBuilds.find(m_project->file().utf8());
     if (found != m_editing->staleBranchBuilds.end())
     {
         found->second[static_cast<std::size_t>(m_editing->gameConfiguration)] = false;
         if (std::none_of(found->second.begin(), found->second.end(), [](bool a_stale) { return a_stale; }))
+        {
             m_editing->staleBranchBuilds.erase(found);
+        }
     }
 }
 
@@ -2775,7 +3568,9 @@ Result<void> EditorHost::refresh_editor_assets()
     auto &files = *m_windows.file_system();
     auto assets = scan_editor_assets(files, *m_project);
     if (!assets.has_value())
+    {
         return Result<void>::failure(*assets.try_error());
+    }
     // 登録に失敗した場合も Assets から入力ファイルを確認できるようにする
     m_editing->assetFolders = assets.take_value();
     auto trash = scan_asset_trash(files, *m_project);
@@ -2786,13 +3581,17 @@ Result<void> EditorHost::refresh_editor_assets()
     m_editing->assetTrash = trash.take_value();
     auto catalog = AssetCatalog::load(files, m_project->content_directory());
     if (!catalog.has_value())
+    {
         return Result<void>::failure(*catalog.try_error());
+    }
     try
     {
         std::vector<EditorMaterialChoice> materials;
         materials.reserve(catalog.try_value()->materials().size());
         for (const auto &material : catalog.try_value()->materials())
+        {
             materials.push_back({material.assetId, material.source.stem()});
+        }
         std::ranges::sort(materials, {}, &EditorMaterialChoice::name);
         const auto modelEntries = catalog.try_value()->models();
         std::vector<ModelAsset> models(modelEntries.begin(), modelEntries.end());
@@ -2831,7 +3630,8 @@ Result<void> EditorHost::refresh_editor_assets()
 
 /// @brief 表示中の Snapshot に必要な描画資源だけを Editor の Renderer へ公開する
 Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData> a_objects,
-                                               std::span<const std::string_view> a_effectTextures)
+                                               std::span<const std::string_view> a_effectTextures,
+                                               std::span<const RenderDecalData> a_decals)
 {
     auto &editing = *m_editing;
     if (!editing.assetCatalog)
@@ -2839,6 +3639,8 @@ Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData>
         return Result<void>::success();
     }
     if (!editing.needsRenderAssetRefresh &&
+        std::ranges::all_of(a_decals, [&](const auto &a_decal)
+                            { return editing.requestedRenderAssets.materials.contains(a_decal.materialId); }) &&
         std::ranges::equal(a_effectTextures, editing.requestedRenderAssets.effectTextures) && std::ranges::all_of(a_objects,
         [&](const auto &a_object) { return editing.requestedRenderAssets.contains(a_object); }))
     {
@@ -2847,14 +3649,14 @@ Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData>
     editing.needsRenderAssetRefresh = false;
     try
     {
-        editing.requestedRenderAssets = requested_asset_ids(a_objects);
+        editing.requestedRenderAssets = requested_asset_ids(a_objects, a_decals);
         for (const auto id : a_effectTextures)
         {
             editing.requestedRenderAssets.effectTextures.emplace(id);
         }
         auto cache = editing.textureCache;
         auto decoded = load_project_assets(*m_windows.file_system(), *editing.assetCatalog, &cache, {}, a_objects,
-                                           a_effectTextures);
+                                           a_effectTextures, a_decals);
         if (!decoded.has_value())
         {
             return Result<void>::failure(*decoded.try_error());
@@ -2880,7 +3682,9 @@ Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData>
 Result<void> EditorHost::confirm_script_removal()
 {
     if (!can_edit_script_sources() || !m_editing->scriptRemoval || m_editing->isScriptUsagePreview)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.removal_busy"});
+    }
     auto &editing = *m_editing;
     auto &application = *editing.application;
     auto &files = *m_windows.file_system();
@@ -2889,9 +3693,13 @@ Result<void> EditorHost::confirm_script_removal()
     {
         auto saved = save_editor_scene(false);
         if (!saved.has_value())
+        {
             return Result<void>::failure(*saved.try_error());
+        }
         if (!*saved.try_value())
+        {
             return Result<void>::success();
+        }
         // 保存で参照先が変わるため、更新済みの影響範囲を表示して別の確定を待つ
         auto checked = inspect_script_removal(files, *m_project, application.document(), removal.typeId);
         if (!checked.has_value())
@@ -2938,9 +3746,13 @@ Result<void> EditorHost::confirm_script_removal()
 Result<void> EditorHost::request_script_creation(std::string_view a_name)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.create_script.owner"});
+    }
     if (!can_edit_script_sources() || !m_windows.file_system())
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.create_script.busy"});
+    }
     // 作成の確定と構成生成を分け、生成失敗後も保存した Source から再試行できるようにする
     auto notice = std::string(editor_text(m_editing->language, "Created Source/", "作成: Source/")) +
                   std::string(a_name) +
@@ -2948,7 +3760,9 @@ Result<void> EditorHost::request_script_creation(std::string_view a_name)
                               ".h と .cpp。スクリプトのビルドが必要です。");
     auto created = create_script_source(*m_windows.file_system(), *m_project, a_name);
     if (!created.has_value())
+    {
         return Result<void>::failure(*created.try_error());
+    }
     m_editing->needsAssetRefresh = true;
     // 新しい型を含まない DLL の Metadata を Inspector に再利用しない
     m_editing->play.reset();
@@ -2992,24 +3806,36 @@ Result<void> EditorHost::prepare_script_workspace()
 Result<void> EditorHost::request_game_configuration(GameBuildConfiguration a_configuration)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.game_configuration.owner"});
+    }
     if (game_build_configuration_name(a_configuration).empty())
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.game_configuration"});
+    }
     if (!can_select_game_configuration())
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.game_configuration.busy"});
+    }
     if (a_configuration == m_editing->gameConfiguration)
+    {
         return Result<void>::success();
+    }
     // 保存成功を先に確認し、File 失敗では選択済み DLL と型情報をそのまま使える状態を維持する
     auto saved = save_editor_game_configuration(*m_windows.file_system(), *m_project, a_configuration);
     if (!saved.has_value())
+    {
         return saved;
+    }
     m_editing->gameConfiguration = a_configuration;
     m_editing->error.clear();
     m_editing->ui->reset();
     // 他構成の Metadata / DLL を再利用せず、未 Build ではその構成の Build Scripts を案内する
     auto prepared = prepare_play();
     if (prepared.has_value())
+    {
         prepared = m_editing->play->describe();
+    }
     if (!prepared.has_value())
         m_editing->notice =
             std::string(editor_text(m_editing->language, "Game: ", "ゲーム構成: ")) +
@@ -3024,7 +3850,9 @@ Result<void> EditorHost::request_game_configuration(GameBuildConfiguration a_con
 Result<void> EditorHost::start_play()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.play.owner_thread"});
+    }
     if (m_isClosed || m_isInitializing || !m_editing || !m_editing->window || !m_editing->application ||
         m_editing->pendingChange || m_pendingProject || m_editing->isGitReloadPending ||
         (m_editing->scripts && m_editing->scripts->status().isBusy))
@@ -3038,12 +3866,16 @@ Result<void> EditorHost::start_play()
     }
     auto prepared = prepare_play();
     if (!prepared.has_value())
+    {
         return prepared;
+    }
     const auto &scene = m_editing->application->document().scene();
     auto candidate = scene.descriptor();
     const auto parents = scene.parents();
     std::vector<std::optional<std::size_t>> playParents(parents.begin(), parents.end());
-    auto started = m_editing->play->start(scene);
+    m_editing->gameDisplay.scriptRevision = 0;
+    m_editing->lastPlayDisplay = m_editing->displayBeforePlay = m_editing->gameDisplay.active;
+    auto started = m_editing->play->start(scene, m_editing->gameDisplay.active, hardware_status());
     if (started.has_value())
     {
         m_editing->playScene = std::move(candidate);
@@ -3057,7 +3889,9 @@ Result<void> EditorHost::start_play()
 Result<void> EditorHost::stop_play()
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.play.owner_thread"});
+    }
     return m_editing && m_editing->play ? m_editing->play->stop() : Result<void>::success();
 }
 
@@ -3076,9 +3910,13 @@ const PlayViewSnapshot *EditorHost::play_view_snapshot() const noexcept
 Result<void> EditorHost::request_play_transform(std::string_view a_objectId, const math::floatTransform &a_transform)
 {
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.play.owner_thread"});
+    }
     if (!m_editing || !m_editing->play || m_isClosed)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.not_running"});
+    }
     auto requested = m_editing->play->set_transform(a_objectId, a_transform);
     return requested.has_value() ? Result<void>::success() : Result<void>::failure(*requested.try_error());
 }
@@ -3086,9 +3924,13 @@ Result<void> EditorHost::request_play_transform(std::string_view a_objectId, con
 Result<void> EditorHost::prepare_play()
 {
     if (!m_editing)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.document"});
+    }
     if (!m_editing->application || m_editing->isGitReloadPending || needs_git_script_build())
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorGit.build_scripts_required"});
+    }
     if (m_editing->play)
     {
         const auto state = m_editing->play->state();
@@ -3104,16 +3946,22 @@ Result<void> EditorHost::prepare_play()
     m_editing->isGameBuildRequired = true;
     auto *files = m_windows.file_system();
     if (!files)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.file_system"});
+    }
     try
     {
         auto config = resolve_editor_play_config(*files, m_project ? &*m_project : nullptr, m_playExecutable,
                                                  m_scriptModule, m_editing->gameConfiguration);
         if (!config.has_value())
+        {
             return Result<void>::failure(*config.try_error());
+        }
         auto created = PlayClient::create(config.take_value());
         if (!created.has_value())
+        {
             return Result<void>::failure(*created.try_error());
+        }
         m_editing->play = created.take_value();
         m_editing->isGameBuildRequired = false;
         return Result<void>::success();
@@ -3127,14 +3975,20 @@ Result<void> EditorHost::prepare_play()
 void EditorHost::poll_play()
 {
     if (!m_editing || !m_editing->play)
+    {
         return;
+    }
     auto &editing = *m_editing;
     auto &play = *editing.play;
     auto polled = play.poll();
     if (!polled.has_value())
+    {
         editing.error = polled.try_error()->operation;
+    }
     if (play.state() == PlayState::Failed)
+    {
         editing.error = std::string(play.error());
+    }
     // 確認応答だけを Play の表示値へ反映し、保存・Undo の正本へ流入させない
     for (const auto &ack : play.take_acknowledgements())
     {
@@ -3144,7 +3998,9 @@ void EditorHost::poll_play()
             continue;
         }
         if (!editing.playScene)
+        {
             continue;
+        }
         for (auto &object : editing.playScene->objects)
             if (object.objectId == ack.objectId)
                 for (auto &script : object.scripts)
@@ -3154,14 +4010,20 @@ void EditorHost::poll_play()
                             std::find_if(script.properties.begin(), script.properties.end(), [&](const auto &a_value)
                                          { return a_value.propertyId == ack.value.propertyId; });
                         if (found == script.properties.end())
+                        {
                             script.properties.push_back(ack.value);
+                        }
                         else
+                        {
                             *found = ack.value;
+                        }
                     }
     }
     for (const auto &ack : play.take_transform_acknowledgements())
         if (!ack.isAccepted)
+        {
             editing.error = ack.error;
+        }
     // Pose の表示値を実行側から更新する。SceneDocument / Preview World / 保存 Data は変更しない
     if (const auto *view = play.view_snapshot(); view && editing.playScene && editing.appliedViewTick != view->tick)
     {
@@ -3170,12 +4032,20 @@ void EditorHost::poll_play()
             const auto &objects = editing.playScene->objects;
             editing.playObjectIndices.reserve(objects.size());
             for (std::size_t index = 0; index < objects.size(); ++index)
+            {
                 editing.playObjectIndices.emplace(objects[index].objectId, index);
+            }
         }
         for (const auto &pose : view->transforms)
             if (const auto found = editing.playObjectIndices.find(pose.objectId);
                 found != editing.playObjectIndices.end())
                 editing.playScene->objects[found->second].transform = pose.transform;
+        editing.playHardware.update_audio(view->hasAudioOutput);
+        if (view->displayRevision > editing.gameDisplay.scriptRevision)
+        {
+            editing.gameDisplay = {view->display, view->display, view->displayRevision};
+            editing.lastPlayDisplay = view->display;
+        }
         editing.appliedViewTick = view->tick;
     }
     if ((play.state() == PlayState::Stopped || play.state() == PlayState::Failed) && editing.playScene)
@@ -3184,6 +4054,11 @@ void EditorHost::poll_play()
         editing.playScene.reset();
         editing.playObjectIndices.clear();
         editing.appliedViewTick.reset();
+        editing.playHardware = HardwareManager{};
+        if (editing.gameDisplay.scriptRevision)
+        {
+            editing.gameDisplay = {editing.displayBeforePlay, editing.displayBeforePlay};
+        }
         // Play 中の Widget の Draft を次の編集 / 再 Play へ持ち越さない
         editing.ui->reset();
     }
@@ -3193,7 +4068,9 @@ void EditorHost::poll_play()
 Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a_scenePick)
 {
     if (!m_editing)
+    {
         return Result<void>::success();
+    }
     auto &editing = *m_editing;
     auto *app = editing.application.get();
     for (auto &action : editing.actions)
@@ -3205,9 +4082,13 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                                     action.kind == EditorActionKind::CancelDocumentChange;
         // 同じ Frame で先に採用した切替要求を、後続の編集要求で変更しない
         if (editing.isGitReloadPending || ((editing.pendingChange || m_pendingProject) && !isConfirmation))
+        {
             continue;
+        }
         if (editing.scriptRemoval && !isRemovalResponse)
+        {
             continue;
+        }
         // 次の操作へ移ったら古い保存通知を消し、現在の Dirty 表示へ戻す
         editing.notice.clear();
         auto result = [&]() -> Result<void>
@@ -3322,14 +4203,20 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::ImportTexture:
             {
                 if (!m_project || !can_open_project())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.import_busy"});
+                }
                 auto id = create_windows_uuid();
                 if (!id.has_value())
+                {
                     return Result<void>::failure(*id.try_error());
+                }
                 auto imported = import_texture(*m_windows.file_system(), m_project->content_directory(),
                                                action.assetPath, *id.try_value(), action.textureColorSpace);
                 if (!imported.has_value())
+                {
                     return Result<void>::failure(*imported.try_error());
+                }
                 if (imported.try_value()->colorSpace != action.textureColorSpace)
                 {
                     auto changed = set_texture_color_space(*m_windows.file_system(), m_project->content_directory(),
@@ -3360,6 +4247,15 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                                              action.assetPath, *id.try_value());
                 if (!imported.has_value())
                 {
+                    if (imported.try_error()->operation.starts_with("Audio.wave.over_16_MiB"))
+                    {
+                        auto error = *imported.try_error();
+                        error.operation = editor_text(editing.language,
+                            "Warning: WAV is limited to 16 MiB. Convert long audio to Ogg Vorbis. ",
+                            "警告　16 MiBを超えるWAVは再生できません。長い音源はOgg Vorbisに変換してください。") +
+                            error.operation;
+                        return Result<void>::failure(std::move(error));
+                    }
                     return Result<void>::failure(*imported.try_error());
                 }
                 editing.needsAssetRefresh = true;
@@ -3409,6 +4305,17 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                                        action.assetPath, create_windows_uuid, materialImport);
                 if (!imported.has_value())
                 {
+                    const auto &reason = imported.try_error()->operation;
+                    if (reason == "ObjImporter.source_budget" || reason == "ObjImporter.geometry_limit")
+                    {
+                        auto error = *imported.try_error();
+                        error.operation = editor_text(editing.language,
+                            "Warning: single-model import exceeds 64 MiB, 1M vertices or 1M triangles. "
+                            "Try scene import to split static geometry. ",
+                            "警告　単体モデルの上限は64 MiB、100万頂点、100万三角形です。"
+                            "静的モデルはシーン取り込みで分割できます。") + reason;
+                        return Result<void>::failure(std::move(error));
+                    }
                     return Result<void>::failure(*imported.try_error());
                 }
                 editing.needsAssetRefresh = true;
@@ -3443,6 +4350,27 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                                                    preservesNodes);
                 if (!imported.has_value())
                 {
+                    auto error = *imported.try_error();
+                    if (error.operation == "SceneImporter.skinned_part_budget")
+                    {
+                        error.operation = editor_text(editing.language,
+                            "Warning: automatic splitting of skinned meshes is unavailable. Split before importing. ",
+                            "警告　スキン付きメッシュの自動分割は未対応です。事前に分割してください。") +
+                            error.operation;
+                        return Result<void>::failure(std::move(error));
+                    }
+                    if (error.operation == "SceneImporter.source_budget" ||
+                        error.operation == "SceneImporter.decoded_budget" ||
+                        error.operation == "SceneImporter.part_budget")
+                    {
+                        error.operation = editor_text(editing.language,
+                            "Warning: scene import exceeds the available budget. Split the file or free memory. ",
+                            "警告　シーン取り込みの予算を超えました。元ファイルを分割するか空きメモリを増やしてください。") +
+                            error.operation + " (source B=" + std::to_string(budget.maxSourceBytes) +
+                            ", decoded B=" + std::to_string(budget.maxDecodedBytes) +
+                            ", parts=" + std::to_string(budget.maxParts) + ")";
+                        return Result<void>::failure(std::move(error));
+                    }
                     return Result<void>::failure(*imported.try_error());
                 }
                 const auto placementFailure = [&](Error a_error)
@@ -3521,7 +4449,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 auto saved = set_material_properties(*m_windows.file_system(), m_project->content_directory(),
                                                      action.assetPath, action.materialBaseColor,
                                                      action.materialMetallicRoughness, action.metallicRoughnessTexture,
-                                                     &action.materialAlphaOverride);
+                                                     &action.materialAlphaOverride, &action.materialSurface);
                 if (!saved.has_value())
                 {
                     return saved;
@@ -3548,11 +4476,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 }
                 else if (action.effectAsset)
                 {
-                    auto saved = save_effect_asset(files, content, *action.effectAsset);
-                    if (!saved.has_value())
-                    {
-                        return saved;
-                    }
+                    return save_editor_effect(std::move(*action.effectAsset));
                 }
                 editing.needsAssetRefresh = true;
                 return Result<void>::success();
@@ -3560,23 +4484,29 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::AddAssetModel:
             {
                 if (!m_project || !can_open_project())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.add_model_busy"});
+                }
                 const auto model = std::ranges::find_if(editing.models, [&](const ModelAsset &a_model)
                     { return a_model.source.utf8() == action.assetPath.utf8(); });
                 if (model == editing.models.end())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.model_missing"});
+                }
                 const std::string_view material = model->materialAssetId ? *model->materialAssetId : std::string_view{};
                 auto added = app->add_mesh_object(model->source.stem(), model->assetId, material);
                 return added.has_value() ? Result<void>::success() : Result<void>::failure(*added.try_error());
             }
             case EditorActionKind::SetMaterial:
                 if (!m_project || !can_open_project())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.material_busy"});
+                }
                 if (!action.materialAssetId.empty() &&
                     std::ranges::find(editing.materials, action.materialAssetId, &EditorMaterialChoice::assetId) ==
                         editing.materials.end())
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.material_missing"});
-                return app->set_material(action.objectId, action.materialAssetId);
+                return app->set_material(action.objectId, action.materialAssetId, action.isDecal);
             case EditorActionKind::SetMaterialSlot:
             {
                 if (!m_project || !can_open_project())
@@ -3669,11 +4599,15 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::InspectScriptRemoval:
             {
                 if (!can_edit_script_sources())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.removal_busy"});
+                }
                 auto removal =
                     inspect_script_removal(*m_windows.file_system(), *m_project, app->document(), action.scriptTypeId);
                 if (!removal.has_value())
+                {
                     return Result<void>::failure(*removal.try_error());
+                }
                 editing.isScriptUsagePreview = !action.isEnabled;
                 editing.scriptRemoval = removal.take_value();
                 return Result<void>::success();
@@ -3686,10 +4620,14 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::OpenAssetScene:
             {
                 if (!can_open_project())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.open_scene_busy"});
+                }
                 auto allowed = begin_document_change(DocumentChangeKind::OpenScene, action.assetPath);
                 if (!allowed.has_value())
+                {
                     return Result<void>::failure(*allowed.try_error());
+                }
                 return *allowed.try_value() ? execute_document_change(DocumentChangeKind::OpenScene, &action.assetPath)
                                             : Result<void>::success();
             }
@@ -3761,11 +4699,15 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 const auto *paths = m_windows.storage_paths();
                 auto *files = m_windows.file_system();
                 if (!paths || !files)
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.file_system"});
+                }
                 // 保存に成功した言語を次 Frame から使用する
                 auto saved = save_editor_language(*files, paths->dataRoot, action.language);
                 if (saved.has_value())
+                {
                     editing.language = action.language;
+                }
                 return saved;
             }
             case EditorActionKind::SetGameConfiguration:
@@ -3780,22 +4722,30 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             {
                 auto view = math::view_from_transform(action.transform);
                 if (!view.has_value())
+                {
                     return Result<void>::failure(*view.try_error());
+                }
                 editing.sceneViewCamera = action.transform;
                 return Result<void>::success();
             }
             case EditorActionKind::OpenProject:
             {
                 if (!can_open_project())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.project.busy"});
+                }
                 auto chosen = m_projectDialog
                                   ? m_projectDialog(*editing.window, m_project ? &m_project->root() : nullptr)
                                   : choose_project_folder(*editing.window, m_project ? &m_project->root() : nullptr,
                                                           editing.language);
                 if (!chosen.has_value())
+                {
                     return Result<void>::failure(*chosen.try_error());
+                }
                 if (!*chosen.try_value())
+                {
                     return Result<void>::success();
+                }
                 auto file = find_project_file(*m_windows.file_system(), **chosen.try_value());
                 return file.has_value() ? request_open_project(*file.try_value())
                                         : Result<void>::failure(*file.try_error());
@@ -3832,12 +4782,35 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::SaveGameAppSettings:
             {
                 if (!m_project || !can_open_project())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.settings_busy"});
+                }
+                // 読めなかった設定を既定値で上書きしない。編集中の外部変更も保護する
+                auto observed = observe_git_head();
+                if (!observed.has_value())
+                {
+                    return observed;
+                }
+                if (editing.isGitReloadPending || !editing.canSaveAppSettings)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.settings_not_loaded"});
+                }
+                auto current = load_game_app_settings(*m_windows.file_system(), *m_project);
+                if (!current.has_value() || *current.try_value() != editing.appSettings)
+                {
+                    editing.canSaveAppSettings = false;
+                    editing.previewAppRendering = false;
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.settings_changed"});
+                }
                 auto settings = action.appSettings;
                 auto saved = save_game_app_settings(*m_windows.file_system(), *m_project, settings);
                 if (!saved.has_value())
+                {
                     return saved;
+                }
                 editing.appSettings = std::move(settings);
+                editing.gameDisplay = {editing.appSettings.display, editing.appSettings.display};
+                editing.isVignetteEnabled = editing.appSettings.isVignetteEnabled;
                 editing.error.clear();
                 editing.notice = editor_text(editing.language, "App settings saved. Build to apply them.",
                                              "アプリ設定を保存しました。次のビルドで反映します。");
@@ -3864,24 +4837,32 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                         {
                             auto cancelled = editing.scripts->cancel();
                             if (!cancelled.has_value())
+                            {
                                 return cancelled;
+                            }
                         }
                         return editing.play ? editing.play->stop() : Result<void>::success();
                     }
                     if (editing.scripts && editing.scripts->status().isBusy)
+                    {
                         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.busy"});
+                    }
                     if (m_gameBuildService)
                     {
                         const auto state = m_gameBuildService->status().state;
                         if (state == GameBuildState::Configuring || state == GameBuildState::Building)
+                        {
                             return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.busy"});
+                        }
                     }
                     if (action.kind == EditorActionKind::ReloadScripts)
                     {
                         // Reload の直前も成果物を再検証し、古い Hash / Path を再利用しない
                         auto prepared = prepare_play();
                         if (!prepared.has_value())
+                        {
                             return prepared;
+                        }
                         return editing.play->describe();
                     }
                     return start_play();
@@ -3989,20 +4970,28 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 const auto object = std::find_if(objects.begin(), objects.end(), [&](const auto &a_object)
                                                  { return a_object.objectId == action.objectId; });
                 if (object == objects.end())
+                {
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.object"});
+                }
                 auto scripts = object->scripts;
                 if (action.kind == EditorActionKind::AddScript)
                 {
                     if (!editing.play)
+                    {
                         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.script.types"});
+                    }
                     const auto &types = editing.play->types();
                     const auto type = std::find_if(types.begin(), types.end(), [&](const auto &a_type)
                                                    { return a_type.typeId == action.scriptTypeId; });
                     if (type == types.end())
+                    {
                         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
+                    }
                     auto id = create_windows_uuid();
                     if (!id.has_value())
+                    {
                         return Result<void>::failure(*id.try_error());
+                    }
                     ScriptDescriptor script;
                     script.instanceId = id.take_value();
                     script.typeId = type->typeId;
@@ -4021,9 +5010,13 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                     const auto script = std::find_if(scripts.begin(), scripts.end(), [&](const auto &a_script)
                                                      { return a_script.instanceId == action.scriptInstanceId; });
                     if (script == scripts.end())
+                    {
                         return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.instance"});
+                    }
                     if (action.kind == EditorActionKind::RemoveScript)
+                    {
                         scripts.erase(script);
+                    }
                     else if (action.kind == EditorActionKind::MoveScriptUp ||
                              action.kind == EditorActionKind::MoveScriptDown)
                     {
@@ -4036,7 +5029,9 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                         std::iter_swap(script, isMovingUp ? script - 1 : script + 1);
                     }
                     else if (action.kind == EditorActionKind::SetScriptEnabled)
+                    {
                         script->isEnabled = action.isEnabled;
+                    }
                     else
                     {
                         if (!editing.play)
@@ -4071,19 +5066,27 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                         choose_scene_file(*editing.window, false, app->document().file(),
                                           m_project ? &m_project->content_directory() : nullptr, editing.language);
                     if (!chosen.has_value())
+                    {
                         return Result<void>::failure(*chosen.try_error());
+                    }
                     file = chosen.take_value();
                     if (!file)
+                    {
                         return Result<void>::success();
+                    }
                 }
                 const auto kind = action.kind == EditorActionKind::NewScene    ? DocumentChangeKind::NewScene
                                   : action.kind == EditorActionKind::OpenScene ? DocumentChangeKind::OpenScene
                                                                                : DocumentChangeKind::Exit;
                 auto confirmed = begin_document_change(kind, file);
                 if (!confirmed.has_value())
+                {
                     return Result<void>::failure(*confirmed.try_error());
+                }
                 if (!*confirmed.try_value())
+                {
                     return Result<void>::success();
+                }
                 return execute_document_change(kind, file ? &*file : nullptr);
             }
             case EditorActionKind::ConfirmSaveChanges:
@@ -4091,7 +5094,9 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::CancelDocumentChange:
             {
                 if (!editing.pendingChange)
+                {
                     return Result<void>::success();
+                }
                 if (editing.pendingChange->kind == DocumentChangeKind::OpenProject)
                     return confirm_open_project(
                         action.kind == EditorActionKind::ConfirmSaveChanges      ? ProjectOpenSaveChoice::Save
@@ -4108,14 +5113,20 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 // 次の Pump が直ちに Close を受けても、新しい Modal を表示できるよう応答状態を解放する
                 editing.ui->reset();
                 if (action.kind == EditorActionKind::CancelDocumentChange)
+                {
                     return Result<void>::success();
+                }
                 if (action.kind == EditorActionKind::ConfirmSaveChanges)
                 {
-                    auto saved = save_document_changes(pending.shouldSaveInputSettings);
+                    auto saved = save_document_changes(pending.shouldSaveProjectEdits);
                     if (!saved.has_value())
+                    {
                         return Result<void>::failure(*saved.try_error());
+                    }
                     if (!*saved.try_value())
+                    {
                         return Result<void>::success();
+                    }
                 }
                 return execute_document_change(pending.kind, pending.file ? &*pending.file : nullptr);
             }
@@ -4128,7 +5139,11 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::RestoreSceneRecovery:
             case EditorActionKind::DiscardSceneRecovery:
             {
-                if (!m_project || !editing.hasSceneRecovery || !can_open_project())
+                const auto entry = std::ranges::find_if(editing.sceneRecoveries, [&](const auto &a_record)
+                {
+                    return a_record.first == action.recoverySlot;
+                });
+                if (!m_project || entry == editing.sceneRecoveries.end() || !can_open_project())
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorRecovery.busy"});
                 }
@@ -4140,10 +5155,10 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 auto &files = *m_windows.file_system();
                 if (action.kind == EditorActionKind::DiscardSceneRecovery)
                 {
-                    auto removed = remove_scene_recovery(files, *m_project);
+                    auto removed = remove_scene_recovery(files, *m_project, action.recoverySlot);
                     if (removed.has_value())
                     {
-                        editing.hasSceneRecovery = false;
+                        editing.sceneRecoveries.erase(entry);
                         editing.notice.clear();
                     }
                     return removed;
@@ -4152,19 +5167,24 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorRecovery.unsaved_document"});
                 }
+                std::string savedText;
                 auto recovered = read_scene_recovery(
-                    files, *m_project, editing.gitHead ? std::string_view(*editing.gitHead) : std::string_view{});
+                    files, *m_project, editing.gitHead ? std::string_view(*editing.gitHead) : std::string_view{},
+                    action.recoverySlot, &savedText);
                 if (!recovered.has_value())
                 {
                     return Result<void>::failure(*recovered.try_error());
                 }
                 auto restored = app->restore_scene(std::move(recovered.try_value()->first),
-                                                   std::move(recovered.try_value()->second));
+                                                   std::move(recovered.try_value()->second), std::move(savedText));
                 if (restored.has_value())
                 {
-                    editing.hasSceneRecovery = false;
+                    clear_owned_scene_recovery();
+                    editing.activeRecoverySlot = std::move(action.recoverySlot);
+                    editing.sceneRecoveries.erase(entry);
                     editing.sceneRecoveryRevision = app->document().revision();
                     editing.sceneViewCamera.reset();
+                    editing.lastSurface.reset();
                     editing.needsRenderAssetRefresh = true;
                     editing.ui->reset();
                     editing.notice = app->document().file()
@@ -4198,18 +5218,22 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 return added.has_value() ? Result<void>::success() : Result<void>::failure(*added.try_error());
             }
             case EditorActionKind::DeleteObject:
-                return app->delete_object(action.objectId);
+                return app->delete_object(action.objectId, action.deleteSelection);
             case EditorActionKind::RenameObject:
                 return app->rename_object(action.objectId, action.objectName);
             case EditorActionKind::ReparentObject:
                 return app->reparent_object(action.objectId, action.parentObjectId);
             case EditorActionKind::SelectObject:
-                return app->select_object(action.objectId);
+                editing.pendingPick.reset();
+                editing.lastSurface.reset();
+                return app->select_object(action.objectId, action.selectionMode);
             case EditorActionKind::PickSceneObject:
                 // Camera ID も受け取り、描画 Mesh に当たらないクリックだけに使う
-                a_scenePick.emplace(ScenePickRequest{action.scenePickNdc, std::move(action.objectId)});
+                a_scenePick.emplace(ScenePickRequest{action.scenePickNdc, std::move(action.objectId),
+                                                    action.selectionMode == EditorSelectionMode::Toggle});
                 return Result<void>::success();
             case EditorActionKind::BeginTransformEdit:
+                editing.pendingPick.reset();
                 return app->begin_transform_edit(action.objectId);
             case EditorActionKind::PreviewTransform:
                 return app->preview_transform(action.transform);
@@ -4224,6 +5248,15 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::ToggleDiagnostics:
                 editing.isDiagnosticsVisible = !editing.isDiagnosticsVisible;
                 return Result<void>::success();
+            case EditorActionKind::ReloadShaders:
+                if (!m_shaderReload ||
+                    m_shaderReload->state.load(std::memory_order_acquire) != ShaderReload::State::Idle)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.reload_shaders.busy"});
+                }
+                editing.notice = editor_text(editing.language, "Reloading shaders...", "シェーダー再読込中...");
+                m_shaderReload->state.store(ShaderReload::State::Requested, std::memory_order_release);
+                return Result<void>::success();
             }
             return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.editor_action"});
         }();
@@ -4231,8 +5264,16 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
         {
             // 致命的状態だけは上位へ返し、入力値・File の失敗では現 Document を維持する
             if (result.try_error()->category == ErrorCategory::Fatal)
+            {
                 return result;
+            }
             editing.error = result.try_error()->operation;
+            if (editing.error == "Editor.document.external_change" || editing.error == "EditorEffect.external_change")
+            {
+                editing.error = editor_text(editing.language,
+                                            "The original file changed or is unreadable. Save stopped to avoid overwriting it.",
+                                            "元ファイルが変更されたか読めません。上書きを中止しました。");
+            }
             if ((action.kind == EditorActionKind::DeleteObject || action.kind == EditorActionKind::RemoveComponent) &&
                 editing.error == "Editor.preview.camera_count")
                 editing.error = editor_text(editing.language, "A scene with renderable objects needs an active camera.",
@@ -4242,7 +5283,9 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             {
                 auto canceled = app->cancel_transform_edit();
                 if (!canceled.has_value())
+                {
                     return canceled;
+                }
             }
             editing.ui->reset();
             break;
@@ -4260,7 +5303,9 @@ Result<void> EditorHost::shutdown_ui()
     {
         auto stopped = m_sceneRenderer->shutdown();
         if (!stopped.has_value())
+        {
             return stopped;
+        }
         m_sceneRenderer.reset();
     }
     if (!m_imgui)
@@ -4299,6 +5344,117 @@ bool EditorHost::has_pending_performance_settings() const noexcept
     return m_windows.has_pending_performance_settings();
 }
 
+HardwareSnapshot EditorHost::hardware_status(bool a_includePublishedFrame) const noexcept
+{
+    auto base = m_windows.hardware_snapshot();
+    SceneHardwareRequest request;
+    if (m_editing)
+    {
+        const auto &editing = *m_editing;
+        constexpr auto audio = HardwareFeature::AudioOutput;
+        base.features[static_cast<std::size_t>(audio)] = editing.playHardware.snapshot().status(audio);
+        request.allowsAdvancedPaths = m_hasSceneView && m_sceneRenderer;
+        request.hasModern = m_sceneRenderer && m_sceneRenderer->supports_modern();
+        // 直前の Masked を次の Frame に持ち越さず、新しい描画候補の検査は Renderer に任せる
+        request.hasMaskedDraws = a_includePublishedFrame && m_sceneRenderer && m_sceneRenderer->has_masked_draws();
+        request.hasMeshShader = m_sceneRenderer && m_sceneRenderer->supports_mesh_shader();
+        request.hasRayTracing = m_sceneRenderer && m_sceneRenderer->supports_inline_ray_tracing();
+        if (editing.ui)
+        {
+            const auto visibility = editing.ui->view_visibility();
+            request.isWireframe = visibility.isSceneVisible && visibility.isSceneWireframe;
+        }
+        request.lighting = editing.previewAppRendering ? editing.appSettings.lightingMode : editing.lightingMode;
+        if (!editing.previewAppRendering)
+        {
+            request.mesh = editing.meshMode;
+            request.geometry = editing.geometryMode;
+            request.shadingRate = editing.shadingRate;
+            request.rayLighting = editing.rayLighting;
+        }
+    }
+    return resolve_scene_hardware(base, request);
+}
+
+void EditorHost::draw_hardware_status() const
+{
+    const auto language = m_editing ? m_editing->language : EditorLanguage::English;
+    const auto text = [language](const char *a_english, const char *a_japanese)
+    { return editor_text(language, a_english, a_japanese); };
+    if (!ImGui::CollapsingHeader(text("Hardware status###HardwareStatus", "ハードウェア対応状況###HardwareStatus")))
+    {
+        return;
+    }
+
+    // 初期化時に照会した情報を使い、ウィンドウを開いていてもドライバーへの問い合わせを増やさない
+    if (const auto *device = m_windows.graphics_device())
+    {
+        ImGui::TextWrapped("%s", device->adapterName.c_str());
+        if (const auto &sm = device->shaderModel)
+        {
+            ImGui::Text("SM %u.%u", sm->major, sm->minor);
+        }
+        if (const auto &driver = device->driverVersion)
+        {
+            ImGui::Text("%s %d.%d.%d.%d", text("Driver", "ドライバー"), driver->major, driver->minor, driver->build,
+                        driver->revision);
+        }
+    }
+    if (const auto *cpu = m_windows.system_environment())
+    {
+        ImGui::Text("%s %u%s", text("Logical CPUs", "論理 CPU"), cpu->logicalCpuCount,
+                    cpu->usesCpuSetFallback ? " (Affinity)" : "");
+        if (cpu->usableMemoryBytes)
+        {
+            ImGui::Text("%s %.1f GiB", text("Usable memory", "利用可能メモリ"),
+                        static_cast<double>(*cpu->usableMemoryBytes) / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
+    const std::array names = {
+        text("Hardware GPU", "ハードウェア GPU"), "Modern", "Mesh Shader", "DXR",
+        text("DXR shadows/AO/GI", "DXR 影・AO・GI"), "VRS", text("Regional VRS", "領域 VRS"),
+        "Enhanced Barriers", "Tearing", "Waitable", text("Play audio", "Play 音声"),
+        text("High-res timer", "高精度タイマー"), text("Job workers", "ジョブワーカー"),
+        text("Async reads", "非同期読込"), text("Keyboard", "キーボード"), text("Mouse", "マウス")};
+    const std::array reasons = {"-", text("Unknown", "未確認"), text("Unsupported", "非対応"),
+                                text("Incompatible", "併用不可"), text("Policy", "構成による制限"),
+                                text("Init failed", "初期化失敗"), text("Disconnected", "未接続"),
+                                text("Software", "ソフトウェア代替")};
+    static_assert(names.size() == static_cast<std::size_t>(HardwareFeature::Count));
+    static_assert(reasons.size() == static_cast<std::size_t>(HardwareReason::Count));
+    const auto snapshot = hardware_status();
+    if (ImGui::BeginTable("##hardware", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                          ImGuiTableFlags_ScrollX | ImGuiTableFlags_SizingFixedFit,
+                          ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 13.0f)))
+    {
+        ImGui::TableSetupColumn(text("Feature", "機能"));
+        ImGui::TableSetupColumn(text("Supported", "対応"));
+        ImGui::TableSetupColumn(text("Available", "利用可"));
+        ImGui::TableSetupColumn(text("Requested", "要求"));
+        ImGui::TableSetupColumn(text("Active", "有効"));
+        ImGui::TableSetupColumn(text("Reason", "理由"));
+        ImGui::TableHeadersRow();
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            const auto &feature = snapshot.features[i];
+            const auto cell = [](const char *a_text)
+            {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(a_text);
+            };
+            ImGui::TableNextRow();
+            cell(names[i]);
+            cell(feature.reason == HardwareReason::Unknown ? "-" : feature.isSupported ? "Yes" : "No");
+            cell(feature.isAvailable ? "Yes" : "No");
+            cell(feature.isRequested ? "ON" : "OFF");
+            cell(feature.isEnabled ? "ON" : "OFF");
+            cell(reasons[static_cast<std::size_t>(feature.reason)]);
+        }
+        ImGui::EndTable();
+    }
+}
+
 /// @brief 性能設定の編集値と実行値を分離し、Apply によって変更境界へ要求する
 Result<void> EditorHost::build_graphics_preferences_ui()
 {
@@ -4315,9 +5471,16 @@ Result<void> EditorHost::build_graphics_preferences_ui()
     const auto language = m_editing ? m_editing->language : EditorLanguage::English;
     const auto text = [language](const char *a_english, const char *a_japanese)
     { return editor_text(language, a_english, a_japanese); };
+    draw_hardware_status();
     if (m_editing)
     {
         auto &editing = *m_editing;
+        if (ImGui::CollapsingHeader(text("Display (Game View)###Display", "ディスプレイ（ゲームビュー）###Display")))
+        {
+            ImGui::PushID("DisplayPreview");
+            draw_game_display_preview(language, editing.gameDisplay, editing.appSettings.display);
+            ImGui::PopID();
+        }
         const std::array cullingOptions = {"OFF", text("CPU (Mesh)", "CPU（メッシュ）"),
                                            text("CPU (Section)", "CPU（描画区画）"),
                                            text("CPU (Meshlet)", "CPU（メッシュレット）"),
@@ -4329,153 +5492,426 @@ Result<void> EditorHost::build_graphics_preferences_ui()
         constexpr std::array k_geometryModes = {"Vertex Shader", "Mesh Shader"};
         int culling = static_cast<int>(editing.frustumCulling);
         int indirect = static_cast<int>(editing.indirectBuild);
-        int lighting = static_cast<int>(editing.lightingMode);
-        int diffuseModel = static_cast<int>(editing.diffuseModel);
-        int meshMode = static_cast<int>(editing.meshMode);
-        // この値は Frame 単位で採用できるため、表示方式の再構築や Apply 操作を待たない
-        ImGui::BeginDisabled(!m_performancePolicy.usersMayEdit || !m_sceneRenderer);
-        if (ImGui::Combo(text("Frustum culling###FrustumCulling", "視錐台カリング###FrustumCulling"),
-                         &culling, cullingOptions.data(), static_cast<int>(cullingOptions.size())))
+        if (m_project && editing.canSaveAppSettings)
         {
-            editing.frustumCulling = static_cast<SceneFrustumCulling>(culling);
-        }
-        if (ImGui::Combo(text("Indirect arguments###IndirectArguments", "間接描画引数の生成###IndirectArguments"),
-                         &indirect, k_indirectOptions.data(), static_cast<int>(k_indirectOptions.size())))
-        {
-            editing.indirectBuild = static_cast<SceneIndirectBuild>(indirect);
-        }
-        ImGui::Checkbox(text("Upload changed ranges###IncrementalUploads", "変更範囲だけ転送###IncrementalUploads"),
-                        &editing.useIncrementalUploads);
-        ImGui::Checkbox(text("Model LOD###AuthoredLods", "モデル指定 LOD###AuthoredLods"), &editing.useAuthoredLods);
-        ImGui::Checkbox(text("Automatic LOD###MeshLod", "自動 LOD###MeshLod"), &editing.lod);
-        ImGui::Checkbox(text("Screen-edge LOD###ScreenEdgeLod", "画面端 LOD###ScreenEdgeLod"), &editing.useScreenEdgeLod);
-        ImGui::Checkbox(text("Billboard at farthest LOD###BillboardLod", "最遠 LOD の Billboard###BillboardLod"),
-                        &editing.useBillboardLod);
-        ImGui::BeginDisabled(!editing.lod);
-        ImGui::SliderFloat(text("LOD bias###LodBias", "LOD 強度###LodBias"), &editing.lodBias, -2.0f, 2.0f, "%.2f");
-        ImGui::EndDisabled();
-        if (editing.lod && editing.isLodPreparing)
-        {
-            ImGui::TextUnformatted(text("Preparing mesh LOD", "メッシュ LOD を準備中"));
-        }
-        constexpr std::array k_occlusionModes = {"OFF", "CPU Hi-Z", "GPU Hi-Z"};
-        int occlusion = editing.useGpuOcclusionCulling ? 2 : editing.useOcclusionCulling ? 1 : 0;
-        if (ImGui::Combo(text("Occlusion culling###OcclusionCulling", "遮蔽カリング###OcclusionCulling"), &occlusion,
-                         k_occlusionModes.data(), static_cast<int>(k_occlusionModes.size())))
-        {
-            editing.useOcclusionCulling = occlusion == 1;
-            editing.useGpuOcclusionCulling = occlusion == 2;
-        }
-        if (editing.useGpuOcclusionCulling &&
-            (editing.indirectBuild == SceneIndirectBuild::Cpu || editing.meshMode != SceneMeshMode::Classic))
-        {
-            ImGui::TextDisabled("%s", text("GPU Hi-Z requires Classic with GPU indirect arguments",
-                                          "GPU Hi-Z は Classic と GPU 間接描画で有効になります"));
-        }
-        ImGui::BeginDisabled(!editing.useGpuOcclusionCulling ||
-                             editing.indirectBuild == SceneIndirectBuild::Cpu ||
-                             editing.meshMode != SceneMeshMode::Classic);
-        ImGui::Checkbox(text("Cull spatial cells first###GpuCellOcclusion", "空間セルを先に遮蔽判定###GpuCellOcclusion"),
-                        &editing.useGpuCellOcclusionCulling);
-        if (editing.useGpuCellOcclusionCulling)
-        {
-            ImGui::SliderFloat(text("Cell size###GpuCellSize", "セルの一辺###GpuCellSize"),
-                               &editing.gpuOcclusionCellSize, 1.0f, 64.0f, "%.1f m");
-        }
-        ImGui::EndDisabled();
-        if (ImGui::Combo(text("Lighting###SceneLighting", "ライティング###SceneLighting"), &lighting,
-                         k_lightingOptions.data(), static_cast<int>(k_lightingOptions.size())))
-        {
-            editing.lightingMode = static_cast<SceneLightingMode>(lighting);
-            if (editing.lightingMode != SceneLightingMode::Deferred)
+            ImGui::Checkbox(text("Preview saved App rendering###PreviewAppRendering",
+                                 "製品の保存済み描画設定でプレビュー###PreviewAppRendering"),
+                            &editing.previewAppRendering);
+            const auto &app = editing.appSettings;
+            if (editing.previewAppRendering)
             {
-                editing.meshMode = SceneMeshMode::Classic;
-                meshMode = static_cast<int>(editing.meshMode);
+                ImGui::TextWrapped("%s", text("Both views use App rendering. Turn off to restore Editor settings.",
+                                              "両ビューで製品の描画設定を使用中です。OFF で編集用の設定に戻ります。"));
+                if (app.sceneResources != SceneResourceSettings{})
+                {
+                    ImGui::TextWrapped("%s", text(
+                        "Warning: shadow atlas and buffer budgets are applied only at App startup.",
+                        "警告　影アトラスの確保とバッファ予算の変更は製品App起動時のみ反映されます。"));
+                }
+            }
+            else if (editing.lightingMode != app.lightingMode || editing.useScreenEdgeLod != app.useScreenEdgeLod ||
+                     editing.useBillboardLod != app.useBillboardLod || editing.diffuseModel != SceneDiffuseModel::Lambert ||
+                     editing.textureFilter != SceneTextureFilter::Trilinear ||
+                     editing.geometryMode != SceneGeometryMode::VertexShader || editing.meshMode != SceneMeshMode::Classic ||
+                     editing.isVignetteEnabled != app.isVignetteEnabled || editing.postProcess != app.postProcess)
+            {
+                ImGui::TextWrapped("%s", text("Editor overrides differ from the App. The App uses Classic, vertex shaders, Lambert and trilinear filtering.",
+                                              "製品と編集用の描画設定が異なります。製品は Classic、頂点シェーダー、Lambert、トライリニアを使用します。"));
             }
         }
-        if (ImGui::Combo(text("Diffuse reflection###DiffuseModel", "拡散反射###DiffuseModel"), &diffuseModel,
-                         diffuseOptions.data(), static_cast<int>(diffuseOptions.size())))
+        int lighting = static_cast<int>(editing.lightingMode);
+        int diffuseModel = static_cast<int>(editing.diffuseModel);
+        // この値は Frame 単位で採用できるため、表示方式の再構築や Apply 操作を待たない
+        ImGui::BeginDisabled(!m_performancePolicy.usersMayEdit || !m_sceneRenderer || editing.previewAppRendering);
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.48f);
+        if (ImGui::CollapsingHeader(text("Rendering and lighting###ScenePipeline", "描画方式とライティング###ScenePipeline"),
+                                    ImGuiTreeNodeFlags_DefaultOpen))
         {
-            editing.diffuseModel = static_cast<SceneDiffuseModel>(diffuseModel);
+            if (ImGui::Combo(text("Lighting###SceneLighting", "ライティング###SceneLighting"), &lighting,
+                             k_lightingOptions.data(), static_cast<int>(k_lightingOptions.size())))
+            {
+                editing.lightingMode = static_cast<SceneLightingMode>(lighting);
+            }
+            if (ImGui::Combo(text("Diffuse reflection###DiffuseModel", "拡散反射###DiffuseModel"), &diffuseModel,
+                             diffuseOptions.data(), static_cast<int>(diffuseOptions.size())))
+            {
+                editing.diffuseModel = static_cast<SceneDiffuseModel>(diffuseModel);
+            }
+            // 両 View が同じ描画枠で切り替わるように、設定値だけを次の Snapshot に渡す
+            const std::array filters = {text("Trilinear", "トライリニア"), text("Point", "ポイント"),
+                                        text("Anisotropic 2x", "異方性 2x"), text("Anisotropic 4x", "異方性 4x"),
+                                        text("Anisotropic 8x", "異方性 8x"), text("Anisotropic 16x", "異方性 16x")};
+            static_assert(filters.size() == static_cast<std::size_t>(SceneTextureFilter::Count));
+            auto filter = static_cast<int>(editing.textureFilter);
+            if (ImGui::Combo(text("Texture filtering###TextureFilter", "テクスチャフィルタリング###TextureFilter"),
+                             &filter, filters.data(), static_cast<int>(filters.size())))
+            {
+                editing.textureFilter = static_cast<SceneTextureFilter>(filter);
+            }
+            const bool supportsModern = m_sceneRenderer && m_sceneRenderer->supports_modern();
+            const auto modern = hardware_status(false).status(HardwareFeature::Modern);
+            int meshMode = static_cast<int>(modern.isEnabled ? SceneMeshMode::Modern : SceneMeshMode::Classic);
+            ImGui::BeginDisabled(!modern.isAvailable);
+            if (ImGui::Combo(text("Mesh rendering###SceneMeshMode", "メッシュ描画###SceneMeshMode"), &meshMode,
+                             k_meshModes.data(), static_cast<int>(k_meshModes.size())))
+            {
+                editing.meshMode = static_cast<SceneMeshMode>(meshMode);
+            }
+            ImGui::EndDisabled();
+            if (m_sceneRenderer && !supportsModern)
+            {
+                ImGui::TextDisabled("Modern: SM 6.6 / Resource Binding Tier 3");
+            }
+            ImGui::BeginDisabled(editing.lightingMode == SceneLightingMode::Forward);
+            const bool deferred = editing.lightingMode == SceneLightingMode::Deferred;
+            if (!deferred && editing.lightList == SceneLightList::GpuTiles)
+            {
+                editing.lightList = SceneLightList::GpuClusters;
+            }
+            const char *lightLists[] = {"CPU Clusters", "GPU Clusters", "GPU Tiles"};
+            auto lightList = static_cast<int>(editing.lightList);
+            if (ImGui::Combo(text("Light lists###LightLists", "光源リスト###LightLists"), &lightList, lightLists,
+                             deferred ? 3 : 2))
+            {
+                editing.lightList = static_cast<SceneLightList>(lightList);
+            }
+            int clusterGrid[] = {static_cast<int>(editing.clusterGrid.columns), static_cast<int>(editing.clusterGrid.rows),
+                                 static_cast<int>(editing.clusterGrid.depthSlices)};
+            const bool tiled = editing.lightList == SceneLightList::GpuTiles;
+            const auto gridLabel = tiled ? text("Tiles (X / Y)###TileGrid", "タイル分割数（横 / 縦）###TileGrid")
+                                         : text("Clusters (X / Y / Z)###ClusterGrid", "クラスタ分割数（横 / 縦 / 奥行き）###ClusterGrid");
+            if (ImGui::DragScalarN(gridLabel, ImGuiDataType_S32, clusterGrid, tiled ? 2 : 3, 1.0f))
+            {
+                for (int &division : clusterGrid)
+                {
+                    division = std::clamp(division, 1, static_cast<int>(k_maxSceneClusterDivisions));
+                }
+                editing.clusterGrid = {static_cast<std::uint32_t>(clusterGrid[0]),
+                                       static_cast<std::uint32_t>(clusterGrid[1]),
+                                       static_cast<std::uint32_t>(clusterGrid[2])};
+            }
+            ImGui::EndDisabled();
         }
-        ImGui::Checkbox(text("Vignette###SceneVignette", "ヴィネット###SceneVignette"), &editing.isVignetteEnabled);
-        ImGui::BeginDisabled(editing.lightingMode == SceneLightingMode::Forward);
-        int clusterGrid[] = {static_cast<int>(editing.clusterGrid.columns), static_cast<int>(editing.clusterGrid.rows),
-                             static_cast<int>(editing.clusterGrid.depthSlices)};
-        if (ImGui::DragInt3(text("Clusters (X / Y / Z)###ClusterGrid", "クラスタ分割数（横 / 縦 / 奥行き）###ClusterGrid"),
-                            clusterGrid, 1.0f, 1, static_cast<int>(k_maxSceneClusterDivisions), "%d",
-                            ImGuiSliderFlags_AlwaysClamp))
+        if (ImGui::CollapsingHeader(text("Visibility and LOD###VisibilityOptions", "可視判定と LOD###VisibilityOptions")))
         {
-            editing.clusterGrid = {static_cast<std::uint32_t>(clusterGrid[0]),
-                                   static_cast<std::uint32_t>(clusterGrid[1]),
-                                   static_cast<std::uint32_t>(clusterGrid[2])};
+            ImGui::Checkbox(text("GPU picking###GpuPicking", "GPU でオブジェクトを選択###GpuPicking"),
+                            &editing.useGpuPicking);
+            if (ImGui::Combo(text("Frustum culling###FrustumCulling", "視錐台カリング###FrustumCulling"),
+                             &culling, cullingOptions.data(), static_cast<int>(cullingOptions.size())))
+            {
+                editing.frustumCulling = static_cast<SceneFrustumCulling>(culling);
+            }
+            if (ImGui::Combo(text("Indirect arguments###IndirectArguments", "間接描画引数の生成###IndirectArguments"),
+                             &indirect, k_indirectOptions.data(), static_cast<int>(k_indirectOptions.size())))
+            {
+                editing.indirectBuild = static_cast<SceneIndirectBuild>(indirect);
+            }
+            ImGui::Checkbox(text("Upload changed ranges###IncrementalUploads", "変更範囲だけ転送###IncrementalUploads"),
+                            &editing.useIncrementalUploads);
+            ImGui::Checkbox(text("Model LOD###AuthoredLods", "モデル指定 LOD###AuthoredLods"), &editing.useAuthoredLods);
+            ImGui::Checkbox(text("Automatic LOD###MeshLod", "自動 LOD###MeshLod"), &editing.lod);
+            ImGui::Checkbox(text("Screen-edge LOD###ScreenEdgeLod", "画面端 LOD###ScreenEdgeLod"), &editing.useScreenEdgeLod);
+            ImGui::Checkbox(text("Billboard at farthest LOD###BillboardLod", "最遠 LOD の Billboard###BillboardLod"),
+                            &editing.useBillboardLod);
+            ImGui::BeginDisabled(!editing.lod);
+            ImGui::SliderFloat(text("LOD bias###LodBias", "LOD 強度###LodBias"), &editing.lodBias, -2.0f, 2.0f, "%.2f",
+                               ImGuiSliderFlags_AlwaysClamp);
+            ImGui::EndDisabled();
+            if (editing.lod && editing.isLodPreparing)
+            {
+                ImGui::TextUnformatted(text("Preparing mesh LOD", "メッシュ LOD を準備中"));
+            }
+            ImGui::Checkbox(text("Logarithmic front-to-back batches###LogDepthBatches",
+                                 "不透明描画を対数距離の手前順に分割###LogDepthBatches"), &editing.useLogDepthBatches);
+            constexpr std::array k_occlusionModes = {"OFF", "CPU Hi-Z", "GPU Hi-Z"};
+            int occlusion = editing.useGpuOcclusionCulling ? 2 : editing.useOcclusionCulling ? 1 : 0;
+            if (ImGui::Combo(text("Occlusion culling###OcclusionCulling", "遮蔽カリング###OcclusionCulling"), &occlusion,
+                             k_occlusionModes.data(), static_cast<int>(k_occlusionModes.size())))
+            {
+                editing.useOcclusionCulling = occlusion == 1;
+                editing.useGpuOcclusionCulling = occlusion == 2;
+            }
+            if (editing.useGpuOcclusionCulling &&
+                (editing.indirectBuild == SceneIndirectBuild::Cpu || hardware_status().status(HardwareFeature::Modern).isEnabled))
+            {
+                ImGui::TextDisabled("%s", text("GPU Hi-Z requires Classic with GPU indirect arguments",
+                                              "GPU Hi-Z は Classic と GPU 間接描画で有効になります"));
+            }
+            ImGui::BeginDisabled(!editing.useGpuOcclusionCulling ||
+                                 editing.indirectBuild == SceneIndirectBuild::Cpu ||
+                                 hardware_status().status(HardwareFeature::Modern).isEnabled);
+            // 可視性の精度と遮蔽源の準備負荷だけを調整し、Dispatch の上限は変更しない
+            if (ImGui::TreeNode(text("GPU Hi-Z budget###HiZBudget", "GPU Hi-Z 予算###HiZBudget")))
+            {
+                auto &budget = editing.hiZBudget;
+                // 符号付きで編集し、負の入力が巨大な符号なし予算へ変換されるのを防ぐ
+                const auto editCount = [](const char *a_label, std::uint32_t &a_count)
+                {
+                    std::int64_t value = a_count;
+                    if (ImGui::InputScalar(a_label, ImGuiDataType_S64, &value))
+                    {
+                        a_count = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                            value, 0, (std::numeric_limits<std::uint32_t>::max)()));
+                    }
+                };
+                editCount(text("Occluders###HiZOccluders", "遮蔽源数###HiZOccluders"), budget.maxOccluders);
+                editCount(text("Triangles###HiZTriangles", "三角形数###HiZTriangles"), budget.maxTriangles);
+                float radius = static_cast<float>(budget.minimumProjectedRadius);
+                if (ImGui::SliderFloat(text("Min. radius###HiZRadius", "最小投影半径###HiZRadius"),
+                                       &radius, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+                {
+                    budget.minimumProjectedRadius = radius;
+                }
+                if (budget.maxOccluders == 0 || budget.maxTriangles == 0)
+                {
+                    ImGui::TextWrapped("%s", text("Zero budget disables occluder selection.",
+                                                   "予算が0のため遮蔽源の選別は無効です。"));
+                }
+                if (ImGui::Button(text("Reset budget###ResetHiZ", "既定値に戻す###ResetHiZ")))
+                {
+                    budget = {};
+                }
+                ImGui::TreePop();
+            }
+            ImGui::Checkbox(text("Two-pass Hi-Z (instance, meshlet)###TemporalHiZ", "二段階 Hi-Z (Instance・Meshlet)###TemporalHiZ"),
+                            &editing.useTemporalHiZ);
+            ImGui::Checkbox(text("Cull spatial cells first###GpuCellOcclusion", "空間セルを先に遮蔽判定###GpuCellOcclusion"),
+                            &editing.useGpuCellOcclusionCulling);
+            if (editing.useGpuCellOcclusionCulling)
+            {
+                ImGui::SliderFloat(text("Cell size###GpuCellSize", "セルの一辺###GpuCellSize"),
+                                   &editing.gpuOcclusionCellSize, 1.0f, 64.0f, "%.1f m", ImGuiSliderFlags_AlwaysClamp);
+            }
+            ImGui::EndDisabled();
+            const bool isWireframe = editing.application && editing.ui && editing.ui->view_visibility().isSceneWireframe;
+            if (editing.frustumCulling == SceneFrustumCulling::GpuSection &&
+                (editing.indirectBuild != SceneIndirectBuild::Gpu || hardware_status().status(HardwareFeature::Modern).isEnabled ||
+                 editing.useOcclusionCulling || isWireframe))
+            {
+                constexpr auto k_gpuVisibilityEnglish = "GPU frustum and LOD require Classic, GPU indirect arguments, "
+                    "solid drawing, and occlusion set to Off or GPU Hi-Z. CPU section culling is active.";
+                constexpr auto k_gpuVisibilityJapanese = "GPU の視錐台判定と LOD 選択には Classic、GPU 間接描画、"
+                    "ソリッド描画、遮蔽カリング OFF または GPU Hi-Z が必要です。現在は CPU（描画区画）で処理します。";
+                ImGui::TextWrapped("%s", text(k_gpuVisibilityEnglish, k_gpuVisibilityJapanese));
+            }
         }
-        ImGui::EndDisabled();
-        const bool supportsModern = m_sceneRenderer && m_sceneRenderer->supports_modern();
-        ImGui::BeginDisabled(!supportsModern || editing.lightingMode != SceneLightingMode::Deferred);
-        if (ImGui::Combo(text("Mesh rendering###SceneMeshMode", "メッシュ描画###SceneMeshMode"), &meshMode,
-                         k_meshModes.data(), static_cast<int>(k_meshModes.size())))
-        {
-            editing.meshMode = static_cast<SceneMeshMode>(meshMode);
-        }
-        ImGui::EndDisabled();
-        const bool isWireframe = editing.application && editing.ui && editing.ui->view_visibility().isSceneWireframe;
-        if (editing.frustumCulling == SceneFrustumCulling::GpuSection &&
-            (editing.indirectBuild != SceneIndirectBuild::Gpu || editing.meshMode != SceneMeshMode::Classic ||
-             editing.useOcclusionCulling || isWireframe))
-        {
-            constexpr auto k_gpuVisibilityEnglish = "GPU frustum and LOD require Classic, GPU indirect arguments, "
-                "solid drawing, and occlusion set to Off or GPU Hi-Z. CPU section culling is active.";
-            constexpr auto k_gpuVisibilityJapanese = "GPU の視錐台判定と LOD 選択には Classic、GPU 間接描画、"
-                "ソリッド描画、遮蔽カリング OFF または GPU Hi-Z が必要です。現在は CPU（描画区画）で処理します。";
-            ImGui::TextWrapped("%s", text(k_gpuVisibilityEnglish, k_gpuVisibilityJapanese));
-        }
-        if (m_sceneRenderer && !supportsModern)
-        {
-            ImGui::TextDisabled("Modern: SM 6.6 / Resource Binding Tier 3");
-        }
+        // 設定欄が閉じていても、照明方式を切り替えた時点で無効な経路を解除する
         const bool supportsMeshShader = m_sceneRenderer && m_sceneRenderer->supports_mesh_shader();
-        const bool canUseMeshShader = supportsMeshShader && editing.meshMode == SceneMeshMode::Classic &&
-                                      editing.lightingMode != SceneLightingMode::Deferred;
-        if (!canUseMeshShader)
+        const bool canUseMeshShader = hardware_status().status(HardwareFeature::MeshShader).isAvailable;
+        if (ImGui::CollapsingHeader(text("Geometry and meshlets###GeometryOptions", "ジオメトリとメッシュレット###GeometryOptions")))
         {
-            // 照明や描画経路を変更した Frame に、対象外の Geometry PSO を要求しない
-            editing.geometryMode = SceneGeometryMode::VertexShader;
+            int geometryMode = static_cast<int>(canUseMeshShader ? editing.geometryMode : SceneGeometryMode::VertexShader);
+            ImGui::BeginDisabled(!canUseMeshShader);
+            if (ImGui::Combo(text("Geometry processing###SceneGeometryMode", "ジオメトリ処理###SceneGeometryMode"),
+                             &geometryMode, k_geometryModes.data(), static_cast<int>(k_geometryModes.size())))
+            {
+                editing.geometryMode = static_cast<SceneGeometryMode>(geometryMode);
+            }
+            ImGui::BeginDisabled(editing.geometryMode != SceneGeometryMode::MeshShader);
+            ImGui::Checkbox(text("GPU meshlet frustum culling###GpuMeshletFrustumCulling",
+                                 "GPU メッシュレット視錐台カリング###GpuMeshletFrustumCulling"),
+                            &editing.gpuMeshletFrustumCulling);
+            ImGui::Checkbox(text("GPU meshlet normal cone culling###GpuMeshletConeCulling",
+                                 "GPU メッシュレット背面カリング（法線コーン）###GpuMeshletConeCulling"),
+                            &editing.gpuMeshletConeCulling);
+            ImGui::BeginDisabled(editing.indirectBuild != SceneIndirectBuild::Gpu);
+            ImGui::Checkbox(text("GPU meshlet occlusion culling###GpuMeshletOcclusionCulling",
+                                 "GPU メッシュレット遮蔽カリング###GpuMeshletOcclusionCulling"),
+                            &editing.gpuMeshletOcclusionCulling);
+            ImGui::EndDisabled();
+            ImGui::Checkbox(text("Mesh shader triangle backface culling###GpuMeshletTriangleCulling",
+                                 "Mesh Shader の三角形背面カリング###GpuMeshletTriangleCulling"),
+                            &editing.gpuMeshletTriangleCulling);
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
+            if (m_sceneRenderer && !supportsMeshShader)
+            {
+                ImGui::TextDisabled("Mesh Shader: Tier 1 / SM 6.5");
+            }
+            else if (supportsMeshShader && !canUseMeshShader)
+            {
+                ImGui::TextDisabled("%s", text("Mesh Shader requires Classic with Forward or Clustered Forward",
+                                              "Mesh Shader は Classic の Forward または Clustered Forward で選択できます"));
+            }
         }
-        int geometryMode = static_cast<int>(editing.geometryMode);
-        ImGui::BeginDisabled(!canUseMeshShader);
-        if (ImGui::Combo(text("Geometry processing###SceneGeometryMode", "ジオメトリ処理###SceneGeometryMode"),
-                         &geometryMode, k_geometryModes.data(), static_cast<int>(k_geometryModes.size())))
+        if (ImGui::CollapsingHeader(text("Shadow atlas###ShadowOptions", "シャドウアトラス###ShadowOptions")))
         {
-            editing.geometryMode = static_cast<SceneGeometryMode>(geometryMode);
+            auto &shadow = editing.shadows;
+            ImGui::Checkbox(text("Cascades###cascades", "平行光のカスケード###cascades"), &shadow.useCascades);
+            ImGui::BeginDisabled(!shadow.useCascades);
+            ImGui::SliderFloat(text("Distance###cascadeDistance", "分割距離###cascadeDistance"),
+                               &shadow.cascadeDistance, 1.0f, 1000.0f, "%.1f m", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::EndDisabled();
+            ImGui::Checkbox(text("Soft PCF###softPcf", "影の境界をぼかす###softPcf"), &shadow.softFilter);
+            const auto resolution = [](const char *a_name, unsigned &a_reduction)
+            {
+                int choice = static_cast<int>(a_reduction);
+                constexpr std::array choices = {"100%", "50%", "25%"};
+                if (ImGui::Combo(a_name, &choice, choices.data(), static_cast<int>(choices.size())))
+                {
+                    a_reduction = static_cast<unsigned>(choice);
+                }
+            };
+            resolution(text("Directional###sunTile", "平行光###sunTile"), shadow.directionalReduction);
+            resolution(text("Spot###spotTile", "スポットライト###spotTile"), shadow.spotReduction);
+            resolution(text("Point###pointTile", "点光源###pointTile"), shadow.pointReduction);
         }
-        ImGui::BeginDisabled(editing.geometryMode != SceneGeometryMode::MeshShader);
-        ImGui::Checkbox(text("GPU meshlet frustum culling###GpuMeshletFrustumCulling",
-                             "GPU メッシュレット視錐台カリング###GpuMeshletFrustumCulling"),
-                        &editing.gpuMeshletFrustumCulling);
-        ImGui::Checkbox(text("GPU meshlet normal cone culling###GpuMeshletConeCulling",
-                             "GPU メッシュレット背面カリング（法線コーン）###GpuMeshletConeCulling"),
-                        &editing.gpuMeshletConeCulling);
-        ImGui::BeginDisabled(editing.indirectBuild != SceneIndirectBuild::Gpu);
-        ImGui::Checkbox(text("GPU meshlet occlusion culling###GpuMeshletOcclusionCulling",
-                             "GPU メッシュレット遮蔽カリング###GpuMeshletOcclusionCulling"),
-                        &editing.gpuMeshletOcclusionCulling);
-        ImGui::EndDisabled();
-        ImGui::Checkbox(text("Mesh shader triangle backface culling###GpuMeshletTriangleCulling",
-                             "Mesh Shader の三角形背面カリング###GpuMeshletTriangleCulling"),
-                        &editing.gpuMeshletTriangleCulling);
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
-        if (m_sceneRenderer && !supportsMeshShader)
+        if (ImGui::CollapsingHeader(text("Ray tracing (DXR)###RayTracingOptions", "レイトレーシング (DXR)###RayTracingOptions")))
         {
-            ImGui::TextDisabled("Mesh Shader: Tier 1 / SM 6.5");
+            const bool supportsDxr = m_sceneRenderer && m_sceneRenderer->supports_inline_ray_tracing();
+            ImGui::BeginDisabled(!supportsDxr);
+            // 参照用のパストレースはシーンの直射・間接光を独自に評価する
+            ImGui::BeginDisabled(editing.rayLighting.pathTracing);
+            const auto hardware = hardware_status();
+            const bool canUseRayShading = hardware.status(HardwareFeature::RayShading).isAvailable;
+            ImGui::BeginDisabled(!canUseRayShading);
+            ImGui::Checkbox(text("DXR light shadows###RayShadows", "DXR 光源別の影###RayShadows"),
+                            &editing.rayLighting.shadows);
+            ImGui::Checkbox(text("DXR ambient occlusion###RayOcclusion", "DXR 環境遮蔽###RayOcclusion"),
+                            &editing.rayLighting.occlusion);
+            ImGui::EndDisabled();
+            ImGui::Checkbox(text("DXR reflections###RayReflections", "DXR 反射###RayReflections"),
+                            &editing.rayLighting.reflections);
+            auto &ray = editing.rayLighting;
+            if (hardware.status(HardwareFeature::MeshShader).isEnabled)
+            {
+                ImGui::TextWrapped("%s", text("Use Vertex Shader for DXR shadows, occlusion and DDGI.",
+                                              "DXR の影・環境遮蔽・DDGI は Vertex Shader で表示できます。"));
+            }
+            ImGui::BeginDisabled(!canUseRayShading);
+            ImGui::Checkbox(text("Diffuse GI (DDGI)###RayGi", "間接拡散光 (DDGI)###RayGi"), &ray.diffuseGi);
+            if (ray.diffuseGi)
+            {
+                ImGui::DragFloat3(text("Probe center###ProbeCenter", "プローブ中心###ProbeCenter"),
+                                  ray.probeCenter.data(), 0.05f);
+                ImGui::SliderFloat(text("Probe spacing###ProbeSpacing", "プローブ間隔###ProbeSpacing"),
+                                   &ray.probeSpacing, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat(text("GI intensity###ProbeIntensity", "間接光の強さ###ProbeIntensity"),
+                                   &ray.giIntensity, 0.0f, 5.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat(text("GI history###ProbeHistory", "履歴の重み###ProbeHistory"),
+                                   &ray.probeHistory, 0.0f, 0.98f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::Checkbox(text("Show probes in Scene View###ProbeView", "Scene View にプローブを表示###ProbeView"),
+                                &ray.showProbes);
+            }
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
+            ImGui::Checkbox(text("Reference path tracing###RayPath", "参照パストレース###RayPath"),
+                            &editing.rayLighting.pathTracing);
+            if (ray.pathTracing)
+            {
+                ImGui::SliderInt(text("Bounces###RayBounces", "反射回数###RayBounces"), &ray.pathBounces, 1, 8,
+                                 "%d", ImGuiSliderFlags_AlwaysClamp);
+            }
+            ImGui::Checkbox(text("DXR denoise###RayDenoise", "DXR ノイズ低減###RayDenoise"),
+                            &editing.rayLighting.denoise);
+            if (ImGui::Button(text("Reset accumulation###RayReset", "蓄積をリセット###RayReset")))
+            {
+                ++editing.rayLighting.resetRevision;
+            }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("%s", supportsDxr
+                ? text("DXR: static opaque / masked meshes", "DXR は静的な不透明／Masked メッシュに対応")
+                : text("DXR requires Tier 1.1 and SM 6.5", "DXR には Tier 1.1 と SM 6.5 が必要です"));
         }
-        else if (supportsMeshShader && !canUseMeshShader)
+        if (ImGui::CollapsingHeader(text("Variable rate shading (VRS)###RateOptions", "可変レートシェーディング (VRS)###RateOptions")))
         {
-            ImGui::TextDisabled("%s", text("Mesh Shader requires Classic with Forward or Clustered Forward",
-                                          "Mesh Shader は Classic の Forward または Clustered Forward で選択できます"));
+            // VRS は Mesh の描画区間だけに適用する。非対応の経路に切り替えても設定は保持する
+            const auto vrsTier = m_sceneRenderer ? m_sceneRenderer->shading_rate_tier() : 0u;
+            const bool canUseVrs = vrsTier > 0 && hardware_status().status(HardwareFeature::VariableRateShading).isAvailable;
+            ImGui::BeginDisabled(!canUseVrs);
+            constexpr std::array k_rates = {"1 x 1 (Off)", "2 x 1", "1 x 2", "2 x 2"};
+            auto &vrs = editing.shadingRate;
+            int rate = static_cast<int>(vrs.rate);
+            if (ImGui::Combo(text("Mesh shading rate###SceneVrs", "メッシュのシェーディングレート###SceneVrs"),
+                             &rate, k_rates.data(), static_cast<int>(k_rates.size())))
+            {
+                vrs.rate = static_cast<SceneShadingRate>(rate);
+            }
+            const auto regional = hardware_status().status(HardwareFeature::RegionalShading);
+            ImGui::BeginDisabled(!regional.isAvailable || vrs.rate == SceneShadingRate::Full);
+            ImGui::Checkbox(text("Restrict to region###RegionVrs", "指定領域のみ適用###RegionVrs"), &vrs.isRegional);
+            if (vrs.isRegional)
+            {
+                ImGui::SliderFloat2(text("Center XY###VrsCenter", "領域の中心 XY###VrsCenter"), vrs.center.data(),
+                                    0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat2(text("Width / height###VrsSize", "領域の幅 / 高さ###VrsSize"), vrs.size.data(),
+                                    0.05f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            }
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
+            if (!canUseVrs)
+            {
+                ImGui::TextDisabled("%s", text("VRS requires Tier 1 and Classic Forward or Clustered Forward",
+                                              "VRS には Tier 1 と Classic の Forward または Clustered Forward が必要です"));
+            }
         }
+        if (ImGui::CollapsingHeader(text("Post processing###ScenePost", "ポストプロセス###ScenePost")))
+        {
+            auto &post = editing.postProcess;
+            draw_post_process_controls(language, post, editing.isVignetteEnabled);
+            if (post.dynamicResolution)
+            {
+                ImGui::Text(text("Render scale %.0f%%", "現在の内部解像度 %.0f%%"), editing.resolution.scale() * 100.0f);
+            }
+            ImGui::Separator();
+            if (ImGui::Button(text("Reset post processing###ResetPost", "画面効果をリセット###ResetPost")))
+            {
+                post = {};
+                editing.isVignetteEnabled = false;
+            }
+            // 未確定の Build Panel 入力には触れず、保存済み設定の画面効果だけを更新する
+            const bool isModified = editing.appSettings.postProcess != post ||
+                                    editing.appSettings.isVignetteEnabled != editing.isVignetteEnabled;
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!isModified);
+            if (ImGui::Button(text("Revert###RevertPost", "変更を戻す###RevertPost")))
+            {
+                post = editing.appSettings.postProcess;
+                editing.isVignetteEnabled = editing.appSettings.isVignetteEnabled;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!m_project || !editing.canSaveAppSettings || !can_open_project() || !isModified);
+            if (ImGui::Button(text("Save to project###SavePost", "プロジェクトに保存###SavePost")))
+            {
+                auto observed = observe_git_head();
+                auto settings = load_game_app_settings(*m_windows.file_system(), *m_project);
+                if (!observed.has_value() || editing.isGitReloadPending || !settings.has_value() ||
+                    *settings.try_value() != editing.appSettings)
+                {
+                    editing.canSaveAppSettings = false;
+                    editing.previewAppRendering = false;
+                    editing.error = text("App settings changed. Reopen the project before saving.",
+                                         "アプリ設定が変更されたか読めません。プロジェクトを開き直してください。");
+                }
+                else
+                {
+                    auto updated = settings.take_value();
+                    updated.postProcess = post;
+                    updated.isVignetteEnabled = editing.isVignetteEnabled;
+                    auto saved = save_game_app_settings(*m_windows.file_system(), *m_project, updated);
+                    if (!saved.has_value())
+                    {
+                        editing.error = saved.try_error()->operation;
+                    }
+                    else
+                    {
+                        editing.appSettings = std::move(updated);
+                        editing.error.clear();
+                        editing.notice = text("Post processing saved. Rebuild the App to apply.",
+                                              "画面効果を保存しました。次のアプリビルドで反映します。");
+                    }
+                }
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::PopItemWidth();
         ImGui::EndDisabled();
+    }
+    if (!ImGui::CollapsingHeader(text("Frame rate and presentation###FrameSettings",
+                                      "フレームレートと画面表示###FrameSettings")))
+    {
+        return Result<void>::success();
     }
     auto &settings = *m_settingsDraft;
     auto &frame = settings.frame;

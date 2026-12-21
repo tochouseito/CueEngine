@@ -16,6 +16,12 @@ namespace cue::dx12
 {
 class DX12PlacedResourceAllocator;
 
+/// @brief 型付き Format を生成時と View、PSO、Graph の照合で共有する
+[[nodiscard]] DXGI_FORMAT native_texture_format(GpuTextureFormat a_format) noexcept;
+
+/// @brief Depth の SRV と DSV を共用するときだけ型を遅延決定する
+[[nodiscard]] DXGI_FORMAT native_resource_format(const GpuTexture2DDesc &a_desc) noexcept;
+
 /// @brief Committed または Placed の Buffer／Texture を一意所有する
 ///
 /// Native Pointer は本体の生存中だけ借用できる。生成、CPU アクセス、破棄は呼出側で同期する
@@ -35,6 +41,18 @@ public:
     /// byteSize が 0 または用途が不正なら InvalidArgument を返し、部分生成物は公開しない
     [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_buffer(
         ID3D12Device& a_device, GpuBufferDesc a_desc, std::wstring_view a_name = {});
+
+    /// @brief 生成から破棄まで DXR 専用 State を保持する Default Buffer を所有する
+    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_acceleration_structure(
+        ID3D12Device &a_device, std::uint64_t a_bytes, std::wstring_view a_name);
+
+    /// @brief Default Heap に一次元 Texture またはその配列を COMMON で生成する
+    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_texture1d(
+        ID3D12Device &a_device, GpuTexture1DDesc a_desc, std::wstring_view a_name = {});
+
+    /// @brief Default Heap に三次元 Texture を COMMON で生成する
+    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_texture3d(
+        ID3D12Device &a_device, GpuTexture3DDesc a_desc, std::wstring_view a_name = {});
 
     /// @brief Default Heap に二次元 Texture を生成する
     ///
@@ -82,11 +100,19 @@ public:
 private:
     friend class DX12PlacedResourceAllocator;
 
+    /// @brief 通常 Buffer と DXR 専用 Buffer の所有・命名・失敗処理を共用する
+    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_committed_buffer(
+        ID3D12Device &a_device, GpuBufferDesc a_desc, std::wstring_view a_name, bool a_forRayTracing);
+
     /// @brief Buffer の Native 定義を検証して構築する
     [[nodiscard]] static Result<D3D12_RESOURCE_DESC> buffer_desc(GpuBufferDesc a_desc);
 
     /// @brief Texture の Native 定義を検証して構築する
     [[nodiscard]] static Result<D3D12_RESOURCE_DESC> texture2d_desc(GpuTexture2DDesc a_desc);
+
+    /// @brief 次元ごとの寸法検証後に共通の Texture 生成を行う
+    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_texture(
+        ID3D12Device &a_device, GpuResourceKind a_kind, const GpuTexture2DDesc &a_desc, std::wstring_view a_name);
 
     // ComPtr より後に破棄し、Native Resource 解放後に Heap 領域を返す
     std::shared_ptr<void> m_placementLifetime;

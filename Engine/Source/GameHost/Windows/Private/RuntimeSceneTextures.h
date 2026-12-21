@@ -13,6 +13,7 @@
 namespace cue
 {
 class ResourceManager;
+class GameSession;
 
 /// @brief Object の Texture 上書きを、Copy 完了済みの Material ID として採用する
 /// Product の Owner Thread で利用し、Renderer と起動時 Material は呼出中だけ借用する
@@ -47,7 +48,8 @@ class RuntimeSceneTextures final
     /// 完了前の Object は元の Material を使用し、既に提出した Frame は旧世代を保持する
     [[nodiscard]] Result<bool> prepare_frame(ISceneRenderer &a_renderer, std::span<const SceneMaterialDesc> a_base,
                                              SceneRenderSnapshot &a_snapshot, JobSystem *a_jobs,
-                                             ResourceManager *a_resources = nullptr);
+                                             ResourceManager *a_resources = nullptr,
+                                             const GameSession *a_session = nullptr);
     /// @brief Scene の登録と、状態が変化した Texture 上書きで発生した予算超過回数を返す
     [[nodiscard]] std::uint64_t budget_rejections() const noexcept { return m_budgetRejections; }
 

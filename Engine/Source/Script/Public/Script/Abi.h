@@ -10,7 +10,10 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 18u
+#define CUE_SCRIPT_ABI_VERSION 21u
+#define CUE_SCRIPT_ABI_VERSION_20 20u
+#define CUE_SCRIPT_ABI_VERSION_19 19u
+#define CUE_SCRIPT_ABI_VERSION_18 18u
 #define CUE_SCRIPT_ABI_VERSION_17 17u
 #define CUE_SCRIPT_ABI_VERSION_16 16u
 #define CUE_SCRIPT_ABI_VERSION_15 15u
@@ -106,6 +109,22 @@ extern "C"
         float normal[3];
         float distance;
     } CueScriptRayHit;
+
+    // Cast の種類は Ray=0、Sphere=1、Y 軸 Capsule=2
+    typedef struct CueScriptPhysicsCast
+    {
+        float origin[3];
+        float direction[3];
+        float distance;
+        float radius;
+        float halfHeight;
+        uint32_t kind;
+        uint32_t includesTriggers;
+        uint32_t layers;
+    } CueScriptPhysicsCast;
+
+    // Entity 配列は Callback 中だけ借用する。コピー失敗では 0 を返す
+    typedef uint32_t(CUE_SCRIPT_CALL *CueScriptOverlapCallback)(void *, const CueScriptEntity *, uint32_t);
 
     typedef struct CueScriptSceneInstance
     {
@@ -301,6 +320,19 @@ extern "C"
 
     typedef uint64_t CueScriptInstance;
 
+    // ABI 20 では列挙型と真偽値も固定幅で渡す
+    typedef struct CueScriptDisplaySettings
+    {
+        uint32_t width, height, maxFps, mode, monitor, refreshHz;
+        uint32_t aspectWidth, aspectHeight, vsync, tearing;
+    } CueScriptDisplaySettings;
+
+    // ABI 21 は機能ごとの状態だけを値で返し、機器の Handle や Host 実装には依存しない
+    typedef struct CueScriptHardwareStatus
+    {
+        uint32_t isSupported, isAvailable, isRequested, isEnabled, reason;
+    } CueScriptHardwareStatus;
+
     // World や Component の Pointer は公開せず、世代付き Handle と所有値で操作する
     typedef struct CueScriptEngineApi
     {
@@ -375,6 +407,14 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *set_animation_playing)(void *, CueScriptEntity, uint32_t);
         CueScriptStatus(CUE_SCRIPT_CALL *seek_animation)(void *, CueScriptEntity, float);
         CueScriptStatus(CUE_SCRIPT_CALL *read_gamepads)(void *, CueScriptGamepadInput *, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_animation_speed)(void *, CueScriptEntity, float);
+        CueScriptStatus(CUE_SCRIPT_CALL *physics_cast)(void *, CueScriptEntity, const CueScriptPhysicsCast *,
+                                                       CueScriptRayHit *);
+        CueScriptStatus(CUE_SCRIPT_CALL *overlap_box)(void *, CueScriptEntity, const float *, const float *,
+                                                      uint32_t, uint32_t, void *, CueScriptOverlapCallback);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_display_settings)(void *, CueScriptDisplaySettings *);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_display_settings)(void *, const CueScriptDisplaySettings *);
+        CueScriptStatus(CUE_SCRIPT_CALL *get_hardware_status)(void *, uint32_t, CueScriptHardwareStatus *);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる

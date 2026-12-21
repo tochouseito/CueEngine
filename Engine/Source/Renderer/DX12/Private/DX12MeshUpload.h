@@ -34,7 +34,7 @@ struct DX12PreparedMeshUpload final
 /// LOD を含む場合は先頭の LOD0 の Index 数を指定し、作業中の MeshData の容量も転送予算に含める
 /// 元の頂点列を共有する LOD は、LOD0 の MeshData と追加 Index を渡す
 [[nodiscard]] Result<DX12PreparedMeshUpload> prepare_mesh_upload(
-    ID3D12Device &a_device, const MeshData &a_mesh, std::stop_token a_stop = {},
+    ID3D12Device &a_device, const MeshUploadView &a_mesh, std::stop_token a_stop = {},
     const std::shared_ptr<SceneUploadBudget> &a_budget = {}, std::uint32_t a_baseIndexCount = 0,
     std::span<const std::uint32_t> a_lodIndices = {});
 } // namespace cue::dx12

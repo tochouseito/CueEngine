@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include <Foundation/DisplaySettings.h>
 #include <FrameGraph/FrameGraph.h>
 
 namespace cue
@@ -13,7 +14,7 @@ class PresentToSwapChainPass final : public FrameGraphPass
 {
 public:
     /// @brief 表示元と BackBuffer は setup で名前から取得する
-    PresentToSwapChainPass() noexcept = default;
+    explicit PresentToSwapChainPass(DisplayRect a_viewport = {}) noexcept : m_viewport(a_viewport) {}
 
     /// @brief 診断用の名前を返す
     [[nodiscard]] const char* name() const noexcept override
@@ -43,6 +44,11 @@ public:
         if (!targetDesc.has_value())
         {
             return Result<void>::failure(*targetDesc.try_error());
+        }
+        if (m_viewport.width)
+        {
+            m_hasBars = m_viewport.width != targetDesc.try_value()->width ||
+                        m_viewport.height != targetDesc.try_value()->height;
         }
         // FinalColor 用 SRV と固定 Sampler を持つ Root Signature を要求する
         RootSignatureDesc rootDesc;
@@ -114,8 +120,18 @@ public:
         {
             return binding;
         }
-        // 描画範囲を Back Buffer の全寸法へ揃える
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        if (m_hasBars)
+        {
+            auto cleared = a_context.clear_render_target(m_backBuffer, {0, 0, 0, 1});
+            if (!cleared.has_value())
+            {
+                return cleared;
+            }
+        }
+        auto viewport = m_hasBars || (m_viewport.width && (m_viewport.width != a_context.width() ||
+                                                           m_viewport.height != a_context.height()))
+            ? a_context.set_output_viewport(m_backBuffer, m_viewport.x, m_viewport.y, m_viewport.width, m_viewport.height)
+            : a_context.set_viewport_scissor(a_context.width(), a_context.height());
         if (!viewport.has_value())
         {
             return viewport;
@@ -125,6 +141,8 @@ public:
     }
 
 private:
+  DisplayRect m_viewport{};
+  bool m_hasBars = false;
   PipelineStateHandle m_pipeline;
   FrameGraphResourceHandle m_finalColor;
   FrameGraphResourceHandle m_backBuffer;

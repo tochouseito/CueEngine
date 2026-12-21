@@ -21,7 +21,8 @@ std::atomic<std::uint64_t> g_nextPlanId = 1;
 /// @brief Texture の形状と列挙値を物理生成前に検証する
 bool is_valid_texture(GpuTexture2DDesc a_desc) noexcept
 {
-    if (a_desc.width == 0 || a_desc.height == 0 || a_desc.mipLevels == 0)
+    if (a_desc.width == 0 || a_desc.height == 0 || a_desc.mipLevels == 0 || a_desc.arraySize != 1 ||
+        a_desc.isUnorderedAccess || (a_desc.isRenderTarget && is_sample_only_format(a_desc.format)))
     {
         return false;
     }
@@ -29,18 +30,10 @@ bool is_valid_texture(GpuTexture2DDesc a_desc) noexcept
         (a_desc.isDepthStencil &&
          (a_desc.isRenderTarget || a_desc.mipLevels != 1 ||
           !std::isfinite(a_desc.clearDepth) || a_desc.clearDepth < 0 || a_desc.clearDepth > 1)))
-        return false;
-    switch (a_desc.format)
     {
-    case GpuTextureFormat::Rgba8Unorm:
-    case GpuTextureFormat::Bgra8Unorm:
-    case GpuTextureFormat::Rgba16Float:
-    case GpuTextureFormat::R32Float:
-    case GpuTextureFormat::D32Float:
-    case GpuTextureFormat::Rg32Uint:
-        return true;
+        return false;
     }
-    return false;
+    return is_valid_texture_format(a_desc.format);
 }
 
 /// @brief Resource 種類と Heap 用途に対して宣言可能な境界 State か判定する
@@ -137,6 +130,100 @@ bool can_parallel_read(QueueType a_left, QueueType a_right, FrameGraphResourceSt
                                  a_right != QueueType::Copy && supports_queue_state(a_left, a_state) &&
                                  supports_queue_state(a_right, a_state));
 }
+
+/// @brief 実行順を逆にたどり、後続が使う値の最終生成者と明示依存だけを残す
+Result<void> resolve_outputs(std::vector<FrameGraphPassPlan> &a_ordered,
+                             const std::vector<FrameGraphResourcePlan> &a_resources,
+                             const std::vector<std::pair<std::uint32_t, std::uint32_t>> &a_dependencies)
+{
+    std::vector<bool> required(a_ordered.size());
+    std::vector<bool> needsContents(a_resources.size());
+    for (const auto &resource : a_resources)
+    {
+        // 外部出力と FinalColor の最終内容は Graph 外からも観測される
+        needsContents[resource.handle.index] = resource.isImported || resource.restoreFinalState;
+    }
+    for (auto iterator = a_ordered.rbegin(); iterator != a_ordered.rend(); ++iterator)
+    {
+        auto &pass = *iterator;
+        const auto index = pass.handle.index;
+        const bool producesOutput = std::any_of(pass.uses.begin(), pass.uses.end(),
+            [&needsContents](const FrameGraphUse &a_use)
+            {
+                return a_use.access == FrameGraphAccess::Write && needsContents[a_use.resource.index];
+            });
+        if (pass.allowsCulling && !required[index] && !producesOutput)
+        {
+            continue;
+        }
+        required[index] = true;
+        for (const auto &[before, after] : a_dependencies)
+        {
+            if (after == index)
+            {
+                required[before] = true;
+            }
+        }
+        for (auto &use : pass.uses)
+        {
+            const auto resource = use.resource.index;
+            if (!use.attachment)
+            {
+                // 既存の Write は部分更新や Blend も含むため、直前の内容を保守的に保持する
+                needsContents[resource] = true;
+                continue;
+            }
+            auto &attachment = *use.attachment;
+            if (attachment.store == FrameGraphStore::Auto)
+            {
+                attachment.store = needsContents[resource] ? FrameGraphStore::Preserve : FrameGraphStore::Discard;
+            }
+            if (needsContents[resource] && attachment.store == FrameGraphStore::Discard)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphBuilder.build.discarded_read"});
+            }
+            // 全面初期化する際は、先行する同じ描画先への書き込みを残す必要がない
+            needsContents[resource] = attachment.load == FrameGraphLoad::Preserve;
+        }
+    }
+    std::erase_if(a_ordered, [&required](const FrameGraphPassPlan &a_pass)
+                  { return !required[a_pass.handle.index]; });
+    for (auto &pass : a_ordered)
+    {
+        std::erase_if(pass.dependencies, [&required](FrameGraphPassHandle a_before)
+                      { return !required[a_before.index]; });
+    }
+    return Result<void>::success();
+}
+
+/// @brief 他 Queue の完了を待つ直前で分け、独立する先行処理に待機を課さない
+void schedule_submissions(std::vector<FrameGraphPassPlan> &a_passes, std::size_t a_passCount)
+{
+    std::vector<std::size_t> orderByHandle(a_passCount);
+    for (std::size_t order = 0; order < a_passes.size(); ++order)
+    {
+        orderByHandle[a_passes[order].handle.index] = order;
+    }
+    // 同じ Producer を複数の Consumer が参照しても提出は増やさない
+    std::vector<bool> waited(a_passCount);
+    for (std::size_t order = 0; order < a_passes.size(); ++order)
+    {
+        auto &pass = a_passes[order];
+        if (order == 0 || pass.queue != a_passes[order - 1].queue)
+        {
+            std::fill(waited.begin(), waited.end(), false);
+            pass.startsSubmission = true;
+        }
+        for (const auto before : pass.dependencies)
+        {
+            if (a_passes[orderByHandle[before.index]].queue != pass.queue && !waited[before.index])
+            {
+                pass.startsSubmission = true;
+                waited[before.index] = true;
+            }
+        }
+    }
+}
 } // namespace
 
 /// @brief 検証済みの Pass と Resource の Snapshot を受け取る
@@ -144,8 +231,9 @@ FrameGraphPlan::FrameGraphPlan(std::vector<FrameGraphPassPlan> a_passes,
                                std::vector<FrameGraphResourcePlan> a_resources,
                                std::vector<FrameGraphAliasSlotPlan> a_aliasSlots,
                                std::vector<FrameGraphBarrierPlan> a_finalBarriers,
-                               std::vector<FrameGraphBarrierPlan> a_initialBarriers, std::uint64_t a_id) noexcept
-    : m_id(a_id), m_passes(std::move(a_passes)), m_resources(std::move(a_resources)),
+                               std::vector<FrameGraphBarrierPlan> a_initialBarriers, std::uint64_t a_id,
+                               std::size_t a_declaredPassCount) noexcept
+    : m_id(a_id), m_declaredPassCount(a_declaredPassCount), m_passes(std::move(a_passes)), m_resources(std::move(a_resources)),
       m_aliasSlots(std::move(a_aliasSlots)), m_finalBarriers(std::move(a_finalBarriers)),
       m_initialBarriers(std::move(a_initialBarriers))
 {
@@ -155,6 +243,12 @@ FrameGraphPlan::FrameGraphPlan(std::vector<FrameGraphPassPlan> a_passes,
 std::uint64_t FrameGraphPlan::id() const noexcept
 {
     return m_id;
+}
+
+/// @brief 元の Handle に対応する配列サイズを返す
+std::size_t FrameGraphPlan::declared_pass_count() const noexcept
+{
+    return m_declaredPassCount;
 }
 
 /// @brief 物理実行へ渡す Pass の順序を返す
@@ -444,7 +538,7 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_buffer(std:
 
 /// @brief 専用 Buffer の用途と Frame ごとの可変容量を論理 Resource に記録する
 Result<FrameGraphResourceHandle> FrameGraphBuilder::create_growing_buffer(
-    std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize)
+    std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize, bool a_allowsRecycling)
 {
     if (!a_frameBufferSize)
     {
@@ -455,6 +549,7 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_growing_buffer(
     if (resource.has_value())
     {
         m_resources[resource.try_value()->index].frameBufferSize = std::move(a_frameBufferSize);
+        m_resources[resource.try_value()->index].allowsRecycling = a_allowsRecycling;
     }
     return resource;
 }
@@ -479,6 +574,48 @@ Result<FrameGraphResourceHandle> FrameGraphBuilder::create_transient_texture2d(s
     resource.kind = GpuResourceKind::Texture2D;
     resource.textureDesc = a_desc;
     return add_resource(std::move(resource));
+}
+
+/// @brief 明示 Flag の検証を維持し、推論を選んだ Buffer だけを Build で拡張する
+Result<FrameGraphResourceHandle> FrameGraphBuilder::create_inferred_buffer(std::string a_name,
+                                                                         std::uint64_t a_byteSize)
+{
+    auto buffer = create_transient_buffer(std::move(a_name), {a_byteSize});
+    if (buffer.has_value())
+    {
+        m_resources[buffer.try_value()->index].infersUsage = true;
+    }
+    return buffer;
+}
+
+/// @brief 除外された Pass の要求で不要な View や Heap を作らないようにする
+Result<FrameGraphResourceHandle> FrameGraphBuilder::create_inferred_texture2d(std::string a_name,
+                                                                            GpuTexture2DDesc a_desc)
+{
+    a_desc.isDepthStencil = a_desc.format == GpuTextureFormat::D32Float;
+    a_desc.isRenderTarget = false;
+    a_desc.isShaderReadable = false;
+    auto texture = create_transient_texture2d(std::move(a_name), a_desc);
+    if (texture.has_value())
+    {
+        m_resources[texture.try_value()->index].infersUsage = true;
+    }
+    return texture;
+}
+
+/// @brief Heap ごとの生成 State に合わせ、次回使用時にも同じ境界で引き渡す
+Result<FrameGraphResourceHandle> FrameGraphBuilder::import_buffer(std::string a_name, GpuBufferDesc a_desc)
+{
+    auto state = FrameGraphResourceState::Common;
+    if (a_desc.memory == GpuMemoryUsage::Upload)
+    {
+        state = FrameGraphResourceState::GenericRead;
+    }
+    else if (a_desc.memory == GpuMemoryUsage::Readback)
+    {
+        state = FrameGraphResourceState::CopyDestination;
+    }
+    return import_buffer(std::move(a_name), a_desc, state, state);
 }
 
 /// @brief Pool 所有などの外部 Buffer の論理形状を登録する
@@ -667,11 +804,16 @@ Result<void> FrameGraphBuilder::use(FrameGraphPassHandle a_pass, FrameGraphResou
     }
     const auto &resource = m_resources[a_resource.index];
     if (a_state == FrameGraphResourceState::UnorderedAccess && !resource.isImported &&
-        (resource.kind != GpuResourceKind::Buffer || !resource.bufferDesc.isUnorderedAccess))
+        (resource.kind != GpuResourceKind::Buffer || (!resource.infersUsage && !resource.bufferDesc.isUnorderedAccess)))
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.use.unordered_access"});
     }
-    const bool samplesDepth = resource.textureDesc.isShaderReadable &&
+    if (resource.kind == GpuResourceKind::Texture2D && a_state == FrameGraphResourceState::RenderTarget &&
+        is_sample_only_format(resource.textureDesc.format))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.use.sample_only"});
+    }
+    const bool samplesDepth = (resource.infersUsage || resource.textureDesc.isShaderReadable) &&
                               (a_state == FrameGraphResourceState::ShaderRead ||
                                a_state == FrameGraphResourceState::PixelShaderRead ||
                                a_state == FrameGraphResourceState::NonPixelShaderRead);
@@ -693,7 +835,7 @@ Result<void> FrameGraphBuilder::use(FrameGraphPassHandle a_pass, FrameGraphResou
     }
     try
     {
-        uses.push_back({a_resource, a_access, a_state});
+        uses.push_back({a_resource, a_access, a_state, std::nullopt});
         return Result<void>::success();
     }
     catch (const std::bad_alloc &)
@@ -711,6 +853,86 @@ Result<void> FrameGraphBuilder::use(FrameGraphResourceHandle a_resource, FrameGr
         return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphBuilder.use.no_pass"});
     }
     return use(*m_currentPass, a_resource, a_access, a_state);
+}
+
+/// @brief RTV / DSV は一面・一段の Texture に限定して全体の初期化を保証する
+Result<void> FrameGraphBuilder::write_attachment(FrameGraphPassHandle a_pass, FrameGraphResourceHandle a_resource,
+                                                 FrameGraphAttachment a_attachment)
+{
+    if (!owns(a_resource) || m_resources[a_resource.index].kind != GpuResourceKind::Texture2D ||
+        (a_attachment.load != FrameGraphLoad::Preserve && a_attachment.load != FrameGraphLoad::Clear &&
+         a_attachment.load != FrameGraphLoad::Discard) ||
+        (a_attachment.store != FrameGraphStore::Preserve && a_attachment.store != FrameGraphStore::Discard &&
+         a_attachment.store != FrameGraphStore::Auto))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.attachment"});
+    }
+    const auto &resource = m_resources[a_resource.index];
+    const auto &desc = resource.textureDesc;
+    if (desc.mipLevels != 1 || (!resource.infersUsage && !desc.isRenderTarget && !desc.isDepthStencil))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.attachment.desc"});
+    }
+    const auto state = desc.isDepthStencil ? FrameGraphResourceState::DepthWrite : FrameGraphResourceState::RenderTarget;
+    auto result = use(a_pass, a_resource, FrameGraphAccess::Write, state);
+    if (result.has_value())
+    {
+        m_passes[a_pass.index].uses.back().attachment = a_attachment;
+    }
+    return result;
+}
+
+/// @brief 現在の Pass に描画先を登録する
+Result<void> FrameGraphBuilder::write_attachment(FrameGraphResourceHandle a_resource, FrameGraphAttachment a_attachment)
+{
+    if (!m_currentPass)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphBuilder.attachment.no_pass"});
+    }
+    return write_attachment(*m_currentPass, a_resource, a_attachment);
+}
+
+/// @brief 既存の副作用を誤って落とさないよう明示した Pass のみ除外候補にする
+Result<void> FrameGraphBuilder::allow_pass_culling(FrameGraphPassHandle a_pass)
+{
+    if (!owns(a_pass))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraphBuilder.culling.handle"});
+    }
+    m_passes[a_pass.index].allowsCulling = true;
+    return Result<void>::success();
+}
+
+/// @brief 宣言中の Pass に対して除外を許可する
+Result<void> FrameGraphBuilder::allow_pass_culling()
+{
+    if (!m_currentPass)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphBuilder.culling.no_pass"});
+    }
+    return allow_pass_culling(*m_currentPass);
+}
+
+/// @brief Queue 並行実行を優先する提出計画を選ぶ
+void FrameGraphBuilder::set_async_compute_enabled(bool a_isEnabled) noexcept
+{
+    m_isAsyncComputeEnabled = a_isEnabled;
+}
+
+/// @brief Graph が出力として保持する Texture に限定する
+Result<FrameGraphResourceHandle> FrameGraphBuilder::get_export_target(std::string_view a_name) const
+{
+    auto texture = get_texture(a_name);
+    if (texture.has_value())
+    {
+        const auto &resource = m_resources[texture.try_value()->index];
+        if (!resource.isImported && !resource.restoreFinalState)
+        {
+            return Result<FrameGraphResourceHandle>::failure(
+                {ErrorCategory::InvalidArgument, "FrameGraphBuilder.export.transient"});
+        }
+    }
+    return texture;
 }
 
 /// @brief describe_resources の期間だけ現在の Pass を設定する
@@ -844,6 +1066,13 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
             ordered.push_back(std::move(pass));
         }
 
+        // 循環を検証してから不要な Pass を取り除き、除外済みの使用が寿命を延ばさないようにする
+        auto resolved = resolve_outputs(ordered, m_resources, m_dependencies);
+        if (!resolved.has_value())
+        {
+            return PlanResult::failure(*resolved.try_error());
+        }
+
         // 実行順を基準に Resource の初回使用と最終使用を計算する
         auto resources = m_resources;
         for (std::size_t order = 0; order < ordered.size(); ++order)
@@ -859,14 +1088,30 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                                              use.state == FrameGraphResourceState::DepthWrite;
                 resource.needsUnorderedAccess =
                     resource.needsUnorderedAccess || use.state == FrameGraphResourceState::UnorderedAccess;
+                if (resource.infersUsage)
+                {
+                    if (resource.kind == GpuResourceKind::Buffer)
+                    {
+                        resource.bufferDesc.isUnorderedAccess = resource.needsUnorderedAccess;
+                    }
+                    else
+                    {
+                        resource.textureDesc.isRenderTarget = resource.needsRenderTarget;
+                        resource.textureDesc.isShaderReadable |= use.state == FrameGraphResourceState::ShaderRead ||
+                                                                 use.state == FrameGraphResourceState::PixelShaderRead ||
+                                                                 use.state == FrameGraphResourceState::NonPixelShaderRead;
+                    }
+                }
                 if (!resource.firstUse)
                 {
-                    if (!resource.isImported && use.access != FrameGraphAccess::Write)
+                    if (!resource.isImported && (use.access != FrameGraphAccess::Write ||
+                                                  (use.attachment && use.attachment->load == FrameGraphLoad::Preserve)))
                     {
                         return PlanResult::failure(
                             {ErrorCategory::InvalidState, "FrameGraphBuilder.build.uninitialized_read"});
                     }
                     resource.firstUse = order;
+                    resource.firstUseState = use.state;
                 }
                 resource.lastUse = order;
             }
@@ -1109,7 +1354,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
             // 同じ Heap 種類で使用期間の重ならない Slot を探す
             auto available =
                 std::find_if(slots.begin(), slots.end(),
-                             [&resources, &resource, &usesMultipleQueues](const auto &a_slot)
+                             [this, &resources, &ordered, &resource, &usesMultipleQueues](const auto &a_slot)
                              {
                                  const auto &last = resources[a_slot.resources.back().index];
                                  const bool isSameTextureHeap =
@@ -1118,6 +1363,8 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                                          last.textureDesc.isDepthStencil == resource.textureDesc.isDepthStencil;
                                  // Queue を跨ぐ Resource の終了遷移は最終合流に置くため、途中 Alias 再利用を行わない
                                  return resource.allowsAliasing && last.allowsAliasing &&
+                                        (!m_isAsyncComputeEnabled ||
+                                         ordered[*last.lastUse].queue == ordered[*resource.firstUse].queue) &&
                                         !usesMultipleQueues(resource) && !usesMultipleQueues(last) &&
                                         a_slot.kind == resource.kind && isSameTextureHeap &&
                                         *last.lastUse < *resource.firstUse;
@@ -1160,6 +1407,10 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                 }
             }
         }
+        if (m_isAsyncComputeEnabled)
+        {
+            schedule_submissions(ordered, passCount);
+        }
         std::uint64_t planId = g_nextPlanId.load(std::memory_order_relaxed);
         while (planId != (std::numeric_limits<std::uint64_t>::max)() &&
                !g_nextPlanId.compare_exchange_weak(planId, planId + 1, std::memory_order_relaxed))
@@ -1171,7 +1422,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
         }
         // 実行順・Resource 寿命・配置共有・遷移を一つの不変 Plan として返す
         return PlanResult::success(FrameGraphPlan(std::move(ordered), std::move(resources), std::move(slots),
-                                                  std::move(finalBarriers), std::move(initialBarriers), planId));
+                                                  std::move(finalBarriers), std::move(initialBarriers), planId, passCount));
     }
     catch (const std::bad_alloc &)
     {

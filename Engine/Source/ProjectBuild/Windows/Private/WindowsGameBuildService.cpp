@@ -547,6 +547,7 @@ Result<void> WindowsGameBuildService::validate_app()
         value.applicationName != project.applicationName || value.platform != m_status.target.platform ||
         value.architecture != m_status.target.architecture ||
         value.windowTitle != expectedTitle || value.streamingGpuTextureBytes != expectedTextureBudget ||
+        value.display != m_status.appSettings.display ||
         value.lightingMode != m_status.appSettings.lightingMode ||
         value.useScreenEdgeLod != m_status.appSettings.useScreenEdgeLod ||
         value.useBillboardLod != m_status.appSettings.useBillboardLod ||

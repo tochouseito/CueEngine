@@ -8,13 +8,17 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <DX12/DX12CommandPool.h>
+#include <DX12/DX12GpuResource.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Foundation/Windows/UtfConversion.h>
 
@@ -62,6 +66,23 @@ struct PipelineRecord final
     PrimitiveTopology topology = PrimitiveTopology::Triangle;
     std::shared_ptr<RootRecord> root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> native;
+};
+
+/// @brief バイト列が同一でも異なる File / Define から生成する場合があるため、Cache ではなく Handle に紐付ける
+struct PipelineSource final
+{
+    std::variant<GraphicsPipelineStateDesc, ComputePipelineStateDesc> pipeline;
+    ShaderCompileDesc primary;
+    std::optional<ShaderCompileDesc> pixel;
+    std::optional<ShaderCompileDesc> amplification;
+};
+
+/// @brief 開発用の生成条件だけを追加し、Cook 済みの実行では再コンパイル情報を確保しない
+template <> struct Slot<PipelineRecord> final
+{
+    std::uint64_t generation = 1;
+    std::shared_ptr<PipelineRecord> value;
+    std::unique_ptr<PipelineSource> source{};
 };
 
 /// @brief Native Stream の型と値を D3D12 が要求する Pointer 境界で並べる
@@ -203,6 +224,7 @@ std::string root_key(const RootSignatureDesc &a_desc)
         key.append(static_cast<std::uint32_t>(sampler.visibility));
         key.append(static_cast<std::uint32_t>(sampler.filter));
         key.append(static_cast<std::uint32_t>(sampler.address));
+        key.append(sampler.maxAnisotropy);
     }
     if (a_desc.isDirectResourceHeapIndexingEnabled)
     {
@@ -401,6 +423,10 @@ Result<void> retire_record(std::vector<Slot<T>> &a_slots, H a_handle, std::uint6
     }
     auto &slot = a_slots[a_handle.index];
     slot.value.reset();
+    if constexpr (std::is_same_v<T, PipelineRecord>)
+    {
+        slot.source.reset();
+    }
     ++slot.generation;
     return Result<void>::success();
 }
@@ -430,20 +456,9 @@ bool visibility(ShaderVisibility a_visibility, D3D12_SHADER_VISIBILITY &a_native
 /// @brief 現行 Color Format を Native PSO Format に対応させる
 DXGI_FORMAT texture_format(GpuTextureFormat a_format)
 {
-    switch (a_format)
-    {
-    case GpuTextureFormat::Rgba8Unorm:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case GpuTextureFormat::Bgra8Unorm:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case GpuTextureFormat::Rgba16Float:
-        return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case GpuTextureFormat::R32Float:
-        return DXGI_FORMAT_R32_FLOAT;
-    case GpuTextureFormat::Rg32Uint:
-        return DXGI_FORMAT_R32G32_UINT;
-    }
-    return DXGI_FORMAT_UNKNOWN;
+    return a_format == GpuTextureFormat::D32Float || is_sample_only_format(a_format)
+               ? DXGI_FORMAT_UNKNOWN
+               : native_texture_format(a_format);
 }
 /// @brief Cache Hit でも診断名の形式を確認し、Native 用に変換する
 Result<std::wstring> object_name(const std::string &a_name)
@@ -533,7 +548,7 @@ Result<std::unique_ptr<DX12PipelineManager>> DX12PipelineManager::create(DX12Ren
         else
         {
             // Cook を指定した App が DXC DLL や開発機の HLSL へアクセスする経路を持たないようにする
-            auto compilerResult = DX12ShaderCompiler::create(a_files);
+            auto compilerResult = DX12ShaderCompiler::create(a_files, a_device.is_warp());
             if (!compilerResult.has_value())
             {
                 return managerResult::failure(*compilerResult.try_error());
@@ -587,11 +602,13 @@ Result<RootSignatureHandle> DX12PipelineManager::create_root_signature(RootSigna
             case RootParameterType::SrvTable:
             case RootParameterType::CbvTable:
             case RootParameterType::UavTable:
+            case RootParameterType::SamplerTable:
             {
                 auto &range = ranges[index];
-                range.RangeType = source.type == RootParameterType::SrvTable   ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                                  : source.type == RootParameterType::CbvTable ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV
-                                                                               : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                range.RangeType = source.type == RootParameterType::SrvTable       ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                                  : source.type == RootParameterType::SamplerTable ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
+                                  : source.type == RootParameterType::CbvTable     ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV
+                                                                                   : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 range.NumDescriptors = source.count;
                 range.BaseShaderRegister = source.shaderRegister;
                 range.RegisterSpace = source.registerSpace;
@@ -627,13 +644,16 @@ Result<RootSignatureHandle> DX12PipelineManager::create_root_signature(RootSigna
         {
             const auto &source = a_desc.samplers[index];
             auto &target = samplers[index];
+            const bool anisotropic = source.filter == SamplerFilter::Anisotropic;
             if (!visibility(source.visibility, target.ShaderVisibility) ||
-                (source.filter != SamplerFilter::Point && source.filter != SamplerFilter::Linear) ||
+                (!anisotropic && source.filter != SamplerFilter::Point && source.filter != SamplerFilter::Linear) ||
+                source.maxAnisotropy < 1 || source.maxAnisotropy > (anisotropic ? 16u : 1u) ||
                 (source.address != SamplerAddressMode::Clamp && source.address != SamplerAddressMode::Wrap))
             {
                 return rootResult::failure({ErrorCategory::InvalidArgument, "DX12PipelineManager.root.sampler"});
             }
-            target.Filter = source.filter == SamplerFilter::Linear ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
+            target.Filter = anisotropic ? D3D12_FILTER_ANISOTROPIC
+                          : source.filter == SamplerFilter::Linear ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
                                                                    : D3D12_FILTER_MIN_MAG_MIP_POINT;
             target.AddressU = target.AddressV = target.AddressW = source.address == SamplerAddressMode::Clamp
                                                                       ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP
@@ -642,7 +662,7 @@ Result<RootSignatureHandle> DX12PipelineManager::create_root_signature(RootSigna
             target.RegisterSpace = source.registerSpace;
             target.MaxLOD = D3D12_FLOAT32_MAX;
             target.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-            target.MaxAnisotropy = 1;
+            target.MaxAnisotropy = source.maxAnisotropy;
         }
         D3D12_ROOT_SIGNATURE_DESC native{};
         native.NumParameters = static_cast<UINT>(parameters.size());
@@ -885,10 +905,33 @@ Result<PipelineStateHandle> DX12PipelineManager::create_graphics_pipeline(Graphi
             return pipelineResult::failure(*name.try_error());
         }
         auto key = graphics_key(native, *root, *geometry, ps.get(), amplification.get());
+        std::unique_ptr<PipelineSource> source;
+        if (m_state->compiler)
+        {
+            source = std::make_unique<PipelineSource>();
+            source->pipeline = a_desc;
+            source->primary = geometry->desc;
+            if (ps)
+            {
+                source->pixel = ps->desc;
+            }
+            if (amplification)
+            {
+                source->amplification = amplification->desc;
+            }
+        }
+        const auto attachSource = [&](pipelineResult a_result)
+        {
+            if (const auto *handle = a_result.try_value())
+            {
+                m_state->pipelines[handle->index].source = std::move(source);
+            }
+            return a_result;
+        };
         if (auto cached = find_cached(m_state->pipelineCache, key))
         {
             ++m_state->stats.pipelineHits;
-            return insert_record<PipelineStateHandle>(m_state->pipelines, std::move(cached), m_state->id);
+            return attachSource(insert_record<PipelineStateHandle>(m_state->pipelines, std::move(cached), m_state->id));
         }
         ++m_state->stats.pipelineMisses;
 
@@ -921,9 +964,8 @@ Result<PipelineStateHandle> DX12PipelineManager::create_graphics_pipeline(Graphi
         {
             return pipelineResult::failure(*nameResult.try_error());
         }
-        return publish_record<PipelineStateHandle>(m_state->pipelines, m_state->pipelineCache,
-                                                    k_pipelineCacheCapacity, std::move(key), std::move(record),
-                                                    m_state->id);
+        return attachSource(publish_record<PipelineStateHandle>(m_state->pipelines, m_state->pipelineCache,
+                    k_pipelineCacheCapacity, std::move(key), std::move(record), m_state->id));
     }
     catch (const std::bad_alloc &)
     {
@@ -1028,10 +1070,25 @@ Result<PipelineStateHandle> DX12PipelineManager::create_compute_pipeline(Compute
             return pipelineResult::failure(*name.try_error());
         }
         auto key = compute_key(*root, *shader);
+        std::unique_ptr<PipelineSource> source;
+        if (m_state->compiler)
+        {
+            source = std::make_unique<PipelineSource>();
+            source->pipeline = a_desc;
+            source->primary = shader->desc;
+        }
+        const auto attachSource = [&](pipelineResult a_result)
+        {
+            if (const auto *handle = a_result.try_value())
+            {
+                m_state->pipelines[handle->index].source = std::move(source);
+            }
+            return a_result;
+        };
         if (auto cached = find_cached(m_state->pipelineCache, key))
         {
             ++m_state->stats.pipelineHits;
-            return insert_record<PipelineStateHandle>(m_state->pipelines, std::move(cached), m_state->id);
+            return attachSource(insert_record<PipelineStateHandle>(m_state->pipelines, std::move(cached), m_state->id));
         }
         ++m_state->stats.pipelineMisses;
         auto record = std::make_shared<PipelineRecord>();
@@ -1051,13 +1108,144 @@ Result<PipelineStateHandle> DX12PipelineManager::create_compute_pipeline(Compute
         {
             return pipelineResult::failure(*nameResult.try_error());
         }
-        return publish_record<PipelineStateHandle>(m_state->pipelines, m_state->pipelineCache,
-                                                    k_pipelineCacheCapacity, std::move(key), std::move(record),
-                                                    m_state->id);
+        return attachSource(publish_record<PipelineStateHandle>(m_state->pipelines, m_state->pipelineCache,
+                    k_pipelineCacheCapacity, std::move(key), std::move(record), m_state->id));
     }
     catch (const std::bad_alloc &)
     {
         return pipelineResult::failure({ErrorCategory::PlatformFailure, "DX12PipelineManager.compute.allocation"});
+    }
+}
+
+/// @brief 別の Registry で Shader と PSO を検証し、描画中の世代へ途中結果を公開しない
+Result<std::size_t> DX12PipelineManager::reload_shaders(DX12RenderDevice &a_device, IFileSystem *a_files)
+{
+    using reloadResult = Result<std::size_t>;
+    std::lock_guard lock(m_state->mutex);
+    if (!m_state->compiler || a_device.device() != device())
+    {
+        return reloadResult::failure({ErrorCategory::InvalidState, "DX12PipelineManager.reload.source"});
+    }
+    try
+    {
+        auto staging = create(a_device, a_files);
+        if (!staging.has_value())
+        {
+            return reloadResult::failure(*staging.try_error());
+        }
+        auto candidate = staging.take_value();
+        auto &registry = *candidate->m_state;
+        registry.pipelineCache = m_state->pipelineCache;
+        // 同じ Shader を多数の Pass で参照しても、同一 Variant のコンパイルは一回で済ませる
+        std::unordered_map<std::string, ShaderBlobHandle> compiled;
+        const auto compile = [&](const ShaderCompileDesc &a_source) -> Result<ShaderBlobHandle>
+        {
+            auto key = cooked_shader_key(a_source);
+            if (!key.has_value())
+            {
+                return Result<ShaderBlobHandle>::failure(*key.try_error());
+            }
+            const auto found = compiled.find(*key.try_value());
+            if (found != compiled.end())
+            {
+                return Result<ShaderBlobHandle>::success(found->second);
+            }
+            auto shader = candidate->create_shader_blob(a_source);
+            if (const auto *handle = shader.try_value())
+            {
+                compiled.emplace(key.take_value(), *handle);
+            }
+            return shader;
+        };
+
+        auto shaders = m_state->shaders;
+        for (auto &slot : shaders)
+        {
+            if (!slot.value)
+            {
+                continue;
+            }
+            auto shader = compile(slot.value->desc);
+            if (!shader.has_value())
+            {
+                return reloadResult::failure(*shader.try_error());
+            }
+            slot.value = registry.shaders[shader.try_value()->index].value;
+        }
+
+        // Root や Blob の Handle は生成後に解放される場合があるので、PSO が所有する Root と生成条件を使う
+        std::vector<std::shared_ptr<PipelineRecord>> replacements(m_state->pipelines.size());
+        std::size_t count = 0;
+        for (std::size_t index = 0; index < m_state->pipelines.size(); ++index)
+        {
+            const auto &slot = m_state->pipelines[index];
+            if (!slot.value)
+            {
+                continue;
+            }
+            const auto &source = *slot.source;
+            auto root = insert_record<RootSignatureHandle>(registry.roots, slot.value->root, registry.id);
+            if (!root.has_value())
+            {
+                return reloadResult::failure(*root.try_error());
+            }
+            auto primary = compile(source.primary);
+            if (!primary.has_value())
+            {
+                return reloadResult::failure(*primary.try_error());
+            }
+            const auto build = [&]() -> Result<PipelineStateHandle>
+            {
+                if (slot.value->isCompute)
+                {
+                    auto desc = std::get<ComputePipelineStateDesc>(source.pipeline);
+                    desc.rootSignature = *root.try_value();
+                    desc.computeShader = *primary.try_value();
+                    return candidate->create_compute_pipeline(std::move(desc));
+                }
+                auto desc = std::get<GraphicsPipelineStateDesc>(source.pipeline);
+                desc.rootSignature = *root.try_value();
+                (slot.value->usesMeshShader ? desc.meshShader : desc.vertexShader) = *primary.try_value();
+                if (source.pixel)
+                {
+                    auto pixel = compile(*source.pixel);
+                    if (!pixel.has_value())
+                    {
+                        return Result<PipelineStateHandle>::failure(*pixel.try_error());
+                    }
+                    desc.pixelShader = *pixel.try_value();
+                }
+                if (source.amplification)
+                {
+                    auto amplification = compile(*source.amplification);
+                    if (!amplification.has_value())
+                    {
+                        return Result<PipelineStateHandle>::failure(*amplification.try_error());
+                    }
+                    desc.amplificationShader = *amplification.try_value();
+                }
+                return candidate->create_graphics_pipeline(std::move(desc));
+            };
+            auto pipeline = build();
+            if (!pipeline.has_value())
+            {
+                return reloadResult::failure(*pipeline.try_error());
+            }
+            replacements[index] = registry.pipelines[pipeline.try_value()->index].value;
+            ++count;
+        }
+        // 記録済み Command が保持する旧 Record はそのまま残し、公開済み Slot の世代番号は維持する
+        m_state->shaders.swap(shaders);
+        m_state->pipelineCache.swap(registry.pipelineCache);
+        for (std::size_t index = 0; index < replacements.size(); ++index)
+        {
+            m_state->pipelines[index].value.swap(replacements[index]);
+        }
+        return reloadResult::success(count);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return reloadResult::failure({ErrorCategory::PlatformFailure, "DX12PipelineManager.reload.allocation"});
     }
 }
 
@@ -1083,7 +1271,8 @@ Result<void> DX12PipelineManager::retire(PipelineStateHandle a_handle)
 /// @brief PSO と Root の実体を Command の保持領域へ移してから Native Binding を記録する
 Result<std::span<const GpuTextureFormat>> DX12PipelineManager::bind_graphics(DX12GpuCommandContext &a_command,
                                                                             PipelineStateHandle a_handle,
-                                                                            ID3D12DescriptorHeap *a_resourceHeap)
+                                                                            ID3D12DescriptorHeap *a_resourceHeap,
+                                                                            const DX12SamplerBinding *a_sampler)
 {
     using formatsResult = Result<std::span<const GpuTextureFormat>>;
     auto record = m_state->find_pipeline(a_handle);
@@ -1104,6 +1293,20 @@ Result<std::span<const GpuTextureFormat>> DX12PipelineManager::bind_graphics(DX1
             return formatsResult::failure({ErrorCategory::InvalidArgument, "DX12PipelineManager.bind_graphics.heap"});
         }
     }
+    // 直接 Indexing の Root 設定後に Heap を交換しないよう、両方を先に検証する
+    if (a_sampler)
+    {
+        const auto desc = a_sampler->heap.GetDesc();
+        Microsoft::WRL::ComPtr<ID3D12Device> owner;
+        if (!a_resourceHeap || desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
+            (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0 || a_sampler->index >= desc.NumDescriptors ||
+            FAILED(a_sampler->heap.GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device() ||
+            a_sampler->rootParameter >= 64 ||
+            !validate_root_parameter(a_handle, a_sampler->rootParameter, RootParameterType::SamplerTable).has_value())
+        {
+            return formatsResult::failure({ErrorCategory::InvalidArgument, "DX12PipelineManager.bind_graphics.sampler"});
+        }
+    }
     // Command の GPU 利用終了まで Pipeline Record を保持する
     auto retained = a_command.retain(record);
     if (!retained.has_value())
@@ -1115,9 +1318,17 @@ Result<std::span<const GpuTextureFormat>> DX12PipelineManager::bind_graphics(DX1
     if (a_resourceHeap)
     {
         // Root が ResourceDescriptorHeap を参照する場合は、Root より先に Heap を設定する
-        list->SetDescriptorHeaps(1, &a_resourceHeap);
+        ID3D12DescriptorHeap *heaps[] = {a_resourceHeap, a_sampler ? &a_sampler->heap : nullptr};
+        list->SetDescriptorHeaps(a_sampler ? 2 : 1, heaps);
     }
     list->SetGraphicsRootSignature(record->root->native.Get());
+    if (a_sampler)
+    {
+        auto handle = a_sampler->heap.GetGPUDescriptorHandleForHeapStart();
+        const auto stride = device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        handle.ptr += static_cast<UINT64>(a_sampler->index) * stride;
+        list->SetGraphicsRootDescriptorTable(a_sampler->rootParameter, handle);
+    }
     list->SetPipelineState(record->native.Get());
     if (!record->usesMeshShader)
     {

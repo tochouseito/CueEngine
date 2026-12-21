@@ -609,7 +609,10 @@ Result<std::span<const std::byte>> read_embedded_png(const aiScene &a_scene, con
         uvIndex != 0 || a_material.Get(AI_MATKEY_UVTRANSFORM(a_type, a_index), uvTransform) == AI_SUCCESS)
     {
         const char *operation = a_type == aiTextureType_BASE_COLOR ? "GlbSource.base_color_uv"
-                                                                   : "GlbSource.metallic_roughness_uv";
+            : a_type == aiTextureType_NORMALS ? "GlbSource.normal_uv"
+            : a_type == aiTextureType_EMISSIVE ? "GlbSource.emissive_uv"
+            : a_type == aiTextureType_LIGHTMAP || a_type == aiTextureType_AMBIENT_OCCLUSION ? "GlbSource.occlusion_uv"
+            : "GlbSource.metallic_roughness_uv";
         return PngResult::failure({ErrorCategory::InvalidArgument, operation});
     }
 
@@ -711,7 +714,37 @@ Result<GlbMaterial> read_glb_material(const aiScene &a_scene, unsigned int a_mat
     {
         return materialResult::failure(*map.try_error());
     }
+    // UV0 の画像をそのまま借用し、Linear と sRGB の分離は共通の Import 計画で行う
+    const auto aoType = material.GetTextureCount(aiTextureType_LIGHTMAP) ? aiTextureType_LIGHTMAP
+                                                                       : aiTextureType_AMBIENT_OCCLUSION;
+    const auto normal = read_embedded_png(a_scene, material, aiTextureType_NORMALS, 0);
+    const auto emissive = read_embedded_png(a_scene, material, aiTextureType_EMISSIVE, 0);
+    const auto occlusion = read_embedded_png(a_scene, material, aoType, 0);
+    if (!normal.has_value() || !emissive.has_value() || !occlusion.has_value())
+    {
+        return materialResult::failure(!normal.has_value() ? *normal.try_error()
+            : !emissive.has_value() ? *emissive.try_error() : *occlusion.try_error());
+    }
+    SurfaceLayers layers;
+    aiColor3D emission(0, 0, 0);
+    float intensity = 1.0f;
+    material.Get(AI_MATKEY_COLOR_EMISSIVE, emission);
+    material.Get(AI_MATKEY_EMISSIVE_INTENSITY, intensity);
+    layers.emissive = {emission.r * intensity, emission.g * intensity, emission.b * intensity};
+    material.Get(AI_MATKEY_GLTF_TEXTURE_SCALE(aiTextureType_NORMALS, 0), layers.normalScale);
+    if (material.Get(AI_MATKEY_GLTF_TEXTURE_STRENGTH(aoType, 0), layers.occlusionStrength) != AI_SUCCESS)
+    {
+        // 固定版 Assimp 6.0.4 の glTF 読込では公開マクロと異なるキーに AO 強度が格納される
+        material.Get("$tex.file.strength", aoType, 0, layers.occlusionStrength);
+    }
+    material.Get(AI_MATKEY_CLEARCOAT_FACTOR, layers.clearCoat);
+    material.Get(AI_MATKEY_CLEARCOAT_ROUGHNESS_FACTOR, layers.coatRoughness);
+    if (!is_valid_surface_layers(layers))
+    {
+        return materialResult::failure({ErrorCategory::InvalidArgument, "GlbSource.surface_layers"});
+    }
     return materialResult::success(
-        {std::move(key), std::move(displayName), color, *baseColor.try_value(), values, *map.try_value(), alpha});
+        {std::move(key), std::move(displayName), color, *baseColor.try_value(), values, *map.try_value(), alpha,
+         {layers, *normal.try_value(), *emissive.try_value(), *occlusion.try_value()}});
 }
 } // namespace cue::detail

@@ -458,5 +458,5 @@ float4 ps_particle_compose(float4 a_position : SV_Position) : SV_Target0
         float3(0.02, 0.03, 0.04) + preview_floor_grid(a_position.xy) :
         decode_particle_srgb(sceneBaseColor.Load(pixel).rgb);
     const float4 accumulation = particleAccumulation.Load(pixel);
-    return float4(encode_particle_srgb(saturate(base * (1.0 - saturate(accumulation.a)) + accumulation.rgb)), 1.0);
+    return float4(encode_particle_srgb(base * (1.0 - saturate(accumulation.a)) + accumulation.rgb), 1.0);
 }

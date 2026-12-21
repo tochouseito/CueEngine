@@ -112,6 +112,7 @@ struct EditorUiState
     MetallicRoughness materialMetallicRoughness;
     std::optional<std::string> metallicRoughnessTexture;
     std::optional<MaterialAlpha> materialAlphaOverride;
+    MaterialSurface materialSurface;
     bool isEditingPbrMaterial = false;
     Path editingAudioClip;
     std::uint64_t audioLoopStartFrame = 0;
@@ -120,6 +121,7 @@ struct EditorUiState
     struct EffectEditorInput final
     {
         std::string assetId;
+        Path source;
         EditorEffectPreview preview;
         std::vector<EffectEmitterDesc> savedEmitters;
         std::size_t selectedEmitter = 0;
@@ -148,8 +150,11 @@ struct EditorUiState
     bool isSceneWireframe = false;
     bool showSceneBones = false;
     bool showSceneShadowAtlas = false;
+    SceneDisplay sceneDisplay = SceneDisplay::Lit;
     bool isSceneGizmoLocal = false;
     SceneGizmoMode sceneGizmoMode = SceneGizmoMode::Translate;
+    bool snapGizmo = false;
+    std::array<float, 3> snapIncrements{0.25f, 15.0f, 0.1f};
     // ImGuizmo の Drag は Inspector の Scalar 入力と同じ Document Transaction を使う
     std::string gizmoObjectId;
     ImGuiID gizmoActiveId = 0;
@@ -162,12 +167,15 @@ struct EditorUiState
         ImGuiID activeId = 0;
         math::float2 ndc;
         std::string cameraObjectId;
+        EditorSelectionMode selectionMode = EditorSelectionMode::Replace;
     } scenePick;
     bool wasGameViewPlaying = false;
     std::optional<math::float2> gameViewPointer;
     std::optional<std::array<float, 4>> gameViewClientRect;
     bool shouldResetLayout = false;
     bool isLogVisible = true;
+    std::array<char, 128> consoleCommand{};
+    std::string consoleResponse;
     bool shouldFocusLog = false;
     bool isPreferencesVisible = false;
     bool shouldFocusPreferences = false;
@@ -183,6 +191,7 @@ struct EditorUiState
         bool shouldFocusName = false;
         bool isRenamedNodeOpen = false;
         std::string deleteId;
+        bool deleteSelection = false;
     } hierarchy;
     /// @brief Play 専用の入力 Buffer。Session / 選択の変更で破棄し、Document の編集 Transaction と共有しない
     struct PlayTransformInput
@@ -202,6 +211,8 @@ struct EditorUiState
     math::float3 rotationDegrees;
     int activeField = -1;
     ImGuiID activeInputId = 0;
+    ImGuiID animationInputId = 0;
+    float animationInputValue = 0.0f;
     bool hasEdit = false;
     bool needsSync = true;
     bool hasInvalidRotationInput = false;
@@ -212,11 +223,16 @@ struct EditorUiState
     {
         std::array<char, k_maxGameAppWindowTitleBytes + 1> windowTitle{};
         std::array<char, k_maxGameAppExecutableNameBytes + 1> executableName{};
+        DisplaySettings display;
+        SceneResourceSettings sceneResources;
+        int cpuCacheMiB = static_cast<int>(k_defaultGameAppCpuCacheMiB);
+        int streamingMaxQueued = static_cast<int>(k_defaultGameAppStreamingQueue);
         int gpuTextureBudgetMiB = static_cast<int>(k_defaultGameAppGpuTextureMiB);
         int lightingMode = static_cast<int>(SceneLightingMode::Forward);
         bool useScreenEdgeLod = false;
         bool useBillboardLod = false;
         bool isVignetteEnabled = false;
+        bool savedVignette = false;
         bool isInitialized = false;
     } appSettingsInput;
     bool wasPlaying = false;
@@ -290,7 +306,9 @@ class PanelScope final
             const auto size = ImGui::GetWindowSize();
             const float maximumHeight = (std::max)(bottom - position.y, minimumHeight);
             if (size.y > maximumHeight)
+            {
                 ImGui::SetWindowSize({size.x, maximumHeight});
+            }
         }
     }
     /// @brief Action の Allocation 失敗でも ImGui の Stack を残さない
@@ -361,7 +379,7 @@ void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_act
 /// @brief 保存状態と回復可能な操作エラーを表示する
 void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state);
 /// @brief Host から借用した通知・エラーを全文表示する
-void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state);
+void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 対応対象の選択と Build 結果を表示し、Host が実行する所有値の要求を返す
 void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 独立した Window で Folder とその直下の Asset を表示する

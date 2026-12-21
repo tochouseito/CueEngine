@@ -31,9 +31,9 @@ class DX12MeshPool final : public IMeshPool
     /// @brief 停止を試み、残る Lease に GPU 完了までの所有を引き継ぐ
     ~DX12MeshPool() override;
     /// @brief 不変 Geometry を転送し、完了確認前の Handle を返す
-    [[nodiscard]] Result<MeshHandle> upload(const MeshData &a_mesh) override;
+    [[nodiscard]] Result<MeshHandle> upload(const MeshUploadView &a_mesh) override;
     /// @brief 描画に公開済みの Page を避け、同じ未公開世代の転送先を再利用する
-    [[nodiscard]] Result<MeshHandle> upload_unpublished(const MeshData &a_mesh);
+    [[nodiscard]] Result<MeshHandle> upload_unpublished(const MeshUploadView &a_mesh);
     /// @brief 準備済みの転送元を所有し、公開済み Page を避けて Copy Queue に提出する
     [[nodiscard]] Result<MeshHandle> upload_unpublished(DX12PreparedMeshUpload a_upload);
     /// @brief Scene の公開時に、以後の非同期転送が既存の描画を止めないよう Page を保護する
@@ -57,7 +57,7 @@ class DX12MeshPool final : public IMeshPool
 
   private:
     /// @brief 呼出側で転送元を準備してから、Page の確定と Copy を行う
-    [[nodiscard]] Result<MeshHandle> upload(const MeshData &a_mesh, bool a_preservePublishedPages);
+    [[nodiscard]] Result<MeshHandle> upload(const MeshUploadView &a_mesh, bool a_preservePublishedPages);
     /// @brief Copy 提出が成功するまで Mesh の範囲と Handle を公開しない
     [[nodiscard]] Result<MeshHandle> submit_upload(DX12PreparedMeshUpload a_upload, bool a_preservePublishedPages);
     /// @brief 毎 Frame の退役確認と明示的な回収で同じ寿命判定を使う

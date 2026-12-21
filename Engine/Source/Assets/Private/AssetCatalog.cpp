@@ -20,12 +20,18 @@ constexpr std::size_t k_maxDefinitionBytes = 4096;
 constexpr std::string_view k_metaExtension = ".cuemeta";
 constexpr std::array<std::string_view, 5> k_textureKeys{"version", "assetId", "type", "colorSpace",
                                                       "includeInPackage"};
-constexpr std::array<std::string_view, 12> k_materialKeys{"version", "assetId", "type", "baseColor",
+constexpr std::array<std::string_view, 32> k_materialKeys{"version", "assetId", "type", "baseColor",
                                                         "baseColorTexture", "metallic", "roughness",
                                                         "metallicRoughnessTexture", "alphaMode", "alphaCutoff",
-                                                        "alphaModeOverride", "alphaCutoffOverride"};
+                                                        "alphaModeOverride", "alphaCutoffOverride",
+                                                        "normalTexture", "emissiveTexture", "occlusionTexture",
+                                                        "emissiveR", "emissiveG", "emissiveB", "normalScale",
+                                                        "occlusionStrength", "anisotropy", "clearCoat",
+                                                        "coatRoughness", "sheen", "anisotropyTexture",
+                                                        "anisotropyRotationDegrees", "coatNormalTexture", "coatNormalScale",
+                                                        "sheenR", "sheenG", "sheenB", "sheenRoughness"};
 constexpr std::array<std::string_view, 1> k_legacyVersions{"1"};
-constexpr std::array<std::string_view, 4> k_materialVersions{"1", "2", "3", "4"};
+constexpr std::array<std::string_view, 6> k_materialVersions{"1", "2", "3", "4", "5", "6"};
 constexpr std::array<std::string_view, 5> k_audioKeys{"formatVersion", "assetId", "source",
                                                     "loopStartFrame", "loopEndFrame"};
 constexpr std::array<std::string_view, 4> k_effectKeys{"formatVersion", "assetId", "type", "emitterCount"};
@@ -34,7 +40,6 @@ constexpr std::array<std::string_view, 16> k_effectEmitterKeys{
     "startDelay", "emissionDuration", "emissionRate", "loop", "blend", "renderMode", "drag", "noise", "attractor"};
 using effectEmitterFields = std::array<std::string_view, k_effectEmitterKeys.size()>;
 constexpr std::array<std::string_view, 4> k_effectRenderModes{"sprite", "mesh", "trail", "ribbon"};
-constexpr std::uint64_t k_maxAudioSize = 1024ull * 1024 * 1024;
 
 /// @brief UTF-8 の内容を保ったまま設定値の周囲にある ASCII 空白を除く
 std::string_view trim(std::string_view a_value) noexcept
@@ -433,7 +438,12 @@ Result<AudioClip> open_audio_file(IFileSystem &a_files, const AudioAsset &a_asse
     }
     const auto size = *extent.try_value();
     const auto minimum = a_asset.encoding == AudioEncoding::WavPcm ? 44u : 27u;
-    if (size < minimum || size > k_maxAudioSize)
+    if (a_asset.encoding == AudioEncoding::WavPcm && size > k_maxWaveBytes)
+    {
+        return Result<AudioClip>::failure(
+            {ErrorCategory::InvalidArgument, "Audio.wave.over_16_MiB.use_Ogg_Vorbis:" + a_asset.source.utf8()});
+    }
+    if (size < minimum || size > k_maxAudioStreamBytes)
     {
         return Result<AudioClip>::failure({ErrorCategory::InvalidArgument, "AudioClip.size"});
     }
@@ -835,7 +845,7 @@ namespace
 {
 /// @brief 項目末尾まで数値として解釈できる場合だけ受理する
 template <typename T>
-bool read_effect_number(std::string_view a_value, T &a_target)
+bool read_definition_number(std::string_view a_value, T &a_target)
 {
     if (a_value.empty())
     {
@@ -853,9 +863,9 @@ Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmit
     const auto &[name, count, lifetime, speed, size, color, textureId, startDelay,
                  emissionDuration, emissionRate, loop, blend, renderMode, drag, noise, attractor] = a_fields;
     const bool hasName = !name.empty();
-    if (hasName != a_hasName || !read_effect_number(count, a_emitter.count) ||
-        !read_effect_number(lifetime, a_emitter.lifetime) || !read_effect_number(speed, a_emitter.speed) ||
-        !read_effect_number(size, a_emitter.size) || !read_base_color(color, a_emitter.color))
+    if (hasName != a_hasName || !read_definition_number(count, a_emitter.count) ||
+        !read_definition_number(lifetime, a_emitter.lifetime) || !read_definition_number(speed, a_emitter.speed) ||
+        !read_definition_number(size, a_emitter.size) || !read_base_color(color, a_emitter.color))
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.fields"});
     }
@@ -870,9 +880,9 @@ Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmit
     if (a_hasPlayback)
     {
         auto &playback = a_emitter.playback;
-        if (!read_effect_number(startDelay, playback.startDelay) ||
-            !read_effect_number(emissionDuration, playback.emissionDuration) ||
-            !read_effect_number(emissionRate, playback.emissionRate) || (loop != "true" && loop != "false"))
+        if (!read_definition_number(startDelay, playback.startDelay) ||
+            !read_definition_number(emissionDuration, playback.emissionDuration) ||
+            !read_definition_number(emissionRate, playback.emissionRate) || (loop != "true" && loop != "false"))
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.playback_fields"});
         }
@@ -891,8 +901,8 @@ Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmit
     {
         const auto mode = std::ranges::find(k_effectRenderModes, renderMode);
         if (mode == k_effectRenderModes.end() ||
-            !read_effect_number(drag, a_emitter.motion.drag) || !read_effect_number(noise, a_emitter.motion.noise) ||
-            !read_effect_number(attractor, a_emitter.motion.attractor))
+            !read_definition_number(drag, a_emitter.motion.drag) || !read_definition_number(noise, a_emitter.motion.noise) ||
+            !read_definition_number(attractor, a_emitter.motion.attractor))
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.motion"});
         }
@@ -1005,7 +1015,7 @@ Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
                 const auto number = a_key.substr(0, separator);
                 std::size_t index = 0;
                 if (separator == std::string_view::npos || (number.size() > 1 && number.front() == '0') ||
-                    !read_effect_number(number, index) || index >= indexed.size())
+                    !read_definition_number(number, index) || index >= indexed.size())
                 {
                     return nullptr;
                 }
@@ -1029,7 +1039,7 @@ Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
         if (hasIndexedEmitters)
         {
             std::size_t emitterCount = 0;
-            if (!read_effect_number(count, emitterCount) || emitterCount == 0 || emitterCount != indexedCount ||
+            if (!read_definition_number(count, emitterCount) || emitterCount == 0 || emitterCount != indexedCount ||
                 std::ranges::any_of(legacy, [](std::string_view a_field) { return !a_field.empty(); }))
             {
                 return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.emitter_fields"});
@@ -1108,7 +1118,11 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
             return Result<MaterialAsset>::failure(*fields.try_error());
         }
         const auto &[version, id, type, baseColor, textureId, metallic, roughness, surfaceMapId,
-                     alphaMode, alphaCutoff, overrideMode, overrideCutoff] = *fields.try_value();
+                     alphaMode, alphaCutoff, overrideMode, overrideCutoff, normalMap, emissiveMap, occlusionMap,
+                     red, green, blue, scale, strength, anisotropy, coat, coatRoughness, sheen,
+                     directionMap, rotation, coatMap, coatScale, sheenR, sheenG, sheenB, sheenRoughness] =
+            *fields.try_value();
+        const bool hasAlpha = version == "4" || version == "5" || version == "6";
         MaterialAsset material;
         if (type != "Material" || !read_base_color(baseColor, material.baseColor) ||
             (!textureId.empty() && !is_valid_asset_id(textureId)))
@@ -1121,7 +1135,7 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         {
             material.baseColorTexture.emplace(textureId);
         }
-        if (version == "2" || version == "3" || (version == "4" && (!metallic.empty() || !roughness.empty())))
+        if (version == "2" || version == "3" || (hasAlpha && (!metallic.empty() || !roughness.empty())))
         {
             MetallicRoughness values;
             if (!read_unit_float(metallic, values.metallic) || !read_unit_float(roughness, values.roughness))
@@ -1135,7 +1149,7 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         {
             return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
         }
-        if (version == "3" || (version == "4" && !surfaceMapId.empty()))
+        if (version == "3" || (hasAlpha && !surfaceMapId.empty()))
         {
             if (!material.metallicRoughness || !is_valid_asset_id(surfaceMapId) || surfaceMapId == textureId)
             {
@@ -1148,7 +1162,7 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         {
             return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
         }
-        if (version == "4")
+        if (hasAlpha)
         {
             const auto alpha = read_material_alpha(alphaMode, alphaCutoff);
             if (!alpha)
@@ -1167,6 +1181,52 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
             }
         }
         else if (!alphaMode.empty() || !alphaCutoff.empty() || !overrideMode.empty() || !overrideCutoff.empty())
+        {
+            return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
+        }
+        if (version == "5" || version == "6")
+        {
+            auto &surface = material.surface;
+            auto &layers = surface.layers;
+            const auto reference = [](std::string_view a_id, std::optional<std::string> &a_reference)
+            {
+                if (a_id.empty())
+                {
+                    return true;
+                }
+                if (!is_valid_asset_id(a_id))
+                {
+                    return false;
+                }
+                a_reference.emplace(a_id);
+                return true;
+            };
+            if (version == "6" &&
+                (!reference(directionMap, surface.anisotropyTexture) || !reference(coatMap, surface.coatNormalTexture) ||
+                 !read_definition_number(rotation, layers.anisotropyRotationDegrees) ||
+                 !read_definition_number(coatScale, layers.coatNormalScale) ||
+                 !read_definition_number(sheenR, layers.sheenColor.x) ||
+                 !read_definition_number(sheenG, layers.sheenColor.y) ||
+                 !read_definition_number(sheenB, layers.sheenColor.z) ||
+                 !read_definition_number(sheenRoughness, layers.sheenRoughness)))
+            {
+                return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_layers"});
+            }
+            if (!reference(normalMap, surface.normalTexture) || !reference(emissiveMap, surface.emissiveTexture) ||
+                !reference(occlusionMap, surface.occlusionTexture) ||
+                !read_definition_number(red, layers.emissive.x) || !read_definition_number(green, layers.emissive.y) ||
+                !read_definition_number(blue, layers.emissive.z) || !read_definition_number(scale, layers.normalScale) ||
+                !read_definition_number(strength, layers.occlusionStrength) ||
+                !read_definition_number(anisotropy, layers.anisotropy) || !read_definition_number(coat, layers.clearCoat) ||
+                !read_definition_number(coatRoughness, layers.coatRoughness) ||
+                !read_definition_number(sheen, layers.sheen) || !is_valid_surface_layers(layers))
+            {
+                return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_surface"});
+            }
+        }
+        if (version != "6" &&
+            std::ranges::any_of(std::span(*fields.try_value()).subspan(version == "5" ? 24 : 12), [](auto a_field)
+                 { return !a_field.empty(); }))
         {
             return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
         }
@@ -1208,7 +1268,7 @@ std::string serialize_material_asset(const MaterialAsset &a_material)
     {
         text += "metallicRoughnessTexture=" + *a_material.metallicRoughnessTexture + '\n';
     }
-    if (version == 4u)
+    if (version >= 4u)
     {
         append_material_alpha(text, a_material.alpha, false);
         if (a_material.alphaOverride)
@@ -1216,36 +1276,105 @@ std::string serialize_material_asset(const MaterialAsset &a_material)
             append_material_alpha(text, *a_material.alphaOverride, true);
         }
     }
+    if (version >= 5u)
+    {
+        const auto &surface = a_material.surface;
+        const auto &layers = surface.layers;
+        const auto writeReference = [&](const char *a_key, const std::optional<std::string> &a_id)
+        {
+            if (a_id)
+            {
+                text += a_key + *a_id + '\n';
+            }
+        };
+        writeReference("normalTexture=", surface.normalTexture);
+        writeReference("emissiveTexture=", surface.emissiveTexture);
+        writeReference("occlusionTexture=", surface.occlusionTexture);
+        const auto writeNumber = [&](const char *a_key, float a_value)
+        {
+            text += a_key;
+            append_float(text, a_value);
+            text += '\n';
+        };
+        writeNumber("emissiveR=", layers.emissive.x);
+        writeNumber("emissiveG=", layers.emissive.y);
+        writeNumber("emissiveB=", layers.emissive.z);
+        writeNumber("normalScale=", layers.normalScale);
+        writeNumber("occlusionStrength=", layers.occlusionStrength);
+        writeNumber("anisotropy=", layers.anisotropy);
+        writeNumber("clearCoat=", layers.clearCoat);
+        writeNumber("coatRoughness=", layers.coatRoughness);
+        writeNumber("sheen=", layers.sheen);
+        if (version >= 6u)
+        {
+            writeReference("anisotropyTexture=", surface.anisotropyTexture);
+            writeReference("coatNormalTexture=", surface.coatNormalTexture);
+            writeNumber("anisotropyRotationDegrees=", layers.anisotropyRotationDegrees);
+            writeNumber("coatNormalScale=", layers.coatNormalScale);
+            writeNumber("sheenR=", layers.sheenColor.x);
+            writeNumber("sheenG=", layers.sheenColor.y);
+            writeNumber("sheenB=", layers.sheenColor.z);
+            writeNumber("sheenRoughness=", layers.sheenRoughness);
+        }
+    }
     return text;
 }
 
 namespace
 {
-/// @brief パックされた粗さと金属度の値をリニアで扱い、ベースカラーとの共有を防ぐ
-Result<void> verify_metallic_roughness_texture(const AssetCatalog &a_catalog, const MaterialAsset &a_material)
+/// @brief Material が使用する 2D Map の役割と要求色空間を定義する
+struct MaterialMap final
 {
-    const auto &map = a_material.metallicRoughnessTexture;
-    if (!map)
+    const char *field;
+    const std::optional<std::string> &id;
+    TextureColorSpace space;
+};
+
+/// @brief 呼出中だけ借用し、画像の再設定と Material 保存の両方で使う
+std::array<MaterialMap, 6> material_maps(const MaterialAsset &a_material)
+{
+    return {{{"metallicRoughnessTexture", a_material.metallicRoughnessTexture, TextureColorSpace::Linear},
+             {"normalTexture", a_material.surface.normalTexture, TextureColorSpace::Linear},
+             {"emissiveTexture", a_material.surface.emissiveTexture, TextureColorSpace::Srgb},
+             {"occlusionTexture", a_material.surface.occlusionTexture, TextureColorSpace::Linear},
+             {"anisotropyTexture", a_material.surface.anisotropyTexture, TextureColorSpace::Linear},
+             {"coatNormalTexture", a_material.surface.coatNormalTexture, TextureColorSpace::Linear}}};
+}
+
+/// @brief 線形係数の範囲、Map の存在と種類、色空間を保存・読込時に照合する
+Result<void> verify_material_surface(const AssetCatalog &a_catalog, const MaterialAsset &a_material)
+{
+    if (!is_valid_surface_layers(a_material.surface.layers))
     {
-        return Result<void>::success();
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_surface"});
     }
-    if (!a_material.metallicRoughness || a_material.baseColorTexture == map)
+    if (a_material.metallicRoughnessTexture &&
+        (!a_material.metallicRoughness || a_material.baseColorTexture == a_material.metallicRoughnessTexture))
     {
         return Result<void>::failure(
             {ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness_texture"});
     }
-    const auto texture = a_catalog.texture(*map);
-    const auto reference = ": " + a_material.source.utf8() + " [metallicRoughnessTexture] -> " + *map;
-    if (!texture.has_value())
+    for (const auto &map : material_maps(a_material))
     {
-        auto error = *texture.try_error();
-        error.operation += reference;
-        return Result<void>::failure(std::move(error));
-    }
-    if ((*texture.try_value())->colorSpace != TextureColorSpace::Linear)
-    {
-        return Result<void>::failure({ErrorCategory::InvalidArgument,
-                                      "AssetCatalog.metallicRoughnessTexture.requires_linear" + reference});
+        if (!map.id)
+        {
+            continue;
+        }
+        const auto texture = a_catalog.texture(*map.id);
+        const auto reference = ": " + a_material.source.utf8() + " [" + map.field + "] -> " + *map.id;
+        if (!texture.has_value())
+        {
+            auto error = *texture.try_error();
+            error.operation += reference;
+            return Result<void>::failure(std::move(error));
+        }
+        if ((*texture.try_value())->isCube || (*texture.try_value())->colorSpace != map.space)
+        {
+            const auto requirement = (*texture.try_value())->isCube ? ".requires_2d"
+                : map.space == TextureColorSpace::Linear ? ".requires_linear" : ".requires_srgb";
+            return Result<void>::failure({ErrorCategory::InvalidArgument,
+                std::string("AssetCatalog.") + map.field + requirement + reference});
+        }
     }
     return Result<void>::success();
 }
@@ -1286,7 +1415,7 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
                     return Result<AssetCatalog>::failure(std::move(error));
                 }
             }
-            const auto map = verify_metallic_roughness_texture(catalog, material);
+            const auto map = verify_material_surface(catalog, material);
             if (!map.has_value())
             {
                 return Result<AssetCatalog>::failure(*map.try_error());
@@ -1329,7 +1458,9 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
 Result<void> AssetCatalog::lookup(const AssetId &a_id) const
 {
     if (a_id.is_builtin())
+    {
         return Result<void>::success();
+    }
     switch (a_id.kind())
     {
     case AssetKind::Texture:
@@ -1626,17 +1757,24 @@ Result<void> set_texture_color_space(IFileSystem &a_files, const Path &a_content
             return Result<void>::success();
         }
         const auto materials = catalog.try_value()->materials();
-        const auto material = std::ranges::find_if(materials, [&](const MaterialAsset &a_material)
+        for (const auto &material : materials)
         {
-            return a_colorSpace == TextureColorSpace::Linear ? a_material.baseColorTexture == texture->assetId
-                                                             : a_material.metallicRoughnessTexture == texture->assetId;
-        });
-        if (material != materials.end())
-        {
-            const auto field = a_colorSpace == TextureColorSpace::Linear ? "baseColorTexture" : "metallicRoughnessTexture";
-            const auto requirement = a_colorSpace == TextureColorSpace::Linear ? ".requires_srgb: " : ".requires_linear: ";
-            return Result<void>::failure({ErrorCategory::InvalidArgument, std::string("AssetCatalog.") + field +
-                requirement + material->source.utf8() + " [" + field + "] -> " + texture->source.utf8()});
+            const char *field = a_colorSpace == TextureColorSpace::Linear && material.baseColorTexture == texture->assetId
+                ? "baseColorTexture" : nullptr;
+            for (const auto &map : material_maps(material))
+            {
+                if (map.space != a_colorSpace && map.id == texture->assetId)
+                {
+                    field = map.field;
+                    break;
+                }
+            }
+            if (field)
+            {
+                const auto requirement = a_colorSpace == TextureColorSpace::Linear ? ".requires_srgb: " : ".requires_linear: ";
+                return Result<void>::failure({ErrorCategory::InvalidArgument, std::string("AssetCatalog.") + field +
+                    requirement + material.source.utf8() + " [" + field + "] -> " + texture->source.utf8()});
+            }
         }
         const auto meta = texture->source.parent().join(texture->source.filename() + std::string(k_metaExtension));
         if (!meta.has_value())
@@ -1680,7 +1818,7 @@ Result<void> update_material(IFileSystem &a_files, const Path &a_contentRoot, co
         }
         auto updated = *material;
         a_update(updated);
-        auto map = verify_metallic_roughness_texture(*catalog.try_value(), updated);
+        auto map = verify_material_surface(*catalog.try_value(), updated);
         if (!map.has_value())
         {
             return map;
@@ -1755,7 +1893,8 @@ Result<void> set_material_properties(IFileSystem &a_files, const Path &a_content
 Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
                                      const std::array<float, 4> &a_color, std::optional<MetallicRoughness> a_values,
                                      std::optional<std::string> a_metallicRoughnessTexture,
-                                     const std::optional<MaterialAlpha> *a_alphaOverride)
+                                     const std::optional<MaterialAlpha> *a_alphaOverride,
+                                     const MaterialSurface *a_surface)
 {
     if (!is_valid_base_color(a_color))
     {
@@ -1777,6 +1916,10 @@ Result<void> set_material_properties(IFileSystem &a_files, const Path &a_content
         if (a_alphaOverride)
         {
             a_material.alphaOverride = *a_alphaOverride;
+        }
+        if (a_surface)
+        {
+            a_material.surface = *a_surface;
         }
     });
 }

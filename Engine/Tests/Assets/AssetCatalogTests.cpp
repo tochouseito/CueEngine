@@ -261,6 +261,14 @@ int test_audio_clips()
     append(wav, "data");
     append(wav, 4, 4);
     append(wav, 0x44332211, 4);
+    // 取込時に失敗させ、再生時まで非対応 WAV のエラーを先送りしない
+    {
+        auto oversized = wav;
+        oversized.resize(cue::k_maxWaveBytes + 4);
+        CHECK(files.write_all(*source.try_value(), oversized, true).has_value());
+        const auto rejected = cue::import_audio(files, fixture.root, *source.try_value(), k_audioId, 0, 2);
+        CHECK(!rejected.has_value() && rejected.try_error()->operation.starts_with("Audio.wave.over_16_MiB"));
+    }
     CHECK(files.write_all(*source.try_value(), wav, true).has_value());
     auto imported = cue::import_audio(files, fixture.root, *source.try_value(), k_audioId, 0, 2);
     CHECK(imported.has_value());
@@ -1254,6 +1262,52 @@ int test_material_map_pack()
     const auto &mask = *alphaMaterial.try_value();
     CHECK(mask.alpha.mode == cue::MaterialAlphaMode::Masked && mask.alpha.cutoff == 0.75f &&
           mask.alphaOverride.has_value() && cue::effective_material_alpha(mask).mode == cue::MaterialAlphaMode::Opaque);
+
+    // v5 の 5 参照が 2 枚を共用するとき、索引と遅延読込が同じ ID を重複なく解決する
+    auto layered = mask;
+    layered.surface.normalTexture = k_textureId;
+    layered.surface.occlusionTexture = k_textureId;
+    layered.surface.emissiveTexture = k_otherId;
+    layered.surface.layers = {{1.25f, 0.5f, 4.0f}, 2.0f, 0.75f, -0.5f, 0.25f, 0.2f, 0.5f};
+    const auto layeredText = cue::serialize_material_asset(layered);
+    CHECK(layeredText.starts_with("version=5\n"));
+    const auto layerPath = fixture.root.join("Layered.cuepak");
+    CHECK(layerPath.has_value() && files.write_all(*layerPath.try_value(), makePack(layeredText, 5, true)).has_value());
+    auto loaded = cue::AssetPack::open_index_async(files, *layerPath.try_value(), **allocator.try_value());
+    CHECK(loaded.has_value());
+    const auto layerEntry = loaded.try_value()->lookup(*id.try_value());
+    CHECK(layerEntry.has_value() && (*layerEntry.try_value())->dependencies.size() == 2);
+    const auto layeredMaterial = loaded.try_value()->read_material(k_materialId, {});
+    CHECK(layeredMaterial.has_value() && layeredMaterial.try_value()->surface == layered.surface &&
+          layeredMaterial.try_value()->alphaOverride == mask.alphaOverride);
+    CHECK(!cue::parse_material_asset(layeredText.substr(0, layeredText.find("sheen="))).has_value());
+    CHECK(!cue::parse_material_asset(definition + "sheen=0.5\n").has_value());
+    // v6 でも同一マップを複数用途に使ったときは、依存先と各パラメーターが往復する
+    layered.surface.anisotropyTexture = k_textureId;
+    layered.surface.coatNormalTexture = k_textureId;
+    layered.surface.layers.anisotropyRotationDegrees = 90.0f;
+    layered.surface.layers.coatNormalScale = 0.75f;
+    layered.surface.layers.sheenColor = {0.2f, 0.8f, 1.0f};
+    layered.surface.layers.sheenRoughness = 0.7f;
+    const auto extended = cue::serialize_material_asset(layered);
+    CHECK(extended.starts_with("version=6\n"));
+    const auto parsed = cue::parse_material_asset(extended);
+    CHECK(parsed.has_value() && parsed.try_value()->surface == layered.surface);
+    const auto extendedPath = fixture.root.join("Coated.cuepak");
+    CHECK(extendedPath.has_value() &&
+          files.write_all(*extendedPath.try_value(), makePack(extended, 6, true)).has_value());
+    auto packed = cue::AssetPack::open_index_async(files, *extendedPath.try_value(), **allocator.try_value());
+    CHECK(packed.has_value());
+    const auto coated = packed.try_value()->read_material(k_materialId, {});
+    CHECK(coated.has_value() && coated.try_value()->surface == layered.surface);
+    layered.surface.layers.sheenRoughness = 1.1f;
+    CHECK(!cue::parse_material_asset(cue::serialize_material_asset(layered)).has_value());
+    layered.surface.layers.sheenRoughness = 0.5f;
+    layered.surface.layers.anisotropy = -1.01f;
+    CHECK(!cue::parse_material_asset(cue::serialize_material_asset(layered)).has_value());
+    layered.surface.layers.anisotropy = 0.0f;
+    layered.surface.layers.emissive.z = std::numeric_limits<float>::infinity();
+    CHECK(!cue::parse_material_asset(cue::serialize_material_asset(layered)).has_value());
     return 0;
 }
 
@@ -1342,6 +1396,25 @@ int test_material_properties()
     const auto &resetMaterial = reset.try_value()->materials().front();
     CHECK(!resetMaterial.alphaOverride &&
           cue::effective_material_alpha(resetMaterial) == cue::MaterialAlpha{cue::MaterialAlphaMode::Masked, 1.25f});
+
+    // 色空間と係数の検証を先に行い、参照中の画像の用途変更も防ぐ
+    cue::MaterialSurface layers;
+    layers.normalTexture = k_textureId;
+    layers.emissiveTexture = k_textureId;
+    const auto saveSurface = [&]
+    {
+        return cue::set_material_properties(files, root, *path.try_value(), color, surface, {}, nullptr, &layers);
+    };
+    CHECK(!saveSurface().has_value());
+    layers.emissiveTexture.reset();
+    layers.layers.normalScale = 9.0f;
+    CHECK(!saveSurface().has_value());
+    layers.layers.normalScale = 2.0f;
+    CHECK(saveSurface().has_value());
+    CHECK(!cue::set_texture_color_space(files, root, *png.try_value(), cue::TextureColorSpace::Srgb).has_value());
+    CHECK(cue::set_material_base_color(files, root, *path.try_value(), color).has_value());
+    const auto v5Catalog = cue::AssetCatalog::load(files, root);
+    CHECK(v5Catalog.has_value() && v5Catalog.try_value()->materials().front().surface == layers);
     return 0;
 }
 /// @brief Effect の再生・合成設定、旧形式との互換性、Pack の ID・Texture 依存を確認する

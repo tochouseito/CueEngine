@@ -35,5 +35,12 @@ class IAudioSystem
     ///
     /// 次回の音声処理で再生中の音源にも反映する。値が無効な場合は従来のゲインを保持する
     [[nodiscard]] virtual Result<void> set_volume(AudioBus a_bus, float a_gain) = 0;
+
+    /// @brief 現在の出力可否を返す。出力を失った場合も有効な要求は無音で受け付ける
+    /// 出力の切り替わりがない実装は、生成に成功した時点で利用できる
+    [[nodiscard]] virtual bool has_output() const noexcept
+    {
+        return true;
+    }
 };
 } // namespace cue

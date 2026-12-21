@@ -178,7 +178,9 @@ int main()
         // 保存失敗では要求を消費するが、Build を後から再開しない
         CHECK(host.request_game_build(target).has_value());
         observedFiles->failSave = true;
-        CHECK(!host.confirm_game_build(cue::GameBuildSaveChoice::Save).has_value());
+        // 保存先だけがある新規 Scene は外部変更扱いせず、実際の File 置換まで進む
+        const auto failedSave = host.confirm_game_build(cue::GameBuildSaveChoice::Save);
+        CHECK(!failedSave.has_value() && failedSave.try_error()->operation == "Probe.replace_file");
         observedFiles->failSave = false;
         CHECK(!host.has_pending_game_build_confirmation() && observed.starts == 0);
         CHECK(read(files, sceneFile) == originalFile);

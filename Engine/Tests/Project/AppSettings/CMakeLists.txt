@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.28)
+project(CueSettingsParity NONE)
+include("${CMAKE_CURRENT_LIST_DIR}/../../../../cmake/CueGameProject.cmake")
+
+# 読み込み失敗は configure を止めるため、未知の版だけを独立して検査する
+if(DEFINED CUE_UNKNOWN_SETTINGS)
+    cue_load_game_app_settings("${CUE_UNKNOWN_SETTINGS}" T E title exe gpu mode edge board vignette post display queue cpu scene)
+    return()
+endif()
+
+set(fields "windowTitle=Fixture Title\nexecutableName=FixtureApp\n")
+set(added2 "streamingGpuTextureMiB=384\n")
+set(added3 "lightingMode=deferred\n")
+set(added4 "useScreenEdgeLod=true\nuseBillboardLod=false\n")
+set(added5 "vignette=true\n")
+set(added6 "postProcess=1,-2.1,0.75,1,0,5,0,0,0,0,0,0,0,0.4,0.2,0,0.1,35,0,0,0,0,0,1,1,0,0,1\n")
+set(added7 "display=1920,1080,120,2,1,144,16,10,1,0\n")
+set(added8 "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\nsceneResources=0,512,0\n")
+foreach(version RANGE 1 9)
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/${version}")
+    file(MAKE_DIRECTORY "${dir}")
+    string(APPEND fields "${added${version}}")
+    file(WRITE "${dir}/AppBuildSettings.cueappsettings" "formatVersion=${version}\n${fields}")
+    if(version EQUAL 9)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}" -B "${dir}/invalid"
+            -G "${CMAKE_GENERATOR}" "-DCUE_UNKNOWN_SETTINGS=${dir}" RESULT_VARIABLE result ERROR_VARIABLE reason)
+        if(result EQUAL 0 OR NOT reason MATCHES "Cue App build settings format is invalid")
+            message(FATAL_ERROR "Unexpected result for v9 settings: ${reason}")
+        endif()
+        continue()
+    endif()
+    cue_load_game_app_settings("${dir}" T E title exe gpu mode edge board vignette post display queue cpu scene)
+    if(NOT title STREQUAL "Fixture Title" OR NOT exe STREQUAL "FixtureApp"
+       OR (version LESS 2 AND NOT gpu EQUAL 256) OR (version GREATER_EQUAL 2 AND NOT gpu EQUAL 384)
+       OR (version LESS 3 AND NOT mode STREQUAL "forward") OR (version GREATER_EQUAL 3 AND NOT mode STREQUAL "deferred")
+       OR (version LESS 8 AND (NOT cpu EQUAL 64 OR NOT queue EQUAL 256))
+       OR (version EQUAL 8 AND (NOT cpu EQUAL 0 OR NOT queue EQUAL 17 OR NOT scene STREQUAL "0,512,0")))
+        message(FATAL_ERROR "Unexpected CMake values for App settings v${version}")
+    endif()
+endforeach()
+
+# Editor の C++ 実装へ同じ 9 ファイルを渡す
+execute_process(COMMAND "${CUE_GAME_SETTINGS_TEST}" --settings "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)

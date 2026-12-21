@@ -144,9 +144,14 @@ int test_play(const cue::Path &a_executable, const cue::Path &a_module)
     auto withCamera = cue::Scene::create(std::move(visibleScene));
     if (!withCamera.has_value())
         return __LINE__;
-    auto visibleStarted = (*visible.try_value())->start(*withCamera.try_value());
-    if (!visibleStarted.has_value() || !wait_state(**visible.try_value(), cue::PlayState::Stopped, 15000))
+    const cue::DisplaySettings window{800, 450, 60, cue::DisplayMode::Windowed, 0, 0, 4, 3};
+    auto visibleStarted = (*visible.try_value())->start(*withCamera.try_value(), window);
+    // 起動の期限は子プロセス側で監視する。初回の描画と表示領域の再構築も含めて正常終了を待つ
+    if (!visibleStarted.has_value() || !wait_state(**visible.try_value(), cue::PlayState::Stopped, 120000))
+    {
+        std::fprintf(stderr, "Visible Play state %d\n", static_cast<int>((*visible.try_value())->state()));
         return __LINE__;
+    }
     return 0;
 }
 
@@ -170,7 +175,13 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
         return __LINE__;
     }
     auto client = created.take_value();
-    if (!client->start(*scene.try_value()).has_value() || !wait_state(*client, cue::PlayState::Running))
+    const cue::DisplaySettings initial{1600, 900, 90, cue::DisplayMode::Windowed};
+    const cue::DisplaySettings changed{1920, 1080, 120, cue::DisplayMode::Borderless, 0, 0, 4, 3};
+    cue::HardwareSnapshot hardware;
+    auto &tearing = hardware.features[static_cast<std::size_t>(cue::HardwareFeature::Tearing)];
+    tearing = {false, false, true, false, cue::HardwareReason::Unsupported};
+    if (!client->start(*scene.try_value(), initial, hardware).has_value() ||
+        !wait_state(*client, cue::PlayState::Running))
     {
         return __LINE__;
     }
@@ -184,7 +195,7 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
                 return false;
             }
             const auto *view = client->view_snapshot();
-            if (view && view->transforms.size() == 1)
+            if (view && view->transforms.size() == 1 && view->display == (a_isReset ? changed : initial))
             {
                 const auto &render = view->render;
                 if (!render.ambientLight || render.ambientLight->intensity != 0.125f ||
@@ -198,7 +209,9 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
                     return false;
                 }
                 const auto &position = view->transforms.front().transform.position;
+                // 親が渡した機器の状態を子の Script で照会し、次の Snapshot に反映された値を確認する
                 if (position.x == 11.0f && position.y == 14.0f &&
+                    view->transforms.front().transform.scale.x == (a_isReset ? 3.0f : 2.0f) &&
                     (a_isReset ? position.z == -1.0f : position.z >= 3.0f))
                 {
                     return true;
@@ -226,6 +239,17 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
         return __LINE__;
     }
     input.set_captured(false);
+    tearing.reason = cue::HardwareReason::Count;
+    if (client->submit_hardware(hardware).has_value())
+    {
+        return __LINE__;
+    }
+    tearing = {true, true, true, true, cue::HardwareReason::None};
+    if (!client->submit_hardware(hardware).has_value() || !client->submit_hardware(hardware).has_value() ||
+        !client->submit_display(changed).has_value())
+    {
+        return __LINE__;
+    }
     if (!client->submit_input(input.take_frame()).has_value() || !waitPose(true) ||
         !client->stop().has_value() || !wait_state(*client, cue::PlayState::Stopped))
     {
@@ -306,6 +330,17 @@ int test_failure(const cue::Path &a_executable, const cue::Path &a_fixture)
             return __LINE__;
         if (mode == 2)
         {
+            // DLL 読込前に Stop が Start とまとめて届くと、無応答ではなく正常な起動キャンセルになる
+            const auto loadedBy = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            while (client->types().empty())
+            {
+                if (!client->poll().has_value() || client->state() == cue::PlayState::Failed ||
+                    std::chrono::steady_clock::now() >= loadedBy)
+                {
+                    return __LINE__;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             // start の中で固まる子にも停止要求は即座に返り、poll が期限で Job を終了する
             const auto initial = std::chrono::steady_clock::now();
             while (std::chrono::steady_clock::now() - initial < std::chrono::milliseconds(100))
@@ -318,7 +353,11 @@ int test_failure(const cue::Path &a_executable, const cue::Path &a_fixture)
             auto stop = client->stop();
             if (!stop.has_value() || !wait_state(*client, cue::PlayState::Failed, 4000) ||
                 client->error() != "Play.stop_timeout")
+            {
+                std::fprintf(stderr, "Stop state %d, error: %.*s\n", static_cast<int>(client->state()),
+                             static_cast<int>(client->error().size()), client->error().data());
                 return __LINE__;
+            }
         }
         else if (!wait_state(*client, cue::PlayState::Failed) || client->error().empty())
             return __LINE__;

@@ -70,6 +70,29 @@ enum class FrameGraphResourceState
     Present,
 };
 
+/// @brief Color / Depth の記録開始時に先行内容を必要とするかを示す
+enum class FrameGraphLoad
+{
+    Preserve,
+    Clear,
+    Discard,
+};
+
+/// @brief Auto は後続の読み取りがなく、外部にも渡さない一時描画先だけ破棄する
+enum class FrameGraphStore
+{
+    Auto,
+    Preserve,
+    Discard,
+};
+
+/// @brief 初期化は Texture の最適化 Clear 値を使い、破棄後の参照は許さない
+struct FrameGraphAttachment final
+{
+    FrameGraphLoad load = FrameGraphLoad::Preserve;
+    FrameGraphStore store = FrameGraphStore::Auto;
+};
+
 /// @brief 一つの Pass が Resource を使う契約
 struct FrameGraphUse final
 {
@@ -79,6 +102,8 @@ struct FrameGraphUse final
     FrameGraphAccess access = FrameGraphAccess::Read;
     // Pass の実行中に必要な GPU Resource State
     FrameGraphResourceState state = FrameGraphResourceState::Common;
+    // 未指定の場合、初期化と破棄は従来どおり Pass 自身が管理する
+    std::optional<FrameGraphAttachment> attachment;
 };
 
 /// @brief Pass 前または Graph 終了時に必要な同期の種類
@@ -110,6 +135,10 @@ struct FrameGraphPassPlan final
     std::vector<FrameGraphBarrierPlan> barriersBefore;
     // 後続 Queue へ渡す前に記録する状態遷移
     std::vector<FrameGraphBarrierPlan> barriersAfter;
+    // 宣言済みの出力以外の副作用がない Pass だけを除外候補にする
+    bool allowsCulling = false;
+    // 同じ Queue が続く場合も手前の独立区間を先に提出できる境界
+    bool startsSubmission = false;
 };
 
 /// @brief 実行順における論理 Resource の使用区間を所有する
@@ -145,6 +174,12 @@ struct FrameGraphResourcePlan final
     std::optional<std::size_t> firstUse;
     // 最後に参照する実行順 Index。Alias の再利用判定に使う
     std::optional<std::size_t> lastUse;
+    // 内部で作成する Resource だけに宣言した用途を反映する
+    bool infersUsage = false;
+    // 内容の保存を要求しない可変 Buffer だけが他の論理 Handle への再割り当てを許す
+    bool allowsRecycling = false;
+    // 物理実体の作成 State と分け、最初の記録が要求する State を保持する
+    std::optional<FrameGraphResourceState> firstUseState;
 };
 
 /// @brief 実行順で使用期間が重ならず、同じ物理領域を共有できる候補
@@ -164,6 +199,9 @@ class FrameGraphPlan final
   public:
     /// @brief 同じ Build 結果を複写した Plan で共有する識別子を返す
     [[nodiscard]] std::uint64_t id() const noexcept;
+
+    /// @brief 除外前の Pass 数を返す。Handle で引く配列はこの大きさを使う
+    [[nodiscard]] std::size_t declared_pass_count() const noexcept;
 
     /// @brief 実行順に並んだ Pass を返す
     [[nodiscard]] const std::vector<FrameGraphPassPlan> &passes() const noexcept;
@@ -187,9 +225,11 @@ class FrameGraphPlan final
     FrameGraphPlan(std::vector<FrameGraphPassPlan> a_passes, std::vector<FrameGraphResourcePlan> a_resources,
                    std::vector<FrameGraphAliasSlotPlan> a_aliasSlots,
                    std::vector<FrameGraphBarrierPlan> a_finalBarriers,
-                   std::vector<FrameGraphBarrierPlan> a_initialBarriers, std::uint64_t a_id) noexcept;
+                   std::vector<FrameGraphBarrierPlan> a_initialBarriers, std::uint64_t a_id,
+                   std::size_t a_declaredPassCount) noexcept;
 
     std::uint64_t m_id = 0;
+    std::size_t m_declaredPassCount = 0;
     std::vector<FrameGraphPassPlan> m_passes;
     std::vector<FrameGraphResourcePlan> m_resources;
     std::vector<FrameGraphAliasSlotPlan> m_aliasSlots;
@@ -261,7 +301,8 @@ class FrameGraphBuilder final
     /// @brief 再利用時に必要量まで増設できる専用 Default Buffer を登録する
     /// Callback は記録 Thread で呼び、現在の Frame の必要量を返す。a_desc は最小容量を指定する
     [[nodiscard]] Result<FrameGraphResourceHandle> create_growing_buffer(
-        std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize);
+        std::string a_name, GpuBufferDesc a_desc, std::function<std::uint64_t()> a_frameBufferSize,
+        bool a_allowsRecycling = false);
 
     /// @brief 二次元 Texture を論理的な一時 Resource として登録する
     [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_texture2d(GpuTexture2DDesc a_desc);
@@ -269,6 +310,15 @@ class FrameGraphBuilder final
     /// @brief 名前を付けて一時 Texture を登録する
     [[nodiscard]] Result<FrameGraphResourceHandle> create_transient_texture2d(std::string a_name,
                                                                               GpuTexture2DDesc a_desc);
+
+    /// @brief 使用 Pass から UAV の要否を推論する一時 Default Buffer を登録する
+    [[nodiscard]] Result<FrameGraphResourceHandle> create_inferred_buffer(std::string a_name, std::uint64_t a_byteSize);
+
+    /// @brief 形式から Depth、実行する Pass から RTV / SRV を決める一時 Texture を登録する
+    [[nodiscard]] Result<FrameGraphResourceHandle> create_inferred_texture2d(std::string a_name, GpuTexture2DDesc a_desc);
+
+    /// @brief 既定の Heap 別生成 State にあり、同じ State へ返す外部 Buffer を登録する
+    [[nodiscard]] Result<FrameGraphResourceHandle> import_buffer(std::string a_name, GpuBufferDesc a_desc);
 
     /// @brief 外部 Buffer の開始・終了 State を登録する。物理 Bind は後続段階で行う
     [[nodiscard]] Result<FrameGraphResourceHandle> import_buffer(GpuBufferDesc a_desc,
@@ -323,6 +373,26 @@ class FrameGraphBuilder final
     [[nodiscard]] Result<void> use(FrameGraphResourceHandle a_resource, FrameGraphAccess a_access,
                                    FrameGraphResourceState a_state);
 
+    /// @brief 指定 Pass の Color / Depth 出力と開始・終了操作を登録する
+    [[nodiscard]] Result<void> write_attachment(FrameGraphPassHandle a_pass, FrameGraphResourceHandle a_resource,
+                                               FrameGraphAttachment a_attachment);
+
+    /// @brief describe_resources 中の描画先を宣言する。記録は FrameGraph::execute_pass で行う
+    [[nodiscard]] Result<void> write_attachment(FrameGraphResourceHandle a_resource, FrameGraphAttachment a_attachment);
+
+    /// @brief 副作用が宣言済みの書き込みだけである Pass に未使用時の除外を許可する
+    [[nodiscard]] Result<void> allow_pass_culling(FrameGraphPassHandle a_pass);
+
+    /// @brief describe_resources を呼び出している Pass に未使用時の除外を許可する
+    [[nodiscard]] Result<void> allow_pass_culling();
+
+    /// @brief 異なる Queue へ渡す処理の前後で提出を分け、独立作業の並行実行を優先する
+    /// 一時 Resource の Queue 間 Alias は無効化するため、使用 Heap が増える場合がある
+    void set_async_compute_enabled(bool a_isEnabled) noexcept;
+
+    /// @brief 名前付きの出力先が外部 Texture または FinalColor であることを確認する
+    [[nodiscard]] Result<FrameGraphResourceHandle> get_export_target(std::string_view a_name) const;
+
     /// @brief a_pass を a_before より後に実行する制約を登録する
     [[nodiscard]] Result<void> depends_on(FrameGraphPassHandle a_pass, FrameGraphPassHandle a_before);
 
@@ -357,6 +427,7 @@ class FrameGraphBuilder final
 
     IPipelineManager *m_pipelineManager = nullptr;
     bool m_isBuildingPipelines = false;
+    bool m_isAsyncComputeEnabled = false;
     std::vector<RootSignatureHandle> m_createdRoots;
     std::vector<ShaderBlobHandle> m_createdShaders;
     std::vector<PipelineStateHandle> m_createdPipelines;

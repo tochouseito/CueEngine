@@ -46,6 +46,24 @@ Result<std::vector<AssetId>> find_dependencies(const Scene &a_scene)
     std::set<AssetId> ids;
     for (const auto &object : a_scene.descriptor().objects)
     {
+        if (object.effect && !object.effect->effectAssetId.empty())
+        {
+            auto id = AssetId::parse(object.effect->effectAssetId, AssetKind::Effect);
+            if (!id.has_value())
+            {
+                return Result<std::vector<AssetId>>::failure(*id.try_error());
+            }
+            ids.insert(id.take_value());
+        }
+        if (object.gameUi && !object.gameUi->textureAssetId.empty())
+        {
+            auto id = AssetId::parse(object.gameUi->textureAssetId, AssetKind::Texture);
+            if (!id.has_value())
+            {
+                return Result<std::vector<AssetId>>::failure(*id.try_error());
+            }
+            ids.insert(id.take_value());
+        }
         if (object.mesh)
         {
             auto id = AssetId::parse(object.mesh->assetId, AssetKind::Model);
@@ -96,6 +114,83 @@ SceneStreaming::~SceneStreaming()
             entry.second.parse->stop.request_stop();
         }
     }
+}
+
+std::optional<RenderAmbientLight> SceneStreaming::fallback_ambient() const noexcept
+{
+    for (const auto &[ticket, request] : m_requests)
+    {
+        if (request.instance && !request.isPrefab)
+        {
+            return request.ambient;
+        }
+    }
+    return {};
+}
+
+std::optional<float> SceneStreaming::clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept
+{
+    for (const auto &model : m_published.models)
+    {
+        if (model && model->asset.assetId == a_id && model->mesh && model->mesh->skin())
+        {
+            const auto &clips = model->mesh->skin()->clips;
+            if (a_clip < clips.size())
+            {
+                return clips[a_clip].durationSeconds;
+            }
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
+const EffectResource *SceneStreaming::effect(std::string_view a_id) const noexcept
+{
+    const auto find = [&](const auto &a_effects) -> const EffectResource *
+    {
+        for (const auto &effect : a_effects)
+        {
+            if (effect && effect->asset.assetId == a_id)
+            {
+                return effect.get();
+            }
+        }
+        return nullptr;
+    };
+    if (const auto *effect = find(m_config.startupEffects))
+    {
+        return effect;
+    }
+    for (const auto &[ticket, request] : m_requests)
+    {
+        if (request.instance)
+        {
+            if (const auto *effect = find(request.effects))
+            {
+                return effect;
+            }
+        }
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const TextureResource> SceneStreaming::sprite(std::string_view a_id) const noexcept
+{
+    for (const auto &[ticket, request] : m_requests)
+    {
+        if (request.instance)
+        {
+            for (const auto &texture : request.sprites)
+            {
+                if (texture->assetId == a_id)
+                {
+                    return texture;
+                }
+            }
+        }
+    }
+    return {};
 }
 
 ScriptSceneServices SceneStreaming::services()
@@ -416,6 +511,26 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
         {
             a_request.assets.materials.push_back(std::move(*material));
         }
+        else if (const auto *effect = std::get_if<std::shared_ptr<const EffectResource>>(&resource); effect && *effect)
+        {
+            for (const auto &texture : (*effect)->textures)
+            {
+                if (!texture || texture->data.isCube)
+                {
+                    return readyResult::failure({ErrorCategory::InvalidArgument, "SceneStreaming.effect_texture"});
+                }
+                a_request.sprites.push_back(texture);
+            }
+            a_request.effects.push_back(*effect);
+        }
+        else if (auto *texture = std::get_if<std::shared_ptr<const TextureResource>>(&resource); texture && *texture)
+        {
+            if ((*texture)->data.isCube)
+            {
+                return readyResult::failure({ErrorCategory::InvalidArgument, "SceneStreaming.ui_texture"});
+            }
+            a_request.sprites.push_back(std::move(*texture));
+        }
         else
         {
             return readyResult::failure({ErrorCategory::InvalidState, "SceneStreaming.dependency_kind"});
@@ -492,6 +607,29 @@ Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
             return R::failure(std::move(*removed.try_error()));
         }
         throw;
+    }
+    // 旧 IPC が起動 Scene と同じ Object ID を別 Instance へ誤配信しないよう対象を明示する
+    if (m_config.hasPlayInspector && !m_warnedInspector)
+    {
+        m_warnedInspector = true;
+        a_scripts.warn("Play.inspector.startup_only: 追加 Scene と Prefab は Play Inspector の編集対象外です");
+    }
+    const auto &descriptor = scene.descriptor();
+    a_request.isPrefab = prefab != nullptr;
+    if (!prefab && descriptor.ambientLight)
+    {
+        a_request.ambient = RenderAmbientLight{descriptor.ambientLight->color, descriptor.ambientLight->intensity};
+    }
+    if (descriptor.skybox && !m_warnedSkybox)
+    {
+        m_warnedSkybox = true;
+        a_scripts.warn("SceneStreaming.skybox: 追加 Scene の Skybox と IBL の切替には未対応です");
+    }
+    if (!m_warnedAudio && std::ranges::any_of(descriptor.objects, [](const auto &a_object)
+        { return a_object.audioSource && a_object.audioSource->playOnStart; }))
+    {
+        m_warnedAudio = true;
+        a_scripts.warn("SceneStreaming.audio: 追加 Scene の音源は個別停止に未対応のため自動再生しません");
     }
     a_request.instance = instance;
     a_request.status = CUE_SCRIPT_ASSET_READY;
@@ -571,11 +709,13 @@ SceneStreaming::AssetSet SceneStreaming::collect_assets(const Request *a_additio
 
 Result<void> SceneStreaming::publish(const Request *a_addition, bool a_applyUnloads)
 {
+    auto next = collect_assets(a_addition, a_applyUnloads);
     if (!m_config.publishAssets)
     {
+        // 描画を Editor に委譲する Play も Clip の長さを同じ公開世代から解決する
+        m_published = std::move(next);
         return Result<void>::success();
     }
-    auto next = collect_assets(a_addition, a_applyUnloads);
     if (next.models == m_published.models && next.materials == m_published.materials)
     {
         return Result<void>::success();
@@ -609,6 +749,20 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
 {
     try
     {
+        // 最後の Object を破棄した Prefab は明示 Unload と同じ手順で要求枠と描画資源を返す
+        // 通常の Scene は空でも環境等を所有できるので自動では解放しない
+        for (auto &[ticket, request] : m_requests)
+        {
+            if (request.isPrefab && request.instance && !request.willUnload)
+            {
+                auto occupied = a_world.has_entities(*request.instance);
+                if (!occupied.has_value())
+                {
+                    return Result<void>::failure(*occupied.try_error());
+                }
+                request.willUnload = !*occupied.try_value();
+            }
+        }
         const auto hasUnload = m_willUnloadStartup || std::ranges::any_of(m_requests, [](const auto &a_entry)
         { return a_entry.second.willUnload; });
         if (hasUnload)
@@ -628,6 +782,7 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
                 }
                 m_startup.reset();
                 m_startupAssets = {};
+                m_config.startupEffects.clear();
                 m_willUnloadStartup = false;
             }
             for (auto &[ticket, request] : m_requests)

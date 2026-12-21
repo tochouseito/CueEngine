@@ -163,6 +163,8 @@ class World final
     [[nodiscard]] Result<std::string_view> object_id(EntityHandle a_entity) const;
     /// @brief Instance の生存 Entity の Handle を所有配列へ複写する。配列は後の生存を保証しない
     [[nodiscard]] Result<std::vector<EntityHandle>> entities(SceneInstanceHandle a_instance) const;
+    /// @brief Owner Thread の構造確定後、非 Active も含む未破棄 Entity の有無を走査せず返す
+    [[nodiscard]] Result<bool> has_entities(SceneInstanceHandle a_instance) const;
     /// @brief 非 Active を含む全生存 Entity を所有配列へ複写する。System の寿命追跡に使う
     [[nodiscard]] Result<std::vector<EntityHandle>> entities() const;
     /// @brief 世代を検証して Entity の実行対象状態を返す。Component 自身の状態は含めない
@@ -191,9 +193,13 @@ class World final
     {
         auto access = check_structure();
         if (!access.has_value())
+        {
             return Result<T *>::failure(*access.try_error());
+        }
         if (!live(a_entity))
+        {
             return Result<T *>::failure(invalid_handle("World.add_component"));
+        }
         try
         {
             auto permission = check_component_access(ecs::ComponentID<T>(), true);
@@ -219,7 +225,9 @@ class World final
     {
         auto result = find_component<T>(a_entity);
         if (result.has_value() && !*result.try_value())
+        {
             return Result<T *>::failure({ErrorCategory::InvalidArgument, "World.component_missing"});
+        }
         return result;
     }
     /// @brief Owner Thread で任意 Component を調べる。const 型は読み取り、欠損時は成功の nullptr を返す
@@ -227,9 +235,13 @@ class World final
     {
         auto access = check_access();
         if (!access.has_value())
+        {
             return Result<T *>::failure(*access.try_error());
+        }
         if (!live(a_entity))
+        {
             return Result<T *>::failure(invalid_handle("World.get_component"));
+        }
         try
         {
             using componentType = std::remove_const_t<T>;
@@ -253,7 +265,9 @@ class World final
     {
         auto component = get_component<T>(a_entity);
         if (!component.has_value())
+        {
             return Result<std::span<T>>::failure(*component.try_error());
+        }
         auto *storage = m_ecs->get_all_components<std::remove_const_t<T>>(m_entityStorage->slots[a_entity.index].entity);
         return Result<std::span<T>>::success(std::span<T>(*storage));
     }
@@ -262,9 +276,13 @@ class World final
     {
         auto access = check_access();
         if (!access.has_value())
+        {
             return access;
+        }
         if (!live(a_entity))
+        {
             return Result<void>::failure(invalid_handle("World.remove_component"));
+        }
         try
         {
             const bool willDefer = must_defer();
@@ -288,9 +306,13 @@ class World final
             }
             ScopedFlag mutation(m_isMutating);
             if constexpr (ecs::IsMultiComponent<T>::value)
+            {
                 m_ecs->remove_all_components<T>(m_entityStorage->slots[a_entity.index].entity);
+            }
             else
+            {
                 m_ecs->remove_component<T>(m_entityStorage->slots[a_entity.index].entity);
+            }
             if constexpr (std::is_same_v<T, CameraComponent> || std::is_same_v<T, TransformComponent>)
             {
                 if (m_mainCamera == a_entity)
@@ -317,16 +339,28 @@ class World final
         return for_each_impl<true, T...>(std::forward<F>(a_callback));
     }
 
+    /// @brief Owner の寿命照合用に、無効な Entity と Component も含めて Slot 順に列挙する
+    /// 借用期間と権限は for_each と同じ。削除予約済みの Entity は常に除外する
+    template <WorldComponent T, typename F>
+        requires(!ecs::IsMultiComponent<std::remove_const_t<T>>::value &&
+                 std::is_invocable_r_v<Result<void>, F &, EntityHandle, const T &>)
+    [[nodiscard]] Result<void> for_each_present(F &&a_callback)
+    {
+        return for_each_impl<true, const T>(std::forward<F>(a_callback), true);
+    }
+
   private:
     friend struct detail::WorldQueryTimingAccess;
 
     /// @brief 同じ選別・更新処理で走査方式だけを切り替え、全 Slot 走査との比較にも使う
     template <bool UseIndex, WorldComponent... T, typename F>
-    [[nodiscard]] Result<void> for_each_impl(F &&a_callback)
+    [[nodiscard]] Result<void> for_each_impl(F &&a_callback, bool a_includeInactive = false)
     {
         auto access = check_access();
         if (!access.has_value())
+        {
             return access;
+        }
         try
         {
             const std::array types{ecs::ComponentID<std::remove_const_t<T>>()...};
@@ -355,16 +389,17 @@ class World final
                 {
                     // 前の Callback が後続 Entity の有効状態や削除予約を変えられる
                     const auto &entry = m_entityStorage->slots[index];
-                    if (entry.state != SlotState::Live || !m_ecs->is_entity_active(entry.entity))
+                    if (entry.state != SlotState::Live || (!a_includeInactive && !m_ecs->is_entity_active(entry.entity)))
                     {
                         continue;
                     }
                     const auto components =
                         std::tuple<T *...>{m_ecs->get_component<std::remove_const_t<T>>(entry.entity)...};
-                    const bool isActive = std::apply([](auto *...a_values)
-                                                    { return ((a_values && a_values->is_active()) && ...); },
-                                                    components);
-                    if (!isActive)
+                    const bool matches = std::apply([a_includeInactive](auto *...a_values)
+                    {
+                        return ((a_values && (a_includeInactive || a_values->is_active())) && ...);
+                    }, components);
+                    if (!matches)
                     {
                         continue;
                     }
@@ -482,6 +517,7 @@ class World final
         std::uint64_t generation = 1;
         SlotState state = SlotState::Free;
         std::string sceneId;
+        std::size_t entityCount = 0;
     };
     class SystemAdapter;
     class SystemAccessScope;

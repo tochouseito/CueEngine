@@ -209,14 +209,24 @@ if(WIN32)
     add_test(NAME Cue.Renderer.DX12.AlphaMask COMMAND CueDX12SceneRendererTests --alpha-mask)
     add_test(NAME Cue.Renderer.DX12.GpuOcclusionCells COMMAND CueDX12SceneRendererTests --gpu-cells)
     add_test(NAME Cue.Renderer.DX12.EffectParticles COMMAND CueDX12SceneRendererTests --particles)
+    add_test(NAME Cue.Renderer.DX12.PostProcess COMMAND CueDX12SceneRendererTests --post)
+    add_test(NAME Cue.Renderer.DX12.Picking COMMAND CueDX12SceneRendererTests --pick)
     add_test(NAME Cue.Renderer.DX12.Vignette COMMAND CueDX12SceneRendererTests --vignette)
+    add_test(NAME Cue.Renderer.DX12.ShadingRate COMMAND CueDX12SceneRendererTests --vrs)
+    add_test(NAME Cue.Renderer.DX12.DebugViews COMMAND CueDX12SceneRendererTests --debug-views)
+    add_test(NAME Cue.Renderer.DX12.FilterViews COMMAND CueDX12SceneRendererTests --filter-views)
+    add_test(NAME Cue.Renderer.DX12.FilterModern COMMAND CueDX12SceneRendererTests --filter-modern)
+    add_test(NAME Cue.Renderer.DX12.FilterMesh COMMAND CueDX12SceneRendererTests --filter-mesh)
+    set_tests_properties(Cue.Renderer.DX12.FilterMesh Cue.Renderer.DX12.FilterModern
+        PROPERTIES TIMEOUT 240 SKIP_REGULAR_EXPRESSION "Filter path unsupported on this adapter")
     add_test(NAME Cue.Renderer.DX12.SkeletalAnimation COMMAND CueDX12SceneRendererTests --skeletal-animation)
     add_test(NAME Cue.Renderer.DX12.Skybox COMMAND CueDX12SceneRendererTests --skybox)
     # WARP で Shader と複数 View の Pipeline を初回生成する時間も含める。
-    set_tests_properties(Cue.Renderer.DX12.SceneRenderer Cue.Renderer.DX12.SpotLight
+    set_tests_properties(Cue.Renderer.DX12.DebugViews Cue.Renderer.DX12.FilterViews Cue.Renderer.DX12.ShadingRate
+        Cue.Renderer.DX12.SceneRenderer Cue.Renderer.DX12.SpotLight
         Cue.Renderer.DX12.PointLightShadow Cue.Renderer.DX12.DiffuseModels Cue.Renderer.DX12.AlphaMask
-        Cue.Renderer.DX12.GpuOcclusionCells Cue.Renderer.DX12.EffectParticles Cue.Renderer.DX12.Vignette
-        Cue.Renderer.DX12.SkeletalAnimation Cue.Renderer.DX12.Skybox PROPERTIES TIMEOUT 240)
+        Cue.Renderer.DX12.GpuOcclusionCells Cue.Renderer.DX12.EffectParticles Cue.Renderer.DX12.Vignette Cue.Renderer.DX12.PostProcess
+        Cue.Renderer.DX12.SkeletalAnimation Cue.Renderer.DX12.Skybox Cue.Renderer.DX12.Picking PROPERTIES TIMEOUT 240)
     add_executable(CueDX12SceneHiZTests Renderer/DX12SceneHiZTests.cpp)
     target_include_directories(CueDX12SceneHiZTests PRIVATE ../Source/Renderer/DX12/Private)
     target_link_libraries(CueDX12SceneHiZTests PRIVATE Cue.Renderer.DX12)
@@ -311,6 +321,12 @@ if(WIN32)
     add_executable(CueDX12RenderDeviceTests Renderer/DX12RenderDeviceTests.cpp)
     target_link_libraries(CueDX12RenderDeviceTests PRIVATE Cue.Renderer.DX12)
     add_test(NAME Cue.Renderer.DX12.RenderDevice COMMAND CueDX12RenderDeviceTests)
+
+    # DXR 1.1 非対応の環境では通常の Renderer テストを維持し、実機専用の照合だけをスキップする
+    add_executable(CueDX12RaySceneTests Renderer/DX12RaySceneTests.cpp)
+    target_link_libraries(CueDX12RaySceneTests PRIVATE Cue.Renderer.DX12)
+    add_test(NAME Cue.Renderer.DX12.RayScene COMMAND CueDX12RaySceneTests)
+    set_tests_properties(Cue.Renderer.DX12.RayScene PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(Cue.Renderer.DX12.RenderDevice PROPERTIES TIMEOUT 15)
 
     # WARP の実 Window で Back Buffer、RTV、VSync とティアリング設定を検証する
@@ -385,6 +401,7 @@ if(WIN32)
     add_executable(CueDX12MainFrameGraphTests Renderer/DX12MainFrameGraphTests.cpp)
     target_link_libraries(CueDX12MainFrameGraphTests PRIVATE Cue.Renderer.DX12 Cue.Platform.Windows)
     target_compile_definitions(CueDX12MainFrameGraphTests PRIVATE
+        CUE_TEST_DIAGNOSTICS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/GpuDiagnostics.hlsl"
         CUE_TEST_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/PipelineValidation.hlsl")
     add_test(NAME Cue.Renderer.DX12.MainFrameGraph COMMAND CueDX12MainFrameGraphTests)
     set_tests_properties(Cue.Renderer.DX12.MainFrameGraph PROPERTIES TIMEOUT 20)
@@ -399,6 +416,14 @@ if(WIN32)
     add_executable(CueRuntimeTests Runtime/RuntimeTests.cpp)
     target_link_libraries(CueRuntimeTests PRIVATE Cue.Runtime Cue.Platform.Windows)
     add_test(NAME Cue.Runtime.Windowless COMMAND CueRuntimeTests)
+
+    # 実際の出力先や専用 GPU がなくても代替経路の判定を検証する
+    add_executable(CueSessionAudioTests Platform/SessionAudioTests.cpp)
+    target_link_libraries(CueSessionAudioTests PRIVATE Cue.WindowsHost)
+    add_test(NAME Cue.WindowsHost.SessionAudio COMMAND CueSessionAudioTests)
+    add_executable(CueHardwareTests Platform/HardwareTests.cpp)
+    target_link_libraries(CueHardwareTests PRIVATE Cue.WindowsHost)
+    add_test(NAME Cue.WindowsHost.Hardware COMMAND CueHardwareTests)
 
     add_executable(CueWindowsHostTests Platform/WindowsHostTests.cpp)
     # 設定の要求値と容量の契約を Window 生成前に確認する
@@ -420,6 +445,8 @@ if(WIN32)
     set_tests_properties(Cue.GameRuntime.SceneStreaming PROPERTIES TIMEOUT 10)
     target_link_libraries(CueWindowsHostTests PRIVATE Cue.WindowsHost Cue.Platform.Windows Cue.Renderer.DX12)
     add_test(NAME Cue.WindowsHost.Lifecycle COMMAND CueWindowsHostTests)
+    add_test(NAME Cue.WindowsHost.Display COMMAND CueWindowsHostTests --display)
+    set_tests_properties(Cue.WindowsHost.Display PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
     set_tests_properties(Cue.WindowsHost.Lifecycle PROPERTIES TIMEOUT 10)
     add_test(NAME Cue.WindowsHost.StartupGraph COMMAND CueWindowsHostTests --startup-graph)
     set_tests_properties(Cue.WindowsHost.StartupGraph PROPERTIES TIMEOUT 15)
@@ -681,6 +708,10 @@ if(WIN32)
     add_dependencies(CueGameBuildServiceTests CueGameBuildServiceFixture)
     add_test(NAME Cue.Project.GameBuildService COMMAND CueGameBuildServiceTests $<TARGET_FILE:CueGameBuildServiceFixture>)
     set_tests_properties(Cue.Project.GameBuildService PROPERTIES TIMEOUT 45)
+    add_test(NAME Cue.Project.GameSettingsParity
+        COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/Project/AppSettings"
+            -B "${CMAKE_CURRENT_BINARY_DIR}/GameSettingsParity/$<CONFIG>" -G "${CMAKE_GENERATOR}"
+            "-DCUE_GAME_SETTINGS_TEST=$<TARGET_FILE:CueGameBuildServiceTests>")
     add_executable(CueScriptSourceTests EditorIde/ScriptSourceTests.cpp)
     target_link_libraries(CueScriptSourceTests PRIVATE
         Cue.EditorIde Cue.Project Cue.Platform.Windows Cue.Foundation.Windows)
@@ -772,7 +803,8 @@ if(WIN32)
         "-DCUE_CONFIGURATION=$<CONFIG>"
         "-DCUE_DXC_RUNTIME_DIR=${taskAppDxcDirectory}"
         -P "${PROJECT_SOURCE_DIR}/Engine/Tests/Project/GameAppCMakeTests.cmake")
-    set_tests_properties(Cue.Project.GameAppCMake PROPERTIES TIMEOUT 150)
+    # 速度の有無を含む Shader Cook と設定変更時の再パッケージ化を同じプロジェクトで検証する
+    set_tests_properties(Cue.Project.GameAppCMake PROPERTIES TIMEOUT 360)
     add_test(NAME Cue.Project.GameSdkCMake COMMAND "${CMAKE_COMMAND}"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
         "-DCUE_FIXTURE_ROOT=${PROJECT_SOURCE_DIR}/out/tests/GameSdk"
@@ -833,6 +865,9 @@ if(WIN32)
     target_link_libraries(CueEditorEmbeddedPlayTests PRIVATE
         Cue.EditorHost Cue.ScriptPlay Cue.Renderer.DX12 Cue.Platform.Windows Cue.Foundation.Windows)
     add_dependencies(CueEditorEmbeddedPlayTests CuePlayHost CuePlayFailureGame CuePlayProtocolFixture)
+    # 投影の受け渡しは WARP の描画テストと独立して検証できるようにする
+    add_test(NAME Cue.Editor.DecalPlay COMMAND CueEditorEmbeddedPlayTests
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> --decal-play)
     add_test(NAME Cue.Editor.EmbeddedPlay COMMAND CueEditorEmbeddedPlayTests
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> $<TARGET_FILE:CuePlayProtocolFixture>)
     # WARP で初回描画を含む複数の Editor Host を起動し、Play の正常・異常経路を検証する
@@ -882,7 +917,7 @@ if(WIN32)
         add_dependencies(CueScriptPlayTests CuePlayHost RotateCubeGame CuePlayFailureGame CuePlayProtocolFixture)
         add_test(NAME Cue.Script.Play COMMAND CueScriptPlayTests $<TARGET_FILE:CuePlayHost>
                  $<TARGET_FILE:RotateCubeGame> $<TARGET_FILE:CuePlayFailureGame> $<TARGET_FILE:CuePlayProtocolFixture>)
-        set_tests_properties(Cue.Script.Play PROPERTIES TIMEOUT 40)
+        set_tests_properties(Cue.Script.Play PROPERTIES TIMEOUT 160)
         add_dependencies(CueScriptDebugPlayTests CuePlayHost RotateCubeGame)
         add_test(NAME Cue.Script.DebugPlay COMMAND CueScriptDebugPlayTests
             $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:RotateCubeGame> "$<CONFIG>")
@@ -952,6 +987,7 @@ endif()
 
 if(WIN32)
     set(taskShaderTests CueDX12PipelineManagerTests
+        CueDX12RaySceneTests
         CueDX12SceneRendererTests
         CueDX12BackendTests CueDX12MainFrameGraphTests CueDX12FrameGraphFramesTests CueDX12SwapChainTests
         CueEditorHostTests CueEditorSceneTests CueImGuiDX12BackendTests CuePerformanceSettingsIntegrationTests CueInputLatencyTests

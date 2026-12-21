@@ -5,8 +5,11 @@
 #include <string>
 #include <string_view>
 
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/Path.h>
+#include <RenderData/SceneDisplay.h>
 #include <RenderData/SceneLightingMode.h>
+#include <RenderData/SceneResourceSettings.h>
 #include <Script/InputActionMap.h>
 
 namespace cue
@@ -38,6 +41,9 @@ struct GameStartupConfig final
     bool useScreenEdgeLod = false;
     bool useBillboardLod = false;
     bool isVignetteEnabled = false;
+    ScenePostProcess postProcess;
+    DisplaySettings display;
+    SceneResourceSettings sceneResources;
 };
 
 /// @brief 上限 64 KiB の所有設定を解釈する。未知・重複・欠損・不正値を拒否する

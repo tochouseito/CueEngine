@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #include <Script/Behaviour.h>
 #include <Script/DataTable.h>
@@ -16,6 +17,54 @@ namespace
 CueScriptString borrow(std::string_view a_text) noexcept
 {
     return {a_text.data(), static_cast<std::uint32_t>(a_text.size())};
+}
+
+/// @brief ABI のヒット結果を Script 側の所有値に変換する
+[[nodiscard]] Result<std::optional<ScriptRayHit>> cast_result(Result<void> a_status, const CueScriptRayHit &a_hit)
+{
+    using castResult = Result<std::optional<ScriptRayHit>>;
+    if (!a_status.has_value())
+    {
+        return castResult::failure(*a_status.try_error());
+    }
+    if (a_hit.entity.world == 0)
+    {
+        return castResult::success(std::nullopt);
+    }
+    return castResult::success(ScriptRayHit{a_hit.entity, {a_hit.position[0], a_hit.position[1], a_hit.position[2]},
+        {a_hit.normal[0], a_hit.normal[1], a_hit.normal[2]}, a_hit.distance});
+}
+
+/// @brief v19 の照会窓口を通して Layer Mask と形状を World へ渡す
+[[nodiscard]] Result<std::optional<ScriptRayHit>> query_cast(const CueScriptEngineApi &a_api, CueScriptEntity a_ignored,
+                                                            const CueScriptPhysicsCast &a_cast)
+{
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, physics_cast) + sizeof(CueScriptEngineApi::physics_cast);
+    if (a_api.structSize < k_fieldEnd || !a_api.physics_cast)
+    {
+        return Result<std::optional<ScriptRayHit>>::failure({ErrorCategory::InvalidState, "Script.physics_cast.unavailable"});
+    }
+    CueScriptRayHit hit{};
+    auto status = script_result(a_api.physics_cast(a_api.context, a_ignored, &a_cast, &hit));
+    return cast_result(std::move(status), hit);
+}
+
+/// @brief Engine が借用させた配列を Script のメモリへコピーする
+std::uint32_t CUE_SCRIPT_CALL collect_overlap(void *a_output, const CueScriptEntity *a_entities,
+                                              std::uint32_t a_count) noexcept
+{
+    try
+    {
+        if (a_count != 0)
+        {
+            static_cast<std::vector<CueScriptEntity> *>(a_output)->assign(a_entities, a_entities + a_count);
+        }
+        return 1;
+    }
+    catch (const std::bad_alloc &)
+    {
+        return 0;
+    }
 }
 } // namespace
 
@@ -77,16 +126,52 @@ Result<std::optional<ScriptRayHit>> GameObject::raycast(math::float3 a_origin, m
     CueScriptRayHit hit{};
     auto cast = script_result(m_api.raycast(m_api.context, m_entity, origin, direction, a_distance,
                                             a_includeTriggers ? 1u : 0u, &hit));
-    if (!cast.has_value())
+    return cast_result(std::move(cast), hit);
+}
+
+Result<std::optional<ScriptRayHit>> GameObject::raycast_filtered(math::float3 a_origin, math::float3 a_direction,
+    float a_distance, ScriptPhysicsFilter a_filter) const
+{
+    return query_cast(m_api, m_entity, {{a_origin.x, a_origin.y, a_origin.z},
+        {a_direction.x, a_direction.y, a_direction.z}, a_distance, 0.0f, 0.0f, 0u,
+        a_filter.includesTriggers ? 1u : 0u, a_filter.layers});
+}
+
+Result<std::optional<ScriptRayHit>> GameObject::sphere_cast(math::float3 a_origin, float a_radius,
+    math::float3 a_direction, float a_distance, ScriptPhysicsFilter a_filter) const
+{
+    return query_cast(m_api, m_entity, {{a_origin.x, a_origin.y, a_origin.z},
+        {a_direction.x, a_direction.y, a_direction.z}, a_distance, a_radius, 0.0f, 1u,
+        a_filter.includesTriggers ? 1u : 0u, a_filter.layers});
+}
+
+Result<std::optional<ScriptRayHit>> GameObject::capsule_cast(math::float3 a_origin, float a_radius, float a_halfHeight,
+    math::float3 a_direction, float a_distance, ScriptPhysicsFilter a_filter) const
+{
+    return query_cast(m_api, m_entity, {{a_origin.x, a_origin.y, a_origin.z},
+        {a_direction.x, a_direction.y, a_direction.z}, a_distance, a_radius, a_halfHeight, 2u,
+        a_filter.includesTriggers ? 1u : 0u, a_filter.layers});
+}
+
+Result<std::vector<CueScriptEntity>> GameObject::overlap_box(math::float3 a_center, math::float3 a_halfExtents,
+                                                             ScriptPhysicsFilter a_filter) const
+{
+    using overlapResult = Result<std::vector<CueScriptEntity>>;
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, overlap_box) + sizeof(CueScriptEngineApi::overlap_box);
+    if (m_api.structSize < k_fieldEnd || !m_api.overlap_box)
     {
-        return rayResult::failure(*cast.try_error());
+        return overlapResult::failure({ErrorCategory::InvalidState, "Script.overlap_box.unavailable"});
     }
-    if (hit.entity.world == 0)
+    const float center[]{a_center.x, a_center.y, a_center.z};
+    const float extent[]{a_halfExtents.x, a_halfExtents.y, a_halfExtents.z};
+    std::vector<CueScriptEntity> entities;
+    auto queried = script_result(m_api.overlap_box(m_api.context, m_entity, center, extent,
+        a_filter.layers, a_filter.includesTriggers ? 1u : 0u, &entities, collect_overlap));
+    if (!queried.has_value())
     {
-        return rayResult::success(std::nullopt);
+        return overlapResult::failure(*queried.try_error());
     }
-    return rayResult::success(ScriptRayHit{hit.entity, {hit.position[0], hit.position[1], hit.position[2]},
-                                          {hit.normal[0], hit.normal[1], hit.normal[2]}, hit.distance});
+    return overlapResult::success(std::move(entities));
 }
 
 Result<void> GameObject::add_force(math::float3 a_force) const
@@ -122,6 +207,17 @@ Result<void> GameObject::play_animation(std::uint16_t a_clip, ScriptAnimationOpt
                                               a_options.transitionSeconds, a_options.isLooping ? 1u : 0u));
 }
 
+Result<void> GameObject::set_animation_speed(float a_speed) const
+{
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, set_animation_speed) +
+                               sizeof(CueScriptEngineApi::set_animation_speed);
+    if (m_api.structSize < k_fieldEnd || !m_api.set_animation_speed)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.set_animation_speed.unavailable"});
+    }
+    return script_result(m_api.set_animation_speed(m_api.context, m_entity, a_speed));
+}
+
 Result<void> GameObject::set_animation_playing(bool a_playing) const
 {
     constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, set_animation_playing) +
@@ -141,6 +237,69 @@ Result<void> GameObject::seek_animation(float a_seconds) const
         return Result<void>::failure({ErrorCategory::InvalidState, "Script.seek_animation.unavailable"});
     }
     return script_result(m_api.seek_animation(m_api.context, m_entity, a_seconds));
+}
+
+Result<DisplaySettings> GameObject::display_settings() const
+{
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, get_display_settings) +
+                                sizeof(CueScriptEngineApi::get_display_settings);
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_19 || m_api.structSize < k_fieldEnd || !m_api.get_display_settings)
+    {
+        return Result<DisplaySettings>::failure({ErrorCategory::InvalidState, "Script.display.unavailable"});
+    }
+    CueScriptDisplaySettings value{};
+    auto result = script_result(m_api.get_display_settings(m_api.context, &value));
+    if (!result.has_value())
+    {
+        return Result<DisplaySettings>::failure(*result.try_error());
+    }
+    return Result<DisplaySettings>::success({value.width, value.height, value.maxFps, static_cast<DisplayMode>(value.mode),
+                                             value.monitor, value.refreshHz, value.aspectWidth, value.aspectHeight,
+                                             value.vsync != 0, value.tearing != 0});
+}
+
+Result<void> GameObject::set_display_settings(const DisplaySettings &a_display) const
+{
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, set_display_settings) +
+                                sizeof(CueScriptEngineApi::set_display_settings);
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_19 || m_api.structSize < k_fieldEnd || !m_api.set_display_settings)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.display.unavailable"});
+    }
+    const CueScriptDisplaySettings value{a_display.width, a_display.height, a_display.maxFps,
+                                         static_cast<std::uint32_t>(a_display.mode), a_display.monitor,
+                                         a_display.refreshHz, a_display.aspectWidth, a_display.aspectHeight,
+                                         a_display.isVSyncEnabled, a_display.isTearingAllowed};
+    return script_result(m_api.set_display_settings(m_api.context, &value));
+}
+
+/// @brief 旧 ABI の末尾を参照せず、機能の非対応と問い合わせ自体の失敗を分ける
+Result<HardwareFeatureStatus> GameObject::hardware_status(HardwareFeature a_feature) const
+{
+    using Status = Result<HardwareFeatureStatus>;
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, get_hardware_status) +
+                                sizeof(CueScriptEngineApi::get_hardware_status);
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_20 || m_api.structSize < k_fieldEnd || !m_api.get_hardware_status)
+    {
+        return Status::failure({ErrorCategory::InvalidState, "Script.hardware.unavailable"});
+    }
+    if (a_feature >= HardwareFeature::Count)
+    {
+        return Status::failure({ErrorCategory::InvalidArgument, "Script.hardware.feature"});
+    }
+    CueScriptHardwareStatus value{};
+    auto result = script_result(m_api.get_hardware_status(m_api.context, static_cast<std::uint32_t>(a_feature), &value));
+    if (!result.has_value())
+    {
+        return Status::failure(*result.try_error());
+    }
+    if (value.isSupported > 1 || value.isAvailable > 1 || value.isRequested > 1 || value.isEnabled > 1 ||
+        value.reason >= static_cast<std::uint32_t>(HardwareReason::Count))
+    {
+        return Status::failure({ErrorCategory::InvalidState, "Script.hardware.status"});
+    }
+    return Status::success({value.isSupported != 0, value.isAvailable != 0, value.isRequested != 0,
+                            value.isEnabled != 0, static_cast<HardwareReason>(value.reason)});
 }
 
 Result<float> GameObject::ui_value() const

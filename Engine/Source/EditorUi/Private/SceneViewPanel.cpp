@@ -5,6 +5,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -217,7 +218,7 @@ struct SceneToolbarLabels final
 {
     std::array<const char *, 3> display;
     std::array<const char *, 3> transform;
-    std::array<const char *, 2> axes{"World", "Local"};
+    std::array<const char *, 3> axes{"World", "Local", "Snap###GizmoSnap"};
 };
 
 /// @brief Checkbox と RadioButton の表示幅を求める。Label の内部 ID は計測に含めない
@@ -249,7 +250,7 @@ int toolbar_row(std::span<const char *const> a_labels, float a_width, Draw a_dra
 
 /// @brief 操作部を左上に収める。狭い画像では行を増やし、収まらない高さは画像端で Clip する
 [[nodiscard]] std::optional<ImRect> toolbar_bounds(const ImRect &a_image, const SceneToolbarLabels &a_labels,
-                                                  bool a_hasTransform)
+                                                  bool a_hasTransform, bool a_showSnap)
 {
     const float availableWidth = a_image.GetWidth() - 2.0f * k_toolbarInset;
     const float availableHeight = a_image.GetHeight() - 2.0f * k_toolbarInset;
@@ -269,7 +270,10 @@ int toolbar_row(std::span<const char *const> a_labels, float a_width, Draw a_dra
     float desiredWidth = rowWidth(a_labels.display);
     if (a_hasTransform)
     {
-        desiredWidth = (std::max)({desiredWidth, rowWidth(a_labels.transform), rowWidth(a_labels.axes)});
+        // 小さい Scene View で操作部が中央の軸に被らないよう、Snap のラベル位置に刻み幅を収める
+        const auto extraWidth = a_showSnap ? (std::max)(0.0f, ImGui::GetFontSize() * 5.5f -
+            ImGui::CalcTextSize(a_labels.axes.back(), nullptr, true).x) : 0.0f;
+        desiredWidth = (std::max)({desiredWidth, rowWidth(a_labels.transform), rowWidth(a_labels.axes) + extraWidth});
     }
     const float width = (std::min)(availableWidth, std::ceil(desiredWidth) + 2.0f * k_toolbarPadding.x);
     const float contentWidth = width - 2.0f * k_toolbarPadding.x;
@@ -348,19 +352,42 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
 
     // ImGuizmo の Scale は常に Local 軸に沿う。移動・回転へ戻すと直前の設定を使う
     const bool isScaling = a_state.sceneGizmoMode == Mode::Scale;
-    const EditorDisabledScope localOnly(isScaling);
     toolbar_row(a_labels.axes, width, [&](std::size_t a_index, bool a_sameLine)
     {
         if (a_sameLine)
         {
             ImGui::SameLine();
         }
+        if (a_index == 2)
+        {
+            ImGui::Checkbox(a_state.snapGizmo ? "###GizmoSnap" : a_labels.axes[a_index], &a_state.snapGizmo);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+            {
+                ImGui::SetTooltip("%s", a_context.text("Hold Ctrl to snap temporarily", "Ctrl で一時的にスナップ"));
+            }
+            return;
+        }
+        const EditorDisabledScope localOnly(isScaling);
         const bool local = a_index == 1;
         if (ImGui::RadioButton(a_labels.axes[a_index], local == (isScaling || a_state.isSceneGizmoLocal)))
         {
             a_state.isSceneGizmoLocal = local;
         }
     });
+    if (a_state.snapGizmo && !ImGui::IsItemEdited())
+    {
+        ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+        const bool rotating = a_state.sceneGizmoMode == Mode::Rotate;
+        auto &step = a_state.snapIncrements[static_cast<std::size_t>(a_state.sceneGizmoMode)];
+        float candidate = step;
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::DragFloat("##GizmoIncrement", &candidate, rotating ? 0.5f : 0.01f, 0.001f,
+                             rotating ? 180.0f : 1000.0f, rotating ? "%g deg" : isScaling ? "%g x" : "%g m",
+                             ImGuiSliderFlags_AlwaysClamp) && std::isfinite(candidate) && candidate > 0.0f)
+        {
+            step = candidate;
+        }
+    }
 }
 
 /// @brief 画角外の端点を Clip 空間で切り、視錐台のうち画像に見える線分だけを返す
@@ -622,7 +649,12 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
                            : a_state.sceneGizmoMode == Mode::Rotate  ? ImGuizmo::ROTATE
                                                                    : ImGuizmo::SCALE;
     const auto mode = a_state.isSceneGizmoLocal ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
-    const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data());
+    // 移動は距離、回転は度数、拡縮はドラッグ開始時からの倍率を使う
+    const auto step = a_state.snapIncrements[static_cast<std::size_t>(a_state.sceneGizmoMode)];
+    const std::array steps{step, step, step};
+    const bool shouldSnap = a_state.snapGizmo || ImGui::GetIO().KeyCtrl;
+    const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data(), nullptr,
+                                             shouldSnap ? steps.data() : nullptr);
     // Widget は別 Window で Mouse Release を処理しない場合があるため、UI 側でも確定を判定する
     const bool isUsing = ImGuizmo::IsUsing() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
     if (!isEditing && (isUsing || changed))
@@ -694,6 +726,7 @@ void pick_scene_object(EditorUiState &a_state, std::vector<EditorAction> &a_acti
             pick.ndc = {2.0f * (mouse.x - a_image.Min.x) / a_image.GetWidth() - 1.0f,
                         1.0f - 2.0f * (mouse.y - a_image.Min.y) / a_image.GetHeight()};
             pick.cameraObjectId = a_hoveredCamera;
+            pick.selectionMode = ImGui::GetIO().KeyCtrl ? EditorSelectionMode::Toggle : EditorSelectionMode::Replace;
             pick.activeId = ImGui::GetID("##SceneViewPick");
             ImGui::SetActiveID(pick.activeId, ImGui::GetCurrentWindow());
             ImGui::KeepAliveID(pick.activeId);
@@ -715,6 +748,7 @@ void pick_scene_object(EditorUiState &a_state, std::vector<EditorAction> &a_acti
                          dx * dx + dy * dy <= io.MouseDragThreshold * io.MouseDragThreshold &&
                          !ImGui::IsMouseDragPastThreshold(button);
     const auto ndc = pick.ndc;
+    const auto selectionMode = pick.selectionMode;
     auto cameraObjectId = std::move(pick.cameraObjectId);
     clear_scene_pick(pick);
     if (!isClick)
@@ -726,6 +760,7 @@ void pick_scene_object(EditorUiState &a_state, std::vector<EditorAction> &a_acti
     action.kind = EditorActionKind::PickSceneObject;
     action.objectId = std::move(cameraObjectId);
     action.scenePickNdc = ndc;
+    action.selectionMode = selectionMode;
     a_actions.push_back(std::move(action));
 }
 } // namespace
@@ -785,6 +820,18 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
         ImGui::TextUnformatted(a_context.text("Scene View unavailable.", "シーンビューを利用できません。"));
         return false;
     }
+    // 診断用に描画経路を勝手に変更せず、必要な設定をメニューに表示する
+    const auto available = [&](SceneDisplay a_mode)
+    {
+        return (a_mode != SceneDisplay::GBuffer || a_context.hasSceneGBuffer) &&
+               (a_mode != SceneDisplay::MeshletId || (a_context.usesSceneMeshShader && !a_state.isSceneWireframe));
+    };
+    if (!available(a_state.sceneDisplay))
+    {
+        a_state.sceneDisplay = SceneDisplay::Lit;
+    }
+    // GBuffer の 6 タイルに対して通常の全画面座標で選択や Gizmo 操作を行わない
+    const bool isOverview = a_state.sceneDisplay == SceneDisplay::GBuffer;
     const bool isVisible = draw_view_image(a_context, a_context.sceneTextureId);
     const ImRect image{ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
     const bool isImageHovered = isVisible && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
@@ -795,15 +842,27 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
          a_context.text("Bones###SceneBones", "ボーン###SceneBones")},
         {a_context.text("Move###GizmoMove", "移動###GizmoMove"),
          a_context.text("Rotate###GizmoRotate", "回転###GizmoRotate"),
-         a_context.text("Scale###GizmoScale", "拡縮###GizmoScale")}};
-    const bool hasTransform = a_state.showSceneGizmos && a_context.sceneViewSelection && !a_context.isPlaying;
-    const auto toolbar = isVisible ? toolbar_bounds(image, labels, hasTransform) : std::nullopt;
-    const bool isToolbarInput = is_toolbar_pointer_input(a_state, toolbar);
+         a_context.text("Scale###GizmoScale", "拡縮###GizmoScale")},
+        {"World", "Local", a_context.text("Snap###GizmoSnap", "スナップ###GizmoSnap")}};
+    const bool hasTransform = !isOverview && a_state.showSceneGizmos && a_context.sceneViewSelection && !a_context.isPlaying;
+    const auto toolbar = isVisible ? toolbar_bounds(image, labels, hasTransform, a_state.snapGizmo) : std::nullopt;
+    const float width = 158.0f * ImGui::GetFontSize() / 16.0f;
+    ImVec2 menuPosition{image.Max.x - width - k_toolbarInset, image.Min.y + k_toolbarInset};
+    if (toolbar && menuPosition.x <= toolbar->Max.x)
+    {
+        // Game View と左右に並べたときも表示切替を操作できるようにする
+        menuPosition.y = toolbar->Max.y + ImGui::GetStyle().ItemSpacing.y;
+    }
+    const bool hasDisplayMenu = isVisible && menuPosition.x >= image.Min.x &&
+                                menuPosition.y + ImGui::GetFrameHeight() <= image.Max.y;
+    const bool isDisplayInput = hasDisplayMenu && ImGui::IsMouseHoveringRect(
+        menuPosition, {image.Max.x - k_toolbarInset, menuPosition.y + ImGui::GetFrameHeight()});
+    const bool isToolbarInput = is_toolbar_pointer_input(a_state, toolbar) || isDisplayInput;
     const bool isCameraInput = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
                                ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
                                ImGui::IsMouseReleased(ImGuiMouseButton_Right) ||
                                ImGui::IsMouseReleased(ImGuiMouseButton_Middle) || ImGui::GetIO().MouseWheel != 0.0f;
-    const bool isPickBlocked = !isVisible || a_isInputBlocked || a_context.isPlayBusy || isToolbarInput ||
+    const bool isPickBlocked = isOverview || !isVisible || a_isInputBlocked || a_context.isPlayBusy || isToolbarInput ||
                                isCameraInput || ImGui::IsDragDropActive() || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     const bool isPickPress = isImageHovered && !isPickBlocked && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
     if (isPickPress && ImGui::GetInputTextState(ImGui::GetActiveID()))
@@ -813,7 +872,7 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
     }
     bool isGizmoManipulating = false;
     std::string_view hoveredCamera;
-    if (isVisible && a_state.showSceneGizmos && a_context.sceneViewDebugCamera)
+    if (isVisible && !isOverview && a_state.showSceneGizmos && a_context.sceneViewDebugCamera)
     {
         auto &drawList = *ImGui::GetWindowDrawList();
         drawList.PushClipRect(image.Min, image.Max, true);
@@ -824,6 +883,20 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
             ~ClipScope() { drawList.PopClipRect(); }
         } clip{drawList};
         hoveredCamera = draw_scene_markers(a_context, drawList, image.Min, image.Max, isPickPress);
+        if (a_context.lastSurface)
+        {
+            // 記録時点の値を示す。ImGui Item を増やさず背後の画像をクリック可能にする
+            const auto &p = a_context.lastSurface->position;
+            const auto &n = a_context.lastSurface->normal;
+            char label[256]{};
+            std::snprintf(label, sizeof(label), "Hit  XYZ  %.3f  %.3f  %.3f\n     N    %.3f  %.3f  %.3f",
+                          p.x, p.y, p.z, n.x, n.y, n.z);
+            const auto size = ImGui::CalcTextSize(label);
+            const ImVec2 start{image.Min.x + 8.0f, image.Max.y - size.y - 16.0f};
+            drawList.AddRectFilled(start, {start.x + size.x + 12.0f, image.Max.y - 8.0f}, IM_COL32(17, 23, 33, 224),
+                                   4.0f);
+            drawList.AddText({start.x + 6.0f, start.y + 4.0f}, IM_COL32_WHITE, label);
+        }
         if (!a_isInputBlocked)
         {
             isGizmoManipulating = manipulate_scene_object(a_context, a_state, a_actions, drawList, image.Min, image.Max,
@@ -842,6 +915,93 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
     if (toolbar)
     {
         draw_scene_gizmo_toolbar(a_context, a_state, *toolbar, labels, hasTransform);
+    }
+    if (hasDisplayMenu)
+    {
+        // 診断表示は主 View のみに適用し、Game View の色と入力は独立させる
+        const std::array modes{
+            a_context.text("Lit", "通常"), a_context.text("Base Color", "ベースカラー"),
+            a_context.text("Normal", "法線"), a_context.text("Depth", "深度"),
+            a_context.text("Roughness", "粗さ"), a_context.text("Metallic", "金属度"),
+            a_context.text("Material ID", "マテリアル ID"), a_context.text("Cluster Lights", "クラスタ光源数"),
+            a_context.text("Direct Light", "直接光"), a_context.text("Indirect Light", "間接光"),
+            a_context.text("Mip Level", "ミップレベル"), a_context.text("SSAO", "環境遮蔽"),
+            a_context.text("Motion Vectors", "モーションベクトル"),
+            a_context.text("Emission", "発光"), a_context.text("Material AO", "マテリアルの遮蔽"),
+            a_context.text("Shading Model", "反射モデル"), a_context.text("Tangent", "接線"),
+            a_context.text("Anisotropy", "異方性反射"), a_context.text("Clear Coat", "クリアコート"),
+            a_context.text("Coat Roughness", "コートの粗さ"), a_context.text("Sheen", "布の光沢"),
+            a_context.text("Entity ID", "Entity ID"), a_context.text("Meshlet ID", "Meshlet ID"),
+            a_context.text("Overdraw", "重複描画"), a_context.text("VRS Regions", "VRS 領域"),
+            a_context.text("GBuffer", "GBuffer 一覧")};
+        static_assert(modes.size() == static_cast<std::size_t>(SceneDisplay::Count));
+        const auto cursor = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(menuPosition);
+        ImGui::SetNextItemWidth(width);
+        if (ImGui::BeginCombo("##SceneDisplay", modes[static_cast<std::size_t>(a_state.sceneDisplay)],
+                              ImGuiComboFlags_HeightLarge))
+        {
+            for (std::size_t index = 0; index < modes.size(); ++index)
+            {
+                const auto mode = static_cast<SceneDisplay>(index);
+                ImGui::BeginDisabled(!available(mode));
+                if (ImGui::Selectable(modes[index], a_state.sceneDisplay == mode))
+                {
+                    a_state.sceneDisplay = mode;
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                {
+                    if (mode == SceneDisplay::GBuffer)
+                    {
+                        ImGui::SetTooltip("%s", a_context.text(
+                            "Deferred only. Top: Base Color / Normal / Emission\nBottom: Layers / Tangent / Depth",
+                            "Deferred 専用。上段はベースカラー・法線・発光\n下段は拡張材質・接線・深度"));
+                    }
+                    else if (mode == SceneDisplay::MeshletId)
+                    {
+                        ImGui::SetTooltip("%s", a_context.text("Classic Forward with Mesh Shader. Indexed draws are gray.",
+                            "Classic の Forward で Mesh Shader を有効にします。通常の頂点描画は灰色です。"));
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+        // ヒートマップの色を読み取れるよう、現在の凡例を画像上に固定する
+        const char *legend = nullptr;
+        if (a_state.sceneDisplay == SceneDisplay::Overdraw)
+        {
+            legend = a_context.text("Blue 1 / Cyan 2 / Green 3-4 / Gold 5-8 / Red 9-15 / White 16+",
+                                    "青 1 / 水色 2 / 緑 3-4 / 黄 5-8 / 赤 9-15 / 白 16+");
+        }
+        else if (a_state.sceneDisplay == SceneDisplay::ShadingRate)
+        {
+            legend = a_context.text("Green 1x1 / Gold 2x1 / Purple 1x2 / Red 2x2",
+                                    "緑 1x1 / 黄 2x1 / 紫 1x2 / 赤 2x2");
+        }
+        else if (a_state.sceneDisplay == SceneDisplay::ShadingModel)
+        {
+            legend = a_context.text("Blue Diffuse / Orange PBR", "青 拡散反射 / オレンジ PBR");
+        }
+        else if (a_state.sceneDisplay == SceneDisplay::GBuffer)
+        {
+            legend = a_context.text("Base Color / Normal / Emission   |   Layers / Tangent / Depth",
+                                    "上段 ベースカラー・法線・発光   下段 拡張材質・接線・深度");
+        }
+        if (legend)
+        {
+            auto *draw = ImGui::GetWindowDrawList();
+            const float padding = 5.0f;
+            const auto size = ImGui::CalcTextSize(legend, nullptr, false, (std::max)(1.0f, image.GetWidth() - 4 * padding));
+            const ImVec2 origin{image.Min.x + 2 * padding, image.Max.y - size.y - 2 * padding};
+            draw->PushClipRect(image.Min, image.Max, true);
+            draw->AddRectFilled({origin.x - padding, origin.y - padding},
+                                {origin.x + size.x + padding, origin.y + size.y + padding}, IM_COL32(0, 0, 0, 190), 4);
+            draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), origin, IM_COL32_WHITE, legend, nullptr,
+                          (std::max)(1.0f, image.GetWidth() - 4 * padding));
+            draw->PopClipRect();
+        }
+        ImGui::SetCursorScreenPos(cursor);
     }
     return isVisible;
 }
@@ -881,7 +1041,45 @@ bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, std::o
         ImGui::TextDisabled(a_context.text("Click the image to send game input.",
                                            "画像をクリックするとゲームに入力できます。"));
     }
-    const bool isVisible = draw_view_image(a_context, a_context.gameTextureId);
+    if (auto *preview = a_context.gameDisplay)
+    {
+        const auto &value = preview->active;
+        if (ImGui::Button(a_context.text("Display###GameDisplay", "ディスプレイ###GameDisplay")))
+        {
+            ImGui::OpenPopup("GameDisplayPopup");
+        }
+        ImGui::SameLine();
+        ImGui::Text("%u x %u", value.width, value.height);
+        if (ImGui::BeginPopup("GameDisplayPopup"))
+        {
+            const auto *saved = a_context.build.appSettings;
+            draw_game_display_preview(a_context.language, *preview, saved ? saved->display : DisplaySettings{});
+            ImGui::EndPopup();
+        }
+        const auto rect = fit_display(value.width, value.height, value.aspectWidth, value.aspectHeight);
+        // 余白を含むウィンドウ全体を配置し、入力範囲は内側の Image に限定する
+        const auto area = ImGui::GetContentRegionAvail();
+        const auto scale = (std::min)(area.x / value.width, area.y / value.height);
+        if (scale <= 0)
+        {
+            return false;
+        }
+        const auto cursor = ImGui::GetCursorScreenPos();
+        const ImVec2 top{cursor.x + (area.x - scale * value.width) / 2, cursor.y + (area.y - scale * value.height) / 2};
+        ImGui::GetWindowDrawList()->AddRectFilled(top, {top.x + value.width * scale, top.y + value.height * scale},
+                                                  IM_COL32_BLACK);
+        ImGui::SetCursorScreenPos({top.x + rect.x * scale, top.y + rect.y * scale});
+        ImGui::Image(ImTextureRef(static_cast<ImTextureID>(a_context.gameTextureId)),
+                     {rect.width * scale, rect.height * scale});
+    }
+    else
+    {
+        if (!draw_view_image(a_context, a_context.gameTextureId))
+        {
+            return false;
+        }
+    }
+    const bool isVisible = ImGui::IsItemVisible();
     if (isVisible && a_context.isPlaying && !a_context.isPlayBusy && ImGui::IsItemHovered() &&
         !ImGui::IsAnyItemActive())
     {
@@ -920,14 +1118,24 @@ void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &
                                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
                                                  ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollWithMouse);
     if (!panel.is_visible())
+    {
         return;
+    }
     const bool isBusy = a_context.build.isBuilding || a_context.script.isBusy || a_context.isPlayBusy;
     auto activity = a_context.build.isBuilding ? a_context.build.statusText : a_context.script.statusText;
     if (isBusy && activity.empty())
         activity = a_context.isPlayBusy ? a_context.text("Starting Play...", "再生を開始中...")
                                         : a_context.text("Working...", "処理中...");
     const bool hasError = !a_context.errorText.empty();
-    const auto message = hasError ? a_context.errorText : (isBusy ? activity : a_context.noticeText);
+    auto message = hasError ? a_context.errorText : (isBusy ? activity : a_context.noticeText);
+    const auto &views = a_state.viewVisibility;
+    if (!hasError && !isBusy && views.isSceneVisible && views.isGameVisible && views.isSceneWireframe)
+    {
+        // 現行の共有 Graph は両 View の描画方式を別々に決定できない
+        message = a_context.text(
+            "Wireframe also disables Mesh Shader, DXR and VRS in Game View. Use Solid to restore them.",
+            "ワイヤーフレーム中はゲームビューでも Mesh Shader・DXR・VRS が無効です。ソリッド表示で戻ります。");
+    }
     if (message.empty())
     {
         ImGui::TextUnformatted(!a_document || !a_context.isProjectOpen
@@ -965,16 +1173,76 @@ void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &
         }
     }
     if (hasError)
+    {
         ImGui::PushStyleColor(ImGuiCol_Text, {1.0f, 0.45f, 0.4f, 1.0f});
+    }
     ImGui::TextUnformatted(message.data(), message.data() + message.size());
     if (hasError)
+    {
         ImGui::PopStyleColor();
+    }
 }
 
-void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state)
+namespace
+{
+/// @brief 登録済みの表示設定だけを読み書きし、Host に渡す操作は通常のメニューと同じ経路を通す
+std::string execute_console_command(std::string_view a_command, const EditorUiContext &a_context,
+                                    EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+{
+    if (a_command == "help")
+    {
+        return "wireframe / bones / gizmos / snap / shadows [on|off]  |  stats  |  reload shaders  |  clear";
+    }
+    if (a_command == "clear" || a_command.empty())
+    {
+        return {};
+    }
+    if (a_command == "stats")
+    {
+        emit_editor_action(a_actions, EditorActionKind::ToggleDiagnostics);
+        return {};
+    }
+    if (a_command == "reload shaders")
+    {
+        if (a_context.isPlaying || a_context.isPlayBusy)
+        {
+            return a_context.text("Stop Play first.", "Play を停止してください。");
+        }
+        emit_editor_action(a_actions, EditorActionKind::ReloadShaders);
+        return {};
+    }
+    const auto separator = a_command.find(' ');
+    const auto key = a_command.substr(0, separator);
+    const auto value = separator == std::string_view::npos ? std::string_view{} : a_command.substr(separator + 1);
+    const std::pair<std::string_view, bool *> settings[] = {
+        {"wireframe", &a_state.isSceneWireframe}, {"bones", &a_state.showSceneBones},
+        {"gizmos", &a_state.showSceneGizmos}, {"snap", &a_state.snapGizmo}, {"shadows", &a_state.showSceneShadowAtlas}};
+    for (const auto &[name, enabled] : settings)
+    {
+        if (key != name)
+        {
+            continue;
+        }
+        if (value == "on" || value == "off")
+        {
+            *enabled = value == "on";
+        }
+        else if (!value.empty())
+        {
+            return std::string(name) + " [on|off]";
+        }
+        return std::string(name) + (*enabled ? " on" : " off");
+    }
+    return a_context.text("Unknown command. Type help.", "不明なコマンドです。help で一覧を表示します。");
+}
+} // namespace
+
+void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
     if (!a_context.isProjectOpen || !a_state.isLogVisible)
+    {
         return;
+    }
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
     const float left = (std::min)(240.0f, width * 0.25f);
@@ -988,13 +1256,32 @@ void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state)
     }
     PanelScope panel(a_context.text("Log###EditorLog", "ログ###EditorLog"));
     if (!panel.is_visible())
+    {
         return;
+    }
+
+    // 入力はログと分けて保持し、Enter ごとに次のコマンドを続けて入力できるようにする
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##EditorConsole", a_context.text("Command (help)", "コマンド (help)"),
+                                 a_state.consoleCommand.data(), a_state.consoleCommand.size(),
+                                 ImGuiInputTextFlags_EnterReturnsTrue))
+    {
+        a_state.consoleResponse = execute_console_command(a_state.consoleCommand.data(), a_context, a_state, a_actions);
+        a_state.consoleCommand.front() = '\0';
+        ImGui::SetKeyboardFocusHere(-1);
+    }
+    if (!a_state.consoleResponse.empty())
+    {
+        ImGui::TextWrapped("%s", a_state.consoleResponse.c_str());
+    }
 
     // Host の最新メッセージを表示し、下端に収まらない内容も読み返せるようにする
     const auto show = [](const char *a_label, std::string_view a_value)
     {
         if (a_value.empty())
+        {
             return;
+        }
         ImGui::SeparatorText(a_label);
         ImGui::PushTextWrapPos();
         ImGui::TextUnformatted(a_value.data(), a_value.data() + a_value.size());

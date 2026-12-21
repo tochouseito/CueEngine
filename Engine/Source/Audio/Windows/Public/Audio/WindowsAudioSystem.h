@@ -19,4 +19,7 @@ using AudioDiagnostic = std::function<void(const Error &)>;
 /// Callback から音声出力を破棄しない。デバイス初期化に失敗した場合は Error を返す
 [[nodiscard]] Result<std::unique_ptr<IAudioSystem>> create_windows_audio_system(AudioClipLoader a_loader,
                                                                                 AudioDiagnostic a_diagnostic = {});
+
+/// @brief デバイスも処理 Thread も使用せず、同じ引数検証を行う無音の出力を返す
+[[nodiscard]] std::unique_ptr<IAudioSystem> create_silent_audio_system();
 } // namespace cue

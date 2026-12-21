@@ -223,8 +223,8 @@ struct CachedWave final
 class Output final
 {
   public:
-    /// @brief Source と Mixer のいずれからも同じ Event で処理を起こす
-    explicit Output(HANDLE a_wake) : callback(a_wake)
+    /// @brief デバイス停止中も Host が出力可否を確認できるよう、所有者の Callback を借用する
+    explicit Output(EngineCallback &a_callback) : callback(a_callback)
     {
     }
 
@@ -324,7 +324,7 @@ class Output final
         return Result<void>::success();
     }
 
-    EngineCallback callback;
+    EngineCallback &callback;
     Microsoft::WRL::ComPtr<IXAudio2> engine;
     voiceOwner<IXAudio2MasteringVoice> master;
     voiceOwner<IXAudio2SubmixVoice> bgm;
@@ -422,7 +422,8 @@ class WindowsAudioSystem final : public IAudioSystem
   public:
     /// @brief Host から借用する ResourceManager への Callback を所有する
     WindowsAudioSystem(eventOwner a_wake, AudioClipLoader a_loader, AudioDiagnostic a_diagnostic)
-        : m_wake(std::move(a_wake)), m_loader(std::move(a_loader)), m_diagnostic(std::move(a_diagnostic))
+        : m_wake(std::move(a_wake)), m_callback(m_wake.get()), m_loader(std::move(a_loader)),
+          m_diagnostic(std::move(a_diagnostic))
     {
     }
 
@@ -454,6 +455,12 @@ class WindowsAudioSystem final : public IAudioSystem
         }
     }
 
+    /// @brief 音声 Thread がファイル読込中でも、デバイス停止通知を受けた時点で無音にする
+    [[nodiscard]] bool has_output() const noexcept override
+    {
+        return m_isReady.load(std::memory_order_acquire) && SUCCEEDED(m_callback.status.load(std::memory_order_acquire));
+    }
+
     /// @brief Voice 作成を内部へ委ね、Scene や Script をファイル I/O で待たせない
     [[nodiscard]] Result<void> play(std::string_view a_clipId, AudioBus a_bus, bool a_isLooping, float a_gain) override
     {
@@ -462,9 +469,10 @@ class WindowsAudioSystem final : public IAudioSystem
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Audio.play.arguments"});
         }
         std::scoped_lock lock(m_mutex);
-        if (!m_isReady.load(std::memory_order_acquire))
+        if (!has_output())
         {
-            return Result<void>::failure({ErrorCategory::InvalidState, "Audio.play.unavailable"});
+            // 出力のない Session では再生を蓄積せず、ゲームの進行だけを続ける
+            return Result<void>::success();
         }
         if (m_requests.size() == k_pendingLimit)
         {
@@ -483,9 +491,9 @@ class WindowsAudioSystem final : public IAudioSystem
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Audio.volume.arguments"});
         }
         std::scoped_lock lock(m_mutex);
-        if (!m_isReady.load(std::memory_order_acquire))
+        if (!has_output())
         {
-            return Result<void>::failure({ErrorCategory::InvalidState, "Audio.volume.unavailable"});
+            return Result<void>::success();
         }
         m_gains[static_cast<std::size_t>(a_bus)] = a_gain;
         m_hasGains = true;
@@ -726,7 +734,7 @@ class WindowsAudioSystem final : public IAudioSystem
                 a_ready.set_value(Result<void>::failure(audio_error("Audio.CoInitializeEx", com.status)));
                 return;
             }
-            Output output(m_wake.get());
+            Output output(m_callback);
             auto init = output.initialize();
             initialized = init.has_value();
             m_isReady.store(initialized, std::memory_order_release);
@@ -749,9 +757,14 @@ class WindowsAudioSystem final : public IAudioSystem
                 diagnose({ErrorCategory::PlatformFailure, "Audio.worker.failure"});
             }
         }
+        // 出力を失っても Session は存続する。処理を終えた音源と未処理の要求を先に返却する
+        m_waves = {};
+        std::scoped_lock lock(m_mutex);
+        m_requests.clear();
     }
 
     eventOwner m_wake;
+    EngineCallback m_callback;
     AudioClipLoader m_loader;
     AudioDiagnostic m_diagnostic;
     std::array<CachedWave, k_cachedWaves> m_waves;
@@ -764,6 +777,12 @@ class WindowsAudioSystem final : public IAudioSystem
     std::jthread m_thread;
 };
 } // namespace
+
+/// @brief 実デバイスの喪失時と同じく、出力を開始せずに API の検証だけを利用する
+std::unique_ptr<IAudioSystem> create_silent_audio_system()
+{
+    return std::make_unique<WindowsAudioSystem>(eventOwner{}, AudioClipLoader{}, AudioDiagnostic{});
+}
 
 Result<std::unique_ptr<IAudioSystem>> create_windows_audio_system(AudioClipLoader a_loader,
                                                                   AudioDiagnostic a_diagnostic)

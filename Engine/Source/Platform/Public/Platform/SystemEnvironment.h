@@ -42,5 +42,7 @@ struct SystemEnvironment final
     // Firmware が報告した搭載量と OS が使用できる総量。現在の空き容量は含まない
     std::optional<std::uint64_t> installedMemoryBytes;
     std::optional<std::uint64_t> usableMemoryBytes;
+    // 詳細な CPU Set を取得できず、Affinity または安全側の既定値で Worker 数を決める場合
+    bool usesCpuSetFallback = false;
 };
 } // namespace cue

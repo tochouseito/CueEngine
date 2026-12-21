@@ -167,7 +167,15 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 auto assigned = (*component.try_value())->set_mesh_id(object.mesh->assetId, object.mesh->modelMeshIndex);
                 if (!assigned.has_value())
                     return Result<SceneInstanceHandle>::failure(*assigned.try_error());
-                if (object.mesh->animation)
+                if (object.mesh->locomotion)
+                {
+                    auto configured = (*component.try_value())->configure_locomotion(*object.mesh->locomotion);
+                    if (!configured.has_value())
+                    {
+                        return Result<SceneInstanceHandle>::failure(*configured.try_error());
+                    }
+                }
+                else if (object.mesh->animation)
                 {
                     auto configured = (*component.try_value())->set_animation(*object.mesh->animation);
                     if (!configured.has_value())
@@ -184,6 +192,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 auto &value = **component.try_value();
                 if (object.material)
                 {
+                    value.isDecal = object.material->isDecal;
                     const auto assigned = value.set_material_id(object.material->assetId);
                     if (!assigned.has_value())
                     {
@@ -213,6 +222,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 value.radius = collider->radius;
                 value.halfHeight = collider->halfHeight;
                 value.isTrigger = collider->isTrigger;
+                value.layer = collider->layer;
             }
             if (const auto &rigidBody = object.rigidBody)
             {

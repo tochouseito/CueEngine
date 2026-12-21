@@ -1,0 +1,23 @@
+﻿A,ファイルA,開始行A,終了行A,B,ファイルB,開始行B,終了行B,共通10行窓数,先頭の行
+TracyX,profiler/src/profiler/TracyView_Compare.cpp,1592,1670,TracyX,profiler/src/profiler/TracyView_FindZone.cpp,1421,1499,41,const auto ltmin = log10( tmin );
+TracyX,profiler/src/profiler/TracyView_Compare.cpp,1592,1670,TracyX,profiler/src/profiler/TracyView_FrameStatistics.cpp,497,575,41,const auto ltmin = log10( tmin );
+TracyX,profiler/src/profiler/TracyView_FindZone.cpp,1421,1499,TracyX,profiler/src/profiler/TracyView_FrameStatistics.cpp,497,575,41,const auto ltmin = log10( tmin );
+TracyX,profiler/src/profiler/TracyLlm.cpp,1293,1315,TracyX,profiler/src/profiler/TracyView_Callstack.cpp,308,330,7,"if( res.contains( ""choices"" ) )"
+CueEngine,Engine/Source/EditorIde/Windows/Private/IdeProcess.h,38,64,CueEngine,Engine/Source/ProjectBuild/Windows/Private/BuildProcess.h,40,66,6,if (this != &a_other)
+TracyX,profiler/src/profiler/TracyView_FlameGraph.cpp,773,798,TracyX,profiler/src/profiler/TracyView_FrameTimeline.cpp,68,93,6,"draw->AddText( wpos + ImVec2( x, ty05 ), 0x66FFFFFF, txt );"
+TracyX,profiler/src/profiler/TracyView_Messages.cpp,409,428,TracyX,profiler/src/profiler/TracyView_ZoneInfo.cpp,947,966,6,const auto cw = ImGui::GetContentRegionAvail().x;
+TracyX,profiler/src/profiler/TracyView_Callstack.cpp,828,847,TracyX,profiler/src/profiler/TracyView_FindZone.cpp,2007,2026,5,auto frameData = m_worker.GetCallstackFrame( entry );
+CueEngine,Engine/Source/Assets/Tools/AssetCooker.cpp,23,42,CueEngine,Engine/Source/ProjectTool/Main.cpp,19,38,4,namespace
+TracyX,profiler/src/profiler/TracyView_Callstack.cpp,553,571,TracyX,profiler/src/profiler/TracyView_Samples.cpp,1141,1159,3,else if( m_vd.shortenName == ShortenName::Never )
+TracyX,profiler/src/profiler/TracyView_Callstack.cpp,620,639,TracyX,profiler/src/profiler/TracyView_Samples.cpp,1201,1220,3,break;
+TracyX,profiler/src/profiler/TracyView_ContextSwitch.cpp,574,592,TracyX,profiler/src/profiler/TracyView_Messages.cpp,244,262,3,if( crash.thread == t->id )
+TracyX,profiler/src/profiler/TracyDisassembly.cpp,869,882,TracyX,profiler/src/profiler/TracySourceView.cpp,4913,4925,2,if( !worker.AreSymbolSamplesReady() ) return;
+TracyX,profiler/src/profiler/TracyView_Compare.cpp,1709,1722,TracyX,profiler/src/profiler/TracyView_FrameStatistics.cpp,640,653,2,ImGui::BeginTooltip();
+TracyX,profiler/src/profiler/TracyDisassembly.cpp,243,252,TracyX,server/TracyWorker.cpp,3943,3952,1,"rval = cs_open( CS_ARCH_X86, CS_MODE_32, &handle );"
+TracyX,profiler/src/profiler/TracyImGui.cpp,132,146,TracyX,profiler/src/profiler/TracySourceView.cpp,207,221,1,auto it = line.tokens.begin();
+TracyX,profiler/src/profiler/TracyImGui.cpp,132,146,TracyX,profiler/src/profiler/TracyView.cpp,1516,1530,1,auto it = line.tokens.begin();
+TracyX,profiler/src/profiler/TracySourceView.cpp,207,221,TracyX,profiler/src/profiler/TracyView.cpp,1516,1530,1,auto it = line.tokens.begin();
+TracyX,profiler/src/profiler/TracyView.cpp,529,546,TracyX,profiler/src/profiler/TracyView_Callstack.cpp,458,474,1,if( ImGui::IsItemClicked() )
+TracyX,profiler/src/profiler/TracyView_Callstack.cpp,497,510,TracyX,profiler/src/profiler/TracyView_Samples.cpp,1093,1106,1,else if( external != 0 )
+TracyX,profiler/src/profiler/TracyView_ContextSwitch.cpp,543,554,TracyX,profiler/src/profiler/TracyView_Messages.cpp,213,224,1,float w = ImGui::GetFrameHeight() * 2 + ImGui::CalcTextSize( m_worker.GetThreadName( t->id ) ).x + cntWidth + style.ItemSpacing.x * 3;
+TracyX,profiler/src/profiler/TracyView_GpuTimeline.cpp,246,262,TracyX,profiler/src/profiler/TracyView_ZoneTimeline.cpp,403,419,1,"draw->AddRectFilled( wpos + ImVec2( px0, offset ), wpos + ImVec2( px1, offset + tsz.y ), zoneColor.color );"

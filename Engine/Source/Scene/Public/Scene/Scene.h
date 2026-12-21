@@ -38,12 +38,15 @@ struct SceneMeshDescriptor final
     std::string assetId{k_cubeMeshId};
     std::optional<std::uint32_t> modelMeshIndex;
     std::optional<AnimationPlayback> animation;
+    std::optional<AnimationLocomotion> locomotion;
 };
 
 /// @brief 保存用 Material の永続参照。描画テーブルの一時番号は含めない
 struct SceneMaterialDescriptor final
 {
     std::string assetId;
+    // Mesh を持たない投影用 Object の Transform を投影範囲として使う
+    bool isDecal = false;
 };
 
 /// @brief Model の Slot ID をキーに、Object 固有の Material 参照を保持する
@@ -72,6 +75,7 @@ struct SceneColliderDescriptor final
     // Capsule の両端の球を除いた円柱の半分の高さ
     float halfHeight = 0.5f;
     bool isTrigger = false;
+    std::uint8_t layer = 0;
 
     /// @brief Inspector が変更前と等しい値の履歴を作らないために保存項目を比較する
     [[nodiscard]] bool operator==(const SceneColliderDescriptor &) const noexcept = default;

@@ -173,7 +173,7 @@ void package(const std::filesystem::path &a_project, std::string_view a_config, 
         config + '\n';
     write(output / L"GameStartup.cueapp",
           std::string(isPacked ? "formatVersion=2\n" : "formatVersion=1\n") + identity + sceneField +
-              "\nwindowTitle=Fixture\nwindowWidth=640\nwindowHeight=480\ntargetFramesPerSecond=60\n");
+              "\nwindowTitle=Fixture\nwindowWidth=1280\nwindowHeight=720\ntargetFramesPerSecond=60\n");
     if (a_mode != "missing-marker")
         write(output / L"GamePackage.cuepackage", "formatVersion=1\n" + identity);
     for (const auto *name : {L"dxcompiler.dll", L"dxil.dll", L"EngineResources/Shader/Hlsl/StaticMesh.hlsl",

@@ -11,6 +11,23 @@
 
 namespace cue
 {
+/// @brief 同じ GPU Pass で得た件数。未接続時と非対応の Shader 段階は -1 として区別する
+struct GpuPipelineStatistics final
+{
+    std::int64_t inputVertices = -1;
+    std::int64_t inputPrimitives = -1;
+    std::int64_t vertexInvocations = -1;
+    std::int64_t pixelInvocations = -1;
+    std::int64_t computeInvocations = -1;
+    std::int64_t amplificationInvocations = -1;
+    std::int64_t meshInvocations = -1;
+    std::int64_t meshPrimitives = -1;
+    std::int64_t candidateInstances = -1;
+    std::int64_t submittedInstances = -1;
+    std::int64_t submittedMeshlets = -1;
+    std::int64_t submittedTriangles = -1;
+};
+
 /// @brief GPU 完了後に確定した Pass の経過時間。未対応 Queue は未計測として保持する
 struct GpuPassTiming final
 {
@@ -20,6 +37,7 @@ struct GpuPassTiming final
     // GPU 完了後に有効な Timestamp が回収できたか
     bool isAvailable = false;
     TimingStatistics statistics;
+    GpuPipelineStatistics pipeline;
 };
 
 /// @brief Graph の CPU 時間と完了済み GPU Pass 時間を所有 Snapshot として返す

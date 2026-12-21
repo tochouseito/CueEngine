@@ -214,8 +214,15 @@ void WindowsGameInput::handle(const WindowsMessage &a_message) noexcept
         {
             const auto x = static_cast<float>(GET_X_LPARAM(a_message.lParam) - client.left);
             const auto y = static_cast<float>(GET_Y_LPARAM(a_message.lParam) - client.top);
-            m_state.set_pointer(x / static_cast<float>(client.right - client.left),
-                                y / static_cast<float>(client.bottom - client.top));
+            const auto rect = display_viewport(m_display, client.right - client.left, client.bottom - client.top);
+            if (x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height)
+            {
+                m_state.set_pointer((x - rect.x) / rect.width, (y - rect.y) / rect.height);
+            }
+            else
+            {
+                m_state.clear_pointer();
+            }
         }
         else
         {

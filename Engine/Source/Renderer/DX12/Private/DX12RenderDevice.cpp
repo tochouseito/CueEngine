@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <new>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -23,27 +24,6 @@ constexpr D3D_FEATURE_LEVEL k_featureLevels[] = {
     D3D_FEATURE_LEVEL_11_0,
 };
 
-/// @brief 対応する最高の Feature Level で Device を生成する
-HRESULT create_device(IDXGIAdapter1* a_adapter, Microsoft::WRL::ComPtr<ID3D12Device>& a_device,
-                      D3D_FEATURE_LEVEL& a_featureLevel)
-{
-    HRESULT result = E_FAIL;
-    // 高い機能レベルから順に試し、作成できた Device を採用する
-    for (D3D_FEATURE_LEVEL level : k_featureLevels)
-    {
-        Microsoft::WRL::ComPtr<ID3D12Device> candidate;
-        // 選択した Adapter と機能レベルで D3D12 Device の生成を試す
-        result = D3D12CreateDevice(a_adapter, level, IID_PPV_ARGS(&candidate));
-        if (SUCCEEDED(result))
-        {
-            a_device = std::move(candidate);
-            a_featureLevel = level;
-            return result;
-        }
-    }
-    return result;
-}
-
 /// @brief HRESULT を操作名とともに共通 Error へ変換する
 Error gpu_error(const char* a_operation, HRESULT a_result)
 {
@@ -58,7 +38,7 @@ GraphicsVersion feature_version(D3D_FEATURE_LEVEL a_level) noexcept
 }
 
 /// @brief 新しい Shader Model を知らない Runtime でも、照会が通る上限まで下げて取得する
-std::optional<GraphicsVersion> query_shader_model(ID3D12Device &a_device) noexcept
+HRESULT query_shader_model(ID3D12Device &a_device, GraphicsVersion &a_version) noexcept
 {
     for (auto model = static_cast<unsigned>(D3D_HIGHEST_SHADER_MODEL); model >= D3D_SHADER_MODEL_5_1;
          model = model == D3D_SHADER_MODEL_6_0 ? D3D_SHADER_MODEL_5_1 : model - 1)
@@ -69,14 +49,62 @@ std::optional<GraphicsVersion> query_shader_model(ID3D12Device &a_device) noexce
         if (SUCCEEDED(result))
         {
             const auto encoded = static_cast<std::uint32_t>(shaderModel.HighestShaderModel);
-            return GraphicsVersion{encoded >> 4, encoded & 0xfu};
+            a_version = {encoded >> 4, encoded & 0xfu};
+            return S_OK;
         }
         if (result != E_INVALIDARG)
         {
-            break;
+            return result;
         }
     }
-    return std::nullopt;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+/// @brief Device 喪失やメモリ不足を非対応として別 Adapter や WARP で隠さない
+constexpr bool is_device_failure(HRESULT a_status) noexcept
+{
+    return a_status == E_OUTOFMEMORY || a_status == DXGI_ERROR_DEVICE_REMOVED ||
+           a_status == DXGI_ERROR_DEVICE_RESET || a_status == DXGI_ERROR_DEVICE_HUNG ||
+           a_status == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+/// @brief Device を作成できても基本の VS / PS / CS を実行できない候補を公開しない
+Result<void> create_device(IDXGIAdapter1 *a_adapter, Microsoft::WRL::ComPtr<ID3D12Device> &a_device,
+                           D3D_FEATURE_LEVEL &a_featureLevel, GraphicsVersion &a_shaderModel, bool a_isWarp)
+{
+    HRESULT result = E_FAIL;
+    for (D3D_FEATURE_LEVEL level : k_featureLevels)
+    {
+        Microsoft::WRL::ComPtr<ID3D12Device> candidate;
+        result = D3D12CreateDevice(a_adapter, level, IID_PPV_ARGS(&candidate));
+        if (FAILED(result))
+        {
+            if (is_device_failure(result))
+            {
+                break;
+            }
+            continue;
+        }
+
+        // Feature Level を下げても同じ Adapter の Shader Model は変わらない
+        GraphicsVersion model;
+        const auto queried = query_shader_model(*candidate.Get(), model);
+        if (is_device_failure(queried))
+        {
+            return Result<void>::failure(gpu_error("DX12RenderDevice.query_shader_model", queried));
+        }
+        if (FAILED(queried) || model.major < 6)
+        {
+            const auto operation = a_isWarp ? "DX12RenderDevice.warp_requires_shader_model_6_0"
+                                            : "DX12RenderDevice.hardware_requires_shader_model_6_0";
+            return Result<void>::failure(gpu_error(operation, FAILED(queried) ? queried : DXGI_ERROR_UNSUPPORTED));
+        }
+        a_device = std::move(candidate);
+        a_featureLevel = level;
+        a_shaderModel = model;
+        return Result<void>::success();
+    }
+    return Result<void>::failure(gpu_error("D3D12CreateDevice", result));
 }
 } // namespace
 
@@ -140,7 +168,8 @@ Result<std::unique_ptr<DX12RenderDevice>> DX12RenderDevice::create(AdapterSelect
                      LogLevel::Warning);
     }
 
-    // 指定した優先順で調べ、Device を作れた Hardware だけ採用する
+    // すべての実 GPU が利用できなかった場合にも、最後の列挙終了ではなく失敗理由を返す
+    std::optional<Error> hardwareFailure;
     if (a_selection != AdapterSelection::Warp)
     {
         // 省電力または高性能の要求に合わせて Adapter の列挙順を選ぶ
@@ -167,20 +196,42 @@ Result<std::unique_ptr<DX12RenderDevice>> DX12RenderDevice::create(AdapterSelect
             {
                 return DeviceResult::failure(gpu_error("IDXGIAdapter.GetDesc1", result));
             }
-            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
-                SUCCEEDED(create_device(candidate.Get(), context->m_device, context->m_featureLevel)))
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+            {
+                continue;
+            }
+            auto created = create_device(candidate.Get(), context->m_device, context->m_featureLevel,
+                                         context->m_shaderModel, false);
+            if (created.has_value())
             {
                 context->m_adapter = std::move(candidate);
                 break;
             }
+            const auto &failure = *created.try_error();
+            if (is_device_failure(static_cast<HRESULT>(failure.nativeCode)))
+            {
+                return DeviceResult::failure(failure);
+            }
+            hardwareFailure = failure;
         }
     }
 
     if (!context->m_adapter)
     {
-        if (a_selection == AdapterSelection::HardwareMinimumPower)
+        if (a_selection == AdapterSelection::HardwareOnly || a_selection == AdapterSelection::HardwareMinimumPower)
         {
-            return DeviceResult::failure(gpu_error("DX12RenderDevice.minimum_power_hardware", DXGI_ERROR_NOT_FOUND));
+            if (hardwareFailure)
+            {
+                return DeviceResult::failure(std::move(*hardwareFailure));
+            }
+            const auto operation = a_selection == AdapterSelection::HardwareOnly
+                                       ? "DX12RenderDevice.hardware_unavailable"
+                                       : "DX12RenderDevice.minimum_power_hardware";
+            return DeviceResult::failure(gpu_error(operation, DXGI_ERROR_NOT_FOUND));
+        }
+        if (hardwareFailure)
+        {
+            report_log_error("DX12RenderDevice", *hardwareFailure, LogLevel::Warning);
         }
         // Hardware が利用できない環境だけ WARP を試す
         result = context->m_factory->EnumWarpAdapter(IID_PPV_ARGS(&context->m_adapter));
@@ -188,10 +239,11 @@ Result<std::unique_ptr<DX12RenderDevice>> DX12RenderDevice::create(AdapterSelect
         {
             return DeviceResult::failure(gpu_error("IDXGIFactory.EnumWarpAdapter", result));
         }
-        result = create_device(context->m_adapter.Get(), context->m_device, context->m_featureLevel);
-        if (FAILED(result))
+        auto created = create_device(context->m_adapter.Get(), context->m_device, context->m_featureLevel,
+                                     context->m_shaderModel, true);
+        if (!created.has_value())
         {
-            return DeviceResult::failure(gpu_error("D3D12CreateDevice", result));
+            return DeviceResult::failure(*created.try_error());
         }
         context->m_isWarp = true;
     }
@@ -317,7 +369,7 @@ Result<RenderDeviceInfo> DX12RenderDevice::query_info() const
                                                         static_cast<std::uint16_t>(encoded >> 16),
                                                         static_cast<std::uint16_t>(encoded)};
         }
-        info.shaderModel = query_shader_model(*m_device.Get());
+        info.shaderModel = m_shaderModel;
 
         // 新しい照会への非対応と、対応した照会で機能なしと判明した場合を区別する
         D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
@@ -334,6 +386,24 @@ Result<RenderDeviceInfo> DX12RenderDevice::query_info() const
         if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))))
         {
             info.hasRayTracing = options5.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+            info.hasInlineRayTracing = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 && info.shaderModel &&
+                                       (info.shaderModel->major > 6 ||
+                                        (info.shaderModel->major == 6 && info.shaderModel->minor >= 5));
+            info.renderPassTier = static_cast<std::uint32_t>(options5.RenderPassesTier);
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS6 options6{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &options6, sizeof(options6))))
+        {
+            info.shadingRateTier = static_cast<std::uint32_t>(options6.VariableShadingRateTier);
+            if (options6.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_2)
+            {
+                info.shadingRateTileSize = options6.ShadingRateImageTileSize;
+            }
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
+        if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12, sizeof(options12))))
+        {
+            info.hasEnhancedBarriers = options12.EnhancedBarriersSupported != FALSE;
         }
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
         if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))

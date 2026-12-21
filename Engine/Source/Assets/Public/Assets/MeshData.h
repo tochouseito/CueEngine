@@ -10,17 +10,11 @@
 #include <Foundation/Result.h>
 #include <Math/Vector2.h>
 #include <Math/Vector3.h>
+#include <RenderData/MeshUploadView.h>
 #include <RenderData/SkeletalAnimationData.h>
 
 namespace cue
 {
-/// @brief Index の要素幅。値は Mesh 内の頂点番号であり Byte Offset ではない
-enum class MeshIndexFormat
-{
-    Uint16,
-    Uint32,
-};
-
 /// @brief TriangleList の CPU 正本。属性は分離し、存在する属性は全頂点分を持つ
 struct MeshDescriptor final
 {
@@ -53,6 +47,13 @@ class MeshData final
     MeshData &operator=(MeshData &&) noexcept = default;
     /// @brief 所有する CPU Geometry を解放する
     ~MeshData() = default;
+
+    /// @brief 転送用の各列だけを借用する。非同期処理では元の MeshData を完了まで保持する
+    [[nodiscard]] operator MeshUploadView() const & noexcept
+    {
+        return {positions(), normals(), uv0(), indices16(), indices32()};
+    }
+    operator MeshUploadView() const && = delete;
 
     /// @brief 所有者の次の Move / 破棄まで有効な読み取り View を返す
     [[nodiscard]] std::span<const math::float3> positions() const noexcept;

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,10 +44,16 @@ class SceneDocument final
     [[nodiscard]] bool is_prefab() const noexcept;
     /// @brief 選択中の永続 ID を返す。空は未選択
     [[nodiscard]] std::string_view selected_object_id() const noexcept;
+    /// @brief Inspector と Gizmo の対象以外の選択 ID を昇順で借用する。次の選択・編集まで有効
+    [[nodiscard]] std::span<const std::string> secondary_selection() const noexcept;
+    /// @brief 主選択と追加選択のいずれかに含まれるか返す
+    [[nodiscard]] bool is_selected(std::string_view a_objectId) const noexcept;
     /// @brief 最後に File へ公開した保存内容と異なるか返す。電源断への耐久性とは分離する
     [[nodiscard]] bool is_dirty() const noexcept;
     /// @brief 最後に読み込んだ、または保存した Scene の正規化済み内容を借用する
     [[nodiscard]] std::string_view saved_text() const noexcept;
+    /// @brief 起動時に指定された未読込の既存 Scene を置き換えるには、明示的な保存確認が必要
+    [[nodiscard]] bool needs_overwrite_confirmation() const noexcept;
     /// @brief Draft 編集中を除き Undo できるか返す
     [[nodiscard]] bool can_undo() const noexcept;
     /// @brief Draft 編集中を除き Redo できるか返す
@@ -70,19 +77,11 @@ class SceneDocument final
         AmbientLight,
         Skybox,
     };
-    enum class ShadowCasterKind
-    {
-        Directional,
-        Spot,
-        Point,
-    };
     struct Command final
     {
         CommandKind kind = CommandKind::Transform;
         SceneObjectDescriptor object;
         SceneObjectDescriptor objectAfter;
-        std::optional<ShadowCasterKind> reassignedShadow;
-        std::vector<std::string> previousShadowCasters;
         std::vector<std::pair<std::size_t, SceneObjectDescriptor>> structuralObjects;
         std::size_t objectIndex = 0;
         math::floatTransform before;
@@ -99,6 +98,8 @@ class SceneDocument final
         std::uint32_t formatAfter = 1;
         std::string selectedBefore;
         std::string selectedAfter;
+        std::vector<std::string> secondaryBefore;
+        std::vector<std::string> secondaryAfter;
     };
     struct TransformEdit final
     {
@@ -112,8 +113,10 @@ class SceneDocument final
     std::string m_text;
     std::optional<Path> m_file;
     std::string m_selected;
+    std::vector<std::string> m_secondary;
     std::string m_savedText;
     bool m_hasSavedBaseline = false;
+    bool m_hasCapturedInitialTarget = false;
     std::uint64_t m_revision = 0;
     std::vector<Command> m_history;
     std::size_t m_cursor = 0;

@@ -27,9 +27,11 @@
 #include <Platform/Windows/WindowsPlatform.h>
 #include <Runtime/FrameController.h>
 #include <Scene/Scene.h>
+#include <SceneRender/SceneHardware.h>
 #include <SceneRender/SceneRenderer.h>
 #include <ScriptPlay/PlayServer.h>
 #include <ScriptRuntime/Windows/WindowsGameModule.h>
+#include <WindowsHost/GameFramePolicy.h>
 #include <WindowsHost/SceneAssets.h>
 #include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
@@ -56,7 +58,9 @@ cue::Result<Options> read_options()
     int count = 0;
     auto **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!arguments)
+    {
         return cue::Result<Options>::failure({cue::ErrorCategory::PlatformFailure, "Play.arguments", GetLastError()});
+    }
     const auto release = [](wchar_t **a_values) { LocalFree(a_values); };
     std::unique_ptr<wchar_t *, decltype(release)> owned(arguments, release);
     Options options;
@@ -65,7 +69,9 @@ cue::Result<Options> read_options()
     {
         auto argument = cue::utf16_to_utf8(arguments[index]);
         if (!argument.has_value())
+        {
             return cue::Result<Options>::failure(*argument.try_error());
+        }
         const auto &key = *argument.try_value();
         if (key == "--describe" && !options.isDescribe)
         {
@@ -88,41 +94,59 @@ cue::Result<Options> read_options()
             continue;
         }
         if (++index >= count)
+        {
             return cue::Result<Options>::failure({cue::ErrorCategory::InvalidArgument, "Play.argument_value"});
+        }
         auto value = cue::utf16_to_utf8(arguments[index]);
         if (!value.has_value())
+        {
             return cue::Result<Options>::failure(*value.try_error());
+        }
         const auto &text = *value.try_value();
         if (key == "--pipe" && options.pipeName.empty())
+        {
             options.pipeName = text;
+        }
         else if (key == "--module" && options.module.is_empty())
         {
             auto module = cue::Path::create(text);
             if (!module.has_value() || !module.try_value()->is_absolute())
+            {
                 return cue::Result<Options>::failure({cue::ErrorCategory::InvalidArgument, "Play.module_path"});
+            }
             options.module = module.take_value();
         }
         else if (key == "--session" && options.session == 0)
         {
             const auto result = std::from_chars(text.data(), text.data() + text.size(), options.session);
             if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !options.session)
+            {
                 return cue::Result<Options>::failure({cue::ErrorCategory::InvalidArgument, "Play.session"});
+            }
         }
         else if (key == "--max-ticks" && !hasMaxTicks)
         {
             const auto result = std::from_chars(text.data(), text.data() + text.size(), options.maxTicks);
             if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !options.maxTicks)
+            {
                 return cue::Result<Options>::failure({cue::ErrorCategory::InvalidArgument, "Play.max_ticks"});
+            }
             hasMaxTicks = true;
         }
         else if (key == "--module-configuration" && !options.moduleConfiguration)
         {
             if (text == "debug")
+            {
                 options.moduleConfiguration = cue::ScriptConfiguration::Debug;
+            }
             else if (text == "development")
+            {
                 options.moduleConfiguration = cue::ScriptConfiguration::Development;
+            }
             else if (text == "release")
+            {
                 options.moduleConfiguration = cue::ScriptConfiguration::Release;
+            }
             else
                 return cue::Result<Options>::failure(
                     {cue::ErrorCategory::InvalidArgument, "Play.module_configuration"});
@@ -131,11 +155,15 @@ cue::Result<Options> read_options()
         {
             auto root = cue::Path::create(text);
             if (!root.has_value() || !root.try_value()->is_absolute())
+            {
                 return cue::Result<Options>::failure({cue::ErrorCategory::InvalidArgument, "Play.content_root"});
+            }
             options.contentRoot = root.take_value();
         }
         else
+        {
             return cue::Result<Options>::failure({cue::ErrorCategory::InvalidArgument, "Play.argument"});
+        }
     }
     if (options.pipeName.empty() || options.module.is_empty() || !options.session ||
         (options.isDescribe && options.isDebug) || (options.isEmbedded && !options.isHeadless))
@@ -151,9 +179,13 @@ void drain(cue::PlayServer &a_server, std::uint32_t a_timeoutMilliseconds = 500)
     {
         auto polled = a_server.poll();
         if (!polled.has_value())
+        {
             break;
+        }
         if (a_server.has_pending_output())
+        {
             Sleep(1);
+        }
     }
 }
 
@@ -171,7 +203,9 @@ cue::Result<cue::PlayViewSnapshot> capture_view(cue::GameSession &a_session, con
 {
     auto render = a_session.snapshot(true);
     if (!render.has_value())
+    {
         return cue::Result<cue::PlayViewSnapshot>::failure(*render.try_error());
+    }
     cue::PlayViewSnapshot view;
     view.tick = a_session.completed_ticks();
     view.render = render.take_value();
@@ -179,10 +213,14 @@ cue::Result<cue::PlayViewSnapshot> capture_view(cue::GameSession &a_session, con
     for (const auto &object : a_scene.descriptor().objects)
     {
         if (!object.transform)
+        {
             continue;
+        }
         auto transform = a_session.read_transform(object.objectId);
         if (transform.has_value())
+        {
             view.transforms.push_back({object.objectId, transform.take_value()});
+        }
     }
     return cue::Result<cue::PlayViewSnapshot>::success(std::move(view));
 }
@@ -194,24 +232,36 @@ cue::Result<std::optional<std::string>> wait_for_debugger(cue::PlayServer &a_ser
     using WaitResult = cue::Result<std::optional<std::string>>;
     auto announced = a_server.send_debug_waiting();
     if (!announced.has_value())
+    {
         return WaitResult::failure(*announced.try_error());
+    }
     const auto deadline = GetTickCount64() + 120000;
     std::optional<std::string> scene;
     while (GetTickCount64() < deadline || IsDebuggerPresent())
     {
         auto commands = a_server.poll();
         if (!commands.has_value())
+        {
             return WaitResult::failure(*commands.try_error());
+        }
         for (auto &command : *commands.try_value())
         {
             if (command.kind == cue::PlayCommand::Kind::Stop)
+            {
                 return WaitResult::success(std::nullopt);
+            }
             if (command.kind == cue::PlayCommand::Kind::Start && !scene)
+            {
                 scene = std::move(command.sceneText);
+            }
             else if (command.kind == cue::PlayCommand::Kind::ContinueDebug && scene && IsDebuggerPresent())
+            {
                 return WaitResult::success(std::move(scene));
+            }
             else
+            {
                 return WaitResult::failure({cue::ErrorCategory::InvalidState, "Play.debug_command"});
+            }
         }
         Sleep(1);
     }
@@ -229,27 +279,39 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                     !installationFiles.has_value() ? *installationFiles.try_error() : *developmentRoot.try_error());
     auto installation = cue::resolve_engine_installation(**installationFiles.try_value(), *developmentRoot.try_value());
     if (!installation.has_value())
+    {
         return fail(a_server, *installation.try_error());
+    }
     auto engineLease = cue::acquire_engine_use_lease(**installationFiles.try_value(), *installation.try_value());
     if (!engineLease.has_value())
+    {
         return fail(a_server, *engineLease.try_error());
+    }
     std::optional<std::string> debugScene;
     if (a_options.isDebug)
     {
         // LoadLibrary の静的初期化や Module 登録も接続後に置き、開始時の Breakpoint を取り逃さない
         auto waiting = wait_for_debugger(a_server);
         if (!waiting.has_value())
+        {
             return fail(a_server, *waiting.try_error());
+        }
         debugScene = waiting.take_value();
         if (!debugScene)
+        {
             return 0;
+        }
     }
     auto module = cue::load_windows_game_module(a_options.module, a_options.moduleConfiguration);
     if (!module.has_value())
+    {
         return fail(a_server, *module.try_error());
+    }
     auto described = a_server.send_types((*module.try_value())->types());
     if (!described.has_value())
+    {
         return fail(a_server, *described.try_error());
+    }
     if (a_options.isDescribe)
     {
         // 初回 Editor 起動の GPU 準備中も、大きい Metadata を途中で切断しない
@@ -262,7 +324,9 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     {
         auto parsed = cue::Scene::parse(*debugScene);
         if (!parsed.has_value())
+        {
             return fail(a_server, *parsed.try_error());
+        }
         scene = parsed.take_value();
     }
     const auto deadline = GetTickCount64() + 15000;
@@ -270,23 +334,35 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     {
         auto commands = a_server.poll();
         if (!commands.has_value())
+        {
             return fail(a_server, *commands.try_error());
+        }
         for (const auto &command : *commands.try_value())
         {
             if (command.kind == cue::PlayCommand::Kind::Stop)
+            {
                 return 0;
+            }
             if (command.kind != cue::PlayCommand::Kind::Start)
+            {
                 return fail(a_server, {cue::ErrorCategory::InvalidArgument, "Play.expected_scene"});
+            }
             auto parsed = cue::Scene::parse(command.sceneText);
             if (!parsed.has_value())
+            {
                 return fail(a_server, *parsed.try_error());
+            }
             scene = parsed.take_value();
         }
         if (!scene)
+        {
             Sleep(1);
+        }
     }
     if (!scene)
+    {
         return fail(a_server, {cue::ErrorCategory::InvalidState, "Play.scene_timeout"});
+    }
     std::unique_ptr<cue::ThreadFactory> resourceThreads;
     std::unique_ptr<cue::Waiter> parseWaiter;
     std::unique_ptr<cue::JobSystem> parseJobs;
@@ -313,6 +389,12 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         }
         parseWaiter = waiter.take_value();
         auto jobs = cue::JobSystem::create({.workerCount = 1}, *resourceThreads, *parseWaiter);
+        if (!jobs.has_value() && jobs.try_error()->category == cue::ErrorCategory::PlatformFailure)
+        {
+            // Worker が起動できない場合も Scene の解析と公開順を維持する
+            cue::report_log_error("Play.inline", *jobs.try_error(), cue::LogLevel::Warning);
+            jobs = cue::JobSystem::create({.workerCount = 0}, *resourceThreads, *parseWaiter);
+        }
         if (!jobs.has_value())
         {
             return fail(a_server, *jobs.try_error());
@@ -326,20 +408,57 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         }
         resources = created.take_value();
     }
-    auto createdSession =
-        cue::GameSession::create(*scene, module.take_value(),
-                                 [](std::uint32_t a_severity, std::string_view a_message)
-                                 {
-                                     const auto level = a_severity == 0   ? cue::LogLevel::Info
-                                                        : a_severity == 1 ? cue::LogLevel::Warning
-                                                        : a_severity == 2 ? cue::LogLevel::Error
-                                                                          : cue::LogLevel::Fatal;
-                                     cue::report_log("GameScript", std::string(a_message).c_str(), level);
-                                 }, resources.get(), {.jobs = parseJobs.get()}, std::move(inputActions),
-                                 cue::create_windows_session_audio(resources.get()));
-    if (!createdSession.has_value())
-        return fail(a_server, *createdSession.try_error());
-    auto session = createdSession.take_value();
+    cue::ScriptDisplayState display{a_server.initial_display()};
+    auto audio = cue::create_windows_session_audio(resources.get());
+    auto parentHardware = a_server.initial_hardware();
+    std::optional<bool> localTimer;
+    // 描画は親 Editor の能力を使い、音声と I/O は Script を実行する子プロセスの状態を公開する
+    const auto refreshHardware = [&](bool a_hasOutput)
+    {
+        using F = cue::HardwareFeature;
+        auto next = parentHardware;
+        const auto index = static_cast<std::size_t>(F::AudioOutput);
+        next.features[index] = display.hardware.features[index];
+        cue::HardwareManager hardware(next);
+        hardware.update_audio(a_hasOutput);
+        if (localTimer)
+        {
+            hardware.resolve(F::HighResolutionTimer, localTimer, true);
+        }
+        if (parseJobs)
+        {
+            hardware.resolve(F::JobWorkers, true, true, parseJobs->worker_count() ? cue::HardwareReason::None :
+                                                                                cue::HardwareReason::InitializationFailed);
+        }
+        if (installationFiles.has_value())
+        {
+            hardware.resolve(F::AsyncFileRead, !(*installationFiles.try_value())->uses_synchronous_read_fallback(), true);
+        }
+        display.hardware = hardware.snapshot();
+    };
+    // 独立 Window では子の Device が決まってから Script の start を実行する
+    std::unique_ptr<cue::GameSession> session;
+    const auto startSession = [&]() -> cue::Result<void>
+    {
+        refreshHardware(audio && audio->has_output());
+        auto createdSession =
+            cue::GameSession::create(*scene, module.take_value(),
+                                     [](std::uint32_t a_severity, std::string_view a_message)
+                                     {
+                                         const auto level = a_severity == 0   ? cue::LogLevel::Info
+                                                            : a_severity == 1 ? cue::LogLevel::Warning
+                                                            : a_severity == 2 ? cue::LogLevel::Error
+                                                                              : cue::LogLevel::Fatal;
+                                         cue::report_log("GameScript", std::string(a_message).c_str(), level);
+                                     }, resources.get(), {.jobs = parseJobs.get(), .hasPlayInspector = true}, std::move(inputActions),
+                                     std::move(audio), &display);
+        if (!createdSession.has_value())
+        {
+            return cue::Result<void>::failure(*createdSession.try_error());
+        }
+        session = createdSession.take_value();
+        return cue::Result<void>::success();
+    };
 
     bool shouldStop = false;
     std::uint64_t ticks = 0;
@@ -350,7 +469,9 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     {
         auto commands = a_server.poll();
         if (!commands.has_value())
+        {
             return cue::Result<void>::failure(*commands.try_error());
+        }
         for (const auto &command : *commands.try_value())
         {
             if (command.kind == cue::PlayCommand::Kind::Stop)
@@ -361,8 +482,21 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             if (command.kind == cue::PlayCommand::Kind::RequestView)
             {
                 if (!a_options.isEmbedded || pendingView)
+                {
                     return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Play.view.request"});
+                }
                 pendingView = command.requestId;
+                continue;
+            }
+            if (command.kind == cue::PlayCommand::Kind::Hardware)
+            {
+                parentHardware = command.hardware;
+                continue;
+            }
+            if (command.kind == cue::PlayCommand::Kind::Display)
+            {
+                // Editor からの変更は Script の変更通知として再送しない
+                display.settings = command.display;
                 continue;
             }
             if (command.kind == cue::PlayCommand::Kind::Input)
@@ -384,14 +518,20 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 ack.transform = command.transform;
                 ack.isAccepted = changed.has_value();
                 if (!changed.has_value())
+                {
                     ack.error = changed.try_error()->operation;
+                }
                 auto queued = a_server.send_transform_ack(ack);
                 if (!queued.has_value())
+                {
                     return queued;
+                }
                 continue;
             }
             if (command.kind != cue::PlayCommand::Kind::SetProperty)
+            {
                 return cue::Result<void>::failure({cue::ErrorCategory::InvalidArgument, "Play.unexpected_start"});
+            }
             cue::PlayPropertyAck ack;
             ack.requestId = command.requestId;
             ack.objectId = command.objectId;
@@ -400,13 +540,19 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             auto applied = session->set_property(command.objectId, command.scriptInstanceId, command.value);
             ack.isAccepted = applied.has_value();
             if (!applied.has_value())
+            {
                 ack.error = applied.try_error()->operation;
+            }
             auto queued = a_server.send_ack(ack);
             if (!queued.has_value())
+            {
                 return queued;
+            }
             // Setter 内の異常で部分変更された Session を継続しない
             if (!applied.has_value() && !session->is_running())
+            {
                 return applied;
+            }
         }
         return cue::Result<void>::success();
     };
@@ -417,54 +563,88 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         // 単一 Owner 上で更新・IPC・抽出を直列化し、Debugger 停止後の大量追い付きは行わない
         auto createdServices = cue::create_windows_thread_services();
         if (!createdServices.has_value())
+        {
             return fail(a_server, *createdServices.try_error());
+        }
         auto services = createdServices.take_value();
-        cue::FrameControllerDesc frame{1, false, a_options.isEmbedded ? 60u : 0u};
+        localTimer = services.hasHighResolutionTimer;
+        const auto sessionStarted = startSession();
+        if (!sessionStarted.has_value())
+        {
+            return fail(a_server, *sessionStarted.try_error());
+        }
+        auto frame = cue::game_frame_desc(a_options.isEmbedded ? cue::k_gameSimulationHz : 0u);
         cue::FrameController controller(frame, *services.clock, *services.waiter, *services.threadFactory);
         auto registered = controller.register_callbacks(
             [&](std::uint64_t, std::stop_token)
             {
-                auto updated = session->update(std::chrono::nanoseconds(16'666'667), gameInput.take_frame());
+                refreshHardware(session->has_audio_output());
+                auto updated = session->update(cue::k_gameSimulationStep, gameInput.take_frame());
                 if (updated.has_value())
+                {
                     ++ticks;
+                }
                 return updated;
             },
             [](std::uint64_t, std::stop_token) { return cue::Result<void>::success(); });
         if (!registered.has_value())
+        {
             return fail(a_server, *registered.try_error());
+        }
         auto started = controller.start();
         if (!started.has_value())
+        {
             return fail(a_server, *started.try_error());
+        }
         auto ready = a_server.send_ready();
         if (!ready.has_value())
+        {
             return fail(a_server, *ready.try_error());
+        }
         while (!shouldStop && (!a_options.maxTicks || ticks < a_options.maxTicks))
         {
             auto commands = processCommands();
             if (!commands.has_value())
+            {
                 return fail(a_server, *commands.try_error());
+            }
             if (shouldStop)
+            {
                 break;
+            }
             auto stepped = controller.step();
             if (!stepped.has_value())
+            {
                 return fail(a_server, *stepped.try_error());
+            }
             // 要求一件に対して更新確定後の最新値だけを返し、遅い Editor 向けの蓄積を作らない
             if (*stepped.try_value() && pendingView)
             {
                 auto snapshot = capture_view(*session, *scene);
                 if (!snapshot.has_value())
+                {
                     return fail(a_server, *snapshot.try_error());
+                }
+                snapshot.try_value()->display = display.settings;
+                snapshot.try_value()->displayRevision = display.revision;
+                snapshot.try_value()->hasAudioOutput = session->has_audio_output();
                 auto queued = a_server.send_view(*pendingView, *snapshot.try_value());
                 if (!queued.has_value())
+                {
                     return fail(a_server, *queued.try_error());
+                }
                 pendingView.reset();
             }
             if (!a_options.isEmbedded)
+            {
                 Sleep(1);
+            }
         }
         auto stopped = controller.stop();
         if (!stopped.has_value())
+        {
             return fail(a_server, *stopped.try_error());
+        }
     }
     else
     {
@@ -482,7 +662,9 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             }
             auto loaded = cue::load_project_assets(files, *catalog.try_value());
             if (!loaded.has_value())
+            {
                 return fail(a_server, *loaded.try_error());
+            }
             assets = loaded.take_value();
             if (const auto &skybox = scene->descriptor().skybox)
             {
@@ -518,11 +700,12 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             }
         }
         cue::WindowsHostConfig config;
-        config.window = {"CueEngine Play", {1280, 720}};
-        config.frame = {1, false, 60};
-        config.gpu.resourceFrameCount = 1;
-        config.gpu.maxFramesInFlight = 1;
-        config.simulation.frequencyHz = 60;
+        config.window = {"CueEngine Play", {display.settings.width, display.settings.height}};
+        // 初回の GPU 検証や Shader 準備中も独立 Window のメッセージを処理する
+        config.isStartupGraphPreparedInBackground = true;
+        cue::configure_game_frames(config, display.settings.maxFps, cue::PhysicsSettings{}.maxWorkers);
+        config.presentation.isVSyncEnabled = display.settings.isVSyncEnabled;
+        config.presentation.isTearingAllowed = display.settings.isTearingAllowed;
         config.storage.mode =
             installation.try_value()->isPackaged ? cue::StorageMode::Product : cue::StorageMode::Development;
         config.storage.repositoryRoot = installation.try_value()->root;
@@ -532,7 +715,9 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         {
             auto created = cue::create_scene_renderer(a_backend);
             if (!created.has_value())
+            {
                 return cue::Result<void>::failure(*created.try_error());
+            }
             renderer = created.take_value();
             return renderer->set_assets(assets.meshes, assets.materials);
         };
@@ -543,15 +728,26 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         config.callbacks.simulationUpdate = [&](const cue::SimulationStep &a_step, std::stop_token)
         {
             if (shouldStop)
+            {
                 return cue::Result<void>::success();
+            }
             ++ticks;
-            return session->update(std::chrono::duration_cast<std::chrono::nanoseconds>(a_step.deltaTime));
+            return session->update(std::chrono::round<std::chrono::nanoseconds>(a_step.deltaTime));
         };
         config.callbacks.prepareFrame = [&](const cue::FrameSimulationInfo &a_frame, std::stop_token)
         {
             auto snapshot = session->snapshot();
             if (!snapshot.has_value())
+            {
                 return cue::Result<void>::failure(*snapshot.try_error());
+            }
+            if (!session->has_startup_scene())
+            {
+                views.skybox.reset();
+                views.diffuseIbl.reset();
+                views.hasPrefilteredSkybox = false;
+                views.specularIblIntensity = 0.0f;
+            }
             return renderer->publish_frame(a_frame.frameIndex, snapshot.take_value(), views);
         };
         config.callbacks.recordFrame =
@@ -564,30 +760,75 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         cue::WindowsHost host(std::move(config));
         auto started = host.initialize();
         if (!started.has_value())
+        {
             return fail(a_server, *started.try_error());
+        }
+        parentHardware = cue::resolve_scene_hardware(host.hardware_snapshot(), {});
+        const auto sessionStarted = startSession();
+        if (!sessionStarted.has_value())
+        {
+            return fail(a_server, *sessionStarted.try_error());
+        }
         auto ready = a_server.send_ready();
         if (!ready.has_value())
+        {
             return fail(a_server, *ready.try_error());
+        }
+        // 独立した Play ウィンドウも製品と同じ Host の再構築経路を使う
+        std::optional<std::uint64_t> appliedRevision;
         while (!shouldStop && (!a_options.maxTicks || ticks < a_options.maxTicks))
         {
             auto commands = processCommands();
             if (!commands.has_value())
+            {
                 return fail(a_server, *commands.try_error());
+            }
             if (shouldStop)
+            {
                 break;
+            }
+            if (!host.has_pending_performance_settings())
+            {
+                if (appliedRevision == display.revision)
+                {
+                    display.settings = host.display_settings();
+                }
+                else
+                {
+                    appliedRevision = display.revision;
+                    if (display.settings != host.display_settings())
+                    {
+                        auto requested = host.request_display_settings(display.settings);
+                        if (!requested.has_value())
+                        {
+                            return fail(a_server, *requested.try_error());
+                        }
+                    }
+                }
+            }
+            parentHardware = cue::resolve_scene_hardware(host.hardware_snapshot(), {});
+            refreshHardware(session->has_audio_output());
             auto stepped = host.step();
             if (!stepped.has_value())
+            {
                 return fail(a_server, *stepped.try_error());
+            }
             if (!*stepped.try_value())
+            {
                 break;
+            }
         }
         auto stopped = host.shutdown();
         if (!stopped.has_value())
+        {
             return fail(a_server, *stopped.try_error());
+        }
     }
     auto stoppedWorld = session->shutdown();
     if (!stoppedWorld.has_value())
+    {
         return fail(a_server, *stoppedWorld.try_error());
+    }
     drain(a_server);
     return 0;
 }
@@ -603,11 +844,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     {
         auto options = read_options();
         if (!options.has_value())
+        {
             return 2;
+        }
         auto connected = cue::PlayServer::connect(options.try_value()->pipeName, options.try_value()->session,
                                                   options.try_value()->isDebug);
         if (!connected.has_value())
+        {
             return 2;
+        }
         server = connected.take_value();
         return run(*options.try_value(), *server);
     }

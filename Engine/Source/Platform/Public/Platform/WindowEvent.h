@@ -24,6 +24,7 @@ enum class WindowEventType
     DpiChanged,
     DisplayChanged,
     Destroyed,
+    DevicesChanged,
 };
 
 /// @brief Window が属する Monitor の現在の表示設定を所有する

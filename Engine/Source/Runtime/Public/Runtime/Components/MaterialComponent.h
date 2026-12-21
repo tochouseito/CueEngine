@@ -8,8 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include <Assets/AssetCatalog.h>
-#include <Assets/ModelAsset.h>
+#include <Assets/AssetIdentifiers.h>
 #include <ECS/ECSManager.h>
 #include <Foundation/Result.h>
 
@@ -26,11 +25,15 @@ struct MaterialSlotOverride final
 class MaterialComponent final : public ecs::IComponentTag
 {
   public:
+    bool isDecal = false;
+
     /// @brief Asset ID を新しい割り当てとして所有する。失敗時は既存値を保持する
     [[nodiscard]] Result<void> set_material_id(std::string_view a_assetId)
     {
         if (!is_valid_asset_id(a_assetId))
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MaterialComponent.asset"});
+        }
         try
         {
             std::string candidate(a_assetId);

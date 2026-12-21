@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -21,6 +22,7 @@
 #include <Math/Vector3.h>
 #include <Math/Vector4.h>
 #include <RenderData/RenderScene.h>
+#include <RenderData/SceneDisplay.h>
 #include <RenderData/SceneLightingMode.h>
 
 namespace cue
@@ -79,6 +81,115 @@ enum class SceneDiffuseModel
     HalfLambert,
 };
 
+/// @brief 両 View の Mesh 材質と Masked の切り抜きに適用する補間方式
+enum class SceneTextureFilter : std::uint32_t
+{
+    Trilinear,
+    Point,
+    Anisotropic2x,
+    Anisotropic4x,
+    Anisotropic8x,
+    Anisotropic16x,
+    Count
+};
+
+/// @brief Classic Forward の静的 Mesh で一回の Pixel Shader が担当する画素数
+enum class SceneShadingRate
+{
+    Full,
+    Horizontal2,
+    Vertical2,
+    Quad,
+};
+
+/// @brief 領域モードでは左上を原点とする正規化座標を両 View の解像度に合わせる
+struct SceneShadingRateSettings final
+{
+    SceneShadingRate rate = SceneShadingRate::Full;
+    bool isRegional = false;
+    std::array<float, 2> center{0.5f, 0.5f};
+    std::array<float, 2> size{0.5f, 0.5f};
+
+    /// @brief NaN を含む無効な範囲は Frame 公開前に拒否する
+    [[nodiscard]] bool is_valid() const noexcept
+    {
+        return rate >= SceneShadingRate::Full && rate <= SceneShadingRate::Quad &&
+               center[0] >= 0.0f && center[0] <= 1.0f && center[1] >= 0.0f && center[1] <= 1.0f &&
+               size[0] > 0.0f && size[0] <= 1.0f && size[1] > 0.0f && size[1] <= 1.0f;
+    }
+
+    /// @brief 同じ設定なら同じ GPU 枠に残る転送元を再利用できる
+    [[nodiscard]] bool operator==(const SceneShadingRateSettings &) const noexcept = default;
+};
+
+/// @brief 静的な不透明／Masked Mesh に対する任意の Inline RayQuery。いずれも既定では無効
+struct SceneRayLighting final
+{
+    bool shadows = false;
+    bool occlusion = false;
+    bool reflections = false;
+    bool pathTracing = false;
+    bool denoise = false;
+    // 同一設定でも Editor から明示的に蓄積をやり直せる
+    std::uint32_t resetRevision = 0;
+    // Scene と Game が共有する World 固定の 8×4×8 格子。カメラを動かしても履歴を保つ
+    bool diffuseGi = false;
+    bool showProbes = false;
+    std::array<float, 3> probeCenter{};
+    float probeSpacing = 2.0f;
+    float giIntensity = 1.0f;
+    float probeHistory = 0.9f;
+    int pathBounces = 3;
+};
+
+/// @brief 光源候補を構築する経路。タイルは奥行き全域を扱う Deferred 用の二次元分割
+enum class SceneLightList
+{
+    CpuClusters,
+    GpuClusters,
+    GpuTiles
+};
+
+/// @brief 一度の選択要求に限り共有する。Main は ready の acquire 後だけ結果を読む
+struct ScenePickQuery final
+{
+    // 画面左上は (-1, 1)。登録後に要求座標を変更しない
+    math::float2 ndc{};
+    // 同じ Frame の objects に対する添字。背景を選んだ場合は空
+    std::optional<std::size_t> objectIndex;
+    math::float2 pixelCenter{};
+    math::float2 depthGradient{};
+    float depth = 1.0f;
+    std::atomic<bool> ready = false;
+};
+
+/// @brief 固定容量の Atlas 内で光源ごとの解像度を決める。設定変更は公開フレーム境界で適用する
+struct SceneShadowSettings final
+{
+    bool useCascades = false;
+    float cascadeDistance = 64.0f;
+    // 0 から順に最大解像度、その 1/2、その 1/4 を使用する
+    unsigned directionalReduction = 0;
+    unsigned spotReduction = 0;
+    unsigned pointReduction = 0;
+    bool softFilter = false;
+
+    /// @brief Tile が 0 になる前に公開を止める
+    [[nodiscard]] bool is_valid() const noexcept
+    {
+        return cascadeDistance >= 1.0f && cascadeDistance <= 10000.0f &&
+               directionalReduction <= 2 && spotReduction <= 2 && pointReduction <= 2;
+    }
+};
+
+/// @brief 現在の View で粗い遮蔽深度の生成に使える範囲。どちらかの件数が 0 の場合は選別しない
+struct SceneHiZBudget final
+{
+    std::uint32_t maxOccluders = 48;
+    std::uint32_t maxTriangles = 196'608;
+    double minimumProjectedRadius = 0.045;
+};
+
 /// @brief 同じ Snapshot から必要な描画だけを作る。補助 Camera を指定しなければ本来の Camera を使う
 struct SceneRenderViews final
 {
@@ -123,6 +234,8 @@ struct SceneRenderViews final
     bool isVignetteEnabled = false;
     // Scene View と Game View が同じ Frame の姿勢を参照する
     double animationTimeSeconds = 0.0;
+    // 未指定の Play と製品はシミュレーション時刻を使用し、ポーズ中の雨や波も止める
+    std::optional<double> weatherTimeSeconds;
     // 両 View が Frame 全体で同じ背景 Asset を参照する。nullptr は既定の背景色
     std::shared_ptr<const TextureResource> skybox;
     float skyboxRotationRadians = 0.0f;
@@ -140,6 +253,25 @@ struct SceneRenderViews final
     // GPU Hi-Z の候補判定の前に、同じ World 区画をまとめて調べる
     bool useGpuCellOcclusionCulling = false;
     float gpuOcclusionCellSize = 8.0f;
+    SceneDisplay primaryDisplay = SceneDisplay::Lit;
+    // Editor の Game View の論理画面。0 なら従来どおり出力寸法に合わせる
+    std::uint32_t gameWidth = 0;
+    std::uint32_t gameHeight = 0;
+    ScenePostProcess postProcess{};
+    SceneLightList lightList = SceneLightList::CpuClusters;
+    // カメラ距離の対数で不透明バッチの手前順を決める。半透明の奥からの合成順は変えない
+    bool useLogDepthBatches = false;
+    // 前回の深度で隠れた Instance だけを今回の深度で再判定する
+    bool useTemporalHiZ = false;
+    SceneShadingRateSettings shadingRate{};
+    SceneRayLighting rayLighting{};
+    SceneShadowSettings shadows{};
+    std::shared_ptr<ScenePickQuery> primaryPick;
+    SceneTextureFilter textureFilter = SceneTextureFilter::Trilinear;
+    // 完了済みの GPU 時間から Host が選んだ倍率。固定設定では参照しない
+    float dynamicScale = 1.0f;
+    bool resetHistory = false;
+    SceneHiZBudget hiZBudget{};
 };
 
 /// @brief Main Graph の既定 Clear を使う構成と、ビュー内で Clear する構成を指定する
@@ -155,6 +287,14 @@ struct SceneRenderPassOptions final
     // 対応 Adapter では Classic / Forward の Geometry PSO を切り替え可能にする
     bool enableMeshShader = false;
     bool enableEffectPreview = false;
+    // 高精度な描画先と画面効果を使う場合に限り、追加の Texture と PSO を確保する
+    bool enablePostProcessing = false;
+    // 対応機でのみ RayQuery 用の PSO を準備する。実行時の有効化は View 側で行う
+    bool enableRayLighting = false;
+    // 製品の描画には選択用ターゲットも専用 PSO も作らない
+    bool enablePrimaryPicking = false;
+    // 影も雨の遮蔽も使わない Graph は最小深度だけを用意する。変更には Graph の再構成が必要
+    bool enableShadowAtlas = true;
 };
 
 /// @brief 一つの Geometry の Index 列で描く連続範囲と、その範囲の既定 Material
@@ -224,6 +364,12 @@ struct SceneMaterialDesc final
     // 線形 Texture の G に粗さ、B に金属度を格納し、それぞれの係数へ乗算する
     std::shared_ptr<const TextureResource> metallicRoughnessTexture;
     MaterialAlpha alpha;
+    std::shared_ptr<const TextureResource> normalTexture;
+    std::shared_ptr<const TextureResource> emissiveTexture;
+    std::shared_ptr<const TextureResource> occlusionTexture;
+    SurfaceLayers layers;
+    std::shared_ptr<const TextureResource> anisotropyTexture;
+    std::shared_ptr<const TextureResource> coatNormalTexture;
 };
 
 /// @brief 現 Texture Table の枠数と GPU 資源の合計。枠数には未指定用の予約枠も含む
@@ -289,10 +435,18 @@ class ISceneRenderer
                                                     const std::function<Result<void>()> &a_record) = 0;
     /// @brief FinalColor と必要なら二番目の描画先へ描く Pass を登録する。失敗した Graph は破棄する
     [[nodiscard]] virtual Result<void> add_passes(FrameGraph &a_graph, SceneRenderPassOptions a_options = {}) = 0;
+    /// @brief 直前の Graph 構築で拒否された任意機能を停止する。再構築で復旧を試せる場合だけ true を返す
+    [[nodiscard]] virtual bool recover_setup_failure(const Error &a_error) noexcept = 0;
     /// @brief 現在の Device が Modern の描画に必要な Shader Model と Binding Tier を満たすか返す
     [[nodiscard]] virtual bool supports_modern() const noexcept = 0;
+    /// @brief 直近の公開フレームに Visibility Buffer 非対応の Masked 描画があったか
+    [[nodiscard]] virtual bool has_masked_draws() const noexcept = 0;
     /// @brief 現在の Device が Classic / Forward の Mesh Shader 描画を選択できるか返す
     [[nodiscard]] virtual bool supports_mesh_shader() const noexcept = 0;
+    /// @brief 0 は非対応、1 は固定レート、2 以上は領域別レートが利用できる
+    [[nodiscard]] virtual std::uint32_t shading_rate_tier() const noexcept = 0;
+    /// @brief 現在の Device で DXR 1.1 の Inline RayQuery が利用可能か返す
+    [[nodiscard]] virtual bool supports_inline_ray_tracing() const noexcept = 0;
     /// @brief Frame 排出後の再構成で未消費 Snapshot を破棄する
     [[nodiscard]] virtual Result<void> discard_pending() = 0;
     /// @brief Graph 破棄後に Snapshot を回収して MeshHandle を退役する。繰返し呼べる
@@ -302,6 +456,21 @@ class ISceneRenderer
     /// @brief Backend の Factory だけが具体 Renderer を生成する
     ISceneRenderer() = default;
 };
+
+/// @brief 常駐と転送一時領域の独立した予算。未指定の転送枠は従来の自動計算を使う
+struct SceneMemoryBudget final
+{
+    std::uint64_t textureBytes = k_textureDataByteLimit;
+    std::optional<std::uint64_t> uploadBytes;
+};
+
+/// @brief Editor の既定 Cube と指定した予算を使う。Backend の利用と停止順は既定 Factory と同じ
+[[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend,
+                                                                          SceneMemoryBudget a_budget);
+/// @brief 製品向けに転送予算も指定する。Cube は呼出中だけ借用し、Backend より先に停止する
+[[nodiscard]] Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend,
+                                                                          const MeshData *a_builtinCube,
+                                                                          SceneMemoryBudget a_budget);
 
 /// @brief Backend に対応する Scene 描画実装を作り、固定 Asset ID の Cube と既定 Material を転送する
 /// 呼出中 Backend を直列利用し、返された Renderer と全 MeshPass を Backend より先に停止する

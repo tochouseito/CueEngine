@@ -21,6 +21,7 @@
 #include <Assets/BuiltinMesh.h>
 #include <Assets/EffectAsset.h>
 #include <Assets/ModelAsset.h>
+#include <Foundation/DisplaySettingsFormat.h>
 #include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Math/Projection.h>
@@ -32,7 +33,7 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 22;
+constexpr std::uint32_t k_version = 25;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -46,9 +47,9 @@ constexpr std::size_t k_minViewTransformBytes = 11 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewPointLightBytes = 9 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewSpotLightBytes = 14 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewEffectBytes = 22 * sizeof(std::uint32_t);
-constexpr std::size_t k_maxViewEffectEmitters = 128;
-constexpr std::size_t k_maxViewEffectParticles = 16'384;
 constexpr std::uint64_t k_startTimeoutMs = 15000;
+// 独立 Window は Ready の前に初回 Shader と表示用 Graph も準備する
+constexpr std::uint64_t k_windowStartTimeoutMs = 90000;
 constexpr std::uint64_t k_stopTimeoutMs = 2000;
 constexpr std::uint64_t k_debugWaitTimeoutMs = 120000;
 std::atomic<std::uint64_t> g_nextSession = 1;
@@ -62,6 +63,8 @@ enum class Message : std::uint32_t
     RequestView = 5,
     SetTransform = 6,
     Input = 7,
+    Display = 8,
+    Hardware = 9,
     Types = 101,
     Ready = 102,
     Ack = 103,
@@ -106,7 +109,9 @@ struct Handle final
     void reset() noexcept
     {
         if (value && value != INVALID_HANDLE_VALUE)
+        {
             CloseHandle(value);
+        }
         value = nullptr;
     }
 };
@@ -125,13 +130,17 @@ struct Writer final
     void u32(std::uint32_t a_value)
     {
         for (unsigned shift = 0; shift < 32; shift += 8)
+        {
             bytes.push_back(static_cast<std::uint8_t>(a_value >> shift));
+        }
     }
     /// @brief 64 bit 値を書き込む
     void u64(std::uint64_t a_value)
     {
         for (unsigned shift = 0; shift < 64; shift += 8)
+        {
             bytes.push_back(static_cast<std::uint8_t>(a_value >> shift));
+        }
     }
     /// @brief Float の bit 表現を固定幅の Little Endian 値へする
     void real(float a_value)
@@ -146,6 +155,22 @@ struct Writer final
         real(a_value.x);
         real(a_value.y);
         real(a_value.z);
+    }
+    /// @brief 各機能のフラグと理由だけを書き、ネイティブ構造体のサイズや配置を共有しない
+    [[nodiscard]] bool hardware(const HardwareSnapshot &a_hardware)
+    {
+        u32(static_cast<std::uint32_t>(a_hardware.features.size()));
+        for (const auto &entry : a_hardware.features)
+        {
+            if (entry.reason >= HardwareReason::Count)
+            {
+                return false;
+            }
+            u32((entry.isSupported ? 1u : 0u) | (entry.isAvailable ? 2u : 0u) |
+                (entry.isRequested ? 4u : 0u) | (entry.isEnabled ? 8u : 0u));
+            u32(static_cast<std::uint32_t>(entry.reason));
+        }
+        return true;
     }
     /// @brief 配列の要素と固定幅の差分だけを書き、GameInputFrame の ABI に依存しない
     void input(const GameInputFrame &a_input)
@@ -186,7 +211,9 @@ struct Writer final
     {
         for (const auto &row : a_value.values)
             for (const auto value : row)
+            {
                 real(value);
+            }
     }
     /// @brief Local Transform を S / R / T の値として複写する
     void transform(const math::floatTransform &a_value)
@@ -251,7 +278,9 @@ struct Reader final
         }
         std::uint32_t value = 0;
         for (unsigned shift = 0; shift < 32; shift += 8)
+        {
             value |= static_cast<std::uint32_t>(data[offset++]) << shift;
+        }
         return value;
     }
     /// @brief 64 bit 値を読む
@@ -260,6 +289,28 @@ struct Reader final
         const auto low = u32();
         const auto high = u32();
         return low | (static_cast<std::uint64_t>(high) << 32);
+    }
+    /// @brief 機能数の相違と未定義の理由やフラグを拒否し、部分的な更新を防ぐ
+    [[nodiscard]] HardwareSnapshot hardware()
+    {
+        HardwareSnapshot snapshot;
+        if (u32() != snapshot.features.size())
+        {
+            valid = false;
+            return {};
+        }
+        for (auto &entry : snapshot.features)
+        {
+            const auto flags = u32();
+            const auto reason = static_cast<HardwareReason>(u32());
+            if (!valid || flags > 15u || reason >= HardwareReason::Count)
+            {
+                valid = false;
+                return {};
+            }
+            entry = {(flags & 1u) != 0, (flags & 2u) != 0, (flags & 4u) != 0, (flags & 8u) != 0, reason};
+        }
+        return snapshot;
     }
     /// @brief 選択済み入力 Schema の固定長 Payload だけを解釈し、予約ビットを拒否する
     GameInputFrame input()
@@ -318,7 +369,9 @@ struct Reader final
         float value = 0;
         std::memcpy(&value, &bits, sizeof(value));
         if (!std::isfinite(value))
+        {
             valid = false;
+        }
         return value;
     }
     /// @brief 照明用の各成分を Float の境界検証付きで読む
@@ -332,9 +385,13 @@ struct Reader final
         math::float4x4 value;
         for (auto &row : value.values)
             for (auto &element : row)
+            {
                 element = real();
+            }
         if (value.values[0][3] != 0 || value.values[1][3] != 0 || value.values[2][3] != 0 || value.values[3][3] != 1)
+        {
             valid = false;
+        }
         return value;
     }
     /// @brief 無効な Quaternion・非有限値・行列化の Overflow を公開しない
@@ -345,7 +402,9 @@ struct Reader final
         value.rotation = {real(), real(), real(), real()};
         value.scale = {real(), real(), real()};
         if (!value.to_matrix().has_value())
+        {
             valid = false;
+        }
         return value;
     }
     /// @brief 上限付き文字列を複写する。空文字列の許可は利用側で判断する
@@ -360,7 +419,9 @@ struct Reader final
         std::string value(reinterpret_cast<const char *>(data + offset), count);
         offset += count;
         if ((!value.empty() && !is_valid_utf8_text(value)))
+        {
             valid = false;
+        }
         return value;
     }
     /// @brief 既知の型と有限値だけを受け取る
@@ -388,7 +449,9 @@ struct Reader final
             }
         }
         if (boolean > 1 || !is_valid_script_property_value(value))
+        {
             valid = false;
+        }
         return value;
     }
     /// @brief 不正値と余剰 Payload がないことを確認する
@@ -459,15 +522,23 @@ struct Endpoint final
                 const bool hasPeer = GetNamedPipeClientProcessId(pipe.value, &peer) != FALSE;
                 // 終了済み Client は PID の照会が失敗し得るが、残った応答を EOF まで検証する
                 if ((hasPeer && peer != expectedPeerProcess) || (!hasPeer && error != ERROR_NO_DATA))
+                {
                     return Result<std::vector<Packet>>::failure({ErrorCategory::InvalidArgument, "Play.peer_process"});
+                }
             }
             else if (error == ERROR_PIPE_LISTENING)
+            {
                 return Result<std::vector<Packet>>::success({});
+            }
             else
+            {
                 return Result<std::vector<Packet>>::failure(transport_error("Play.connect"));
+            }
         }
         if (!isConnected)
+        {
             return Result<std::vector<Packet>>::success({});
+        }
         // PIPE_NOWAIT の Write は空き容量ぶんだけ進む。UI Thread で Pipe 排出を待たない
         for (std::size_t budget = 0; !isClosed && !isWriteClosed && sent < outgoing.size() && budget < 256 * 1024;)
         {
@@ -483,11 +554,15 @@ struct Endpoint final
                     break;
                 }
                 if (error == ERROR_PIPE_BUSY)
+                {
                     break;
+                }
                 return Result<std::vector<Packet>>::failure(transport_error("Play.write"));
             }
             if (written == 0)
+            {
                 break;
+            }
             sent += written;
             budget += written;
         }
@@ -509,10 +584,14 @@ struct Endpoint final
                 return Result<std::vector<Packet>>::failure(transport_error("Play.peek"));
             }
             if (!available)
+            {
                 break;
+            }
             const auto count = std::min<DWORD>(available, 65536);
             if (incoming.size() + count > k_maxQueueBytes)
+            {
                 return Result<std::vector<Packet>>::failure({ErrorCategory::InvalidArgument, "Play.input_limit"});
+            }
             const auto previous = incoming.size();
             incoming.resize(previous + count);
             DWORD received = 0;
@@ -526,13 +605,17 @@ struct Endpoint final
                     break;
                 }
                 if (error == ERROR_NO_DATA)
+                {
                     break;
+                }
                 return Result<std::vector<Packet>>::failure(transport_error("Play.read"));
             }
             incoming.resize(previous + received);
             budget += received;
             if (!received)
+            {
                 break;
+            }
         }
         std::vector<Packet> packets;
         std::size_t consumed = 0;
@@ -546,16 +629,22 @@ struct Endpoint final
             const auto id = header.u64();
             const auto request = header.u64();
             if (magic != k_magic || version != k_version || id != session || length > k_maxMessageBytes)
+            {
                 return Result<std::vector<Packet>>::failure({ErrorCategory::InvalidArgument, "Play.header"});
+            }
             if (incoming.size() - consumed - k_headerBytes < length)
+            {
                 break;
+            }
             const auto begin = incoming.begin() + static_cast<std::ptrdiff_t>(consumed + k_headerBytes);
             packets.push_back({kind, request, std::vector<std::uint8_t>(begin, begin + length)});
             consumed += k_headerBytes + length;
         }
         incoming.erase(incoming.begin(), incoming.begin() + static_cast<std::ptrdiff_t>(consumed));
         if (isClosed && !incoming.empty() && packets.size() < 256)
+        {
             return Result<std::vector<Packet>>::failure({ErrorCategory::InvalidArgument, "Play.truncated_message"});
+        }
         return Result<std::vector<Packet>>::success(std::move(packets));
     }
 };
@@ -586,7 +675,9 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
 {
     const auto count = a_reader.u32();
     if (count > 256)
+    {
         return Result<std::vector<ScriptTypeDescriptor>>::failure({ErrorCategory::InvalidArgument, "Play.type_limit"});
+    }
     std::vector<ScriptTypeDescriptor> types;
     std::unordered_set<std::string> typeIds;
     for (std::uint32_t index = 0; index < count && a_reader.valid; ++index)
@@ -638,7 +729,9 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
         types.push_back(std::move(type));
     }
     if (!a_reader.complete())
+    {
         return Result<std::vector<ScriptTypeDescriptor>>::failure({ErrorCategory::InvalidArgument, "Play.types"});
+    }
     return Result<std::vector<ScriptTypeDescriptor>>::success(std::move(types));
 }
 
@@ -703,6 +796,12 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
         if (!is_valid_affine(camera->view) ||
             !math::perspective_rh_zo(camera->verticalFovRadians, 1.0f, camera->nearClip, camera->farClip).has_value())
             return false;
+    }
+    if (a_snapshot.render.decals.size() > k_maxMessageBytes / sizeof(math::float4x4) ||
+        !std::ranges::all_of(a_snapshot.render.decals, [](const RenderDecalData &a_decal)
+                             { return is_valid_affine(a_decal.world) && is_valid_asset_id(a_decal.materialId); }))
+    {
+        return false;
     }
     for (const auto &object : a_snapshot.render.objects)
     {
@@ -780,10 +879,25 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
 {
     PlayViewSnapshot snapshot;
     snapshot.tick = a_reader.u64();
+    snapshot.displayRevision = a_reader.u64();
+    const auto display = parse_display_settings(a_reader.text(128));
+    if (!display)
+    {
+        return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view.display"});
+    }
+    snapshot.display = *display;
+    const auto hasAudioOutput = a_reader.u32();
+    if (!a_reader.valid || hasAudioOutput > 1)
+    {
+        return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view.audio_output"});
+    }
+    snapshot.hasAudioOutput = hasAudioOutput != 0;
     snapshot.render.animationTimeSeconds = std::bit_cast<double>(a_reader.u64());
     const auto hasCamera = a_reader.u32();
     if (hasCamera > 1)
+    {
         a_reader.valid = false;
+    }
     if (hasCamera == 1)
     {
         RenderCameraData camera;
@@ -812,7 +926,9 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         }
         auto material = a_reader.text(36);
         if (!material.empty())
+        {
             object.materialId.emplace(std::move(material));
+        }
         const auto hasBaseColorOverride = a_reader.u32();
         if (hasBaseColorOverride > 1)
         {
@@ -875,7 +991,9 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         a_reader.valid = false;
     }
     for (std::uint32_t index = 0; index < transforms && a_reader.valid; ++index)
+    {
         snapshot.transforms.push_back({a_reader.text(128), a_reader.transform()});
+    }
     const auto widgets = a_reader.u32();
     if (widgets > k_maxGameUiWidgets)
     {
@@ -946,6 +1064,15 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         snapshot.render.spotLights.push_back({a_reader.vector3(), a_reader.real(), a_reader.vector3(), a_reader.real(),
                                               a_reader.vector3(), a_reader.real(), a_reader.real(), a_reader.u32()});
     }
+    const auto decals = a_reader.u32();
+    if (decals > (a_reader.size - a_reader.offset) / (sizeof(math::float4x4) + sizeof(std::uint32_t)))
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < decals && a_reader.valid; ++index)
+    {
+        snapshot.render.decals.push_back({a_reader.matrix(), a_reader.text(256)});
+    }
     const auto effects = a_reader.u32();
     if (effects > k_maxViewEffectEmitters || effects > (a_reader.size - a_reader.offset) / k_viewEffectBytes)
     {
@@ -997,7 +1124,9 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
             {a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()}});
     }
     if (!a_reader.complete() || !is_valid_view(snapshot))
+    {
         return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view_payload"});
+    }
     return Result<PlayViewSnapshot>::success(std::move(snapshot));
 }
 } // namespace
@@ -1019,6 +1148,8 @@ struct PlayClient::State final
     std::vector<PlayTransformAck> transformAcks;
     std::unordered_map<std::uint64_t, PlayTransformAck> pendingTransforms;
     std::optional<PlayViewSnapshot> view;
+    // 最後に送信予約に成功した状態を保持し、同じフレーム内容の再送を抑える
+    HardwareSnapshot lastHardware;
     std::uint64_t viewRequest = 0;
     std::uint64_t viewDeadline = 0;
     std::string error;
@@ -1033,6 +1164,12 @@ struct PlayClient::State final
     bool isInputCaptured = false;
     std::optional<math::float2> inputPointer;
     bool hasPendingInput = false;
+
+    /// @brief 描画を初期化しない型取得・埋め込み Play は従来の起動期限を使う
+    [[nodiscard]] std::uint64_t startup_deadline() const noexcept
+    {
+        return GetTickCount64() + (isDescribe || config.isHeadless ? k_startTimeoutMs : k_windowStartTimeoutMs);
+    }
 
     /// @brief Pipe 停滞中は新規 Frame を積み増さず、入力の境界を一つにまとめる
     Result<void> queue_input()
@@ -1073,7 +1210,9 @@ Result<std::unique_ptr<PlayClient>> PlayClient::create(PlayClientConfig a_config
         (a_config.contentRoot && !a_config.contentRoot->is_absolute()))
         return Result<std::unique_ptr<PlayClient>>::failure({ErrorCategory::InvalidArgument, "Play.absolute_paths"});
     if (a_config.isEmbedded && !a_config.isHeadless)
+    {
         return Result<std::unique_ptr<PlayClient>>::failure({ErrorCategory::InvalidArgument, "Play.embedded_headless"});
+    }
     if (a_config.moduleConfiguration && !is_valid_script_configuration(*a_config.moduleConfiguration))
         return Result<std::unique_ptr<PlayClient>>::failure(
             {ErrorCategory::InvalidArgument, "Play.module_configuration"});
@@ -1101,7 +1240,9 @@ PlayClient::~PlayClient()
             const auto progressed = poll();
             (void)progressed;
             if (m_state->process.value)
+            {
                 Sleep(1);
+            }
         }
     }
 }
@@ -1110,7 +1251,9 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
 {
     auto &state = *m_state;
     if (std::this_thread::get_id() != state.owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "Play.launch"});
+    }
     if (state.state == PlayState::Starting || state.state == PlayState::Running ||
         state.state == PlayState::Describing || state.state == PlayState::Stopping ||
         state.state == PlayState::WaitingForDebugger)
@@ -1152,7 +1295,9 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
         pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr));
     if (state.endpoint.pipe.value == INVALID_HANDLE_VALUE)
+    {
         return Result<void>::failure(transport_error("Play.create_pipe"));
+    }
     // 非待機 Connect を先に発行し、子からの接続を受け付ける
     (void)ConnectNamedPipe(state.endpoint.pipe.value, nullptr);
     state.job = Handle(CreateJobObjectW(nullptr, nullptr));
@@ -1165,23 +1310,35 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     auto module = utf8_to_utf16(state.config.module.utf8());
     auto directory = utf8_to_utf16(state.config.executable.parent().utf8());
     if (!executable.has_value() || !module.has_value() || !directory.has_value())
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.path_encoding"});
+    }
     auto command = quote(*executable.try_value()) + L" --pipe " + quote(pipeName) + L" --session " +
                    std::to_wstring(state.endpoint.session) + L" --module " + quote(*module.try_value());
     if (a_describe)
+    {
         command += L" --describe";
+    }
     if (a_isDebug)
+    {
         command += L" --debug-wait";
+    }
     if (state.config.isHeadless)
+    {
         command += L" --headless";
+    }
     if (state.config.isEmbedded)
+    {
         command += L" --embedded";
+    }
     // Embedded Play の子も Scene / Prefab / Asset を自身で読み込む
     if (state.config.contentRoot && !a_describe)
     {
         auto root = utf8_to_utf16(state.config.contentRoot->utf8());
         if (!root.has_value())
+        {
             return Result<void>::failure(*root.try_error());
+        }
         command += L" --content-root " + quote(*root.try_value());
     }
     if (state.config.moduleConfiguration)
@@ -1201,7 +1358,9 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
         }
     }
     if (state.config.maxTicks)
+    {
         command += L" --max-ticks " + std::to_wstring(state.config.maxTicks);
+    }
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -1220,9 +1379,11 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
         return Result<void>::failure(error);
     }
     if (ResumeThread(thread.value) == static_cast<DWORD>(-1))
+    {
         return Result<void>::failure(transport_error("Play.resume"));
+    }
     state.state = a_describe ? PlayState::Describing : PlayState::Starting;
-    state.deadline = GetTickCount64() + k_startTimeoutMs;
+    state.deadline = state.startup_deadline();
     return Result<void>::success();
 }
 
@@ -1243,38 +1404,59 @@ Result<void> PlayClient::describe()
     }
 }
 
-Result<void> PlayClient::start(const Scene &a_scene)
+/// @brief 初回の Script 呼び出しから機器の有効状態を参照できるようにする
+Result<void> PlayClient::start(const Scene &a_scene, DisplaySettings a_display, HardwareSnapshot a_hardware)
 {
-    return start_session(a_scene, false);
+    return start_session(a_scene, false, a_display, a_hardware);
 }
 
-Result<void> PlayClient::start_debug(const Scene &a_scene)
+/// @brief デバッガーの接続待ちでも通常 Play と同じ初期状態を渡す
+Result<void> PlayClient::start_debug(const Scene &a_scene, DisplaySettings a_display, HardwareSnapshot a_hardware)
 {
-    return start_session(a_scene, true);
+    return start_session(a_scene, true, a_display, a_hardware);
 }
 
-Result<void> PlayClient::start_session(const Scene &a_scene, bool a_isDebug)
+/// @brief 不正な初期状態のまま子 Process を起動しない
+Result<void> PlayClient::start_session(const Scene &a_scene, bool a_isDebug, DisplaySettings a_display,
+                                       const HardwareSnapshot &a_hardware)
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "Play.start"});
+    }
     try
     {
         auto text = a_scene.serialize();
         if (!text.has_value())
+        {
             return Result<void>::failure(*text.try_error());
+        }
         Writer payload;
         payload.text(*text.try_value());
+        payload.text(serialize_display_settings(a_display));
+        if (!a_display.is_valid() || !payload.hardware(a_hardware))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.start.settings"});
+        }
         auto launched = launch(false, a_isDebug);
         if (!launched.has_value())
         {
             if (launched.try_error()->category != ErrorCategory::WrongThread &&
                 launched.try_error()->operation != "Play.busy")
+            {
                 m_state->fail(launched.try_error()->operation);
+            }
             return launched;
         }
         auto queued = m_state->endpoint.queue(Message::Start, 0, payload);
         if (!queued.has_value())
+        {
             m_state->fail(queued.try_error()->operation);
+        }
+        else
+        {
+            m_state->lastHardware = a_hardware;
+        }
         return queued;
     }
     catch (...)
@@ -1288,20 +1470,26 @@ Result<void> PlayClient::continue_debug()
 {
     auto &state = *m_state;
     if (std::this_thread::get_id() != state.owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "Play.continue_debug"});
+    }
     if (state.state != PlayState::WaitingForDebugger || !state.isDebug || !state.hasDebugWaiting ||
         state.hasDebugContinued)
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debug_not_waiting"});
     if (!is_debugger_attached())
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debugger_not_attached"});
+    }
     try
     {
         auto queued = state.endpoint.queue(Message::ContinueDebug, 0, {});
         if (!queued.has_value())
+        {
             return queued;
+        }
         state.hasDebugContinued = true;
         state.state = PlayState::Starting;
-        state.deadline = GetTickCount64() + k_startTimeoutMs;
+        state.deadline = state.startup_deadline();
         return Result<void>::success();
     }
     catch (...)
@@ -1314,9 +1502,13 @@ Result<void> PlayClient::poll()
 {
     auto &state = *m_state;
     if (std::this_thread::get_id() != state.owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "Play.poll"});
+    }
     if (!state.process.value)
+    {
         return Result<void>::success();
+    }
     try
     {
         auto packets = state.endpoint.pump();
@@ -1324,10 +1516,14 @@ Result<void> PlayClient::poll()
         DWORD exitCode = STILL_ACTIVE;
         const bool hasExited = WaitForSingleObject(state.process.value, 0) == WAIT_OBJECT_0;
         if (hasExited)
+        {
             GetExitCodeProcess(state.process.value, &exitCode);
+        }
         // 接続を外して継続した場合も、Breakpoint 中の経過時間を通常の起動期限へ持ち越さない
         if (state.state == PlayState::Starting && state.isDebug && is_debugger_attached())
-            state.deadline = GetTickCount64() + k_startTimeoutMs;
+        {
+            state.deadline = state.startup_deadline();
+        }
         if (!packets.has_value())
         {
             // 子が Pipe を閉じてから Process が終了するまでの短い区間も停止期限で回収する
@@ -1387,7 +1583,9 @@ Result<void> PlayClient::poll()
                     }
                     state.hasReady = true;
                     if (state.state != PlayState::Stopping)
+                    {
                         state.state = PlayState::Running;
+                    }
                 }
                 else if (packet.kind == Message::Ack && packet.request != 0 && !state.isDescribe)
                 {
@@ -1424,7 +1622,9 @@ Result<void> PlayClient::poll()
                     state.viewRequest = 0;
                     // Stop 中に遅着した確定値は検証だけ行い、古い実行画面を再公開しない
                     if (state.state == PlayState::Running)
+                    {
                         state.view = snapshot.take_value();
+                    }
                 }
                 else if (packet.kind == Message::TransformAck && packet.request != 0 && !state.isDescribe)
                 {
@@ -1497,18 +1697,26 @@ Result<void> PlayClient::poll()
                 return Result<void>::success();
             }
             if (state.viewRequest && state.isDebug && is_debugger_attached())
+            {
                 state.viewDeadline = GetTickCount64() + k_startTimeoutMs;
+            }
             if (state.viewRequest && GetTickCount64() >= state.viewDeadline)
+            {
                 state.fail("Play.view_timeout");
+            }
             else if (!state.viewRequest)
             {
                 if (!state.nextRequest)
+                {
                     state.fail("Play.request_overflow");
+                }
                 else
                 {
                     auto queued = state.endpoint.queue(Message::RequestView, state.nextRequest, {});
                     if (!queued.has_value())
+                    {
                         state.fail(queued.try_error()->operation);
+                    }
                     else
                     {
                         state.viewRequest = state.nextRequest++;
@@ -1530,9 +1738,13 @@ Result<void> PlayClient::stop()
 {
     auto &state = *m_state;
     if (std::this_thread::get_id() != state.owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "Play.stop"});
+    }
     if (state.state == PlayState::Stopping || !state.process.value)
+    {
         return Result<void>::success();
+    }
     try
     {
         auto queued = state.endpoint.queue(Message::Stop, 0, {});
@@ -1555,7 +1767,9 @@ Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std:
 {
     auto &state = *m_state;
     if (std::this_thread::get_id() != state.owner)
+    {
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_property"});
+    }
     if (state.state != PlayState::Running || !is_valid_uuid_text(a_objectId) ||
         !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_property_value(a_value) ||
         state.pending.size() + state.pendingTransforms.size() >= 256 || !state.nextRequest)
@@ -1572,9 +1786,13 @@ Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std:
             PlayPropertyAck{request, false, std::string(a_objectId), std::string(a_scriptInstanceId), a_value, {}});
         auto queued = state.endpoint.queue(Message::SetProperty, request, payload);
         if (!queued.has_value())
+        {
             state.pending.erase(request);
+        }
         else
+        {
             ++state.nextRequest;
+        }
         return queued.has_value() ? Result<std::uint64_t>::success(request)
                                   : Result<std::uint64_t>::failure(*queued.try_error());
     }
@@ -1589,7 +1807,9 @@ Result<std::uint64_t> PlayClient::set_transform(std::string_view a_objectId, con
 {
     auto &state = *m_state;
     if (std::this_thread::get_id() != state.owner)
+    {
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_transform"});
+    }
     if (state.state != PlayState::Running || !state.config.isEmbedded || !is_valid_uuid_text(a_objectId) ||
         !a_transform.to_matrix().has_value() || state.pending.size() + state.pendingTransforms.size() >= 256 ||
         !state.nextRequest)
@@ -1604,9 +1824,13 @@ Result<std::uint64_t> PlayClient::set_transform(std::string_view a_objectId, con
                                         PlayTransformAck{request, false, std::string(a_objectId), a_transform, {}});
         auto queued = state.endpoint.queue(Message::SetTransform, request, payload);
         if (!queued.has_value())
+        {
             state.pendingTransforms.erase(request);
+        }
         else
+        {
             ++state.nextRequest;
+        }
         return queued.has_value() ? Result<std::uint64_t>::success(request)
                                   : Result<std::uint64_t>::failure(*queued.try_error());
     }
@@ -1614,6 +1838,65 @@ Result<std::uint64_t> PlayClient::set_transform(std::string_view a_objectId, con
     {
         state.pendingTransforms.erase(state.nextRequest);
         return Result<std::uint64_t>::failure({ErrorCategory::PlatformFailure, "Play.set_transform.exception"});
+    }
+}
+
+Result<void> PlayClient::submit_display(const DisplaySettings &a_display)
+{
+    auto &state = *m_state;
+    if (std::this_thread::get_id() != state.owner)
+    {
+        return Result<void>::failure({ErrorCategory::WrongThread, "Play.submit_display"});
+    }
+    if (state.state != PlayState::Running || !state.config.isEmbedded || !a_display.is_valid())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.submit_display"});
+    }
+    try
+    {
+        Writer payload;
+        payload.text(serialize_display_settings(a_display));
+        return state.endpoint.queue(Message::Display, 0, payload);
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Play.submit_display.exception"});
+    }
+}
+
+/// @brief 変化のある時だけ機器の状態を同期する。送信失敗時は最後の予約値を変更しない
+Result<void> PlayClient::submit_hardware(const HardwareSnapshot &a_hardware)
+{
+    auto &state = *m_state;
+    if (std::this_thread::get_id() != state.owner)
+    {
+        return Result<void>::failure({ErrorCategory::WrongThread, "Play.submit_hardware"});
+    }
+    if (state.state != PlayState::Running || !state.config.isEmbedded)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Play.submit_hardware"});
+    }
+    if (state.lastHardware == a_hardware)
+    {
+        return Result<void>::success();
+    }
+    try
+    {
+        Writer payload;
+        if (!payload.hardware(a_hardware))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.submit_hardware"});
+        }
+        auto queued = state.endpoint.queue(Message::Hardware, 0, payload);
+        if (queued.has_value())
+        {
+            state.lastHardware = a_hardware;
+        }
+        return queued;
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Play.submit_hardware.exception"});
     }
 }
 
@@ -1703,7 +1986,9 @@ std::vector<PlayPropertyAck> PlayClient::take_acknowledgements()
 std::vector<PlayTransformAck> PlayClient::take_transform_acknowledgements()
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return {};
+    }
     return std::exchange(m_state->transformAcks, {});
 }
 
@@ -1712,6 +1997,8 @@ struct PlayServer::State final
     Endpoint endpoint;
     std::thread::id owner = std::this_thread::get_id();
     bool hasStart = false;
+    DisplaySettings display;
+    HardwareSnapshot hardware;
     bool isDebug = false;
     bool hasDebugWaiting = false;
     bool hasDebugContinued = false;
@@ -1719,6 +2006,17 @@ struct PlayServer::State final
     bool advertisesInput = false;
     std::uint64_t viewRequest = 0;
 };
+
+DisplaySettings PlayServer::initial_display() const noexcept
+{
+    return m_state->display;
+}
+
+/// @brief 受理した初期値を所有権のないポインターへ依存せずに返す
+HardwareSnapshot PlayServer::initial_hardware() const noexcept
+{
+    return m_state->hardware;
+}
 
 PlayServer::PlayServer(ConstructionKey, std::unique_ptr<State> a_state) : m_state(std::move(a_state))
 {
@@ -1732,7 +2030,9 @@ Result<std::unique_ptr<PlayServer>> PlayServer::connect(std::string_view a_pipeN
         return Result<std::unique_ptr<PlayServer>>::failure({ErrorCategory::InvalidArgument, "Play.pipe_name"});
     auto name = utf8_to_utf16(a_pipeName);
     if (!name.has_value())
+    {
         return Result<std::unique_ptr<PlayServer>>::failure(*name.try_error());
+    }
     try
     {
         auto state = std::make_unique<State>();
@@ -1741,10 +2041,14 @@ Result<std::unique_ptr<PlayServer>> PlayServer::connect(std::string_view a_pipeN
         state->endpoint.pipe = Handle(CreateFileW(name.try_value()->c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                                   OPEN_EXISTING, 0, nullptr));
         if (state->endpoint.pipe.value == INVALID_HANDLE_VALUE)
+        {
             return Result<std::unique_ptr<PlayServer>>::failure(transport_error("Play.open_pipe"));
+        }
         DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
         if (!SetNamedPipeHandleState(state->endpoint.pipe.value, &mode, nullptr, nullptr))
+        {
             return Result<std::unique_ptr<PlayServer>>::failure(transport_error("Play.pipe_mode"));
+        }
         state->endpoint.isConnected = true;
         state->endpoint.session = a_session;
         return Result<std::unique_ptr<PlayServer>>::success(
@@ -1759,12 +2063,16 @@ Result<std::unique_ptr<PlayServer>> PlayServer::connect(std::string_view a_pipeN
 Result<std::vector<PlayCommand>> PlayServer::poll()
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<std::vector<PlayCommand>>::failure({ErrorCategory::WrongThread, "PlayServer.poll"});
+    }
     try
     {
         auto packets = m_state->endpoint.pump();
         if (!packets.has_value())
+        {
             return Result<std::vector<PlayCommand>>::failure(*packets.try_error());
+        }
         if (m_state->endpoint.isClosed && packets.try_value()->empty() && m_state->endpoint.incoming.empty())
             return Result<std::vector<PlayCommand>>::failure(
                 {ErrorCategory::PlatformFailure, "Play.parent_closed", ERROR_BROKEN_PIPE});
@@ -1778,10 +2086,24 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
             {
                 command.kind = PlayCommand::Kind::Start;
                 command.sceneText = reader.text(Scene::k_maxFileBytes);
+                const auto display = parse_display_settings(reader.text(128));
+                if (!display)
+                {
+                    return Result<std::vector<PlayCommand>>::failure({ErrorCategory::InvalidArgument, "Play.display"});
+                }
+                command.hardware = reader.hardware();
+                if (!reader.complete())
+                {
+                    return Result<std::vector<PlayCommand>>::failure({ErrorCategory::InvalidArgument, "Play.hardware"});
+                }
+                m_state->hardware = command.hardware;
+                m_state->display = *display;
                 m_state->hasStart = true;
             }
             else if (packet.kind == Message::Stop && packet.request == 0)
+            {
                 command.kind = PlayCommand::Kind::Stop;
+            }
             else if (packet.kind == Message::ContinueDebug && packet.request == 0 && m_state->isDebug &&
                      m_state->hasDebugWaiting && m_state->hasStart && !m_state->hasDebugContinued)
             {
@@ -1798,7 +2120,9 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 command.scriptInstanceId = reader.text(128);
                 command.value = reader.property();
                 if (!is_valid_uuid_text(command.objectId) || !is_valid_uuid_text(command.scriptInstanceId))
+                {
                     reader.valid = false;
+                }
             }
             else if (packet.kind == Message::RequestView && m_state->hasReady && packet.request != 0 &&
                      !m_state->viewRequest)
@@ -1812,7 +2136,24 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 command.objectId = reader.text(128);
                 command.transform = reader.transform();
                 if (!is_valid_uuid_text(command.objectId))
+                {
                     reader.valid = false;
+                }
+            }
+            else if (packet.kind == Message::Display && m_state->hasReady && packet.request == 0)
+            {
+                command.kind = PlayCommand::Kind::Display;
+                const auto settings = parse_display_settings(reader.text(128));
+                if (!settings)
+                {
+                    return Result<std::vector<PlayCommand>>::failure({ErrorCategory::InvalidArgument, "Play.display"});
+                }
+                command.display = *settings;
+            }
+            else if (packet.kind == Message::Hardware && m_state->hasReady && packet.request == 0)
+            {
+                command.kind = PlayCommand::Kind::Hardware;
+                command.hardware = reader.hardware();
             }
             else if (packet.kind == Message::Input && m_state->hasReady && m_state->advertisesInput &&
                      packet.request == 0)
@@ -1821,7 +2162,9 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 command.input = reader.input();
             }
             else
+            {
                 return Result<std::vector<PlayCommand>>::failure({ErrorCategory::InvalidArgument, "Play.command"});
+            }
             if (!reader.complete())
                 return Result<std::vector<PlayCommand>>::failure(
                     {ErrorCategory::InvalidArgument, "Play.command_payload"});
@@ -1838,17 +2181,25 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
 Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_types)
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_types"});
+    }
     if (a_types.size() > 256)
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.types_limit"});
+    }
     if (m_state->isDebug && !m_state->hasDebugContinued)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debug_not_continued"});
+    }
     Writer payload;
     payload.u32(static_cast<std::uint32_t>(a_types.size()));
     for (const auto &type : a_types)
     {
         if (type.properties.size() > 64)
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.properties_limit"});
+        }
         payload.text(type.typeId);
         payload.text(type.displayName);
         payload.u32(type.schemaVersion);
@@ -1880,9 +2231,13 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
 Result<void> PlayServer::send_ready()
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_ready"});
+    }
     if (m_state->isDebug && !m_state->hasDebugContinued)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debug_not_continued"});
+    }
     Writer payload;
     if (m_state->advertisesInput)
     {
@@ -1890,26 +2245,36 @@ Result<void> PlayServer::send_ready()
     }
     auto queued = m_state->endpoint.queue(Message::Ready, 0, payload);
     if (queued.has_value())
+    {
         m_state->hasReady = true;
+    }
     return queued;
 }
 
 Result<void> PlayServer::send_debug_waiting()
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_debug_waiting"});
+    }
     if (!m_state->isDebug || m_state->hasDebugWaiting)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "Play.debug_not_waiting"});
+    }
     auto queued = m_state->endpoint.queue(Message::DebugWaiting, 0, {});
     if (queued.has_value())
+    {
         m_state->hasDebugWaiting = true;
+    }
     return queued;
 }
 
 Result<void> PlayServer::send_ack(const PlayPropertyAck &a_ack)
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_ack"});
+    }
     Writer payload;
     payload.u32(a_ack.isAccepted ? 1 : 0);
     payload.text(a_ack.objectId);
@@ -1922,15 +2287,24 @@ Result<void> PlayServer::send_ack(const PlayPropertyAck &a_ack)
 Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnapshot &a_snapshot)
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_view"});
+    }
     if (!a_requestId || a_requestId != m_state->viewRequest || !m_state->hasReady)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "PlayServer.view_request"});
+    }
     try
     {
         if (!is_valid_view(a_snapshot))
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.view_payload"});
+        }
         Writer payload;
         payload.u64(a_snapshot.tick);
+        payload.u64(a_snapshot.displayRevision);
+        payload.text(serialize_display_settings(a_snapshot.display));
+        payload.u32(a_snapshot.hasAudioOutput ? 1u : 0u);
         payload.u64(std::bit_cast<std::uint64_t>(a_snapshot.render.animationTimeSeconds));
         payload.u32(a_snapshot.render.camera ? 1 : 0);
         if (const auto &camera = a_snapshot.render.camera)
@@ -2050,6 +2424,12 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.real(light.cosInnerAngle);
             payload.u32(light.castsShadow);
         }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.decals.size()));
+        for (const auto &decal : a_snapshot.render.decals)
+        {
+            payload.matrix(decal.world);
+            payload.text(decal.materialId);
+        }
         payload.u32(static_cast<std::uint32_t>(a_snapshot.render.effectEmitters.size()));
         for (const auto &emitter : a_snapshot.render.effectEmitters)
         {
@@ -2088,7 +2468,9 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
         }
         auto queued = m_state->endpoint.queue(Message::View, a_requestId, payload);
         if (queued.has_value())
+        {
             m_state->viewRequest = 0;
+        }
         return queued;
     }
     catch (...)
@@ -2100,7 +2482,9 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
 Result<void> PlayServer::send_transform_ack(const PlayTransformAck &a_ack)
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_transform_ack"});
+    }
     if (!a_ack.requestId || !is_valid_uuid_text(a_ack.objectId) || !a_ack.transform.to_matrix().has_value() ||
         a_ack.error.size() > 4096 || (!a_ack.error.empty() && !is_valid_utf8_text(a_ack.error)))
         return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.transform_ack"});
@@ -2122,7 +2506,9 @@ Result<void> PlayServer::send_transform_ack(const PlayTransformAck &a_ack)
 Result<void> PlayServer::send_error(std::string_view a_message)
 {
     if (std::this_thread::get_id() != m_state->owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_error"});
+    }
     Writer payload;
     payload.text(a_message.substr(0, 4096));
     return m_state->endpoint.queue(Message::Error, 0, payload);

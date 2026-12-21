@@ -290,6 +290,30 @@ int main()
     auto pool = poolResult.take_value();
     auto foreignPool = foreignPoolResult.take_value();
 
+    // 通常の所有・借用経路を一次元と三次元でも維持し、借用中の退役で実体を解放しない
+    auto line = pool->create_texture1d({8, 4, cue::GpuTextureFormat::R16Float});
+    auto volume = pool->create_texture3d({2, 4, 8, 4, cue::GpuTextureFormat::Rgba16Float});
+    if (!line.has_value() || !volume.has_value() || pool->create_texture1d({8, 5}).has_value() ||
+        pool->create_texture3d({2, 4, 0}).has_value() || pool->create_texture3d({2, 4, 8, 5}).has_value())
+    {
+        return 61;
+    }
+    {
+        auto first = pool->acquire(*line.try_value(), cue::GpuResourceAccess::Read);
+        auto second = pool->acquire(*volume.try_value(), cue::GpuResourceAccess::Write);
+        if (!first.has_value() || !second.has_value() || !pool->retire(*line.try_value()).has_value() ||
+            !pool->retire(*volume.try_value()).has_value() ||
+            (*first.try_value())->resource()->kind() != cue::GpuResourceKind::Texture1D ||
+            (*second.try_value())->resource()->kind() != cue::GpuResourceKind::Texture3D)
+        {
+            return 62;
+        }
+    }
+    if (!pool->collect().has_value())
+    {
+        return 63;
+    }
+
     if (!verify_wait_acquire(*pool))
     {
         return 50;

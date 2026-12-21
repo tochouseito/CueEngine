@@ -64,7 +64,7 @@ void append_u32(std::vector<std::byte> &a_data, std::uint32_t a_value)
 std::vector<std::byte> make_glb(std::string_view a_firstPng, std::string_view a_redFactor = "[1,1,1,1]",
                                 std::string_view a_alphaMode = "OPAQUE",
                                 std::string_view a_redSurface = ",\"metallicFactor\":0.25,\"roughnessFactor\":0.75",
-                                std::string_view a_alphaCutoff = {})
+                                std::string_view a_alphaCutoff = {}, std::string_view a_redMaps = {})
 {
     std::vector<std::byte> binary;
     for (const float value : {0.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f,
@@ -107,6 +107,7 @@ std::vector<std::byte> make_glb(std::string_view a_firstPng, std::string_view a_
         json += ",\"alphaCutoff\":";
         json += a_alphaCutoff;
     }
+    json += a_redMaps;
     json += R"(,"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0},"baseColorFactor":)";
     json += a_redFactor;
     json += a_redSurface;
@@ -286,6 +287,30 @@ int test_masked_material_import()
     const auto *blendedRed = material_for(*blend.try_value(), modelData.try_value()->asset, "Red");
     CHECK(blendedRed && blendedRed->alpha.mode == cue::MaterialAlphaMode::Translucent &&
           blendedRed->baseColor[3] == 0.6f && blendedRed->alphaOverride == manual);
+
+    // 一つの PNG を複数の用途に指定しても、同じ色空間だけで ID を共有する
+    constexpr std::string_view maps =
+        R"(,"normalTexture":{"index":0,"scale":0.75},"occlusionTexture":{"index":0,"strength":0.25})"
+        R"(,"emissiveTexture":{"index":0},"emissiveFactor":[0.25,0.5,1])";
+    CHECK(files.write_all(*input.try_value(), make_glb(redPng, "[1,1,1,1]", "OPAQUE", {}, {}, maps)).has_value());
+    CHECK(cue::import_glb_model(files, root, *input.try_value(), generate,
+                                cue::ObjMaterialImport::FromSource).has_value());
+    const auto mapped = cue::AssetCatalog::load(files, root);
+    CHECK(mapped.has_value());
+    const auto *mappedRed = material_for(*mapped.try_value(), modelData.try_value()->asset, "Red");
+    CHECK(mappedRed && mappedRed->surface.normalTexture == mappedRed->metallicRoughnessTexture &&
+          mappedRed->surface.occlusionTexture == mappedRed->metallicRoughnessTexture &&
+          mappedRed->surface.emissiveTexture == mappedRed->baseColorTexture &&
+          mappedRed->surface.normalTexture != mappedRed->surface.emissiveTexture);
+    const auto &layers = mappedRed->surface.layers;
+    CHECK(layers.emissive == cue::math::float3{0.25f, 0.5f, 1.0f});
+    CHECK(layers.normalScale == 0.75f && layers.occlusionStrength == 0.25f);
+    CHECK(files.write_all(*input.try_value(), make_glb(redPng, "[1,1,1,1]", "MASK")).has_value());
+    CHECK(cue::import_glb_model(files, root, *input.try_value(), generate).has_value());
+    const auto remapped = cue::AssetCatalog::load(files, root);
+    CHECK(remapped.has_value());
+    const auto *retainedRed = material_for(*remapped.try_value(), modelData.try_value()->asset, "Red");
+    CHECK(retainedRed && retainedRed->surface == mappedRed->surface);
     return 0;
 }
 } // namespace

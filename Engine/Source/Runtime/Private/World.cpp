@@ -26,7 +26,9 @@ std::atomic<std::uint64_t> g_nextWorldId{1};
 bool valid_text(std::string_view a_text) noexcept
 {
     if (a_text.empty() || a_text.size() > 1024 || !is_valid_utf8_text(a_text))
+    {
         return false;
+    }
     return std::none_of(a_text.begin(), a_text.end(),
                         [](unsigned char a_value) { return a_value < 0x20 || a_value == 0x7f; });
 }
@@ -253,11 +255,17 @@ World::~World()
 Result<void> World::check_access() const
 {
     if (std::this_thread::get_id() != m_owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "World.owner_thread"});
+    }
     if (m_isMutating)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.storage_reentry"});
+    }
     if (m_lifecycle == Lifecycle::Stopped || (m_lifecycle == Lifecycle::Failed && m_phase != Phase::Stopping))
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.not_available"});
+    }
     return Result<void>::success();
 }
 
@@ -265,9 +273,13 @@ Result<void> World::check_structure() const
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return access;
+    }
     if (m_isIterating || m_isMutating || (m_phase != Phase::Idle && m_phase != Phase::Committing))
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.structure_requires_defer"});
+    }
     return Result<void>::success();
 }
 
@@ -374,18 +386,26 @@ Error World::invalid_handle(const char *a_operation)
 void World::record_failure(Error a_error)
 {
     if (!m_failure)
+    {
         m_failure = std::move(a_error);
+    }
     if (m_phase != Phase::Stopping)
+    {
         m_lifecycle = Lifecycle::Failed;
+    }
 }
 
 Result<SceneInstanceHandle> World::create_scene_instance(std::string_view a_sceneId)
 {
     auto access = check_structure();
     if (!access.has_value())
+    {
         return Result<SceneInstanceHandle>::failure(*access.try_error());
+    }
     if (!valid_text(a_sceneId))
+    {
         return Result<SceneInstanceHandle>::failure({ErrorCategory::InvalidArgument, "World.scene_id"});
+    }
     try
     {
         ScopedFlag mutation(m_isMutating);
@@ -395,14 +415,18 @@ Result<SceneInstanceHandle> World::create_scene_instance(std::string_view a_scen
         for (std::size_t index = 0; index < m_instances.size(); ++index)
         {
             if (m_instances[index].state != SlotState::Free)
+            {
                 continue;
+            }
             instance.generation = m_instances[index].generation;
             m_instances[index] = std::move(instance);
             return Result<SceneInstanceHandle>::success(
                 {m_id, static_cast<std::uint32_t>(index), m_instances[index].generation});
         }
         if (m_instances.size() > (std::numeric_limits<std::uint32_t>::max)())
+        {
             return Result<SceneInstanceHandle>::failure({ErrorCategory::InvalidState, "World.instance_capacity"});
+        }
         m_instances.push_back(std::move(instance));
         return Result<SceneInstanceHandle>::success({m_id, static_cast<std::uint32_t>(m_instances.size() - 1), 1});
     }
@@ -417,11 +441,17 @@ Result<EntityHandle> World::create_entity(SceneInstanceHandle a_instance, std::s
 {
     auto access = check_structure();
     if (!access.has_value())
+    {
         return Result<EntityHandle>::failure(*access.try_error());
+    }
     if (!live(a_instance))
+    {
         return Result<EntityHandle>::failure(invalid_handle("World.create_entity.instance"));
+    }
     if (!valid_text(a_objectId) || !valid_text(a_name))
+    {
         return Result<EntityHandle>::failure({ErrorCategory::InvalidArgument, "World.object_text"});
+    }
     auto &slots = m_entityStorage->slots;
     auto &entityToSlot = m_entityStorage->entityToSlot;
     for (const auto &entry : slots)
@@ -473,6 +503,7 @@ Result<EntityHandle> World::create_entity(SceneInstanceHandle a_instance, std::s
         entity.state = SlotState::Live;
         entityToSlot[entity.entity] = index;
         slots[index] = std::move(entity);
+        ++m_instances[a_instance.index].entityCount;
         if (m_entityStorage->parentCount != 0)
         {
             m_entityStorage->isHierarchyDirty = true;
@@ -488,7 +519,9 @@ Result<EntityHandle> World::create_entity(SceneInstanceHandle a_instance, std::s
 void World::erase_entity(EntityHandle a_entity)
 {
     if (a_entity.world != m_id || a_entity.index >= m_entityStorage->slots.size())
+    {
         return;
+    }
     auto &entry = m_entityStorage->slots[a_entity.index];
     if (entry.generation != a_entity.generation ||
         (entry.state != SlotState::Live && entry.state != SlotState::Retiring))
@@ -524,12 +557,15 @@ void World::erase_entity(EntityHandle a_entity)
         }
         storage.isHierarchyDirty = true;
     }
+    --m_instances[entry.instance.index].entityCount;
     storage.entityToSlot[entry.entity] = k_invalidSlot;
     entry.objectId.clear();
     entry.name.clear();
     entry.instance = {};
     if (entry.generation == (std::numeric_limits<std::uint64_t>::max)())
+    {
         entry.state = SlotState::Exhausted;
+    }
     else
     {
         ++entry.generation;
@@ -540,7 +576,9 @@ void World::erase_entity(EntityHandle a_entity)
 void World::erase_instance(SceneInstanceHandle a_instance)
 {
     if (a_instance.world != m_id || a_instance.index >= m_instances.size())
+    {
         return;
+    }
     auto &instance = m_instances[a_instance.index];
     if (instance.generation != a_instance.generation ||
         (instance.state != SlotState::Live && instance.state != SlotState::Retiring))
@@ -549,10 +587,14 @@ void World::erase_instance(SceneInstanceHandle a_instance)
     instance.state = SlotState::Retiring;
     for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
         if (m_entityStorage->slots[index].instance == a_instance)
+        {
             erase_entity(entity_handle(index));
+        }
     instance.sceneId.clear();
     if (instance.generation == (std::numeric_limits<std::uint64_t>::max)())
+    {
         instance.state = SlotState::Exhausted;
+    }
     else
     {
         ++instance.generation;
@@ -564,9 +606,13 @@ Result<void> World::destroy_entity(EntityHandle a_entity)
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return access;
+    }
     if (!live(a_entity))
+    {
         return Result<void>::failure(invalid_handle("World.destroy_entity"));
+    }
     if (must_defer())
     {
         auto queued = enqueue(WorldCommandBuffer::command{WorldCommandBuffer::DestroyEntity{a_entity}});
@@ -578,7 +624,9 @@ Result<void> World::destroy_entity(EntityHandle a_entity)
     }
     auto structure = check_structure();
     if (!structure.has_value())
+    {
         return structure;
+    }
     try
     {
         erase_entity(a_entity);
@@ -594,9 +642,13 @@ Result<void> World::destroy_scene_instance(SceneInstanceHandle a_instance)
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return access;
+    }
     if (!live(a_instance))
+    {
         return Result<void>::failure(invalid_handle("World.destroy_scene_instance"));
+    }
     if (must_defer())
     {
         auto queued = enqueue(WorldCommandBuffer::command{WorldCommandBuffer::DestroyInstance{a_instance}});
@@ -605,13 +657,17 @@ Result<void> World::destroy_scene_instance(SceneInstanceHandle a_instance)
             m_instances[a_instance.index].state = SlotState::Retiring;
             for (auto &entry : m_entityStorage->slots)
                 if (entry.state == SlotState::Live && entry.instance == a_instance)
+                {
                     entry.state = SlotState::Retiring;
+                }
         }
         return queued;
     }
     auto structure = check_structure();
     if (!structure.has_value())
+    {
         return structure;
+    }
     try
     {
         erase_instance(a_instance);
@@ -627,11 +683,17 @@ Result<EntityHandle> World::find(SceneInstanceHandle a_instance, std::string_vie
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return Result<EntityHandle>::failure(*access.try_error());
+    }
     if (!live(a_instance))
+    {
         return Result<EntityHandle>::failure(invalid_handle("World.find.instance"));
+    }
     if (!valid_text(a_key))
+    {
         return Result<EntityHandle>::failure({ErrorCategory::InvalidArgument, "World.find.key"});
+    }
     std::optional<EntityHandle> found;
     for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
     {
@@ -640,11 +702,15 @@ Result<EntityHandle> World::find(SceneInstanceHandle a_instance, std::string_vie
             (a_byName ? entry.name : entry.objectId) != a_key)
             continue;
         if (found)
+        {
             return Result<EntityHandle>::failure({ErrorCategory::InvalidState, "World.find.ambiguous_name"});
+        }
         found = entity_handle(index);
     }
     if (!found)
+    {
         return Result<EntityHandle>::failure({ErrorCategory::InvalidArgument, "World.find.not_found"});
+    }
     return Result<EntityHandle>::success(*found);
 }
 
@@ -672,19 +738,39 @@ Result<std::string_view> World::object_id(EntityHandle a_entity) const
     return Result<std::string_view>::success(m_entityStorage->slots[a_entity.index].objectId);
 }
 
+Result<bool> World::has_entities(SceneInstanceHandle a_instance) const
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return Result<bool>::failure(*access.try_error());
+    }
+    if (!live(a_instance))
+    {
+        return Result<bool>::failure(invalid_handle("World.has_entities.instance"));
+    }
+    return Result<bool>::success(m_instances[a_instance.index].entityCount != 0);
+}
+
 Result<std::vector<EntityHandle>> World::entities(SceneInstanceHandle a_instance) const
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return Result<std::vector<EntityHandle>>::failure(*access.try_error());
+    }
     if (!live(a_instance))
+    {
         return Result<std::vector<EntityHandle>>::failure(invalid_handle("World.entities.instance"));
+    }
     try
     {
         std::vector<EntityHandle> result;
         for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
             if (m_entityStorage->slots[index].state == SlotState::Live && m_entityStorage->slots[index].instance == a_instance)
+            {
                 result.push_back(entity_handle(index));
+            }
         return Result<std::vector<EntityHandle>>::success(std::move(result));
     }
     catch (...)
@@ -696,7 +782,9 @@ Result<std::vector<EntityHandle>> World::entities(SceneInstanceHandle a_instance
 Result<bool> World::is_alive(EntityHandle a_entity) const
 {
     if (std::this_thread::get_id() != m_owner)
+    {
         return Result<bool>::failure({ErrorCategory::WrongThread, "World.owner_thread"});
+    }
     return Result<bool>::success(m_lifecycle != Lifecycle::Failed && live(a_entity));
 }
 
@@ -704,14 +792,18 @@ Result<std::vector<EntityHandle>> World::entities() const
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return Result<std::vector<EntityHandle>>::failure(*access.try_error());
+    }
     try
     {
         std::vector<EntityHandle> result;
         result.reserve(m_entityStorage->slots.size());
         for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
             if (m_entityStorage->slots[index].state == SlotState::Live)
+            {
                 result.push_back(entity_handle(index));
+            }
         return Result<std::vector<EntityHandle>>::success(std::move(result));
     }
     catch (...)
@@ -786,9 +878,13 @@ Result<bool> World::is_active(EntityHandle a_entity) const
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return Result<bool>::failure(*access.try_error());
+    }
     if (!live(a_entity))
+    {
         return Result<bool>::failure(invalid_handle("World.is_active"));
+    }
     return Result<bool>::success(m_ecs->is_entity_active(m_entityStorage->slots[a_entity.index].entity));
 }
 
@@ -809,7 +905,9 @@ Result<SceneInstanceHandle> World::scene_instance(EntityHandle a_entity) const
 Result<bool> World::is_alive(SceneInstanceHandle a_instance) const
 {
     if (std::this_thread::get_id() != m_owner)
+    {
         return Result<bool>::failure({ErrorCategory::WrongThread, "World.owner_thread"});
+    }
     return Result<bool>::success(m_lifecycle != Lifecycle::Failed && live(a_instance));
 }
 
@@ -817,9 +915,13 @@ Result<void> World::set_active(EntityHandle a_entity, bool a_active)
 {
     auto access = check_access();
     if (!access.has_value())
+    {
         return access;
+    }
     if (!live(a_entity))
+    {
         return Result<void>::failure(invalid_handle("World.set_active"));
+    }
     m_ecs->set_entity_active(m_entityStorage->slots[a_entity.index].entity, a_active);
     if (!a_active && m_mainCamera == a_entity)
     {
@@ -905,7 +1007,9 @@ Result<void> World::add_system(std::unique_ptr<WorldSystem> a_system, std::int32
 {
     auto access = check_structure();
     if (!access.has_value())
+    {
         return access;
+    }
     if (m_lifecycle != Lifecycle::Created || m_phase != Phase::Idle || !a_system || a_priority < 0 ||
         m_systems.size() >= static_cast<std::size_t>((std::numeric_limits<int>::max)()))
         return Result<void>::failure({ErrorCategory::InvalidArgument, "World.add_system.arguments"});
@@ -1534,16 +1638,22 @@ Result<void> World::commit()
                         }
                     }, command.operation);
                 if (!result.has_value())
+                {
                     record_failure(*result.try_error());
+                }
                 if (m_failure)
+                {
                     break;
+                }
             }
         }
         if (!m_failure)
         {
             auto transforms = synchronize_transforms();
             if (!transforms.has_value())
+            {
                 record_failure(*transforms.try_error());
+            }
         }
     }
     catch (...)
@@ -1565,9 +1675,13 @@ Result<void> World::initialize()
 {
     auto access = check_structure();
     if (!access.has_value())
+    {
         return access;
+    }
     if (m_phase != Phase::Idle || m_lifecycle != Lifecycle::Created)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.initialize.lifecycle"});
+    }
     try
     {
         auto scheduled = schedule_systems();
@@ -1578,13 +1692,17 @@ Result<void> World::initialize()
         }
         auto prepared = commit();
         if (!prepared.has_value())
+        {
             return prepared;
+        }
         m_phase = Phase::Initializing;
         m_ecs->initialize_all_systems();
         auto committed = commit();
         m_phase = Phase::Idle;
         if (!committed.has_value())
+        {
             return committed;
+        }
         m_lifecycle = Lifecycle::Running;
         return Result<void>::success();
     }
@@ -1609,7 +1727,9 @@ Result<void> World::update_impl(std::chrono::nanoseconds a_deltaTime, JobSystem 
 {
     auto access = check_structure();
     if (!access.has_value())
+    {
         return access;
+    }
     if (m_phase != Phase::Idle || m_lifecycle != Lifecycle::Running || a_deltaTime.count() < 0 ||
         m_context.tick == (std::numeric_limits<std::uint64_t>::max)())
         return Result<void>::failure({ErrorCategory::InvalidState, "World.update.arguments"});
@@ -1621,7 +1741,9 @@ Result<void> World::update_impl(std::chrono::nanoseconds a_deltaTime, JobSystem 
     {
         auto prepared = commit();
         if (!prepared.has_value())
+        {
             return prepared;
+        }
         m_context.deltaTime = a_deltaTime;
         ++m_context.tick;
         m_phase = Phase::Updating;
@@ -1643,11 +1765,17 @@ Result<void> World::update_impl(std::chrono::nanoseconds a_deltaTime, JobSystem 
 Result<void> World::shutdown()
 {
     if (std::this_thread::get_id() != m_owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "World.owner_thread"});
+    }
     if (m_phase != Phase::Idle || m_isIterating || m_isMutating)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.shutdown.reentry"});
+    }
     if (m_lifecycle == Lifecycle::Stopped)
+    {
         return m_failure ? Result<void>::failure(*m_failure) : Result<void>::success();
+    }
     m_phase = Phase::Stopping;
     // 失敗した System の後も回収を継続する。Component を読む必要があるため ECS は最後に破棄する
     for (auto it = m_systems.rbegin(); it != m_systems.rend(); ++it)

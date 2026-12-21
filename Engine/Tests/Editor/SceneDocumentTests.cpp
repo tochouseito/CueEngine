@@ -113,6 +113,44 @@ int main()
                        app->document().selected_object_id().empty());
     CUE_DOCUMENT_CHECK(!savedText.empty());
 
+    // 後から保存する Editor は、外部で変更済みの正本を上書きしない
+    const auto original = files.entries[saveFile.utf8()].text;
+    auto second = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    CUE_DOCUMENT_CHECK(second->open_scene(files, saveFile).has_value());
+    CUE_DOCUMENT_CHECK(second->rename_object(cubeId, "Another Editor").has_value());
+    CUE_DOCUMENT_CHECK(second->save_scene(files, saveFile).has_value());
+    const auto external = files.entries[saveFile.utf8()].text;
+    const auto conflict = app->save_scene(files, saveFile);
+    CUE_DOCUMENT_CHECK(!conflict.has_value() && conflict.try_error()->operation == "Editor.document.external_change");
+    CUE_DOCUMENT_CHECK(external != original && external == files.entries[saveFile.utf8()].text);
+    files.entries[saveFile.utf8()].text = original;
+
+    // 保存先だけを指定した起動では、既存 Scene の上書き確認と編集開始後の競合検出を両方行う
+    auto initialConfig = editor_config(ids);
+    initialConfig.sceneFile = saveFile;
+    auto fresh = editor_value(EditorApplication::create(std::nullopt, initialConfig));
+    CUE_DOCUMENT_CHECK(fresh->capture_initial_scene_file(files).has_value());
+    CUE_DOCUMENT_CHECK(fresh->document().needs_overwrite_confirmation() && fresh->document().is_dirty());
+    CUE_DOCUMENT_CHECK(!fresh->save_scene(files, saveFile).has_value());
+    CUE_DOCUMENT_CHECK(!fresh->save_scene(files, otherFile).has_value());
+    files.entries[saveFile.utf8()].text = external;
+    CUE_DOCUMENT_CHECK(!fresh->save_scene(files, saveFile, true).has_value());
+    CUE_DOCUMENT_CHECK(files.entries[saveFile.utf8()].text == external);
+    files.entries[saveFile.utf8()].text = original;
+    CUE_DOCUMENT_CHECK(fresh->save_scene(files, saveFile, true).has_value());
+    CUE_DOCUMENT_CHECK(!fresh->document().needs_overwrite_confirmation() && !fresh->document().is_dirty());
+    files.entries[saveFile.utf8()].text = original;
+
+    // 初回保存までに他の Editor が同名 Scene を作成したら、暗黙の保存では置き換えない
+    const auto lateFile = editor_value(Path::create("/Content/Scenes/Late.cuescene"));
+    initialConfig.sceneFile = lateFile;
+    fresh = editor_value(EditorApplication::create(std::nullopt, initialConfig));
+    CUE_DOCUMENT_CHECK(fresh->capture_initial_scene_file(files).has_value());
+    files.entries[lateFile.utf8()] = {FileType::Regular, external};
+    CUE_DOCUMENT_CHECK(!fresh->capture_initial_scene_file(files).has_value());
+    CUE_DOCUMENT_CHECK(!fresh->save_scene(files, lateFile).has_value());
+    CUE_DOCUMENT_CHECK(files.entries[lateFile.utf8()].text == external);
+
     // 履歴を無制限に保持せず、128 回より古い状態には戻らない
     for (unsigned index = 1; index <= 140; ++index)
     {
@@ -169,7 +207,33 @@ int main()
     const auto gameView = editor_value(app->preview_snapshot(false, EditorPreviewCamera::GameView));
     CUE_DOCUMENT_CHECK(gameView.camera && gameView.camera->view == snapshot.camera->view);
     CUE_DOCUMENT_CHECK(!app->select_game_view_camera(cubeId).has_value() && app->game_view_camera_id() == cameraId);
+    // 親より先に登録された孫も選び、追加・解除では Scene と Undo 履歴を変更しない
+    const auto selectionRevision = app->document().revision();
+    CUE_DOCUMENT_CHECK(app->select_object(parentId, EditorSelectionMode::Subtree).has_value());
+    CUE_DOCUMENT_CHECK(app->document().selected_object_id() == parentId &&
+                       app->document().secondary_selection().size() == 2 && app->document().is_selected(cameraId) &&
+                       app->document().is_selected(cubeId));
+    CUE_DOCUMENT_CHECK(!app->select_object("missing", EditorSelectionMode::Toggle).has_value());
+    CUE_DOCUMENT_CHECK(!app->delete_object(cubeId, true).has_value());
+    CUE_DOCUMENT_CHECK(app->select_object(cameraId, EditorSelectionMode::Toggle).has_value());
+    CUE_DOCUMENT_CHECK(!app->document().is_selected(cameraId) && app->document().is_selected(cubeId));
+    CUE_DOCUMENT_CHECK(app->select_object(cubeId, EditorSelectionMode::AddSubtree).has_value());
+    CUE_DOCUMENT_CHECK(app->document().selected_object_id() == cubeId && app->document().is_selected(parentId) &&
+                       app->document().secondary_selection().size() == 2);
+    CUE_DOCUMENT_CHECK(app->select_object(cubeId, EditorSelectionMode::Toggle).has_value());
+    CUE_DOCUMENT_CHECK(!app->document().is_selected(cubeId) && app->document().secondary_selection().size() == 1);
+    CUE_DOCUMENT_CHECK(app->select_object(cubeId, EditorSelectionMode::Toggle).has_value());
+    CUE_DOCUMENT_CHECK(app->document().revision() == selectionRevision);
+    // 親子が同時に選択されていても一度だけ削除し、一度の Undo で選択を含めて復元する
+    CUE_DOCUMENT_CHECK(app->delete_object(cubeId, true).has_value());
+    CUE_DOCUMENT_CHECK(app->document().scene().descriptor().objects.empty() &&
+                       app->document().secondary_selection().empty());
+    CUE_DOCUMENT_CHECK(app->undo().has_value() && app->document().selected_object_id() == cubeId &&
+                       app->document().secondary_selection().size() == 2);
+    CUE_DOCUMENT_CHECK(app->redo().has_value() && app->document().scene().descriptor().objects.empty());
+    CUE_DOCUMENT_CHECK(app->undo().has_value());
     CUE_DOCUMENT_CHECK(app->select_object(cameraId).has_value());
+    CUE_DOCUMENT_CHECK(app->document().secondary_selection().empty());
     const auto hierarchyText = editor_value(app->document().scene().serialize());
     CUE_DOCUMENT_CHECK(app->delete_object(parentId).has_value() && app->document().selected_object_id().empty());
     CUE_DOCUMENT_CHECK(app->document().scene().descriptor().objects.empty());

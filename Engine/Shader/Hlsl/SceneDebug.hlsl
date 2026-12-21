@@ -1,3 +1,5 @@
+#include "MaterialSampling.hlsli"
+
 cbuffer DebugTransform : register(b0)
 {
     row_major float4x4 transform;
@@ -9,10 +11,10 @@ cbuffer MaskAlpha : register(b1)
     float maskAlphaCutoff;
     uint maskAlphaMode;
     uint maskTextureIndex;
+    uint maskTextureFilter;
 };
 
 Texture2D<float4> maskMaterialTexture : register(t0, space1);
-SamplerState maskMaterialSampler : register(s0);
 
 // CPU 側の SceneDebugLine と同じ順序で保持する
 struct DebugLine
@@ -73,7 +75,7 @@ float ps_mask(MaskPixelInput input) : SV_Target0
     if (maskAlphaMode == 1)
     {
         const float texelAlpha = maskTextureIndex == 0 ? 1.0 :
-            maskMaterialTexture.Sample(maskMaterialSampler, input.uv).a;
+            sample_material(maskMaterialTexture, maskTextureFilter, input.uv, ddx(input.uv), ddy(input.uv)).a;
         clip(maskAlphaFactor * texelAlpha - maskAlphaCutoff);
     }
     return 1.0;
@@ -85,9 +87,58 @@ float4 vs_outline(uint vertexId : SV_VertexID) : SV_Position
     return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
+cbuffer DiagnosticOverlay : register(b3)
+{
+    uint4 rateRect;
+    uint displayMode;
+    uint appliedRate;
+};
+
+// 加算した面数を段階ごとに色分けする。0 は背景、16 枚以上は白
+float3 coverage_color(float a_count)
+{
+    if (a_count < 1)
+    {
+        return 0.0;
+    }
+    if (a_count < 2)
+    {
+        return float3(0.08, 0.32, 0.94);
+    }
+    if (a_count < 3)
+    {
+        return float3(0.0, 0.85, 0.95);
+    }
+    if (a_count < 5)
+    {
+        return float3(0.15, 0.9, 0.32);
+    }
+    if (a_count < 9)
+    {
+        return float3(1.0, 0.72, 0.04);
+    }
+    if (a_count < 16)
+    {
+        return float3(1.0, 0.12, 0.04);
+    }
+    return 1.0;
+}
+
 float4 ps_outline(float4 position : SV_Position) : SV_Target0
 {
     const int2 pixel = int2(position.xy);
+    if (displayMode == 23)
+    {
+        return float4(coverage_color(selectionMask.Load(int3(pixel, 0))), 1);
+    }
+    if (displayMode == 24)
+    {
+        const uint2 at = uint2(pixel);
+        const uint rate = all(at >= rateRect.xy) && all(at < rateRect.zw) ? appliedRate : 0;
+        const float3 color = rate == 1 ? float3(1, 0.65, 0.05) : rate == 2 ? float3(0.7, 0.2, 1) :
+                             rate == 3 ? float3(1, 0.08, 0.05) : float3(0.1, 0.8, 0.35);
+        return float4(color, 0.48);
+    }
     if (selectionMask.Load(int3(pixel, 0)) > 0.0)
     {
         discard;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <limits>
 #include <new>
 #include <string>
@@ -265,10 +266,21 @@ class WindowsFile final : public IFile
     HANDLE m_handle;
 };
 
-/// @brief 同期 FileSystem を無状態で実装する
+/// @brief 位置指定読込の代替実績だけを共有し、File ごとに個別の Handle を所有する
 class WindowsFileSystem final : public IFileSystem
 {
   public:
+    /// @brief 別の Volume での非対応が、他の File の非同期読込を妨げないようにする
+    explicit WindowsFileSystem(WindowsRangeReadMode a_mode) : m_mode(a_mode)
+    {
+    }
+
+    /// @brief 公開した File が同期読込を使用したことがあれば、その後も診断に残す
+    [[nodiscard]] bool uses_synchronous_read_fallback() const noexcept override
+    {
+        return m_usedFallback->load(std::memory_order_relaxed);
+    }
+
     /// @brief Native Prefix を公開せず、完全修飾した UTF-8 Path を所有値で返す
     Result<Path> absolute_path(const Path &a_path) override
     {
@@ -583,7 +595,7 @@ class WindowsFileSystem final : public IFileSystem
             auto path = native_path(a_path);
             if (!path.has_value())
                 return openResult::failure(std::move(*path.try_error()));
-            return detail::open_windows_async_file(*path.try_value());
+            return detail::open_windows_async_file(*path.try_value(), m_mode, m_usedFallback);
         }
         catch (const std::bad_alloc &)
         {
@@ -703,14 +715,19 @@ class WindowsFileSystem final : public IFileSystem
         // Directory Entry の電源断耐性はこの API では保証しない。公開成功を曖昧な通常 Error にしない
         return saveResult::success({false});
     }
+
+  private:
+    WindowsRangeReadMode m_mode;
+    // FileSystem より長く生きる範囲読込が、後から同期経路に移る場合も通知先を保つ
+    std::shared_ptr<std::atomic<bool>> m_usedFallback = std::make_shared<std::atomic<bool>>(false);
 };
 } // namespace
 
-Result<std::unique_ptr<IFileSystem>> create_windows_file_system()
+Result<std::unique_ptr<IFileSystem>> create_windows_file_system(WindowsRangeReadMode a_mode)
 {
     try
     {
-        return Result<std::unique_ptr<IFileSystem>>::success(std::make_unique<WindowsFileSystem>());
+        return Result<std::unique_ptr<IFileSystem>>::success(std::make_unique<WindowsFileSystem>(a_mode));
     }
     catch (const std::bad_alloc &)
     {

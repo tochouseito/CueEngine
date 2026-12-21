@@ -567,6 +567,119 @@ int test_input_during_frame_wait(bool a_usesWorkers)
     return 0;
 }
 
+/// @brief 実 Window と SwapChain の再生成後も Frame を進め、非対応のモニターから操作可能な状態へ戻す
+int test_display_settings(bool a_tryExclusive)
+{
+    cue::WindowsHostConfig config{{"Cue Display Test", {320, 240}}, {1, false, 60}, {2, false, false}};
+    config.gpu = {1, 1};
+    cue::Window *window = nullptr;
+    config.callbacks.initializeWindow = [&](cue::Window &a_window)
+    {
+        window = &a_window;
+        return cue::Result<void>::success();
+    };
+    cue::WindowsHost host(std::move(config));
+    if (!host.initialize().has_value() || !window)
+    {
+        return 1;
+    }
+    // 実機と WARP のどちらでも、起動時の選択と任意機能の状態が矛盾しない
+    using F = cue::HardwareFeature;
+    using R = cue::HardwareReason;
+    const auto initial = host.hardware_snapshot();
+    const auto gpu = initial.status(F::GraphicsDevice);
+    if (!gpu.isRequested || (!gpu.isEnabled && gpu.reason != R::SoftwareFallback) ||
+        !initial.status(F::HighResolutionTimer).isRequested || initial.status(F::Tearing).isEnabled ||
+        !initial.status(F::Keyboard).isRequested || !initial.status(F::Mouse).isRequested)
+    {
+        return 11;
+    }
+    const auto apply = [&](cue::DisplaySettings a_value)
+    {
+        if (!host.request_display_settings(a_value).has_value())
+        {
+            return false;
+        }
+        for (int i = 0; i < 60 && host.has_pending_performance_settings(); ++i)
+        {
+            if (!host.step().has_value())
+            {
+                return false;
+            }
+        }
+        return !host.has_pending_performance_settings() && host.step().has_value() && host.step().has_value();
+    };
+    if (!apply({640, 360, 60, cue::DisplayMode::Borderless, 0, 0, 4, 3}) ||
+        host.display_settings().mode != cue::DisplayMode::Borderless)
+    {
+        return 2;
+    }
+    if (a_tryExclusive)
+    {
+        const auto handle = cue::borrow_windows_window_handle(*window);
+        if (!handle.has_value())
+        {
+            return 9;
+        }
+        // 排他テストを明示した場合だけ前面化を試し、他の画面が前面なら失敗の要因を記録する
+        const auto hwnd = static_cast<HWND>(*handle.try_value());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+        while (GetForegroundWindow() != hwnd && std::chrono::steady_clock::now() < deadline)
+        {
+            auto step = host.step();
+            if (!step.has_value() || !*step.try_value())
+            {
+                return 10;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        std::fprintf(stderr, "Exclusive test foreground=%d, focused=%d, visible=%d\n",
+                     GetForegroundWindow() == hwnd, window->is_focused(), IsWindowVisible(hwnd));
+        const auto output = window->display_info();
+        if (!output.has_value())
+        {
+            return 6;
+        }
+        const auto size = output.try_value()->resolution;
+        if (!apply({size.width, size.height, 60, cue::DisplayMode::Fullscreen}))
+        {
+            return 7;
+        }
+        std::fprintf(stderr, "Display requested exclusive %ux%u, effective mode %u\n", size.width, size.height,
+                     static_cast<unsigned>(host.display_settings().mode));
+        if (host.display_settings().mode != cue::DisplayMode::Fullscreen)
+        {
+            return 8;
+        }
+    }
+    if (!apply({480, 360, 90, cue::DisplayMode::Windowed, 0, 0, 16, 9, true}) ||
+        window->client_size().width != 480 || window->client_size().height != 360)
+    {
+        return 3;
+    }
+    // VSync の有効時は Tearing を使わない。解除時は要求と Device の両方に従う
+    const auto vsync = host.hardware_snapshot().status(F::Tearing);
+    if (vsync.isAvailable || vsync.isEnabled || (vsync.isSupported && vsync.reason != R::Incompatible))
+    {
+        return 12;
+    }
+    if (!apply({480, 360, 90, cue::DisplayMode::Windowed, 0, 0, 16, 9, false, true}))
+    {
+        return 13;
+    }
+    const auto tearing = host.hardware_snapshot().status(F::Tearing);
+    if (!tearing.isRequested || tearing.isEnabled != tearing.isAvailable ||
+        (!tearing.isEnabled && tearing.reason != R::Unsupported && tearing.reason != R::InitializationFailed))
+    {
+        return 14;
+    }
+    if (!apply({640, 480, 60, cue::DisplayMode::Windowed, 256}) || host.display_settings().monitor != 0)
+    {
+        return 4;
+    }
+    return host.shutdown().has_value() ? 0 : 5;
+}
+
 /// @brief GPU を明示的に停止し、単一 Thread でも二枠を投入してから Pump へ戻ることを確認する
 int test_single_gpu_overlap()
 {
@@ -801,6 +914,10 @@ int test_frame_jobs()
     if (!scheduler.has_value() || !sameScheduler.has_value() || *scheduler.try_value() != *sameScheduler.try_value())
         return 2;
     jobs = *scheduler.try_value();
+    if (!host.hardware_snapshot().status(cue::HardwareFeature::JobWorkers).isEnabled)
+    {
+        return 20;
+    }
     if (jobs->worker_count() != 1)
         return 3;
 
@@ -865,6 +982,14 @@ int test_frame_jobs()
 /// @brief 実 Window 上で WindowsHost の生成と停止を検証する
 int main(int a_count, char **a_arguments)
 {
+    if (a_count == 2 && std::string_view(a_arguments[1]) == "--display")
+    {
+        return test_display_settings(false);
+    }
+    if (a_count == 2 && std::string_view(a_arguments[1]) == "--display-exclusive")
+    {
+        return test_display_settings(true);
+    }
     if (a_count == 2 && std::string_view(a_arguments[1]) == "--startup-content")
     {
         const int result = test_startup_content();

@@ -1,6 +1,7 @@
 #include <Platform/Windows/WindowsEnvironment.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -16,6 +17,31 @@ namespace cue
 {
 namespace
 {
+/// @brief CPU Set 非対応と権限・データ・メモリの問題を混同しない
+[[nodiscard]] bool is_unsupported(std::int64_t a_code) noexcept
+{
+    return a_code == ERROR_NOT_SUPPORTED || a_code == ERROR_CALL_NOT_IMPLEMENTED ||
+           a_code == ERROR_INVALID_FUNCTION || a_code == ERROR_PROC_NOT_FOUND;
+}
+
+/// @brief 複数 Group でマスクが空の場合は Worker を増やさず既存の逐次実行を選ぶ
+[[nodiscard]] Result<std::uint32_t> query_affinity_count(HANDLE a_process)
+{
+    using countResult = Result<std::uint32_t>;
+    DWORD_PTR processMask = 0;
+    DWORD_PTR systemMask = 0;
+    if (!GetProcessAffinityMask(a_process, &processMask, &systemMask))
+    {
+        const auto error = GetLastError();
+        if (!is_unsupported(error))
+        {
+            return countResult::failure({ErrorCategory::PlatformFailure, "GetProcessAffinityMask", error});
+        }
+        return countResult::success(1);
+    }
+    return countResult::success(static_cast<std::uint32_t>((std::max)(1, std::popcount(processMask))));
+}
+
 /// @brief 実行ファイルの Architecture をコンパイル対象から決定する
 constexpr ProcessArchitecture process_architecture() noexcept
 {
@@ -57,12 +83,21 @@ std::optional<OperatingSystemVersion> operating_system_version() noexcept
 Result<std::vector<ULONG>> query_default_cpu_sets(HANDLE a_process)
 {
     using cpuSetsResult = Result<std::vector<ULONG>>;
+    // CPU Set の API を必須 Import にせず、未提供の OS でも代替経路を選択可能にする
+    const auto module = GetModuleHandleW(L"kernel32.dll");
+    const auto query = module ? std::bit_cast<decltype(&GetProcessDefaultCpuSets)>(
+                                    GetProcAddress(module, "GetProcessDefaultCpuSets"))
+                              : nullptr;
+    if (!query)
+    {
+        return cpuSetsResult::failure(
+            {ErrorCategory::PlatformFailure, "GetProcessDefaultCpuSets", ERROR_PROC_NOT_FOUND});
+    }
     std::vector<ULONG> ids;
     for (int attempt = 0; attempt < 3; ++attempt)
     {
         ULONG count = 0;
-        if (GetProcessDefaultCpuSets(a_process, ids.empty() ? nullptr : ids.data(),
-                                     static_cast<ULONG>(ids.size()), &count))
+        if (query(a_process, ids.empty() ? nullptr : ids.data(), static_cast<ULONG>(ids.size()), &count))
         {
             ids.resize(count);
             return cpuSetsResult::success(std::move(ids));
@@ -78,9 +113,18 @@ Result<std::vector<ULONG>> query_default_cpu_sets(HANDLE a_process)
 }
 
 /// @brief 可変長 CPU Set レコードを受け取り、Process の既定 Worker が使える論理 CPU を数える
-Result<std::uint32_t> query_logical_cpu_count(HANDLE a_process)
+Result<std::uint32_t> query_cpu_set_count(HANDLE a_process)
 {
     using countResult = Result<std::uint32_t>;
+    const auto module = GetModuleHandleW(L"kernel32.dll");
+    const auto query = module ? std::bit_cast<decltype(&GetSystemCpuSetInformation)>(
+                                    GetProcAddress(module, "GetSystemCpuSetInformation"))
+                              : nullptr;
+    if (!query)
+    {
+        return countResult::failure(
+            {ErrorCategory::PlatformFailure, "GetSystemCpuSetInformation", ERROR_PROC_NOT_FOUND});
+    }
     auto defaults = query_default_cpu_sets(a_process);
     if (!defaults.has_value())
     {
@@ -111,7 +155,7 @@ Result<std::uint32_t> query_logical_cpu_count(HANDLE a_process)
     {
         ULONG bytes = 0;
         auto *records = buffer.empty() ? nullptr : reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data());
-        if (!GetSystemCpuSetInformation(records, static_cast<ULONG>(buffer.size()), &bytes, a_process, 0))
+        if (!query(records, static_cast<ULONG>(buffer.size()), &bytes, a_process, 0))
         {
             const auto error = GetLastError();
             if (error != ERROR_INSUFFICIENT_BUFFER || bytes <= buffer.size())
@@ -174,7 +218,7 @@ Result<std::uint32_t> query_logical_cpu_count(HANDLE a_process)
 }
 } // namespace
 
-Result<SystemEnvironment> query_windows_environment()
+Result<SystemEnvironment> query_windows_environment(WindowsCpuDiscovery a_discovery)
 {
     using environmentResult = Result<SystemEnvironment>;
     try
@@ -185,7 +229,16 @@ Result<SystemEnvironment> query_windows_environment()
         {
             return environmentResult::failure({ErrorCategory::PlatformFailure, "WindowsEnvironment.architecture"});
         }
-        const auto cpuCount = query_logical_cpu_count(GetCurrentProcess());
+        // 詳細な照会に失敗しても、未対応の場合に限り Process の許可範囲で起動する
+        const auto process = GetCurrentProcess();
+        environment.usesCpuSetFallback = a_discovery == WindowsCpuDiscovery::AffinityOnly;
+        auto cpuCount = environment.usesCpuSetFallback ? query_affinity_count(process) : query_cpu_set_count(process);
+        if (!cpuCount.has_value() && !environment.usesCpuSetFallback &&
+            is_unsupported(cpuCount.try_error()->nativeCode))
+        {
+            environment.usesCpuSetFallback = true;
+            cpuCount = query_affinity_count(process);
+        }
         if (!cpuCount.has_value())
         {
             return environmentResult::failure(*cpuCount.try_error());

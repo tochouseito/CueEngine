@@ -7,6 +7,18 @@
 #include <Assets/AssetCatalog.h>
 #include <Assets/ResourceManager.h>
 
+namespace cue
+{
+SceneMaterialDesc make_scene_material_desc(const MaterialResource &a_resource)
+{
+    const auto &material = a_resource.material;
+    return {material.assetId, material.baseColor, a_resource.texture, material.metallicRoughness,
+            a_resource.metallicRoughnessTexture, effective_material_alpha(material), a_resource.normalTexture,
+            a_resource.emissiveTexture, a_resource.occlusionTexture, material.surface.layers,
+            a_resource.anisotropyTexture, a_resource.coatNormalTexture};
+}
+} // namespace cue
+
 namespace cue::detail
 {
 Result<std::shared_ptr<const TextureResource>> make_texture_resource(Result<TextureData> a_decoded,
@@ -58,10 +70,7 @@ Result<SceneAssets> load_scene_assets(ResourceManager &a_manager, std::span<cons
             auto loaded = a_manager.load_material(*id.try_value(), a_stop);
             if (!loaded.has_value())
                 return sceneResult::failure(std::move(*loaded.try_error()));
-            const auto &resource = **loaded.try_value();
-            assets.materials.push_back({asset.assetId, resource.material.baseColor, resource.texture,
-                                        resource.material.metallicRoughness, resource.metallicRoughnessTexture,
-                                        effective_material_alpha(resource.material)});
+            assets.materials.push_back(make_scene_material_desc(**loaded.try_value()));
         }
         if (a_stop.stop_requested())
             return sceneResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});

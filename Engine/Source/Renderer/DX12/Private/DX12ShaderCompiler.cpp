@@ -119,6 +119,7 @@ class FileIncludeHandler final
 struct DX12ShaderCompiler::State final
 {
     HMODULE module = nullptr;
+    bool isWarp = false;
     std::unique_ptr<IFileSystem> ownedFiles;
     IFileSystem *files = nullptr;
     Path shaderDirectory;
@@ -145,7 +146,7 @@ DX12ShaderCompiler::DX12ShaderCompiler() noexcept = default;
 DX12ShaderCompiler::~DX12ShaderCompiler() = default;
 
 /// @brief 配置済み Runtime を優先し、開発環境だけ固定 Package の DXC を候補にする
-Result<std::unique_ptr<DX12ShaderCompiler>> DX12ShaderCompiler::create(IFileSystem *a_files)
+Result<std::unique_ptr<DX12ShaderCompiler>> DX12ShaderCompiler::create(IFileSystem *a_files, bool a_isWarp)
 {
     using compilerResult = Result<std::unique_ptr<DX12ShaderCompiler>>;
     try
@@ -153,6 +154,7 @@ Result<std::unique_ptr<DX12ShaderCompiler>> DX12ShaderCompiler::create(IFileSyst
         auto result = std::make_unique<DX12ShaderCompiler>();
         result->m_state = std::make_unique<State>();
         auto &state = *result->m_state;
+        state.isWarp = a_isWarp;
         if (!a_files)
         {
             // FileSystem 未指定の単体利用だけ、コンパイラ内で実装を所有する
@@ -345,7 +347,9 @@ Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const Shade
 #if defined(_DEBUG) && !defined(CUE_SHIPPING)
         arguments.push_back(L"-Zi");
         arguments.push_back(L"-Qembed_debug");
-        arguments.push_back(L"-Od");
+        // 複数灯の影と材質分岐を含む未最適化の PS は WARP の初回 JIT に数分かかる。
+        // デバッグ情報を残し、実 GPU と PS 以外のステージは従来通り最適化を無効にする。
+        arguments.push_back(m_state->isWarp && a_desc.stage == ShaderStage::Pixel ? L"-O3" : L"-Od");
 #else
         arguments.push_back(L"-O3");
 #endif

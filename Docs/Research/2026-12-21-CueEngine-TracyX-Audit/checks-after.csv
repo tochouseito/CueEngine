@@ -1,0 +1,159 @@
+﻿対象,試験,実行方法,結果,秒,補足
+CueEngine,Cue.Project.GameSettingsParity,CTest Debug,Passed,0.68,
+CueEngine,Cue.Editor.GameBuild,CTest Debug,Passed,16.67,
+CueEngine,Cue.Editor.InputLatency,CTest Debug,Passed,9.39,
+CueEngine,Cue.Runtime.Physics,CTest Debug,Passed,1.28,
+CueEngine,Cue.Project.GameCMake,CTest Debug,Passed,9.88,
+CueEngine,Cue.Renderer.DX12.RayScene,CTest Debug,Passed,2.22,
+CueEngine,Cue.WindowsHost.SessionAudio,CTest Debug,Passed,0.07,
+CueEngine,Cue.Project.GameBuildService,CTest Debug,Passed,7.42,
+CueEngine,Cue.Packaging.Contracts,CTest Debug,Passed,3.25,
+CueEngine,Cue.Logging.Host,CTest Debug,Passed,1.60,
+CueEngine,Cue.Project.GameSdkCMake,CTest Debug,Passed,63.72,
+CueEngine,Cue.Project.GameBuildArtifacts,CTest Debug,Passed,0.47,
+CueEngine,Cue.Scene.PrefabPack,CTest Debug,Passed,2.42,
+CueEngine,Cue.Platform.Windows.FileSystem,CTest Debug,Passed,1.01,
+CueEngine,Cue.Runtime.FramePacing,CTest Debug,Passed,0.85,
+CueEngine,Cue.GameRuntime.SceneStreaming,CTest Debug,Passed,0.81,
+CueEngine,Cue.EditorIde.ScriptCreation,CTest Debug,Passed,1.12,
+CueEngine,Cue.Assets.GlbImporter,CTest Debug,Passed,0.95,
+CueEngine,Cue.Runtime.FrameController,CTest Debug,Passed,0.66,
+CueEngine,Cue.WindowsHost.PerformanceSettings,CTest Debug,Passed,0.90,
+CueEngine,Cue.Renderer.SceneExtraction,CTest Debug,Passed,2.44,
+CueEngine,Cue.Assets.PanoramaCubemap,CTest Debug,Passed,0.10,
+CueEngine,Cue.Project.BuildContract,CTest Debug,Passed,0.49,
+CueEngine,Cue.Assets.ObjImporter,CTest Debug,Passed,1.21,
+CueEngine,Cue.Runtime.GameSession,CTest Debug,Passed,0.63,
+CueEngine,Cue.Renderer.DX12.Backend,CTest Debug,Passed,3.40,
+CueEngine,Cue.Editor.AssetBrowser,CTest Debug,Passed,1.18,
+CueEngine,Cue.Script.Runtime,CTest Debug,Passed,0.58,
+CueEngine,Cue.Project.Loading,CTest Debug,Passed,0.57,
+CueEngine,Cue.Assets.Catalog,CTest Debug,Passed,0.94,
+CueEngine,Cue.Renderer.DX12.GpuResource,CTest Debug,Passed,0.91,
+CueEngine,Cue.Renderer.DX12.MainFrameGraph,CTest Debug,Passed,2.18,
+CueEngine,Cue.Editor.GameSettings,CTest Debug,Passed,0.32,
+CueEngine,Cue.Renderer.DX12.CommandPool,CTest Debug,Passed,1.21,
+CueEngine,Cue.Editor.PerformanceSettingsEditing,CTest Debug,Passed,0.66,
+CueEngine,Cue.Runtime.WorldParallel,CTest Debug,Passed,0.15,
+CueEngine,Cue.Foundation.TimingSamples,CTest Debug,Passed,0.42,
+CueEngine,Cue.Runtime.Simulation,CTest Debug,Passed,0.67,
+CueEngine,Cue.Foundation.TimingTrace,CTest Debug,Passed,0.64,
+CueEngine,Cue.Animation.Sampling,CTest Debug,Passed,0.03,
+CueEngine,Cue.Renderer.DX12.ViewManager,CTest Debug,Passed,0.89,
+CueEngine,Cue.EngineInstallation,CTest Debug,Passed,0.25,
+CueEngine,Cue.Runtime.Windowless,CTest Debug,Passed,0.65,
+CueEngine,Cue.Renderer.DX12.QueuePool,CTest Debug,Passed,0.70,
+CueEngine,Cue.Renderer.DX12.RenderDevice,CTest Debug,Passed,0.87,
+CueEngine,Cue.Renderer.DX12.FrameGraphFrames,CTest Debug,Passed,0.94,
+CueEngine,Cue.Renderer.DX12.PlacedResourceAllocator,CTest Debug,Passed,0.74,
+CueEngine,Cue.Renderer.DX12.Depth,CTest Debug,Passed,0.72,
+CueEngine,Cue.Renderer.DX12.GpuResourcePool,CTest Debug,Passed,0.69,
+CueEngine,Cue.Runtime.GameStartup,CTest Debug,Passed,0.14,
+CueEngine,Cue.Renderer.DX12.FrameGraphExecutor,CTest Debug,Passed,0.91,
+CueEngine,Cue.Assets.ResourceManager,CTest Debug,Passed,0.34,
+CueEngine,Cue.Platform.Windows.Environment,CTest Debug,Passed,0.02,
+CueEngine,Cue.Renderer.DX12.MeshPool,CTest Debug,Passed,0.76,
+CueEngine,Cue.Renderer.DX12.FrameGraphResources,CTest Debug,Passed,0.74,
+CueEngine,Cue.EditorIde.ScriptSource,CTest Debug,Passed,0.17,
+CueEngine,Cue.Foundation.Windows.CommandLine,CTest Debug,Passed,0.06,
+CueEngine,Cue.WindowsHost.Hardware,CTest Debug,Passed,0.04,
+CueEngine,Cue.Scene.Core,CTest Debug,Passed,0.47,
+CueEngine,Cue.Script.InputActions,CTest Debug,Passed,0.02,
+CueEngine,Cue.Renderer.DX12.SceneHiZ,CTest Debug,Passed,0.04,
+CueEngine,Cue.WindowsHost.TextureCache,CTest Debug,Passed,0.22,
+CueEngine,Cue.Platform.Windows.Threading,CTest Debug,Passed,0.08,
+CueEngine,Cue.Renderer.DX12.PipelineManager,CTest Debug,Passed,0.66,
+CueEngine,Cue.Platform.Windows.AsyncFile,CTest Debug,Passed,0.24,
+CueEngine,Cue.Profiler.Core,CTest Debug,Passed,0.10,
+CueEngine,Cue.ECS.MicroArray,CTest Debug,Passed,0.03,
+CueEngine,Cue.Editor.Ui,CTest Debug,Passed,0.23,
+CueEngine,Cue.Editor.ScriptUi,CTest Debug,Passed,0.17,
+CueEngine,Cue.Project.GameBuildTarget,CTest Debug,Passed,0.02,
+CueEngine,Cue.Editor.Document,CTest Debug,Passed,0.13,
+CueEngine,Cue.Editor.Script,CTest Debug,Passed,0.06,
+CueEngine,Cue.Assets.MeshData,CTest Debug,Passed,0.10,
+CueEngine,Cue.Editor.Application,CTest Debug,Passed,0.20,
+CueEngine,Cue.Logging.Logger,CTest Debug,Passed,0.07,
+CueEngine,Cue.Editor.ScriptController,CTest Debug,Passed,0.14,
+CueEngine,Cue.Jobs.System,CTest Debug,Passed,0.03,
+CueEngine,Cue.Logging.DiagnosticRouting,CTest Debug,Passed,0.05,
+CueEngine,Cue.Renderer.DX12.DescriptorAllocator,CTest Debug,Passed,0.16,
+CueEngine,Cue.Editor.ProjectArguments,CTest Debug,Passed,0.05,
+CueEngine,Cue.Project.PublicHeaders,CTest Debug,Passed,0.02,
+CueEngine,Cue.Profiler.TraceExport,CTest Debug,Passed,0.04,
+CueEngine,Cue.Logging.PublicHeaders,CTest Debug,Passed,0.02,
+CueEngine,Cue.Foundation.Windows.UtfConversion,CTest Debug,Passed,0.02,
+CueEngine,Cue.Scene.FileLoading,CTest Debug,Passed,0.06,
+CueEngine,Cue.Math.PublicHeaders,CTest Debug,Passed,0.02,
+CueEngine,Cue.Math.Euler,CTest Debug,Passed,0.02,
+CueEngine,Cue.Runtime.World,CTest Debug,Passed,0.05,
+CueEngine,Cue.Assets.PublicHeaders,CTest Debug,Passed,0.02,
+CueEngine,Cue.Renderer.RHI.QueueHeader,CTest Debug,Passed,0.02,
+CueEngine,Cue.Script.Sdk,CTest Debug,Passed,0.03,
+CueEngine,Cue.Scene.Prefab,CTest Debug,Passed,0.06,
+CueEngine,Cue.Editor.SceneViewDebug,CTest Debug,Passed,0.05,
+CueEngine,Cue.Runtime.Camera,CTest Debug,Passed,0.03,
+CueEngine,Cue.ECS.LegacyParity,CTest Debug,Passed,0.03,
+CueEngine,Cue.Scene.PublicHeaders,CTest Debug,Passed,0.06,
+CueEngine,Cue.Editor.ImGuiDependency,CTest Debug,Passed,0.05,
+CueEngine,Cue.Memory.PagePool,CTest Debug,Passed,0.03,
+CueEngine,Cue.Renderer.FrameGraph.Passes,CTest Debug,Passed,0.02,
+CueEngine,Cue.Renderer.FrameGraph.Pipelines,CTest Debug,Passed,0.02,
+CueEngine,Cue.Foundation.Path,CTest Debug,Passed,0.02,
+CueEngine,Cue.Math.Core,CTest Debug,Passed,0.02,
+CueEngine,Cue.Math.Projection,CTest Debug,Passed,0.02,
+CueEngine,Cue.Performance.SpikeTrigger,CTest Debug,Passed,0.02,
+CueEngine,Cue.Platform.PublicHeaders,CTest Debug,Passed,0.02,
+CueEngine,Cue.Scene.RenderComponents,CTest Debug,Passed,0.06,
+CueEngine,Cue.Memory.Allocator,CTest Debug,Passed,0.06,
+CueEngine,Cue.WindowsHost.ProductSceneAssets,CTest Debug,Passed,0.04,
+CueEngine,Cue.Foundation.Result,CTest Debug,Passed,0.03,
+CueEngine,Cue.Scene.Script,CTest Debug,Passed,0.03,
+CueEngine,Cue.Runtime.WorldComponentCapacity,CTest Debug,Passed,0.03,
+CueEngine,Cue.Scene.InstantiationCapacity,CTest Debug,Passed,0.03,
+CueEngine,Cue.Renderer.RHI.GpuFrameQueue,CTest Debug,Passed,0.03,
+CueEngine,Cue.Renderer.FrameGraph.Builder,CTest Debug,Passed,0.02,
+CueEngine,Cue.Runtime.WorldPublicHeaders,CTest Debug,Passed,0.24,
+CueEngine,Cue.ECS.PublicHeaders,CTest Debug,Passed,0.02,
+CueEngine,Cue.Scene.Instantiation,CTest Debug,Passed,0.03,
+CueEngine,Cue.Editor.BuildUi,CTest Debug,Passed,0.08,
+CueEngine,Cue.Project.GameAppCMake,CTest Debug,Passed,290.44,
+TracyX,TracyXCoreTests,CTest Debug,Passed,0.21,
+TracyX,TracyXLiveFrameBridgeTests,CTest Debug,Passed,0.68,
+CueEngine,Cue.Editor.ProjectSwitch,CTest Debug WARP（修正前）,Timeout,300.15,実GPU試験とは別に記録
+CueEngine,CueDX12SceneRendererTests --spotlight,Debug WARP（修正前）,Timeout,240,初期化完了8.062秒。最後の記録はframe 0 record and submit
+CueEngine,CueDX12SceneRendererTests --weather-hardware,Debug RTX 3060,Passed,,直接実行。終了コード0
+CueEngine,CueDX12SceneRendererTests --particles-hardware,Debug RTX 3060,Passed,,直接実行。終了コード0
+CueEngine,CueDX12SceneRendererTests --alpha-mask-hardware,Debug RTX 3060,Passed,,直接実行。終了コード0
+CueEngine,CueDX12SceneRendererTests --skeletal-animation-hardware,Debug RTX 3060,Passed,,直接実行。終了コード0
+CueEngine,CueDX12SceneRendererTests --spotlight-hardware,Debug RTX 3060,Passed,,直接実行。終了コード0
+CueEngine,CueDX12SceneRendererTests --scene-renderer-hardware,Debug RTX 3060,Passed,,直接実行。終了コード0
+CueEngine,CueEditorProjectSwitchTests --hardware,Debug HardwareOnly,Passed,,単一スレッド・Workerで切替、保存、破棄、チェックアウト。終了コード0
+CueEngine,Cue.Renderer.DX12.SpotLight,CTest Debug WARP,Passed,18.78,制限240秒。GPUベース検証あり。19フレーム
+CueEngine,Cue.Editor.ProjectSwitch,CTest Debug WARP,Passed,223.17,制限300秒。GPUベース検証あり。単一スレッドとWorkerで切替・保存・破棄・チェックアウト
+CueEngine,CueDX12SceneRendererTests --spotlight-hardware,Debug RTX 3060,Passed,43.72,WARP修正後の回帰試験
+CueEngine,CueDX12SceneRendererTests --alpha-mask-hardware,Debug RTX 3060,Passed,37.98,WARP修正後の回帰試験
+CueEngine,CueDX12SceneRendererTests --scene-renderer-hardware,Debug RTX 3060,Passed,66.88,WARP修正後の回帰試験
+CueEngine,Cue.Renderer.DX12.SpotLight,CTest Debug WARP,Passed,25.28,最終ビルドでの再試験。GPUベース検証あり
+CueEngine,Cue.Editor.ProjectSwitch,CTest Debug WARP,Passed,228.27,最終ビルドでの再試験。GPUベース検証あり
+CueEngine,Cue.Project.GameAppCMake,CTest Debug,Passed,287.33,WARP修正後の製品Appパッケージ試験
+CueEngine,Cue.Renderer.DX12.SceneRenderer,CTest Debug WARP（総合描画の修正前）,Timeout,240.11,フレーム8の送信中
+CueEngine,Cue.Renderer.DX12.SceneRenderer,CTest Debug WARP,Passed,92.98,材質と表示モードの分離後。GPUベース検証あり
+CueEngine,Cue.Renderer.DX12.SpotLight,CTest Debug WARP,Passed,22.97,材質と表示モードの分離後。GPUベース検証あり
+CueEngine,Cue.Renderer.DX12.AlphaMask,CTest Debug WARP,Passed,93.45,切り抜きと影と半透明。GPUベース検証あり
+CueEngine,Cue.Renderer.DX12.PostProcess,CTest Debug WARP,Passed,155.34,複合材質とBloomの右下の背景色。GPUベース検証あり
+CueEngine,CueDX12SceneRendererTests --post-hardware,Debug RTX 3060,Passed,72.42,複合材質とBloomの右下の背景色
+CueEngine,CookGameShaders,Debug/Release,Passed,,各120種類。WARP用26種類を追加
+CueEngine,Cue.Editor.ProjectSwitch,CTest Debug WARP,Passed,196.77,材質と表示モードの分離後。単一スレッドとWorker有効の両方
+CueEngine,Cue.Renderer.DX12.ShadingRate,CTest Debug WARP（フィルター修正後）,Passed,19.16,フィルター切り替えとVRS
+CueEngine,Cue.Renderer.DX12.DebugViews,CTest Debug WARP（フィルター修正後）,Passed,76.12,Meshlet IDとGBufferと移動量
+CueEngine,Cue.Renderer.DX12.FilterViews,CTest Debug WARP（フィルター修正後）,Passed,125.21,Classic Forward VSとClassic Deferredの306通り
+CueEngine,Cue.Renderer.DX12.FilterMesh,CTest Debug WARP（フィルター修正後）,Passed,115.92,Classic Forward MSの150通り
+CueEngine,Cue.Renderer.DX12.FilterModern,CTest Debug WARP（フィルター修正後）,Passed,43.93,Modern Deferredの156通り
+CueEngine,CueDX12SceneRendererTests --debug-views-hardware,Debug RTX 3060,Passed,109.92,診断表示とモーション4経路
+CueEngine,CookGameShaders,Debug/Release,Passed,,各150種類。材質フィルターと診断表示の分離後
+CueEngine,Cue.Renderer.DX12.SceneRenderer,exe Debug WARP（フィルター修正後）,Passed,84.87,総合描画と複数材質
+CueEngine,Cue.Renderer.DX12.SpotLight,exe Debug WARP（フィルター修正後）,Passed,20.81,照明と影
+CueEngine,Cue.Renderer.DX12.GpuOcclusionCells,exe Debug WARP（フィルター修正後）,Passed,23.58,2段階のMeshlet遮蔽判定と両Viewの画像一致
+CueEngine,Cue.Renderer.DX12.PostProcess,CTest Debug WARP（フィルター修正後）,Passed,100.23,複合材質・Bloom・縮小描画の回帰検証
+CueEngine,Cue.Editor.ProjectSwitch,exe Debug WARP（フィルター修正後）,Passed,267.17,Worker無効と有効の両方で切り替え・保存・破棄・チェックアウト

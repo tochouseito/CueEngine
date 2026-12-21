@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -10,9 +12,9 @@
 #include <string_view>
 #include <utility>
 
-#include <Assets/AssetCatalog.h>
-#include <Assets/BuiltinMesh.h>
+#include <Assets/AssetIdentifiers.h>
 #include <ECS/ECSManager.h>
+#include <Foundation/Result.h>
 #include <RenderData/AnimationPlayback.h>
 
 namespace cue
@@ -32,7 +34,9 @@ class MeshRendererComponent final : public ecs::IComponentTag
                                          std::optional<std::uint32_t> a_modelMeshIndex = {})
     {
         if (!is_valid_mesh_asset_id(a_assetId))
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.asset"});
+        }
         if (a_modelMeshIndex && is_builtin_mesh_id(a_assetId))
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.model_mesh"});
@@ -43,6 +47,7 @@ class MeshRendererComponent final : public ecs::IComponentTag
             if (m_assetId != a_assetId)
             {
                 m_animation.reset();
+                m_locomotion.reset();
             }
             m_assetId = std::move(candidate);
             m_modelMeshIndex = a_modelMeshIndex;
@@ -74,6 +79,38 @@ class MeshRendererComponent final : public ecs::IComponentTag
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.animation"});
         }
         m_animation = AnimationPlaybackFrame{a_playback};
+        return Result<void>::success();
+    }
+
+    /// @brief World の生成時に移動速度 0 の状態を設定する
+    [[nodiscard]] Result<void> configure_locomotion(AnimationLocomotion a_settings) noexcept
+    {
+        if (!is_valid_animation_locomotion(a_settings))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.locomotion"});
+        }
+        auto idle = set_animation(AnimationPlayback{a_settings.clips[0]});
+        if (idle.has_value())
+        {
+            m_locomotion = a_settings;
+            m_locomotionState = 0;
+            m_moveSpeed = 0.0f;
+        }
+        return idle;
+    }
+
+    /// @brief Owner Thread の Script から速度を渡し、次の Update で状態を選ぶ
+    [[nodiscard]] Result<void> set_animation_speed(float a_speed) noexcept
+    {
+        if (!m_locomotion)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "MeshRendererComponent.locomotion_missing"});
+        }
+        if (!std::isfinite(a_speed) || a_speed < 0.0f)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.move_speed"});
+        }
+        m_moveSpeed = a_speed;
         return Result<void>::success();
     }
 
@@ -138,11 +175,45 @@ class MeshRendererComponent final : public ecs::IComponentTag
         return set_animation(value);
     }
 
-    /// @brief 成功した Update だけが再生時刻と遷移時間を進める
-    void advance_animation(double a_seconds) noexcept
+    /// @brief 移動制御に復帰する単発動作だけ、所有している Model の長さを問い合わせる
+    [[nodiscard]] bool needs_animation_duration() const noexcept
+    {
+        return m_locomotion && m_animation && m_animation->playback.isPlaying && !m_animation->playback.isLooping;
+    }
+
+    /// @brief 単発の動作は完了まで保ち、完了時点の移動速度に応じたループへ復帰する
+    void advance_animation(double a_seconds, std::optional<float> a_clipDuration = {}) noexcept
     {
         if (m_animation && m_animation->playback.isPlaying)
         {
+            // 合成中は最後に入力された速度を保持し、次の遷移を合成完了まで待つ
+            const auto &playback = m_animation->playback;
+            if (m_locomotion && !playback.isLooping)
+            {
+                m_animation->elapsedSeconds += a_seconds;
+                const auto position = playback.startSeconds + m_animation->elapsedSeconds * playback.speed;
+                if (!a_clipDuration || position < *a_clipDuration)
+                {
+                    return;
+                }
+                // 復帰した Clip が同一の場合も単発指定を解除する。余った時間だけループを進める
+                a_seconds = playback.speed > 0.0f ? (std::min)(a_seconds, (position - *a_clipDuration) / playback.speed) : 0.0;
+            }
+            if (m_locomotion && (!playback.isLooping || m_animation->elapsedSeconds >= playback.transitionSeconds))
+            {
+                const std::size_t next = m_moveSpeed >= m_locomotion->runSpeed ? 2u :
+                                         m_moveSpeed >= m_locomotion->walkSpeed ? 1u : 0u;
+                if (!playback.isLooping || next != m_locomotionState)
+                {
+                    const auto clip = m_locomotion->clips[next];
+                    // 同じ Clip を共有する状態の間では再生位置を維持する
+                    if ((playback.isLooping && clip == playback.clip) ||
+                        play_animation(clip, 0.0f, 1.0f, true, m_locomotion->blendSeconds).has_value())
+                    {
+                        m_locomotionState = next;
+                    }
+                }
+            }
             m_animation->elapsedSeconds += a_seconds;
         }
     }
@@ -216,5 +287,8 @@ class MeshRendererComponent final : public ecs::IComponentTag
     std::optional<std::array<float, 4>> m_color;
     std::optional<std::uint32_t> m_modelMeshIndex;
     std::optional<AnimationPlaybackFrame> m_animation;
+    std::optional<AnimationLocomotion> m_locomotion;
+    std::size_t m_locomotionState = 0;
+    float m_moveSpeed = 0.0f;
 };
 } // namespace cue

@@ -14,6 +14,7 @@
 
 #include <DX12/DX12Contexts.h>
 #include <DX12/DX12ViewManager.h>
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/Result.h>
 #include <RHI/Queue.h>
 #include <RHI/Presentation.h>
@@ -33,6 +34,7 @@ struct DX12SwapChainConfig final
     bool isTearingAllowed = false;
     bool isWaitableEnabled = true;
     std::uint32_t maxQueuedFrames = 1;
+    DisplaySettings display;
 };
 
 /// @brief Window に対応する Back Buffer、RTV、Graphics Queue Lease を一意所有する
@@ -108,6 +110,18 @@ public:
     /// 再取得が失敗した場合は Present せず、resize の再試行または shutdown を行う
     [[nodiscard]] Result<void> resize(std::uint32_t a_width, std::uint32_t a_height);
 
+    /// @brief Graph 作成時に表示先の実寸法とゲーム領域を参照する
+    [[nodiscard]] const DX12SwapChainConfig &output_config() const noexcept { return m_config; }
+
+    /// @brief Main で提出を停止し、ウィンドウ装飾を変更する前に排他を解除する
+    [[nodiscard]] Result<void> leave_fullscreen();
+
+    /// @brief 切替後やフォーカス復帰時に DXGI の実際の排他状態を確認する
+    [[nodiscard]] Result<bool> is_fullscreen() const;
+
+    /// @brief 表示方式や要求値にかかわらず、生成時に DXGI が報告した Tearing への対応を返す
+    [[nodiscard]] bool supports_tearing() const noexcept;
+
     /// @brief 実際に許可されたティアリング設定を返す
     [[nodiscard]] bool is_tearing_enabled() const noexcept;
 
@@ -131,6 +145,7 @@ private:
   std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> m_backBuffers;
   std::vector<DX12ViewHandle> m_rtvHandles;
   DX12SwapChainConfig m_config;
+  bool m_supportsTearing = false;
   bool m_isTearingEnabled = false;
   // DXGI から受け取った Handle を一意所有する。停止前に利用 Thread を join する
   HANDLE m_frameLatencyEvent = nullptr;

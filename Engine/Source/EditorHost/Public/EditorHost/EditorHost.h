@@ -25,6 +25,7 @@
 namespace cue
 {
 class ISceneRenderer;
+struct EffectAsset;
 class EditorScriptController;
 /// @brief 未保存 Scene を含む Build の応答。保存済み File の利用は編集内容を破棄しない
 enum class GameBuildSaveChoice
@@ -247,6 +248,7 @@ class EditorHost final
     {
         math::float2 ndc;
         std::string cameraFallbackId;
+        bool toggleSelection = false;
     };
 
     /// @brief UI の借用を終えた後、所有値の編集要求を順に確定する
@@ -255,7 +257,8 @@ class EditorHost final
     [[nodiscard]] Result<void> refresh_editor_assets();
     /// @brief 現在の描画 Snapshot に必要な Project 資源を Owner Thread で解決する
     [[nodiscard]] Result<void> refresh_render_assets(std::span<const RenderObjectData> a_objects,
-                                                    std::span<const std::string_view> a_effectTextures);
+                                                    std::span<const std::string_view> a_effectTextures,
+                                                    std::span<const RenderDecalData> a_decals);
     /// @brief 確認済み Script を Project から削除し、選択構成の DLL を再構築する
     [[nodiscard]] Result<void> confirm_script_removal();
     /// @brief 非待機で Play 子 Process の状態と確認済み Property を回収する。失敗は Editor の通知に留める
@@ -289,11 +292,13 @@ class EditorHost final
     /// @brief 編集を確定し、未保存なら操作を保留する。true はそのまま実行できることを示す
     [[nodiscard]] Result<bool> begin_document_change(DocumentChangeKind a_kind, std::optional<Path> a_file = {});
     /// @brief 保存確認で選択された変更を保存し、取消・失敗時は保留操作を続行しない
-    [[nodiscard]] Result<bool> save_document_changes(bool a_includeInputSettings);
+    [[nodiscard]] Result<bool> save_document_changes(bool a_includeProjectEdits);
+    /// @brief Git と保存元の変更を照合し、成功時だけ Effect の保存基準を進める
+    [[nodiscard]] Result<void> save_editor_effect(EffectAsset a_effect);
     /// @brief 確認済みの操作を実行する。失敗時も保留要求は再利用しない
     [[nodiscard]] Result<void> execute_document_change(DocumentChangeKind a_kind, const Path *a_file);
     /// @brief 保存先の選択と保存を実行し、File が公開できたか返す
-    [[nodiscard]] Result<bool> save_editor_scene(bool a_chooseFile);
+    [[nodiscard]] Result<bool> save_editor_scene(bool a_chooseFile, bool a_confirmed = false);
     /// @brief 異常終了から復旧できる編集内容を Revision ごとに保存する
     void poll_scene_recovery();
     /// @brief Project の復旧候補を読み込み、状態を切り替える
@@ -328,6 +333,11 @@ class EditorHost final
 
     /// @brief 環境設定の Graphics Tab に描画と表示の要求 / 適用状態を表示する
     [[nodiscard]] Result<void> build_graphics_preferences_ui();
+
+    /// @brief 使用中の機器と現在の表示経路に合わせて Editor と Play の実効値を取得する
+    [[nodiscard]] HardwareSnapshot hardware_status(bool a_includePublishedFrame = true) const noexcept;
+    /// @brief 対応機能と、利用できない場合の理由を表示する
+    void draw_hardware_status() const;
 
     ImGuiManagerConfig m_imguiConfig;
     editorUiCallback m_buildUi;
@@ -371,6 +381,8 @@ class EditorHost final
     // Editor / EditorUi の型と Native Dialog 状態は公開 Header に漏らさない
     struct EditingState;
     std::unique_ptr<EditingState> m_editing;
+    struct ShaderReload;
+    std::unique_ptr<ShaderReload> m_shaderReload;
     bool m_hasInitializeAttempt = false;
     bool m_isInitializing = false;
     bool m_isClosed = false;

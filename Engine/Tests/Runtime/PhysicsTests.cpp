@@ -134,9 +134,16 @@ int verify_queries_and_shapes()
     CUE_PHYSICS_CHECK(meshCollider.has_value() && renderer.has_value() && planarCollider.has_value() &&
                       planarBody.has_value());
     (*meshCollider.try_value())->shape = cue::ColliderShape::Mesh;
+    (*meshCollider.try_value())->layer = 31;
     (*planarCollider.try_value())->shape = cue::ColliderShape::Box2D;
     (*planarBody.try_value())->useGravity = false;
-    auto physics = cue::create_physics_system();
+    // 無効な容量は World 公開前に拒否し、物理専用 Worker がない場合も同じ問い合わせを使える
+    cue::PhysicsSettings settings;
+    settings.maxBodies = 0;
+    CUE_PHYSICS_CHECK(!cue::create_physics_system({}, nullptr, settings).has_value());
+    settings = {};
+    settings.maxWorkers = 0;
+    auto physics = cue::create_physics_system({}, nullptr, settings);
     CUE_PHYSICS_CHECK(physics.has_value());
     auto *simulation = physics.try_value()->get();
     CUE_PHYSICS_CHECK(world->add_system(physics.take_value()).has_value() && world->initialize().has_value());
@@ -155,6 +162,37 @@ int verify_queries_and_shapes()
     const auto ignoredRay = simulation->raycast(*world, ray);
     CUE_PHYSICS_CHECK(ignoredRay.has_value() && ignoredRay.try_value()->has_value() &&
                       (**ignoredRay.try_value()).entity == meshEntity);
+    cue::PhysicsShapeCast sweep{ray, 0.2f, 0.0f};
+    sweep.path.ignored = {};
+    sweep.path.layers = std::uint32_t{1} << 31;
+    const auto sphere = simulation->cast_shape(*world, sweep);
+    CUE_PHYSICS_CHECK(sphere.has_value() && sphere.try_value()->has_value());
+    CUE_PHYSICS_CHECK((**sphere.try_value()).entity == meshEntity && (**sphere.try_value()).normal.y > 0.99f &&
+                      (**sphere.try_value()).distance > 3.29f && (**sphere.try_value()).distance < 3.31f &&
+                      (**sphere.try_value()).position.y > 0.49f && (**sphere.try_value()).position.y < 0.51f);
+    sweep.halfHeight = 0.3f;
+    const auto capsule = simulation->cast_shape(*world, sweep);
+    CUE_PHYSICS_CHECK(capsule.has_value() && capsule.try_value()->has_value() &&
+                      (**capsule.try_value()).distance > 2.99f && (**capsule.try_value()).distance < 3.01f);
+    sweep.path.layers = 0;
+    const auto empty = simulation->cast_shape(*world, sweep);
+    CUE_PHYSICS_CHECK(empty.has_value() && !empty.try_value()->has_value());
+    sweep.radius = -1.0f;
+    CUE_PHYSICS_CHECK(!simulation->cast_shape(*world, sweep).has_value());
+
+    cue::PhysicsBoxOverlap box{{0, 0.5f, 0}, {0.8f, 2.5f, 0.8f}};
+    const auto solids = simulation->overlap_box(*world, box);
+    CUE_PHYSICS_CHECK(solids.has_value() && solids.try_value()->size() == 1 && solids.try_value()->front() == meshEntity);
+    box.includesTriggers = true;
+    const auto all = simulation->overlap_box(*world, box);
+    CUE_PHYSICS_CHECK(all.has_value() && all.try_value()->size() == 2);
+    box.ignored = *trigger.try_value();
+    box.layers = 1;
+    const auto filtered = simulation->overlap_box(*world, box);
+    CUE_PHYSICS_CHECK(filtered.has_value() && filtered.try_value()->empty());
+    box.halfExtents.x = 0.0f;
+    CUE_PHYSICS_CHECK(!simulation->overlap_box(*world, box).has_value());
+
     ray.direction = {};
     CUE_PHYSICS_CHECK(!simulation->raycast(*world, ray).has_value());
 

@@ -35,6 +35,7 @@ struct ColliderComponent final : ecs::IComponentTag
     // Capsule の円柱部分の半分の長さを表す
     float halfHeight = 0.5f;
     bool isTrigger = false;
+    std::uint8_t layer = 0;
 };
 
 /// @brief 運動の設定。物理バックエンドの Handle は物理 System が所有する

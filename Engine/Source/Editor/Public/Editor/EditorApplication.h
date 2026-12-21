@@ -22,6 +22,15 @@ class World;
 class TransformComponent;
 struct EffectEmitterDesc;
 
+/// @brief 追加選択では最後に加えた Object を Inspector と Gizmo の操作対象とする
+enum class EditorSelectionMode
+{
+    Replace,
+    Toggle,
+    Subtree,
+    AddSubtree,
+};
+
 /// @brief Editor が追加・削除できる Scene Component
 enum class EditorComponentKind
 {
@@ -132,10 +141,14 @@ class EditorApplication final
     /// 未保存確認は Host が行う
     [[nodiscard]] Result<void> open_scene(IFileSystem &a_files, const Path &a_file);
     /// @brief 復旧 Scene を未保存の Document として公開する。失敗時は現在の Preview を保つ
-    [[nodiscard]] Result<void> restore_scene(Scene a_scene, std::optional<Path> a_original);
+    [[nodiscard]] Result<void> restore_scene(Scene a_scene, std::optional<Path> a_original, std::string a_savedText = {});
+    /// @brief 起動時に保存先だけを指定した新規 Scene の競合検出用に、編集前の保存先を記録する
+    [[nodiscard]] Result<void> capture_initial_scene_file(IFileSystem &a_files);
     /// @brief 原子的な公開経路で保存する。公開前の失敗は保存先・保存基準を維持する
     /// 公開成功で保存基準を更新する。電源断への Durability 未確認は成功値で別途伝える
-    [[nodiscard]] Result<FileSaveOutcome> save_scene(IFileSystem &a_files, const Path &a_file);
+    /// 初回保存で既存 File へ保存する場合は、Host の上書き確認が必要
+    [[nodiscard]] Result<FileSaveOutcome> save_scene(IFileSystem &a_files, const Path &a_file,
+                                                    bool a_overwriteConfirmed = false);
     /// @brief 選択した Object と子孫から新しい Prefab を保存する。元の Document は保持する
     [[nodiscard]] Result<FileSaveOutcome> create_prefab(IFileSystem &a_files, const Path &a_file,
                                                         std::string_view a_objectId);
@@ -152,14 +165,15 @@ class EditorApplication final
     /// @brief 親子関係を持つ Mesh Node を配置し、一度に Undo できるようにする
     /// メインスレッド専用。配置済みの Asset が含まれる場合は現在の Document を保持する
     [[nodiscard]] Result<bool> place_mesh_nodes(std::string_view a_name, std::span<const EditorMeshGroupNode> a_nodes);
-    /// @brief 永続 ID の Object と子孫を一回の Undo 操作で削除する
-    [[nodiscard]] Result<void> delete_object(std::string_view a_objectId);
+    /// @brief 永続 ID と子孫を一回の Undo で削除する。複数削除は対象 ID が主選択のときだけ許可する
+    [[nodiscard]] Result<void> delete_object(std::string_view a_objectId, bool a_includeSelection = false);
     /// @brief 永続 ID を維持して表示名を変更する。候補の失敗では正本と履歴を維持する
     [[nodiscard]] Result<void> rename_object(std::string_view a_objectId, std::string_view a_name);
     /// @brief ワールド行列を保つ Local を求めた上で親を変更する。空の親 ID はルート
     [[nodiscard]] Result<void> reparent_object(std::string_view a_objectId, std::string_view a_parentId);
-    /// @brief 永続 Object ID で選択する。空文字列は選択解除
-    [[nodiscard]] Result<void> select_object(std::string_view a_objectId);
+    /// @brief Owner Thread で永続 ID の選択だけを更新する。Replace の空 ID は選択解除、失敗時は選択を維持する
+    [[nodiscard]] Result<void> select_object(std::string_view a_objectId,
+                                            EditorSelectionMode a_mode = EditorSelectionMode::Replace);
     /// @brief 既存 Object へ既定の Component を一回の Undo 操作で追加する。Mesh の既定は Cube
     /// Owner Thread 専用。重複、Transform Draft 中、候補の検証失敗では正本と履歴を維持する
     [[nodiscard]] Result<void> add_component(std::string_view a_objectId, EditorComponentKind a_kind);
@@ -175,9 +189,10 @@ class EditorApplication final
     [[nodiscard]] Result<void> set_skybox(std::optional<SceneSkyboxDescriptor> a_skybox);
     /// @brief 一回の Transform 操作として確定する。失敗時は Data と履歴を維持する
     [[nodiscard]] Result<void> set_transform(std::string_view a_objectId, const math::floatTransform &a_transform);
-    /// @brief Mesh Object の Material を一回の Undo 操作として確定する。空文字列で割り当てを解除する
+    /// @brief Mesh の Material または非 Mesh の Decal を一回の Undo 操作として確定する。空の ID で解除する
     /// Scene の検証と Preview 準備の失敗時は正本・履歴を維持する
-    [[nodiscard]] Result<void> set_material(std::string_view a_objectId, std::string_view a_assetId);
+    [[nodiscard]] Result<void> set_material(std::string_view a_objectId, std::string_view a_assetId,
+                                            bool a_isDecal = false);
     /// @brief Object の Slot 差し替えを一回の Undo 操作で確定する。空の Material ID でモデルの既定値へ戻す
     /// 検証と Preview の準備に失敗した場合は正本と履歴を維持する
     [[nodiscard]] Result<void> set_material_slot(std::string_view a_objectId, std::string_view a_slotId,
@@ -225,13 +240,8 @@ class EditorApplication final
     [[nodiscard]] Result<const TransformComponent *> find_preview_transform(std::string_view a_objectId) const;
     /// @brief Transform を持たない Object では最も近い祖先の行列を返す
     [[nodiscard]] Result<math::float4x4> preview_world_matrix(std::size_t a_index) const;
-    /// @brief 指定した種類の光源が持つ影設定を、候補 Scene の操作中だけ借用する
-    [[nodiscard]] static bool *shadow_caster_flag(SceneObjectDescriptor &a_object,
-                                                 SceneDocument::ShadowCasterKind a_kind) noexcept;
-    /// @brief 検証・Preview の生成に成功した Object 変更だけを履歴へ積み、影の担当切り替えをまとめて記録する
-    [[nodiscard]] Result<void> apply_object_edit(
-        SceneDescriptor a_descriptor, std::size_t a_index,
-        std::optional<SceneDocument::ShadowCasterKind> a_assignShadowCaster = std::nullopt);
+    /// @brief 検証と Preview 生成に成功した Object だけを履歴へ積む
+    [[nodiscard]] Result<void> apply_object_edit(SceneDescriptor a_descriptor, std::size_t a_index);
     /// @brief 検証済み Scene の一つの Transform を既存 Preview へ適用する
     [[nodiscard]] Result<void> apply_preview_transform(std::string_view a_id, const math::floatTransform &a_value);
     /// @brief 生成サービスから Scene / Object に使える UUID を取得する

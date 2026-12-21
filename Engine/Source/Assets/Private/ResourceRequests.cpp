@@ -44,7 +44,9 @@ struct ResourceRequestRecord final
         {
             const std::lock_guard lock(mutex);
             if (a_isShuttingDown || stop.stop_requested() || consumers == 0 || is_load_cancelled(a_result.try_error()))
+            {
                 status.store(ResourceRequestStatus::Cancelled, std::memory_order_release);
+            }
             else
             {
                 const auto finished = a_result.has_value() ? ResourceRequestStatus::Ready
@@ -112,13 +114,19 @@ Result<std::optional<resourceValue>> ResourceRequest::poll() const
     using pollResult = Result<std::optional<resourceValue>>;
     const auto state = status();
     if (state == ResourceRequestStatus::Loading)
+    {
         return pollResult::success(std::nullopt);
+    }
     if (state == ResourceRequestStatus::Cancelled)
+    {
         return pollResult::failure(request_cancelled());
+    }
     // status の公開以後、結果は全利用者から不変の値として借用できる
     const auto &result = m_record->result;
     if (const auto *value = result.try_value())
+    {
         return pollResult::success(*value);
+    }
     return pollResult::failure(*result.try_error());
 }
 
@@ -126,15 +134,21 @@ Result<resourceValue> ResourceRequest::wait(std::stop_token a_stop) const
 {
     using readResult = Result<resourceValue>;
     if (!m_record || a_stop.stop_requested())
+    {
         return readResult::failure(request_cancelled());
+    }
 
     std::unique_lock lock(m_record->mutex);
     const bool finished = m_record->completed.wait(lock, a_stop, [&]
     { return status() != ResourceRequestStatus::Loading; });
     if (!finished || a_stop.stop_requested() || status() == ResourceRequestStatus::Cancelled)
+    {
         return readResult::failure(request_cancelled());
+    }
     if (const auto *value = m_record->result.try_value())
+    {
         return readResult::success(*value);
+    }
     return readResult::failure(*m_record->result.try_error());
 }
 
@@ -142,7 +156,9 @@ void ResourceRequest::cancel() noexcept
 {
     auto record = std::move(m_record);
     if (!record)
+    {
         return;
+    }
     bool isLastLoading = false;
     {
         const std::lock_guard lock(record->mutex);
@@ -151,7 +167,9 @@ void ResourceRequest::cancel() noexcept
     }
     // Stop Callback は別 Thread の I/O に通知するため、結果を保護する Lock の外で実行する
     if (isLastLoading)
+    {
         record->stop.request_stop();
+    }
 }
 
 Result<void> ResourceManager::AsyncState::run(ResourceManager &a_manager, std::stop_token a_stop)
@@ -166,7 +184,9 @@ Result<void> ResourceManager::AsyncState::run(ResourceManager &a_manager, std::s
             if (queue.empty())
                 std::erase_if(records, [](const auto &a_entry) { return a_entry.second.expired(); });
             if (!available.wait(lock, a_stop, [&] { return !queue.empty() || !isRunning; }) || !isRunning)
+            {
                 break;
+            }
             const auto demand = std::ranges::find_if(queue, [](const auto &a_record)
             { return a_record->priority == ResourceRequestPriority::Demand; });
             const auto next = demand != queue.end() ? demand : queue.begin();
@@ -182,7 +202,9 @@ Result<void> ResourceManager::AsyncState::run(ResourceManager &a_manager, std::s
 void ResourceManager::AsyncState::execute(ResourceManager &a_manager, detail::ResourceRequestRecord &a_record)
 {
     if (a_record.status.load(std::memory_order_acquire) != ResourceRequestStatus::Loading)
+    {
         return;
+    }
     // Worker の停止と最後の利用者の取消を、共通の I/O Stop Token に集める
     const std::stop_callback stopWorker(workerStop, [&]() noexcept { a_record.stop.request_stop(); });
     if (a_record.stop.stop_requested())
@@ -206,18 +228,24 @@ void ResourceManager::AsyncState::execute(ResourceManager &a_manager, detail::Re
         if (a_record.status.load(std::memory_order_acquire) == ResourceRequestStatus::Ready)
         {
             if (const auto *value = a_record.result.try_value())
+            {
                 retained.emplace(*value);
+            }
         }
     }
     if (retained)
+    {
         a_manager.retain_async(a_record.id, *retained);
+    }
 }
 
 Result<ResourceRequest> ResourceManager::request(const AssetId &a_id, ResourceRequestPriority a_priority)
 {
     using requestResult = Result<ResourceRequest>;
     if (!m_async)
+    {
         return requestResult::failure({ErrorCategory::InvalidState, "ResourceManager.async_unavailable"});
+    }
     switch (a_id.kind())
     {
     case AssetKind::Model:
@@ -225,6 +253,7 @@ Result<ResourceRequest> ResourceManager::request(const AssetId &a_id, ResourceRe
     case AssetKind::Texture:
     case AssetKind::Scene:
     case AssetKind::Prefab:
+    case AssetKind::Effect:
         break;
     default:
         return requestResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.kind:" + a_id.text()});
@@ -240,7 +269,9 @@ Result<ResourceRequest> ResourceManager::subscribe(const AssetId &a_id, bool a_i
     {
         const std::lock_guard lock(m_async->mutex);
         if (!m_async->isRunning)
+        {
             return requestResult::failure({ErrorCategory::InvalidState, "ResourceManager.stopped"});
+        }
         auto &entry = m_async->records[a_id];
         if (auto current = entry.lock())
         {
@@ -251,9 +282,13 @@ Result<ResourceRequest> ResourceManager::subscribe(const AssetId &a_id, bool a_i
             {
                 // Worker が依存元を先に読む場合、同じ記録を通常 Queue に残して二重実行しない
                 if (!a_isQueued && state == ResourceRequestStatus::Loading)
+                {
                     std::erase(m_async->queue, current);
+                }
                 if (a_isQueued && a_priority == ResourceRequestPriority::Demand)
+                {
                     current->priority = ResourceRequestPriority::Demand;
+                }
                 ++current->consumers;
                 return requestResult::success(ResourceRequest(std::move(current)));
             }
@@ -267,18 +302,24 @@ Result<ResourceRequest> ResourceManager::subscribe(const AssetId &a_id, bool a_i
             std::erase_if(m_async->queue, [](const auto &a_pending)
             {
                 if (!a_pending->stop.stop_requested())
+                {
                     return false;
+                }
                 a_pending->abort();
                 return true;
             });
             if (m_async->queue.size() >= m_async->config.maxQueued)
             {
                 if (a_priority == ResourceRequestPriority::Prefetch)
+                {
                     return requestResult::failure({ErrorCategory::InvalidState, "ResourceManager.queue_full"});
+                }
                 const auto speculative = std::ranges::find_if(m_async->queue, [](const auto &a_pending)
                 { return a_pending->priority == ResourceRequestPriority::Prefetch; });
                 if (speculative == m_async->queue.end())
+                {
                     return requestResult::failure({ErrorCategory::InvalidState, "ResourceManager.queue_full"});
+                }
                 displaced = *speculative;
             }
         }
@@ -295,7 +336,9 @@ Result<ResourceRequest> ResourceManager::subscribe(const AssetId &a_id, bool a_i
         }
         entry = record;
         if (a_isQueued)
+        {
             m_async->available.notify_one();
+        }
         return requestResult::success(ResourceRequest(std::move(record)));
     }
     catch (const std::bad_alloc &)
@@ -308,10 +351,14 @@ Result<resourceValue> ResourceManager::load_dependency(const AssetId &a_id, std:
 {
     using loadResult = Result<resourceValue>;
     if (a_stop.stop_requested())
+    {
         return loadResult::failure(request_cancelled());
+    }
     auto requested = subscribe(a_id, false);
     if (!requested.has_value())
+    {
         return loadResult::failure(std::move(*requested.try_error()));
+    }
     auto dependency = requested.take_value();
     {
         // 親が待機を終えても、直接の要求元が残っている依存先は最後まで読み込む
@@ -325,9 +372,13 @@ Result<resourceValue> ResourceManager::load_dependency(const AssetId &a_id, std:
 Result<void> ResourceManager::start_async(ThreadFactory &a_factory, ResourceStreamingConfig a_config)
 {
     if (m_async)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "ResourceManager.start_async.lifecycle"});
+    }
     if (a_config.maxQueued == 0)
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "ResourceManager.streaming_queue"});
+    }
     try
     {
         // Queue は初期状態では空であり、Worker を維持できることを確認してから公開する
@@ -335,7 +386,9 @@ Result<void> ResourceManager::start_async(ThreadFactory &a_factory, ResourceStre
         auto started = a_factory.start([this, pending = state.get()](std::stop_token a_stop)
         { return pending->run(*this, a_stop); }, "Cue.AssetLoader");
         if (!started.has_value())
+        {
             return Result<void>::failure(std::move(*started.try_error()));
+        }
         state->worker = started.take_value();
         set_cache_budget(a_config.maxCachedBytes);
         m_async = std::move(state);
@@ -350,17 +403,25 @@ Result<void> ResourceManager::start_async(ThreadFactory &a_factory, ResourceStre
 Result<void> ResourceManager::shutdown()
 {
     if (!m_async)
+    {
         return Result<void>::success();
+    }
     if (m_async->owner != std::this_thread::get_id())
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "ResourceManager.shutdown.owner_thread"});
+    }
 
     {
         const std::lock_guard lock(m_async->mutex);
         if (!m_async->isRunning && !m_async->worker)
+        {
             return Result<void>::success();
+        }
         m_async->isRunning = false;
         for (const auto &record : m_async->queue)
+        {
             record->abort();
+        }
         m_async->queue.clear();
         m_async->records.clear();
     }
@@ -376,7 +437,9 @@ Result<void> ResourceManager::shutdown()
     // Thread の破棄は join の診断失敗時にも借用元より先に Worker を回収する
     m_async->worker.reset();
     if (joined.has_value())
+    {
         clear_cached();
+    }
     return joined;
 }
 } // namespace cue

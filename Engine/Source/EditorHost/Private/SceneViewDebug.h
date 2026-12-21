@@ -29,6 +29,7 @@ struct SceneViewDebugScene final
     const SceneDescriptor *scene = nullptr;
     std::span<const std::optional<std::size_t>> parents;
     std::string_view selectedObjectId;
+    std::span<const std::string> secondarySelection{};
 };
 
 /// @brief 描画登録済み Geometry の Local Bounds と、クリック判定で使う読み取り専用の CPU Geometry
@@ -69,10 +70,16 @@ struct SceneViewMeshBounds final
 [[nodiscard]] std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTransform &a_pose,
                                                                         float a_aspect);
 
-/// @brief 手前に見える Mesh を選び、Mesh に当たらない場合は Camera 候補を使う。nullopt は無効な描画入力
+/// @brief GPU の深度と画面勾配をクリック時の Camera で World 座標と面法線へ戻す
+[[nodiscard]] std::optional<EditorSceneViewSurface> scene_pick_surface(
+    const EditorSceneViewCamera &a_camera, const ScenePickQuery &a_query);
+
+/// @brief Mesh に当たらない場合は Camera 候補を使う。nullopt は無効な描画入力
+/// a_surface は Mesh の実際の三角形に当たった場合だけ設定し、背景やガイドでは空に戻す
 [[nodiscard]] std::optional<std::string_view> pick_scene_view_object(
     const SceneRenderSnapshot &a_frame, const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
-    std::span<const SceneViewMeshBounds> a_bounds, std::string_view a_cameraFallbackId = {});
+    std::span<const SceneViewMeshBounds> a_bounds, std::string_view a_cameraFallbackId = {},
+    std::optional<EditorSceneViewSurface> *a_surface = nullptr);
 
 /// @brief 選択中の描画 Object、またはモデル親の唯一のスキン付き子孫を同じ Snapshot 内で特定する
 [[nodiscard]] std::optional<std::size_t> find_scene_view_bone_object(const SceneRenderSnapshot &a_frame,

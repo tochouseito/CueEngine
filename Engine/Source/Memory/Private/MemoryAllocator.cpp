@@ -1,12 +1,15 @@
 #include <Memory/MemoryAllocator.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <memory_resource>
 #include <mutex>
 #include <new>
 #include <utility>
+
+#include <Memory/MemoryActivity.h>
 
 #include "MemoryError.h"
 
@@ -31,6 +34,10 @@ struct MemoryState final
 
 namespace
 {
+#if defined(CUE_ENABLE_MEMORY_ACTIVITY)
+std::atomic<std::uint64_t> s_allocatedBytes{0};
+std::atomic<std::uint64_t> s_releasedBytes{0};
+#endif
 /// @brief 両方の確保経路で返却と使用量の減算を共有する。未公開の領域は集計に含まれない
 void release_allocation(void *a_data, std::size_t a_size, std::size_t a_alignment,
                         detail::MemoryState *a_owner) noexcept
@@ -41,9 +48,23 @@ void release_allocation(void *a_data, std::size_t a_size, std::size_t a_alignmen
         std::lock_guard lock(a_owner->mutex);
         a_owner->statistics.allocatedBytes -= a_size;
         --a_owner->statistics.allocationCount;
+#if defined(CUE_ENABLE_MEMORY_ACTIVITY)
+        s_releasedBytes.fetch_add(a_size, std::memory_order_relaxed);
+#endif
     }
 }
 } // namespace
+
+/// @brief 返却を先に取得し、同じ領域の確保が未反映になる区間を最小化する
+MemoryActivity memory_activity() noexcept
+{
+#if defined(CUE_ENABLE_MEMORY_ACTIVITY)
+    const auto released = s_releasedBytes.load(std::memory_order_relaxed);
+    return {s_allocatedBytes.load(std::memory_order_relaxed), released};
+#else
+    return {};
+#endif
+}
 
 void MemoryBuffer::Deleter::operator()(std::byte *a_data) const noexcept
 {
@@ -185,6 +206,9 @@ Result<MemoryBuffer> MemoryAllocator::allocate(std::size_t a_size, std::size_t a
         stats.peakAllocatedBytes = (std::max)(stats.peakAllocatedBytes, stats.allocatedBytes);
         ++stats.allocationCount;
         allocated.get_deleter().owner = m_state;
+#if defined(CUE_ENABLE_MEMORY_ACTIVITY)
+        s_allocatedBytes.fetch_add(a_size, std::memory_order_relaxed);
+#endif
     }
     return bufferResult::success(MemoryBuffer(std::move(allocated)));
 }

@@ -15,6 +15,7 @@
 #include <Assets/ModelAsset.h>
 #include <Assets/SpecularIbl.h>
 #include <Assets/TextureData.h>
+#include <Foundation/JsonString.h>
 #include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/FileSystem.h>
@@ -22,33 +23,6 @@
 
 namespace
 {
-/// @brief 文字列を JSON の所有値へ変換し、診断や表示名から Protocol 行を追加させない
-std::string quoted(std::string_view a_text)
-{
-    std::string text = "\"";
-    constexpr char hex[] = "0123456789abcdef";
-    for (const auto character : a_text)
-    {
-        const auto byte = static_cast<unsigned char>(character);
-        if (character == '"' || character == '\\')
-        {
-            text += '\\';
-            text += character;
-        }
-        else if (byte < 32)
-        {
-            text += "\\u00";
-            text += hex[byte >> 4];
-            text += hex[byte & 15];
-        }
-        else
-        {
-            text += character;
-        }
-    }
-    return text + '"';
-}
-
 /// @brief 専用の Cook 出力を新規作成し、別の処理が先に作成した File を上書きしない
 cue::Result<void> write_cooked_payload(cue::IFileSystem &a_files, const cue::Path &a_path,
                                       std::span<const std::byte> a_payload)
@@ -250,7 +224,7 @@ void respond_tables(const std::vector<std::string> &a_ids)
         {
             json += ',';
         }
-        json += quoted(id);
+        json += cue::quote_json_string(id);
     }
     json += "]}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
@@ -267,8 +241,8 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
         {
             json += ',';
         }
-        json += "{\"kind\":" + std::to_string(a_kind) + ",\"id\":" + quoted(a_id) +
-                ",\"source\":" + quoted(a_path.utf8());
+        json += "{\"kind\":" + std::to_string(a_kind) + ",\"id\":" + cue::quote_json_string(a_id) +
+                ",\"source\":" + cue::quote_json_string(a_path.utf8());
     };
     for (const auto &texture : a_catalog.textures())
     {
@@ -281,10 +255,15 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
     for (const auto &material : a_catalog.materials())
     {
         append(2, material.assetId, material.source);
-        json += ",\"textureId\":" + quoted(material.baseColorTexture.value_or("")) +
-                ",\"metallicRoughnessTextureId\":" + quoted(material.metallicRoughnessTexture.value_or("")) +
+        json += ",\"textureId\":" + cue::quote_json_string(material.baseColorTexture.value_or("")) +
+                ",\"metallicRoughnessTextureId\":" + cue::quote_json_string(material.metallicRoughnessTexture.value_or("")) +
+                ",\"normalTextureId\":" + cue::quote_json_string(material.surface.normalTexture.value_or("")) +
+                ",\"emissiveTextureId\":" + cue::quote_json_string(material.surface.emissiveTexture.value_or("")) +
+                ",\"occlusionTextureId\":" + cue::quote_json_string(material.surface.occlusionTexture.value_or("")) +
+                ",\"anisotropyTextureId\":" + cue::quote_json_string(material.surface.anisotropyTexture.value_or("")) +
+                ",\"coatNormalTextureId\":" + cue::quote_json_string(material.surface.coatNormalTexture.value_or("")) +
                 ",\"formatVersion\":" + std::to_string(cue::material_asset_format_version(material)) +
-                ",\"definition\":" + quoted(cue::serialize_material_asset(material)) + '}';
+                ",\"definition\":" + cue::quote_json_string(cue::serialize_material_asset(material)) + '}';
     }
     for (const auto &effect : a_catalog.effects())
     {
@@ -296,9 +275,9 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
             {
                 json += ',';
             }
-            json += quoted(textureId);
+            json += cue::quote_json_string(textureId);
         }
-        json += "],\"definition\":" + quoted(cue::serialize_effect_asset(effect)) + '}';
+        json += "],\"definition\":" + cue::quote_json_string(cue::serialize_effect_asset(effect)) + '}';
     }
     for (const auto &model : a_catalog.models())
     {
@@ -336,7 +315,7 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
             {
                 json += ',';
             }
-            json += quoted(id);
+            json += cue::quote_json_string(id);
         }
         // Pack 生成時に索引の依存と一致する、Geometry を除いた Header を渡す
         json += "],\"header\":\"";
@@ -382,7 +361,7 @@ cue::Result<std::map<std::string, std::string>> read_arguments(int a_count, wcha
 int respond_status(bool a_isSuccess, std::string_view a_message)
 {
     const auto json = "{\"schemaVersion\":1,\"success\":" + std::string(a_isSuccess ? "true" : "false") +
-                      ",\"message\":" + quoted(a_message) + "}\n";
+                      ",\"message\":" + cue::quote_json_string(a_message) + "}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
     std::fflush(stdout);
     return a_isSuccess ? 0 : 1;

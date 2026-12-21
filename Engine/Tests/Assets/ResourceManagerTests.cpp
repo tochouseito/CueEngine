@@ -161,6 +161,9 @@ bool verify_material_map_lifetime()
             material.baseColorTexture = k_textureId;
             material.metallicRoughness = MetallicRoughness{0.5f, 0.75f};
             material.metallicRoughnessTexture = k_otherTextureId;
+            material.surface.normalTexture = k_otherTextureId;
+            material.surface.occlusionTexture = k_otherTextureId;
+            material.surface.emissiveTexture = k_textureId;
             return Result<MaterialAsset>::success(std::move(material));
         },
         [](const AssetId &) { return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "Test.kind"}); },
@@ -180,6 +183,8 @@ bool verify_material_map_lifetime()
     {
         const auto texture = manager->load_texture(*textureId.try_value());
         CHECK(texture.has_value() && *texture.try_value() == material->metallicRoughnessTexture);
+        CHECK(material->normalTexture == material->metallicRoughnessTexture &&
+              material->occlusionTexture == material->normalTexture && material->emissiveTexture == material->texture);
         CHECK(material->texture && material->texture != material->metallicRoughnessTexture &&
               material->texture->data.colorSpace == TextureColorSpace::Srgb &&
               material->metallicRoughnessTexture->data.colorSpace == TextureColorSpace::Linear);
@@ -483,6 +488,35 @@ bool verify_startup_handoff()
     startupScene.reset();
     CHECK((*allocator.try_value())->statistics().allocatedBytes == 0);
     return true;
+}
+
+/// @brief 同じ Worker で Effect と依存 Texture を読んでも待ち合わせが循環しない
+bool verify_async_effect()
+{
+    using namespace cue;
+    TestThreadFactory factory;
+    std::atomic<unsigned> textureReads{0};
+    auto readers = test_readers([&](const AssetId &a_id, std::stop_token)
+    {
+        ++textureReads;
+        return load_test_texture(a_id);
+    });
+    readers.readEffect = [](const AssetId &a_id, std::stop_token)
+    {
+        EffectAsset asset;
+        asset.assetId = a_id.text();
+        asset.emitters.front().textureAssetId = k_textureId;
+        return Result<EffectAsset>::success(std::move(asset));
+    };
+    auto created = ResourceManager::create_async(std::move(readers), factory);
+    const auto id = AssetId::parse("65abd571-53f1-447a-8b23-7afedb9e0245", AssetKind::Effect);
+    CHECK(created.has_value() && id.has_value());
+    auto manager = created.take_value();
+    auto request = manager->request(*id.try_value());
+    CHECK(request.has_value() && wait_for_status(*request.try_value(), ResourceRequestStatus::Ready));
+    const auto effect = poll_resource<EffectResource>(*request.try_value());
+    CHECK(effect && effect->textures.size() == 1 && effect->textures.front() && textureReads == 1);
+    return manager->shutdown().has_value();
 }
 
 /// @brief Scene ごとの参照を共有し、一部の取消と最後の参照の返却が別に働くことを確認する
@@ -840,7 +874,7 @@ int main()
     const bool passed = verify_builtin_cube() && verify_dependency_lifetime() && verify_material_map_lifetime() &&
                         verify_overlapping_requests() &&
                         verify_startup_handoff() &&
-                        verify_async_sharing() && verify_async_cancellation() && verify_async_dependency_failure() &&
+                        verify_async_effect() && verify_async_sharing() && verify_async_cancellation() && verify_async_dependency_failure() &&
                         verify_async_dependency_sharing() && verify_multi_mesh_materials() &&
                         verify_streaming_priority() && verify_streaming_cache();
     return passed ? 0 : 1;

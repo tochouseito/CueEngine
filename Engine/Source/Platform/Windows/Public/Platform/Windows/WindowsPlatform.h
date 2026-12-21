@@ -63,6 +63,8 @@ struct WindowsThreadServices final
     std::unique_ptr<Clock> clock;
     std::unique_ptr<Waiter> waiter;
     std::unique_ptr<ThreadFactory> threadFactory;
+    // 生成元 Thread が高精度 Timer と取消 Event の両方を確保できたか
+    bool hasHighResolutionTimer = false;
 };
 
 /// @brief Windowsの時計、待機点、Worker Factoryを生成する

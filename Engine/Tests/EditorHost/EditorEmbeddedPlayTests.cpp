@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -12,6 +13,7 @@
 
 namespace
 {
+constexpr const char *k_decalId = "fd361ede-a074-4679-a442-18b522a20203";
 constexpr const char *k_cubeId = "9a00d731-7759-424c-9ade-fd086d624551";
 
 #define CUE_EMBEDDED_CHECK(...)                                                                                        \
@@ -61,6 +63,13 @@ cue::Result<cue::Scene> make_scene(double a_mode)
     sun.objectId = "0910fe60-2188-4159-834d-06806381800a";
     sun.name = "Sun";
     sun.directionalLight = cue::SceneDirectionalLightDescriptor{{1.0f, 1.0f, 1.0f}, 1.0f, true};
+    // 親の移動を含む投影箱と Material 参照を PlayHost から受け取る
+    auto &decal = descriptor.objects.emplace_back();
+    decal.objectId = "6af8dae3-099c-4faa-a094-40e2d758c9b2";
+    decal.name = "Projector";
+    decal.parentObjectId = descriptor.objects[1].objectId;
+    decal.transform->position = {1, 2, 0};
+    decal.material = cue::SceneMaterialDescriptor{k_decalId, true};
     return cue::Scene::create(std::move(descriptor));
 }
 
@@ -87,7 +96,7 @@ bool wait_editor(cue::EditorHost &a_host, const std::function<bool()> &a_ready,
 }
 
 /// @brief Editor 表示・実行姿勢・編集正本の分離と、子の Crash / Hang / 描画不正後の継続を確認する
-int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double a_mode)
+int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double a_mode, bool a_useHardware)
 {
     auto scene = make_scene(a_mode);
     CUE_EMBEDDED_CHECK(scene.has_value());
@@ -105,14 +114,23 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     config.imgui.isDockingEnabled = a_mode != 6;
     config.logging.isFileEnabled = false;
     config.buildUi = [] { return cue::Result<void>::success(); };
-    config.createBackend = [](cue::IFileSystem *a_files, cue::Clock &a_clock)
+    bool isHardware = false;
+    config.createBackend = [a_useHardware, &isHardware](cue::IFileSystem *a_files, cue::Clock &a_clock)
     {
-        auto backend = cue::dx12::DX12Backend::create(cue::dx12::AdapterSelection::Warp, {}, a_files, &a_clock);
+        const auto adapter = a_useHardware ? cue::dx12::AdapterSelection::HardwarePreferred
+                                           : cue::dx12::AdapterSelection::Warp;
+        auto backend = cue::dx12::DX12Backend::create(adapter, {}, a_files, &a_clock);
+        if (backend.has_value())
+        {
+            isHardware = !(*backend.try_value())->get_render_device()->is_software_adapter();
+        }
         return backend.has_value() ? cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value())
                                    : cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
     };
     cue::EditorHost host(std::move(config));
     CUE_EMBEDDED_CHECK(host.initialize().has_value());
+    // 実機検証が WARP への自動切替で成功扱いになるのを防ぐ
+    CUE_EMBEDDED_CHECK(isHardware == a_useHardware);
     // 初回描画での WARP の描画資源と Shader の準備を、子 Process の停止確認の期限に含めない
     const auto initialFrame = host.step();
     CUE_EMBEDDED_CHECK(initialFrame.has_value() && *initialFrame.try_value());
@@ -127,6 +145,9 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objectIds.size() == 1 &&
                        host.play_view_snapshot()->render.objectIds.front() == k_cubeId);
     const auto &lighting = host.play_view_snapshot()->render;
+    CUE_EMBEDDED_CHECK(lighting.decals.size() == 1 && lighting.decals[0].materialId == k_decalId);
+    const auto &box = lighting.decals[0].world.values;
+    CUE_EMBEDDED_CHECK(box[3][0] == 1 && box[3][1] == 2 && box[3][2] == 3);
     CUE_EMBEDDED_CHECK(lighting.ambientLight && lighting.ambientLight->intensity == 0.3f &&
                        lighting.ambientLight->color == (cue::math::float3{0.5f, 0.75f, 1.0f}));
     CUE_EMBEDDED_CHECK(lighting.pointLights.size() == 1);
@@ -212,6 +233,48 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     return 0;
 }
 
+/// @brief GPU の初期化から独立して、実 PlayHost が投影箱と参照を返すことを検証する
+int test_decal_play(const cue::Path &a_executable, const cue::Path &a_module)
+{
+    auto scene = make_scene(6);
+    auto created = cue::PlayClient::create({a_executable, a_module, true, 0, true});
+    CUE_EMBEDDED_CHECK(scene.has_value() && created.has_value());
+    auto client = created.take_value();
+    const cue::DisplaySettings initial{1600, 900, 120, cue::DisplayMode::Borderless, 0, 0, 4, 3};
+    CUE_EMBEDDED_CHECK(client->start(*scene.try_value(), initial).has_value());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!client->view_snapshot() && std::chrono::steady_clock::now() < deadline)
+    {
+        CUE_EMBEDDED_CHECK(client->poll().has_value() && client->state() != cue::PlayState::Failed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto *snapshot = client->view_snapshot();
+    CUE_EMBEDDED_CHECK(snapshot && snapshot->render.decals.size() == 1);
+    const auto &decal = snapshot->render.decals.front();
+    CUE_EMBEDDED_CHECK(decal.materialId == k_decalId);
+    const auto &offset = decal.world.values[3];
+    CUE_EMBEDDED_CHECK(offset[0] == 1 && offset[1] == 2 && offset[2] == 3);
+    // 同じ Play セッションを維持し、描画データと共に初期値と変更後の表示条件が往復する
+    CUE_EMBEDDED_CHECK(snapshot->display == initial);
+    const cue::DisplaySettings changed{1920, 1080, 0, cue::DisplayMode::Windowed};
+    CUE_EMBEDDED_CHECK(client->submit_display(changed).has_value());
+    while (client->view_snapshot() && client->view_snapshot()->display != changed &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+        CUE_EMBEDDED_CHECK(client->poll().has_value() && client->state() == cue::PlayState::Running);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CUE_EMBEDDED_CHECK(client->view_snapshot() && client->view_snapshot()->display == changed);
+    CUE_EMBEDDED_CHECK(client->stop().has_value());
+    while (client->state() != cue::PlayState::Stopped && std::chrono::steady_clock::now() < deadline)
+    {
+        CUE_EMBEDDED_CHECK(client->poll().has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CUE_EMBEDDED_CHECK(client->state() == cue::PlayState::Stopped);
+    return 0;
+}
+
 /// @brief 不正 Snapshot / 未要求応答が親の状態へ公開されないことを検証する
 int test_protocol(const cue::Path &a_fixture)
 {
@@ -251,12 +314,18 @@ int test_protocol(const cue::Path &a_fixture)
 }
 } // namespace
 
-/// @brief 実 PlayHost / Game DLL / WARP Editor で埋込み表示と障害分離を検証する
+/// @brief 実 PlayHost / Game DLL / Editor（既定 WARP、--hardware で実機） で埋込み表示と障害分離を検証する
 int main(int a_count, char **a_arguments)
 {
-    CUE_EMBEDDED_CHECK(a_count == 4);
+    const bool useHardware = a_count == 5 && std::string_view{a_arguments[4]} == "--hardware";
+    CUE_EMBEDDED_CHECK(a_count == 4 || useHardware);
     auto executable = cue::Path::create(a_arguments[1]);
     auto module = cue::Path::create(a_arguments[2]);
+    if (!useHardware && std::string_view{a_arguments[3]} == "--decal-play")
+    {
+        CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value());
+        return test_decal_play(*executable.try_value(), *module.try_value());
+    }
     auto protocol = cue::Path::create(a_arguments[3]);
     CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value() && protocol.has_value());
     if (const auto failed = test_protocol(*protocol.try_value()))
@@ -264,8 +333,10 @@ int main(int a_count, char **a_arguments)
     for (const double mode : {6, 4, 5, 7})
     {
         std::fprintf(stderr, "Embedded Play mode %.0f\n", mode);
-        if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), mode))
+        if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), mode, useHardware))
+        {
             return failed;
+        }
     }
     return 0;
 }

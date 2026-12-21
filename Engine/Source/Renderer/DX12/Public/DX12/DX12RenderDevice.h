@@ -18,6 +18,8 @@ enum class AdapterSelection
     Warp,
     // 省電力順の Hardware だけを試し、WARP へは Fallback しない
     HardwareMinimumPower,
+    // 高性能順の実 GPU だけを試し、製品起動時の暗黙の WARP 移行を防ぐ
+    HardwareOnly,
 };
 
 /// @brief DXGI Factory、Adapter、D3D12 Device を一意所有する
@@ -36,7 +38,9 @@ public:
 
     /// @brief Hardware を高性能順で選び、対応 Device がなければ WARP を試す
     ///
+    /// 標準 Shader に必要な SM 6.0 が確認できない Adapter は採用しない
     /// Warp 指定時は Hardware を試さず WARP を選ぶ
+    /// HardwareOnly 指定時は高性能順で Hardware を選び、未対応なら失敗する
     /// HardwareMinimumPower 指定時は省電力順で Hardware を選び、未対応なら失敗する
     /// 失敗時は部分生成した COM Resource を公開せず、HRESULT を Error に保持する
     [[nodiscard]] static Result<std::unique_ptr<DX12RenderDevice>> create(
@@ -79,5 +83,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> m_device;
     bool m_isWarp = false;
     D3D_FEATURE_LEVEL m_featureLevel = {};
+    GraphicsVersion m_shaderModel;
 };
 } // namespace cue::dx12

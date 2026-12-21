@@ -293,21 +293,39 @@ Result<GpuResourceHandle> DX12GpuResourcePool::create_buffer(GpuBufferDesc a_des
     }
 }
 
-/// @brief Texture を作成して Pool の Slot に収める
+/// @brief 一次元 Texture を作成して Pool の Slot に収める
+Result<GpuResourceHandle> DX12GpuResourcePool::create_texture1d(GpuTexture1DDesc a_desc)
+{
+    return create_texture([&](ID3D12Device &a_device) { return DX12GpuResource::create_texture1d(a_device, a_desc); });
+}
+
+/// @brief 三次元 Texture を作成して Pool の Slot に収める
+Result<GpuResourceHandle> DX12GpuResourcePool::create_texture3d(GpuTexture3DDesc a_desc)
+{
+    return create_texture([&](ID3D12Device &a_device) { return DX12GpuResource::create_texture3d(a_device, a_desc); });
+}
+
+/// @brief 二次元 Texture を作成して Pool の Slot に収める
 Result<GpuResourceHandle> DX12GpuResourcePool::create_texture2d(GpuTexture2DDesc a_desc)
+{
+    return create_texture([&](ID3D12Device &a_device) { return DX12GpuResource::create_texture2d(a_device, a_desc); });
+}
+
+/// @brief Native 生成中は Lock を放し、登録時に停止状態を再検証する
+template <class Factory> Result<GpuResourceHandle> DX12GpuResourcePool::create_texture(Factory a_factory)
 {
     {
         std::lock_guard lock(m_state->mutex);
         if (m_state->isClosed)
         {
             return Result<GpuResourceHandle>::failure({ErrorCategory::InvalidState,
-                                                       "DX12GpuResourcePool.create_texture2d.closed"});
+                                                       "DX12GpuResourcePool.create_texture.closed"});
         }
     }
     try
     {
         // Texture の生成と所有登録を一つの成功結果へまとめる
-        auto resourceResult = DX12GpuResource::create_texture2d(*m_state->device.Get(), a_desc);
+        auto resourceResult = a_factory(*m_state->device.Get());
         if (!resourceResult.has_value())
         {
             return Result<GpuResourceHandle>::failure(*resourceResult.try_error());
@@ -317,7 +335,7 @@ Result<GpuResourceHandle> DX12GpuResourcePool::create_texture2d(GpuTexture2DDesc
     catch (const std::bad_alloc&)
     {
         return Result<GpuResourceHandle>::failure({ErrorCategory::PlatformFailure,
-                                                   "DX12GpuResourcePool.create_texture2d.allocation"});
+                                                   "DX12GpuResourcePool.create_texture.allocation"});
     }
 }
 

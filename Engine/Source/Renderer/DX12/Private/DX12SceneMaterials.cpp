@@ -13,6 +13,7 @@
 #include <DX12/DX12RenderDevice.h>
 #include <Foundation/Uuid.h>
 #include <Jobs/JobSystem.h>
+#include <Profiler/TransferTrace.h>
 
 namespace cue::dx12
 {
@@ -50,10 +51,13 @@ struct SceneMaterialTransfer final
 namespace
 {
 static_assert(sizeof(MetallicRoughness) == 8 && offsetof(MetallicRoughness, roughness) == 4);
-static_assert(sizeof(SceneMaterialRecord) == 40 && offsetof(SceneMaterialRecord, textureIndex) == 16 &&
+static_assert(sizeof(SceneMaterialRecord) == 128 && offsetof(SceneMaterialRecord, textureIndex) == 16 &&
               offsetof(SceneMaterialRecord, metallicRoughnessBinding) == 20 &&
-               offsetof(SceneMaterialRecord, metallicRoughness) == 24 &&
-               offsetof(SceneMaterialRecord, alphaMode) == 32 && offsetof(SceneMaterialRecord, alphaCutoff) == 36);
+              offsetof(SceneMaterialRecord, metallicRoughness) == 24 &&
+              offsetof(SceneMaterialRecord, alphaMode) == 32 && offsetof(SceneMaterialRecord, alphaCutoff) == 36 &&
+              offsetof(SceneMaterialRecord, layers) == 52 && offsetof(SceneMaterialRecord, anisotropyTexture) == 112 &&
+              offsetof(SceneMaterialRecord, coatNormalTexture) == 116 &&
+              offsetof(SceneMaterialRecord, textureExtent) == 120 && offsetof(SceneMaterialRecord, textureLevels) == 124);
 
 /// @brief 用途に関係なく同じ UUID・同じ内容の Texture を一度だけ準備する
 [[nodiscard]] Result<void> register_texture_source(sceneTextureSources &a_sources,
@@ -146,6 +150,7 @@ void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D
         auto &target = *a_transfer->materials->records->resource();
         transition(list, target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         list.CopyBufferRegion(&target, 0, a_transfer->staging->resource(), 0, a_transfer->staging->buffer_size());
+        trace_copy_recorded(a_transfer->staging->buffer_size());
         transition(list, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     }
     auto closed = command->close();
@@ -258,7 +263,21 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
                 return R::failure({ErrorCategory::InvalidArgument,
                                    "SceneMaterials.metallic_roughness_texture:" + material.assetId});
             }
-            for (const auto *resource : {&material.texture, &factorTexture})
+            const auto invalidDirection = [](const auto &a_texture)
+            {
+                return a_texture && (a_texture->data.colorSpace != TextureColorSpace::Linear ||
+                                     a_texture->data.format == TextureFormat::Bc4);
+            };
+            if (!is_valid_surface_layers(material.layers) ||
+                invalidDirection(material.normalTexture) || invalidDirection(material.anisotropyTexture) ||
+                invalidDirection(material.coatNormalTexture) ||
+                (material.occlusionTexture && material.occlusionTexture->data.colorSpace != TextureColorSpace::Linear))
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.surface:" + material.assetId});
+            }
+            for (const auto *resource : {&material.texture, &factorTexture, &material.normalTexture,
+                                         &material.emissiveTexture, &material.occlusionTexture,
+                                         &material.anisotropyTexture, &material.coatNormalTexture})
             {
                 auto registered = register_texture_source(textureSources, *resource);
                 if (!registered.has_value())
@@ -280,14 +299,25 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
         materials->values.push_back({{1, 1, 1, 1}, 0});
         for (const auto &material : a_materials)
         {
-            const bool hasMetallicRoughness = material.metallicRoughness.has_value();
+            const bool hasMetallicRoughness = material.metallicRoughness.has_value() ||
+                material.layers.anisotropy != 0.0f || material.layers.clearCoat > 0.0f || material.layers.sheen > 0.0f;
             const auto binding = hasMetallicRoughness
                 ? 1 + texture_index(*materials->textures, material.metallicRoughnessTexture) : 0;
+            // 同じ SRV Slot の再取り込みでも、寸法や Mip 数が変われば診断用の値を更新する
+            const auto *texture = material.texture ? &material.texture->data : nullptr;
+            const auto extent = texture ? texture->width | (texture->height << 16u) : 0u;
             materials->values.push_back({material.baseColor, texture_index(*materials->textures, material.texture),
                                          binding,
                                           material.metallicRoughness.value_or(MetallicRoughness{}),
-                                          static_cast<std::uint32_t>(material.alpha.mode), material.alpha.cutoff});
+                                          static_cast<std::uint32_t>(material.alpha.mode), material.alpha.cutoff,
+                                          texture_index(*materials->textures, material.normalTexture),
+                                          texture_index(*materials->textures, material.emissiveTexture),
+                                          texture_index(*materials->textures, material.occlusionTexture), material.layers,
+                                          texture_index(*materials->textures, material.anisotropyTexture),
+                                          texture_index(*materials->textures, material.coatNormalTexture),
+                                          extent, texture ? texture->mipCount : 0u});
             materials->hasMetallicRoughness |= hasMetallicRoughness;
+            materials->hasMasked |= material.alpha.mode == MaterialAlphaMode::Masked;
         }
 
         const bool recordsChanged = !a_previous || a_previous->values != materials->values;
@@ -298,7 +328,7 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
             materials->records = a_previous->records;
         }
 
-        // SRV が同じ Slot のまま Texture だけ差し替わる場合は、既存の Material Buffer を再利用する
+        // Slot・寸法・Mip 数が同じ Texture の画素だけを差し替える場合は Material Buffer を再利用する
         if (recordsChanged || !textures.uploads.empty())
         {
             auto transfer = std::make_shared<SceneMaterialTransfer>();

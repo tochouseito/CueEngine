@@ -87,6 +87,18 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
         }
         return __LINE__;
     }
+    // 元の Root・Blob Handle の寿命が尽きた後も PSO の生成条件は残る
+    auto root = manager->create_root_signature({"Reload root"});
+    if (!root.has_value())
+    {
+        return __LINE__;
+    }
+    auto pipeline = manager->create_compute_pipeline({"Reload compute", *root.try_value(), *shader.try_value()});
+    if (!pipeline.has_value() || !manager->retire(*root.try_value()).has_value() ||
+        !manager->retire(*shader.try_value()).has_value())
+    {
+        return __LINE__;
+    }
     probe.failedFilename = "Main.hlsl";
     auto missingMain = manager->create_shader_blob(desc);
     if (missingMain.has_value() || missingMain.try_error()->operation != "Probe.open")
@@ -99,7 +111,25 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
     {
         return __LINE__;
     }
+    // Include の読み込み失敗なら旧 PSO を維持し、修正後も同じ Handle が使える
+    auto failed = manager->reload_shaders(a_device, &probe);
+    if (failed.has_value() || failed.try_error()->operation.find("Probe.open") == std::string::npos ||
+        !manager->validate_bindings(*pipeline.try_value(), 0, cue::ShaderStage::Compute).has_value())
+    {
+        return __LINE__;
+    }
     probe.failedFilename.clear();
+    const std::string revised = "void value(uint3 id) { DeviceMemoryBarrier(); }\n";
+    if (!fixture.files->write_all(*secondPath.try_value(), std::as_bytes(std::span(revised)), true).has_value())
+    {
+        return __LINE__;
+    }
+    auto reloaded = manager->reload_shaders(a_device, &probe);
+    if (!reloaded.has_value() || *reloaded.try_value() != 1 ||
+        !manager->validate_bindings(*pipeline.try_value(), 0, cue::ShaderStage::Compute).has_value())
+    {
+        return __LINE__;
+    }
     if (!manager->create_shader_blob(desc).has_value())
     {
         return __LINE__;
@@ -128,6 +158,10 @@ int test_cooked_shader_source(cue::dx12::DX12RenderDevice &a_device)
         return __LINE__;
     }
     auto manager = created.take_value();
+    if (manager->reload_shaders(a_device, &probe).has_value())
+    {
+        return __LINE__;
+    }
     ShaderCompileDesc desc{"Missing Variant", "Hlsl/StaticMesh.hlsl", "vs_main", ShaderStage::Vertex};
     desc.defines = {"MODE=1", "USE_UV"};
     auto missing = manager->create_shader_blob(desc);
@@ -206,6 +240,23 @@ int run_tests()
     if (manager->create_root_signature(invalid).has_value())
     {
         return __LINE__;
+    }
+    // 規定外の倍率は Native の署名作成前に拒否し、失敗後も同じ Manager で再試行できる
+    RootSignatureDesc filtering;
+    filtering.samplers.push_back({});
+    filtering.samplers.front().maxAnisotropy = 2;
+    if (manager->create_root_signature(filtering).has_value())
+    {
+        return __LINE__;
+    }
+    filtering.samplers.front().filter = SamplerFilter::Anisotropic;
+    for (const auto limit : {0u, 17u})
+    {
+        filtering.samplers.front().maxAnisotropy = limit;
+        if (manager->create_root_signature(filtering).has_value())
+        {
+            return __LINE__;
+        }
     }
     RootSignatureDesc graphicsRoot;
     graphicsRoot.parameters.push_back({RootParameterType::SrvTable, ShaderVisibility::Pixel});

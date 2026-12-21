@@ -4,10 +4,12 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include <Foundation/Result.h>
 #include <Runtime/CollisionEvent.h>
 #include <Runtime/PhysicsQuery.h>
+#include <Runtime/PhysicsSettings.h>
 #include <Runtime/WorldSystem.h>
 
 namespace cue
@@ -20,6 +22,14 @@ class PhysicsSimulation : public WorldSystem
   public:
     /// @brief 最後に同期した Body から最も近いヒットを返す。初回は初期姿勢から Body を用意する
     [[nodiscard]] virtual Result<std::optional<PhysicsRayHit>> raycast(World &a_world, const PhysicsRay &a_ray) = 0;
+
+    /// @brief Owner Thread で確定済み Body に対し、Shape が最初に当たる位置を返す
+    [[nodiscard]] virtual Result<std::optional<PhysicsRayHit>> cast_shape(World &a_world,
+                                                                          const PhysicsShapeCast &a_cast) = 0;
+
+    /// @brief Owner Thread で Box と重なる Body の Entity を重複なしで返す
+    [[nodiscard]] virtual Result<std::vector<EntityHandle>> overlap_box(World &a_world,
+                                                                       const PhysicsBoxOverlap &a_overlap) = 0;
     /// @brief Dynamic Body の重心へ World 空間の力を次の物理 Tick で加える
     [[nodiscard]] virtual Result<void> add_force(World &a_world, EntityHandle a_entity, math::float3 a_force) = 0;
     /// @brief Dynamic Body の重心へ World 空間の力積を次の物理 Tick で加える
@@ -31,5 +41,5 @@ class PhysicsSimulation : public WorldSystem
 /// Asset Manager の借用は System の停止まで有効とする
 [[nodiscard]] Result<std::unique_ptr<PhysicsSimulation>> create_physics_system(
     std::function<Result<void>(World &, std::span<const CollisionEvent>)> a_dispatch = {},
-    ResourceManager *a_assets = nullptr);
+    ResourceManager *a_assets = nullptr, PhysicsSettings a_settings = {});
 } // namespace cue

@@ -8,6 +8,81 @@
 
 namespace cue
 {
+namespace
+{
+/// @brief 通常 Pass と同じ依存・寿命・Barrier 計算に外部出力の全体 Copy を含める
+class ExportTexturePass final : public FrameGraphPass
+{
+  public:
+    /// @brief Build 前は名前だけを所有し、先行 Pass の setup 後に実体を解決する
+    ExportTexturePass(std::string a_source, std::string a_destination, QueueType a_queue)
+        : m_sourceName(std::move(a_source)), m_destinationName(std::move(a_destination)),
+          m_name("Export." + m_destinationName), m_queue(a_queue)
+    {
+    }
+
+    /// @brief コピー先を計測から識別できる名前を返す
+    [[nodiscard]] const char *name() const noexcept override
+    {
+        return m_name.c_str();
+    }
+
+    /// @brief 呼出側が選んだ記録先を返す
+    [[nodiscard]] QueueType type() const noexcept override
+    {
+        return m_queue;
+    }
+
+    /// @brief Backend の記録を始める前に形状の不一致を拒否する
+    [[nodiscard]] Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        auto source = a_builder.get_texture(m_sourceName);
+        auto destination = a_builder.get_export_target(m_destinationName);
+        if (!source.has_value() || !destination.has_value())
+        {
+            return Result<void>::failure(!source.has_value() ? *source.try_error() : *destination.try_error());
+        }
+        m_source = source.take_value();
+        m_destination = destination.take_value();
+        const auto from = a_builder.texture_desc(m_source);
+        const auto to = a_builder.texture_desc(m_destination);
+        if (!from.has_value() || !to.has_value() || from.try_value()->width != to.try_value()->width ||
+            from.try_value()->height != to.try_value()->height ||
+            from.try_value()->mipLevels != to.try_value()->mipLevels ||
+            from.try_value()->format != to.try_value()->format)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraph.export_texture2d.shape"});
+        }
+        return Result<void>::success();
+    }
+
+    /// @brief Copy 完了まで転送元と転送先の領域を保持する
+    [[nodiscard]] Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        auto read = a_builder.use(m_source, FrameGraphAccess::Read, FrameGraphResourceState::CopySource);
+        if (!read.has_value())
+        {
+            return read;
+        }
+        return a_builder.use(m_destination, FrameGraphAccess::Write, FrameGraphResourceState::CopyDestination);
+    }
+
+    /// @brief 出力先の所有権を移さずに各描画枠の内容を転送する
+    [[nodiscard]] Result<void> execute(FrameGraphContext &a_context) override
+    {
+        return a_context.copy_texture2d(m_source, m_destination);
+    }
+
+  private:
+    std::string m_sourceName;
+    std::string m_destinationName;
+    std::string m_name;
+    QueueType m_queue;
+    FrameGraphResourceHandle m_source;
+    FrameGraphResourceHandle m_destination;
+};
+} // namespace
+
 /// @brief 記録中に有効な借用情報を保持する
 FrameGraphContext::FrameGraphContext(std::uint32_t a_width, std::uint32_t a_height, std::uint32_t a_frameIndex,
                                      ICommandContext &a_command) noexcept
@@ -43,6 +118,12 @@ ICommandContext &FrameGraphContext::command_context() const noexcept
 Result<void> FrameGraphContext::clear_depth(FrameGraphResourceHandle, float)
 {
     return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.clear_depth.unsupported"});
+}
+
+/// @brief 未初期化の Placed Resource を誤って使用しないよう未対応の破棄を拒否する
+Result<void> FrameGraphContext::discard_attachment(FrameGraphResourceHandle)
+{
+    return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.discard_attachment.unsupported"});
 }
 
 /// @brief 非対応 Backend では複数描画先を記録しない
@@ -161,6 +242,24 @@ Result<void> FrameGraph::add_pass(std::unique_ptr<FrameGraphPass> a_pass)
     }
 }
 
+/// @brief 外部出力を通常の追加 Pass として所有する
+Result<void> FrameGraph::export_texture2d(std::string a_source, std::string a_destination, QueueType a_queue)
+{
+    if (a_source.empty() || a_destination.empty() || a_source == a_destination ||
+        (a_queue != QueueType::Graphics && a_queue != QueueType::Copy))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraph.export_texture2d"});
+    }
+    try
+    {
+        return add_pass(std::make_unique<ExportTexturePass>(std::move(a_source), std::move(a_destination), a_queue));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "FrameGraph.export_texture2d.allocation"});
+    }
+}
+
 /// @brief Legacy と同じ二段階の Pass 宣言を既存の Plan Builder へ渡す
 Result<void> FrameGraph::build(const frameGraphBuildProgress &a_progress)
 {
@@ -259,11 +358,59 @@ Result<void> FrameGraph::validate_enabled() const
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.validate_enabled.plan"});
     }
-    for (const auto &pass : m_passes)
+    for (const auto &pass : m_plan->passes())
     {
-        if (!pass->is_enabled())
+        if (!m_passes[pass.handle.index]->is_enabled())
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.validate_enabled.disabled_pass"});
+        }
+    }
+    return Result<void>::success();
+}
+
+/// @brief 描画先の全体初期化と破棄を宣言どおり Pass の前後に記録する
+Result<void> FrameGraph::execute_pass(std::size_t a_order, FrameGraphContext &a_context) const
+{
+    if (!m_plan || a_order >= m_plan->passes().size())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraph.execute_pass.order"});
+    }
+    const auto &planned = m_plan->passes()[a_order];
+    auto &pass = *m_passes[planned.handle.index];
+    if (!pass.is_enabled() || planned.queue != a_context.command_context().type())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.execute_pass.context"});
+    }
+    for (const auto &use : planned.uses)
+    {
+        if (!use.attachment || use.attachment->load == FrameGraphLoad::Preserve)
+        {
+            continue;
+        }
+        const auto &desc = m_plan->resources()[use.resource.index].textureDesc;
+        auto load = use.attachment->load == FrameGraphLoad::Discard
+                        ? a_context.discard_attachment(use.resource)
+                        : desc.isDepthStencil ? a_context.clear_depth(use.resource, desc.clearDepth)
+                                              : a_context.clear_render_target(use.resource, desc.clearColor);
+        if (!load.has_value())
+        {
+            return load;
+        }
+    }
+    auto result = pass.execute(a_context);
+    if (!result.has_value())
+    {
+        return result;
+    }
+    for (const auto &use : planned.uses)
+    {
+        if (use.attachment && use.attachment->store == FrameGraphStore::Discard)
+        {
+            auto discard = a_context.discard_attachment(use.resource);
+            if (!discard.has_value())
+            {
+                return discard;
+            }
         }
     }
     return Result<void>::success();

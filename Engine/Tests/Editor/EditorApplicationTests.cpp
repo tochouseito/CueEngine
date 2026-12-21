@@ -302,7 +302,7 @@ static int test_scene_lighting()
     CUE_EDITOR_CHECK(app->set_component_values(objectId, spot).has_value());
     CUE_EDITOR_CHECK(app->set_component_values(objectId, firstShadow).has_value());
 
-    // 候補の検証に失敗した場合は以前の担当と履歴を保ち、成功時は同じ一手で両方の影設定を変更する
+    // 失敗時は履歴を保ち、成功時も編集していない光源の影を維持する
     auto invalidShadow = secondShadow;
     invalidShadow.range = 0.0f;
     const auto shadowRevision = app->document().revision();
@@ -310,14 +310,14 @@ static int test_scene_lighting()
                      app->document().revision() == shadowRevision &&
                      editor_object(*app, objectId).pointLight == firstShadow);
     CUE_EDITOR_CHECK(app->set_component_values(secondId, secondShadow).has_value());
-    CUE_EDITOR_CHECK(editor_object(*app, objectId).pointLight == point &&
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).pointLight == firstShadow &&
                      editor_object(*app, secondId).pointLight == secondShadow);
     CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).pointLight == firstShadow &&
                      !editor_object(*app, secondId).pointLight->castsShadow);
-    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, objectId).pointLight == point &&
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, objectId).pointLight == firstShadow &&
                      editor_object(*app, secondId).pointLight == secondShadow);
     CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value() && app->open_scene(files, sceneFile).has_value());
-    CUE_EDITOR_CHECK(editor_object(*app, objectId).pointLight == point &&
+    CUE_EDITOR_CHECK(editor_object(*app, objectId).pointLight == firstShadow &&
                      editor_object(*app, secondId).pointLight == secondShadow &&
                      editor_object(*app, objectId).directionalLight == sun &&
                      editor_object(*app, objectId).spotLight == spot);
@@ -325,12 +325,12 @@ static int test_scene_lighting()
     CUE_EDITOR_CHECK(snapshot.has_value() && snapshot.try_value()->pointLights.size() == 2);
     for (const auto &light : snapshot.try_value()->pointLights)
     {
-        CUE_EDITOR_CHECK(light.castsShadow == (light.color == secondShadow.color ? 1u : 0u));
+        CUE_EDITOR_CHECK(light.castsShadow == 1u);
     }
     return 0;
 }
 
-/// @brief 影を落とす平行光源の切り替えを一回の Undo / Redo で戻し、保存後も担当を維持する
+/// @brief 平行光源の影を個別に Undo / Redo し、保存後も両方を維持する
 static int test_directional_shadow_caster()
 {
     using namespace cue;
@@ -345,24 +345,23 @@ static int test_directional_shadow_caster()
     const SceneDirectionalLightDescriptor second{{0.2f, 0.5f, 1.0f}, 2.0f, true};
     CUE_EDITOR_CHECK(app->set_component_values(firstId, first).has_value());
     CUE_EDITOR_CHECK(app->set_component_values(secondId, second).has_value());
-    CUE_EDITOR_CHECK(!editor_object(*app, firstId).directionalLight->castsShadow &&
-                     editor_object(*app, firstId).directionalLight->color == first.color &&
+    CUE_EDITOR_CHECK(editor_object(*app, firstId).directionalLight == first &&
                      editor_object(*app, secondId).directionalLight == second);
     CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, firstId).directionalLight == first &&
                      !editor_object(*app, secondId).directionalLight->castsShadow);
-    CUE_EDITOR_CHECK(app->redo().has_value() && !editor_object(*app, firstId).directionalLight->castsShadow &&
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, firstId).directionalLight == first &&
                      editor_object(*app, secondId).directionalLight == second);
 
     EditorMemoryFiles files;
     const auto sceneFile = editor_value(Path::create("/Content/Scenes/DirectionalShadow.cuescene"));
     CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value() && app->open_scene(files, sceneFile).has_value());
-    CUE_EDITOR_CHECK(!editor_object(*app, firstId).directionalLight->castsShadow &&
+    CUE_EDITOR_CHECK(editor_object(*app, firstId).directionalLight == first &&
                      editor_object(*app, secondId).directionalLight == second);
     auto snapshot = app->preview_snapshot(false, EditorPreviewCamera::GameView);
     CUE_EDITOR_CHECK(snapshot.has_value() && snapshot.try_value()->directionalLights.size() == 2);
     for (const auto &light : snapshot.try_value()->directionalLights)
     {
-        CUE_EDITOR_CHECK(light.castsShadow == (light.color == second.color ? 1u : 0u));
+        CUE_EDITOR_CHECK(light.castsShadow == 1u);
     }
     return 0;
 }
@@ -401,7 +400,7 @@ static int test_spot_light_component()
     return 0;
 }
 
-/// @brief スポットライトの影の担当を切り替え、同じ Object にある平行光源の影を維持する
+/// @brief スポットライトの追加で既存のスポットライトと平行光源の影を解除しない
 static int test_spot_shadow_caster()
 {
     using namespace cue;
@@ -426,23 +425,21 @@ static int test_spot_shadow_caster()
     CUE_EDITOR_CHECK(!app->set_component_values(secondId, invalid).has_value());
     CUE_EDITOR_CHECK(app->document().revision() == revision && editor_object(*app, firstId).spotLight == first);
 
-    auto firstDisabled = first;
-    firstDisabled.castsShadow = false;
     CUE_EDITOR_CHECK(app->set_component_values(secondId, second).has_value());
-    CUE_EDITOR_CHECK(editor_object(*app, firstId).spotLight == firstDisabled &&
+    CUE_EDITOR_CHECK(editor_object(*app, firstId).spotLight == first &&
                      editor_object(*app, secondId).spotLight == second &&
                      editor_object(*app, firstId).directionalLight == directional);
     CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, firstId).spotLight == first &&
                      !editor_object(*app, secondId).spotLight->castsShadow &&
                      editor_object(*app, firstId).directionalLight == directional);
-    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, firstId).spotLight == firstDisabled &&
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, firstId).spotLight == first &&
                      editor_object(*app, secondId).spotLight == second &&
                      editor_object(*app, firstId).directionalLight == directional);
 
     EditorMemoryFiles files;
     const auto sceneFile = editor_value(Path::create("/Content/Scenes/SpotShadow.cuescene"));
     CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value() && app->open_scene(files, sceneFile).has_value());
-    CUE_EDITOR_CHECK(editor_object(*app, firstId).spotLight == firstDisabled &&
+    CUE_EDITOR_CHECK(editor_object(*app, firstId).spotLight == first &&
                      editor_object(*app, secondId).spotLight == second &&
                      editor_object(*app, firstId).directionalLight == directional);
     const auto preview = app->preview_snapshot(false, EditorPreviewCamera::GameView);
@@ -451,7 +448,7 @@ static int test_spot_shadow_caster()
                      preview.try_value()->directionalLights.front().castsShadow == 1u);
     for (const auto &light : preview.try_value()->spotLights)
     {
-        CUE_EDITOR_CHECK(light.castsShadow == (light.color == second.color ? 1u : 0u));
+        CUE_EDITOR_CHECK(light.castsShadow == 1u);
     }
     return 0;
 }
@@ -546,6 +543,12 @@ static int test_prefab_authoring()
                      !app->document().is_dirty());
     CUE_EDITOR_CHECK(app->rename_object(root, "Edited Enemy").has_value() &&
                      app->save_scene(files, prefabFile).has_value() && !app->document().is_dirty());
+    // 別の Editor が先に更新した Prefab は、開いた時点の古い状態で置き換えない
+    const auto latest = files.entries[prefabFile.utf8()].text;
+    files.entries[prefabFile.utf8()].text = editor_value(prefab.try_value()->serialize());
+    const auto staleSave = app->save_scene(files, prefabFile);
+    CUE_EDITOR_CHECK(!staleSave.has_value() && staleSave.try_error()->operation == "Editor.document.external_change");
+    files.entries[prefabFile.utf8()].text = latest;
     const auto edited = Prefab::load(files, prefabFile);
     CUE_EDITOR_CHECK(edited.has_value());
     const auto &editedObjects = edited.try_value()->objects().descriptor();
@@ -796,6 +799,21 @@ int main()
                      reopened.try_value()->descriptor().objects[2].material &&
                      reopened.try_value()->descriptor().objects[2].material->assetId == secondMaterial);
     const auto cameraId = app->document().scene().descriptor().objects.front().objectId;
+    // Mesh のない Object に Decal を追加し、保存・再読込と履歴の両方で投影の区別を保つ
+    CUE_EDITOR_CHECK(!app->set_material(first, firstMaterial, true).has_value());
+    CUE_EDITOR_CHECK(app->set_material(cameraId, firstMaterial, true).has_value());
+    const auto decalFile = editor_value(Path::create("/Content/Scenes/Projector.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, decalFile).has_value());
+    auto projector = Scene::load(files, decalFile);
+    CUE_EDITOR_CHECK(projector.has_value() && projector.try_value()->descriptor().formatVersion == 23);
+    const auto &projection = projector.try_value()->descriptor().objects.front().material;
+    CUE_EDITOR_CHECK(projection && projection->isDecal && projection->assetId == firstMaterial);
+    auto projected = app->preview_snapshot();
+    CUE_EDITOR_CHECK(projected.has_value() && projected.try_value()->objects.size() == 2 &&
+                     projected.try_value()->decals.size() == 1 && projected.try_value()->decals[0].materialId == firstMaterial);
+    CUE_EDITOR_CHECK(app->undo().has_value() && !editor_object(*app, cameraId).material);
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, cameraId).material->isDecal);
+    CUE_EDITOR_CHECK(app->undo().has_value() && app->save_scene(files, saveFile).has_value());
     // 編集用 View は実行時の Main Camera が存在しなくても操作できる
     CUE_EDITOR_CHECK(app->delete_object(cameraId).has_value());
     CUE_EDITOR_CHECK(app->undo().has_value());

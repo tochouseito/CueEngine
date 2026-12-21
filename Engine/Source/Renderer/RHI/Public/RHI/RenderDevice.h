@@ -41,6 +41,12 @@ struct RenderDeviceInfo final
     std::optional<bool> isUnifiedMemory;
     std::optional<bool> hasRayTracing;
     std::optional<bool> hasMeshShaders;
+    std::optional<bool> hasEnhancedBarriers;
+    std::optional<std::uint32_t> shadingRateTier;
+    std::optional<std::uint32_t> shadingRateTileSize;
+    std::optional<std::uint32_t> renderPassTier;
+    // Inline RayQuery には DXR 1.1 と Shader Model 6.5 の両方が必要
+    std::optional<bool> hasInlineRayTracing;
 };
 
 /// @brief GPU がアクセスするメモリの区分。統合メモリ構成では Local がシステムメモリを指す

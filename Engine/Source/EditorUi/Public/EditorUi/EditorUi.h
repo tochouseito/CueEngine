@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <Assets/AssetCatalog.h>
@@ -23,6 +24,7 @@
 #include <Math/Vector2.h>
 #include <ProjectBuild/BuildTarget.h>
 #include <ProjectBuild/GameAppSettings.h>
+#include <RenderData/SceneDisplay.h>
 #include <RenderData/SkeletalAnimationData.h>
 #include <ScriptData/ScriptData.h>
 
@@ -51,6 +53,7 @@ enum class EditorActionKind
     Undo,
     Redo,
     ToggleDiagnostics,
+    ReloadShaders,
     Exit,
     ConfirmSaveChanges,
     ConfirmDiscardChanges,
@@ -137,6 +140,7 @@ struct EditorAction final
     std::string tableNamesAssetId;
     // 空は既定 Material へ戻す
     std::string materialAssetId;
+    bool isDecal = false;
     std::string materialSlotId;
     std::string objectName;
     std::string builtinMeshId;
@@ -159,6 +163,17 @@ struct EditorAction final
     std::vector<ModelLodLevel> modelLodLevels;
     std::optional<EffectAsset> effectAsset;
     std::optional<SceneSkyboxDescriptor> skybox;
+    EditorSelectionMode selectionMode = EditorSelectionMode::Replace;
+    bool deleteSelection = false;
+    MaterialSurface materialSurface;
+    std::string recoverySlot;
+};
+
+/// @brief Scene View で最後にクリックした三角形のワールド座標と幾何法線
+struct EditorSceneViewSurface final
+{
+    math::float3 position;
+    math::float3 normal;
 };
 
 /// @brief Build の表示用 Snapshot。View / Span は draw の間だけ Host から借用する
@@ -242,6 +257,19 @@ struct EditorEffectPreview final
     float orbitDistanceScale = 1.0f;
 };
 
+/// @brief Game View 専用の設定。編集中の数値は適用するまで投影や入力に使わない
+struct GameDisplayPreview final
+{
+    DisplaySettings active;
+    DisplaySettings draft;
+    std::uint64_t scriptRevision = 0;
+};
+
+/// @brief 呼出側所有の下書きだけを変更する。OS の画面モードは変更しない
+void draw_display_settings(EditorLanguage a_language, DisplaySettings &a_value);
+/// @brief プレビューへ適用、またはビルド設定へ戻す
+void draw_game_display_preview(EditorLanguage a_language, GameDisplayPreview &a_preview, const DisplaySettings &a_saved);
+
 /// @brief Host が UI の構築中だけ渡す表示値。Texture ID は Native Descriptor ではなく論理参照
 struct EditorUiContext final
 {
@@ -249,6 +277,8 @@ struct EditorUiContext final
     bool isProjectOpen = true;
     bool canOpenProject = true;
     std::uint64_t sceneTextureId = 0;
+    bool hasSceneGBuffer = false;
+    bool usesSceneMeshShader = false;
     std::uint64_t gameTextureId = 0;
     float displayWidth = 1280;
     float displayHeight = 720;
@@ -261,13 +291,15 @@ struct EditorUiContext final
     std::string_view gameViewCameraId;
     math::floatTransform sceneCameraTransform{{0, 0, 3}};
     std::optional<EditorSceneViewCamera> sceneViewDebugCamera;
+    std::optional<EditorSceneViewSurface> lastSurface;
     std::optional<EditorSceneViewSelection> sceneViewSelection;
     std::span<const EditorSceneViewCameraMarker> sceneViewCameraMarkers;
     // true の間は背景操作を抑止し、未保存確認の選択を一度だけ返す
     bool isUnsavedConfirmationRequested = false;
-    bool hasSceneRecovery = false;
+    std::span<const std::pair<std::string, std::string>> sceneRecoveries;
     bool hasUnsavedSceneChanges = false;
     bool hasUnsavedInputChanges = false;
+    bool hasUnsavedEffectChanges = false;
     // Metadata は別 Process から受け取った所有値を draw 中だけ借用する
     std::span<const ScriptTypeDescriptor> scriptTypes;
     bool canPlay = false;
@@ -307,6 +339,7 @@ struct EditorUiContext final
     const EditorScriptRemovalView *scriptRemoval = nullptr;
     // GPU / Window の実装型を UI へ渡さず、Graphics Tab が表示される間だけ Host の Control を描く
     std::function<Result<void>()> drawGraphicsPreferences;
+    GameDisplayPreview *gameDisplay = nullptr;
     // Project の入出力と編集中の設定は Host が所有する
     std::function<void()> drawInputPreferences;
 
@@ -326,6 +359,7 @@ struct EditorViewVisibility final
     bool isSceneWireframe = false;
     bool showSceneBones = false;
     bool showSceneShadowAtlas = false;
+    SceneDisplay sceneDisplay = SceneDisplay::Lit;
 };
 
 /// @brief ImGui の Panel と入力中の表示値を所有する。Scene や Preview World は変更しない
@@ -358,6 +392,16 @@ class EditorUi final
     [[nodiscard]] EditorViewVisibility view_visibility() const noexcept;
     /// @brief 表示中の Effect Editor のプレビューを Main Thread で借用する。寿命は次の draw または reset まで
     [[nodiscard]] const EditorEffectPreview *effect_preview() const noexcept;
+    /// @brief 非表示の Effect を含め、最後に保存した値と異なる下書きの有無を返す
+    [[nodiscard]] bool has_unsaved_effect() const noexcept;
+    /// @brief Main Thread で保存候補を複製し、元の入力を保持する
+    [[nodiscard]] Result<EffectAsset> effect_to_save() const;
+    /// @brief 再読込した正本が下書きの保存基準と一致するかを調べる
+    [[nodiscard]] bool matches_effect_baseline(const EffectAsset &a_current) const noexcept;
+    /// @brief 公開成功後に保存した時点の値だけを基準にする
+    void accept_saved_effect(EffectAsset a_saved) noexcept;
+    /// @brief Project 切替時だけ同じ Path の入力を含めて破棄する
+    void reset_project() noexcept;
     /// @brief 直前の draw で Game View が Play 入力を受け取れると判定したか返す。Main Thread 専用
     [[nodiscard]] bool is_game_input_captured() const noexcept;
     /// @brief Game View に対する正規化された左上基準のマウス位置を返す。Main Thread 専用

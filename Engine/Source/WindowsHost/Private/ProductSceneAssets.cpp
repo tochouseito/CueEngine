@@ -22,19 +22,27 @@ Result<std::unique_ptr<AssetPack>> open_product_asset_pack(IFileSystem &a_files,
 {
     using packResult = Result<std::unique_ptr<AssetPack>>;
     if (a_stop.stop_requested())
+    {
         return packResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+    }
     auto file = a_appDirectory.join(k_gameAssetPack);
     if (!file.has_value())
+    {
         return packResult::failure(*file.try_error());
+    }
     auto info = a_files.stat(*file.try_value());
     if (!info.has_value())
+    {
         return packResult::failure(*info.try_error());
+    }
     if (!*info.try_value())
         return a_requiresPack ? packResult::failure({ErrorCategory::InvalidArgument, "GameApp.asset_pack_missing"})
                               : packResult::success(nullptr);
     auto pack = AssetPack::open_index_async(a_files, *file.try_value(), a_allocator, a_stop);
     if (!pack.has_value())
+    {
         return packResult::failure(*pack.try_error());
+    }
     try
     {
         return packResult::success(std::make_unique<AssetPack>(pack.take_value()));
@@ -48,7 +56,9 @@ Result<std::unique_ptr<AssetPack>> open_product_asset_pack(IFileSystem &a_files,
 Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(const AssetPack *a_pack, JobSystem *&a_cpuJobs)
 {
     if (!a_pack)
+    {
         return ResourceManager::create_builtin();
+    }
     try
     {
         // Pack の索引だけを開いた段階では、要求を受けた ID の本文だけを検証する
@@ -82,7 +92,9 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
 {
     using assetResult = Result<ProductSceneAssets>;
     if (a_stop.stop_requested())
+    {
         return assetResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});
+    }
     try
     {
         auto tables = a_manager.preload_tables(a_stop);
@@ -98,9 +110,13 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
         for (const auto &object : a_scene.descriptor().objects)
         {
             if (object.mesh)
+            {
                 modelIds.insert(object.mesh->assetId);
+            }
             if (object.material)
+            {
                 materialIds.insert(object.material->assetId);
+            }
             if (object.effect && !object.effect->effectAssetId.empty())
             {
                 effectIds.insert(object.effect->effectAssetId);
@@ -158,14 +174,20 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
         {
             auto id = AssetId::parse(text, AssetKind::Model);
             if (!id.has_value())
+            {
                 return assetResult::failure(*id.try_error());
+            }
             auto loaded = a_manager.load_model(*id.try_value(), a_stop);
             if (!loaded.has_value())
+            {
                 return assetResult::failure(*loaded.try_error());
+            }
             auto model = loaded.take_value();
             // Model の既定 Material を描画へ公開し、Scene の直接参照と同じ ID は一度にまとめる
             if (model->material)
+            {
                 materialIds.insert(model->material->material.assetId);
+            }
             for (const auto &material : model->materials)
             {
                 if (material)
@@ -174,9 +196,13 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
                 }
             }
             if (text == k_cubeMeshId)
+            {
                 selected.builtinCube = model->mesh;
+            }
             else
+            {
                 selected.render.meshes.push_back(make_scene_mesh_desc(model->asset, model->mesh));
+            }
             selected.models.push_back(std::move(model));
         }
 
@@ -186,15 +212,16 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
         {
             auto id = AssetId::parse(text, AssetKind::Material);
             if (!id.has_value())
+            {
                 return assetResult::failure(*id.try_error());
+            }
             auto loaded = a_manager.load_material(*id.try_value(), a_stop);
             if (!loaded.has_value())
+            {
                 return assetResult::failure(*loaded.try_error());
+            }
             auto material = loaded.take_value();
-            selected.render.materials.push_back({material->material.assetId, material->material.baseColor,
-                                                 material->texture, material->material.metallicRoughness,
-                                                 material->metallicRoughnessTexture,
-                                                 effective_material_alpha(material->material)});
+            selected.render.materials.push_back(make_scene_material_desc(*material));
             selected.materials.push_back(std::move(material));
         }
         std::set<std::string, std::less<>> spriteTextures;
@@ -205,11 +232,14 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
             {
                 return assetResult::failure(*effect.try_error());
             }
-            for (auto &texture : effect.try_value()->textures)
+            // GameSession にも同じ定義を渡し、起動直後の Snapshot で再読込しない
+            auto resource = std::make_shared<const EffectResource>(effect.take_value());
+            selected.effects.push_back(resource);
+            for (const auto &texture : resource->textures)
             {
                 if (spriteTextures.insert(texture->assetId).second)
                 {
-                    selected.render.materials.push_back({texture->assetId, {1, 1, 1, 1}, std::move(texture)});
+                    selected.render.materials.push_back({texture->assetId, {1, 1, 1, 1}, texture});
                 }
             }
         }
@@ -236,7 +266,9 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
             selected.render.materials.push_back({std::string(assetId), {1, 1, 1, 1}, texture.take_value()});
         }
         if (a_stop.stop_requested())
+        {
             return assetResult::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});
+        }
         return assetResult::success(std::move(selected));
     }
     catch (const std::bad_alloc &)

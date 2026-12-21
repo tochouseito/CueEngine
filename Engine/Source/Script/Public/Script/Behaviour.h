@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <Foundation/Hardware.h>
 #include <Foundation/Result.h>
 #include <Script/AsyncRequests.h>
 #include <Script/DataTable.h>
@@ -105,6 +106,24 @@ class Behaviour
         script::require(game_object().report(a_severity, a_message));
     }
 
+    /// @brief 現在の表示設定を取得する。変更待ちなら最後に予約した値を返す
+    [[nodiscard]] DisplaySettings display_settings() const
+    {
+        return script::require(game_object().display_settings());
+    }
+
+    /// @brief 実行中の表示設定を予約する。Play では Game View だけを変更する
+    void set_display_settings(const DisplaySettings &a_display) const
+    {
+        script::require(game_object().set_display_settings(a_display));
+    }
+
+    /// @brief World Owner の Callback で機能の対応可否と実効状態を調べる。非対応も正常な値として返す
+    [[nodiscard]] HardwareFeatureStatus hardware_status(HardwareFeature a_feature) const
+    {
+        return script::require(game_object().hardware_status(a_feature));
+    }
+
     /// @brief 割り当て済み効果音の再生を予約する。World Owner 上の Callback 中にだけ使う
     /// 音源の読込完了を待たず、要求時の失敗は現在の Script 実行境界へ伝える
     void play_sound(const AudioRef &a_clip, float a_gain = 1.0f) const
@@ -124,6 +143,41 @@ class Behaviour
                                                       float a_distance, bool a_includeTriggers = false) const
     {
         return script::require(game_object().raycast(a_origin, a_direction, a_distance, a_includeTriggers));
+    }
+
+    /// @brief 指定 Layer の Body に Ray を当て、ヒットがなければ空を返す
+    [[nodiscard]] std::optional<ScriptRayHit> raycast_filtered(math::float3 a_origin, math::float3 a_direction,
+        float a_distance, ScriptPhysicsFilter a_filter) const
+    {
+        return script::require(game_object().raycast_filtered(a_origin, a_direction, a_distance, a_filter));
+    }
+
+    /// @brief 球を掃引し、停止位置の判断に使う最初のヒットを返す
+    [[nodiscard]] std::optional<ScriptRayHit> sphere_cast(math::float3 a_origin, float a_radius,
+        math::float3 a_direction, float a_distance, ScriptPhysicsFilter a_filter = {}) const
+    {
+        return script::require(game_object().sphere_cast(a_origin, a_radius, a_direction, a_distance, a_filter));
+    }
+
+    /// @brief Y 軸に沿った Capsule を掃引する。半高は円柱部分の半分
+    [[nodiscard]] std::optional<ScriptRayHit> capsule_cast(math::float3 a_origin, float a_radius, float a_halfHeight,
+        math::float3 a_direction, float a_distance, ScriptPhysicsFilter a_filter = {}) const
+    {
+        return script::require(game_object().capsule_cast(a_origin, a_radius, a_halfHeight,
+                                                           a_direction, a_distance, a_filter));
+    }
+
+    /// @brief 自身を除き、World 軸に沿った Box と重なる Entity を返す
+    [[nodiscard]] std::vector<CueScriptEntity> overlap_box(math::float3 a_center, math::float3 a_halfExtents,
+                                                          ScriptPhysicsFilter a_filter = {}) const
+    {
+        return script::require(game_object().overlap_box(a_center, a_halfExtents, a_filter));
+    }
+
+    /// @brief 移動アニメーションへメートル毎秒の速さを渡す
+    void set_animation_speed(float a_speed) const
+    {
+        script::require(game_object().set_animation_speed(a_speed));
     }
 
     /// @brief 自身の Dynamic Body に World 空間の力を加える

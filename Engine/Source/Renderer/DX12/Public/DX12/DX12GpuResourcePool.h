@@ -41,6 +41,12 @@ public:
     /// @brief Buffer を生成し、失敗時は Slot 状態を変更しない
     [[nodiscard]] Result<GpuResourceHandle> create_buffer(GpuBufferDesc a_desc) override;
 
+    /// @brief 一次元 Texture を生成し、失敗時は Slot 状態を変更しない
+    [[nodiscard]] Result<GpuResourceHandle> create_texture1d(GpuTexture1DDesc a_desc) override;
+
+    /// @brief 三次元 Texture を生成し、失敗時は Slot 状態を変更しない
+    [[nodiscard]] Result<GpuResourceHandle> create_texture3d(GpuTexture3DDesc a_desc) override;
+
     /// @brief Texture を生成し、失敗時は Slot 状態を変更しない
     [[nodiscard]] Result<GpuResourceHandle> create_texture2d(GpuTexture2DDesc a_desc) override;
 
@@ -78,6 +84,9 @@ public:
     [[nodiscard]] Result<void> shutdown() override;
 
 private:
+    /// @brief 次元に依存しない生成前の停止確認と生成後の登録を行う
+    template <class Factory> [[nodiscard]] Result<GpuResourceHandle> create_texture(Factory a_factory);
+
     /// @brief 生成済み Resource を空き Slot に収めて Handle を作る
     [[nodiscard]] Result<GpuResourceHandle> insert_resource(std::unique_ptr<DX12GpuResource> a_resource);
 

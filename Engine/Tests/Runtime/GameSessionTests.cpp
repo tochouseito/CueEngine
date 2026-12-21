@@ -12,6 +12,7 @@
 
 #include <Assets/EffectAsset.h>
 #include <Assets/ResourceManager.h>
+#include <Runtime/Components/MeshRendererComponent.h>
 #include <Scene/Scene.h>
 #include <Script/Module.h>
 
@@ -33,6 +34,7 @@ unsigned g_destroys = 0;
 unsigned g_uiClicks = 0;
 bool g_shouldThrow = false;
 bool g_coverButton = false;
+std::size_t g_extraWidgets = 0;
 std::unique_ptr<cue::ScriptModule> g_module;
 constexpr const char *k_script = "3ce1feb2-e711-4ca3-9698-2b32e0d9637c";
 constexpr const char *k_cube = "9a00d731-7759-424c-9ade-fd086d624551";
@@ -134,6 +136,10 @@ class Moving final : public cue::Behaviour
             ++g_uiClicks;
             play_sound(cue::AudioRef(k_sfx), 0.75f);
         }
+        for (std::size_t i = 0; i < g_extraWidgets; ++i)
+        {
+            ui_label({0.05f, 0.5f, 0.2f, 0.1f}, "Overflow");
+        }
     }
     /// @brief World の停止と再呼出しの分離を観測する
     cue::Result<void> stop(cue::GameObject &) override
@@ -147,11 +153,47 @@ class Moving final : public cue::Behaviour
         if (a_id != "speed")
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidArgument, "Moving.property"});
         m_speed = static_cast<float>(a_value.number);
+        if (m_speed == 123.0f)
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Moving.partial_change"});
+        }
         return cue::Result<void>::success();
     }
 
   private:
     float m_speed = 1;
+};
+
+/// @brief 実ゲームと同じ Behaviour から移動アニメーションと物理を照会する
+class MovementControls final : public cue::Behaviour
+{
+  public:
+    /// @brief Layer で対象を絞り、Sphere、Capsule、Overlap の結果を同じ対象として確認する
+    void update() override
+    {
+        auto display = display_settings();
+        display.mode = cue::DisplayMode::Borderless;
+        display.aspectWidth = 4;
+        display.aspectHeight = 3;
+        set_display_settings(display);
+        const cue::ScriptPhysicsFilter filter{1u << 8};
+        const auto ball = sphere_cast({0, 4, 0}, 0.25f, {0, -1, 0}, 6.0f, filter);
+        const auto capsule = capsule_cast({0, 4, 0}, 0.25f, 0.5f, {0, -1, 0}, 6.0f, filter);
+        const auto overlap = overlap_box({0, 0, 0}, {1, 1, 1}, filter);
+        const auto ray = raycast_filtered({0, 4, 0}, {0, -1, 0}, 6.0f, filter);
+        if (!ball || !capsule || !ray || overlap.size() != 1 ||
+            ball->entity.index != overlap.front().index || capsule->entity.index != overlap.front().index ||
+            ray->entity.index != overlap.front().index ||
+            !(capsule->distance < ball->distance && ball->distance < ray->distance))
+        {
+            throw std::runtime_error("physics query fixture");
+        }
+        ++m_ticks;
+        set_animation_speed(m_ticks == 1 ? 1.0f : 4.0f);
+    }
+
+  private:
+    unsigned m_ticks = 0;
 };
 
 /// @brief 静的登録の C 入口を本番と同じ Adapter へ渡す
@@ -289,6 +331,65 @@ int test_effect_session()
     CHECK(!session->shutdown().has_value());
     return 0;
 }
+/// @brief 保存データから Session を起動し、Script API から描画の Clip が切り替わることを確認する
+int test_locomotion_session()
+{
+    using namespace std::chrono_literals;
+    // 手動単発は速度が変わっても完了まで保ち、同一速度域・別速度域ともに適切な移動ループへ戻す
+    cue::MeshRendererComponent controlled;
+    CHECK(controlled.set_mesh_id(k_cube).has_value() && controlled.configure_locomotion({}).has_value());
+    CHECK(controlled.play_animation(3, 0, 1, false, 0).has_value());
+    controlled.advance_animation(0.5, 1.0f);
+    CHECK(controlled.animation()->playback.clip == 3);
+    controlled.advance_animation(0.5, 1.0f);
+    CHECK(controlled.animation()->playback.isLooping && controlled.animation()->playback.clip == 0);
+    CHECK(controlled.play_animation(3, 0.25f, 2, false, 0).has_value());
+    CHECK(controlled.set_animation_speed(5.0f).has_value());
+    controlled.advance_animation(0.25, 1.0f);
+    CHECK(controlled.animation()->playback.clip == 3);
+    controlled.advance_animation(0.25, 1.0f);
+    CHECK(controlled.animation()->playback.clip == 2 && controlled.animation()->elapsedSeconds == 0.125);
+    auto module = cue::ScriptModule::create({cue::make_script_registration<MovementControls>(
+        {"test.MovementControls", "Movement Controls", 1, {}})});
+    CHECK(module.has_value());
+    g_module = module.take_value();
+    auto definition = scene();
+    CHECK(definition.has_value());
+    auto descriptor = definition.try_value()->descriptor();
+    auto &actor = descriptor.objects.front();
+    actor.mesh->assetId = "d2df3714-e31d-4b90-b779-b39c23f550cb";
+    actor.mesh->locomotion.emplace();
+    actor.scripts.front().typeId = "test.MovementControls";
+    actor.collider.emplace();
+    auto &target = descriptor.objects[1];
+    target.transform->position = {};
+    target.collider.emplace().layer = 8;
+    auto authored = cue::Scene::create(std::move(descriptor));
+    CHECK(authored.has_value());
+    const auto saved = authored.try_value()->serialize();
+    CHECK(saved.has_value());
+    const auto loaded = cue::Scene::parse(*saved.try_value());
+    CHECK(loaded.has_value());
+    auto runtime = cue::RuntimeGameModule::from_static(entry);
+    CHECK(runtime.has_value());
+    cue::ScriptDisplayState display{{1920, 1080, 120}};
+    auto created = cue::GameSession::create(*loaded.try_value(), runtime.take_value(), {}, nullptr, {}, {}, {}, &display);
+    CHECK(created.has_value());
+    const auto session = created.take_value();
+    auto snapshot = session->snapshot();
+    CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1 &&
+          snapshot.try_value()->objects.front().animation->playback.clip == 0);
+    CHECK(session->update(250ms).has_value());
+    CHECK(display.revision == 1 && display.settings.mode == cue::DisplayMode::Borderless &&
+          display.settings.width == 1920 && display.settings.maxFps == 120 && display.settings.aspectWidth == 4);
+    snapshot = session->snapshot();
+    CHECK(snapshot.has_value() && snapshot.try_value()->objects.front().animation->playback.clip == 1);
+    CHECK(session->update(250ms).has_value());
+    snapshot = session->snapshot();
+    CHECK(snapshot.has_value() && snapshot.try_value()->objects.front().animation->playback.clip == 2);
+    CHECK(session->shutdown().has_value());
+    return 0;
+}
 } // namespace
 
 /// @brief 更新・抽出・設定変更・異常停止・Owner と Script 回収を実行 Session 単位で確認する
@@ -303,7 +404,15 @@ int main()
     auto runtimeModule = cue::RuntimeGameModule::from_static(entry);
     CHECK(runtimeModule.has_value());
     AudioCalls audio;
-    auto created = cue::GameSession::create(*definition.try_value(), runtimeModule.take_value(), {}, nullptr, {}, {},
+    unsigned uiWarnings = 0;
+    const auto report = [&](std::uint32_t a_level, std::string_view a_text)
+    {
+        if (a_level == 1 && a_text.starts_with("GameSession.game_ui.capacity"))
+        {
+            ++uiWarnings;
+        }
+    };
+    auto created = cue::GameSession::create(*definition.try_value(), runtimeModule.take_value(), report, nullptr, {}, {},
                                             std::make_unique<TestAudio>(audio));
     CHECK(created.has_value());
     auto session = created.take_value();
@@ -333,6 +442,11 @@ int main()
     const auto &ui = snapshot.try_value()->gameUi;
     CHECK(ui.size() == 3 && ui[0].text == "HP 12 / 20" && ui[1].kind == cue::GameUiKind::Bar &&
           ui[1].fraction == 0.6f && ui[2].isHovered && g_uiClicks == 0);
+    // 失効した Inspector の要求と未知の項目を拒否しても、正しい再送は受理する
+    CHECK(!session->set_property(k_cube, "missing", {"speed", cue::ScriptPropertyKind::Number, 3, false}).has_value());
+    CHECK(session->is_running());
+    CHECK(!session->set_property(k_cube, k_script, {"unknown", cue::ScriptPropertyKind::Number, 3, false}).has_value());
+    CHECK(session->is_running());
     CHECK(session->set_property(k_cube, k_script, {"speed", cue::ScriptPropertyKind::Number, 2, false}).has_value());
     // Tick の直前にカーソルが離れても、押下時点の Game View 座標を使う
     const auto left = static_cast<std::size_t>(cue::GameMouseButton::Left);
@@ -350,16 +464,16 @@ int main()
     input.buttons[left] = cue::k_inputDown;
     input.hasPointerPress = false;
     CHECK(session->update(std::chrono::nanoseconds(1), input).has_value() && g_uiClicks == 1);
-    // 押下後に配置が変わり、前面の Label が Button を覆う場合はどちらの Tick でも発火しない
+    // 登録順が変わった Tick は誤発火を防ぎ、次の Tick は装飾用 Label を透過して押下する
     g_coverButton = true;
     input.buttons[left] = cue::k_inputDown | cue::k_inputPressed;
     input.hasPointerPress = true;
     input.pointerY = input.pointerPressY;
     CHECK(session->update(std::chrono::nanoseconds(1), input).has_value() && g_uiClicks == 1);
-    CHECK(session->update(std::chrono::nanoseconds(1), input).has_value() && g_uiClicks == 1);
+    CHECK(session->update(std::chrono::nanoseconds(1), input).has_value() && g_uiClicks == 2);
     snapshot = session->snapshot();
     CHECK(snapshot.has_value() && snapshot.try_value()->gameUi.size() == 4);
-    CHECK(!snapshot.try_value()->gameUi.back().isHovered);
+    CHECK(snapshot.try_value()->gameUi.back().isHovered);
     auto pose = session->read_transform(k_cube);
     CHECK(pose.has_value() && pose.try_value()->position.x == 3);
     auto requested = *pose.try_value();
@@ -369,6 +483,13 @@ int main()
     CHECK(pose.try_value()->position.x == 3);
     auto afterEdit = session->read_transform(k_cube);
     CHECK(afterEdit.has_value() && afterEdit.try_value()->position.x == 10);
+    // 連続して UI があふれても起動中の Session を停止せず、超過中の警告は一度だけ送る
+    g_extraWidgets = cue::k_maxGameUiWidgets;
+    CHECK(session->update(std::chrono::milliseconds(1)).has_value());
+    CHECK(session->update(std::chrono::milliseconds(1)).has_value());
+    snapshot = session->snapshot();
+    CHECK(snapshot.has_value() && snapshot.try_value()->gameUi.size() == cue::k_maxGameUiWidgets && uiWarnings == 1);
+    g_extraWidgets = 0;
     CHECK(definition.try_value()->descriptor().objects.front().transform->position.x == 0);
     CHECK(session->shutdown().has_value() && session->shutdown().has_value());
     CHECK(g_stops == 1 && g_destroys == 1 && !session->is_running());
@@ -386,5 +507,36 @@ int main()
     CHECK(!session->shutdown().has_value());
     CHECK(g_stops == 2 && g_destroys == 2);
     g_shouldThrow = false;
-    return test_effect_session();
+
+    // 各 40 件なら個々は上限内。合算時は Scene 側の全件を残し、Script の末尾だけを省く
+    auto mixed = definition.try_value()->descriptor();
+    for (unsigned index = 0; index < 40; ++index)
+    {
+        cue::SceneObjectDescriptor label;
+        label.objectId = "be735d90-ab45-4cc9-a999-0000000000" + std::to_string(10 + index);
+        label.name = "Label";
+        label.gameUi.emplace().text = "Authored";
+        mixed.objects.push_back(std::move(label));
+    }
+    auto authored = cue::Scene::create(std::move(mixed));
+    CHECK(authored.has_value());
+    runtimeModule = cue::RuntimeGameModule::from_static(entry);
+    CHECK(runtimeModule.has_value());
+    created = cue::GameSession::create(*authored.try_value(), runtimeModule.take_value(), report);
+    CHECK(created.has_value());
+    session = created.take_value();
+    g_extraWidgets = 36;
+    CHECK(session->update(std::chrono::milliseconds(1)).has_value());
+    snapshot = session->snapshot();
+    CHECK(snapshot.has_value() && snapshot.try_value()->gameUi.size() == cue::k_maxGameUiWidgets && uiWarnings == 2);
+    for (std::size_t i = cue::k_maxGameUiWidgets - 40; i < cue::k_maxGameUiWidgets; ++i)
+    {
+        CHECK(snapshot.try_value()->gameUi[i].text == "Authored");
+    }
+    g_extraWidgets = 0;
+    // Setter が部分的に状態を書き換えた後の失敗では、従来通り継続を拒否する
+    CHECK(!session->set_property(k_cube, k_script, {"speed", cue::ScriptPropertyKind::Number, 123, false}).has_value());
+    CHECK(!session->is_running() && !session->shutdown().has_value());
+    const int effect = test_effect_session();
+    return effect != 0 ? effect : test_locomotion_session();
 }

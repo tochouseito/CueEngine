@@ -209,13 +209,24 @@ bool verify_scene_picking()
                      {*behindCamera.try_value(), std::string(k_cubeMeshId)},
                      {*singular.try_value(), std::string(k_cubeMeshId)}};
     frame.objectIds = {"far", "near", "behind", "singular"};
-    CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "near");
+    std::optional<EditorSceneViewSurface> hit;
+    CHECK(pick_scene_view_object(frame, *camera, {}, {}, {}, &hit) == "near");
+    CHECK(hit && math::nearly_equal(hit->position.z, -2.5f) && math::nearly_equal(hit->normal.z, 1.0f));
+    ScenePickQuery query;
+    CHECK(!scene_pick_surface(*camera, query));
+    query.objectIndex = 1;
+    const auto projected = math::transform_point(hit->position, camera->projection);
+    CHECK(projected.has_value());
+    query.depth = projected.try_value()->z;
+    const auto surface = scene_pick_surface(*camera, query);
+    CHECK(surface && std::abs(surface->position.z + 2.5f) < 0.0001f && math::nearly_equal(surface->normal.z, 1.0f));
     CHECK(pick_scene_view_object(frame, *camera, {}, {}, "camera") == "near");
     std::ranges::reverse(frame.objects);
     std::ranges::reverse(frame.objectIds);
     CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "near");
     CHECK(pick_scene_view_object(frame, *camera, {0.95f, 0.95f}, {}) == "");
-    CHECK(pick_scene_view_object(frame, *camera, {0.95f, 0.95f}, {}, "camera") == "camera");
+    CHECK(pick_scene_view_object(frame, *camera, {0.95f, 0.95f}, {}, "camera", &hit) == "camera");
+    CHECK(!hit);
     CHECK(!pick_scene_view_object(frame, *camera, {1.01f, 0}, {}));
     frame.objectIds.pop_back();
     CHECK(!pick_scene_view_object(frame, *camera, {}, {}));
@@ -231,7 +242,10 @@ bool verify_translated_camera_picking()
     SceneRenderSnapshot frame;
     frame.objects.push_back({*cube.try_value(), std::string(k_cubeMeshId)});
     frame.objectIds.push_back("cube");
-    CHECK(pick_scene_view_object(frame, *camera, {}, {}) == "cube");
+    std::optional<EditorSceneViewSurface> hit;
+    CHECK(pick_scene_view_object(frame, *camera, {}, {}, {}, &hit) == "cube");
+    CHECK(hit && math::nearly_equal(hit->position.x, 20.0f) && math::nearly_equal(hit->position.y, 33.0f) &&
+          math::nearly_equal(hit->position.z, 122.5f) && math::nearly_equal(hit->normal.z, 1.0f));
     return true;
 }
 

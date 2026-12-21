@@ -6,6 +6,13 @@ struct GBufferOutput
 {
     float4 baseMetallic : SV_Target0;
     float4 normalRoughnessModel : SV_Target1;
+    float4 emissionOcclusion : SV_Target2;
+    float4 surfaceLayers : SV_Target3;
+    float4 tangentCoat : SV_Target4;
+    float4 sheen : SV_Target5;
+#ifdef CUE_SCENE_MOTION
+    float4 motion : SV_Target6;
+#endif
 };
 
 static const float k_gbufferEmpty = 0.0;
@@ -47,7 +54,8 @@ float3 decode_gbuffer_normal(float2 a_encoded)
 // 線形の Material 値を保存する。Shading Model が 0 の Pixel は描画されていない
 GBufferOutput pack_gbuffer(float3 a_baseColor, float2 a_metallicRoughness, float3 a_normal, bool a_usesPbr)
 {
-    GBufferOutput output;
+    GBufferOutput output = (GBufferOutput)0;
+    output.emissionOcclusion.a = 1.0;
     output.baseMetallic = float4(a_baseColor, a_metallicRoughness.x);
     output.normalRoughnessModel = float4(encode_gbuffer_normal(a_normal), a_metallicRoughness.y,
                                         a_usesPbr ? k_gbufferPbr : k_gbufferDiffuse);

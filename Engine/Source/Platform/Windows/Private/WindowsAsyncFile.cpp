@@ -1,12 +1,15 @@
 #include "WindowsAsyncFile.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <utility>
 
 #define WIN32_LEAN_AND_MEAN
@@ -30,10 +33,59 @@ struct CloseHandleDeleter final
 };
 using nativeHandle = std::unique_ptr<void, CloseHandleDeleter>;
 
+/// @brief 非同期操作自体の非対応だけを再試行し、権限不足や媒体のエラーは呼出元に返す
+[[nodiscard]] bool unsupported_io(DWORD a_error) noexcept
+{
+    return a_error == ERROR_NOT_SUPPORTED || a_error == ERROR_INVALID_FUNCTION || a_error == ERROR_CALL_NOT_IMPLEMENTED;
+}
+
 /// @brief File の公開所有者と実行中の要求が同じ Handle を保持する
 struct AsyncFileHandle final
 {
     nativeHandle handle;
+    nativeHandle reopened;
+    std::mutex cursor;
+    std::atomic<bool> isSynchronous = false;
+    std::shared_ptr<std::atomic<bool>> usedFallback;
+
+    /// @brief 既に発行済みの非同期要求は元の Handle のまま完了を待ち、同期要求だけを直列化する
+    [[nodiscard]] Result<DWORD> read_synchronous(std::uint64_t a_offset, std::span<std::byte> a_bytes)
+    {
+        using readResult = Result<DWORD>;
+        const std::lock_guard lock(cursor);
+        if (!isSynchronous.load(std::memory_order_relaxed))
+        {
+            // Open は成功したが ReadFile で拒否された場合も、差し替えられ得る Path では開き直さない
+            const auto next = ReOpenFile(handle.get(), GENERIC_READ, FILE_SHARE_READ, 0);
+            if (next == INVALID_HANDLE_VALUE)
+            {
+                return readResult::failure({ErrorCategory::PlatformFailure, "ReOpenFile.range", GetLastError()});
+            }
+            reopened.reset(next);
+            isSynchronous.store(true, std::memory_order_release);
+            usedFallback->store(true, std::memory_order_relaxed);
+        }
+
+        // Seek と読込の間に他の要求が Cursor を動かさないよう、両方が終わるまでロックする
+        const auto source = reopened ? reopened.get() : handle.get();
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(a_offset);
+        if (!SetFilePointerEx(source, position, nullptr, FILE_BEGIN))
+        {
+            return readResult::failure({ErrorCategory::PlatformFailure, "SetFilePointerEx.range", GetLastError()});
+        }
+        DWORD count = 0;
+        if (!ReadFile(source, a_bytes.data(), static_cast<DWORD>(a_bytes.size()), &count, nullptr))
+        {
+            const auto error = GetLastError();
+            if (error != ERROR_HANDLE_EOF)
+            {
+                return readResult::failure({ErrorCategory::PlatformFailure, "ReadFile.range", error});
+            }
+            count = 0;
+        }
+        return readResult::success(count);
+    }
 };
 
 /// @brief 一要求だけの Buffer、Offset、完了 Event を一緒に固定する
@@ -67,7 +119,13 @@ class WindowsAsyncRead final : public IAsyncRead
     [[nodiscard]] Result<void> start()
     {
         if (m_buffer.size() == 0)
+        {
             return Result<void>::success();
+        }
+        if (m_file->isSynchronous.load(std::memory_order_acquire))
+        {
+            return complete_synchronously();
+        }
 
         if (ReadFile(m_file->handle.get(), m_buffer.bytes().data(), static_cast<DWORD>(m_buffer.size()), nullptr,
                      &m_overlapped))
@@ -79,13 +137,25 @@ class WindowsAsyncRead final : public IAsyncRead
 
         const auto error = GetLastError();
         if (error == ERROR_IO_PENDING)
+        {
             m_submitted = true;
+        }
+        else if (unsupported_io(error))
+        {
+            return complete_synchronously();
+        }
         else if (error == ERROR_HANDLE_EOF)
+        {
             m_status = AsyncReadStatus::EndOfFile;
+        }
         else if (error == ERROR_OPERATION_ABORTED)
+        {
             m_status = AsyncReadStatus::Cancelled;
+        }
         else
+        {
             return Result<void>::failure({ErrorCategory::PlatformFailure, "ReadFile.async", error});
+        }
         return Result<void>::success();
     }
 
@@ -120,13 +190,30 @@ class WindowsAsyncRead final : public IAsyncRead
     }
 
   private:
+    /// @brief 対応していない File だけ発行中に読み終え、poll と wait では再読込しない
+    [[nodiscard]] Result<void> complete_synchronously()
+    {
+        const auto offset = (std::uint64_t{m_overlapped.OffsetHigh} << 32) | m_overlapped.Offset;
+        auto result = m_file->read_synchronous(offset, m_buffer.bytes());
+        if (!result.has_value())
+        {
+            return Result<void>::failure(std::move(*result.try_error()));
+        }
+        m_immediateBytes = result.take_value();
+        if (m_immediateBytes == 0)
+        {
+            m_status = AsyncReadStatus::EndOfFile;
+        }
+        return Result<void>::success();
+    }
+
     /// @brief OS が完了するまで Buffer に触れず、完了時だけ所有権を渡すか回収する
     [[nodiscard]] completionResult collect(DWORD a_timeout)
     {
         if (m_consumed)
             return completionResult::failure({ErrorCategory::InvalidState, "AsyncRead.consumed"});
 
-        DWORD bytesRead = 0;
+        DWORD bytesRead = m_immediateBytes;
         if (m_submitted)
         {
             if (!m_nativeFinished)
@@ -179,6 +266,7 @@ class WindowsAsyncRead final : public IAsyncRead
     MemoryBuffer m_buffer;
     nativeHandle m_event;
     OVERLAPPED m_overlapped{};
+    DWORD m_immediateBytes = 0;
     AsyncReadStatus m_status = AsyncReadStatus::Completed;
     bool m_submitted = false;
     bool m_nativeFinished = false;
@@ -220,7 +308,7 @@ class WindowsAsyncFile final : public IAsyncFile
                 return readResult::failure(std::move(*buffer.try_error()));
 
             nativeHandle event;
-            if (a_length != 0)
+            if (a_length != 0 && !m_file->isSynchronous.load(std::memory_order_acquire))
             {
                 // 各要求の Manual-reset Event は、別の同時読込の通知と混在しない
                 event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -246,20 +334,44 @@ class WindowsAsyncFile final : public IAsyncFile
 };
 } // namespace
 
-Result<std::unique_ptr<IAsyncFile>> open_windows_async_file(const std::wstring &a_path)
+Result<std::unique_ptr<IAsyncFile>> open_windows_async_file(
+    const std::wstring &a_path, WindowsRangeReadMode a_mode, const std::shared_ptr<std::atomic<bool>> &a_usedFallback)
 {
     using openResult = Result<std::unique_ptr<IAsyncFile>>;
-    const auto opened = CreateFileW(a_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+    bool synchronous = a_mode == WindowsRangeReadMode::Synchronous;
+    auto opened = CreateFileW(a_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | (synchronous ? 0 : FILE_FLAG_OVERLAPPED), nullptr);
+    if (opened == INVALID_HANDLE_VALUE && !synchronous)
+    {
+        const auto error = GetLastError();
+        if (!unsupported_io(error))
+        {
+            return openResult::failure({ErrorCategory::PlatformFailure, "CreateFileW.async", error});
+        }
+        synchronous = true;
+        opened = CreateFileW(a_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (opened == INVALID_HANDLE_VALUE)
-        return openResult::failure({ErrorCategory::PlatformFailure, "CreateFileW.async", GetLastError()});
+    {
+        return openResult::failure({ErrorCategory::PlatformFailure, "CreateFileW.range", GetLastError()});
+    }
 
     nativeHandle handle(opened);
     if (GetFileType(handle.get()) != FILE_TYPE_DISK)
+    {
         return openResult::failure({ErrorCategory::InvalidArgument, "AsyncFile.open.type"});
+    }
 
     // File の破棄後も発行済み要求が Native Handle を閉じずに保つ
-    auto file = std::make_shared<AsyncFileHandle>(AsyncFileHandle{std::move(handle)});
+    auto file = std::make_shared<AsyncFileHandle>();
+    file->handle = std::move(handle);
+    file->isSynchronous = synchronous;
+    file->usedFallback = a_usedFallback;
+    if (synchronous)
+    {
+        a_usedFallback->store(true, std::memory_order_relaxed);
+    }
     return openResult::success(std::make_unique<WindowsAsyncFile>(std::move(file)));
 }
 } // namespace cue::detail

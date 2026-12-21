@@ -162,9 +162,6 @@ try
     {
         (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash
     }
-    $flags = if ($Configuration -eq 'Debug') { @('-Zi', '-Qembed_debug', '-Od') } else { @('-O3') }
-    $toolKey = "CueShaderCook1|$Configuration|$($flags -join '|')|$($toolHashes -join '|')"
-
     $variants = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'GameShaderVariants.json') |
         ConvertFrom-Json -NoEnumerate
     $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -189,6 +186,18 @@ try
             }
             $defines += $define
         }
+        # WARP 専用の PS は実行時の DX12ShaderCompiler と同じく Debug でも最適化する。
+        # 未使用の分岐を除去してから検証し、モーション出力の有無によらずデバッグ情報は残す
+        $warpPixel = $variant.profile.StartsWith('ps_') -and
+            ($variant.entry -cin @('ps_default_material', 'ps_default_material_without_shadows') -or
+             ($defines -cmatch '^CUE_WARP_'))
+        $flags = if ($Configuration -eq 'Debug')
+        {
+            $optimization = if ($warpPixel) { '-O3' } else { '-Od' }
+            @('-Zi', '-Qembed_debug', $optimization)
+        }
+        else { @('-O3') }
+        $toolKey = "CueShaderCook1|$Configuration|$($flags -join '|')|$($toolHashes -join '|')"
         $key = "$($variant.file)|$($variant.entry)|$($variant.profile)|$($defines -join '|')"
         if (-not $ids.Add($variant.id) -or -not $keys.Add($key))
         {

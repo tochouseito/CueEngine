@@ -161,7 +161,9 @@ class StreamRooms final : public cue::Behaviour
             const auto second = require(object.loaded_scene(m_second));
             check(require(object.main_camera()).world != 0, "Streaming.test.keep_other_camera");
             require(object.unload_scene(second));
-            require(object.unload_scene(require(object.loaded_scene(m_prefab))));
+            // 1 Object の Prefab を手動 Unload せず、最後の Entity 破棄で要求枠ごと回収する
+            const auto prefab = require(object.loaded_scene(m_prefab));
+            require(require(object.find_by_name(prefab, "Spawned")).destroy());
             ++m_phase;
         }
         else if (m_phase == 2)
@@ -292,7 +294,17 @@ int main()
             publishedCounts.push_back(a_models.size());
             return cue::Result<void>::success();
         };
-        auto session = require(cue::GameSession::create(scene, std::move(module), {}, assets.get(), std::move(config)));
+        // 追加 Scene と Prefab が複数あっても、Play の編集対象制限を毎回は通知しない
+        config.hasPlayInspector = true;
+        unsigned inspectorWarnings = 0;
+        const auto report = [&](std::uint32_t a_level, std::string_view a_message)
+        {
+            if (a_level == 1 && a_message.starts_with("Play.inspector.startup_only"))
+            {
+                ++inspectorWarnings;
+            }
+        };
+        auto session = require(cue::GameSession::create(scene, std::move(module), report, assets.get(), std::move(config)));
         for (unsigned i = 0; i < 500 && !g_finished; ++i)
         {
             require(session->update(16ms));
@@ -303,6 +315,7 @@ int main()
             std::this_thread::sleep_for(1ms);
         }
         check(g_finished, "Streaming.test.timeout");
+        check(inspectorWarnings == 1, "Streaming.test.inspector_warning");
         check(usedParserWorker && sceneReads == 1, "Streaming.test.background_shared_read");
         check(publishedCounts == std::vector<std::size_t>{1, 0}, "Streaming.test.shared_asset_lifetime");
         check(require(session->snapshot()).objects.empty(), "Streaming.test.remove_objects");

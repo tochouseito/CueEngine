@@ -27,7 +27,8 @@ class DX12ShaderCompiler final
     DX12ShaderCompiler() noexcept;
     /// @brief DXC の Module、Utils と Compiler を生成する
     /// 指定 FileSystem は Compiler より長く生存させる。未指定なら内部所有する
-    [[nodiscard]] static Result<std::unique_ptr<DX12ShaderCompiler>> create(IFileSystem *a_files);
+    /// WARP の Pixel Shader は Debug でも最適化し、初回の描画で行う JIT の負荷を抑える
+    [[nodiscard]] static Result<std::unique_ptr<DX12ShaderCompiler>> create(IFileSystem *a_files, bool a_isWarp);
     /// @brief COM 参照を先に解放してから Module を解放する
     ~DX12ShaderCompiler();
     /// @brief Module の所有を複製しない

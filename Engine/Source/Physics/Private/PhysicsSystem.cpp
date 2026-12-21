@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -28,6 +30,7 @@
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
@@ -41,9 +44,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
 
-#if defined(TRACY_ENABLE)
-#include <tracy/Tracy.hpp>
-#endif
+#include <Profiler/CpuZone.h>
 
 #include <Assets/BuiltinMesh.h>
 #include <Assets/ResourceManager.h>
@@ -62,9 +63,6 @@ constexpr JPH::ObjectLayer k_movingLayer = 1;
 constexpr JPH::ObjectLayer k_triggerLayer = 2;
 constexpr JPH::ObjectLayer k_planarLayerOffset = 3;
 constexpr JPH::uint k_layerCount = 2 * k_planarLayerOffset;
-constexpr JPH::uint k_maxBodies = 16384;
-constexpr JPH::uint k_maxBodyPairs = 65536;
-constexpr JPH::uint k_maxContacts = 16384;
 constexpr JPH::uint k_tempBytes = 4 * 1024 * 1024;
 constexpr float k_minDimension = 1.0e-4f;
 constexpr float k_castSkin = 1.0e-3f;
@@ -388,8 +386,10 @@ class QueryFilter final : public JPH::BodyFilter
   public:
     /// @brief ShapeCast で無視する自身の Body を受け取る
     explicit QueryFilter(const JPH::BodyID &a_self, bool a_includesTriggers = false,
-                         std::optional<bool> a_isPlanar = {})
-        : m_self(a_self), m_isPlanar(a_isPlanar), m_includesTriggers(a_includesTriggers)
+                         std::optional<bool> a_isPlanar = {}, World *a_world = nullptr,
+                         std::uint32_t a_layers = ~std::uint32_t{0})
+        : m_self(a_self), m_isPlanar(a_isPlanar), m_includesTriggers(a_includesTriggers),
+          m_world(a_world), m_layers(a_layers)
     {
     }
 
@@ -402,14 +402,51 @@ class QueryFilter final : public JPH::BodyFilter
     /// @brief Trigger は壁に相当する反応を起こさない
     [[nodiscard]] bool ShouldCollideLocked(const JPH::Body &a_body) const override
     {
-        return (m_includesTriggers || !a_body.IsSensor()) &&
-               (!m_isPlanar || *m_isPlanar == (a_body.GetObjectLayer() >= k_planarLayerOffset));
+        if ((!m_includesTriggers && a_body.IsSensor()) ||
+            (m_isPlanar && *m_isPlanar != (a_body.GetObjectLayer() >= k_planarLayerOffset)))
+        {
+            return false;
+        }
+        if (!m_world)
+        {
+            return true;
+        }
+        // Script が同じ Tick 内で無効化・破棄した Entity を確定済み Body から除く
+        const auto *record = reinterpret_cast<const BodyRecord *>(a_body.GetUserData());
+        const auto active = m_world->is_active(record->entity);
+        if (!active.has_value() || !*active.try_value())
+        {
+            return false;
+        }
+        const auto collider = m_world->get_component<const ColliderComponent>(record->entity);
+        if (!collider.has_value())
+        {
+            return false;
+        }
+        const auto &value = **collider.try_value();
+        return value.is_active() && value.layer < k_physicsLayerCount &&
+               (m_layers & (std::uint32_t{1} << value.layer)) != 0;
     }
 
   private:
     JPH::BodyID m_self;
     std::optional<bool> m_isPlanar;
     bool m_includesTriggers;
+    World *m_world;
+    std::uint32_t m_layers;
+};
+
+/// @brief 同じ Mesh の複数三角形が重なっても、Body ごとに 1 件だけ保持する
+class OverlapBodies final : public JPH::CollideShapeCollector
+{
+  public:
+    /// @brief 接触の幾何情報を保持せず、Body の識別子だけを抽出する
+    void AddHit(const JPH::CollideShapeResult &a_hit) override
+    {
+        bodies.insert(a_hit.mBodyID2);
+    }
+
+    std::set<JPH::BodyID> bodies;
 };
 
 /// @brief 移動を妨げる接触だけから最初のヒットを選ぶ
@@ -735,7 +772,7 @@ struct PhysicsWorld final
     JPH::PhysicsSystem system;
 
     /// @brief Factory 登録が有効な間だけ Jolt World を作る
-    [[nodiscard]] static Result<std::unique_ptr<PhysicsWorld>> create()
+    [[nodiscard]] static Result<std::unique_ptr<PhysicsWorld>> create(const PhysicsSettings &a_settings)
     {
         using worldResult = Result<std::unique_ptr<PhysicsWorld>>;
         try
@@ -748,11 +785,10 @@ struct PhysicsWorld final
                 return worldResult::failure(*acquired.try_error());
             }
             auto world = std::make_unique<PhysicsWorld>(std::move(registered));
-            const auto threads = std::thread::hardware_concurrency();
-            const int jobThreads = threads > 2 ? static_cast<int>((std::min)(2u, threads - 2)) : 0;
+            const int jobThreads = static_cast<int>(a_settings.maxWorkers);
             world->jobs.Init(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, jobThreads);
-            world->system.Init(k_maxBodies, 0, k_maxBodyPairs, k_maxContacts, world->broadPhase,
-                               world->broadPhaseFilter, world->pairFilter);
+            world->system.Init(a_settings.maxBodies, 0, a_settings.maxBodyPairs, a_settings.maxContacts,
+                               world->broadPhase, world->broadPhaseFilter, world->pairFilter);
             world->system.SetContactListener(&world->contacts);
             return worldResult::success(std::move(world));
         }
@@ -769,8 +805,8 @@ class PhysicsSystem final : public PhysicsSimulation
   public:
     /// @brief 接触結果の通知経路を所有する
     explicit PhysicsSystem(std::function<Result<void>(World &, std::span<const CollisionEvent>)> a_dispatch,
-                           ResourceManager *a_assets)
-        : m_dispatch(std::move(a_dispatch)), m_assets(a_assets)
+                           ResourceManager *a_assets, PhysicsSettings a_settings)
+        : m_dispatch(std::move(a_dispatch)), m_assets(a_assets), m_settings(a_settings)
     {
     }
 
@@ -790,12 +826,19 @@ class PhysicsSystem final : public PhysicsSimulation
     [[nodiscard]] Result<void> shutdown(World &) override;
     /// @brief World の物理姿勢で最も近い接触を選ぶ
     [[nodiscard]] Result<std::optional<PhysicsRayHit>> raycast(World &a_world, const PhysicsRay &a_ray) override;
+    /// @brief 初期接触を含む Shape Cast の最初のヒットを返す
+    [[nodiscard]] Result<std::optional<PhysicsRayHit>> cast_shape(World &a_world, const PhysicsShapeCast &a_cast) override;
+    /// @brief 規定の Layer Mask に該当する Box 内の Entity を返す
+    [[nodiscard]] Result<std::vector<EntityHandle>> overlap_box(World &a_world,
+                                                               const PhysicsBoxOverlap &a_overlap) override;
     /// @brief この Tick の物理計算へ力を集める
     [[nodiscard]] Result<void> add_force(World &a_world, EntityHandle a_entity, math::float3 a_force) override;
     /// @brief この Tick の物理計算へ力積を集める
     [[nodiscard]] Result<void> add_impulse(World &a_world, EntityHandle a_entity, math::float3 a_impulse) override;
 
   private:
+    /// @brief 初回のクエリを Script の start から呼べるよう Body を準備する
+    [[nodiscard]] Result<void> prepare_query(World &a_world);
     /// @brief Entity の現在設定を集め、失効した Collider を識別する
     [[nodiscard]] Result<void> collect(World &a_world, std::uint64_t a_tick);
     /// @brief Jolt の型登録と物理 World を最初の Collider が必要になった時に作る
@@ -818,6 +861,7 @@ class PhysicsSystem final : public PhysicsSimulation
 
     std::function<Result<void>(World &, std::span<const CollisionEvent>)> m_dispatch;
     ResourceManager *m_assets;
+    PhysicsSettings m_settings;
     struct Force final
     {
         EntityHandle entity;
@@ -835,9 +879,7 @@ class PhysicsSystem final : public PhysicsSimulation
 
 Result<void> PhysicsSystem::update(World &a_world, const WorldUpdateContext &a_context)
 {
-#if defined(TRACY_ENABLE)
-    ZoneScopedN("Physics.Update");
-#endif
+    CUE_PROFILE_ZONE(zoneUpdate, "Physics.Update");
     const float delta = std::chrono::duration<float>(a_context.deltaTime).count();
     if (delta == 0.0f)
     {
@@ -872,10 +914,8 @@ Result<void> PhysicsSystem::update(World &a_world, const WorldUpdateContext &a_c
     apply_pending_forces();
     const auto physicsError = [&]
     {
-#if defined(TRACY_ENABLE)
-        ZoneScopedN("Physics.JoltStep");
-#endif
-        return m_physics->system.Update(delta, 1, &m_physics->temp, &m_physics->jobs);
+        CUE_PROFILE_ZONE(zoneJoltStep, "Physics.JoltStep");
+        return m_physics->system.Update(delta, static_cast<int>(m_settings.collisionSteps), &m_physics->temp, &m_physics->jobs);
     }();
     if (physicsError != JPH::EPhysicsUpdateError::None)
     {
@@ -908,6 +948,29 @@ Result<void> PhysicsSystem::shutdown(World &)
     return Result<void>::success();
 }
 
+Result<void> PhysicsSystem::prepare_query(World &a_world)
+{
+    if (m_isStopped)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Physics.query.stopped"});
+    }
+    if (m_physics)
+    {
+        return Result<void>::success();
+    }
+    auto collected = collect(a_world, 0);
+    if (!collected.has_value() || m_inputs.empty())
+    {
+        return collected;
+    }
+    auto initialized = ensure_world();
+    if (!initialized.has_value())
+    {
+        return initialized;
+    }
+    return sync_bodies(0);
+}
+
 Result<std::optional<PhysicsRayHit>> PhysicsSystem::raycast(World &a_world, const PhysicsRay &a_ray)
 {
     using rayResult = Result<std::optional<PhysicsRayHit>>;
@@ -917,38 +980,21 @@ Result<std::optional<PhysicsRayHit>> PhysicsSystem::raycast(World &a_world, cons
     {
         return rayResult::failure({ErrorCategory::InvalidArgument, "Physics.raycast.ray"});
     }
-    if (m_isStopped)
+    auto prepared = prepare_query(a_world);
+    if (!prepared.has_value())
     {
-        return rayResult::failure({ErrorCategory::InvalidState, "Physics.raycast.stopped"});
+        return rayResult::failure(*prepared.try_error());
     }
-    if (!m_physics)
+    if (!m_physics || a_ray.layers == 0)
     {
-        auto collected = collect(a_world, 0);
-        if (!collected.has_value())
-        {
-            return rayResult::failure(*collected.try_error());
-        }
-        if (m_inputs.empty())
-        {
-            return rayResult::success(std::nullopt);
-        }
-        auto initialized = ensure_world();
-        if (!initialized.has_value())
-        {
-            return rayResult::failure(*initialized.try_error());
-        }
-        auto synced = sync_bodies(0);
-        if (!synced.has_value())
-        {
-            return rayResult::failure(*synced.try_error());
-        }
+        return rayResult::success(std::nullopt);
     }
     const JPH::RRayCast ray(JPH::RVec3(to_jolt(a_ray.origin)),
                            (to_jolt(a_ray.direction) / length) * a_ray.distance);
     JPH::RayCastResult hit;
     const auto ignored = m_bodies.find(a_ray.ignored);
     const QueryFilter filter(ignored == m_bodies.end() ? JPH::BodyID{} : ignored->second.id,
-                             a_ray.includesTriggers);
+                             a_ray.includesTriggers, {}, &a_world, a_ray.layers);
     if (!m_physics->system.GetNarrowPhaseQuery().CastRay(ray, hit, {}, {}, filter))
     {
         return rayResult::success(std::nullopt);
@@ -964,6 +1010,109 @@ Result<std::optional<PhysicsRayHit>> PhysicsSystem::raycast(World &a_world, cons
     const auto normal = body.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, position);
     return rayResult::success(PhysicsRayHit{record.entity, from_jolt(position),
                                             from_jolt(JPH::RVec3(normal)), hit.mFraction * a_ray.distance});
+}
+
+Result<std::optional<PhysicsRayHit>> PhysicsSystem::cast_shape(World &a_world, const PhysicsShapeCast &a_cast)
+{
+    using castResult = Result<std::optional<PhysicsRayHit>>;
+    const auto &path = a_cast.path;
+    const auto length = std::hypot(path.direction.x, path.direction.y, path.direction.z);
+    if (!std::isfinite(length) || length <= 0.0f || !std::isfinite(path.distance) || path.distance <= 0.0f ||
+        !std::isfinite(path.origin.x) || !std::isfinite(path.origin.y) || !std::isfinite(path.origin.z) ||
+        !std::isfinite(a_cast.radius) || a_cast.radius <= 0.0f ||
+        !std::isfinite(a_cast.halfHeight) || a_cast.halfHeight < 0.0f)
+    {
+        return castResult::failure({ErrorCategory::InvalidArgument, "Physics.cast_shape.arguments"});
+    }
+    auto prepared = prepare_query(a_world);
+    if (!prepared.has_value())
+    {
+        return castResult::failure(*prepared.try_error());
+    }
+    if (!m_physics || path.layers == 0)
+    {
+        return castResult::success(std::nullopt);
+    }
+    std::optional<JPH::SphereShape> sphere;
+    std::optional<JPH::CapsuleShape> capsule;
+    const JPH::Shape *shape = a_cast.halfHeight > 0.0f
+        ? static_cast<const JPH::Shape *>(&capsule.emplace(a_cast.halfHeight, a_cast.radius))
+        : static_cast<const JPH::Shape *>(&sphere.emplace(a_cast.radius));
+    const auto ignored = m_bodies.find(path.ignored);
+    const QueryFilter filter(ignored == m_bodies.end() ? JPH::BodyID{} : ignored->second.id,
+                             path.includesTriggers, {}, &a_world, path.layers);
+    const JPH::RVec3 origin(to_jolt(path.origin));
+    const auto displacement = (to_jolt(path.direction) / length) * path.distance;
+    const auto pose = JPH::RMat44::sTranslation(origin);
+    const auto cast = JPH::RShapeCast::sFromWorldTransform(shape, JPH::Vec3::sOne(), pose, displacement);
+    JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> closest;
+    JPH::ShapeCastSettings settings;
+    settings.mReturnDeepestPoint = true;
+    m_physics->system.GetNarrowPhaseQuery().CastShape(cast, settings, origin, closest, {}, {}, filter);
+    if (!closest.HadHit())
+    {
+        return castResult::success(std::nullopt);
+    }
+    const auto &hit = closest.mHit;
+    const JPH::BodyLockRead locked(m_physics->system.GetBodyLockInterface(), hit.mBodyID2);
+    if (!locked.Succeeded())
+    {
+        return castResult::failure({ErrorCategory::InvalidState, "Physics.cast_shape.body_lock"});
+    }
+    const auto &record = *reinterpret_cast<const BodyRecord *>(locked.GetBody().GetUserData());
+    const auto normal = -hit.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero());
+    return castResult::success(PhysicsRayHit{record.entity, from_jolt(origin + hit.mContactPointOn2),
+                                             from_jolt(JPH::RVec3(normal)), hit.mFraction * path.distance});
+}
+
+Result<std::vector<EntityHandle>> PhysicsSystem::overlap_box(World &a_world, const PhysicsBoxOverlap &a_overlap)
+{
+    using overlapResult = Result<std::vector<EntityHandle>>;
+    const auto &extent = a_overlap.halfExtents;
+    const auto &center = a_overlap.center;
+    if (!std::isfinite(extent.x) || !std::isfinite(extent.y) || !std::isfinite(extent.z) ||
+        extent.x <= 0.0f || extent.y <= 0.0f || extent.z <= 0.0f ||
+        !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+    {
+        return overlapResult::failure({ErrorCategory::InvalidArgument, "Physics.overlap_box.arguments"});
+    }
+    auto prepared = prepare_query(a_world);
+    if (!prepared.has_value())
+    {
+        return overlapResult::failure(*prepared.try_error());
+    }
+    try
+    {
+        std::vector<EntityHandle> entities;
+        if (m_physics && a_overlap.layers != 0)
+        {
+            const auto ignored = m_bodies.find(a_overlap.ignored);
+            const QueryFilter filter(ignored == m_bodies.end() ? JPH::BodyID{} : ignored->second.id,
+                                     a_overlap.includesTriggers, {}, &a_world, a_overlap.layers);
+            const JPH::RVec3 origin(to_jolt(center));
+            const JPH::BoxShape box(to_jolt(extent), 0.0f);
+            OverlapBodies collector;
+            m_physics->system.GetNarrowPhaseQuery().CollideShape(&box, JPH::Vec3::sOne(),
+                JPH::RMat44::sTranslation(origin), {}, origin, collector, {}, {}, filter);
+            entities.reserve(collector.bodies.size());
+            for (const auto &id : collector.bodies)
+            {
+                const JPH::BodyLockRead locked(m_physics->system.GetBodyLockInterface(), id);
+                if (!locked.Succeeded())
+                {
+                    return overlapResult::failure({ErrorCategory::InvalidState, "Physics.overlap_box.body_lock"});
+                }
+                const auto &record = *reinterpret_cast<const BodyRecord *>(locked.GetBody().GetUserData());
+                entities.push_back(record.entity);
+            }
+            std::ranges::sort(entities, EntityLess{});
+        }
+        return overlapResult::success(std::move(entities));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return overlapResult::failure({ErrorCategory::PlatformFailure, "Physics.overlap_box.allocation"});
+    }
 }
 
 Result<void> PhysicsSystem::add_force(World &a_world, EntityHandle a_entity, math::float3 a_force)
@@ -1139,7 +1288,7 @@ Result<void> PhysicsSystem::ensure_world()
     {
         return Result<void>::success();
     }
-    auto world = PhysicsWorld::create();
+    auto world = PhysicsWorld::create(m_settings);
     if (!world.has_value())
     {
         return Result<void>::failure(*world.try_error());
@@ -1150,6 +1299,11 @@ Result<void> PhysicsSystem::ensure_world()
 
 Result<void> PhysicsSystem::sync_bodies(std::uint64_t a_tick)
 {
+    if (m_inputs.size() > m_settings.maxBodies)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Physics.body_capacity",
+                                      static_cast<std::int64_t>(m_inputs.size())});
+    }
     auto &bodies = m_physics->system.GetBodyInterface();
     for (auto it = m_bodies.begin(); it != m_bodies.end();)
     {
@@ -1258,8 +1412,7 @@ JPH::RVec3 PhysicsSystem::kinematic_target(const BodyInput &a_input, const BodyR
     const QueryFilter filter(a_body.id, false, a_input.settings.shape == ColliderShape::Box2D);
     JPH::ShapeCastSettings castSettings;
     castSettings.mUseShrunkenShapeAndConvexRadius = true;
-    constexpr std::size_t k_maxSlides = 3;
-    for (std::size_t slide = 0; slide < k_maxSlides && !remaining.IsNearZero(); ++slide)
+    for (std::size_t slide = 0; slide < m_settings.maxSlides && !remaining.IsNearZero(); ++slide)
     {
         const auto transform = JPH::RMat44::sRotationTranslation(a_input.rotation, position);
         const auto cast = JPH::RShapeCast::sFromWorldTransform(shape.GetPtr(), JPH::Vec3::sOne(), transform, remaining);
@@ -1414,12 +1567,25 @@ Result<void> PhysicsSystem::dispatch(World &a_world)
 } // namespace
 
 Result<std::unique_ptr<PhysicsSimulation>> create_physics_system(
-    std::function<Result<void>(World &, std::span<const CollisionEvent>)> a_dispatch, ResourceManager *a_assets)
+    std::function<Result<void>(World &, std::span<const CollisionEvent>)> a_dispatch, ResourceManager *a_assets,
+    PhysicsSettings a_settings)
 {
     using systemResult = Result<std::unique_ptr<PhysicsSimulation>>;
+    // 容量計算の桁あふれと、誤った設定による過大な反復を初期化前に拒否する
+    constexpr std::uint32_t k_maxCapacity = 1u << 20;
+    if (!a_settings.maxBodies || a_settings.maxBodies > k_maxCapacity ||
+        !a_settings.maxBodyPairs || a_settings.maxBodyPairs > k_maxCapacity ||
+        !a_settings.maxContacts || a_settings.maxContacts > k_maxCapacity ||
+        !a_settings.collisionSteps || a_settings.collisionSteps > 32 ||
+        !a_settings.maxSlides || a_settings.maxSlides > 32)
+    {
+        return systemResult::failure({ErrorCategory::InvalidArgument, "Physics.settings"});
+    }
+    const auto threads = std::thread::hardware_concurrency();
+    a_settings.maxWorkers = (std::min)(a_settings.maxWorkers, threads > 2 ? threads - 2 : 0u);
     try
     {
-        return systemResult::success(std::make_unique<PhysicsSystem>(std::move(a_dispatch), a_assets));
+        return systemResult::success(std::make_unique<PhysicsSystem>(std::move(a_dispatch), a_assets, a_settings));
     }
     catch (...)
     {

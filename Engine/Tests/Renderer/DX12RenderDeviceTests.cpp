@@ -67,7 +67,7 @@ int main()
         info.try_value()->sharedSystemMemoryBytes != desc.SharedSystemMemory ||
         info.try_value()->dedicatedVideoMemoryBytes != desc.DedicatedVideoMemory ||
         info.try_value()->resourceBindingTier != static_cast<unsigned>(options.ResourceBindingTier) ||
-        !info.try_value()->shaderModel)
+        !info.try_value()->shaderModel || info.try_value()->shaderModel->major < 6)
     {
         return 11;
     }
@@ -93,7 +93,8 @@ int main()
         return 10;
     }
     auto warpInfo = ownedDevice->query_info();
-    if (!warpInfo.has_value() || warpInfo.try_value()->adapterName.empty() ||
+    if (!warpInfo.has_value() || !warpInfo.try_value()->shaderModel || warpInfo.try_value()->shaderModel->major < 6 ||
+        warpInfo.try_value()->adapterName.empty() ||
         warpInfo.try_value()->dedicatedVideoMemoryBytes != warpDesc.DedicatedVideoMemory)
     {
         return 12;
@@ -119,6 +120,18 @@ int main()
                 return 14;
             }
         }
+    }
+    // 通常選択が WARP になった環境で HardwareOnly が暗黙に WARP を採用しないことも確認する
+    const bool hasHardware = !renderDevice->is_software_adapter();
+    adapter.Reset();
+    ownedDevice.reset();
+    renderDevice.reset();
+    auto hardware = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::HardwareOnly);
+    if (hardware.has_value() != hasHardware ||
+        (hardware.has_value() && (*hardware.try_value())->is_software_adapter()) ||
+        (!hardware.has_value() && hardware.try_error()->operation.empty()))
+    {
+        return 15;
     }
     return 0;
 }

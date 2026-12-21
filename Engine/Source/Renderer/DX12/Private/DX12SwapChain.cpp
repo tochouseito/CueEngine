@@ -24,6 +24,17 @@ Error swap_chain_error(const char* a_operation, HRESULT a_result)
 {
     return {ErrorCategory::PlatformFailure, a_operation, static_cast<std::int64_t>(a_result)};
 }
+
+/// @brief 非対応の可能性がある結果だけを再試行し、Device Lost やメモリ不足を除外する
+constexpr bool can_retry_without_optional_flags(HRESULT a_status) noexcept
+{
+    return a_status == DXGI_ERROR_UNSUPPORTED || a_status == DXGI_ERROR_INVALID_CALL ||
+           a_status == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || a_status == E_INVALIDARG || a_status == E_NOTIMPL;
+}
+
+static_assert(can_retry_without_optional_flags(DXGI_ERROR_UNSUPPORTED));
+static_assert(!can_retry_without_optional_flags(DXGI_ERROR_DEVICE_REMOVED));
+static_assert(!can_retry_without_optional_flags(E_OUTOFMEMORY));
 } // namespace
 
 /// @brief Native Object の生成前に所有状態を空にする
@@ -62,7 +73,9 @@ Result<std::unique_ptr<DX12SwapChain>> DX12SwapChain::create(const DX12ResourceC
     BOOL canTear = false;
     const HRESULT featureResult =
         device.factory()->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &canTear, sizeof(canTear));
-    const bool isTearingEnabled = a_config.isTearingAllowed && SUCCEEDED(featureResult) && canTear != false;
+    const bool exclusive = a_config.display.mode == DisplayMode::Fullscreen;
+    const bool supportsTearing = SUCCEEDED(featureResult) && canTear != FALSE;
+    const bool isTearingEnabled = supportsTearing && !exclusive && !a_config.isVSyncEnabled && a_config.isTearingAllowed;
 
     // メモリ確保失敗時は bad_alloc を catch で拾う
     try
@@ -74,7 +87,7 @@ Result<std::unique_ptr<DX12SwapChain>> DX12SwapChain::create(const DX12ResourceC
         result->m_queue = std::move(a_queue);
         result->m_config = a_config;
         result->m_window = static_cast<HWND>(a_windowHandle);
-        result->m_isTearingEnabled = isTearingEnabled;
+        result->m_supportsTearing = supportsTearing;
         result->m_backBuffers.reserve(a_config.bufferCount);
         result->m_rtvHandles.reserve(a_config.bufferCount);
 
@@ -91,40 +104,83 @@ Result<std::unique_ptr<DX12SwapChain>> DX12SwapChain::create(const DX12ResourceC
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;    // Flip Model で Back Buffer を破棄する
         desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;       // Back Buffer の Alpha は未対応
         desc.Flags = isTearingEnabled ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0; // Tearing を許可するか
+        if (exclusive)
+        {
+            desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        }
         if (a_config.isWaitableEnabled)
         {
             desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         }
 
-        // SwapChain を生成する
-        Microsoft::WRL::ComPtr<IDXGISwapChain1> created;
-        const HRESULT createResult = device.factory()->CreateSwapChainForHwnd(
-            queue->command_queue(), static_cast<HWND>(a_windowHandle), &desc, nullptr, nullptr, &created);
-        if (FAILED(createResult))
+        // 同一 HWND に再作成できるよう、失敗した試行の COM 参照はここで全て解放する
+        const auto createNative = [&]() -> Result<void>
         {
-            return SwapResult::failure(swap_chain_error("IDXGIFactory.CreateSwapChainForHwnd", createResult));
-        }
-        const HRESULT queryResult = created.As(&result->m_swapChain);
-        if (FAILED(queryResult))
-        {
-            return SwapResult::failure(swap_chain_error("IDXGISwapChain.QueryInterface", queryResult));
-        }
+            Microsoft::WRL::ComPtr<IDXGISwapChain1> created;
+            const HRESULT createResult = device.factory()->CreateSwapChainForHwnd(
+                queue->command_queue(), result->m_window, &desc, nullptr, nullptr, &created);
+            if (FAILED(createResult))
+            {
+                return Result<void>::failure(swap_chain_error("IDXGIFactory.CreateSwapChainForHwnd", createResult));
+            }
+            Microsoft::WRL::ComPtr<IDXGISwapChain3> candidate;
+            const HRESULT queryResult = created.As(&candidate);
+            if (FAILED(queryResult))
+            {
+                return Result<void>::failure(swap_chain_error("IDXGISwapChain.QueryInterface", queryResult));
+            }
 
-        if (a_config.isWaitableEnabled)
+            if ((desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0)
+            {
+                const HRESULT latency = candidate->SetMaximumFrameLatency(a_config.maxQueuedFrames);
+                if (FAILED(latency))
+                {
+                    return Result<void>::failure(swap_chain_error("IDXGISwapChain.SetMaximumFrameLatency", latency));
+                }
+                // 成功した試行でのみ待機 Handle を所有し、shutdown で閉じる
+                result->m_frameLatencyEvent = candidate->GetFrameLatencyWaitableObject();
+                if (!result->m_frameLatencyEvent)
+                {
+                    return Result<void>::failure(
+                        swap_chain_error("IDXGISwapChain.GetFrameLatencyWaitableObject", DXGI_ERROR_UNSUPPORTED));
+                }
+            }
+            result->m_swapChain = std::move(candidate);
+            return Result<void>::success();
+        };
+        // 要求どおりの組合せを優先する。片方だけ外せば生成できる場合はもう一方を維持する
+        constexpr UINT k_waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        constexpr UINT k_tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        const UINT requested = desc.Flags;
+        auto initialized = createNative();
+        for (const UINT remove : {k_waitable, k_tearing, k_waitable | k_tearing})
         {
-            // 表示側で待機できる未完了 Frame 数を設定する
-            const HRESULT latencyResult = result->m_swapChain->SetMaximumFrameLatency(a_config.maxQueuedFrames);
-            if (FAILED(latencyResult))
+            if (initialized.has_value() ||
+                !can_retry_without_optional_flags(static_cast<HRESULT>(initialized.try_error()->nativeCode)))
             {
-                return SwapResult::failure(swap_chain_error("IDXGISwapChain.SetMaximumFrameLatency", latencyResult));
+                break;
             }
-            // 次の表示枠の準備を通知する待機 Handle を借用する
-            result->m_frameLatencyEvent = result->m_swapChain->GetFrameLatencyWaitableObject();
-            if (!result->m_frameLatencyEvent)
+            if ((requested & remove) != remove)
             {
-                return SwapResult::failure({ErrorCategory::PlatformFailure, "IDXGISwapChain.GetFrameLatencyWaitableObject"});
+                continue;
             }
+            const auto removed = device.device()->GetDeviceRemovedReason();
+            if (FAILED(removed))
+            {
+                return SwapResult::failure(swap_chain_error("ID3D12Device.GetDeviceRemovedReason", removed));
+            }
+            report_log_error("DX12SwapChain.fallback", *initialized.try_error(), LogLevel::Warning);
+            desc.Flags = requested & ~remove;
+            initialized = createNative();
         }
+        if (!initialized.has_value())
+        {
+            return SwapResult::failure(*initialized.try_error());
+        }
+        // Resize と Present も生成に成功したフラグだけを使う
+        result->m_isTearingEnabled = (desc.Flags & k_tearing) != 0;
+        result->m_config.isTearingAllowed = result->m_isTearingEnabled;
+        result->m_config.isWaitableEnabled = result->is_waitable_enabled();
 
         // Alt+Enter でフルスクリーン切替を無効化する
         const HRESULT associationResult =
@@ -132,6 +188,51 @@ Result<std::unique_ptr<DX12SwapChain>> DX12SwapChain::create(const DX12ResourceC
         if (FAILED(associationResult))
         {
             return SwapResult::failure(swap_chain_error("IDXGIFactory.MakeWindowAssociation", associationResult));
+        }
+
+        if (exclusive)
+        {
+            // まだ BackBuffer を借用していない時点でモニターの対応モードを確認する
+            Microsoft::WRL::ComPtr<IDXGIOutput> output;
+            HRESULT status = result->m_swapChain->GetContainingOutput(&output);
+            DXGI_MODE_DESC target{};
+            target.Format = desc.Format;
+            target.Width = desc.Width;
+            target.Height = desc.Height;
+            target.RefreshRate = {a_config.display.refreshHz, a_config.display.refreshHz ? 1u : 0u};
+            DXGI_MODE_DESC matched{};
+            if (SUCCEEDED(status))
+            {
+                status = output->FindClosestMatchingMode(&target, &matched, nullptr);
+            }
+            const auto &rate = matched.RefreshRate;
+            if (FAILED(status) || matched.Width != target.Width || matched.Height != target.Height ||
+                (a_config.display.refreshHz && (!rate.Denominator ||
+                 (rate.Numerator + rate.Denominator / 2) / rate.Denominator != a_config.display.refreshHz)))
+            {
+                return SwapResult::failure(swap_chain_error("DXGI.unsupported_display_mode", status));
+            }
+            status = result->m_swapChain->SetFullscreenState(TRUE, output.Get());
+            if (status != S_OK)
+            {
+                return SwapResult::failure(swap_chain_error("IDXGISwapChain.SetFullscreenState", status));
+            }
+            status = result->m_swapChain->ResizeTarget(&matched);
+            if (status == S_OK)
+            {
+                // Flip Model は寸法が同じ場合にも排他へ切り替えた直後の再取得が必要
+                status = result->m_swapChain->ResizeBuffers(desc.BufferCount, desc.Width, desc.Height, desc.Format,
+                                                            desc.Flags);
+            }
+            if (status != S_OK)
+            {
+                return SwapResult::failure(swap_chain_error("DXGI.fullscreen.resize", status));
+            }
+            const auto active = result->is_fullscreen();
+            if (!active.has_value() || !*active.try_value())
+            {
+                return SwapResult::failure({ErrorCategory::PlatformFailure, "DXGI.fullscreen.inactive"});
+            }
         }
 
         constexpr wchar_t k_name[] = L"CueEngine DX12 SwapChain";
@@ -438,6 +539,7 @@ Result<void> DX12SwapChain::resize(std::uint32_t a_width, std::uint32_t a_height
     }
     // Flip Model の枠数と Format、生成時の Tearing Flag を維持する
     const UINT flags = (m_isTearingEnabled ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u) |
+                       (m_config.display.mode == DisplayMode::Fullscreen ? DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH : 0u) |
                        (m_frameLatencyEvent ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u);
     const HRESULT resizeResult =
         // GPU 利用終了後の Back Buffer を新しい寸法で再生成する
@@ -516,10 +618,45 @@ Result<void> DX12SwapChain::release_buffers()
     return Result<void>::success();
 }
 
+/// @brief DXGI の対応状況は現在の VSync や排他モードによる抑止とは区別する
+bool DX12SwapChain::supports_tearing() const noexcept
+{
+    return m_supportsTearing;
+}
+
 /// @brief Factory が許可した場合だけティアリングを有効と示す
 bool DX12SwapChain::is_tearing_enabled() const noexcept
 {
     return m_isTearingEnabled;
+}
+
+Result<bool> DX12SwapChain::is_fullscreen() const
+{
+    if (!m_swapChain)
+    {
+        return Result<bool>::failure({ErrorCategory::InvalidState, "DXGI.fullscreen"});
+    }
+    BOOL active = FALSE;
+    const HRESULT status = m_swapChain->GetFullscreenState(&active, nullptr);
+    if (FAILED(status))
+    {
+        return Result<bool>::failure(swap_chain_error("IDXGISwapChain.GetFullscreenState", status));
+    }
+    return Result<bool>::success(active != FALSE);
+}
+
+Result<void> DX12SwapChain::leave_fullscreen()
+{
+    if (m_swapChain && m_config.display.mode == DisplayMode::Fullscreen)
+    {
+        const HRESULT result = m_swapChain->SetFullscreenState(FALSE, nullptr);
+        if (result != S_OK)
+        {
+            return Result<void>::failure(swap_chain_error("DXGI.leave_fullscreen", result));
+        }
+        m_config.display.mode = DisplayMode::Windowed;
+    }
+    return Result<void>::success();
 }
 
 /// @brief Graphics Queue の全提出を待ち、RTV と Back Buffer を逆順で解放する
@@ -547,6 +684,11 @@ Result<void> DX12SwapChain::shutdown()
     if (!releaseResult.has_value())
     {
         return releaseResult;
+    }
+    auto restored = leave_fullscreen();
+    if (!restored.has_value())
+    {
+        report_log_error("DX12SwapChain", *restored.try_error(), LogLevel::Warning);
     }
     m_swapChain.Reset();
     if (m_frameLatencyEvent)

@@ -4,8 +4,11 @@
 #include <cstdint>
 #include <string>
 
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/Result.h>
+#include <RenderData/SceneDisplay.h>
 #include <RenderData/SceneLightingMode.h>
+#include <RenderData/SceneResourceSettings.h>
 
 namespace cue
 {
@@ -16,6 +19,11 @@ inline constexpr std::size_t k_maxGameAppWindowTitleBytes = 256;
 inline constexpr std::size_t k_maxGameAppExecutableNameBytes = 128;
 inline constexpr std::uint32_t k_defaultGameAppGpuTextureMiB = 256;
 inline constexpr std::uint32_t k_maxGameAppGpuTextureMiB = 65536;
+
+inline constexpr std::uint32_t k_defaultGameAppCpuCacheMiB = 64;
+inline constexpr std::uint32_t k_maxGameAppCpuCacheMiB = 65536;
+inline constexpr std::uint32_t k_defaultGameAppStreamingQueue = 256;
+inline constexpr std::uint32_t k_maxGameAppStreamingQueue = 4096;
 
 /// @brief 製品 App の表示名・配布名・GPU 予算・描画設定。空欄の名前は Project の既定値を使う
 struct GameAppSettings final
@@ -28,6 +36,12 @@ struct GameAppSettings final
     bool useScreenEdgeLod = false;
     bool useBillboardLod = false;
     bool isVignetteEnabled = false;
+    ScenePostProcess postProcess;
+    DisplaySettings display;
+    // CPU Cache は未使用分だけを保持し、0 なら保持しない。読込要求の上限は 1 件以上
+    std::uint32_t cpuCacheMiB = k_defaultGameAppCpuCacheMiB;
+    std::uint32_t streamingMaxQueued = k_defaultGameAppStreamingQueue;
+    SceneResourceSettings sceneResources;
 
     bool operator==(const GameAppSettings &) const = default;
 };

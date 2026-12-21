@@ -12,7 +12,6 @@ namespace cue::audio
 {
 namespace
 {
-constexpr std::size_t k_maxWaveBytes = 16 * 1024 * 1024;
 constexpr std::size_t k_encodedReadBytes = 64 * 1024;
 // WAVE_FORMAT_EXTENSIBLE の SubFormat に書かれる KSDATAFORMAT_SUBTYPE_PCM の Little Endian 表現
 constexpr std::array<std::uint8_t, 16> k_pcmSubFormat{1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113};

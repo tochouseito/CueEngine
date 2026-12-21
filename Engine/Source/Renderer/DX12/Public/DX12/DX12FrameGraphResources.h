@@ -56,6 +56,12 @@ public:
     /// 失敗した場合は新しい Buffer を公開せず、次の記録まで既存の容量を保持する
     [[nodiscard]] Result<void> prepare_buffers(const FrameGraphPlan& a_plan);
 
+    /// @brief 回収済み Buffer の保持予算を変更し、超過分を古い順に解放する。0 で保持しない
+    void set_reuse_budget(std::uint64_t a_bytes) noexcept;
+
+    /// @brief Fence 完了後に再利用を待つ実メモリの見積りを返す
+    [[nodiscard]] std::uint64_t cached_buffer_bytes() const noexcept;
+
     /// @brief Pass の最初の Resource 使用前に記録する Barrier 群を借用する
     [[nodiscard]] std::span<const D3D12_RESOURCE_BARRIER> barriers_before_pass(std::size_t a_passIndex) const noexcept;
 
@@ -80,6 +86,14 @@ private:
     DX12RenderDevice* m_device = nullptr;
     std::vector<std::uint32_t> m_growingIndices;
     std::vector<std::unique_ptr<DX12GpuResource>> m_growingBuffers;
+    struct CachedBuffer final
+    {
+        std::unique_ptr<DX12GpuResource> resource;
+        std::uint64_t allocationBytes = 0;
+    };
+    std::vector<CachedBuffer> m_cachedBuffers;
+    std::uint64_t m_reuseBudget = 16ull * 1024 * 1024;
+    std::uint64_t m_cachedBytes = 0;
     std::vector<std::vector<D3D12_RESOURCE_BARRIER>> m_barriers;
     std::shared_ptr<ICommandCompletion> m_completion;
     std::uint64_t m_graphId = 0;

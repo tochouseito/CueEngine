@@ -217,6 +217,11 @@ function Read-CueAudio([IO.FileInfo]$File)
         '.ogg' { 2 }
         default { throw "Unsupported audio source format: $path" }
     }
+    # AudioClip.h と同じ全量デコードの上限を Pack の作成前に確認する
+    if ($encoding -eq 1 -and $source.Length -gt 16MB)
+    {
+        throw "WAV exceeds 16 MiB. Use streaming Ogg Vorbis: $path"
+    }
     $minSize = if ($encoding -eq 1) { 44 } else { 27 }
     if (-not $source.Exists -or $source.Length -lt $minSize -or $source.Length -gt $maxAudioSize)
     {
@@ -335,16 +340,25 @@ function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
                 $formatVersion = $record.formatVersion ?? 1
                 $mapId = if ($record.Contains('metallicRoughnessTextureId')) { $record.metallicRoughnessTextureId }
                 # v4 の Alpha 設定は Metallic/Roughness Map の有無と独立する
-                if ($formatVersion -notin @(1, 2, 3, 4) -or
+                if ($formatVersion -notin @(1, 2, 3, 4, 5, 6) -or
                     ($formatVersion -lt 4 -and ($formatVersion -eq 3) -ne [bool]$mapId))
                 {
                     throw "Unknown Material format version or missing map: $($record.id)"
                 }
-                [string[]]$textureIds = @($record.textureId, $mapId | Where-Object { $_ })
+                # 同一 ORM 画像や発光と共用する画像は Pack に同じ ID を重ねて登録しない
+                $normalId = if ($formatVersion -ge 5) { $record.normalTextureId }
+                $emissiveId = if ($formatVersion -ge 5) { $record.emissiveTextureId }
+                $occlusionId = if ($formatVersion -ge 5) { $record.occlusionTextureId }
+                $directionId = if ($formatVersion -ge 6) { $record.anisotropyTextureId }
+                $coatId = if ($formatVersion -ge 6) { $record.coatNormalTextureId }
+                [string[]]$textureIds = @($record.textureId, $mapId, $normalId, $emissiveId, $occlusionId, $directionId, $coatId |
+                    Where-Object { $_ } | Select-Object -Unique)
                 [Array]::Sort($textureIds, [StringComparer]::Ordinal)
                 $asset = @{ Kind = [uint32]2; FormatVersion = [uint32]$formatVersion
                             Material = $utf8.GetBytes($record.definition)
-                            TextureIds = $textureIds; MetallicRoughnessTextureId = $mapId }
+                            TextureIds = $textureIds; MetallicRoughnessTextureId = $mapId
+                            AnisotropyTextureId = $directionId; CoatNormalTextureId = $coatId
+                            NormalTextureId = $normalId; OcclusionTextureId = $occlusionId; EmissiveTextureId = $emissiveId }
             }
             3 { $asset = Get-CueModelPayload $source $record }
             9 {
@@ -528,7 +542,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if (-not $objectFields.Add($key)) { throw "Duplicate Prefab object field '$key': $($File.FullName)" }
         if ($key.StartsWith('script.', [StringComparison]::Ordinal))
         {
-            if ($header['prefabVersion'] -cnotin @('2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14'))
+            if ($header['prefabVersion'] -cnotin @('2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16'))
             {
                 throw "Prefab Script Component requires prefabVersion=2 or later: $($File.FullName)"
             }
@@ -552,19 +566,19 @@ function Read-CuePrefab([IO.FileInfo]$File)
                         'collider.halfHeight', 'collider.isTrigger', 'rigidBody.motion', 'rigidBody.mass',
                         'rigidBody.useGravity'))
         {
-            if ($header['prefabVersion'] -cnotin @('3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14'))
+            if ($header['prefabVersion'] -cnotin @('3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16'))
             {
                 throw "Prefab Physics Component requires prefabVersion=3 or later: $($File.FullName)"
             }
-            if ($key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and $header['prefabVersion'] -cne '14')
+            if ($key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and $header['prefabVersion'] -cnotin @('14', '15', '16'))
             {
-                throw "Prefab mesh and 2D colliders require prefabVersion=14: $($File.FullName)"
+                throw "Prefab mesh and 2D colliders require prefabVersion=14 or later: $($File.FullName)"
             }
             continue
         }
         if ($key -cin @('pointLight.color', 'pointLight.intensity', 'pointLight.range'))
         {
-            if ($header['prefabVersion'] -cnotin @('4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14'))
+            if ($header['prefabVersion'] -cnotin @('4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16'))
             {
                 throw "Prefab Point Light requires prefabVersion=4 or later: $($File.FullName)"
             }
@@ -572,7 +586,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'pointLight.castsShadow')
         {
-            if ($header['prefabVersion'] -cnotin @('12', '13', '14') -or $value -cnotin @('true', 'false'))
+            if ($header['prefabVersion'] -cnotin @('12', '13', '14', '15', '16') -or $value -cnotin @('true', 'false'))
             {
                 throw "Invalid Prefab Point Light shadow or prefabVersion: $($File.FullName)"
             }
@@ -580,7 +594,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cin @('directionalLight.color', 'directionalLight.intensity'))
         {
-            if ($header['prefabVersion'] -cnotin @('8', '9', '10', '11', '12', '13', '14'))
+            if ($header['prefabVersion'] -cnotin @('8', '9', '10', '11', '12', '13', '14', '15', '16'))
             {
                 throw "Prefab Directional Light requires prefabVersion=8 or later: $($File.FullName)"
             }
@@ -588,7 +602,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'directionalLight.castsShadow')
         {
-            if ($header['prefabVersion'] -cnotin @('9', '10', '11', '12', '13', '14') -or $value -cnotin @('true', 'false'))
+            if ($header['prefabVersion'] -cnotin @('9', '10', '11', '12', '13', '14', '15', '16') -or $value -cnotin @('true', 'false'))
             {
                 throw "Invalid Prefab Directional Light shadow or prefabVersion: $($File.FullName)"
             }
@@ -597,7 +611,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if ($key -cin @('spotLight.color', 'spotLight.intensity', 'spotLight.range', 'spotLight.innerAngleDegrees',
                        'spotLight.outerAngleDegrees'))
         {
-            if ($header['prefabVersion'] -cnotin @('10', '11', '12', '13', '14'))
+            if ($header['prefabVersion'] -cnotin @('10', '11', '12', '13', '14', '15', '16'))
             {
                 throw "Prefab Spot Light requires prefabVersion=10 or later: $($File.FullName)"
             }
@@ -605,49 +619,65 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'spotLight.castsShadow')
         {
-            if ($header['prefabVersion'] -cnotin @('11', '12', '13', '14') -or $value -cnotin @('true', 'false'))
+            if ($header['prefabVersion'] -cnotin @('11', '12', '13', '14', '15', '16') -or $value -cnotin @('true', 'false'))
             {
                 throw "Invalid Prefab Spot Light shadow or prefabVersion: $($File.FullName)"
             }
             continue
         }
         if ($key.StartsWith('audio.', [StringComparison]::Ordinal) -and
-            $header['prefabVersion'] -cnotin @('5', '6', '7', '8', '9', '10', '11', '12', '13', '14'))
+            $header['prefabVersion'] -cnotin @('5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16'))
         {
             throw "Prefab Audio Source requires prefabVersion=5 or later: $($File.FullName)"
         }
         if ($key -ceq 'mesh.modelMeshIndex')
         {
             [uint32]$meshIndex = 0
-            if ($header['prefabVersion'] -cnotin @('7', '8', '9', '10', '11', '12', '13', '14') -or $value -cnotmatch '^[0-9]+$' -or
+            if ($header['prefabVersion'] -cnotin @('7', '8', '9', '10', '11', '12', '13', '14', '15', '16') -or $value -cnotmatch '^[0-9]+$' -or
                 -not [uint32]::TryParse($value, [ref]$meshIndex))
             {
                 throw "Invalid Prefab model mesh index or prefabVersion: $($File.FullName)"
             }
             continue
         }
+        if ($key -ceq 'material.decal')
+        {
+            if ($header['prefabVersion'] -cne '16' -or $value -cne 'true')
+            {
+                throw "Invalid Prefab decal: $($File.FullName)"
+            }
+            continue
+        }
+        if ($key -cin @('mesh.locomotion', 'collider.layer'))
+        {
+            if ($header['prefabVersion'] -cnotin @('15', '16'))
+            {
+                throw "Prefab locomotion and collider layers require prefabVersion=15: $($File.FullName)"
+            }
+            continue
+        }
         if ($key -cin @('mesh.animation', 'line.renderer'))
         {
-            if ($header['prefabVersion'] -cne '14')
+            if ($header['prefabVersion'] -cnotin @('14', '15', '16'))
             {
-                throw "Prefab animation and lines require prefabVersion=14: $($File.FullName)"
+                throw "Prefab animation and lines require prefabVersion=14 or later: $($File.FullName)"
             }
             continue
         }
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
-        if ($isMaterialSlot -and ($header['prefabVersion'] -cnotin @('6', '7', '8', '9', '10', '11', '12', '13', '14') -or
+        if ($isMaterialSlot -and ($header['prefabVersion'] -cnotin @('6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16') -or
                                   -not (Test-CueMaterialSlotKey $key)))
         {
             throw "Invalid Prefab Material Slot '$key' or prefabVersion: $($File.FullName)"
         }
         if ($key -cin @('effect.assetId', 'effect.playOnStart') -and
-            ($header['prefabVersion'] -cnotin @('13', '14') -or ($key -ceq 'effect.playOnStart' -and $value -cnotin @('true', 'false'))))
+            ($header['prefabVersion'] -cnotin @('13', '14', '15', '16') -or ($key -ceq 'effect.playOnStart' -and $value -cnotin @('true', 'false'))))
         {
             throw "Invalid Prefab Effect or prefabVersion: $($File.FullName)"
         }
-        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $header['prefabVersion'] -cne '14')
+        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $header['prefabVersion'] -cnotin @('14', '15', '16'))
         {
-            throw "Game UI requires prefabVersion=14: $($File.FullName)"
+            throw "Game UI requires prefabVersion=14 or later: $($File.FullName)"
         }
         if (-not $isMaterialSlot -and $key -cnotin @('mesh.assetId', 'material.assetId', 'audio.clipAssetId',
                                                     'effect.assetId', 'ui.textureAssetId'))
@@ -679,7 +709,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         $references[$value] = $kind
     }
 
-    if ($header['prefabVersion'] -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14') -or
+    if ($header['prefabVersion'] -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16') -or
         $header['prefabId'] -cnotmatch $idPattern -or
         $header['prefabId'] -ceq $nilId -or -not $header.ContainsKey('name'))
     {
@@ -832,64 +862,72 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
         if ($isMaterialSlot -and ((-not (Test-CueMaterialSlotKey $key)) -or $value -cnotmatch $idPattern -or
                                  $value -ceq $nilId -or ($RequiresIdentity -and
-                                     $version -cnotin @('10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21'))))
+                                     $version -cnotin @('10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23'))))
         {
             throw "Invalid Scene Material Slot '$key' or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'mesh.modelMeshIndex')
         {
             [uint32]$meshIndex = 0
-            if ($version -cnotin @('11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21') -or $value -cnotmatch '^[0-9]+$' -or
+            if ($version -cnotin @('11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23') -or $value -cnotmatch '^[0-9]+$' -or
                 -not [uint32]::TryParse($value, [ref]$meshIndex))
             {
                 throw "Invalid Scene model mesh index or formatVersion: $($File.FullName)"
             }
         }
-        if ($RequiresIdentity -and $key -cin @('mesh.animation', 'line.renderer') -and $version -cne '21')
+        if ($key -ceq 'material.decal' -and ($version -cne '23' -or $value -cne 'true'))
         {
-            throw "Scene animation and lines require formatVersion=21: $($File.FullName)"
+            throw "Invalid Scene decal: $($File.FullName)"
+        }
+        if ($RequiresIdentity -and $key -cin @('mesh.locomotion', 'collider.layer') -and $version -cnotin @('22', '23'))
+        {
+            throw "Scene locomotion and collider layers require formatVersion=22: $($File.FullName)"
+        }
+        if ($RequiresIdentity -and $key -cin @('mesh.animation', 'line.renderer') -and $version -cnotin @('21', '22', '23'))
+        {
+            throw "Scene animation and lines require formatVersion=21 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and
-            $version -cne '21')
+            $version -cnotin @('21', '22', '23'))
         {
-            throw "Scene mesh and 2D colliders require formatVersion=21: $($File.FullName)"
+            throw "Scene mesh and 2D colliders require formatVersion=21 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'pointLight.castsShadow' -and
-            ($version -cnotin @('16', '17', '18', '19', '20', '21') -or $value -cnotin @('true', 'false')))
+            ($version -cnotin @('16', '17', '18', '19', '20', '21', '22', '23') -or $value -cnotin @('true', 'false')))
         {
             throw "Invalid Scene Point Light shadow or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -cin @('directionalLight.color', 'directionalLight.intensity') -and
-            $version -cnotin @('12', '13', '14', '15', '16', '17', '18', '19', '20', '21'))
+            $version -cnotin @('12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23'))
         {
             throw "Scene Directional Light requires formatVersion=12 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'directionalLight.castsShadow' -and
-            ($version -cnotin @('13', '14', '15', '16', '17', '18', '19', '20', '21') -or $value -cnotin @('true', 'false')))
+            ($version -cnotin @('13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23') -or $value -cnotin @('true', 'false')))
         {
             throw "Invalid Scene Directional Light shadow or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -cin @('spotLight.color', 'spotLight.intensity', 'spotLight.range',
             'spotLight.innerAngleDegrees', 'spotLight.outerAngleDegrees') -and
-            $version -cnotin @('14', '15', '16', '17', '18', '19', '20', '21'))
+            $version -cnotin @('14', '15', '16', '17', '18', '19', '20', '21', '22', '23'))
         {
             throw "Scene Spot Light requires formatVersion=14 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'spotLight.castsShadow' -and
-            ($version -cnotin @('15', '16', '17', '18', '19', '20', '21') -or $value -cnotin @('true', 'false')))
+            ($version -cnotin @('15', '16', '17', '18', '19', '20', '21', '22', '23') -or $value -cnotin @('true', 'false')))
         {
             throw "Invalid Scene Spot Light shadow or formatVersion: $($File.FullName)"
         }
         if ($key -cin @('effect.assetId', 'effect.playOnStart') -and
-            (($RequiresIdentity -and $version -cnotin @('17', '18', '19', '20', '21')) -or
+            (($RequiresIdentity -and $version -cnotin @('17', '18', '19', '20', '21', '22', '23')) -or
              ($key -ceq 'effect.playOnStart' -and $value -cnotin @('true', 'false')) -or
              ($key -ceq 'effect.assetId' -and ($value -cnotmatch $idPattern -or $value -ceq $nilId))))
         {
             throw "Invalid Scene Effect or formatVersion: $($File.FullName)"
         }
-        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $RequiresIdentity -and $version -cne '21')
+        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $RequiresIdentity -and $version -cnotin @('21', '22', '23'))
         {
-            throw "Game UI requires formatVersion=21: $($File.FullName)"
+            throw "Game UI requires formatVersion=21 or later: $($File.FullName)"
         }
         if ($key -ceq 'ui.textureAssetId' -and ($value -cnotmatch $idPattern -or $value -ceq $nilId))
         {
@@ -914,7 +952,7 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     if ($null -ne $skyboxTextureId)
     {
         # Scene の空は Material と別の直接依存として Package に収録する
-        if (($RequiresIdentity -and $version -cnotin @('18', '19', '20', '21')) -or $references.ContainsKey($skyboxTextureId))
+        if (($RequiresIdentity -and $version -cnotin @('18', '19', '20', '21', '22', '23')) -or $references.ContainsKey($skyboxTextureId))
         {
             throw "Invalid Scene SkyBox Texture or formatVersion: $($File.FullName)"
         }
@@ -922,19 +960,19 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     }
     if (($null -ne $diffuseIbl -or $null -ne $diffuseIblIntensity) -and
         ($null -eq $diffuseIbl -or $null -eq $diffuseIblIntensity -or $null -eq $skyboxTextureId -or
-         ($RequiresIdentity -and $version -cnotin @('19', '20', '21')) -or
+         ($RequiresIdentity -and $version -cnotin @('19', '20', '21', '22', '23')) -or
          (-not $RequiresIdentity -and $diffuseIbl -ceq 'true')))
     {
         throw "Invalid Scene diffuse IBL settings or formatVersion: $($File.FullName)"
     }
     if (($null -ne $specularIbl -or $null -ne $specularIblIntensity) -and
         ($null -eq $specularIbl -or $null -eq $specularIblIntensity -or $null -eq $skyboxTextureId -or
-         ($RequiresIdentity -and $version -cnotin @('20', '21')) -or (-not $RequiresIdentity -and $specularIbl -ceq 'true')))
+         ($RequiresIdentity -and $version -cnotin @('20', '21', '22', '23')) -or (-not $RequiresIdentity -and $specularIbl -ceq 'true')))
     {
         throw "Invalid Scene specular IBL settings or formatVersion: $($File.FullName)"
     }
     if ($RequiresIdentity -and ($id -cnotmatch $idPattern -or $id -ceq $nilId -or
-                                $version -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21')))
+                                $version -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23')))
     {
         throw "Scene ID or format version is invalid: $($File.FullName)"
     }
@@ -1100,6 +1138,16 @@ foreach ($reference in $referencedMaterials.GetEnumerator())
         if ($textureId -ceq $material.MetallicRoughnessTextureId -and $assets[$textureId].ColorSpace -cne 'Linear')
         {
             throw "Metallic/Roughness texture must be Linear: $textureId (referenced by $materialId)"
+        }
+        if ($textureId -cin @($material.NormalTextureId, $material.OcclusionTextureId, $material.AnisotropyTextureId,
+                             $material.CoatNormalTextureId) -and
+            $assets[$textureId].ColorSpace -cne 'Linear')
+        {
+            throw "Normal, AO and anisotropy textures must be Linear: $textureId (referenced by $materialId)"
+        }
+        if ($textureId -ceq $material.EmissiveTextureId -and $assets[$textureId].ColorSpace -cne 'sRGB')
+        {
+            throw "Emissive texture must be sRGB: $textureId (referenced by $materialId)"
         }
         [void]$selected.Add($textureId)
     }

@@ -154,6 +154,25 @@ Result<std::unique_ptr<DX12Backend>> DX12Backend::create(AdapterSelection a_sele
             DX12ResourceContext{*backend->m_device, *backend->m_viewManager, *backend->m_pipelineManager,
                                 a_clock ? *a_clock : get_default_clock()});
         backend->m_executionContext.emplace(DX12ExecutionContext{*backend->m_commandPool, *backend->m_queuePool});
+        // 初回の Graphics 枠を借りて確認する。記録も提出もせず、通常の描画でこの枠を再利用する
+        auto acquired = backend->m_commandPool->acquire(QueueType::Graphics);
+        if (!acquired.has_value())
+        {
+            return BackendResult::failure(*acquired.try_error());
+        }
+        auto lease = acquired.take_value();
+        if (const auto *context = dynamic_cast<DX12GpuCommandContext *>(lease.get()))
+        {
+            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList5> shadingList;
+            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> rayList;
+            Microsoft::WRL::ComPtr<ID3D12Device5> rayDevice;
+            auto *list = context->command_list();
+            auto &features = backend->m_commandFeatures;
+            features.enhancedBarriers = context->has_enhanced_barriers();
+            features.shadingRate = SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&shadingList)));
+            features.rayTracing = SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&rayList))) &&
+                                  SUCCEEDED(backend->m_device->device()->QueryInterface(IID_PPV_ARGS(&rayDevice)));
+        }
         return BackendResult::success(std::move(backend));
     }
     catch (const std::bad_alloc &)

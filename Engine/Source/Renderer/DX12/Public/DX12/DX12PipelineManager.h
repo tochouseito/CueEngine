@@ -24,6 +24,14 @@ namespace cue::dx12
 class DX12RenderDevice;
 class DX12GpuCommandContext;
 
+/// @brief 直接 Indexing 用の SRV Heap と同時に設定する Sampler。呼出元が GPU 完了まで保持する
+struct DX12SamplerBinding final
+{
+    ID3D12DescriptorHeap &heap;
+    std::uint32_t rootParameter;
+    std::uint32_t index;
+};
+
 /// @brief Manager 作成後の実体共有と永続 Cache の累積結果
 struct PipelineCacheStats final
 {
@@ -71,6 +79,9 @@ class DX12PipelineManager final : public IPipelineManager
     [[nodiscard]] Result<ShaderBlobHandle> create_shader_blob(ShaderCompileDesc a_desc) override;
     /// @brief Pack に指定 Variant が含まれるか照会する。実行時の Compile や Registry の更新は行わない
     [[nodiscard]] Result<bool> has_cooked_shader(const ShaderCompileDesc &a_desc) const;
+    /// @brief 開発用 Shader と生存中の全 PSO を再生成し、成功したときだけ既存 Handle の参照先を切り替える
+    /// Render Thread の Frame 記録前に同じ Device と FileSystem を渡す。記録済み Command は旧世代を保持する
+    [[nodiscard]] Result<std::size_t> reload_shaders(DX12RenderDevice &a_device, IFileSystem *a_files = nullptr);
     /// @brief Root と Shader の所属と Stage を検証して Graphics PSO を生成する
     [[nodiscard]] Result<PipelineStateHandle> create_graphics_pipeline(GraphicsPipelineStateDesc a_desc) override;
     /// @brief Root と CS の所属と Stage を検証して Compute PSO を生成する
@@ -86,7 +97,8 @@ class DX12PipelineManager final : public IPipelineManager
     /// 直接 Indexing を使う場合、呼出側は指定 Heap とその Descriptor を GPU 完了まで保持する
     [[nodiscard]] Result<std::span<const GpuTextureFormat>> bind_graphics(DX12GpuCommandContext &a_command,
                                                                          PipelineStateHandle a_handle,
-                                                                         ID3D12DescriptorHeap *a_resourceHeap = nullptr);
+                                                                         ID3D12DescriptorHeap *a_resourceHeap = nullptr,
+                                                                         const DX12SamplerBinding *a_sampler = nullptr);
     /// @brief Compute Pipeline を記録して Native 実体の寿命を Command へ保持する
     [[nodiscard]] Result<void> bind_compute(DX12GpuCommandContext &a_command, PipelineStateHandle a_handle);
     /// @brief 単一 Texture の Binding 先が SRV Table か検証する

@@ -72,6 +72,10 @@ int run_tests()
     }
     auto pipelines = pipelinesResult.take_value();
     const cue::dx12::DX12ResourceContext resources{*device, *views, *pipelines};
+    // Tearing の機器対応は、VSync の設定や現在の SwapChain の使用状態から独立している
+    BOOL canTear = FALSE;
+    const bool supportsTearing = SUCCEEDED(device->factory()->CheckFeatureSupport(
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, &canTear, sizeof(canTear))) && canTear != FALSE;
     for (const bool isVSyncEnabled : {false, true})
     for (const bool isWaitableEnabled : {false, true})
     {
@@ -85,7 +89,7 @@ int run_tests()
             delete a_queue;
         });
         const cue::dx12::DX12SwapChainConfig config{
-            320, 240, 2, DXGI_FORMAT_R8G8B8A8_UNORM, isVSyncEnabled, !isVSyncEnabled, isWaitableEnabled, 1};
+            320, 240, 2, DXGI_FORMAT_R8G8B8A8_UNORM, isVSyncEnabled, true, isWaitableEnabled, 1};
         auto swapResult =
             cue::dx12::DX12SwapChain::create(resources, std::move(lease), *handleResult.try_value(), config);
         if (!swapResult.has_value())
@@ -93,11 +97,20 @@ int run_tests()
             return 8;
         }
         auto swapChain = swapResult.take_value();
+        // 機器側の非対応で通常表示へ戻った場合も実効値で待機上限と Resize の一貫性を確認する
+        const bool waitable = swapChain->is_waitable_enabled();
+        if (swapChain->supports_tearing() != supportsTearing ||
+            swapChain->is_tearing_enabled() != (supportsTearing && !isVSyncEnabled) ||
+            swapChain->output_config().isTearingAllowed != swapChain->is_tearing_enabled() ||
+            swapChain->output_config().isWaitableEnabled != waitable || (waitable && !isWaitableEnabled))
+        {
+            return 22;
+        }
         std::stop_source stopped;
         stopped.request_stop();
         auto canceled = swapChain->wait_for_frame(stopped.get_token());
-        if (!canceled.has_value() || *canceled.try_value() || swapChain->is_waitable_enabled() != isWaitableEnabled ||
-            swapChain->queued_frame_limit() != (isWaitableEnabled ? std::optional(1u) : std::nullopt) ||
+        if (!canceled.has_value() || *canceled.try_value() ||
+            swapChain->queued_frame_limit() != (waitable ? std::optional(1u) : std::nullopt) ||
             !swapChain->wait_for_frame({}).has_value() || !swapChain->wait_for_frame({}).has_value())
         {
             return 19;
@@ -133,6 +146,7 @@ int run_tests()
                 return 20;
             }
             if (!swapChain->resize(size[0], size[1]).has_value() || swapChain->graphics_queue() != graphicsQueue ||
+                swapChain->is_waitable_enabled() != waitable || swapChain->supports_tearing() != supportsTearing ||
                 swapChain->is_tearing_enabled() != isTearingEnabled || swapChain->current_index() >= 2)
             {
                 return 15;
@@ -155,7 +169,7 @@ int run_tests()
         swapChain->notify_display_change();
         if (swapChain->back_buffer(2) || swapChain->rtv(2).has_value() || swapChain->current_index() >= 2 ||
             !swapChain->present().has_value() || swapChain->timing().statisticsEpoch <= beforeChange ||
-            !swapChain->shutdown().has_value() ||
+            !swapChain->shutdown().has_value() || swapChain->is_waitable_enabled() || swapChain->queued_frame_limit() ||
             !swapChain->shutdown().has_value())
         {
             return 10;

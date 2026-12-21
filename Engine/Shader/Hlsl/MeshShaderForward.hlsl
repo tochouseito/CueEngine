@@ -33,11 +33,15 @@ cbuffer MeshDispatch : register(b4)
 
 cbuffer MeshletCull : register(b5)
 {
-    uint meshletCullFlags;
-    uint meshletHiZWidth;
-    uint meshletHiZHeight;
-    uint meshletHiZLevelCount;
+    uint meshletDimensionsAndFlags;
+    uint meshletDepthLayout;
 };
+
+// GPU の上限 16384 を含めて各辺を 14 bit で復元する
+uint2 meshlet_viewport()
+{
+    return (uint2(meshletDimensionsAndFlags, meshletDimensionsAndFlags >> 14u) & 0x3fffu) + 1u;
+}
 
 // Asset 側の Meshlet 分割と出力上限を揃える
 static const uint k_meshletVertices = 64;
@@ -62,6 +66,20 @@ struct MeshletPayload
 
 groupshared MeshletPayload g_meshletPayload;
 groupshared uint g_visibleMasks[2];
+groupshared uint g_retryMasks[2];
+groupshared uint g_retryLanes[k_meshletCullThreads];
+
+// 前回の深度の末尾には、その深度を生成した View の行列が行優先で入る
+float4x4 previous_projection(uint a_offset)
+{
+    float4x4 projection;
+    [unroll]
+    for (uint index = 0; index < 16; ++index)
+    {
+        projection[index / 4u][index % 4u] = meshletDepthPyramid[a_offset * 2u - 16u + index];
+    }
+    return projection;
+}
 
 // 頂点の Clip 座標と同じ行列から平面を取り、Mesh の Local 空間で球の射影半径を求める
 bool is_outside_clip_plane(float4 a_sphere, float4 a_firstColumn, float4 a_secondColumn)
@@ -141,9 +159,14 @@ bool is_meshlet_back_facing(float4 a_sphere, float4 a_cone, float4 a_eye)
 [numthreads(k_meshletCullThreads, 1, 1)]
 void as_frustum(uint3 a_group : SV_GroupID, uint a_lane : SV_GroupIndex)
 {
+    const uint2 viewport = meshlet_viewport();
+    const uint meshletCullFlags = meshletDimensionsAndFlags >> 28u;
+    const uint levelCount = meshletDepthLayout & 31u;
+    const uint historyOffset = meshletDepthLayout >> 5u;
     if (a_lane < 2)
     {
         g_visibleMasks[a_lane] = 0;
+        g_retryMasks[a_lane] = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -178,8 +201,22 @@ void as_frustum(uint3 a_group : SV_GroupID, uint a_lane : SV_GroupIndex)
             if (meshletOcclusionCandidates[candidateIndex].w > 0.0f)
             {
                 // 選択中と Depth 作成に参加した候補を残し、他の Meshlet だけを同じ View の階層で判定する
-                isVisible = !hiz_is_occluded(sphere, transforms[candidate.transformIndex].worldViewProjection,
-                    uint2(meshletHiZWidth, meshletHiZHeight), meshletHiZLevelCount, meshletDepthPyramid);
+                if (historyOffset == 0u)
+                {
+                    isVisible = !hiz_is_occluded(sphere, transforms[candidate.transformIndex].worldViewProjection,
+                        viewport, levelCount, meshletDepthPyramid);
+                }
+                else
+                {
+                    const float4x4 previousWvp = mul(lightingTransforms[candidate.transformIndex].world,
+                                                     previous_projection(historyOffset));
+                    if (hiz_is_occluded(sphere, previousWvp, viewport, levelCount, meshletDepthPyramid, historyOffset))
+                    {
+                        // 履歴で遮蔽されたものを、直接描画するものとは排他的に再判定へ回す
+                        isVisible = false;
+                        InterlockedOr(g_retryMasks[word], bit);
+                    }
+                }
             }
         }
         if (isVisible)
@@ -189,6 +226,32 @@ void as_frustum(uint3 a_group : SV_GroupID, uint a_lane : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
+    [branch]
+    if (historyOffset != 0u)
+    {
+        const uint retryMask = g_retryMasks[word];
+        if ((retryMask & bit) != 0u)
+        {
+            const uint prefix = (word == 0 ? 0 : countbits(g_retryMasks[0])) + countbits(retryMask & (bit - 1u));
+            g_retryLanes[prefix] = a_lane;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // 圧縮した候補を先頭 Lane から投入し、可視に戻った ID を元の順序へ戻す
+        if (a_lane < countbits(g_retryMasks[0]) + countbits(g_retryMasks[1]))
+        {
+            const uint lane = g_retryLanes[a_lane];
+            const uint retryWork = a_group.x * k_meshletCullThreads + lane;
+            const uint candidateIndex = instanceIndices[meshInstanceStart + retryWork / meshletCount];
+            const uint transformIndex = candidates[candidateIndex].transformIndex;
+            const float4 sphere = meshletBounds[meshletStart + retryWork % meshletCount];
+            if (!hiz_is_occluded(sphere, transforms[transformIndex].worldViewProjection, viewport,
+                                 levelCount, meshletDepthPyramid))
+            {
+                InterlockedOr(g_visibleMasks[lane / 32u], 1u << (lane % 32u));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     const uint mask = g_visibleMasks[word];
     if ((mask & bit) != 0)
     {
@@ -260,7 +323,9 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
     const uint safeGroup = min(a_work, max(workCount, 1u) - 1u);
     const uint instance = safeGroup / meshletStride;
     const bool isActive = a_work < workCount;
-    const Meshlet meshlet = meshlets[meshletStart + safeGroup % meshletStride];
+    // AS による圧縮後も Dispatch 番号ではなく、モデル内の元の Meshlet を色分けする
+    const uint meshletIndex = meshletStart + safeGroup % meshletStride;
+    const Meshlet meshlet = meshlets[meshletIndex];
 #ifdef CUE_MESH_TRIANGLE_CULL
     Candidate candidate = (Candidate)0;
     uint candidateIndex = 0;
@@ -274,7 +339,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
         vertex = baseVertex + meshletVertices[meshlet.vertexOffset + a_lane];
         position = asfloat(pagePositions.Load3(vertex * 12));
         clip = mul(float4(position, 1.0), transforms[candidate.transformIndex].worldViewProjection);
-        const float2 viewportHalf = float2(meshletHiZWidth, meshletHiZHeight) * 0.5;
+        const float2 viewportHalf = float2(meshlet_viewport()) * 0.5;
         g_screenPositions[a_lane] = project_for_facing(clip, viewportHalf);
     }
     if (a_lane < 4)
@@ -358,7 +423,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
         input.normal = asfloat(pageNormals.Load3(vertex * 12));
         input.uv = asfloat(pageUvs.Load2(vertex * 8));
         a_vertices[compact_vertex_index(a_lane, vertexMask)] =
-            make_mesh_pixel_input(transform_vertex_with_clip(input, candidate, clip), candidateIndex);
+            make_mesh_pixel_input(transform_vertex_with_clip(input, candidate, clip), candidateIndex, meshletIndex);
     }
 
     // 元の面の順序と各面の頂点順を保ち、出力頂点の詰め直しに合わせて Index を引き直す
@@ -393,7 +458,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
         input.position = asfloat(pagePositions.Load3(vertex * 12));
         input.normal = asfloat(pageNormals.Load3(vertex * 12));
         input.uv = asfloat(pageUvs.Load2(vertex * 8));
-        a_vertices[index] = make_mesh_pixel_input(transform_vertex(input, candidate), candidateIndex);
+        a_vertices[index] = make_mesh_pixel_input(transform_vertex(input, candidate), candidateIndex, meshletIndex);
     }
     for (uint index = a_lane; index < meshlet.triangleCount; index += k_meshShaderThreads)
     {

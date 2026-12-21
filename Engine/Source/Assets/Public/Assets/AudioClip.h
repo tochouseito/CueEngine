@@ -10,6 +10,10 @@
 
 namespace cue
 {
+// PCM は全量を読む。CookGameAssets.ps1 の同じ境界を取り込み・Pack・再生でも保証する
+inline constexpr std::uint64_t k_maxWaveBytes = 16ull * 1024 * 1024;
+inline constexpr std::uint64_t k_maxAudioStreamBytes = 1024ull * 1024 * 1024;
+
 enum class AudioEncoding
 {
     WavPcm,

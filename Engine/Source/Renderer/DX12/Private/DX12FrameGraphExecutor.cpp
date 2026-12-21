@@ -71,23 +71,7 @@ bool native_state(FrameGraphResourceState a_state, D3D12_RESOURCE_STATES &a_nati
 /// @brief 外部 Texture の論理 Format と Native Format の一致を検証する
 bool matches_format(GpuTexture2DDesc a_desc, DXGI_FORMAT a_native) noexcept
 {
-    switch (a_desc.format)
-    {
-    case GpuTextureFormat::Rgba8Unorm:
-        return a_native == DXGI_FORMAT_R8G8B8A8_UNORM;
-    case GpuTextureFormat::Bgra8Unorm:
-        return a_native == DXGI_FORMAT_B8G8R8A8_UNORM;
-    case GpuTextureFormat::Rgba16Float:
-        return a_native == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case GpuTextureFormat::R32Float:
-        return a_native == DXGI_FORMAT_R32_FLOAT;
-    case GpuTextureFormat::Rg32Uint:
-        return a_native == DXGI_FORMAT_R32G32_UINT;
-    case GpuTextureFormat::D32Float:
-        return a_native == (a_desc.isShaderReadable ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_D32_FLOAT);
-    default:
-        return false;
-    }
+    return a_native != DXGI_FORMAT_UNKNOWN && a_native == native_resource_format(a_desc);
 }
 
 /// @brief 使用時と Graph 境界の State に必要な Resource Flag を確認する

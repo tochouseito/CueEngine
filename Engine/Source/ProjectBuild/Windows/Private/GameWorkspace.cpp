@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <Foundation/JsonString.h>
 #include <Foundation/Utf8.h>
 #include <Platform/FileSystem.h>
 #include <Project/Project.h>
@@ -24,46 +25,28 @@ constexpr std::size_t k_maxWorkspaceBytes = 64 * 1024;
 Result<void> validate_parent_directories(IFileSystem &a_files, const Path &a_path)
 {
     if (!a_path.is_absolute())
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.absolute_path"});
+    }
     auto current = a_path;
     for (;;)
     {
         auto info = a_files.stat(current);
         if (!info.has_value())
+        {
             return Result<void>::failure(*info.try_error());
+        }
         if (*info.try_value() && (**info.try_value()).type != FileType::Directory)
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.directory_kind"});
+        }
         const auto parent = current.parent();
         if (parent.utf8() == current.utf8())
+        {
             return Result<void>::success();
+        }
         current = parent;
     }
-}
-
-/// @brief 文字列を JSON の所有値へ変換し、Path の引用符や制御文字を構文として扱わせない
-std::string quoted(std::string_view a_text)
-{
-    constexpr char digits[] = "0123456789abcdef";
-    std::string output = "\"";
-    for (const auto character : a_text)
-    {
-        const auto value = static_cast<unsigned char>(character);
-        if (character == '"' || character == '\\')
-        {
-            output += '\\';
-            output += character;
-        }
-        else if (value < 32)
-        {
-            output += "\\u00";
-            output += digits[value >> 4];
-            output += digits[value & 15];
-        }
-        else
-            output += character;
-    }
-    output += '"';
-    return output;
 }
 
 /// @brief Preset の Macro として Path を再解釈する入力を受け付けない
@@ -79,19 +62,29 @@ Result<std::string> read_text(IFileSystem &a_files, const Path &a_path)
 {
     auto valid = validate_parent_directories(a_files, a_path.parent());
     if (!valid.has_value())
+    {
         return Result<std::string>::failure(*valid.try_error());
+    }
     auto info = a_files.stat(a_path);
     if (!info.has_value())
+    {
         return Result<std::string>::failure(*info.try_error());
+    }
     if (!*info.try_value() || (**info.try_value()).type != FileType::Regular)
+    {
         return Result<std::string>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.file_kind"});
+    }
     auto bytes = a_files.read_all(a_path, k_maxWorkspaceBytes);
     if (!bytes.has_value())
+    {
         return Result<std::string>::failure(*bytes.try_error());
+    }
     const auto &data = *bytes.try_value();
     std::string text(data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size());
     if (!is_valid_utf8_text(text))
+    {
         return Result<std::string>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.utf8"});
+    }
     return Result<std::string>::success(std::move(text));
 }
 
@@ -100,7 +93,9 @@ Result<void> write_new(IFileSystem &a_files, const Path &a_path, std::string_vie
 {
     auto opened = a_files.open(a_path, {FileAccess::Write, FileCreation::CreateNew});
     if (!opened.has_value())
+    {
         return Result<void>::failure(*opened.try_error());
+    }
     a_created = true;
     auto file = opened.take_value();
     auto remaining = std::as_bytes(std::span(a_text.data(), a_text.size()));
@@ -108,14 +103,20 @@ Result<void> write_new(IFileSystem &a_files, const Path &a_path, std::string_vie
     {
         auto written = file->write(remaining);
         if (!written.has_value())
+        {
             return Result<void>::failure(*written.try_error());
+        }
         if (*written.try_value() == 0 || *written.try_value() > remaining.size())
+        {
             return Result<void>::failure({ErrorCategory::PlatformFailure, "GameWorkspace.short_write"});
+        }
         remaining = remaining.subspan(*written.try_value());
     }
     auto flushed = file->flush();
     if (!flushed.has_value())
+    {
         return flushed;
+    }
     return file->close();
 }
 
@@ -124,25 +125,25 @@ std::string user_presets(const Project &a_project, const Path &a_engineRoot, con
                          const Path &a_appTree, std::string_view a_platform, std::string_view a_architecture,
                          const Path &a_toolchain, const Path &a_distributionPrefix)
 {
-    std::string text = "{\n    \"version\": 9,\n    \"vendor\": {\n        " + quoted(k_vendor) +
-                       ": {\n            \"projectId\": " + quoted(a_project.descriptor().projectId) +
+    std::string text = "{\n    \"version\": 9,\n    \"vendor\": {\n        " + cue::quote_json_string(k_vendor) +
+                       ": {\n            \"projectId\": " + cue::quote_json_string(a_project.descriptor().projectId) +
                        "\n        }\n    },\n    \"configurePresets\": [\n";
     const auto append = [&](std::string_view a_name, const Path &a_tree, bool a_isApp)
     {
         text +=
-            "        {\n            \"name\": " + quoted(a_name) +
-            ",\n            \"inherits\": \"windows-vs2026\",\n            \"binaryDir\": " + quoted(a_tree.utf8()) +
+            "        {\n            \"name\": " + cue::quote_json_string(a_name) +
+            ",\n            \"inherits\": \"windows-vs2026\",\n            \"binaryDir\": " + cue::quote_json_string(a_tree.utf8()) +
             ",\n            \"cacheVariables\": {\n                \"CUE_ENGINE_ROOT\": " +
-            quoted(a_engineRoot.utf8()) +
-            ",\n                \"CUE_GAME_PROJECT\": " + quoted(a_project.file().utf8()) +
-            ",\n                \"CUE_GAME_PLATFORM\": " + quoted(a_platform) +
-            ",\n                \"CUE_GAME_ARCHITECTURE\": " + quoted(a_architecture) +
+            cue::quote_json_string(a_engineRoot.utf8()) +
+            ",\n                \"CUE_GAME_PROJECT\": " + cue::quote_json_string(a_project.file().utf8()) +
+            ",\n                \"CUE_GAME_PLATFORM\": " + cue::quote_json_string(a_platform) +
+            ",\n                \"CUE_GAME_ARCHITECTURE\": " + cue::quote_json_string(a_architecture) +
              ",\n                \"CUE_GAME_BUILD_APP\": " + (a_isApp ? "true" : "false") +
-             ",\n                \"CMAKE_TOOLCHAIN_FILE\": " + quoted(a_toolchain.utf8()) +
+             ",\n                \"CMAKE_TOOLCHAIN_FILE\": " + cue::quote_json_string(a_toolchain.utf8()) +
              ",\n                \"BUILD_TESTING\": false,\n                \"CUE_BUILD_PERFORMANCE_TOOLS\": false";
         if (!a_distributionPrefix.is_empty())
         {
-            text += ",\n                \"CMAKE_PREFIX_PATH\": " + quoted(a_distributionPrefix.utf8()) +
+            text += ",\n                \"CMAKE_PREFIX_PATH\": " + cue::quote_json_string(a_distributionPrefix.utf8()) +
                     ",\n                \"CUE_DISTRIBUTION_BUILD\": true";
         }
         text += "\n            }\n        }";
@@ -157,10 +158,12 @@ std::string user_presets(const Project &a_project, const Path &a_engineRoot, con
         for (const auto *configuration : {"Debug", "Development", "Release"})
         {
             if (!isFirst)
+            {
                 text += ",\n";
+            }
             isFirst = false;
-            text += "        { \"name\": " + quoted(std::string(preset) + '-' + configuration) +
-                    ", \"configurePreset\": " + quoted(preset) + ", \"configuration\": " + quoted(configuration) + " }";
+            text += "        { \"name\": " + cue::quote_json_string(std::string(preset) + '-' + configuration) +
+                    ", \"configurePreset\": " + cue::quote_json_string(preset) + ", \"configuration\": " + cue::quote_json_string(configuration) + " }";
         }
     }
     return text + "\n    ]\n}\n";
@@ -202,23 +205,31 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
         {
             auto valid = validate_parent_directories(a_files, directory);
             if (!valid.has_value())
+            {
                 return valid;
+            }
         }
         auto userFile = a_workspace.join("CMakeUserPresets.json");
         if (!userFile.has_value())
+        {
             return Result<void>::failure(*userFile.try_error());
+        }
         auto userInfo = a_files.stat(*userFile.try_value());
         if (!userInfo.has_value())
+        {
             return Result<void>::failure(*userInfo.try_error());
+        }
         std::optional<std::string> previous;
         if (*userInfo.try_value())
         {
             auto text = read_text(a_files, *userFile.try_value());
             if (!text.has_value())
+            {
                 return Result<void>::failure(*text.try_error());
+            }
             previous = text.take_value();
-            if (previous->find(quoted(k_vendor)) == std::string::npos ||
-                previous->find("\"projectId\": " + quoted(a_project.descriptor().projectId)) == std::string::npos)
+            if (previous->find(cue::quote_json_string(k_vendor)) == std::string::npos ||
+                previous->find("\"projectId\": " + cue::quote_json_string(a_project.descriptor().projectId)) == std::string::npos)
                 return Result<void>::failure({ErrorCategory::InvalidState, "GameWorkspace.foreign_user_presets"});
         }
         for (const auto *name : {"CMakeLists.txt", "CMakePresets.json"})
@@ -226,45 +237,65 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
             auto destination = a_workspace.join(name);
             auto source = a_engineRoot.join(std::string("Templates/GameWorkspace/") + name);
             if (!destination.has_value() || !source.has_value())
+            {
                 return Result<void>::failure(destination.has_value() ? *source.try_error() : *destination.try_error());
+            }
             auto info = a_files.stat(*destination.try_value());
             if (!info.has_value())
+            {
                 return Result<void>::failure(*info.try_error());
+            }
             if (*info.try_value())
             {
                 if ((**info.try_value()).type != FileType::Regular)
+                {
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.file_kind"});
+                }
                 continue;
             }
             auto text = read_text(a_files, *source.try_value());
             if (!text.has_value())
+            {
                 return Result<void>::failure(*text.try_error());
+            }
             pending.push_back({destination.take_value(), text.take_value()});
         }
         auto presets = user_presets(a_project, a_engineRoot, a_ideTree, a_appTree, a_platform, a_architecture,
                                     a_toolchain, a_distributionPrefix);
         if (presets.size() > k_maxWorkspaceBytes)
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameWorkspace.preset_size"});
+        }
         if (!previous)
+        {
             pending.push_back({*userFile.try_value(), std::move(presets)});
+        }
         for (auto &item : pending)
         {
             auto written = write_new(a_files, item.path, item.text, item.isCreated);
             if (!written.has_value())
+            {
                 return fail(*written.try_error());
+            }
         }
         if (previous && *previous != presets)
         {
             auto latest = read_text(a_files, *userFile.try_value());
             if (!latest.has_value())
+            {
                 return fail(*latest.try_error());
+            }
             if (*latest.try_value() != *previous)
+            {
                 return fail({ErrorCategory::InvalidState, "GameWorkspace.user_presets_changed"});
+            }
             // 管理するローカル値は原子的に差し替え、失敗時の旧 Preset は FileSystem が保持する
             auto saved =
                 a_files.replace_file(*userFile.try_value(), std::as_bytes(std::span(presets.data(), presets.size())));
             if (!saved.has_value())
+            {
                 return fail(*saved.try_error());
+            }
         }
         return Result<void>::success();
     }

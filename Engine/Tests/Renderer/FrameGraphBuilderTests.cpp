@@ -2,9 +2,202 @@
 
 #include <cstdint>
 
+namespace
+{
+/// @brief 未使用の依存鎖を除外し、外部出力・明示依存・副作用を残して寿命を再計算する
+bool check_live_passes()
+{
+    using namespace cue;
+    auto created = FrameGraphBuilder::create();
+    if (!created.has_value())
+    {
+        return false;
+    }
+    auto builder = created.take_value();
+    auto unused = builder->create_inferred_buffer("Scratch", 1024);
+    auto color = builder->create_inferred_texture2d("Color", {16, 16});
+    auto external = builder->import_texture2d("Output", {16, 16}, FrameGraphResourceState::Common,
+                                              FrameGraphResourceState::Common);
+    auto seed = builder->add_pass("Seed");
+    auto dead = builder->add_pass("Dead");
+    auto prerequisite = builder->add_pass("Explicit");
+    auto overwritten = builder->add_pass("Overwritten");
+    auto writer = builder->add_pass("Writer");
+    auto sink = builder->add_pass("Output");
+    auto observed = builder->add_pass("SideEffect");
+    if (!unused.has_value() || !color.has_value() || !external.has_value() || !seed.has_value() || !dead.has_value() ||
+        !prerequisite.has_value() || !overwritten.has_value() || !writer.has_value() || !sink.has_value() ||
+        !observed.has_value() || builder->allow_pass_culling().has_value())
+    {
+        return false;
+    }
+    for (auto pass : {*seed.try_value(), *dead.try_value(), *prerequisite.try_value(), *overwritten.try_value(),
+                      *writer.try_value(), *sink.try_value()})
+    {
+        if (!builder->allow_pass_culling(pass).has_value())
+        {
+            return false;
+        }
+    }
+    const auto scratch = unused.take_value();
+    const auto target = color.take_value();
+    const auto output = external.take_value();
+    const auto draw = writer.take_value();
+    const auto present = sink.take_value();
+    if (!builder->use(seed.take_value(), scratch, FrameGraphAccess::Write, FrameGraphResourceState::UnorderedAccess)
+             .has_value() ||
+        !builder->use(dead.take_value(), scratch, FrameGraphAccess::Read, FrameGraphResourceState::ShaderRead)
+             .has_value() ||
+        !builder->write_attachment(overwritten.take_value(), target, {FrameGraphLoad::Clear}).has_value() ||
+        !builder->write_attachment(draw, target, {FrameGraphLoad::Discard}).has_value() ||
+        !builder->depends_on(draw, prerequisite.take_value()).has_value() ||
+        !builder->use(present, target, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead).has_value() ||
+        !builder->use(present, output, FrameGraphAccess::Write, FrameGraphResourceState::CopyDestination).has_value())
+    {
+        return false;
+    }
+    auto built = builder->build();
+    if (!built.has_value())
+    {
+        return false;
+    }
+    const auto plan = built.take_value();
+    const auto &passes = plan.passes();
+    const auto &desc = plan.resources()[target.index];
+    return plan.declared_pass_count() == 7 && passes.size() == 4 && passes[0].name == "Explicit" &&
+           passes[1].handle.index == draw.index && passes[1].dependencies.size() == 1 &&
+           passes[1].dependencies.front().index == passes[0].handle.index &&
+           passes[1].uses.front().attachment->store == FrameGraphStore::Preserve &&
+           passes[2].dependencies.size() == 1 && passes[2].dependencies.front().index == draw.index &&
+           passes[3].name == "SideEffect" && !plan.resources()[scratch.index].firstUse && plan.alias_slots().size() == 1 &&
+           desc.firstUse == 1 && desc.lastUse == 2 && desc.firstUseState == FrameGraphResourceState::RenderTarget &&
+           desc.textureDesc.isRenderTarget && desc.textureDesc.isShaderReadable;
+}
+
+/// @brief Depth の最初の Preserve と Discard 後の読み出しを拒否し、使い捨て出力を判定する
+bool check_attachments()
+{
+    using namespace cue;
+    auto created = FrameGraphBuilder::create();
+    if (!created.has_value())
+    {
+        return false;
+    }
+    auto builder = created.take_value();
+    auto depth = builder->create_inferred_texture2d("Depth", {16, 16, 1, GpuTextureFormat::D32Float});
+    auto color = builder->create_inferred_texture2d("Color", {16, 16});
+    auto write = builder->add_pass("Write");
+    auto read = builder->add_pass("Read");
+    if (!depth.has_value() || !color.has_value() || !write.has_value() || !read.has_value())
+    {
+        return false;
+    }
+    const auto z = depth.take_value();
+    const auto target = color.take_value();
+    const auto writer = write.take_value();
+    const auto reader = read.take_value();
+    if (!builder->write_attachment(writer, z, {FrameGraphLoad::Clear}).has_value() ||
+        !builder->write_attachment(writer, target, {FrameGraphLoad::Clear, FrameGraphStore::Discard}).has_value())
+    {
+        return false;
+    }
+    auto first = builder->build();
+    if (!first.has_value() ||
+        first.try_value()->passes().front().uses.front().attachment->store != FrameGraphStore::Discard ||
+        !builder->use(reader, z, FrameGraphAccess::Read, FrameGraphResourceState::ShaderRead).has_value())
+    {
+        return false;
+    }
+    auto second = builder->build();
+    if (!second.has_value() || !second.try_value()->resources()[z.index].textureDesc.isShaderReadable ||
+        second.try_value()->passes().front().uses.front().attachment->store != FrameGraphStore::Preserve ||
+        !builder->use(reader, target, FrameGraphAccess::Read, FrameGraphResourceState::CopySource).has_value() ||
+        builder->build().has_value())
+    {
+        return false;
+    }
+    auto fresh = FrameGraphBuilder::create();
+    if (!fresh.has_value())
+    {
+        return false;
+    }
+    auto invalid = fresh.take_value();
+    auto transient = invalid->create_inferred_texture2d("Color", {8, 8});
+    auto pass = invalid->add_pass("Preserve");
+    return transient.has_value() && pass.has_value() &&
+           invalid->write_attachment(pass.take_value(), transient.take_value(), {FrameGraphLoad::Preserve}).has_value() &&
+           !invalid->build().has_value();
+}
+
+/// @brief 独立した Graphics 処理を Compute の Fence 待ちより先に提出できることを確認する
+bool check_async_schedule()
+{
+    using namespace cue;
+    auto created = FrameGraphBuilder::create();
+    if (!created.has_value())
+    {
+        return false;
+    }
+    auto builder = created.take_value();
+    builder->set_async_compute_enabled(true);
+    auto uploaded = builder->import_buffer("Upload", {64, GpuMemoryUsage::Upload});
+    auto readback = builder->import_buffer("Readback", {64, GpuMemoryUsage::Readback});
+    auto indirect = builder->create_inferred_buffer("Indirect", 64);
+    auto scratch = builder->create_inferred_buffer("ComputeScratch", 64);
+    auto staging = builder->create_inferred_buffer("GraphicsScratch", 64);
+    auto compute = builder->add_pass("Classify", QueueType::Compute);
+    auto independent = builder->add_pass("Independent");
+    auto consumer = builder->add_pass("Draw");
+    auto consumer2 = builder->add_pass("Draw2");
+    if (!uploaded.has_value() || !readback.has_value() || !indirect.has_value() || !scratch.has_value() ||
+        !staging.has_value() || !compute.has_value() || !independent.has_value() || !consumer.has_value() ||
+        !consumer2.has_value())
+    {
+        return false;
+    }
+    const auto producer = compute.take_value();
+    const auto args = indirect.take_value();
+    if (!builder->use(producer, args, FrameGraphAccess::Write, FrameGraphResourceState::UnorderedAccess).has_value() ||
+        !builder->use(producer, scratch.take_value(), FrameGraphAccess::Write, FrameGraphResourceState::UnorderedAccess)
+             .has_value() ||
+        !builder->use(independent.take_value(), staging.take_value(), FrameGraphAccess::Write,
+                      FrameGraphResourceState::CopyDestination).has_value() ||
+        !builder->use(consumer.take_value(), args, FrameGraphAccess::Read, FrameGraphResourceState::IndirectArgument)
+             .has_value() ||
+        !builder->use(consumer2.take_value(), args, FrameGraphAccess::Read, FrameGraphResourceState::IndirectArgument)
+             .has_value())
+    {
+        return false;
+    }
+    auto built = builder->build();
+    if (!built.has_value())
+    {
+        return false;
+    }
+    const auto plan = built.take_value();
+    return plan.resources()[args.index].bufferDesc.isUnorderedAccess &&
+           plan.resources()[uploaded.try_value()->index].initialState == FrameGraphResourceState::GenericRead &&
+           plan.resources()[readback.try_value()->index].initialState == FrameGraphResourceState::CopyDestination &&
+           plan.alias_slots().size() == 3 && plan.passes().size() == 4 && plan.passes()[1].dependencies.empty() &&
+           plan.passes()[2].startsSubmission && !plan.passes()[3].startsSubmission;
+}
+} // namespace
+
 /// @brief 依存順、寿命、Graph 境界、未初期化読み取りと循環を検証する
 int main()
 {
+    if (!check_live_passes())
+    {
+        return 47;
+    }
+    if (!check_attachments())
+    {
+        return 48;
+    }
+    if (!check_async_schedule())
+    {
+        return 49;
+    }
     auto builderResult = cue::FrameGraphBuilder::create();
     auto foreignResult = cue::FrameGraphBuilder::create();
     if (!builderResult.has_value() || !foreignResult.has_value())

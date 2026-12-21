@@ -139,6 +139,11 @@ class IFileSystem
     /// @brief 読取り専用の既存ファイルを開き、位置指定の非同期読込に使える Handle を返す
     /// Open 自体は同期実行する。非対応の実装は失敗を返す
     [[nodiscard]] virtual Result<std::unique_ptr<IAsyncFile>> open_async(const Path &a_path);
+    /// @brief この FileSystem で位置指定読込を同期経路に移した実績を返す。任意 Thread から呼べる
+    [[nodiscard]] virtual bool uses_synchronous_read_fallback() const noexcept
+    {
+        return false;
+    }
     /// @brief 上限まで読み、EOF 前の Size 変化と Close 失敗を Error にする
     [[nodiscard]] Result<std::vector<std::byte>> read_all(const Path &a_path,
                                                           std::size_t a_maxBytes = 64 * 1024 * 1024);

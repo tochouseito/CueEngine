@@ -7,6 +7,8 @@
 #include <string>
 #include <utility>
 
+#include <Profiler/TransferTrace.h>
+
 namespace cue::dx12
 {
 namespace
@@ -237,6 +239,9 @@ void DX12TextureUpload::record(ID3D12GraphicsCommandList &a_list) const
         target.SubresourceIndex = index;
         a_list.CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
     }
+#if defined(CUE_ENABLE_TRACYX)
+    trace_copy_recorded(destination->source->data.mip_bytes().size());
+#endif
 }
 
 DX12TexturePool::DX12TexturePool(std::uint64_t a_budgetBytes, bool a_useExtendedTable) noexcept

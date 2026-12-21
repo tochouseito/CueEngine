@@ -78,20 +78,28 @@ Result<FileInfo> inspect_source(IFileSystem &a_files, const Path &a_root, const 
     {
         auto info = a_files.stat(parent);
         if (!info.has_value())
+        {
             return Result<FileInfo>::failure(*info.try_error());
+        }
         const auto &value = *info.try_value();
         if (!value || value->type != FileType::Directory)
             return Result<FileInfo>::failure(
                 {ErrorCategory::InvalidArgument, "ObjImporter.directory:" + parent.utf8()});
         if (parent.utf8() == root)
+        {
             break;
+        }
     }
     auto found = a_files.stat(a_path);
     if (!found.has_value())
+    {
         return Result<FileInfo>::failure(*found.try_error());
+    }
     const auto &info = *found.try_value();
     if (!info || info->type != FileType::Regular)
+    {
         return Result<FileInfo>::failure({ErrorCategory::InvalidArgument, "ObjImporter.missing_source:" + path});
+    }
     return Result<FileInfo>::success(*info);
 }
 
@@ -143,14 +151,22 @@ class ObjIo final : public Assimp::IOSystem
             return nullptr;
         auto resolved = resolve(a_path);
         if (!resolved.has_value())
+        {
             return fail(*resolved.try_error());
+        }
         const auto &path = *resolved.try_value();
         auto info = inspect_source(m_files, m_root, path);
         if (!info.has_value())
+        {
             return fail(*info.try_error());
+        }
         const bool isMaterial = path.utf8() != m_source.utf8();
         if (!isMaterial)
         {
+            if (info.try_value()->size > m_maxSourceBytes)
+            {
+                return fail({ErrorCategory::InvalidArgument, "ObjImporter.source_budget"});
+            }
             auto bytes = m_files.read_all(path, m_maxSourceBytes);
             if (!bytes.has_value())
             {
@@ -210,7 +226,9 @@ class ObjIo final : public Assimp::IOSystem
     Result<Path> resolve(const char *a_value) const
     {
         if (!a_value)
+        {
             return Result<Path>::failure({ErrorCategory::InvalidArgument, "ObjImporter.input_path"});
+        }
         auto path = m_source.parent().join(a_value);
         if (path.has_value() && path.try_value()->utf8() != m_source.utf8() &&
             !has_extension(*path.try_value(), ".mtl"))
@@ -225,7 +243,9 @@ class ObjIo final : public Assimp::IOSystem
     Assimp::IOStream *fail(Error a_error)
     {
         if (!m_error)
+        {
             m_error = std::move(a_error);
+        }
         return nullptr;
     }
 
@@ -253,6 +273,14 @@ struct SourceMaterial final
     std::span<const std::byte> metallicRoughnessPng;
     // OBJ/MTL に Alpha の出典はなく、GLB のみ元の透過モードを持つ
     std::optional<MaterialAlpha> alpha;
+    std::optional<detail::GlbSurface> surface;
+
+    /// @brief 参照のある 2D Map は全て同じ UV0 を必要とする
+    [[nodiscard]] bool requires_uv() const noexcept
+    {
+        return externalTexture || !embeddedPng.empty() || !metallicRoughnessPng.empty() ||
+               (surface && (!surface->normal.empty() || !surface->emissive.empty() || !surface->occlusion.empty()));
+    }
 };
 
 /// @brief Model の Geometry と Material の対応を保持し、GLB の PNG だけ Importer から借りる
@@ -283,7 +311,9 @@ Result<std::optional<Path>> resolve_texture(IFileSystem &a_files, const Path &a_
         return TextureResult::failure({ErrorCategory::InvalidArgument, "SceneImporter.base_color_texture"});
     }
     if (!a_isFbx && !a_io.material_path())
+    {
         return TextureResult::failure({ErrorCategory::InvalidArgument, "ObjImporter.texture_without_mtl"});
+    }
     auto relative = Path::create(name.C_Str());
     if (!relative.has_value() || relative.try_value()->is_absolute() ||
         (!has_extension(*relative.try_value(), ".png") && !(a_isFbx && has_extension(*relative.try_value(), ".dds"))))
@@ -294,12 +324,18 @@ Result<std::optional<Path>> resolve_texture(IFileSystem &a_files, const Path &a_
     }
     auto joined = a_obj.parent().join(*relative.try_value());
     if (!joined.has_value())
+    {
         return TextureResult::failure(*joined.try_error());
+    }
     auto info = inspect_source(a_files, a_root, *joined.try_value());
     if (!info.has_value())
+    {
         return TextureResult::failure(*info.try_error());
+    }
     if (info.try_value()->size == 0 || info.try_value()->size > k_maxTextureSourceBytes)
+    {
         return TextureResult::failure({ErrorCategory::InvalidArgument, "ObjImporter.texture_size"});
+    }
     return TextureResult::success(joined.take_value());
 }
 
@@ -439,8 +475,7 @@ Result<ModelSubMesh> append_geometry(const aiMesh &a_source, SourceMaterial &a_m
     using SubMeshResult = Result<ModelSubMesh>;
     const bool hasUv = a_source.HasTextureCoords(0);
     if (!a_source.HasPositions() || !a_source.HasNormals() || !a_source.HasFaces() ||
-        ((a_material.externalTexture || !a_material.embeddedPng.empty() || !a_material.metallicRoughnessPng.empty()) &&
-         !hasUv))
+        (a_material.requires_uv() && !hasUv))
     {
         return SubMeshResult::failure({ErrorCategory::InvalidArgument, "ObjImporter.vertex_streams"});
     }
@@ -638,7 +673,7 @@ Result<SourceMaterial> read_glb_material(const aiScene &a_scene, unsigned int a_
     auto value = material.take_value();
     return Result<SourceMaterial>::success({std::move(value.key), std::move(value.name), value.color,
                                            std::nullopt, true, value.png, value.metallicRoughness,
-                                           value.metallicRoughnessPng, value.alpha});
+                                           value.metallicRoughnessPng, value.alpha, value.surface});
 }
 
 /// @brief 静的 GLB だけ Node の配置を焼き込み、Skinned Mesh は骨格と元の頂点を Model に渡す
@@ -665,6 +700,10 @@ Result<SourceGeometry> parse_glb(IFileSystem &a_files, const Path &a_root, const
     if (!info.has_value())
     {
         return Result<SourceGeometry>::failure(*info.try_error());
+    }
+    if (info.try_value()->size > k_maxModelSourceBytes)
+    {
+        return Result<SourceGeometry>::failure({ErrorCategory::InvalidArgument, "ObjImporter.source_budget"});
     }
     const auto bytes = a_files.read_all(a_source, k_maxModelSourceBytes);
     if (!bytes.has_value())
@@ -965,8 +1004,7 @@ Result<void> partition_mesh(const SceneMeshRef &a_source, const SourceMaterial &
 {
     const auto &source = *a_source.mesh;
     const bool hasUv = source.HasTextureCoords(0);
-    if (!hasUv &&
-        (a_material.externalTexture || !a_material.embeddedPng.empty() || !a_material.metallicRoughnessPng.empty()))
+    if (!hasUv && a_material.requires_uv())
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneImporter.texture_requires_uv:" +
                                                                      a_material.name});
@@ -1150,7 +1188,9 @@ Result<std::string> reserve_id(const AssetCatalog &a_catalog, const std::functio
 {
     auto id = a_generator();
     if (!id.has_value())
+    {
         return id;
+    }
     const auto &value = *id.try_value();
     const auto matches = [&](const auto &a_asset) { return a_asset.assetId == value; };
     if (!is_valid_asset_id(value) || std::ranges::find(a_reserved, value) != a_reserved.end() ||
@@ -1382,6 +1422,38 @@ Result<ModelMaterialSlot> plan_material(
         registered = *found.try_value();
     }
     const bool retainExisting = (a_existing || a_legacy) && a_import == ObjMaterialImport::KeepExisting;
+    // 元ファイルに定義されない Editor の追加表面設定は再取込で失わない
+    auto surface = registered ? registered->surface : MaterialSurface{};
+    if (!retainExisting && a_source.surface)
+    {
+        // GLB の元 Material を明示的に取り込む時だけ対応する画像と係数を更新する
+        const auto &source = *a_source.surface;
+        const auto normal = plan_texture(a_files, a_catalog, a_obj, std::nullopt, source.normal,
+                                         TextureColorSpace::Linear, a_generateId, a_plan);
+        const auto emissive = plan_texture(a_files, a_catalog, a_obj, std::nullopt, source.emissive,
+                                           TextureColorSpace::Srgb, a_generateId, a_plan);
+        const auto occlusion = plan_texture(a_files, a_catalog, a_obj, std::nullopt, source.occlusion,
+                                            TextureColorSpace::Linear, a_generateId, a_plan);
+        if (!normal.has_value() || !emissive.has_value() || !occlusion.has_value())
+        {
+            return SlotResult::failure(!normal.has_value() ? *normal.try_error()
+                : !emissive.has_value() ? *emissive.try_error() : *occlusion.try_error());
+        }
+        surface.normalTexture = *normal.try_value();
+        surface.emissiveTexture = *emissive.try_value();
+        surface.occlusionTexture = *occlusion.try_value();
+        surface.layers.emissive = source.layers.emissive;
+        surface.layers.normalScale = source.layers.normalScale;
+        surface.layers.occlusionStrength = source.layers.occlusionStrength;
+        surface.layers.clearCoat = source.layers.clearCoat;
+        surface.layers.coatRoughness = source.layers.coatRoughness;
+    }
+    if (!a_source.hasUv && (surface.normalTexture || surface.emissiveTexture || surface.occlusionTexture ||
+                            surface.anisotropyTexture || surface.coatNormalTexture))
+    {
+        return SlotResult::failure({ErrorCategory::InvalidArgument,
+            "ObjImporter.retained_material_requires_uv: " + a_obj.utf8() + " / " + a_source.name});
+    }
     if (retainExisting)
     {
         if (registered && (registered->baseColorTexture || registered->metallicRoughnessTexture) && !a_source.hasUv)
@@ -1450,7 +1522,7 @@ Result<ModelMaterialSlot> plan_material(
     const auto alpha = a_source.alpha.value_or(registered ? registered->alpha : MaterialAlpha{});
     const auto alphaOverride = registered ? registered->alphaOverride : std::optional<MaterialAlpha>{};
     auto text = serialize_material_asset({*slot.materialAssetId, *path.try_value(), color, texture.take_value(),
-                                          properties, map.take_value(), alpha, alphaOverride});
+                                          properties, map.take_value(), alpha, alphaOverride, surface});
     const auto planned = std::ranges::find_if(a_plan.materials, [&](const MaterialWrite &a_write)
     { return a_write.path.utf8() == path.try_value()->utf8(); });
     if (planned != a_plan.materials.end())

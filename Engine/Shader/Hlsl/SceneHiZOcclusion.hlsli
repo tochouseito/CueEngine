@@ -26,7 +26,7 @@ bool project_corner(float3 position, row_major float4x4 transform, out float3 nd
 
 // Return true only if every sample that can cover the sphere lies in front of it.
 bool hiz_is_occluded(float4 sphere, row_major float4x4 transform, uint2 a_size, uint a_levelCount,
-                     StructuredBuffer<float> a_depthPyramid)
+                     StructuredBuffer<float> a_depthPyramid, uint a_offset = 0u)
 {
     if (!(sphere.w > 0.0f) || !all(isfinite(sphere)) || any(a_size == 0u) || a_levelCount == 0)
     {
@@ -67,7 +67,7 @@ bool hiz_is_occluded(float4 sphere, row_major float4x4 transform, uint2 a_size, 
     uint2 levelSize = (uint2(a_size.x, a_size.y) + 3u) / 4u;
     uint2 first = uint2(lower / 4.0f);
     uint2 last = uint2(upper / 4.0f);
-    uint offset = 0;
+    uint offset = a_offset;
     for (uint level = 1; level < a_levelCount && any(last - first > 1u); ++level)
     {
         offset += levelSize.x * levelSize.y;

@@ -124,7 +124,8 @@ const char *draw_object_label(const SceneObjectDescriptor &a_object, const Edito
     component(a_object.effect.has_value(), editor_icon::k_effect, a_context.text("Effect", "エフェクト"));
     component(a_object.mesh.has_value(), "\uE9FE", a_context.text("Mesh Renderer", "メッシュレンダラー"));
     component(a_object.material.has_value() || !a_object.materialSlotOverrides.empty(), "\uE421",
-              a_context.text("Material", "マテリアル"));
+              a_object.material && a_object.material->isDecal ? a_context.text("Decal", "デカール")
+                                                              : a_context.text("Material", "マテリアル"));
     component(!a_object.scripts.empty(), editor_icon::k_script, a_context.text("Scripts", "スクリプト"));
     return tooltip;
 }
@@ -184,7 +185,7 @@ void draw_name_input(const SceneObjectDescriptor &a_object, EditorUiState &a_sta
     }
 }
 
-/// @brief 親を消すときだけ子孫を含むことを示し、同じ Scene の要求を一度だけ送る
+/// @brief 複数選択や親を消すときは子孫を含むことを示し、同じ Scene の要求を一度だけ送る
 void draw_delete_confirmation(const EditorUiContext &a_context, EditorUiState &a_state,
                               std::vector<EditorAction> &a_actions, bool a_shouldOpen)
 {
@@ -203,14 +204,18 @@ void draw_delete_confirmation(const EditorUiContext &a_context, EditorUiState &a
             ImGui::CloseCurrentPopup();
             return;
         }
-        ImGui::TextUnformatted(a_context.text("Delete this object and all of its children?",
-                                             "このオブジェクトとすべての子を削除しますか？"));
+        ImGui::TextUnformatted(a_state.hierarchy.deleteSelection
+            ? a_context.text("Delete all selected objects and their children?",
+                             "選択したすべてのオブジェクトとその子を削除しますか？")
+            : a_context.text("Delete this object and all of its children?",
+                             "このオブジェクトとすべての子を削除しますか？"));
         const bool confirmed = ImGui::Button(a_context.text("Delete", "削除###Delete"));
         ImGui::SameLine();
         if (confirmed)
         {
             finish_transform_input(a_state, a_actions);
             emit_editor_action(a_actions, EditorActionKind::DeleteObject, id);
+            a_actions.back().deleteSelection = a_state.hierarchy.deleteSelection;
         }
         if (ImGui::Button(a_context.text("Cancel", "キャンセル###Cancel")) || confirmed ||
             ImGui::IsKeyPressed(ImGuiKey_Escape, false))
@@ -264,6 +269,13 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
         blankStart = ImGui::GetCursorScreenPos();
     }
     const auto selected = a_document->selected_object_id();
+    const bool hasMultiple = !a_document->secondary_selection().empty();
+    if (hasMultiple)
+    {
+        ImGui::Text(a_context.text("%zu selected (Inspector edits the active object)", "%zu 件選択中（主選択のみ編集）"),
+                    a_document->secondary_selection().size() + 1);
+        blankStart = ImGui::GetCursorScreenPos();
+    }
     // 行の背景には Theme の交互色を使い、選択と Hover はその上に Selectable で描く
     constexpr auto k_rowTableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings |
                                      ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_NoPadInnerX;
@@ -346,7 +358,8 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
             }
             else
             {
-                const bool wasSelected = selected == object.objectId;
+                const bool wasSelected = a_document->is_selected(object.objectId);
+                const bool isPrimary = selected == object.objectId;
                 constexpr auto k_nodeFlags = ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_OpenOnArrow |
                                              ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_DefaultOpen;
                 const auto flags = k_nodeFlags | (hasChildren ? 0 : ImGuiTreeNodeFlags_Leaf) |
@@ -355,17 +368,31 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                 connect_to_parent();
                 const auto *tooltip =
                     ImGui::IsItemVisible() ? draw_object_label(object, a_context, labelOrigin) : nullptr;
-                bool requestedSelect = ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen() && !wasSelected;
+                const bool toggle = ImGui::GetIO().KeyCtrl;
+                auto selectionMode = toggle ? EditorSelectionMode::Toggle : EditorSelectionMode::Replace;
+                bool requestedSelect = ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen() &&
+                                       (toggle || !wasSelected || hasMultiple);
                 const bool doubleClicked = ImGui::IsItemHovered() && !ImGui::IsItemToggledOpen() &&
                                            ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-                bool requestedRename = canEdit && doubleClicked;
+                bool requestedRename = canEdit && doubleClicked && !toggle;
                 bool requestedDelete = false;
+                bool requestedDeleteSelection = false;
                 if (ImGui::BeginPopupContextItem())
                 {
                     EditorPopupScope popup;
                     ImGui::SeparatorText(object.name.c_str());
-                    requestedSelect |= ImGui::MenuItem(a_context.text("Select", "選択###Select"),
-                                                       nullptr, false, !wasSelected);
+                    if (ImGui::MenuItem(a_context.text("Select", "選択###Select"), nullptr, false,
+                                        !wasSelected || hasMultiple))
+                    {
+                        requestedSelect = true;
+                        selectionMode = EditorSelectionMode::Replace;
+                    }
+                    if (hasChildren &&
+                        ImGui::MenuItem(a_context.text("Select subtree", "子孫も選択###SelectSubtree")))
+                    {
+                        requestedSelect = true;
+                        selectionMode = toggle ? EditorSelectionMode::AddSubtree : EditorSelectionMode::Subtree;
+                    }
                     requestedRename |= ImGui::MenuItem(a_context.text("Rename", "名前を変更###Rename"),
                                                        nullptr, false, canEdit);
                     if (ImGui::MenuItem(a_context.text("Save as Prefab...", "Prefab として保存...###SaveAsPrefab"),
@@ -381,6 +408,12 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                         request_reparent(a_state, a_actions, object.objectId, {});
                     }
                     ImGui::Separator();
+                    if (hasMultiple && wasSelected)
+                    {
+                        requestedDeleteSelection = ImGui::MenuItem(
+                            a_context.text("Delete selection...", "選択をまとめて削除...###DeleteSelection"),
+                            nullptr, false, canEdit);
+                    }
                     requestedDelete =
                         ImGui::MenuItem(a_context.text("Delete", "削除###Delete"), nullptr, false, canEdit);
                 }
@@ -394,11 +427,12 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                 {
                     accept_parent_drop(a_state, a_actions, object.objectId);
                 }
-                if (requestedDelete)
+                if (requestedDelete || requestedDeleteSelection)
                 {
-                    if (hasChildren)
+                    if (hasChildren || requestedDeleteSelection)
                     {
-                        input.deleteId = object.objectId;
+                        input.deleteSelection = requestedDeleteSelection;
+                        input.deleteId = requestedDeleteSelection ? selected : std::string_view(object.objectId);
                         shouldConfirmDelete = true;
                     }
                     else
@@ -409,10 +443,11 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                 }
                 else
                 {
-                    if (requestedSelect || (requestedRename && !wasSelected))
+                    if (requestedSelect || (requestedRename && !isPrimary))
                     {
                         finish_transform_input(a_state, a_actions);
                         emit_editor_action(a_actions, EditorActionKind::SelectObject, object.objectId);
+                        a_actions.back().selectionMode = requestedRename ? EditorSelectionMode::Replace : selectionMode;
                     }
                     if (requestedRename)
                     {

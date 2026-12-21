@@ -104,6 +104,45 @@ int run_tests()
     {
         return 10;
     }
+    auto line = DX12GpuResource::create_texture1d(*device->device(), {8, 4, GpuTextureFormat::Rg16Float, 2});
+    auto volume = DX12GpuResource::create_texture3d(*device->device(), {8, 4, 8, 4, GpuTextureFormat::R32Float, true});
+    auto hdr = DX12GpuResource::create_texture2d(*device->device(), {8, 4, 3, GpuTextureFormat::Bc6hUnsignedFloat});
+    if (!line.has_value() || !volume.has_value() || !hdr.has_value() ||
+        DX12GpuResource::create_texture2d(*device->device(), {4, 4, 1, GpuTextureFormat::Bc7Unorm, true}).has_value() ||
+        DX12GpuResource::create_texture2d(*device->device(), {8, 2, 1, GpuTextureFormat::Bc6hSignedFloat}).has_value())
+    {
+        return 11;
+    }
+    auto &curve = *(*line.try_value())->resource();
+    auto &field = *(*volume.try_value())->resource();
+    if (manager->create_uav(curve).has_value() || manager->create_srv(curve, {DXGI_FORMAT_UNKNOWN, 0, 1, 1, 2}).has_value() ||
+        manager->create_srv(field, {DXGI_FORMAT_UNKNOWN, 0, 1, 1, 1}).has_value() ||
+        manager->create_uav(field, {DXGI_FORMAT_UNKNOWN, 2, 1, 2, 1}).has_value() ||
+        manager->create_uav(field, {DXGI_FORMAT_UNKNOWN, 1, 2}).has_value())
+    {
+        return 12;
+    }
+    auto lineRead = manager->create_srv(curve, {DXGI_FORMAT_UNKNOWN, 1, 0, 1, 1});
+    if (!lineRead.has_value() || !manager->release(*lineRead.try_value()).has_value())
+    {
+        return 13;
+    }
+    auto volumeWrite = manager->create_uav(field, {DXGI_FORMAT_UNKNOWN, 2, 1, 1, 1});
+    if (!volumeWrite.has_value() || !manager->gpu_handle(*volumeWrite.try_value()).has_value() ||
+        !manager->release(*volumeWrite.try_value()).has_value())
+    {
+        return 14;
+    }
+    auto volumeRead = manager->create_srv(field, {DXGI_FORMAT_UNKNOWN, 1, 3});
+    if (!volumeRead.has_value() || !manager->release(*volumeRead.try_value()).has_value())
+    {
+        return 15;
+    }
+    auto compressedRead = manager->create_srv(*(*hdr.try_value())->resource());
+    if (!compressedRead.has_value() || !manager->release(*compressedRead.try_value()).has_value())
+    {
+        return 16;
+    }
     return 0;
 }
 } // namespace

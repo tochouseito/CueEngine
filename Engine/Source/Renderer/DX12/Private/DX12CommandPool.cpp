@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -13,6 +14,7 @@
 
 #include <Windows.h>
 
+#include <DX12/DX12GpuResource.h>
 #include <DX12/DX12QueuePool.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Platform/Diagnostics.h>
@@ -113,7 +115,38 @@ Result<void> wait_for_fence(ID3D12Fence* a_fence, ID3D12Device* a_device, std::u
         CloseHandle(event);
         return Result<void>::failure(command_error("ID3D12Fence.SetEventOnCompletion", result));
     }
-    const DWORD waitResult = WaitForSingleObject(event, INFINITE);
+    // 診断の間隔を過ぎても GPU に提出済みの資源を返却しない。Device Lost だけは別の失敗として返す
+    constexpr DWORD k_progressIntervalMs = 5000;
+    DWORD waitResult = WAIT_TIMEOUT;
+    bool reported = false;
+    while (waitResult == WAIT_TIMEOUT)
+    {
+        waitResult = WaitForSingleObject(event, k_progressIntervalMs);
+        if (waitResult != WAIT_TIMEOUT)
+        {
+            break;
+        }
+        status = fence_status(*a_fence, *a_device, a_value);
+        if (!status.has_value())
+        {
+            CloseHandle(event);
+            return Result<void>::failure(std::move(*status.try_error()));
+        }
+        if (*status.try_value())
+        {
+            waitResult = WAIT_OBJECT_0;
+            break;
+        }
+        if (!reported)
+        {
+            char message[240]{};
+            std::snprintf(message, sizeof(message), "GPU の完了を待っています。Fence=%p 目標=%llu 現在=%llu",
+                          static_cast<void *>(a_fence), static_cast<unsigned long long>(a_value),
+                          static_cast<unsigned long long>(a_fence->GetCompletedValue()));
+            report_log("DX12CommandCompletion", message, LogLevel::Warning);
+            reported = true;
+        }
+    }
     const DWORD waitError = waitResult == WAIT_OBJECT_0 ? ERROR_SUCCESS : GetLastError();
     CloseHandle(event);
     if (waitResult != WAIT_OBJECT_0)
@@ -223,6 +256,18 @@ Result<std::unique_ptr<DX12GpuCommandContext>> DX12GpuCommandContext::create(ID3
         return ContextResult::failure(command_error("ID3D12Device.CreateCommandList", listResult));
     }
 
+    // 対応 Driver でのみ拡張 List を借りる。旧 OS や非対応 Adapter では従来の Barrier を維持する
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+    if (a_type == QueueType::Graphics &&
+        SUCCEEDED(a_device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) &&
+        options.EnhancedBarriersSupported)
+    {
+        if (FAILED(context->m_list.As(&context->m_barrierList)))
+        {
+            context->m_barrierList.Reset();
+        }
+    }
+
     // 同種類の Context を Debug Layer と PIX 上で識別できるようにする
     const wchar_t* typeName = a_type == QueueType::Graphics ? L"Graphics" :
                               a_type == QueueType::Compute ? L"Compute" : L"Copy";
@@ -285,6 +330,152 @@ Result<void> DX12GpuCommandContext::close()
 ID3D12GraphicsCommandList* DX12GpuCommandContext::command_list() const noexcept
 {
     return m_state == CommandState::Recording ? m_list.Get() : nullptr;
+}
+
+namespace
+{
+/// @brief Texture の使用状態を GPU の同期範囲、アクセスと配置に分離する
+struct TextureAccess final
+{
+    D3D12_BARRIER_SYNC sync;
+    D3D12_BARRIER_ACCESS access;
+    D3D12_BARRIER_LAYOUT layout;
+};
+
+/// @brief 共通経路で扱う単一 Plane の用途に限定し、旧 API の場合にも同じ制限を適用する
+bool resolve_texture_access(const D3D12_RESOURCE_DESC &a_desc, D3D12_RESOURCE_STATES a_state, TextureAccess &a_out)
+{
+    if (a_state == (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
+        a_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE || a_state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+    {
+        a_out = {D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                 D3D12_BARRIER_LAYOUT_SHADER_RESOURCE};
+        return (a_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 && a_desc.Format != DXGI_FORMAT_D32_FLOAT;
+    }
+    switch (a_state)
+    {
+    case D3D12_RESOURCE_STATE_COMMON:
+        a_out = {D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON};
+        return true;
+    case D3D12_RESOURCE_STATE_COPY_DEST:
+        a_out = {D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST};
+        return true;
+    case D3D12_RESOURCE_STATE_COPY_SOURCE:
+        a_out = {D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE};
+        return true;
+    case D3D12_RESOURCE_STATE_RENDER_TARGET:
+        a_out = {D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                 D3D12_BARRIER_LAYOUT_RENDER_TARGET};
+        return (a_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+    case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
+        a_out = {D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS};
+        return (a_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    case D3D12_RESOURCE_STATE_DEPTH_WRITE:
+        a_out = {D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                 D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE};
+        return (a_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    case D3D12_RESOURCE_STATE_DEPTH_READ:
+        a_out = {D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+                 D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ};
+        return (a_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    default:
+        return false;
+    }
+}
+} // namespace
+
+/// @brief 拡張 List の取得成功時だけ Enhanced Barrier を利用する
+bool DX12GpuCommandContext::has_enhanced_barriers() const noexcept
+{
+    return m_barrierList.Get() != nullptr;
+}
+
+/// @brief 範囲を検証した後、拡張 API では範囲単位、従来 API では Subresource ごとに記録する
+Result<void> DX12GpuCommandContext::transition_texture(const DX12GpuResource &a_texture,
+                                                       D3D12_RESOURCE_STATES a_before, D3D12_RESOURCE_STATES a_after,
+                                                       GpuTextureRange a_range, DX12BarrierMode a_mode)
+{
+    if (!command_list() || m_type != QueueType::Graphics)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12GpuCommandContext.transition_texture.list"});
+    }
+    auto *resource = a_texture.resource();
+    Microsoft::WRL::ComPtr<ID3D12Device> owner;
+    if (!resource || a_texture.kind() == GpuResourceKind::Buffer || a_before == a_after ||
+        (a_mode != DX12BarrierMode::Automatic && a_mode != DX12BarrierMode::Legacy) ||
+        FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != m_device.Get())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.transition_texture"});
+    }
+
+    const auto desc = resource->GetDesc();
+    const auto slices = a_texture.kind() == GpuResourceKind::Texture3D ? 1u : desc.DepthOrArraySize;
+    TextureAccess before{};
+    TextureAccess after{};
+    if (a_range.firstMip >= desc.MipLevels || a_range.mipCount > desc.MipLevels - a_range.firstMip ||
+        a_range.firstSlice >= slices || a_range.sliceCount > slices - a_range.firstSlice ||
+        !resolve_texture_access(desc, a_before, before) || !resolve_texture_access(desc, a_after, after))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.transition_texture.range"});
+    }
+    if (a_range.mipCount == 0)
+    {
+        a_range.mipCount = desc.MipLevels - a_range.firstMip;
+    }
+    if (a_range.sliceCount == 0)
+    {
+        a_range.sliceCount = slices - a_range.firstSlice;
+    }
+
+    if (a_mode == DX12BarrierMode::Automatic && has_enhanced_barriers())
+    {
+        D3D12_TEXTURE_BARRIER barrier{};
+        barrier.SyncBefore = before.sync;
+        barrier.SyncAfter = after.sync;
+        barrier.AccessBefore = before.access;
+        barrier.AccessAfter = after.access;
+        barrier.LayoutBefore = before.layout;
+        barrier.LayoutAfter = after.layout;
+        barrier.pResource = resource;
+        barrier.Subresources = {a_range.firstMip, a_range.mipCount, a_range.firstSlice, a_range.sliceCount, 0, 1};
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        group.NumBarriers = 1;
+        group.pTextureBarriers = &barrier;
+        m_barrierList->Barrier(1, &group);
+        return Result<void>::success();
+    }
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a_before, a_after};
+    if (a_range.mipCount == desc.MipLevels && a_range.sliceCount == slices)
+    {
+        m_list->ResourceBarrier(1, &barrier);
+        return Result<void>::success();
+    }
+    // 範囲指定をまとめて記録し、配列長に比例した CPU 側の動的確保を避ける
+    std::array<D3D12_RESOURCE_BARRIER, 32> batch{};
+    UINT count = 0;
+    for (UINT slice = a_range.firstSlice; slice < a_range.firstSlice + a_range.sliceCount; ++slice)
+    {
+        for (UINT mip = a_range.firstMip; mip < a_range.firstMip + a_range.mipCount; ++mip)
+        {
+            barrier.Transition.Subresource = mip + slice * desc.MipLevels;
+            batch[count++] = barrier;
+            if (count == batch.size())
+            {
+                m_list->ResourceBarrier(count, batch.data());
+                count = 0;
+            }
+        }
+    }
+    if (count > 0)
+    {
+        m_list->ResourceBarrier(count, batch.data());
+    }
+    return Result<void>::success();
 }
 
 /// @brief Native Binding 前に寿命を確保し、確保失敗時は List を変更しない

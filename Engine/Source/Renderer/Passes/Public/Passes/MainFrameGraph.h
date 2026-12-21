@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 
 #include <FrameGraph/FrameGraphPerformance.h>
@@ -31,6 +33,11 @@ struct MainFrameGraphConfig final
     std::function<std::unique_ptr<FrameGraphPass>()> displayPassFactory;
     // View ごとの Pass が可視性に応じて Clear する構成では既定 Clear を登録しない
     bool isFinalColorClearEnabled = true;
+    DisplaySettings display;
+    // 任意の描画機能を停止できたときだけ true を返し、configure から新しい Graph を組み直す
+    std::function<bool(const Error &)> recoverBuild;
+    // 未指定なら Backend の既定値を使い、0 は未使用 Buffer の保持を止める
+    std::optional<std::uint64_t> reuseBudgetBytes;
 };
 
 /// @brief 表示 Pass を所有する Graph と、Backend が物理化する Resource Handle
@@ -52,6 +59,18 @@ struct FrameGraphComposition final
 {
     using GraphResult = Result<FrameGraphComposition>;
     // FinalColor の宣言と生成用 Context を持つ Builder を用意する
+    auto backDesc = a_colorDesc;
+    const auto &display = a_config.display;
+    const auto viewport = display_viewport(display, backDesc.width, backDesc.height);
+    // ゲームの論理解像度を外部 BackBuffer から分離し、深度や UI も同じ領域で計算する
+    const auto extent = display.mode == DisplayMode::Borderless
+        ? fit_display(display.width, display.height, display.aspectWidth, display.aspectHeight) : viewport;
+    a_colorDesc.width = extent.width;
+    a_colorDesc.height = extent.height;
+    if (viewport.width != backDesc.width || viewport.height != backDesc.height)
+    {
+        backDesc.clearColor = {0, 0, 0, 1};
+    }
     auto builderResult = FrameGraphBuilder::create_main(a_colorDesc, &a_context);
     if (!builderResult.has_value())
     {
@@ -60,7 +79,7 @@ struct FrameGraphComposition final
     auto builder = builderResult.take_value();
     const auto finalColor = builder->final_color();
     // Back Buffer は生成せず、外部 Texture として Present 状態で借用する
-    auto backResult = builder->import_texture2d("BackBuffer", a_colorDesc, FrameGraphResourceState::Present,
+    auto backResult = builder->import_texture2d("BackBuffer", backDesc, FrameGraphResourceState::Present,
                                                 FrameGraphResourceState::Present);
     if (!backResult.has_value())
     {
@@ -109,7 +128,7 @@ struct FrameGraphComposition final
         // 指定がなければ標準の全画面表示 Pass を採用する
         if (!a_config.displayPass)
         {
-            a_config.displayPass = std::make_unique<PresentToSwapChainPass>();
+            a_config.displayPass = std::make_unique<PresentToSwapChainPass>(viewport);
         }
         // 具体型や名前には依存せず、選択した Pass 自体が最後に残ることを検証する
         const auto *displayPass = a_config.displayPass.get();

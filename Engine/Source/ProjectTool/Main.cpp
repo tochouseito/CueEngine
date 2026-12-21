@@ -9,6 +9,7 @@
 
 #include <Assets/ModelAsset.h>
 #include <EngineInstallation/EngineInstallation.h>
+#include <Foundation/JsonString.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Foundation/Windows/Uuid.h>
 #include <Platform/FileSystem.h>
@@ -18,38 +19,13 @@
 
 namespace
 {
-/// @brief 文字列を JSON の所有値へ変換し、診断や表示名から Protocol 行を追加させない
-std::string quoted(std::string_view a_text)
-{
-    std::string text = "\"";
-    constexpr char hex[] = "0123456789abcdef";
-    for (const auto character : a_text)
-    {
-        const auto byte = static_cast<unsigned char>(character);
-        if (character == '"' || character == '\\')
-        {
-            text += '\\';
-            text += character;
-        }
-        else if (byte < 32)
-        {
-            text += "\\u00";
-            text += hex[byte >> 4];
-            text += hex[byte & 15];
-        }
-        else
-            text += character;
-    }
-    return text + '"';
-}
-
 /// @brief 成功・失敗とも同じ Schema の UTF-8 JSON を一度だけ stdout へ返す
 void respond(bool a_success, const cue::ProjectCreation &a_created, std::string_view a_message)
 {
     const auto json = "{\"schemaVersion\":1,\"success\":" + std::string(a_success ? "true" : "false") +
-                      ",\"projectFile\":" + quoted(a_created.projectFile.utf8()) +
-                      ",\"projectId\":" + quoted(a_created.projectId) + ",\"name\":" + quoted(a_created.name) +
-                      ",\"engineVersion\":" + quoted(a_created.engineVersion) + ",\"message\":" + quoted(a_message) +
+                      ",\"projectFile\":" + cue::quote_json_string(a_created.projectFile.utf8()) +
+                      ",\"projectId\":" + cue::quote_json_string(a_created.projectId) + ",\"name\":" + cue::quote_json_string(a_created.name) +
+                      ",\"engineVersion\":" + cue::quote_json_string(a_created.engineVersion) + ",\"message\":" + cue::quote_json_string(a_message) +
                       "}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
     std::fflush(stdout);

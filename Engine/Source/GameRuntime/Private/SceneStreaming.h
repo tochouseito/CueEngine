@@ -26,6 +26,16 @@ class SceneStreaming final
     ~SceneStreaming();
     /// @brief ScriptSystem の Callback に Scene 操作を割り当てる
     [[nodiscard]] ScriptSceneServices services();
+    /// @brief 起動 Scene の公開中は空と環境光の所有を維持する
+    [[nodiscard]] bool has_startup() const noexcept { return m_startup.has_value(); }
+    /// @brief 起動 Scene の解放後、要求順で最初に残った Scene の環境光を返す
+    [[nodiscard]] std::optional<RenderAmbientLight> fallback_ambient() const noexcept;
+    /// @brief 公開中の Model だけから再生時間を参照し、更新スレッドではロードしない
+    [[nodiscard]] std::optional<float> clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept;
+    /// @brief 起動世代と追加 Scene が所有する定義を次の advance まで借用する
+    [[nodiscard]] const EffectResource *effect(std::string_view a_id) const noexcept;
+    /// @brief 公開済みの Sprite に対する所有参照を返す。未読込なら空
+    [[nodiscard]] std::shared_ptr<const TextureResource> sprite(std::string_view a_id) const noexcept;
     /// @brief 完了した I/O を確認し、構造公開・回収を World 更新前に確定する
     [[nodiscard]] Result<void> advance(World &a_world, const ScriptSystem &a_scripts);
 
@@ -58,9 +68,13 @@ class SceneStreaming final
         std::vector<ResourceRequest> dependencies;
         std::size_t dependencyIndex = 0;
         AssetSet assets;
+        std::vector<std::shared_ptr<const EffectResource>> effects;
+        std::vector<std::shared_ptr<const TextureResource>> sprites;
         std::optional<SceneInstanceHandle> instance;
         std::optional<Error> error;
         std::uint32_t status = CUE_SCRIPT_ASSET_LOADING;
+        std::optional<RenderAmbientLight> ambient;
+        bool isPrefab = false;
         bool willUnload = false;
     };
 
@@ -100,6 +114,9 @@ class SceneStreaming final
     ResourceManager &m_assets;
     SceneLoadingConfig m_config;
     std::optional<SceneInstanceHandle> m_startup;
+    bool m_warnedInspector = false;
+    bool m_warnedSkybox = false;
+    bool m_warnedAudio = false;
     AssetSet m_startupAssets;
     AssetSet m_published;
     std::map<std::uint64_t, Request> m_requests;

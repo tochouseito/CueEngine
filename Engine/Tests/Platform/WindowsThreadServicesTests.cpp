@@ -98,6 +98,12 @@ int run_tests()
         return 1;
     }
     auto services = servicesResult.take_value();
+    // 同じ Thread で生成した Service は、待機に実際に使う Timer の種別を共有する
+    const auto repeated = cue::create_windows_thread_services();
+    if (!repeated.has_value() || repeated.try_value()->hasHighResolutionTimer != services.hasHighResolutionTimer)
+    {
+        return 19;
+    }
     if (const auto result = test_thread_names(*services.threadFactory); result != 0)
     {
         return 30 + result;

@@ -5,9 +5,9 @@
 #include <cstdint>
 #include <memory>
 
-#include <Assets/MeshData.h>
 #include <RHI/Command.h>
 #include <RHI/GpuResource.h>
+#include <RenderData/MeshUploadView.h>
 
 namespace cue
 {
@@ -99,7 +99,7 @@ class IMeshPool
     IMeshPool &operator=(const IMeshPool &) = delete;
     /// @brief CPU Data を転送用所有値へコピーし、未公開の Uploading Handle を返す
     /// 呼出中は CPU Data を変更しない。失敗時は既存 Mesh を変更しない
-    [[nodiscard]] virtual Result<MeshHandle> upload(const MeshData &a_mesh) = 0;
+    [[nodiscard]] virtual Result<MeshHandle> upload(const MeshUploadView &a_mesh) = 0;
     /// @brief 転送 Fence を非待機で確認する。同 Page の別 Mesh 転送中も Uploading を返す
     /// 退役・異 Pool・古い世代は失敗を返す
     [[nodiscard]] virtual Result<MeshStatus> status(MeshHandle a_handle) = 0;

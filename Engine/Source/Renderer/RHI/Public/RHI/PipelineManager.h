@@ -69,7 +69,8 @@ enum class RootParameterType
     Constants,
     ConstantBuffer,
     ShaderResource,
-    UnorderedAccess
+    UnorderedAccess,
+    SamplerTable
 };
 /// @brief Root Parameter が参照される Shader Stage
 enum class ShaderVisibility
@@ -98,7 +99,8 @@ enum class CullMode
 enum class SamplerFilter
 {
     Point,
-    Linear
+    Linear,
+    Anisotropic
 };
 /// @brief Texture 座標の境界処理
 enum class SamplerAddressMode
@@ -130,6 +132,8 @@ struct StaticSamplerDesc final
     ShaderVisibility visibility = ShaderVisibility::Pixel;
     SamplerFilter filter = SamplerFilter::Linear;
     SamplerAddressMode address = SamplerAddressMode::Clamp;
+    // Anisotropic のときだけ 1～16 を指定し、それ以外は 1 に固定する
+    std::uint32_t maxAnisotropy = 1;
 };
 
 /// @brief Root Signature の構成を値として所有する

@@ -15,34 +15,13 @@
 
 #include <Foundation/Windows/UtfConversion.h>
 
+#include <Platform/Windows/WindowDpiScope.h>
+
 namespace cue
 {
 namespace
 {
 class WindowsWindow;
-
-/// @brief HWND の生成だけを Monitor 別 DPI で行い、呼出側の Thread 設定を復元する
-class WindowDpiScope final
-{
-  public:
-    /// @brief 作成した Window Procedure はこの DPI Context で実行される
-    WindowDpiScope() noexcept : m_original(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
-    WindowDpiScope(const WindowDpiScope &) = delete;
-    WindowDpiScope &operator=(const WindowDpiScope &) = delete;
-    /// @brief 生成が失敗した場合も元の Context に戻す
-    ~WindowDpiScope()
-    {
-        if (m_original)
-        {
-            SetThreadDpiAwarenessContext(m_original);
-        }
-    }
-    /// @brief Context 変更が成功したか返す
-    [[nodiscard]] bool is_active() const noexcept { return m_original != nullptr; }
-
-  private:
-    DPI_AWARENESS_CONTEXT m_original;
-};
 
 /// @brief Win32の呼出ThreadとWindow Classを管理する
 class WindowsWindowSystem final : public WindowSystem
@@ -448,6 +427,12 @@ public:
                                  static_cast<std::uint32_t>(HIWORD(a_wParam))});
             return 0;
         }
+
+        case WM_DEVICECHANGE:
+            // 入力機器の接続状況を Owner Thread で再照会する。既存のメッセージ処理も維持する
+            window->queue_event({WindowEventType::DevicesChanged, window->m_clientSize});
+            return handled.isHandled ? static_cast<LRESULT>(handled.result)
+                                     : DefWindowProcW(a_handle, a_message, a_wParam, a_lParam);
 
         case WM_DISPLAYCHANGE:
             window->queue_event({WindowEventType::DisplayChanged, window->m_clientSize});

@@ -12,8 +12,11 @@
 #include <type_traits>
 #include <typeinfo>
 #include <utility>
+#include <vector>
 
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/GameInput.h>
+#include <Foundation/Hardware.h>
 #include <Foundation/Result.h>
 #include <Script/Abi.h>
 #include <Script/Components.h>
@@ -48,6 +51,13 @@ struct ScriptRayHit final
     math::float3 position{};
     math::float3 normal{};
     float distance = 0.0f;
+};
+
+/// @brief Layer 0〜31 を Mask の各 bit で指定する。既定では全 Layer の非 Trigger を検索
+struct ScriptPhysicsFilter final
+{
+    std::uint32_t layers = ~std::uint32_t{0};
+    bool includesTriggers = false;
 };
 
 /// @brief Object の Clip を開始する位置・速度・遷移時間・ループ設定
@@ -152,12 +162,32 @@ class GameObject final
     /// @brief 自身を除く物理 Body に World 空間の Ray を当て、最も近いヒットを返す
     [[nodiscard]] Result<std::optional<ScriptRayHit>> raycast(math::float3 a_origin, math::float3 a_direction,
                                                               float a_distance, bool a_includeTriggers = false) const;
+    /// @brief 自身を除外し、Layer Mask 付きの Ray を World に当てる
+    [[nodiscard]] Result<std::optional<ScriptRayHit>> raycast_filtered(math::float3 a_origin, math::float3 a_direction,
+        float a_distance, ScriptPhysicsFilter a_filter) const;
+    /// @brief 球を掃引し、最も近いヒットを返す。初期重なりでは距離 0
+    [[nodiscard]] Result<std::optional<ScriptRayHit>> sphere_cast(math::float3 a_origin, float a_radius,
+        math::float3 a_direction, float a_distance, ScriptPhysicsFilter a_filter = {}) const;
+    /// @brief Y 軸に沿った Capsule を掃引する。半高は両端の半球を除く円柱部分の半分
+    [[nodiscard]] Result<std::optional<ScriptRayHit>> capsule_cast(math::float3 a_origin, float a_radius,
+        float a_halfHeight, math::float3 a_direction, float a_distance, ScriptPhysicsFilter a_filter = {}) const;
+    /// @brief World 軸に沿った Box に重なる Entity を重複なく返す。使用時は現在の Callback で resolve する
+    [[nodiscard]] Result<std::vector<CueScriptEntity>> overlap_box(math::float3 a_center, math::float3 a_halfExtents,
+                                                                   ScriptPhysicsFilter a_filter = {}) const;
     /// @brief Dynamic Body の重心へ World 空間の力を次の物理 Tick で加える
     [[nodiscard]] Result<void> add_force(math::float3 a_force) const;
     /// @brief Dynamic Body の重心へ World 空間の力積を次の物理 Tick で加える
     [[nodiscard]] Result<void> add_impulse(math::float3 a_impulse) const;
     /// @brief Callback 中に対象 Mesh の Clip を開始する。遷移時間は現在の Clip とのクロスフェード
     [[nodiscard]] Result<void> play_animation(std::uint16_t a_clip, ScriptAnimationOptions a_options = {}) const;
+    /// @brief Inspector で設定した移動アニメーションへ World 空間の速さを渡す
+    [[nodiscard]] Result<void> set_animation_speed(float a_speed) const;
+    /// @brief Callback 中に現在の表示要求を所有値で取得する
+    [[nodiscard]] Result<DisplaySettings> display_settings() const;
+    /// @brief Host が次の安全な境界で適用する表示変更を予約する
+    [[nodiscard]] Result<void> set_display_settings(const DisplaySettings &a_display) const;
+    /// @brief Callback 中だけ Host が最後に確定した対応状態を値で返す
+    [[nodiscard]] Result<HardwareFeatureStatus> hardware_status(HardwareFeature a_feature) const;
     /// @brief 開始済みの Clip を現在位置で一時停止または再開する
     [[nodiscard]] Result<void> set_animation_playing(bool a_playing) const;
     /// @brief 開始済みの Clip の位置を変更し、進行中の遷移を解除する

@@ -211,7 +211,9 @@ void draw_game_configuration(const EditorUiContext &a_context, bool a_isInputEna
             a_actions.push_back(std::move(action));
         }
         if (isSelected)
+        {
             ImGui::SetItemDefaultFocus();
+        }
     }
 }
 
@@ -334,7 +336,9 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
                                             ImGuiWindowFlags_NoBringToFrontOnFocus);
     ImGui::PopStyleVar(2);
     if (!toolbar.is_visible())
+    {
         return;
+    }
 
     const bool hasProject = a_document && a_context.isProjectOpen;
     const bool isCompact = a_context.displayWidth < ImGui::GetFrameHeight() * 28;
@@ -363,7 +367,9 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
             emit_editor_action(a_actions, a_kind);
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        {
             ImGui::SetTooltip("%s", a_tooltip ? a_tooltip : a_title);
+        }
     };
     const auto *saveTitle = a_context.text("Save", "保存");
     button(visibleLabel(editor_icon::k_save, saveTitle), saveTitle, "###ToolbarSave", EditorActionKind::SaveScene,
@@ -446,22 +452,36 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
             ImGui::Separator();
             const bool canEditScene = a_document && a_context.isProjectOpen && !a_context.isPlaying;
             if (ImGui::MenuItem(a_context.text("New Scene", "新規シーン###New Scene"), "Ctrl+N", false, canEditScene))
+            {
                 request(EditorActionKind::NewScene);
+            }
             if (ImGui::MenuItem(a_context.text("Open Scene...", "シーンを開く...###Open Scene..."), "Ctrl+O", false,
                                 canEditScene))
                 request(EditorActionKind::OpenScene);
-            if (a_context.hasSceneRecovery && ImGui::BeginMenu(a_context.text("Scene Recovery", "シーンの復旧")))
+            if (!a_context.sceneRecoveries.empty() &&
+                ImGui::BeginMenu(a_context.text("Scene Recovery", "シーンの復旧")))
             {
                 MenuScope recovery;
-                if (ImGui::MenuItem(a_context.text("Restore Unsaved Scene", "未保存のシーンを復旧"), nullptr, false,
-                                    canEditScene && (!a_context.hasUnsavedSceneChanges || a_document->revision() == 0) &&
-                                        !a_context.build.isBuilding))
+                for (const auto &[slot, label] : a_context.sceneRecoveries)
                 {
-                    request(EditorActionKind::RestoreSceneRecovery);
-                }
-                if (ImGui::MenuItem(a_context.text("Discard Recovery Copy", "復旧用コピーを破棄")))
-                {
-                    request(EditorActionKind::DiscardSceneRecovery);
+                    EditorIdScope id(slot.c_str());
+                    if (ImGui::BeginMenu(label.c_str()))
+                    {
+                        MenuScope entry;
+                        if (ImGui::MenuItem(a_context.text("Restore edits", "編集内容を復旧"), nullptr, false,
+                                            canEditScene && (!a_context.hasUnsavedSceneChanges ||
+                                                             a_document->revision() == 0) &&
+                                                !a_context.build.isBuilding))
+                        {
+                            request(EditorActionKind::RestoreSceneRecovery);
+                            a_actions.back().recoverySlot = slot;
+                        }
+                        if (ImGui::MenuItem(a_context.text("Discard Recovery Copy", "復旧用コピーを破棄")))
+                        {
+                            request(EditorActionKind::DiscardSceneRecovery);
+                            a_actions.back().recoverySlot = slot;
+                        }
+                    }
                 }
             }
             ImGui::Separator();
@@ -477,7 +497,9 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                 request(EditorActionKind::SaveSceneAs);
             ImGui::Separator();
             if (ImGui::MenuItem(a_context.text("Exit", "終了###Exit")))
+            {
                 request(EditorActionKind::Exit);
+            }
         }
         if (ImGui::BeginMenu(a_context.text("Edit", "編集###Edit")))
         {
@@ -541,13 +563,23 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
         {
             MenuScope menu;
             if (ImGui::MenuItem(a_context.text("Diagnostics", "診断###Diagnostics")))
+            {
                 request(EditorActionKind::ToggleDiagnostics);
+            }
+            if (ImGui::MenuItem(a_context.text("Reload Shaders", "シェーダー再読込###Reload Shaders"), nullptr,
+                                false, a_isInputEnabled && a_context.isProjectOpen && !a_context.isPlayBusy &&
+                                           !a_context.isPlaying))
+            {
+                request(EditorActionKind::ReloadShaders);
+            }
             if (ImGui::MenuItem(a_context.text("Asset Browser", "アセットブラウザー###Asset Browser"), nullptr,
                                 a_state.isAssetBrowserVisible && a_context.hasAssetBrowser, a_context.hasAssetBrowser))
             {
                 a_state.isAssetBrowserVisible = !a_state.isAssetBrowserVisible;
                 if (a_state.isAssetBrowserVisible)
+                {
                     request(EditorActionKind::RefreshAssets);
+                }
             }
             if (ImGui::MenuItem(a_context.text("Log", "ログ###Log"), nullptr, a_state.isLogVisible))
             {
@@ -563,7 +595,9 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
             {
                 a_state.shouldResetLayout = true;
                 if (!a_state.isAssetBrowserVisible && a_context.hasAssetBrowser)
+                {
                     request(EditorActionKind::RefreshAssets);
+                }
                 a_state.isAssetBrowserVisible = true;
                 a_state.isLogVisible = true;
                 a_state.shouldFocusLog = false;
@@ -637,30 +671,48 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
     }
     // Text 入力中の Ctrl+Z 等を Scene の履歴として奪わない
     if (!a_isInputEnabled || a_context.isPlaying)
+    {
         return;
+    }
     const auto &io = ImGui::GetIO();
     if (!io.KeyCtrl)
+    {
         return;
+    }
     if (io.KeyShift && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_O, false))
     {
         if (canOpenProject)
+        {
             request(EditorActionKind::OpenProject);
+        }
         return;
     }
     if (!a_document || !a_context.isProjectOpen)
+    {
         return;
+    }
     if (!a_context.build.isBuilding && (!io.KeyShift || !a_document->is_prefab()) &&
         ImGui::IsKeyPressed(ImGuiKey_S, false))
         request(io.KeyShift ? EditorActionKind::SaveSceneAs : EditorActionKind::SaveScene);
     if (io.WantTextInput)
+    {
         return;
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_N, false))
+    {
         request(EditorActionKind::NewScene);
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_O, false))
+    {
         request(EditorActionKind::OpenScene);
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_Z, false) && a_document->can_undo())
+    {
         request(EditorActionKind::Undo);
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_Y, false) && a_document->can_redo())
+    {
         request(EditorActionKind::Redo);
+    }
 }
 } // namespace cue

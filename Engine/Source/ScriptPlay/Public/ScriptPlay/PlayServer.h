@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include <Foundation/Hardware.h>
 #include <ScriptPlay/PlayClient.h>
 
 namespace cue
@@ -21,7 +22,9 @@ struct PlayCommand final
         ContinueDebug,
         RequestView,
         SetTransform,
-        Input
+        Input,
+        Display,
+        Hardware
     };
     Kind kind = Kind::Stop;
     std::uint64_t requestId = 0;
@@ -31,6 +34,8 @@ struct PlayCommand final
     ScriptPropertyValue value;
     math::floatTransform transform;
     GameInputFrame input;
+    DisplaySettings display;
+    HardwareSnapshot hardware;
 };
 
 /// @brief 専用 Play Process が所有する通信端点。World / DLL の所有権は持たない
@@ -52,6 +57,10 @@ class PlayServer final
                                                                      std::uint64_t a_session, bool a_isDebug = false);
     /// @brief 所有通信 Handle を閉じる
     ~PlayServer();
+    /// @brief Start の受理後に親から渡されたプレビューの初期値を取得する
+    [[nodiscard]] DisplaySettings initial_display() const noexcept;
+    /// @brief Start 受理後に親が確定した初期状態を値で返す。実行中の変更は Hardware コマンドで受け取る
+    [[nodiscard]] HardwareSnapshot initial_hardware() const noexcept;
     /// @brief 到着済み Command を所有値で返す。切断・不正入力では失敗する
     [[nodiscard]] Result<std::vector<PlayCommand>> poll();
     /// @brief DLL の Metadata を所有 Message に複写して送信予約する

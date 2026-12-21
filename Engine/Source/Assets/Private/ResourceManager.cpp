@@ -33,7 +33,9 @@ namespace
     using modelResult = Result<ModelData>;
     auto mesh = create_builtin_mesh(a_id.text());
     if (!mesh.has_value())
+    {
         return modelResult::failure(std::move(*mesh.try_error()));
+    }
     return modelResult::success({{a_id.text(), {}, std::nullopt}, mesh.take_value()});
 }
 
@@ -43,62 +45,122 @@ namespace
     const auto texture_size = [&](const TextureResource *a_texture)
     {
         if (!a_texture || !a_seen.insert(a_texture).second)
+        {
             return std::size_t{0};
+        }
         std::size_t bytes = sizeof(TextureResource) + a_texture->assetId.size();
         const auto &data = a_texture->data;
         if (data.ddsBytes)
         {
             if (a_seen.insert(data.ddsBytes.get()).second)
+            {
                 bytes += data.ddsBytes->size();
+            }
         }
         else
+        {
             bytes += data.bytes.size();
+        }
         return bytes;
     };
     const auto material_size = [&](const MaterialResource *a_material)
     {
         if (!a_material || !a_seen.insert(a_material).second)
+        {
             return std::size_t{0};
+        }
         std::size_t bytes = sizeof(MaterialResource) + a_material->material.assetId.size() +
                             a_material->material.source.utf8().size();
         if (a_material->material.baseColorTexture)
+        {
             bytes += a_material->material.baseColorTexture->size();
+        }
         if (a_material->material.metallicRoughnessTexture)
         {
             bytes += a_material->material.metallicRoughnessTexture->size();
         }
         bytes += texture_size(a_material->texture.get());
         bytes += texture_size(a_material->metallicRoughnessTexture.get());
+        const auto &surface = a_material->material.surface;
+        for (const auto *id : {&surface.normalTexture, &surface.emissiveTexture, &surface.occlusionTexture,
+                           &surface.anisotropyTexture, &surface.coatNormalTexture})
+        {
+            if (*id)
+            {
+                bytes += (*id)->size();
+            }
+        }
+        bytes += texture_size(a_material->normalTexture.get());
+        bytes += texture_size(a_material->emissiveTexture.get());
+        bytes += texture_size(a_material->occlusionTexture.get());
+        bytes += texture_size(a_material->anisotropyTexture.get());
+        bytes += texture_size(a_material->coatNormalTexture.get());
         return bytes;
     };
     return std::visit([&](const auto &a_resource) -> std::size_t
     {
         using T = typename std::decay_t<decltype(a_resource)>::element_type;
         if (!a_resource)
+        {
             return 0;
+        }
         if constexpr (std::is_same_v<T, const TextureResource>)
+        {
             return texture_size(a_resource.get());
+        }
         else if constexpr (std::is_same_v<T, const MaterialResource>)
+        {
             return material_size(a_resource.get());
+        }
+        else if constexpr (std::is_same_v<T, const EffectResource>)
+        {
+            if (!a_seen.insert(a_resource.get()).second)
+            {
+                return 0;
+            }
+            std::size_t bytes = sizeof(EffectResource) + a_resource->asset.assetId.size() +
+                                a_resource->asset.source.utf8().size();
+            for (const auto &emitter : a_resource->asset.emitters)
+            {
+                bytes += sizeof(EffectEmitterDesc) + emitter.name.size();
+                if (emitter.textureAssetId)
+                {
+                    bytes += emitter.textureAssetId->size();
+                }
+            }
+            for (const auto &texture : a_resource->textures)
+            {
+                bytes += sizeof(texture) + texture_size(texture.get());
+            }
+            return bytes;
+        }
         else if constexpr (std::is_same_v<T, const ModelResource>)
         {
             if (!a_seen.insert(a_resource.get()).second)
+            {
                 return 0;
+            }
             std::size_t bytes = sizeof(ModelResource) + a_resource->asset.assetId.size() +
                                 a_resource->asset.source.utf8().size();
             if (a_resource->asset.materialAssetId)
+            {
                 bytes += a_resource->asset.materialAssetId->size();
+            }
             for (const auto &mesh : a_resource->asset.meshes)
             {
                 bytes += sizeof(ModelMesh) + mesh.name.size();
                 for (const auto &part : mesh.submeshes)
+                {
                     bytes += sizeof(ModelSubMesh) + part.materialSlotId.size();
+                }
             }
             for (const auto &slot : a_resource->asset.materialSlots)
             {
                 bytes += sizeof(ModelMaterialSlot) + slot.id.size() + slot.name.size();
                 if (slot.materialAssetId)
+                {
                     bytes += slot.materialAssetId->size();
+                }
             }
             if (a_resource->mesh && a_seen.insert(a_resource->mesh.get()).second)
             {
@@ -109,7 +171,9 @@ namespace
             bytes += material_size(a_resource->material.get()) +
                      a_resource->materials.size() * sizeof(std::shared_ptr<const MaterialResource>);
             for (const auto &material : a_resource->materials)
+            {
                 bytes += material_size(material.get());
+            }
             return bytes;
         }
         else if constexpr (std::is_same_v<T, const SceneResource>)
@@ -153,20 +217,26 @@ class ResourceCache final
         try
         {
             if (a_stop.stop_requested())
+            {
                 return loadResult::failure(cancelled());
+            }
 
             std::shared_ptr<Pending> pending;
             {
                 std::unique_lock lock(m_mutex);
                 auto &entry = m_entries[a_id.text()];
                 if (auto ready = entry.resource.lock())
+                {
                     return loadResult::success(std::move(ready));
+                }
                 if (entry.pending)
                 {
                     // 取り消す利用者自身の待機だけを解除し、共有読込の結果は他の利用者へ届ける
                     pending = entry.pending;
                     if (!pending->completed.wait(lock, a_stop, [&] { return pending->isComplete; }))
+                    {
                         return loadResult::failure(cancelled());
+                    }
                     return get_result(*pending, a_stop);
                 }
                 pending = std::make_shared<Pending>();
@@ -211,9 +281,13 @@ class ResourceCache final
     [[nodiscard]] static loadResult get_result(const Pending &a_pending, std::stop_token a_stop)
     {
         if (a_stop.stop_requested())
+        {
             return loadResult::failure(cancelled());
+        }
         if (const auto *loaded = a_pending.result.try_value())
+        {
             return loadResult::success(*loaded);
+        }
         return loadResult::failure(*a_pending.result.try_error());
     }
 
@@ -255,14 +329,18 @@ struct ResourceManager::State final
     void retain(const AssetId &a_id, const resourceValue &a_value) noexcept
     {
         if (maxCachedBytes == 0)
+        {
             return;
+        }
         try
         {
             const std::lock_guard lock(cacheMutex);
             // 一件だけで上限を超す Asset は利用者へ返し、既存の有用な Cache を追い出さない
             std::set<const void *> standalone;
             if (retained_size(a_value, standalone) > maxCachedBytes)
+            {
                 return;
+            }
             cached.insert_or_assign(a_id, Cached{a_value, ++nextRecency});
             for (;;)
             {
@@ -280,7 +358,9 @@ struct ResourceManager::State final
                     bytes += valueBytes;
                 }
                 if (!isOverBudget)
+                {
                     break;
+                }
                 const auto oldest = std::ranges::min_element(cached, {}, [](const auto &a_entry)
                 { return a_entry.second.recency; });
                 cached.erase(oldest);
@@ -360,7 +440,9 @@ Result<std::unique_ptr<ResourceManager>> ResourceManager::create(ResourceLoaders
 {
     using managerResult = Result<std::unique_ptr<ResourceManager>>;
     if (!a_loaders.readTexture || !a_loaders.readMaterial || !a_loaders.readModel)
+    {
         return managerResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.loaders"});
+    }
     try
     {
         return create_source({
@@ -402,6 +484,12 @@ Result<AudioClip> ResourceManager::read_audio(std::string_view a_assetId, std::s
 
 Result<EffectResource> ResourceManager::read_effect(std::string_view a_assetId, std::stop_token a_stop)
 {
+    return read_effect_impl(a_assetId, a_stop, false);
+}
+
+Result<EffectResource> ResourceManager::read_effect_impl(std::string_view a_assetId, std::stop_token a_stop,
+                                                         bool a_isWorker)
+{
     using effectResult = Result<EffectResource>;
     try
     {
@@ -442,6 +530,22 @@ Result<EffectResource> ResourceManager::read_effect(std::string_view a_assetId, 
             {
                 return effectResult::failure(*dependency.try_error());
             }
+            if (a_isWorker)
+            {
+                // 単一 Worker でも自身が生成した Texture 要求を待ち続けない
+                auto loaded = load_dependency(*dependency.try_value(), a_stop);
+                if (!loaded.has_value())
+                {
+                    return effectResult::failure(*loaded.try_error());
+                }
+                auto *texture = std::get_if<std::shared_ptr<const TextureResource>>(loaded.try_value());
+                if (!texture || !*texture)
+                {
+                    return effectResult::failure({ErrorCategory::InvalidState, "ResourceManager.effect_texture"});
+                }
+                textures.push_back(std::move(*texture));
+                continue;
+            }
             auto loaded = load_texture(*dependency.try_value(), a_stop);
             if (!loaded.has_value())
             {
@@ -471,10 +575,14 @@ static Result<std::unique_ptr<ResourceManager>> activate_async(Result<std::uniqu
                                                                ThreadFactory &a_factory, ResourceStreamingConfig a_config)
 {
     if (!a_manager.has_value())
+    {
         return a_manager;
+    }
     auto started = (*a_manager.try_value())->start_async(a_factory, a_config);
     if (!started.has_value())
+    {
         return Result<std::unique_ptr<ResourceManager>>::failure(std::move(*started.try_error()));
+    }
     return a_manager;
 }
 
@@ -529,9 +637,13 @@ static Result<std::shared_ptr<const T>> typed_request_value(const AssetId &a_id,
 {
     using typedResult = Result<std::shared_ptr<const T>>;
     if (!a_result.has_value())
+    {
         return typedResult::failure(std::move(*a_result.try_error()));
+    }
     if (auto *value = std::get_if<std::shared_ptr<const T>>(a_result.try_value()))
+    {
         return typedResult::success(std::move(*value));
+    }
     return typedResult::failure({ErrorCategory::InvalidState, "ResourceManager.request_type:" + a_id.text()});
 }
 
@@ -540,10 +652,14 @@ Result<std::shared_ptr<const T>> ResourceManager::wait_for(const AssetId &a_id, 
 {
     using typedResult = Result<std::shared_ptr<const T>>;
     if (a_stop.stop_requested())
+    {
         return typedResult::failure(cancelled());
+    }
     auto requested = request(a_id);
     if (!requested.has_value())
+    {
         return typedResult::failure(std::move(*requested.try_error()));
+    }
     return typed_request_value<T>(a_id, requested.try_value()->wait(a_stop));
 }
 
@@ -569,6 +685,15 @@ Result<resourceValue> ResourceManager::load_asset(const AssetId &a_id, std::stop
         return make_request_value(load_scene_impl(a_id, a_stop));
     case AssetKind::Prefab:
         return make_request_value(load_prefab_impl(a_id, a_stop));
+    case AssetKind::Effect:
+    {
+        auto effect = read_effect_impl(a_id.text(), a_stop, true);
+        if (!effect.has_value())
+        {
+            return Result<resourceValue>::failure(*effect.try_error());
+        }
+        return Result<resourceValue>::success(std::make_shared<const EffectResource>(effect.take_value()));
+    }
     default:
         return Result<resourceValue>::failure({ErrorCategory::InvalidArgument, "ResourceManager.kind:" + a_id.text()});
     }
@@ -578,7 +703,9 @@ Result<std::shared_ptr<const TextureResource>> ResourceManager::load_texture(con
                                                                             std::stop_token a_stop)
 {
     if (m_async && a_id.kind() == AssetKind::Texture)
+    {
         return wait_for<TextureResource>(a_id, a_stop);
+    }
     return load_texture_impl(a_id, a_stop);
 }
 
@@ -587,14 +714,20 @@ Result<std::shared_ptr<const TextureResource>> ResourceManager::load_texture_imp
 {
     using textureResult = Result<std::shared_ptr<const TextureResource>>;
     if (a_id.kind() != AssetKind::Texture)
+    {
         return textureResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.kind:" + a_id.text()});
+    }
     if (!m_state->loaders.readTexture)
+    {
         return textureResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.missing_reader:" + a_id.text()});
+    }
     return m_state->textures.load(a_id, a_stop, [&]
     {
         auto loaded = m_state->loaders.readTexture(a_id, a_stop);
         if (loaded.has_value() && (!*loaded.try_value() || (*loaded.try_value())->assetId != a_id.text()))
+        {
             return textureResult::failure({ErrorCategory::InvalidState, "ResourceManager.texture_id:" + a_id.text()});
+        }
         return loaded;
     });
 }
@@ -603,7 +736,9 @@ Result<std::shared_ptr<const MaterialResource>> ResourceManager::load_material(c
                                                                                std::stop_token a_stop)
 {
     if (m_async && a_id.kind() == AssetKind::Material)
+    {
         return wait_for<MaterialResource>(a_id, a_stop);
+    }
     return load_material_impl(a_id, a_stop);
 }
 
@@ -612,17 +747,25 @@ Result<std::shared_ptr<const MaterialResource>> ResourceManager::load_material_i
 {
     using materialResult = Result<std::shared_ptr<const MaterialResource>>;
     if (a_id.kind() != AssetKind::Material)
+    {
         return materialResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.kind:" + a_id.text()});
+    }
     if (!m_state->loaders.readMaterial)
+    {
         return materialResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.missing_reader:" + a_id.text()});
+    }
     return m_state->materials.load(a_id, a_stop, [&]
     {
         auto loaded = m_state->loaders.readMaterial(a_id, a_stop);
         if (!loaded.has_value())
+        {
             return materialResult::failure(std::move(*loaded.try_error()));
+        }
         auto material = loaded.take_value();
         if (material.assetId != a_id.text())
+        {
             return materialResult::failure({ErrorCategory::InvalidState, "ResourceManager.material_id:" + a_id.text()});
+        }
 
         if (!is_valid_material_alpha(material.alpha) ||
             (material.alphaOverride && !is_valid_material_alpha(*material.alphaOverride)))
@@ -635,6 +778,10 @@ Result<std::shared_ptr<const MaterialResource>> ResourceManager::load_material_i
         {
             return materialResult::failure({ErrorCategory::InvalidArgument,
                                             "ResourceManager.metallic_roughness_texture:" + a_id.text()});
+        }
+        if (!is_valid_surface_layers(material.surface.layers))
+        {
+            return materialResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.material_surface:" + a_id.text()});
         }
         const auto loadTexture = [&](const std::optional<std::string> &a_reference)
             -> Result<std::shared_ptr<const TextureResource>>
@@ -669,15 +816,55 @@ Result<std::shared_ptr<const MaterialResource>> ResourceManager::load_material_i
             return materialResult::failure({ErrorCategory::InvalidArgument,
                 "ResourceManager.metallicRoughnessTexture.requires_linear:" + a_id.text()});
         }
-        return materialResult::success(std::make_shared<const MaterialResource>(
-            MaterialResource{std::move(material), texture.take_value(), map.take_value()}));
+        // 同じ画像の別チャンネルを利用する場合も ID ごとの依存読込を共有する
+        auto resource = std::make_shared<MaterialResource>();
+        resource->texture = texture.take_value();
+        resource->metallicRoughnessTexture = map.take_value();
+        struct SurfaceMap final
+        {
+            const std::optional<std::string> &id;
+            std::shared_ptr<const TextureResource> &target;
+            TextureColorSpace space;
+            const char *name;
+        };
+        const auto &surface = material.surface;
+        const SurfaceMap maps[] = {
+            {surface.normalTexture, resource->normalTexture, TextureColorSpace::Linear, "normalTexture"},
+            {surface.emissiveTexture, resource->emissiveTexture, TextureColorSpace::Srgb, "emissiveTexture"},
+            {surface.occlusionTexture, resource->occlusionTexture, TextureColorSpace::Linear, "occlusionTexture"},
+            {surface.anisotropyTexture, resource->anisotropyTexture, TextureColorSpace::Linear, "anisotropyTexture"},
+            {surface.coatNormalTexture, resource->coatNormalTexture, TextureColorSpace::Linear, "coatNormalTexture"}};
+        for (const auto &layer : maps)
+        {
+            if (!layer.id)
+            {
+                continue;
+            }
+            auto loadedMap = loadTexture(layer.id);
+            if (!loadedMap.has_value())
+            {
+                return materialResult::failure(std::move(*loadedMap.try_error()));
+            }
+            layer.target = loadedMap.take_value();
+            if (layer.target->data.isCube || layer.target->data.colorSpace != layer.space)
+            {
+                const auto reason = layer.target->data.isCube ? ".requires_2d:"
+                    : layer.space == TextureColorSpace::Linear ? ".requires_linear:" : ".requires_srgb:";
+                return materialResult::failure({ErrorCategory::InvalidArgument,
+                    std::string("ResourceManager.") + layer.name + reason + a_id.text()});
+            }
+        }
+        resource->material = std::move(material);
+        return materialResult::success(std::move(resource));
     });
 }
 
 Result<std::shared_ptr<const ModelResource>> ResourceManager::load_model(const AssetId &a_id, std::stop_token a_stop)
 {
     if (m_async && a_id.kind() == AssetKind::Model)
+    {
         return wait_for<ModelResource>(a_id, a_stop);
+    }
     return load_model_impl(a_id, a_stop);
 }
 
@@ -686,25 +873,35 @@ Result<std::shared_ptr<const ModelResource>> ResourceManager::load_model_impl(co
 {
     using modelResult = Result<std::shared_ptr<const ModelResource>>;
     if (a_id.kind() != AssetKind::Model)
+    {
         return modelResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.kind:" + a_id.text()});
+    }
     if (!a_id.is_builtin() && !m_state->loaders.readModel)
+    {
         return modelResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.missing_reader:" + a_id.text()});
+    }
     return m_state->models.load(a_id, a_stop, [&]
     {
         // 組み込み ID は Project の内容に左右されず、他の Model と同じ寿命契約で共有する
         auto loaded = a_id.is_builtin() ? read_builtin_model(a_id) : m_state->loaders.readModel(a_id, a_stop);
         if (!loaded.has_value())
+        {
             return modelResult::failure(std::move(*loaded.try_error()));
+        }
         auto model = loaded.take_value();
         if (model.asset.assetId != a_id.text())
+        {
             return modelResult::failure({ErrorCategory::InvalidState, "ResourceManager.model_id:" + a_id.text()});
+        }
 
         const auto loadMaterial = [this, a_stop](std::string_view a_assetId)
         {
             using materialResult = Result<std::shared_ptr<const MaterialResource>>;
             auto id = AssetId::parse(a_assetId, AssetKind::Material);
             if (!id.has_value())
+            {
                 return materialResult::failure(std::move(*id.try_error()));
+            }
             const auto syncStop = m_state->isStartup ? a_stop : std::stop_token{};
             return m_async ? typed_request_value<MaterialResource>(*id.try_value(), load_dependency(*id.try_value(), a_stop))
                            : load_material_impl(*id.try_value(), syncStop);
@@ -715,7 +912,9 @@ Result<std::shared_ptr<const ModelResource>> ResourceManager::load_model_impl(co
         {
             auto dependency = loadMaterial(*model.asset.materialAssetId);
             if (!dependency.has_value())
+            {
                 return modelResult::failure(std::move(*dependency.try_error()));
+            }
             material = dependency.take_value();
         }
         std::vector<std::shared_ptr<const MaterialResource>> materials;
@@ -730,7 +929,9 @@ Result<std::shared_ptr<const ModelResource>> ResourceManager::load_model_impl(co
             // 同じ Material を使う Slot は通常の依存解決を通り、CPU 資源の所有を共有する
             auto dependency = loadMaterial(*slot.materialAssetId);
             if (!dependency.has_value())
+            {
                 return modelResult::failure(std::move(*dependency.try_error()));
+            }
             materials.push_back(dependency.take_value());
         }
         auto mesh = std::make_shared<const MeshData>(std::move(model.mesh));
@@ -742,7 +943,9 @@ Result<std::shared_ptr<const ModelResource>> ResourceManager::load_model_impl(co
 Result<std::shared_ptr<const SceneResource>> ResourceManager::load_scene(const AssetId &a_id, std::stop_token a_stop)
 {
     if (m_async && a_id.kind() == AssetKind::Scene)
+    {
         return wait_for<SceneResource>(a_id, a_stop);
+    }
     return load_scene_impl(a_id, a_stop);
 }
 
@@ -751,14 +954,20 @@ Result<std::shared_ptr<const SceneResource>> ResourceManager::load_scene_impl(co
 {
     using sceneResult = Result<std::shared_ptr<const SceneResource>>;
     if (a_id.kind() != AssetKind::Scene)
+    {
         return sceneResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.kind:" + a_id.text()});
+    }
     if (!m_state->loaders.readScene)
+    {
         return sceneResult::failure({ErrorCategory::InvalidArgument, "ResourceManager.missing_reader:" + a_id.text()});
+    }
     return m_state->scenes.load(a_id, a_stop, [&]
     {
         auto loaded = m_state->loaders.readScene(a_id, a_stop);
         if (!loaded.has_value())
+        {
             return sceneResult::failure(std::move(*loaded.try_error()));
+        }
         return sceneResult::success(
             std::make_shared<const SceneResource>(SceneResource{a_id.text(), loaded.take_value()}));
     });

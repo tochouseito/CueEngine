@@ -124,14 +124,18 @@ void build_editor_layout(ImGuiID a_dockId, ImVec2 a_size)
     }
     // 初期配置では作成順に関係なくファイル一覧を最初に表示する
     if (auto *node = ImGui::DockBuilderGetNode(assets))
+    {
         node->SelectedTabId = ImHashStr("#TAB", 0, ImHashStr("Assets###EditorAssets"));
+    }
 }
 
 /// @brief Toolbar と Status の間を背景付き Docking 先にする
 void draw_editor_dockspace(const EditorUiContext &a_context, EditorUiState &a_state)
 {
     if (!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_DockingEnable))
+    {
         return;
+    }
     const auto *viewport = ImGui::GetMainViewport();
     const float top = editor_panel_top();
     const float statusHeight = ImGui::GetFrameHeight() + 6;
@@ -148,7 +152,9 @@ void draw_editor_dockspace(const EditorUiContext &a_context, EditorUiState &a_st
                                                  ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleVar(3);
     if (!background.is_visible())
+    {
         return;
+    }
     const auto dockId = ImGui::GetID("EditorDockArea");
     if (a_state.shouldResetLayout ||
         (!a_state.hasInitializedLayout && a_context.displayWidth >= 640 && a_context.displayHeight >= 400))
@@ -159,7 +165,9 @@ void draw_editor_dockspace(const EditorUiContext &a_context, EditorUiState &a_st
                                     ImGui::FindWindowSettingsByID(ImHashStr("Scene View##EditorSceneView")) ||
                                     ImGui::FindWindowSettingsByID(ImHashStr("Assets###EditorAssets"));
         if (a_state.shouldResetLayout || !hasSavedLayout)
+        {
             build_editor_layout(dockId, ImGui::GetContentRegionAvail());
+        }
         else
         {
             if (!ImGui::FindWindowSettingsByID(ImHashStr("Log###EditorLog")))
@@ -200,7 +208,9 @@ void draw_empty_inspector(const EditorUiContext &a_context)
         PanelScope panel(a_context.text("Inspector##EditorInspector", "インスペクター###Inspector##EditorInspector"),
                          ImGuiWindowFlags_NoCollapse);
         if (panel.is_visible())
+        {
             ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
+        }
     }
 }
 /// @brief Modal の選択・取消だけを返し、確認待ちの間も通常 Frame を進行させる
@@ -239,7 +249,9 @@ void draw_unsaved_confirmation(const EditorUiContext &a_context, bool &a_wasRequ
     }
     // Host が返却済み Action を適用するまで、同じ確認を再生成・再送しない
     if (a_hasResponse)
+    {
         return;
+    }
 
     const auto *viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
@@ -257,15 +269,20 @@ void draw_unsaved_confirmation(const EditorUiContext &a_context, bool &a_wasRequ
                 ImGui::EndPopup();
             }
         } popup;
-        if (a_context.hasUnsavedSceneChanges || !a_context.hasUnsavedInputChanges)
+        if (a_context.hasUnsavedSceneChanges || (!a_context.hasUnsavedInputChanges && !a_context.hasUnsavedEffectChanges))
         {
             ImGui::TextUnformatted(a_context.text("This scene has unsaved changes.",
                                                    "シーンに未保存の変更があります。"));
         }
+        if (a_context.hasUnsavedEffectChanges)
+        {
+            ImGui::TextUnformatted(a_context.text("Unsaved effect changes cannot be auto-recovered.",
+                                                   "警告　エフェクトの未保存の変更は自動復旧できません。"));
+        }
         if (a_context.hasUnsavedInputChanges)
         {
-            ImGui::TextUnformatted(a_context.text("Input Manager has unsaved changes.",
-                                                   "Input Manager に未保存の変更があります。"));
+            ImGui::TextUnformatted(a_context.text("Unsaved Input Manager changes cannot be auto-recovered.",
+                                                   "警告　Input Manager の未保存の変更は自動復旧できません。"));
         }
         ImGui::TextUnformatted(isBuild ? a_context.text("Save changes before building the game?",
                                                         "ゲームをビルドする前に、変更を保存しますか？")
@@ -289,7 +306,9 @@ void draw_unsaved_confirmation(const EditorUiContext &a_context, bool &a_wasRequ
         // Modal の初回 Frame でも取消を観測する。Shortcut の前 Frame 予約や入力所有権へ依存しない
         const bool isCancelled = ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, ImGuiKeyOwner_Any);
         if (ImGui::Button(a_context.text("Cancel", "キャンセル###Cancel"), {100, 0}) || isCancelled)
+        {
             response = EditorActionKind::CancelDocumentChange;
+        }
         if (response)
         {
             emit_editor_action(a_actions, *response);
@@ -311,7 +330,9 @@ bool is_script_name_input(std::string_view a_name) noexcept
     const auto isLetter = [](char a_character)
     { return (a_character >= 'A' && a_character <= 'Z') || (a_character >= 'a' && a_character <= 'z'); };
     if (a_name.empty() || !isLetter(a_name.front()))
+    {
         return false;
+    }
     return std::all_of(
         a_name.begin(), a_name.end(), [&](char a_character)
         { return isLetter(a_character) || (a_character >= '0' && a_character <= '9') || a_character == '_'; });
@@ -342,7 +363,9 @@ void draw_script_creation(const EditorUiContext &a_context, EditorUiState &a_sta
         a_state.shouldCloseScriptCreationPopup = false;
     }
     if (!a_state.isScriptCreationRequested)
+    {
         return;
+    }
     if (a_state.shouldOpenScriptCreationPopup)
     {
         ImGui::OpenPopup(popupName);
@@ -398,9 +421,13 @@ void draw_script_creation(const EditorUiContext &a_context, EditorUiState &a_sta
             isOpen = false;
         }
         if (isCancelled)
+        {
             isOpen = false;
+        }
         if (!isOpen)
+        {
             ImGui::CloseCurrentPopup();
+        }
     }
     if (!isOpen)
     {
@@ -445,7 +472,9 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument &a_document
 Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document, const EditorUiContext &a_context)
 {
     if (!ImGui::GetCurrentContext() || !m_state)
+    {
         return Result<std::vector<EditorAction>>::failure({ErrorCategory::InvalidState, "EditorUi.draw.context"});
+    }
     m_state->viewVisibility = {};
     m_state->gameViewPointer.reset();
     m_state->gameViewClientRect.reset();
@@ -519,7 +548,9 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
                 draw_object_list(a_document, context, *m_state, actions);
                 auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
                 if (!inspector.has_value())
+                {
                     return Result<std::vector<EditorAction>>::failure(*inspector.try_error());
+                }
             }
             else
             {
@@ -531,6 +562,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             m_state->viewVisibility.isSceneWireframe = m_state->isSceneWireframe;
             m_state->viewVisibility.showSceneBones = m_state->showSceneBones;
             m_state->viewVisibility.showSceneShadowAtlas = m_state->showSceneShadowAtlas;
+            m_state->viewVisibility.sceneDisplay = m_state->sceneDisplay;
             if (context.gameTextureId != 0)
             {
                 m_state->viewVisibility.isGameVisible =
@@ -541,9 +573,11 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             {
                 draw_effect_editor(context, *m_state, actions);
             }
-            draw_editor_log(context, *m_state);
+            draw_editor_log(context, *m_state, actions);
             if (a_document && context.isProjectOpen)
+            {
                 draw_build_panel(context, *m_state, actions);
+            }
             draw_editor_status(a_document, context, *m_state);
             draw_editor_toolbar(a_document, context, *m_state, actions, !isInputBlocked);
             // Panel より後に Menu を構築し、旧 Layout から移行する Frame でも入力領域を確保する
@@ -555,10 +589,14 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             }
         }
         if (isInputBlocked)
+        {
             actions.clear();
+        }
         draw_script_creation(context, *m_state, actions);
         if (context.isUnsavedConfirmationRequested)
+        {
             context.scriptRemoval = nullptr;
+        }
         draw_script_removal(context, *m_state, actions);
         draw_unsaved_confirmation(context, m_state->wasUnsavedConfirmationRequested, m_state->hasUnsavedResponse,
                                   m_state->shouldCloseUnsavedPopup, actions);
@@ -613,14 +651,68 @@ const EditorEffectPreview *EditorUi::effect_preview() const noexcept
     return m_state && m_state->effectEditor.isVisible ? &m_state->effectEditor.preview : nullptr;
 }
 
+bool EditorUi::has_unsaved_effect() const noexcept
+{
+    return m_state && m_state->effectEditor.preview.emitters != m_state->effectEditor.savedEmitters;
+}
+
+Result<EffectAsset> EditorUi::effect_to_save() const
+{
+    if (!has_unsaved_effect())
+    {
+        return Result<EffectAsset>::failure({ErrorCategory::InvalidState, "EditorEffect.no_draft"});
+    }
+    try
+    {
+        const auto &input = m_state->effectEditor;
+        return Result<EffectAsset>::success({input.assetId, input.source, input.preview.emitters});
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<EffectAsset>::failure({ErrorCategory::PlatformFailure, "EditorEffect.allocation"});
+    }
+}
+
+bool EditorUi::matches_effect_baseline(const EffectAsset &a_current) const noexcept
+{
+    return m_state && m_state->effectEditor.assetId == a_current.assetId &&
+           m_state->effectEditor.savedEmitters == a_current.emitters;
+}
+
+void EditorUi::accept_saved_effect(EffectAsset a_saved) noexcept
+{
+    if (m_state && m_state->effectEditor.assetId == a_saved.assetId)
+    {
+        m_state->effectEditor.savedEmitters.swap(a_saved.emitters);
+    }
+}
+
+void EditorUi::reset_project() noexcept
+{
+    reset();
+    if (m_state)
+    {
+        m_state->clipboardProject.clear();
+        m_state->componentClipboard.reset();
+        m_state->effectEditor = {};
+        m_state->editingAudioClip = {};
+        m_state->editingMaterial = {};
+        m_state->editingModelLod = {};
+        m_state->modelLodLevels.clear();
+    }
+}
+
 void EditorUi::reset() noexcept
 {
     if (!m_state)
+    {
         return;
+    }
     m_state->selectedId.clear();
     m_state->hasEdit = false;
     m_state->activeField = -1;
     m_state->activeInputId = 0;
+    m_state->animationInputId = 0;
     m_state->needsSync = true;
     m_state->hasInvalidRotationInput = false;
     m_state->appSettingsInput = {};

@@ -37,6 +37,11 @@ struct MaterialResource final
     MaterialAsset material;
     std::shared_ptr<const TextureResource> texture;
     std::shared_ptr<const TextureResource> metallicRoughnessTexture;
+    std::shared_ptr<const TextureResource> normalTexture;
+    std::shared_ptr<const TextureResource> emissiveTexture;
+    std::shared_ptr<const TextureResource> occlusionTexture;
+    std::shared_ptr<const TextureResource> anisotropyTexture;
+    std::shared_ptr<const TextureResource> coatNormalTexture;
 };
 
 /// @brief Effect と参照先の全 Sprite Texture を同じ読込結果として所有する
@@ -125,7 +130,7 @@ struct ResourceStreamingConfig final
 
 using resourceValue = std::variant<std::shared_ptr<const TextureResource>, std::shared_ptr<const MaterialResource>,
                                    std::shared_ptr<const ModelResource>, std::shared_ptr<const SceneResource>,
-                                   std::shared_ptr<const PrefabResource>>;
+                                   std::shared_ptr<const PrefabResource>, std::shared_ptr<const EffectResource>>;
 
 /// @brief 一つの利用者が共有読込と完了済み CPU 資源に対して持つ参照
 /// Scene 等の利用者ごとに取得し、破棄、Move 代入、取消でその利用者の参照を返す
@@ -268,6 +273,9 @@ class ResourceManager final
     /// @brief 外部の要求と Worker 内の依存先を同じ記録へ結び付ける
     [[nodiscard]] Result<ResourceRequest> subscribe(const AssetId &a_id, bool a_isQueued,
                                                     ResourceRequestPriority a_priority = ResourceRequestPriority::Demand);
+    /// @brief 非同期 Worker から要求する場合だけ依存先を同じ Worker で解決する
+    [[nodiscard]] Result<EffectResource> read_effect_impl(std::string_view a_assetId, std::stop_token a_stop,
+                                                          bool a_isWorker);
     /// @brief Worker 上で型別の CPU 資源を取得する
     [[nodiscard]] Result<resourceValue> load_asset(const AssetId &a_id, std::stop_token a_stop);
     /// @brief Worker 上で依存先を先に実行する。親の取消は依存先の他の利用者に影響させない

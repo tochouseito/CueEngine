@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <new>
+#include <set>
 #include <span>
 #include <utility>
 
 #include <Assets/EffectAsset.h>
 #include <Assets/ResourceManager.h>
 #include <Foundation/ScopedFlag.h>
+#include <Jobs/JobSystem.h>
 #include <Physics/PhysicsSystem.h>
 #include <Runtime/Components/EffectComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
@@ -48,19 +50,33 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                                                          std::unique_ptr<RuntimeGameModule> a_module,
                                                          scriptDiagnosticCallback a_report, ResourceManager *a_assets,
                                                          SceneLoadingConfig a_scenes, InputActionMap a_inputActions,
-                                                         std::unique_ptr<IAudioSystem> a_audio)
+                                                         std::unique_ptr<IAudioSystem> a_audio,
+                                                         ScriptDisplayState *a_display)
 {
     using SessionResult = Result<std::unique_ptr<GameSession>>;
     try
     {
         std::unique_ptr<SceneStreaming> scenes;
+        auto physicsSettings = a_scenes.physics;
+        const auto workers = a_scenes.jobs ? a_scenes.jobs->worker_count() : 0u;
+        const auto threads = std::thread::hardware_concurrency();
+        // 呼出 Thread と稼働中の Job を除いた枠だけを物理専用 Worker に割り当てる
+        const auto reserved = (std::max)(2u, workers + 1u);
+        const bool inlineJobs = a_scenes.jobs && !workers;
+        physicsSettings.maxWorkers = (std::min)(physicsSettings.maxWorkers,
+            !inlineJobs && threads > reserved ? threads - reserved : 0u);
+        const bool reducedPhysics = physicsSettings.maxWorkers < a_scenes.physics.maxWorkers;
         auto created = World::create();
         if (!created.has_value())
+        {
             return SessionResult::failure(*created.try_error());
+        }
         auto world = created.take_value();
         auto instance = instantiate_scene(a_scene, *world);
         if (!instance.has_value())
+        {
             return SessionResult::failure(*instance.try_error());
+        }
         if (a_assets != nullptr)
         {
             // Play 側も World の初期化前に今回の Table を固定する
@@ -69,11 +85,39 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
             {
                 return SessionResult::failure(std::move(*tables.try_error()));
             }
+            // Editor が描画資源を所有する Play では、移動制御に必要な Model だけを起動時に解決する
+            if (a_scenes.hasPlayInspector && a_scenes.startupModels.empty())
+            {
+                std::set<std::string_view> requested;
+                for (const auto &object : a_scene.descriptor().objects)
+                {
+                    if (!object.mesh || !object.mesh->locomotion || !requested.insert(object.mesh->assetId).second)
+                    {
+                        continue;
+                    }
+                    const auto id = AssetId::parse(object.mesh->assetId, AssetKind::Model);
+                    if (!id.has_value())
+                    {
+                        continue;
+                    }
+                    auto model = a_assets->load_model(*id.try_value());
+                    if (model.has_value())
+                    {
+                        a_scenes.startupModels.push_back(model.take_value());
+                    }
+                    else if (a_report)
+                    {
+                        a_report(1, "Play.animation: 移動制御用 Model が取得できず、単発動作の長さを確認できません");
+                    }
+                }
+            }
             scenes = std::make_unique<SceneStreaming>(*a_assets, *instance.try_value(), std::move(a_scenes));
         }
         auto attached = attach_scene_scripts(a_scene, *world, *instance.try_value());
         if (!attached.has_value())
+        {
             return SessionResult::failure(*attached.try_error());
+        }
         // Script から Audio Backend を直接触らず、実行 Session の SFX と Mixer 操作に変換する
         ScriptAudioServices audioServices{
             [audio = a_audio.get()](std::string_view a_clipId, float a_volume)
@@ -83,17 +127,25 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         };
         auto createdSystem = ScriptSystem::create(std::move(a_module), a_report, a_assets,
                                                   scenes ? scenes->services() : ScriptSceneServices{},
-                                                  std::move(a_inputActions), std::move(audioServices));
+                                                  std::move(a_inputActions), std::move(audioServices), a_display);
         if (!createdSystem.has_value())
+        {
             return SessionResult::failure(*createdSystem.try_error());
+        }
         auto *scripts = createdSystem.try_value()->get();
         auto added = world->add_system(createdSystem.take_value());
         if (!added.has_value())
+        {
             return SessionResult::failure(*added.try_error());
+        }
         // Script System は同じ World が所有し、Physics の PostUpdate まで生存する
         auto physics = create_physics_system([scripts](World &a_world, std::span<const CollisionEvent> a_events)
                                              { return scripts->dispatch_collision_events(a_world, a_events); },
-                                             a_assets);
+                                             a_assets, physicsSettings);
+        if (reducedPhysics)
+        {
+            scripts->warn("GameSession.physics: CPU の空き枠に合わせて物理 Worker 数を削減しました");
+        }
         if (!physics.has_value())
         {
             return SessionResult::failure(*physics.try_error());
@@ -106,6 +158,10 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
             { return simulation->add_force(a_world, a_entity, a_force); },
             [simulation](World &a_world, EntityHandle a_entity, math::float3 a_impulse)
             { return simulation->add_impulse(a_world, a_entity, a_impulse); },
+            [simulation](World &a_world, const PhysicsShapeCast &a_cast)
+            { return simulation->cast_shape(a_world, a_cast); },
+            [simulation](World &a_world, const PhysicsBoxOverlap &a_overlap)
+            { return simulation->overlap_box(a_world, a_overlap); },
         });
         auto addedPhysics = world->add_system(physics.take_value());
         if (!addedPhysics.has_value())
@@ -114,12 +170,15 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         }
         auto initialized = world->initialize();
         if (!initialized.has_value())
+        {
             return SessionResult::failure(*initialized.try_error());
+        }
         std::optional<RenderAmbientLight> ambientLight;
         if (const auto &ambient = a_scene.descriptor().ambientLight)
         {
             ambientLight = RenderAmbientLight{ambient->color, ambient->intensity};
         }
+        bool hasStartupAudio = false;
         if (a_audio)
         {
             // Script が保存済み Mixer 音量を適用してから、起動 Scene の Audio Source を再生する
@@ -141,15 +200,17 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                     continue;
                 }
                 auto played = a_audio->play(source->clipAssetId, AudioBus::Bgm, source->isLooping, source->volume);
+                hasStartupAudio |= played.has_value() && a_audio->has_output();
                 if (!played.has_value() && a_report)
                 {
                     a_report(1, played.try_error()->operation);
                 }
             }
         }
-        return SessionResult::success(
-            std::make_unique<GameSession>(CreateToken{}, std::move(world), *instance.try_value(), scripts,
-                                          std::move(scenes), ambientLight, std::move(a_audio), a_assets));
+        auto session = std::make_unique<GameSession>(CreateToken{}, std::move(world), *instance.try_value(), scripts,
+                                                      std::move(scenes), ambientLight, std::move(a_audio), a_assets);
+        session->m_hasStartupAudio = hasStartupAudio;
+        return SessionResult::success(std::move(session));
     }
     catch (...)
     {
@@ -160,11 +221,17 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
 Result<void> GameSession::check_running() const
 {
     if (std::this_thread::get_id() != m_owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "GameSession.owner_thread"});
+    }
     if (m_isBusy || m_isStopped || !m_world)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "GameSession.lifecycle"});
+    }
     if (m_failure)
+    {
         return Result<void>::failure(*m_failure);
+    }
     return Result<void>::success();
 }
 
@@ -172,7 +239,9 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
 {
     auto access = check_running();
     if (!access.has_value())
+    {
         return access;
+    }
     ScopedFlag busy(m_isBusy);
     if (m_scenes)
     {
@@ -182,6 +251,11 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
             m_failure = *advanced.try_error();
             return advanced;
         }
+        if (m_hasStartupAudio && !m_scenes->has_startup())
+        {
+            m_scripts->warn("GameSession.audio: 起動 Scene の BGM は Scene ごとの停止に未対応のため再生が継続する場合があります");
+            m_hasStartupAudio = false;
+        }
     }
     // その更新で実行される Script へ値を共有し、停止 Callback に古い押下や移動を渡さない
     auto scriptInput = a_input;
@@ -190,8 +264,7 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
     const float y = a_input.hasPointerPress ? a_input.pointerPressY : a_input.pointerY;
     const auto front = std::ranges::find_if(scriptWidgets, [x, y](const GameUiWidget &a_widget)
     {
-        const auto &[left, top, width, height] = a_widget.rect;
-        return x >= left && x < left + width && y >= top && y < top + height;
+        return hit_game_ui_button(a_widget, x, y);
     });
     auto authoredInput = a_input;
     if (front != scriptWidgets.end() && !m_gameUiCapture)
@@ -199,7 +272,8 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
         authoredInput.hasPointer = false;
         authoredInput.hasPointerPress = false;
     }
-    auto ui = update_game_ui(*m_world, authoredInput, m_gameUiCapture);
+    std::size_t requestedWidgets = 0;
+    auto ui = update_game_ui(*m_world, authoredInput, m_gameUiCapture, &requestedWidgets);
     if (!ui.has_value())
     {
         m_failure = *ui.try_error();
@@ -210,14 +284,27 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
         scriptInput.hasPointerPress = false;
         scriptInput.buttons[static_cast<std::size_t>(GameMouseButton::Left)] = 0;
     }
+    // Scene 配置済みの UI を優先し、Script の超過要素は登録時点で入力対象外にする
+    m_scripts->set_game_ui_capacity(k_maxGameUiWidgets - (std::min)(requestedWidgets, k_maxGameUiWidgets));
     m_scripts->set_input_frame(scriptInput);
     auto updated = m_world->update(a_deltaTime);
     m_scripts->set_input_frame({});
     if (!updated.has_value())
     {
+        if (updated.try_error()->operation == "Physics.Jolt.update" ||
+            updated.try_error()->operation == "Physics.body_capacity")
+        {
+            m_scripts->warn("GameSession.physics: 物理更新に失敗しました。Body、Pair、接触数の容量を確認してください");
+        }
         m_failure = *updated.try_error();
         return updated;
     }
+    const bool overflow = requestedWidgets > k_maxGameUiWidgets || m_scripts->skipped_game_ui() != 0;
+    if (overflow && !m_warnedUiCapacity)
+    {
+        m_scripts->warn("GameSession.game_ui.capacity: UI の表示枠を超えた要素は描画と入力から除外しました");
+    }
+    m_warnedUiCapacity = overflow;
     // Effect は Script/Physics の確定後の Tick 時間だけ進め、失敗した更新を描画に反映しない
     const auto seconds = (std::max)(std::chrono::duration<double>(a_deltaTime).count(), 0.0);
     auto effects = m_world->for_each<EffectComponent>([seconds](EntityHandle, EffectComponent &a_effect)
@@ -234,9 +321,22 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
         m_failure = *effects.try_error();
         return effects;
     }
-    auto animated = m_world->for_each<MeshRendererComponent>([seconds](EntityHandle, MeshRendererComponent &a_mesh)
+    auto animated = m_world->for_each<MeshRendererComponent>([this, seconds](EntityHandle, MeshRendererComponent &a_mesh)
     {
-        a_mesh.advance_animation(seconds);
+        std::optional<float> duration;
+        if (a_mesh.needs_animation_duration())
+        {
+            if (m_scenes)
+            {
+                duration = m_scenes->clip_duration(a_mesh.mesh_id(), a_mesh.animation()->playback.clip);
+            }
+            if (!duration && !m_warnedMissingDuration)
+            {
+                m_scripts->warn("GameSession.animation: Clip の長さが不明なため、単発再生から移動ループへ自動復帰できません");
+                m_warnedMissingDuration = true;
+            }
+        }
+        a_mesh.advance_animation(seconds, duration);
         return Result<void>::success();
     });
     if (!animated.has_value())
@@ -253,7 +353,9 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
 {
     auto access = check_running();
     if (!access.has_value())
+    {
         return Result<SceneRenderSnapshot>::failure(*access.try_error());
+    }
     ScopedFlag busy(m_isBusy);
     effectEmitterResolver resolveEffect;
     if (m_assets)
@@ -261,6 +363,13 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
         resolveEffect = [this](std::string_view a_assetId) -> Result<std::span<const EffectEmitterDesc>>
         {
             using effectResult = Result<std::span<const EffectEmitterDesc>>;
+            if (m_scenes)
+            {
+                if (const auto *resource = m_scenes->effect(a_assetId))
+                {
+                    return effectResult::success(resource->asset.emitters);
+                }
+            }
             if (const auto found = m_effectTemplates.find(a_assetId); found != m_effectTemplates.end())
             {
                 return effectResult::success(found->second);
@@ -290,20 +399,28 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
         m_failure = *snapshot.try_error();
         return snapshot;
     }
-    snapshot.try_value()->ambientLight = m_ambientLight;
+    const bool effectOverflow = snapshot.try_value()->skippedEffectEmitters != 0;
+    if (effectOverflow && !m_warnedEffectCapacity)
+    {
+        m_scripts->warn("GameSession.effect.capacity: 粒子数または発生器数の予算を超えた発生器は描画しません");
+    }
+    m_warnedEffectCapacity = effectOverflow;
+    snapshot.try_value()->ambientLight = has_startup_scene() ? m_ambientLight : m_scenes->fallback_ambient();
     snapshot.try_value()->animationTimeSeconds = m_animationTimeSeconds;
     // Play IPC と製品 Renderer は同じ Tick の所有 UI を受け取る
     const auto ui = m_scripts->game_ui();
     try
     {
         auto &widgets = snapshot.try_value()->gameUi;
-        if (widgets.size() + ui.size() > k_maxGameUiWidgets)
+        // 更新中の Entity 有効化で予約数が変化しても、IPC の上限を超えない
+        const auto available = k_maxGameUiWidgets - (std::min)(k_maxGameUiWidgets, widgets.size());
+        if (ui.size() > available && !m_warnedUiCapacity)
         {
-            m_failure = Error{ErrorCategory::InvalidState, "GameSession.game_ui.capacity"};
-            return Result<SceneRenderSnapshot>::failure(*m_failure);
+            m_scripts->warn("GameSession.game_ui.capacity: UI の表示枠を超えた要素を省略しました");
+            m_warnedUiCapacity = true;
         }
-        // Script 由来の最前面順を保ち、Scene で構成した UI と同じ Game View へ渡す
-        widgets.insert(widgets.begin(), ui.begin(), ui.end());
+        const auto visible = ui.first((std::min)(available, ui.size()));
+        widgets.insert(widgets.begin(), visible.begin(), visible.end());
     }
     catch (...)
     {
@@ -318,29 +435,44 @@ Result<void> GameSession::set_property(std::string_view a_objectId, std::string_
 {
     auto access = check_running();
     if (!access.has_value())
+    {
         return access;
+    }
     ScopedFlag busy(m_isBusy);
     auto entity = m_world->find_by_id(m_instance, a_objectId);
     if (!entity.has_value())
+    {
         return Result<void>::failure(*entity.try_error());
-    auto changed = m_scripts->set_property(*m_world, *entity.try_value(), a_instanceId, a_value);
-    if (!changed.has_value())
+    }
+    bool startedSetter = false;
+    auto changed = m_scripts->set_property(*m_world, *entity.try_value(), a_instanceId, a_value, &startedSetter);
+    if (!changed.has_value() && startedSetter)
+    {
         m_failure = *changed.try_error();
+    }
     return changed;
 }
 
 Result<void> GameSession::shutdown()
 {
     if (std::this_thread::get_id() != m_owner)
+    {
         return Result<void>::failure({ErrorCategory::WrongThread, "GameSession.owner_thread"});
+    }
     if (m_isBusy)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "GameSession.shutdown.reentry"});
+    }
     if (m_isStopped)
+    {
         return m_failure ? Result<void>::failure(*m_failure) : Result<void>::success();
+    }
     ScopedFlag busy(m_isBusy);
     auto stopped = m_world->shutdown();
     if (!stopped.has_value() && !m_failure)
+    {
         m_failure = *stopped.try_error();
+    }
     m_isStopped = true;
     m_scripts = nullptr;
     m_world.reset();
@@ -358,13 +490,19 @@ Result<math::floatTransform> GameSession::read_transform(std::string_view a_obje
     using TransformResult = Result<math::floatTransform>;
     auto access = check_running();
     if (!access.has_value())
+    {
         return TransformResult::failure(*access.try_error());
+    }
     auto entity = m_world->find_by_id(m_instance, a_objectId);
     if (!entity.has_value())
+    {
         return TransformResult::failure(*entity.try_error());
+    }
     auto transform = m_world->get_component<TransformComponent>(*entity.try_value());
     if (!transform.has_value())
+    {
         return TransformResult::failure(*transform.try_error());
+    }
     return TransformResult::success((*transform.try_value())->local());
 }
 
@@ -372,14 +510,30 @@ Result<void> GameSession::set_transform(std::string_view a_objectId, const math:
 {
     auto access = check_running();
     if (!access.has_value())
+    {
         return access;
+    }
     auto entity = m_world->find_by_id(m_instance, a_objectId);
     if (!entity.has_value())
+    {
         return Result<void>::failure(*entity.try_error());
+    }
     auto transform = m_world->get_component<TransformComponent>(*entity.try_value());
     if (!transform.has_value())
+    {
         return Result<void>::failure(*transform.try_error());
+    }
     return (*transform.try_value())->set_local(a_value);
+}
+
+std::shared_ptr<const TextureResource> GameSession::sprite(std::string_view a_id) const noexcept
+{
+    return m_scenes ? m_scenes->sprite(a_id) : nullptr;
+}
+
+bool GameSession::has_startup_scene() const noexcept
+{
+    return !m_isStopped && (!m_scenes || m_scenes->has_startup());
 }
 
 bool GameSession::is_running() const noexcept

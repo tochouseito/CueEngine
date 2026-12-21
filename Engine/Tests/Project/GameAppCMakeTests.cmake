@@ -59,9 +59,15 @@ set(taskScene "${taskGame}/Content/Scenes/Start.cuescene")
 set(taskSceneId "f949fddd-d27b-4fd4-9ebe-48a220f7ff40")
 set(taskMaterialId "5fef8aed-48d1-46a0-8972-c3fcb1839300")
 set(taskModelId "f149fddd-d27b-4fd4-9ebe-48a220f7ff40")
-set(taskSceneHeader "formatVersion=1\nsceneId=${taskSceneId}\n")
+set(taskSceneHeader "formatVersion=22\nsceneId=${taskSceneId}\n")
 set(taskTransform "transform.position=0,0,0\ntransform.rotation=0,0,0,1\ntransform.scale=1,1,1\n")
-set(taskSceneAssets "\n[object 48e92f4c-8307-43b5-b44d-bd4e10c083c1]\nname=Triangle\n${taskTransform}mesh.assetId=${taskModelId}\n\n[object 029ea986-5b11-458f-9d9d-e729bd259777]\nname=Cube\n${taskTransform}mesh.assetId=cue://engine/mesh/cube\n")
+string(CONCAT taskSceneAssets
+    "\n[object 48e92f4c-8307-43b5-b44d-bd4e10c083c1]\n"
+    "name=Triangle\n${taskTransform}mesh.assetId=${taskModelId}\nmesh.locomotion=0,0,0,0.1,3,0.2\n"
+    "\n[object 029ea986-5b11-458f-9d9d-e729bd259777]\n"
+    "name=Cube\n${taskTransform}mesh.assetId=cue://engine/mesh/cube\n"
+    "collider.shape=box\ncollider.halfExtents=0.5,0.5,0.5\ncollider.offset=0,0,0\n"
+    "collider.radius=0.5\ncollider.halfHeight=0.5\ncollider.isTrigger=false\ncollider.layer=8\n")
 string(ASCII 239 187 191 taskSceneBom)
 file(WRITE "${taskScene}" "${taskSceneBom}${taskSceneHeader}name=Fixture scene original\n${taskSceneAssets}")
 set(taskInputFile "${taskGame}/Content/InputSettings.cueinput")
@@ -166,8 +172,12 @@ foreach(taskIndex RANGE 0 ${taskLastShaderIndex})
     endif()
 endforeach()
 if(NOT "Hlsl/StaticMesh.hlsl|ps_main|ps_6_0|" IN_LIST taskShaderKeys
-   OR NOT "Hlsl/StaticMesh.hlsl|ps_main|ps_6_0|CUE_SCENE_TEXTURE_COUNT=256" IN_LIST taskShaderKeys)
-    message(FATAL_ERROR "Product Shader Cook must include both MeshPass Pixel Shader variants")
+   OR NOT "Hlsl/StaticMesh.hlsl|ps_main|ps_6_0|CUE_SCENE_TEXTURE_COUNT=256" IN_LIST taskShaderKeys
+   OR NOT "Hlsl/StaticMesh.hlsl|ps_main|ps_6_0|CUE_SCENE_MOTION=1" IN_LIST taskShaderKeys
+   OR NOT "Hlsl/StaticMesh.hlsl|ps_gbuffer|ps_6_0|CUE_SCENE_TEXTURE_COUNT=256|CUE_SCENE_MOTION=1" IN_LIST taskShaderKeys
+   OR NOT "Hlsl/ModernVisibility.hlsl|ps_resolve|ps_6_6|CUE_SCENE_MOTION=1" IN_LIST taskShaderKeys
+   OR NOT "Hlsl/StaticMesh.hlsl|ps_deferred|ps_6_0|CUE_DEFERRED_LIGHTING=1" IN_LIST taskShaderKeys)
+    message(FATAL_ERROR "Product Shader Cook must include both MeshPass variants and Deferred shadow sampling")
 endif()
 math(EXPR taskExpectedReused "${taskExpectedShaders} - ${taskAffectedVariants}")
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskOldPack)
@@ -210,7 +220,7 @@ foreach(taskKind IN ITEMS Scene Shader Include Material)
     elseif(taskKind STREQUAL "Scene")
         # Scene の ID と Pack を同じ再 Build で切り替える
         set(taskSceneId "f949fddd-d27b-4fd4-9ebe-48a220f7ff41")
-        set(taskSceneHeader "formatVersion=1\nsceneId=${taskSceneId}\n")
+        set(taskSceneHeader "formatVersion=22\nsceneId=${taskSceneId}\n")
         file(WRITE "${taskScene}" "${taskSceneHeader}name=Scene only change\n${taskSceneAssets}")
     elseif(taskKind STREQUAL "Shader")
         string(REPLACE "* CUE_FIXTURE_SCALE" "* (CUE_FIXTURE_SCALE * 0.8)" taskChangedShader "${taskFixtureShader}")
@@ -372,7 +382,7 @@ endif()
 file(READ "${taskEngine}/Main.cpp" taskValidMain)
 file(APPEND "${taskEngine}/Main.cpp" "\n#error Simulated failure after cook\n")
 file(WRITE "${taskScene}"
-    "formatVersion=1\nsceneId=f949fddd-d27b-4fd4-9ebe-48a220f7ff42\nname=After failed link\n${taskSceneAssets}")
+    "formatVersion=22\nsceneId=f949fddd-d27b-4fd4-9ebe-48a220f7ff42\nname=After failed link\n${taskSceneAssets}")
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
     --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
@@ -433,9 +443,10 @@ endif()
 
 # 描画設定を変更しても、配置済み App と F5 の起動設定だけを更新する
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPackBeforeBudget)
+set(taskPostProcess "1,-2.1,0.75,1,0,5,0,0,0,0,0,0,0,0.4,0.2,0,0.1,35,0,0,0,0,0,1,1,0,0,1")
 file(WRITE "${taskAppSettings}"
-    "formatVersion=5\nwindowTitle=${taskTitle}\nexecutableName=${taskExe}\nstreamingGpuTextureMiB=384\nlightingMode=deferred\n"
-    "useScreenEdgeLod=true\nuseBillboardLod=false\nvignette=true\n")
+    "formatVersion=6\nwindowTitle=${taskTitle}\nexecutableName=${taskExe}\nstreamingGpuTextureMiB=384\nlightingMode=deferred\n"
+    "useScreenEdgeLod=true\nuseBillboardLod=false\nvignette=true\npostProcess=${taskPostProcess}\n")
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
     --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
 file(READ "${taskApp}/GameStartup.cueapp" taskBudgetStartup)
@@ -445,8 +456,81 @@ if(NOT taskResult EQUAL 0 OR NOT taskBudgetStartup MATCHES "streamingGpuTextureM
    OR NOT taskBudgetStartup MATCHES "lightingMode=deferred\n"
    OR NOT taskBudgetStartup MATCHES "useScreenEdgeLod=true\nuseBillboardLod=false\n"
    OR NOT taskBudgetStartup MATCHES "vignette=true\n"
+   OR NOT taskBudgetStartup MATCHES "postProcess=${taskPostProcess}\n"
    OR NOT taskStagedBudgetStartup STREQUAL taskBudgetStartup OR NOT taskPackAfterBudget STREQUAL taskPackBeforeBudget)
     message(FATAL_ERROR "App graphics options were not republished: ${taskOutput}\n${taskError}")
+endif()
+
+# 内部倍率・下限・GPU 予算を指定した形式でも配布用と F5 用が一致する
+string(REGEX REPLACE "^1," "2," taskScaledPost "${taskPostProcess}")
+string(APPEND taskScaledPost ",0.85,0.6,12.5,1")
+file(READ "${taskAppSettings}" taskSettingsText)
+string(REPLACE "${taskPostProcess}" "${taskScaledPost}" taskSettingsText "${taskSettingsText}")
+file(WRITE "${taskAppSettings}" "${taskSettingsText}")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+file(READ "${taskApp}/GameStartup.cueapp" taskScaledStartup)
+file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedScaledStartup)
+string(FIND "${taskScaledStartup}" "postProcess=${taskScaledPost}\n" taskScaledPosition)
+if(NOT taskResult EQUAL 0 OR taskScaledPosition EQUAL -1 OR NOT taskStagedScaledStartup STREQUAL taskScaledStartup)
+    message(FATAL_ERROR "App render scale was not republished: ${taskOutput}\n${taskError}")
+endif()
+
+# v3 の画質パラメーターを変更したときも配布先まで反映する
+string(REGEX REPLACE "^2," "3," taskQualityPost "${taskScaledPost}")
+string(APPEND taskQualityPost ",1.25,75,0.78,0.5,0.2")
+string(REPLACE "${taskScaledPost}" "${taskQualityPost}" taskSettingsText "${taskSettingsText}")
+file(WRITE "${taskAppSettings}" "${taskSettingsText}")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+file(READ "${taskApp}/GameStartup.cueapp" taskQualityStartup)
+file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedQualityStartup)
+string(FIND "${taskQualityStartup}" "postProcess=${taskQualityPost}\n" taskQualityPosition)
+if(NOT taskResult EQUAL 0 OR taskQualityPosition EQUAL -1 OR NOT taskStagedQualityStartup STREQUAL taskQualityStartup)
+    message(FATAL_ERROR "Screen effect settings missing ${taskOutput}\n${taskError}")
+endif()
+
+# v4 の天候だけ変えた場合も F5 と配布先の設定を一致させる
+string(REGEX REPLACE "^3," "4," taskWeatherPost "${taskQualityPost}")
+string(APPEND taskWeatherPost ",5,20,40,1,0.1,2,0.2,1,0.99,120,60,0,0,250,0,0.59,0.72,0.84,1,0.6,0.8,0.7,-2,0.6,0.6,1,1,2,1")
+string(REPLACE "${taskQualityPost}" "${taskWeatherPost}" taskSettingsText "${taskSettingsText}")
+file(WRITE "${taskAppSettings}" "${taskSettingsText}")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+file(READ "${taskApp}/GameStartup.cueapp" taskWeatherStartup)
+file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedWeatherStartup)
+string(FIND "${taskWeatherStartup}" "postProcess=${taskWeatherPost}\n" taskWeatherPosition)
+if(NOT taskResult EQUAL 0 OR taskWeatherPosition EQUAL -1 OR NOT taskStagedWeatherStartup STREQUAL taskWeatherStartup)
+    message(FATAL_ERROR "Weather settings missing ${taskOutput}\n${taskError}")
+endif()
+
+# 旧画質設定と共存し、F5 と製品の両方が同じ表示条件で起動する
+string(REPLACE "formatVersion=6" "formatVersion=7" taskSettingsText "${taskSettingsText}")
+set(taskDisplay "1920,1080,120,2,1,144,16,10,1,0")
+file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+file(READ "${taskApp}/GameStartup.cueapp" taskDisplayStartup)
+file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedDisplayStartup)
+if(NOT taskResult EQUAL 0 OR NOT taskDisplayStartup MATCHES "display=${taskDisplay}\n" OR
+   NOT taskDisplayStartup MATCHES "windowWidth=1920\nwindowHeight=1080\ntargetFramesPerSecond=120\n" OR
+   NOT taskStagedDisplayStartup STREQUAL taskDisplayStartup)
+    message(FATAL_ERROR "Display settings missing ${taskOutput}\n${taskError}")
+endif()
+
+# v8 の読み込み予算は旧設定を保ちながら製品と F5 の両方に渡す
+string(REPLACE "formatVersion=7" "formatVersion=8" taskSettingsText "${taskSettingsText}")
+file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n"
+     "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\nsceneResources=0,512,0\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+file(READ "${taskApp}/GameStartup.cueapp" taskStreamingStartup)
+file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedStreamingStartup)
+if(NOT taskResult EQUAL 0 OR NOT taskStreamingStartup MATCHES "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\n"
+   OR NOT taskStreamingStartup MATCHES "sceneResources=0,512,0\n"
+   OR NOT taskStreamingStartup MATCHES "display=${taskDisplay}\n"
+   OR NOT taskStagedStreamingStartup STREQUAL taskStreamingStartup)
+    message(FATAL_ERROR "Streaming settings missing ${taskOutput}\n${taskError}")
 endif()
 
 # 未管理の同名ファイルと衝突したら、旧配布物とその完成マーカーを維持する

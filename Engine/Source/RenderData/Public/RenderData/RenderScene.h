@@ -99,6 +99,10 @@ struct RenderSpotLight final
     std::uint32_t castsShadow = 0;
 };
 
+// 単体 Asset の上限とは区別し、抽出・Play 通信・GPU の View 単位の許容量を共有する
+inline constexpr std::size_t k_maxViewEffectEmitters = 128;
+inline constexpr std::uint32_t k_maxViewEffectParticles = 16'384;
+
 // 点光源とスポットライトは同じクラスタ一覧に入るため、局所光源の合計に同じ上限を適用する
 inline constexpr std::size_t k_maxRenderPointLights = 16'384;
 inline constexpr std::size_t k_maxRenderSpotLights = k_maxRenderPointLights;
@@ -155,6 +159,13 @@ struct RenderEffectEmitter final
            a_light.cosOuterAngle < a_light.cosInnerAngle && a_light.cosInnerAngle <= 1.0f && a_light.castsShadow <= 1;
 }
 
+/// @brief 投影箱の親子変換後の姿勢と描画に使う Material 参照
+struct RenderDecalData final
+{
+    math::float4x4 world;
+    std::string materialId;
+};
+
 /// @brief 更新側から描画側へ Move する所有値。Entity / Component / Window の Pointer は持たない
 struct SceneRenderSnapshot final
 {
@@ -173,6 +184,9 @@ struct SceneRenderSnapshot final
     // Clip 時刻を描画の速さから切り離す、更新済み Simulation の経過秒数
     double animationTimeSeconds = 0.0;
     std::vector<RenderLine> lines;
+    std::vector<RenderDecalData> decals;
+    // 抽出元の Host で警告に使い、描画用の IPC には送らない
+    std::size_t skippedEffectEmitters = 0;
 };
 
 } // namespace cue

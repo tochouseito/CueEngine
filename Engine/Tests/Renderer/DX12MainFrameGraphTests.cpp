@@ -13,6 +13,7 @@
 
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12DescriptorAllocator.h>
+#include <DX12/DX12FrameGraphContext.h>
 #include <DX12/DX12GpuResource.h>
 #include <DX12/DX12GpuResourcePool.h>
 #include <DX12/DX12PipelineManager.h>
@@ -22,6 +23,7 @@
 #include <DX12/DX12ViewManager.h>
 #include <Passes/PresentToSwapChainPass.h>
 #include <Platform/Windows/WindowsPlatform.h>
+#include <Profiler/GpuDiagnostics.h>
 #include <Profiler/TimingTrace.h>
 
 namespace
@@ -66,8 +68,8 @@ class TestPass final : public cue::FrameGraphPass
 {
   public:
     /// @brief Graph の論理 Texture と実行回数を保持する
-    TestPass(cue::FrameGraphResourceHandle a_color, int &a_count, bool &a_enabled) noexcept
-        : m_color(a_color), m_count(&a_count), m_enabled(&a_enabled)
+    TestPass(cue::FrameGraphResourceHandle a_color, int &a_count, bool &a_enabled, HRESULT a_setup = S_OK) noexcept
+        : m_color(a_color), m_count(&a_count), m_enabled(&a_enabled), m_setup(a_setup)
     {
     }
 
@@ -85,6 +87,11 @@ class TestPass final : public cue::FrameGraphPass
     }
     [[nodiscard]] cue::Result<void> setup(cue::FrameGraphBuilder &) override
     {
+        // 任意 Pass の生成だけを失敗させ、実際の Device を失わずに復旧経路を検証する
+        if (FAILED(m_setup))
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "TestPass.setup", m_setup});
+        }
         return cue::Result<void>::success();
     }
     [[nodiscard]] cue::Result<void> describe_resources(cue::FrameGraphBuilder &a_builder) override
@@ -105,6 +112,7 @@ class TestPass final : public cue::FrameGraphPass
     cue::FrameGraphResourceHandle m_color;
     int *m_count = nullptr;
     bool *m_enabled = nullptr;
+    HRESULT m_setup;
 };
 
 /// @brief Pool 所有 Buffer の世代付き Handle を Graph へ取り込む
@@ -264,13 +272,15 @@ class ComputePass final : public cue::FrameGraphPass
     /// @brief Root、CS と PSO の生成を Builder に依頼する
     [[nodiscard]] cue::Result<void> setup(cue::FrameGraphBuilder &a_builder) override
     {
-        auto root = a_builder.create_root_signature({});
+        cue::RootSignatureDesc signature;
+        signature.parameters = {{cue::RootParameterType::UnorderedAccess, cue::ShaderVisibility::All, 0}};
+        auto root = a_builder.create_root_signature(std::move(signature));
         if (!root.has_value())
         {
             return cue::Result<void>::failure(*root.try_error());
         }
         auto shader = a_builder.create_shader_blob(
-            {"ComputeTest.CS", CUE_TEST_SHADER_PATH, "cs_empty_main", cue::ShaderStage::Compute});
+            {"ComputeTest.CS", CUE_TEST_DIAGNOSTICS_PATH, "cs_main", cue::ShaderStage::Compute});
         if (!shader.has_value())
         {
             return cue::Result<void>::failure(*shader.try_error());
@@ -302,6 +312,12 @@ class ComputePass final : public cue::FrameGraphPass
         {
             return binding;
         }
+        auto &native = static_cast<cue::dx12::DX12FrameGraphContext &>(a_context);
+        if (native.bind_gpu_diagnostics(1).has_value() || !native.bind_gpu_diagnostics(0).has_value() ||
+            native.bind_gpu_diagnostics(0).has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ComputePass.diagnostic_binding"});
+        }
         if (a_context.dispatch(0, 1, 1).has_value())
         {
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ComputePass.invalid_dispatch"});
@@ -324,9 +340,12 @@ class ComputePass final : public cue::FrameGraphPass
 class ProduceColorPass final : public cue::FrameGraphPass
 {
   public:
+    /// @brief 最終出力へつながらない同形状の Pass も同じ条件で宣言する
+    explicit ProduceColorPass(bool a_isUnused = false) noexcept : m_isUnused(a_isUnused) {}
+
     [[nodiscard]] const char *name() const noexcept override
     {
-        return "ProduceColor";
+        return m_isUnused ? "DeadColor" : "ProduceColor";
     }
     [[nodiscard]] cue::QueueType type() const noexcept override
     {
@@ -335,9 +354,8 @@ class ProduceColorPass final : public cue::FrameGraphPass
     [[nodiscard]] cue::Result<void> setup(cue::FrameGraphBuilder &a_builder) override
     {
         cue::GpuTexture2DDesc desc{64, 64};
-        desc.isRenderTarget = true;
         desc.clearColor = {0.8f, 0.1f, 0.3f, 1.0f};
-        auto result = a_builder.create_transient_texture2d("PassAOutput", desc);
+        auto result = a_builder.create_inferred_texture2d(m_isUnused ? "DeadOutput" : "PassAOutput", desc);
         if (!result.has_value())
         {
             return cue::Result<void>::failure(*result.try_error());
@@ -347,68 +365,26 @@ class ProduceColorPass final : public cue::FrameGraphPass
     }
     [[nodiscard]] cue::Result<void> describe_resources(cue::FrameGraphBuilder &a_builder) override
     {
-        return a_builder.use(m_output, cue::FrameGraphAccess::Write, cue::FrameGraphResourceState::RenderTarget);
+        auto culling = a_builder.allow_pass_culling();
+        if (!culling.has_value())
+        {
+            return culling;
+        }
+        return a_builder.write_attachment(m_output, {cue::FrameGraphLoad::Clear});
     }
     [[nodiscard]] cue::Result<void> execute(cue::FrameGraphContext &a_context) override
     {
-        if (a_context.clear_render_target(m_output, {0.0f, 0.0f, 0.0f, 1.0f}).has_value())
+        if (m_isUnused || a_context.clear_render_target(m_output, {0.0f, 0.0f, 0.0f, 1.0f}).has_value())
         {
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ProduceColorPass.unexpected_clear"});
         }
-        auto bindResult = a_context.set_render_target(m_output);
-        if (!bindResult.has_value())
-        {
-            return bindResult;
-        }
-        return a_context.clear_render_target(m_output, {0.8f, 0.1f, 0.3f, 1.0f});
+        // 読み戻す色は Load の Clear だけで書き込み、Pass 本体では再 Clear しない
+        return a_context.set_render_target(m_output);
     }
 
   private:
     cue::FrameGraphResourceHandle m_output;
-};
-
-/// @brief 前の Pass の名前付き Texture を取得して FinalColor に複写する
-class ConsumeColorPass final : public cue::FrameGraphPass
-{
-  public:
-    [[nodiscard]] const char *name() const noexcept override
-    {
-        return "ConsumeColor";
-    }
-    [[nodiscard]] cue::QueueType type() const noexcept override
-    {
-        return cue::QueueType::Copy;
-    }
-    [[nodiscard]] cue::Result<void> setup(cue::FrameGraphBuilder &a_builder) override
-    {
-        auto sourceResult = a_builder.get_texture("PassAOutput");
-        auto targetResult = a_builder.get_texture("FinalColorTexture");
-        if (!sourceResult.has_value() || !targetResult.has_value())
-        {
-            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ConsumeColorPass.setup"});
-        }
-        m_source = sourceResult.take_value();
-        m_target = targetResult.take_value();
-        return cue::Result<void>::success();
-    }
-    [[nodiscard]] cue::Result<void> describe_resources(cue::FrameGraphBuilder &a_builder) override
-    {
-        auto sourceResult =
-            a_builder.use(m_source, cue::FrameGraphAccess::Read, cue::FrameGraphResourceState::CopySource);
-        if (!sourceResult.has_value())
-        {
-            return sourceResult;
-        }
-        return a_builder.use(m_target, cue::FrameGraphAccess::Write, cue::FrameGraphResourceState::CopyDestination);
-    }
-    [[nodiscard]] cue::Result<void> execute(cue::FrameGraphContext &a_context) override
-    {
-        return a_context.copy_texture2d(m_source, m_target);
-    }
-
-  private:
-    cue::FrameGraphResourceHandle m_source;
-    cue::FrameGraphResourceHandle m_target;
+    bool m_isUnused = false;
 };
 
 /// @brief 読み戻し用に Back Buffer の State を遷移させる
@@ -654,12 +630,17 @@ int run_tests()
              {
                  return testResult;
              }
+             auto unused = a_graph.add_pass(std::make_unique<ProduceColorPass>(true));
+             if (!unused.has_value())
+             {
+                 return unused;
+             }
              auto produceResult = a_graph.add_pass(std::make_unique<ProduceColorPass>());
              if (!produceResult.has_value())
              {
                  return produceResult;
              }
-             auto consumeResult = a_graph.add_pass(std::make_unique<ConsumeColorPass>());
+             auto consumeResult = a_graph.export_texture2d("PassAOutput", "FinalColorTexture", cue::QueueType::Copy);
              if (!consumeResult.has_value())
              {
                  return consumeResult;
@@ -686,9 +667,11 @@ int run_tests()
         return 19;
     }
     auto extended = extendedResult.take_value();
-    if (extended->plan().passes().size() != 9 || extended->plan().passes()[0].name != "ClearFinalColor" ||
+    if (extended->plan().declared_pass_count() != 10 || extended->plan().passes().size() != 9 ||
+        extended->plan().passes()[0].name != "ClearFinalColor" ||
         extended->plan().passes()[1].name != "AfterClear" || extended->plan().passes()[2].name != "ProduceColor" ||
-        extended->plan().passes()[3].name != "ConsumeColor" || extended->plan().passes()[4].name != "PoolRead" ||
+        extended->plan().passes()[3].name != "Export.FinalColorTexture" ||
+        extended->plan().passes()[4].name != "PoolRead" ||
         extended->plan().passes()[5].name != "PoolTextureWrite" ||
         extended->plan().passes()[6].name != "PoolTextureRead" || extended->plan().passes()[7].name != "Compute" ||
         extended->plan().passes()[8].name != "PresentToSwapChain" ||
@@ -708,6 +691,8 @@ int run_tests()
         return 21;
     }
     customEnabled = true;
+    const auto initialDiagnostics = cue::gpu_diagnostics().size();
+    cue::TimingTraceFrame diagnosticFrame(32);
     auto executeResult = extended->execute(0, {*commandPool, *queuePool});
     if (!executeResult.has_value() || !*executeResult.try_value() || customCallCount != 1 || poolCallCount != 1 ||
         computeCallCount != 1)
@@ -759,8 +744,19 @@ int run_tests()
         return 29;
     }
     // 元の Graph の Descriptor を回収し、同じ小容量 Fixture を Stress Graph に再利用する
-    if (!extended->shutdown().has_value())
+    if (cue::gpu_diagnostics().size() != initialDiagnostics || !extended->shutdown().has_value())
         return 66;
+    // GPU 完了の回収時にだけ記録され、16 件を超えた分は一つの欠落通知になる
+    const auto diagnostics = cue::gpu_diagnostics();
+    if (diagnostics.size() != initialDiagnostics + 17 || diagnostics[initialDiagnostics].code != 100 ||
+        diagnostics[initialDiagnostics].values != std::array<std::uint32_t, 3>{11, 22, 33} ||
+        !diagnostics[initialDiagnostics + 1].isAssertion || diagnostics[initialDiagnostics + 1].code != 101 ||
+        diagnostics.back().dropped != 3 || diagnostics.back().pass != 7 ||
+        std::strcmp(diagnostics.back().passName.data(), "Compute") != 0 ||
+        (cue::timing_trace_frame() != cue::k_unknownTimingFrame && diagnostics.back().frame != 33))
+    {
+        return 94;
+    }
     // 32 Context を超える 96 Compute Pass を一つの提出へまとめ、各 Frame の Signal を一回にする
     int batchCalls = 0;
     auto stressResult = cue::dx12::DX12MainFrameGraph::create(
@@ -837,7 +833,8 @@ int run_tests()
 /// @brief FinalColor の全画面表示を新しい寸法の四隅から読み戻し、Viewport の更新も検証する
 bool check_resized_pixels(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12MainFrameGraph &a_graph,
                           cue::dx12::DX12SwapChain &a_swapChain, cue::dx12::DX12CommandPool &a_commandPool,
-                          std::uint32_t a_width, std::uint32_t a_height, std::uint32_t a_frameIndex)
+                          std::uint32_t a_width, std::uint32_t a_height, std::uint32_t a_frameIndex,
+                          bool a_expectsBars = false)
 {
     auto *backBuffer = a_swapChain.back_buffer(a_swapChain.current_index());
     if (!backBuffer || !a_swapChain.graphics_queue())
@@ -906,8 +903,14 @@ bool check_resized_pixels(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12
                std::to_integer<int>(pixels[offset + 2]) == 153 && std::to_integer<int>(pixels[offset + 3]) == 255;
     };
     // 四隅を検証することで、旧寸法の Viewport／Scissor が残る不具合も検出する
-    const bool valid =
-        matches(0, 0) && matches(a_width - 1, 0) && matches(0, a_height - 1) && matches(a_width - 1, a_height - 1);
+    const auto black = [&](std::size_t a_x)
+    {
+        return pixels[4 * a_x] == std::byte{} && pixels[4 * a_x + 1] == std::byte{} &&
+               pixels[4 * a_x + 2] == std::byte{} && pixels[4 * a_x + 3] == std::byte{255};
+    };
+    const bool valid = a_expectsBars
+        ? black(0) && black(19) && matches(20, 0) && matches(139, 89) && black(140) && black(159)
+        : matches(0, 0) && matches(a_width - 1, 0) && matches(0, a_height - 1) && matches(a_width - 1, a_height - 1);
     command.reset();
     return valid && a_swapChain.present().has_value();
 }
@@ -962,6 +965,86 @@ bool check_resize_messages(ID3D12InfoQueue &a_queue, bool a_checkLeaks)
         }
     }
     return valid;
+}
+
+/// @brief 機能停止後は新しい Pass で再構築し、使い切りの Pass と重大な失敗では再試行しない
+[[nodiscard]] bool check_setup_recovery(const cue::dx12::DX12ResourceContext &a_resources,
+                                        cue::dx12::DX12SwapChain &a_swapChain)
+{
+    int configured = 0;
+    int recovered = 0;
+    int factoryCalls = 0;
+    int executed = 0;
+    bool enabled = true;
+    HRESULT failure = DXGI_ERROR_UNSUPPORTED;
+    const auto makeConfig = [&]()
+    {
+        cue::dx12::DX12MainFrameGraphConfig config;
+        config.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle a_color)
+        {
+            ++configured;
+            return a_graph.add_pass(std::make_unique<TestPass>(a_color, executed, enabled, failure));
+        };
+        config.displayPassFactory = [&]()
+        {
+            ++factoryCalls;
+            return std::make_unique<cue::PresentToSwapChainPass>();
+        };
+        config.recoverBuild = [&](const cue::Error &a_error)
+        {
+            ++recovered;
+            if (a_error.operation != "TestPass.setup" || a_error.nativeCode != failure)
+            {
+                return false;
+            }
+            failure = S_OK;
+            return true;
+        };
+        return config;
+    };
+
+    auto created = cue::dx12::DX12MainFrameGraph::create(a_resources, a_swapChain, makeConfig());
+    if (!created.has_value() || configured != 2 || recovered != 1 || factoryCalls != 2)
+    {
+        return false;
+    }
+    auto graph = created.take_value();
+    failure = E_INVALIDARG;
+    if (!graph->resize(a_resources, 96, 64).has_value() || configured != 4 || recovered != 2 || factoryCalls != 4 ||
+        !graph->shutdown().has_value())
+    {
+        return false;
+    }
+    graph.reset();
+
+    for (const auto code : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, E_OUTOFMEMORY, DXGI_ERROR_UNSUPPORTED})
+    {
+        failure = code;
+        auto config = makeConfig();
+        if (code == DXGI_ERROR_UNSUPPORTED)
+        {
+            // Factory を併記しても最初の表示 Pass の所有権は復元できない
+            config.displayPass = std::make_unique<cue::PresentToSwapChainPass>();
+        }
+        auto rejected = cue::dx12::DX12MainFrameGraph::create(a_resources, a_swapChain, std::move(config));
+        if (rejected.has_value() || rejected.try_error()->nativeCode != code || recovered != 2)
+        {
+            return false;
+        }
+    }
+
+    // 停止すべき機能を実際には停止しない Callback でも無限に再試行しない
+    configured = 0;
+    recovered = 0;
+    auto config = makeConfig();
+    config.recoverBuild = [&](const cue::Error &)
+    {
+        ++recovered;
+        return true;
+    };
+    auto repeated = cue::dx12::DX12MainFrameGraph::create(a_resources, a_swapChain, std::move(config));
+    return !repeated.has_value() && repeated.try_error()->nativeCode == DXGI_ERROR_UNSUPPORTED &&
+           configured == 4 && recovered == 3;
 }
 
 /// @brief WARP 上で連続 Resize、再構築 Callback、GPU 待機と表示画素を一つの寿命で検証する
@@ -1215,6 +1298,40 @@ int run_resize_tests()
         return 126;
     }
     recovery.reset();
+    if (!check_setup_recovery(resources, *swapChain))
+    {
+        return 132;
+    }
+    // 160 x 90 の表示で 4:3 を指定したとき、左右 20 画素だけが黒くなる
+    if (!swapChain->shutdown().has_value())
+    {
+        return 128;
+    }
+    auto fresh = cue::dx12::DX12GpuCommandQueue::create(*device->device(), cue::QueueType::Graphics, 0);
+    if (!fresh.has_value())
+    {
+        return 129;
+    }
+    cue::queueLease second(fresh.take_value().release(), [](cue::IQueueContext *a_queue) { delete a_queue; });
+    cue::dx12::DX12SwapChainConfig presentation{160, 90};
+    presentation.display.aspectWidth = 4;
+    presentation.display.aspectHeight = 3;
+    auto fixed = cue::dx12::DX12SwapChain::create(resources, std::move(second), *handleResult.try_value(), presentation);
+    if (!fixed.has_value())
+    {
+        return 130;
+    }
+    swapChain = fixed.take_value();
+    cue::dx12::DX12MainFrameGraphConfig bars;
+    bars.clearColor = {0.2f, 0.4f, 0.6f, 1.0f};
+    auto letterbox = cue::dx12::DX12MainFrameGraph::create(resources, *swapChain, std::move(bars));
+    if (!letterbox.has_value() ||
+        !check_resized_pixels(*device, **letterbox.try_value(), *swapChain, *commandPool, 160, 90, 0, true) ||
+        !(*letterbox.try_value())->shutdown().has_value())
+    {
+        return 131;
+    }
+    letterbox.take_value().reset();
     std::fprintf(stderr, "MainFrameGraph resize: owner shutdown and descriptor check\n");
     if (!commandPool->shutdown().has_value() || !queuePool->shutdown().has_value() ||
         !swapChain->shutdown().has_value() || !check_free_descriptors(*rtv, k_capacity) ||

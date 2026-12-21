@@ -117,6 +117,13 @@ int verify_scene_recovery(IFileSystem &a_files, const Project &a_project, Editor
     auto found = has_scene_recovery(a_files, a_project, branch);
     auto otherBranch = has_scene_recovery(a_files, a_project, "ref: refs/heads/another");
     CHECK(found.has_value() && *found.try_value() && otherBranch.has_value() && !*otherBranch.try_value());
+    // 復旧待ちの旧形式と現在の編集内容を別々に残す
+    constexpr auto slot = "54ba2f1c-60f8-4bf6-b160-2fd1ae3ee76f";
+    CHECK(write_scene_recovery(a_files, a_project, a_editor.document(), branch, slot).has_value());
+    const auto records = list_scene_recoveries(a_files, a_project, branch);
+    CHECK(records.has_value() && records.try_value()->size() == 2);
+    CHECK(remove_scene_recovery(a_files, a_project, slot).has_value());
+    CHECK(!remove_scene_recovery(a_files, a_project, "../bad").has_value());
     auto candidate = read_scene_recovery(a_files, a_project, branch);
     CHECK(candidate.has_value() && candidate.try_value()->second &&
           candidate.try_value()->second->utf8() == a_scene.utf8());

@@ -14,9 +14,12 @@ target_compile_definitions(Cue.ProjectBuild PRIVATE
     $<$<CONFIG:Release>:CUE_GAME_BUILD_RELEASE=1>
 )
 if(WIN32)
+    target_sources(Cue.ProjectBuild PRIVATE Private/WindowsArtifactDigest.cpp)
     target_link_libraries(Cue.ProjectBuild PRIVATE bcrypt)
     # Process の実装は汎用の成果物契約から分け、Authoring Host が明示して接続する
     add_subdirectory(Windows)
+else()
+    target_sources(Cue.ProjectBuild PRIVATE Private/UnsupportedArtifactDigest.cpp)
 endif()
 if(MSVC)
     target_compile_options(Cue.ProjectBuild PRIVATE /utf-8 $<$<CONFIG:Development>:/O2> $<$<CONFIG:Development>:/Zi>)

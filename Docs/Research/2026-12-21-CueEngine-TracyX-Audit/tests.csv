@@ -1,0 +1,181 @@
+﻿対象,実行方法,CTest登録順,試験,結果,秒,補足
+CueEngine,CTest Debug,1,Cue.Memory.Allocator,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,2,Cue.Memory.PagePool,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,3,Cue.Math.Projection,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,4,Cue.Runtime.Camera,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,5,Cue.Scene.RenderComponents,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,6,Cue.Assets.PanoramaCubemap,Passed,0.09,Debug 選択群
+CueEngine,CTest Debug,7,Cue.Renderer.SceneExtraction,Passed,1.97,Debug 選択群
+CueEngine,CTest Debug,8,Cue.Assets.MeshData,Passed,0.19,Debug 選択群
+CueEngine,CTest Debug,9,Cue.Assets.PublicHeaders,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,10,Cue.Assets.ResourceManager,Passed,0.35,Debug 選択群
+CueEngine,CTest Debug,11,Cue.Assets.Catalog,Passed,1.19,Debug 選択群
+CueEngine,CTest Debug,12,Cue.Assets.ObjImporter,Passed,1.40,Debug 選択群
+CueEngine,CTest Debug,13,Cue.Assets.GlbImporter,Passed,1.15,Debug 選択群
+CueEngine,CTest Debug,14,Cue.Animation.Sampling,Passed,0.09,Debug 選択群
+CueEngine,CTest Debug,15,Cue.Scene.Core,Passed,0.47,Debug 選択群
+CueEngine,CTest Debug,16,Cue.Scene.PublicHeaders,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,17,Cue.Scene.Instantiation,Passed,0.05,Debug 選択群
+CueEngine,CTest Debug,18,Cue.Scene.InstantiationCapacity,Passed,0.05,Debug 選択群
+CueEngine,CTest Debug,19,Cue.Scene.Prefab,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,20,Cue.Scene.PrefabPack,Passed,2.35,Debug 選択群
+CueEngine,CTest Debug,21,Cue.Runtime.World,Passed,0.09,Debug 選択群
+CueEngine,CTest Debug,22,Cue.Runtime.Physics,Passed,1.29,Debug 選択群
+CueEngine,CTest Debug,23,Cue.Runtime.WorldPublicHeaders,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,24,Cue.Runtime.WorldComponentCapacity,Passed,0.05,Debug 選択群
+CueEngine,CTest Debug,25,Cue.Math.Core,Passed,0.05,Debug 選択群
+CueEngine,CTest Debug,26,Cue.Math.PublicHeaders,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,27,Cue.ECS.PublicHeaders,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,28,Cue.ECS.LegacyParity,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,29,Cue.ECS.MicroArray,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,30,Cue.Foundation.TimingTrace,Passed,0.69,Debug 選択群
+CueEngine,CTest Debug,31,Cue.Performance.SpikeTrigger,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,32,Cue.Foundation.Result,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,33,Cue.Foundation.Path,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,34,Cue.Project.PublicHeaders,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,35,Cue.Foundation.TimingSamples,Passed,0.43,Debug 選択群
+CueEngine,CTest Debug,36,Cue.Profiler.Core,Passed,0.22,Debug 選択群
+CueEngine,CTest Debug,37,Cue.Profiler.TraceExport,Passed,0.10,Debug 選択群
+CueEngine,CTest Debug,38,Cue.Logging.PublicHeaders,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,39,Cue.Renderer.DX12.Depth,Passed,0.70,DX12 一括実行
+CueEngine,CTest Debug,40,Cue.Renderer.DX12.SceneRenderer,Timeout,240.09,DX12 一括実行
+CueEngine,CTest Debug,41,Cue.Renderer.DX12.SpotLight,Timeout,240.09,DX12 一括実行
+CueEngine,CTest Debug,42,Cue.Renderer.DX12.PointLightShadow,中断,,WARPの連続タイムアウトで一括実行を中止
+CueEngine,CTest Debug,43,Cue.Renderer.DX12.DiffuseModels,未実行,,
+CueEngine,CTest Debug,44,Cue.Renderer.DX12.AlphaMask,未実行,,
+CueEngine,CTest Debug,45,Cue.Renderer.DX12.GpuOcclusionCells,未実行,,
+CueEngine,CTest Debug,46,Cue.Renderer.DX12.EffectParticles,未実行,,
+CueEngine,CTest Debug,47,Cue.Renderer.DX12.PostProcess,未実行,,
+CueEngine,CTest Debug,48,Cue.Renderer.DX12.Picking,未実行,,
+CueEngine,CTest Debug,49,Cue.Renderer.DX12.Vignette,未実行,,
+CueEngine,CTest Debug,50,Cue.Renderer.DX12.ShadingRate,未実行,,
+CueEngine,CTest Debug,51,Cue.Renderer.DX12.SkeletalAnimation,未実行,,
+CueEngine,CTest Debug,52,Cue.Renderer.DX12.Skybox,未実行,,
+CueEngine,CTest Debug,53,Cue.Renderer.DX12.SceneHiZ,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,54,Cue.Renderer.DX12.MeshPool,Passed,0.65,DX12 資源・FrameGraph
+CueEngine,CTest Debug,55,Cue.Scene.FileLoading,Passed,0.09,Debug 選択群
+CueEngine,CTest Debug,56,Cue.Editor.InputLatency,Passed,8.36,Debug 選択群
+CueEngine,CTest Debug,57,Cue.Logging.Logger,Passed,0.10,Debug 選択群
+CueEngine,CTest Debug,58,Cue.Logging.DiagnosticRouting,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,59,Cue.Logging.Host,Passed,2.09,Debug 選択群
+CueEngine,CTest Debug,60,Cue.Platform.PublicHeaders,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,61,Cue.Renderer.RHI.QueueHeader,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,62,Cue.Renderer.RHI.GpuFrameQueue,Passed,0.03,Debug 選択群
+CueEngine,CTest Debug,63,Cue.Renderer.FrameGraph.Builder,Passed,0.05,Debug 選択群
+CueEngine,CTest Debug,64,Cue.Renderer.FrameGraph.Passes,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,65,Cue.Renderer.FrameGraph.Pipelines,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,66,Cue.Platform.Windows.FileSystem,Passed,0.67,Debug 選択群
+CueEngine,CTest Debug,67,Cue.Platform.Windows.AsyncFile,Passed,0.11,Debug 選択群
+CueEngine,CTest Debug,68,Cue.Project.Loading,Passed,0.87,Debug 選択群
+CueEngine,CTest Debug,69,Cue.Editor.ProjectArguments,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,70,Cue.Renderer.DX12.Backend,Passed,2.68,DX12 資源・FrameGraph
+CueEngine,CTest Debug,71,Cue.Renderer.DX12.RenderDevice,Passed,0.76,DX12 資源・FrameGraph
+CueEngine,CTest Debug,72,Cue.Renderer.DX12.RayScene,Passed,1.49,DX12 資源・FrameGraph
+CueEngine,CTest Debug,73,Cue.Renderer.DX12.SwapChain,未実行,,
+CueEngine,CTest Debug,74,Cue.Renderer.DX12.PipelineManager,Passed,0.73,DX12 資源・FrameGraph
+CueEngine,CTest Debug,75,Cue.Renderer.DX12.DescriptorAllocator,Passed,0.16,DX12 資源・FrameGraph
+CueEngine,CTest Debug,76,Cue.Renderer.DX12.ViewManager,Passed,0.85,DX12 資源・FrameGraph
+CueEngine,CTest Debug,77,Cue.Renderer.DX12.QueuePool,Passed,0.68,DX12 資源・FrameGraph
+CueEngine,CTest Debug,78,Cue.Renderer.DX12.CommandPool,Passed,1.06,DX12 資源・FrameGraph
+CueEngine,CTest Debug,79,Cue.Renderer.DX12.GpuResource,Passed,1.01,DX12 資源・FrameGraph
+CueEngine,CTest Debug,80,Cue.Renderer.DX12.GpuResourcePool,Passed,0.65,DX12 資源・FrameGraph
+CueEngine,CTest Debug,81,Cue.Renderer.DX12.PlacedResourceAllocator,Passed,0.67,DX12 資源・FrameGraph
+CueEngine,CTest Debug,82,Cue.Renderer.DX12.FrameGraphResources,Passed,0.64,DX12 資源・FrameGraph
+CueEngine,CTest Debug,83,Cue.Renderer.DX12.FrameGraphFrames,Passed,0.97,DX12 資源・FrameGraph
+CueEngine,CTest Debug,84,Cue.Renderer.DX12.MainFrameGraph,Passed,2.13,DX12 資源・FrameGraph
+CueEngine,CTest Debug,85,Cue.Renderer.DX12.FrameGraphExecutor,Passed,0.89,DX12 資源・FrameGraph
+CueEngine,CTest Debug,86,Cue.Runtime.Windowless,Passed,0.76,Debug 選択群
+CueEngine,CTest Debug,87,Cue.WindowsHost.SessionAudio,Passed,0.03,Debug 選択群
+CueEngine,CTest Debug,88,Cue.WindowsHost.Hardware,Passed,0.02,Debug 選択群
+CueEngine,CTest Debug,89,Cue.WindowsHost.PerformanceSettings,Passed,0.70,Debug 選択群
+CueEngine,CTest Debug,90,Cue.WindowsHost.TextureCache,Passed,0.25,Debug 選択群
+CueEngine,CTest Debug,91,Cue.WindowsHost.ProductSceneAssets,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,92,Cue.GameRuntime.SceneStreaming,Passed,0.79,Debug 選択群
+CueEngine,CTest Debug,93,Cue.WindowsHost.Lifecycle,未実行,,
+CueEngine,CTest Debug,94,Cue.WindowsHost.Display,未実行,,
+CueEngine,CTest Debug,95,Cue.WindowsHost.StartupGraph,未実行,,
+CueEngine,CTest Debug,96,Cue.WindowsHost.StartupContent,未実行,,
+CueEngine,CTest Debug,97,Cue.WindowsHost.FrameJobs,未実行,,
+CueEngine,CTest Debug,98,Cue.Runtime.FrameController,Passed,0.68,Debug 選択群
+CueEngine,CTest Debug,99,Cue.Runtime.FramePacing,Passed,0.69,Debug 選択群
+CueEngine,CTest Debug,100,Cue.Runtime.Simulation,Passed,0.72,Debug 選択群
+CueEngine,CTest Debug,101,Cue.Platform.Windows.Threading,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,102,Cue.Jobs.System,Passed,0.06,Debug 選択群
+CueEngine,CTest Debug,103,Cue.Runtime.WorldParallel,Passed,0.16,Debug 選択群
+CueEngine,CTest Debug,104,Cue.Platform.Windows.Environment,Passed,0.02,Debug 選択群
+CueEngine,CTest Debug,105,Cue.Foundation.Windows.UtfConversion,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,106,Cue.Foundation.Windows.CommandLine,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,107,Cue.Platform.Windows.Lifecycle,未実行,,
+CueEngine,CTest Debug,108,Cue.Platform.Windows.GameInput,未実行,,
+CueEngine,CTest Debug,109,Cue.WindowsHost.Process,未実行,,
+CueEngine,CTest Debug,110,Cue.WindowsHost.ResizeMinimizeRestore,未実行,,
+CueEngine,CTest Debug,111,Cue.Editor.ImGuiDependency,未実行,,
+CueEngine,CTest Debug,112,Cue.Platform.Windows.MessageHandler,未実行,,
+CueEngine,CTest Debug,113,Cue.Editor.ImGuiManager,未実行,,
+CueEngine,CTest Debug,114,Cue.Editor.ImGuiDX12Backend,未実行,,
+CueEngine,CTest Debug,115,Cue.Editor.ImGuiDX12Backend.Warp,未実行,,
+CueEngine,CTest Debug,116,Cue.Editor.ImGuiPass,未実行,,
+CueEngine,CTest Debug,117,Cue.EditorHost.Scene,未実行,,
+CueEngine,CTest Debug,118,Cue.EditorHost.Lifecycle,未実行,,
+CueEngine,CTest Debug,119,Cue.Editor.PerformanceSettingsEditing,Passed,0.65,Debug 選択群
+CueEngine,CTest Debug,120,Cue.EditorHost.PerformanceSettings,未実行,,
+CueEngine,CTest Debug,121,Cue.EditorHost.Process,未実行,,
+CueEngine,CTest Debug,122,Cue.EditorHost.NoProject,未実行,,
+CueEngine,CTest Debug,123,Cue.EditorHost.ResizeMinimizeRestore,未実行,,
+CueEngine,CTest Debug,124,Cue.EditorHost.ProjectRelative,未実行,,
+CueEngine,CTest Debug,125,Cue.EditorHost.ProjectUnicode,未実行,,
+CueEngine,CTest Debug,126,Cue.EditorHost.ProjectMissingArgument,未実行,,
+CueEngine,CTest Debug,127,Cue.EditorHost.ProjectMissingFile,未実行,,
+CueEngine,CTest Debug,128,Cue.EditorHost.ProjectUnsupportedVersion,未実行,,
+CueEngine,CTest Debug,129,Cue.EditorHost.SceneUnsupportedVersion,未実行,,
+CueEngine,CTest Debug,130,Cue.Script.Sdk,Passed,0.03,Debug 選択群
+CueEngine,CTest Debug,131,Cue.Script.InputActions,Passed,0.02,Debug 選択群
+CueEngine,CTest Debug,132,Cue.Script.Runtime,Passed,0.66,Debug 選択群
+CueEngine,CTest Debug,133,Cue.Scene.Script,Passed,0.07,Debug 選択群
+CueEngine,CTest Debug,134,Cue.Editor.Script,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,135,Cue.Project.BuildContract,Passed,0.50,Debug 選択群
+CueEngine,CTest Debug,136,Cue.Project.GameBuildArtifacts,Passed,0.56,Debug 選択群
+CueEngine,CTest Debug,137,Cue.Project.GameBuildTarget,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,138,Cue.Editor.BuildUi,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,139,Cue.Editor.GameBuild,未実行,,
+CueEngine,CTest Debug,140,Cue.Editor.ProjectSwitch,未実行,,
+CueEngine,CTest Debug,141,Cue.Editor.SceneViewDebug,Passed,0.08,Debug 選択群
+CueEngine,CTest Debug,142,Cue.Project.GameBuildService,未実行,,
+CueEngine,CTest Debug,143,Cue.EditorIde.ScriptSource,Passed,0.25,Debug 選択群
+CueEngine,CTest Debug,144,Cue.EditorIde.ScriptCreation,Passed,1.04,Debug 選択群
+CueEngine,CTest Debug,145,Cue.EditorIde.WindowsService,未実行,,
+CueEngine,CTest Debug,146,Cue.EditorIde.BridgeInvalidArguments,未実行,,
+CueEngine,CTest Debug,147,Cue.EditorIde.BridgeWorkspace,未実行,,
+CueEngine,CTest Debug,148,Cue.Editor.ScriptController,Passed,0.11,Debug 選択群
+CueEngine,CTest Debug,149,Cue.Editor.GameSettings,Passed,0.37,Debug 選択群
+CueEngine,CTest Debug,150,Cue.Editor.AssetBrowser,Passed,1.11,Debug 選択群
+CueEngine,CTest Debug,151,Cue.Runtime.GameStartup,Passed,0.15,Debug 選択群
+CueEngine,CTest Debug,152,Cue.Runtime.GameSession,Passed,0.73,Debug 選択群
+CueEngine,CTest Debug,153,Cue.Project.GameCMake,未実行,,
+CueEngine,CTest Debug,154,Cue.Project.GameAppCMake,未実行,,
+CueEngine,CTest Debug,155,Cue.Project.GameSdkCMake,未実行,,
+CueEngine,CTest Debug,156,Cue.Editor.ScriptUi,Passed,0.15,Debug 選択群
+CueEngine,CTest Debug,157,Cue.Editor.DecalPlay,未実行,,
+CueEngine,CTest Debug,158,Cue.Editor.EmbeddedPlay,未実行,,
+CueEngine,CTest Debug,159,Cue.RotateCube.Legacy,未実行,,
+CueEngine,CTest Debug,160,Cue.RotateCube.NativeCpp,未実行,,
+CueEngine,CTest Debug,161,Cue.RotateCube.NativeCppTables,未実行,,
+CueEngine,CTest Debug,162,Cue.Script.GameConfigurations,未実行,,
+CueEngine,CTest Debug,163,Cue.EngineInstallation,Passed,0.28,Debug 選択群
+CueEngine,CTest Debug,164,Cue.ProjectTools.Create,未実行,,
+CueEngine,CTest Debug,165,Cue.Project.GameWorkspace,未実行,,
+CueEngine,CTest Debug,166,Cue.ProjectTools.CMakeVersion,未実行,,
+CueEngine,CTest Debug,167,Cue.ProjectTools.Cli,未実行,,
+CueEngine,CTest Debug,168,Cue.Packaging.Contracts,未実行,,
+CueEngine,CTest Debug,169,Cue.Packaging.TaggedRelease,未実行,,
+CueEngine,CTest Debug,170,Cue.Editor.Application,Passed,0.28,Debug 選択群
+CueEngine,CTest Debug,171,Cue.Editor.Document,Passed,0.18,Debug 選択群
+CueEngine,CTest Debug,172,Cue.Math.Euler,Passed,0.04,Debug 選択群
+CueEngine,CTest Debug,173,Cue.Editor.Ui,Passed,0.23,Debug 選択群
+CueEngine,CTest Debug,174,Cue.Platform.Windows.CloseCancellation,未実行,,
+CueEngine,CTest Debug,175,Cue.Editor.WindowsServices,未実行,,
+CueEngine,CTest Debug,176,Cue.Sample.EcsComposition,未実行,,
+CueEngine,直接実行 Debug,,--scene-renderer-hardware,Passed,66.648,RTX 3060・WARPとは別条件
+CueEngine,直接実行 Debug,,--spotlight-hardware,Passed,15.977,RTX 3060・WARPとは別条件
+TracyX,CTest Debug,,TracyXCoreTests,Passed,,独立ビルド、2件合計0.89秒
+TracyX,CTest Debug,,TracyXLiveFrameBridgeTests,Passed,,独立ビルド、2件合計0.89秒

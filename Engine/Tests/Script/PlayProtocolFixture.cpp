@@ -26,7 +26,7 @@ void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
     append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 22, 4);
+    append(a_bytes, 25, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -185,6 +185,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             std::vector<std::uint8_t> payload;
             append(payload, 1, 8);
             append(payload, 0, 8);
+            text(payload, "1280,720,60,0,0,0,0,0,0,0");
+            append(payload, 0, 4); // 音声出力なし
+            append(payload, 0, 8);
             append(payload, 1, 4);
             for (unsigned row = 0; row < 4; ++row)
                 for (unsigned column = 0; column < 4; ++column)
@@ -253,6 +256,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 real(payload, hasInvalidSpotAngle ? 0.8f : 0.9f);
                 append(payload, hasInvalidSpotShadow ? 2 : 0, 4);
             }
+            append(payload, 0, 4); // Decal なし
             const bool hasInvalidLifetime = module.find(L"bad-view-effect-lifetime") != std::wstring::npos;
             const bool hasInvalidLoop = module.find(L"bad-view-effect-loop.dll") != std::wstring::npos;
             const bool hasInvalidBlend = module.find(L"bad-view-effect-blend.dll") != std::wstring::npos;

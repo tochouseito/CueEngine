@@ -982,6 +982,80 @@ void draw_material_alpha(const EditorUiContext &a_context, const MaterialAsset &
     }
 }
 
+/// @brief Map の種類に一致する色空間の Texture2D のみ検索と Drop を受け付ける
+void draw_material_map(const EditorUiContext &a_context, EditorUiState &a_state, const char *a_title,
+                       const char *a_id, TextureColorSpace a_space, std::optional<std::string> &a_texture)
+{
+    ImGui::TextUnformatted(a_title);
+    ScriptPropertyValue map;
+    map.kind = ScriptPropertyKind::Asset;
+    map.text = a_texture.value_or(std::string{});
+    if (draw_inspector_reference(a_id, a_context.text("None", "なし"), map, ScriptAssetKind::Texture, {},
+                                 a_context, a_state, a_context.canManageAssets, a_space))
+    {
+        if (map.text.empty())
+        {
+            a_texture.reset();
+        }
+        else
+        {
+            a_texture = std::move(map.text);
+        }
+    }
+}
+
+/// @brief 法線・発光・遮蔽と追加の反射特性を編集中の Material に保持する
+void draw_surface_layers(const EditorUiContext &a_context, EditorUiState &a_state)
+{
+    auto &surface = a_state.materialSurface;
+    auto &layers = surface.layers;
+    if (ImGui::CollapsingHeader(a_context.text("Texture layers###SurfaceMaps", "表面マップ###SurfaceMaps")))
+    {
+        draw_material_map(a_context, a_state, a_context.text("Normal (Linear)", "法線（リニア）"),
+                          "##NormalMap", TextureColorSpace::Linear, surface.normalTexture);
+        ImGui::SliderFloat(a_context.text("Normal scale###NormalScale", "法線の強さ###NormalScale"),
+                           &layers.normalScale, 0.0f, 8.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        draw_material_map(a_context, a_state, a_context.text("Occlusion (Linear R)", "遮蔽（リニア R）"),
+                          "##OcclusionMap", TextureColorSpace::Linear, surface.occlusionTexture);
+        ImGui::SliderFloat(a_context.text("AO strength###OcclusionStrength", "遮蔽の強さ###OcclusionStrength"),
+                           &layers.occlusionStrength, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        draw_material_map(a_context, a_state, a_context.text("Emissive (sRGB)", "発光（sRGB）"),
+                          "##EmissiveMap", TextureColorSpace::Srgb, surface.emissiveTexture);
+        float emission[]{layers.emissive.x, layers.emissive.y, layers.emissive.z};
+        if (ImGui::DragFloat3(a_context.text("Emission RGB###Emissive", "発光色 RGB###Emissive"),
+                              emission, 0.01f, 0.0f, 65504.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+        {
+            layers.emissive = {emission[0], emission[1], emission[2]};
+        }
+    }
+    if (ImGui::CollapsingHeader(a_context.text("Surface layers###SurfaceLayers", "追加の反射特性###SurfaceLayers")))
+    {
+        ImGui::SliderFloat(a_context.text("Anisotropy###Anisotropy", "異方性###Anisotropy"),
+                           &layers.anisotropy, -1.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        draw_material_map(a_context, a_state, a_context.text("Direction (Linear RG)", "異方性の方向（リニア RG）"),
+                          "##AnisotropyMap", TextureColorSpace::Linear, surface.anisotropyTexture);
+        ImGui::SliderFloat(a_context.text("Rotation (deg)###AnisoAngle", "異方性の回転（度）###AnisoAngle"),
+                           &layers.anisotropyRotationDegrees, -360, 360, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat(a_context.text("Clear coat###ClearCoat", "クリアコート###ClearCoat"),
+                           &layers.clearCoat, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat(a_context.text("Coat roughness###CoatRoughness", "膜の粗さ###CoatRoughness"),
+                           &layers.coatRoughness, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        draw_material_map(a_context, a_state, a_context.text("Coat normal (Linear)", "膜の法線（リニア）"),
+                          "##CoatNormalMap", TextureColorSpace::Linear, surface.coatNormalTexture);
+        ImGui::SliderFloat(a_context.text("Coat normal scale###CoatScale", "膜の法線の強さ###CoatScale"),
+                           &layers.coatNormalScale, 0, 8, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat(a_context.text("Sheen###Sheen", "布の光沢###Sheen"),
+                           &layers.sheen, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        float tint[]{layers.sheenColor.x, layers.sheenColor.y, layers.sheenColor.z};
+        if (ImGui::ColorEdit3(a_context.text("Sheen color###SheenTint", "布の反射色###SheenTint"), tint))
+        {
+            layers.sheenColor = {tint[0], tint[1], tint[2]};
+        }
+        ImGui::SliderFloat(a_context.text("Sheen roughness###SheenRoughness", "布の粗さ###SheenRoughness"),
+                           &layers.sheenRoughness, 0, 1, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    }
+}
+
 /// @brief Material の入力を保持し、Base Color と質感を一度の Apply で Host へ渡す
 void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_state,
                           std::vector<EditorAction> &a_actions)
@@ -1027,29 +1101,16 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
                            ImGuiSliderFlags_AlwaysClamp);
         metallicRoughness = a_state.materialMetallicRoughness;
 
-        ImGui::TextUnformatted(a_context.text("Metallic/Roughness Map", "メタリック／ラフネスマップ"));
-        ScriptPropertyValue map;
-        map.kind = ScriptPropertyKind::Asset;
-        map.text = a_state.metallicRoughnessTexture.value_or(std::string{});
-        if (draw_inspector_reference("##MetallicRoughnessMap", a_context.text("None", "なし"), map,
-                                     ScriptAssetKind::Texture, {}, a_context, a_state, a_context.canManageAssets,
-                                     TextureColorSpace::Linear))
-        {
-            if (map.text.empty())
-            {
-                a_state.metallicRoughnessTexture.reset();
-            }
-            else
-            {
-                a_state.metallicRoughnessTexture = std::move(map.text);
-            }
-        }
+        draw_material_map(a_context, a_state, a_context.text("Metallic/Roughness Map", "メタリック／ラフネスマップ"),
+                          "##MetallicRoughnessMap", TextureColorSpace::Linear, a_state.metallicRoughnessTexture);
         metallicRoughnessTexture = a_state.metallicRoughnessTexture;
     }
+    draw_surface_layers(a_context, a_state);
     const EditorDisabledScope unchanged(material->baseColor == a_state.materialBaseColor &&
                                         material->metallicRoughness == metallicRoughness &&
                                         material->metallicRoughnessTexture == metallicRoughnessTexture &&
-                                        material->alphaOverride == a_state.materialAlphaOverride);
+                                        material->alphaOverride == a_state.materialAlphaOverride &&
+                                        material->surface == a_state.materialSurface);
     if (ImGui::Button(a_context.text("Apply", "適用")))
     {
         finish_transform_input(a_state, a_actions);
@@ -1060,6 +1121,7 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
         action.materialMetallicRoughness = metallicRoughness;
         action.metallicRoughnessTexture = std::move(metallicRoughnessTexture);
         action.materialAlphaOverride = a_state.materialAlphaOverride;
+        action.materialSurface = a_state.materialSurface;
     }
 }
 } // namespace
@@ -1077,6 +1139,7 @@ void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_stat
     a_state.materialMetallicRoughness = a_material.metallicRoughness.value_or(MetallicRoughness{});
     a_state.metallicRoughnessTexture = a_material.metallicRoughnessTexture;
     a_state.materialAlphaOverride = a_material.alphaOverride;
+    a_state.materialSurface = a_material.surface;
 }
 
 /// @brief File 操作を確定するまで Snapshot の借用を保持しない

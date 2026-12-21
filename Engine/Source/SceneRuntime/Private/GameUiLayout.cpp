@@ -80,18 +80,21 @@ struct UiNode final
 }
 
 /// @brief Active な Element を集め、最も近い UI 親と確定した矩形を保持する
-[[nodiscard]] Result<std::vector<UiNode>> arrange_ui(World &a_world)
+[[nodiscard]] Result<std::vector<UiNode>> arrange_ui(World &a_world, std::size_t *a_requestedWidgets = nullptr)
 {
     using uiResult = Result<std::vector<UiNode>>;
     try
     {
         std::vector<UiNode> nodes;
+        std::size_t omitted = 0;
         auto collected = a_world.for_each<const GameUiComponent>(
             [&](EntityHandle a_entity, const GameUiComponent &a_component) -> Result<void>
             {
                 if (nodes.size() == k_maxGameUiWidgets)
                 {
-                    return Result<void>::failure({ErrorCategory::InvalidState, "GameUi.element_capacity"});
+                    // 追加 Scene が上限を越えても現在のレイアウトは継続する
+                    ++omitted;
+                    return Result<void>::success();
                 }
                 nodes.push_back({a_entity, a_component.element, a_component.value, a_component.isHovered, {}, {}});
                 return Result<void>::success();
@@ -128,6 +131,15 @@ struct UiNode final
         for (std::size_t index = 0; index < nodes.size(); ++index)
         {
             (void)arrange(nodes, index);
+        }
+        if (a_requestedWidgets)
+        {
+            // Canvas は描画枠を消費しない。要素自体の上限超過は別途警告できるようにする
+            *a_requestedWidgets = omitted ? k_maxGameUiWidgets + omitted :
+                static_cast<std::size_t>(std::ranges::count_if(nodes, [](const UiNode &a_node)
+                {
+                    return a_node.element.kind != GameUiElementKind::Canvas && valid_game_ui_rect(*a_node.rect);
+                }));
         }
         return uiResult::success(std::move(nodes));
     }
@@ -183,9 +195,10 @@ Result<std::vector<GameUiWidget>> extract_game_ui(World &a_world)
     }
 }
 
-Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::optional<EntityHandle> &a_capture)
+Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::optional<EntityHandle> &a_capture,
+                            std::size_t *a_requestedWidgets)
 {
-    auto layout = arrange_ui(a_world);
+    auto layout = arrange_ui(a_world, a_requestedWidgets);
     if (!layout.has_value())
     {
         return Result<bool>::failure(*layout.try_error());
@@ -202,7 +215,8 @@ Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::
         }
         return std::nullopt;
     };
-    if (!a_input.isCaptured || a_input.didReset || !a_input.is_down(GameMouseButton::Left))
+    if (!a_input.isCaptured || a_input.didReset || !a_input.is_down(GameMouseButton::Left) ||
+        (a_capture && std::ranges::find(nodes, *a_capture, &UiNode::entity) == nodes.end()))
     {
         a_capture.reset();
     }

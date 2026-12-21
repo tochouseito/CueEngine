@@ -31,6 +31,8 @@ struct DX12FrameGraphFramesConfig final
 {
     std::uint32_t frameCount = 2;
     FrameGraphResourceHandle borrowedRtvResource;
+    bool collectPipelineStatistics = false;
+    std::optional<std::uint64_t> reuseBudgetBytes;
 };
 
 /// @brief Graph の一時 Texture と View を描画枠ごとに所有する
@@ -82,6 +84,14 @@ class DX12FrameGraphFrames final
 
     /// @brief begin_frame で GPU 完了後に取得できた計測があるか返す
     [[nodiscard]] bool has_gpu_sample(std::uint32_t a_frameIndex) const noexcept;
+
+    /// @brief 記録開始時の接続状態を使って枠内の計測有無を統一する
+    [[nodiscard]] bool captures_statistics(std::uint32_t a_frameIndex) const noexcept;
+
+    /// @brief 間接引数の末尾に続く Page ごとの件数を同じ Pass の終了時に転送する
+    [[nodiscard]] Result<void> capture_draws(std::uint32_t a_frameIndex, std::uint32_t a_passIndex,
+                                            ID3D12Resource &a_counts, std::uint32_t a_pages,
+                                            std::uint32_t a_candidates);
     /// @brief GPU 完了済みの計測結果を Owner Thread で複写する
     [[nodiscard]] std::span<const GpuPassTiming> gpu_timings(std::uint32_t a_frameIndex) const noexcept;
 
@@ -140,6 +150,15 @@ class DX12FrameGraphFrames final
         bool isPrepared = false;
     };
 
+    struct DrawReadback final
+    {
+        std::unique_ptr<DX12GpuResource> buffer;
+        ID3D12Resource *counts = nullptr;
+        std::uint32_t pages = 0;
+        std::uint32_t candidates = 0;
+        std::int64_t commands = -1;
+    };
+
     struct Frame final
     {
         std::unique_ptr<DX12FrameGraphResources> graph;
@@ -147,6 +166,11 @@ class DX12FrameGraphFrames final
         std::shared_ptr<ICommandCompletion> completion;
         std::array<Microsoft::WRL::ComPtr<ID3D12QueryHeap>, 3> queries;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> timestampReadbacks;
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> pipelineQueries;
+        Microsoft::WRL::ComPtr<ID3D12Resource> pipelineReadback;
+        std::vector<bool> recordedStatistics;
+        std::vector<DrawReadback> drawReadbacks;
+        bool captureStatistics = false;
         std::array<std::uint64_t, 3> frequencies{};
 #if defined(CUE_ENABLE_TIMING_TRACE)
         std::array<std::uint64_t, 3> queueIdentities{};
@@ -162,6 +186,10 @@ class DX12FrameGraphFrames final
     /// @brief 同じ Graph の一時 Resource Handle か確認する
     [[nodiscard]] bool owns(std::uint32_t a_frameIndex, FrameGraphResourceHandle a_handle) const noexcept;
 
+#if defined(CUE_ENABLE_TRACYX)
+    struct TracyGraph;
+    std::unique_ptr<TracyGraph> m_tracyGraph;
+#endif
     std::unique_ptr<Profiler> m_ownedProfiler;
     std::vector<Frame> m_frames;
     DX12ViewManager *m_viewManager = nullptr;
@@ -171,5 +199,7 @@ class DX12FrameGraphFrames final
     bool m_isClosed = false;
     std::vector<ProfileMetric> m_passTimings;
     std::array<bool, 3> m_timestampSupported{true, true, false};
+    bool m_collectPipelineStatistics = false;
+    bool m_supportsMeshStatistics = false;
 };
 } // namespace cue::dx12

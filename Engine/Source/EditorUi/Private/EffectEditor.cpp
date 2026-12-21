@@ -32,6 +32,7 @@ void replace_effect_draft(EditorUiState::EffectEditorInput &a_input, const Effec
 {
     a_input = {};
     a_input.assetId = a_effect.assetId;
+    a_input.source = a_effect.source;
     a_input.preview.emitters = a_effect.emitters;
     a_input.savedEmitters = a_effect.emitters;
     a_input.isOpen = true;
@@ -547,7 +548,7 @@ void begin_effect_edit(const EditorUiContext &a_context, EditorUiState &a_state,
     auto &input = a_state.effectEditor;
     if (input.assetId != a_effect.assetId)
     {
-        if (find_effect(a_context, input.assetId) && input.preview.emitters != input.savedEmitters)
+        if (input.preview.emitters != input.savedEmitters)
         {
             input.requestedAssetId = a_effect.assetId;
         }
@@ -571,9 +572,18 @@ void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state
     const auto *effect = find_effect(a_context, input.assetId);
     if (!effect)
     {
-        input = {};
+        // 再取り込み中も、未保存の入力は明示的に破棄されるまで残す
+        if (input.preview.emitters == input.savedEmitters)
+        {
+            input = {};
+        }
+        else
+        {
+            draw_effect_switch(a_context, input);
+        }
         return;
     }
+    input.source = effect->source;
     // 保存に失敗した入力は残す。保存済み設定だけが更新された場合は Catalog の新世代に追従する
     auto &draft = input.preview.emitters;
     if (effect->emitters != input.savedEmitters && (draft == input.savedEmitters || draft == effect->emitters))
@@ -604,9 +614,14 @@ void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state
             a_actions.back().effectAsset = EffectAsset{effect->assetId, effect->source, draft};
         }
     }
-    if (pendingSave && !hasValidDraft)
+    if (pendingSave)
     {
         ImGui::SameLine();
+        ImGui::TextWrapped("%s", a_context.text("Warning: effect drafts are not auto-recovered. Save before switching branches.",
+                                                "警告　エフェクトは自動復旧の対象外です。ブランチ切り替え前に保存してください。"));
+    }
+    if (pendingSave && !hasValidDraft)
+    {
         ImGui::TextUnformatted(a_context.text("Invalid emitter values", "エミッターの設定値が無効です"));
     }
 

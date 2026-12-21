@@ -179,7 +179,15 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16 ? offsetof(CueScriptEngineApi, play_sound)
+    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_20
+                              ? offsetof(CueScriptEngineApi, get_hardware_status)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_19
+                              ? offsetof(CueScriptEngineApi, get_display_settings)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_18
+                              ? offsetof(CueScriptEngineApi, set_animation_speed)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_17
+                              ? offsetof(CueScriptEngineApi, raycast)
+                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16 ? offsetof(CueScriptEngineApi, play_sound)
                           : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_14
                               ? offsetof(CueScriptEngineApi, read_table_row_v2)
                           : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12
@@ -216,6 +224,14 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16)
     {
         g_checkedLegacyPrefix = a_api->read_table_row_v2 && a_api->game_ui;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_18)
+    {
+        g_checkedLegacyPrefix = a_api->raycast && a_api->play_animation && a_api->read_gamepads;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_20)
+    {
+        g_checkedLegacyPrefix = a_api->get_display_settings && a_api->set_display_settings;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -379,14 +395,15 @@ struct Fixture final
 /// @brief Scene の保存値を実体化し、Script の開始直前まで準備する
 cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {},
                             cue::ResourceManager *a_assets = nullptr, cue::InputActionMap a_inputActions = {},
-                            cue::ScriptSceneServices a_scenes = {}, cue::ScriptAudioServices a_audio = {})
+                            cue::ScriptSceneServices a_scenes = {}, cue::ScriptAudioServices a_audio = {},
+                            cue::ScriptDisplayState *a_display = nullptr)
 {
     using namespace cue;
     auto module = RuntimeGameModule::from_static(entry);
     if (!module.has_value())
         return Result<Fixture>::failure(*module.try_error());
     auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets, std::move(a_scenes),
-                                       std::move(a_inputActions), std::move(a_audio));
+                                       std::move(a_inputActions), std::move(a_audio), a_display);
     auto created = World::create();
     if (!system.has_value() || !created.has_value())
         return Result<Fixture>::failure({ErrorCategory::Fatal, "Fixture.prepare"});
@@ -805,6 +822,69 @@ int test_diagnostics()
     return 0;
 }
 
+class HardwareReader final : public cue::Behaviour
+{
+  public:
+    /// @brief GPU を使わない実行環境でも start から未照会と非対応を区別できる
+    void start() override
+    {
+        const auto status = hardware_status(cue::HardwareFeature::Tearing);
+        if (status.reason == cue::HardwareReason::Unknown)
+        {
+            report(0, "unknown");
+        }
+        else if (!status.isSupported && !status.isAvailable && status.isRequested && !status.isEnabled &&
+                 status.reason == cue::HardwareReason::Unsupported)
+        {
+            report(0, "fallback");
+        }
+    }
+
+    /// @brief 表示要求を書き換えずに実効状態だけ変更した場合も最新の値を返す
+    void update() override
+    {
+        const auto status = hardware_status(cue::HardwareFeature::Tearing);
+        if (status.isSupported && status.isAvailable && status.isRequested && status.isEnabled &&
+            status.reason == cue::HardwareReason::None)
+        {
+            report(0, "enabled");
+        }
+    }
+};
+
+/// @brief Host なし、非対応、実行中に利用可能になった各状態を実際の Script ABI で照会する
+int test_hardware_api()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create({make_script_registration<HardwareReader>("test.hardware", "Hardware", 1, {})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.hardware";
+    std::string observed;
+    const auto receive = [&](std::uint32_t, std::string_view a_value) { observed = a_value; };
+    {
+        auto prepared = prepare({script}, receive);
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value() && observed == "unknown");
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->shutdown().has_value());
+    }
+    ScriptDisplayState display;
+    auto &tearing = display.hardware.features[static_cast<std::size_t>(HardwareFeature::Tearing)];
+    tearing = {false, false, true, false, HardwareReason::Unsupported};
+    auto prepared = prepare({script}, receive, nullptr, {}, {}, {}, &display);
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.world->initialize().has_value() && observed == "fallback");
+    tearing = {true, true, true, true, HardwareReason::None};
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.world->update(1ms).has_value() && observed == "enabled");
+    CUE_RUNTIME_SCRIPT_CHECK(display.revision == 0 && fixture.world->shutdown().has_value());
+    return 0;
+}
+
 class PlaySound final : public cue::Behaviour
 {
   public:
@@ -1115,12 +1195,14 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 16〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 20〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_16, CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
+         {CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19, CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
+          CUE_SCRIPT_ABI_VERSION_16,
+          CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
           CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12,
           CUE_SCRIPT_ABI_VERSION_11,
           CUE_SCRIPT_ABI_VERSION_10,
@@ -2268,7 +2350,8 @@ int main()
         return assets;
 #endif
     for (auto test :
-         {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_audio_api, test_failures,
+         {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_audio_api,
+          test_hardware_api, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
           test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,
           test_transform_commands, test_async_deactivation, test_object_references, test_collision_dispatch})

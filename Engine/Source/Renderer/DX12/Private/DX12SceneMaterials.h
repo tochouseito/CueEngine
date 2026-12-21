@@ -35,6 +35,15 @@ struct SceneMaterialRecord final
     MetallicRoughness metallicRoughness;
     std::uint32_t alphaMode = 0;
     float alphaCutoff = 0.5f;
+    std::uint32_t normalTexture = 0;
+    std::uint32_t emissiveTexture = 0;
+    std::uint32_t occlusionTexture = 0;
+    SurfaceLayers layers;
+    std::uint32_t anisotropyTexture = 0;
+    std::uint32_t coatNormalTexture = 0;
+    // Mip 診断用。幅と高さはそれぞれ下位と上位の 16 bit に格納する
+    std::uint32_t textureExtent = 0;
+    std::uint32_t textureLevels = 0;
 
     /// @brief GPU に渡すレコードに変更があるかを比較する
     bool operator==(const SceneMaterialRecord &) const = default;
@@ -48,6 +57,7 @@ struct SceneMaterialSet final
     std::shared_ptr<const DX12GpuResource> records;
     std::shared_ptr<const DX12TextureTable> textures;
     bool hasMetallicRoughness = false;
+    bool hasMasked = false;
 };
 
 struct SceneAssetTransferCounts final

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -166,7 +167,25 @@ int test_add_component_ui()
     return 0;
 }
 
-/// @brief 描画 Command が Host の論理 Texture ID を維持しているか確認する
+/// @brief 実際に描画された画像の矩形を集計し、余白を含むウィンドウ矩形と区別する
+ImRect texture_bounds(const ImGuiWindow &a_window, ImTextureID a_texture)
+{
+    ImRect bounds{ImVec2{FLT_MAX, FLT_MAX}, ImVec2{-FLT_MAX, -FLT_MAX}};
+    const auto &drawList = *a_window.DrawList;
+    for (const auto &command : drawList.CmdBuffer)
+    {
+        if (command.GetTexID() == a_texture)
+        {
+            for (unsigned index = 0; index < command.ElemCount; ++index)
+            {
+                bounds.Add(drawList.VtxBuffer[command.VtxOffset + drawList.IdxBuffer[command.IdxOffset + index]].pos);
+            }
+        }
+    }
+    return bounds;
+}
+
+/// @brief 指定した画像が描画対象に含まれるかを確認する
 bool has_texture(ImTextureID a_texture)
 {
     const auto *data = ImGui::GetDrawData();
@@ -685,6 +704,31 @@ int test_material_inspector_ui()
     CUE_EDITOR_UI_CHECK(restoredAlpha.has_value() && restoredAlpha.try_value()->size() == 1 &&
                         restoredAlpha.try_value()->front().kind == cue::EditorActionKind::SetMaterialProperties &&
                         !restoredAlpha.try_value()->front().materialAlphaOverride);
+
+    // 既存の色・質感を保ったまま Inspector から法線 Map と発光 Map を同時に設定する
+    materials[0].alphaOverride.reset();
+    ImGui::ActivateItemByID(inspector->GetID("###SurfaceMaps"));
+    CUE_EDITOR_UI_CHECK(noAction() && noAction());
+    ImGui::ActivateItemByID(inspector->GetID("##NormalMap"));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    popup = context->OpenPopupStack.back().Window;
+    ImGui::ActivateItemByID(ImHashStr("Color", 0, popup->GetID(textures[2].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1);
+    ImGui::ActivateItemByID(ImHashStr("Polished", 0, popup->GetID(textures[1].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(inspector->GetID("##EmissiveMap"));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    popup = context->OpenPopupStack.back().Window;
+    ImGui::ActivateItemByID(ImHashStr("Color", 0, popup->GetID(textures[2].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(apply);
+    const auto layered = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(layered.has_value() && layered.try_value()->size() == 1);
+    const auto &surface = layered.try_value()->front();
+    CUE_EDITOR_UI_CHECK(surface.kind == cue::EditorActionKind::SetMaterialProperties &&
+                        surface.materialSurface.normalTexture == textures[1].assetId &&
+                        surface.materialSurface.emissiveTexture == textures[2].assetId &&
+                        surface.materialMetallicRoughness == imported && surface.materialBaseColor == color);
     return 0;
 }
 
@@ -899,6 +943,16 @@ int test_effect_editor()
                         saved.effectAsset->assetId == k_effectId &&
                         saved.effectAsset->emitters == editor.effect_preview()->emitters &&
                         saved.effectAsset->emitters.front() == original);
+    // 確認の取消では下書きを保ち、同じ Project の Git 切替では確実に破棄する
+    CUE_EDITOR_UI_CHECK(editor.has_unsaved_effect());
+    editor.reset();
+    auto unsaved = editor.effect_to_save();
+    CUE_EDITOR_UI_CHECK(unsaved.has_value() && unsaved.try_value()->emitters == saved.effectAsset->emitters);
+    CUE_EDITOR_UI_CHECK(!editor.matches_effect_baseline(*saved.effectAsset));
+    editor.accept_saved_effect(unsaved.take_value());
+    CUE_EDITOR_UI_CHECK(!editor.has_unsaved_effect() && editor.matches_effect_baseline(*saved.effectAsset));
+    editor.reset_project();
+    CUE_EDITOR_UI_CHECK(!editor.has_unsaved_effect() && !editor.matches_effect_baseline(*saved.effectAsset));
     return 0;
 }
 
@@ -941,6 +995,35 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
     auto *sceneView = ImGui::FindWindowByName("Scene View##EditorSceneView");
     CUE_EDITOR_UI_CHECK(sceneView != nullptr);
+    // 実際の Combo から診断表示を選ぶ。描画方式の変更で使えなくなった表示は通常へ戻す
+    const auto selectDisplay = [&](const char *a_name, cue::SceneDisplay a_display)
+    {
+        ImGui::ActivateItemByID(sceneView->GetID("##SceneDisplay"));
+        if (!frame(*ui, app->document(), display).has_value() || context->OpenPopupStack.empty() ||
+            !context->OpenPopupStack.back().Window)
+        {
+            return false;
+        }
+        auto *popup = context->OpenPopupStack.back().Window;
+        ImGui::SetScrollY(popup, popup->ContentSize.y);
+        if (!frame(*ui, app->document(), display).has_value())
+        {
+            return false;
+        }
+        ImGui::ActivateItemByID(popup->GetID(a_name));
+        return frame(*ui, app->document(), display).has_value() && context->OpenPopupStack.empty() &&
+               ui->view_visibility().sceneDisplay == a_display;
+    };
+    display.hasSceneGBuffer = true;
+    CUE_EDITOR_UI_CHECK(selectDisplay("GBuffer", cue::SceneDisplay::GBuffer));
+    display.hasSceneGBuffer = false;
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() &&
+                        ui->view_visibility().sceneDisplay == cue::SceneDisplay::Lit);
+    display.usesSceneMeshShader = true;
+    CUE_EDITOR_UI_CHECK(selectDisplay("Meshlet ID", cue::SceneDisplay::MeshletId));
+    display.usesSceneMeshShader = false;
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() &&
+                        ui->view_visibility().sceneDisplay == cue::SceneDisplay::Lit);
     ImGuiWindow *toolbar = nullptr;
     const auto toolbarId = sceneView->GetID("SceneViewTools");
     for (auto *window : context->Windows)
@@ -1014,6 +1097,24 @@ int test_scene_gizmos()
                         app->document().scene().descriptor().objects.back().transform->position == cue::math::float3{});
     display.sceneViewSelection = cue::EditorSceneViewSelection{objectId};
 
+    // 操作間隔を有効にした場合も、一回の Drag を一回の Undo で戻せる
+    ImGui::ActivateItemByID(toolbar->GetID("###GizmoSnap"));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddMousePosEvent(point.x, point.y);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddMousePosEvent(point.x + 48.0f, point.y);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    const float snapped = app->document().scene().descriptor().objects.back().transform->position.x;
+    CUE_EDITOR_UI_CHECK(snapped > 0 && cue::math::nearly_equal(snapped / 0.25f, std::round(snapped / 0.25f)));
+    CUE_EDITOR_UI_CHECK(begins == 2 && commits == 2 && app->undo().has_value());
+    display.sceneViewSelection = cue::EditorSceneViewSelection{objectId};
+    ImGui::ActivateItemByID(toolbar->GetID("###GizmoSnap"));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+
     // 軸の外で押し、Drag 閾値内でハンドルに近づいても、押し始めた位置の選択を返す
     io.AddMousePosEvent(point.x, point.y + 14.0f);
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
@@ -1032,22 +1133,7 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && !ui->view_visibility().showSceneGizmos);
 
     // 画像の Clip / Aspect で決まった実際の四角形を使用し、Toolbar にはクリックしない
-    const auto imageBounds = [&]
-    {
-        ImRect bounds{ImVec2{FLT_MAX, FLT_MAX}, ImVec2{-FLT_MAX, -FLT_MAX}};
-        const auto &drawList = *sceneView->DrawList;
-        for (const auto &command : drawList.CmdBuffer)
-        {
-            if (command.GetTexID() == static_cast<ImTextureID>(display.sceneTextureId))
-            {
-                for (unsigned index = 0; index < command.ElemCount; ++index)
-                {
-                    bounds.Add(drawList.VtxBuffer[command.VtxOffset + drawList.IdxBuffer[command.IdxOffset + index]].pos);
-                }
-            }
-        }
-        return bounds;
-    };
+    const auto imageBounds = [&] { return texture_bounds(*sceneView, static_cast<ImTextureID>(display.sceneTextureId)); };
     const auto meshImage = imageBounds();
     CUE_EDITOR_UI_CHECK(meshImage.GetWidth() > 60.0f && meshImage.GetHeight() > 60.0f);
     const ImVec2 meshPoint{meshImage.Min.x + meshImage.GetWidth() * 0.25f,
@@ -1298,6 +1384,20 @@ int test_play_view_ui()
     CUE_EDITOR_UI_CHECK(has_texture(static_cast<ImTextureID>(display.sceneTextureId)) &&
                         has_texture(static_cast<ImTextureID>(display.gameTextureId)));
     const auto center = view->Rect().GetCenter();
+    // 横長の出力に正方形を表示し、黒帯と画像中央でゲーム入力の捕捉が切り替わることを確認する
+    cue::GameDisplayPreview preview{};
+    preview.active = {1920, 1080, 60, cue::DisplayMode::Borderless, 0, 0, 1, 1};
+    display.gameDisplay = &preview;
+    CUE_EDITOR_UI_CHECK(advance());
+    const auto image = texture_bounds(*gameView, static_cast<ImTextureID>(display.gameTextureId));
+    CUE_EDITOR_UI_CHECK(image.GetHeight() > 10 && std::abs(image.GetWidth() - image.GetHeight()) < 1.5f);
+    ImGui::FocusWindow(gameView);
+    io.AddMousePosEvent(image.Min.x - 4, image.GetCenter().y);
+    CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
+    io.AddMousePosEvent(image.GetCenter().x, image.GetCenter().y);
+    CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
+    display.gameDisplay = nullptr;
+    CUE_EDITOR_UI_CHECK(advance());
     const auto gameCenter = gameView->Rect().GetCenter();
     ImGui::FocusWindow(gameView);
     io.AddMousePosEvent(gameCenter.x, gameCenter.y);

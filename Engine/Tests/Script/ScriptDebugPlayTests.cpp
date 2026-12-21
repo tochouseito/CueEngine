@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <EditorIde/Windows/WindowsIdeService.h>
+#include <Foundation/DisplaySettingsFormat.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Scene/Scene.h>
@@ -64,16 +65,29 @@ int test_untrusted_continue()
         auto server = created.take_value();
         CHECK(server->send_debug_waiting().has_value());
         std::vector<std::uint8_t> bytes;
+        // Start は正しい表示設定を持たせ、続く ContinueDebug の認可だけを検証する
+        const auto display = cue::serialize_display_settings({});
+        const cue::HardwareSnapshot hardware{};
         for (const unsigned kind : {1u, 4u})
         {
             append(bytes, 0x4355504c, 4);
-            append(bytes, 22, 4);
+            append(bytes, 25, 4);
             append(bytes, kind, 4);
-            append(bytes, kind == 1 ? 4 : 0, 4);
+            append(bytes, kind == 1 ? 12 + display.size() + hardware.features.size() * 8 : 0, 4);
             append(bytes, wrongSession && kind == 4 ? 732 : 731, 8);
             append(bytes, 0, 8);
             if (kind == 1)
+            {
                 append(bytes, 0, 4);
+                append(bytes, display.size(), 4);
+                bytes.insert(bytes.end(), display.begin(), display.end());
+                append(bytes, hardware.features.size(), 4);
+                for (const auto &status : hardware.features)
+                {
+                    append(bytes, 0, 4);
+                    append(bytes, static_cast<std::uint32_t>(status.reason), 4);
+                }
+            }
         }
         DWORD written = 0;
         CHECK(WriteFile(pipe.value, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&

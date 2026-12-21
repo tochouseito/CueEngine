@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include <DX12/DX12Contexts.h>
@@ -25,8 +26,12 @@ class DX12DescriptorAllocator;
 class DX12FrameGraphFrames;
 class DX12PipelineManager;
 class DX12GpuCommandContext;
+class DX12GpuDiagnostics;
 class DX12RenderDevice;
 class DX12SwapChain;
+
+/// @brief Graph 構築時に任意機能のドライバー拒否として再試行を検討できるエラーか返す
+[[nodiscard]] bool can_retry_graph_setup(const Error &a_error) noexcept;
 
 /// @brief 本番 Graph の描画枠、初期色、追加描画と Host 選択の表示 Pass の設定
 ///
@@ -43,6 +48,12 @@ struct DX12MainFrameGraphConfig final
     // サイズ変更後の Graph に同じ実体を再利用せず、新しい表示 Pass を生成する
     std::function<std::unique_ptr<FrameGraphPass>()> displayPassFactory;
     bool isFinalColorClearEnabled = true;
+    // TracyX が未接続の場合にも、検証用に GPU Pipeline の統計を取得する
+    bool collectPipelineStatistics = false;
+    // 任意の描画機能を停止できたときだけ true を返し、configure から新しい Graph を組み直す
+    std::function<bool(const Error &)> recoverBuild;
+    // GPU 枠ごとの回収済み可変 Buffer の保持上限。未指定なら既定、0 なら再利用しない
+    std::optional<std::uint64_t> reuseBudgetBytes;
 };
 
 /// @brief 旧 FrameGraphPass 契約で本番描画 Graph を構築・記録する
@@ -155,6 +166,7 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     std::unique_ptr<FrameGraph> m_graph;
     FrameGraphResourceHandle m_backBuffer;
     std::unique_ptr<DX12FrameGraphFrames> m_frames;
+    std::vector<DX12GpuDiagnostics> m_diagnostics;
     DX12PipelineManager *m_pipelineManager = nullptr;
     std::vector<std::vector<gpuResourceLease>> m_poolLeases;
     std::vector<std::uint32_t> m_poolResourceIndices;
@@ -175,10 +187,13 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     DX12SwapChain *m_swapChain = nullptr;
     frameGraphConfigure m_configure;
     std::function<std::unique_ptr<FrameGraphPass>()> m_displayPassFactory;
+    std::function<bool(const Error &)> m_recoverBuild;
     std::array<float, 4> m_clearColor{};
     std::uint32_t m_frameCount = 0;
     bool m_hasOneShotDisplayPass = false;
     bool m_isFinalColorClearEnabled = true;
+    bool m_collectPipelineStatistics = false;
+    std::optional<std::uint64_t> m_reuseBudgetBytes;
     std::shared_ptr<ICommandCompletion> m_latestCompletion;
 };
 } // namespace cue::dx12

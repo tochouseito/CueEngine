@@ -29,10 +29,12 @@
 #include <Foundation/ScopedFlag.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Jobs/JobSystem.h>
+#include <SceneRender/SceneHardware.h>
 #include <Logging/FileLogSink.h>
 #include <Logging/Logger.h>
 #include <Platform/Diagnostics.h>
 #include <Platform/WindowSystem.h>
+#include <Platform/Windows/WindowDpiScope.h>
 #include <Platform/Windows/WindowsDebugLogSink.h>
 #include <Platform/Windows/WindowsEnvironment.h>
 #include <Platform/Windows/WindowsFileSystem.h>
@@ -46,6 +48,137 @@ namespace cue
 {
 namespace
 {
+/// @brief 物理入力機器だけを診断する。未接続でも遠隔操作や仮想入力の Window Message は止めない
+void refresh_input_devices(HardwareManager &a_hardware) noexcept
+{
+    using F = HardwareFeature;
+    UINT count = 0;
+    // 列挙中の抜き差しやメモリ不足は次の通知まで未確認とする
+    a_hardware.resolve(F::Mouse, std::nullopt, true);
+    a_hardware.resolve(F::Keyboard, std::nullopt, true);
+    constexpr UINT stride = sizeof(RAWINPUTDEVICELIST);
+    if (GetRawInputDeviceList(nullptr, &count, stride) == UINT(-1))
+    {
+        return;
+    }
+    try
+    {
+        std::vector<RAWINPUTDEVICELIST> devices(count);
+        const UINT received = count ? GetRawInputDeviceList(devices.data(), &count, stride) : 0;
+        if (received == UINT(-1) || received > devices.size())
+        {
+            return;
+        }
+        bool mouse = false;
+        bool keyboard = false;
+        for (UINT index = 0; index < received; ++index)
+        {
+            mouse |= devices[index].dwType == RIM_TYPEMOUSE;
+            keyboard |= devices[index].dwType == RIM_TYPEKEYBOARD;
+        }
+        a_hardware.resolve(F::Mouse, true, true, mouse ? HardwareReason::None : HardwareReason::Disconnected);
+        a_hardware.resolve(F::Keyboard, true, true, keyboard ? HardwareReason::None : HardwareReason::Disconnected);
+    }
+    catch (const std::bad_alloc &)
+    {
+        // 任意の接続診断が失敗しても、未照会状態のまま入力を受け付ける
+        return;
+    }
+}
+
+
+/// @brief OS の列挙順からプライマリを先頭へ移し、明示指定のない場合は現在の出力を使う
+[[nodiscard]] BOOL CALLBACK collect_monitor(HMONITOR a_monitor, HDC, LPRECT, LPARAM a_data)
+{
+    auto &monitors = *reinterpret_cast<std::vector<HMONITOR> *>(a_data);
+    MONITORINFO info{sizeof(info)};
+    if (GetMonitorInfoW(a_monitor, &info) && monitors.size() < monitors.capacity())
+    {
+        if (info.dwFlags & MONITORINFOF_PRIMARY)
+        {
+            monitors.insert(monitors.begin(), a_monitor);
+        }
+        else
+        {
+            monitors.push_back(a_monitor);
+        }
+    }
+    return TRUE;
+}
+
+/// @brief Window Owner で枠を切り替える。排他の場合もまず対象モニターに移して DXGI に渡す
+[[nodiscard]] Result<WindowSize> place_game_window(HWND a_window, const DisplaySettings &a_display)
+{
+    using SizeResult = Result<WindowSize>;
+    WindowDpiScope dpi;
+    if (!dpi.is_active())
+    {
+        return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.dpi", GetLastError()});
+    }
+    HMONITOR monitor = MonitorFromWindow(a_window, MONITOR_DEFAULTTONEAREST);
+    if (a_display.monitor)
+    {
+        std::vector<HMONITOR> monitors;
+        monitors.reserve(256);
+        if (!EnumDisplayMonitors(nullptr, nullptr, collect_monitor, reinterpret_cast<LPARAM>(&monitors)) ||
+            a_display.monitor > monitors.size())
+        {
+            return SizeResult::failure({ErrorCategory::InvalidArgument, "Display.monitor"});
+        }
+        monitor = monitors[a_display.monitor - 1];
+    }
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(monitor, &info))
+    {
+        return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.monitor_info", GetLastError()});
+    }
+    if (IsZoomed(a_window) || IsIconic(a_window))
+    {
+        ShowWindow(a_window, SW_RESTORE);
+    }
+    const bool framed = a_display.mode == DisplayMode::Windowed;
+    const DWORD style = framed ? WS_OVERLAPPEDWINDOW : WS_POPUP;
+    const auto current = GetWindowLongPtrW(a_window, GWL_STYLE);
+    SetLastError(0);
+    if (!SetWindowLongPtrW(a_window, GWL_STYLE, (current & ~(WS_OVERLAPPEDWINDOW | WS_POPUP)) | style) &&
+        GetLastError() != 0)
+    {
+        return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.style", GetLastError()});
+    }
+    // 縮尺が異なるモニターへ移ると DPI が変わるので、移動後の非クライアント寸法で位置を確定する
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+        RECT bounds = info.rcMonitor;
+        if (framed)
+        {
+            bounds = {0, 0, LONG(a_display.width), LONG(a_display.height)};
+            if (!AdjustWindowRectExForDpi(&bounds, style, FALSE, GetWindowLongW(a_window, GWL_EXSTYLE),
+                                          GetDpiForWindow(a_window)))
+            {
+                return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.frame", GetLastError()});
+            }
+            const auto &work = info.rcWork;
+            const LONG w = bounds.right - bounds.left;
+            const LONG h = bounds.bottom - bounds.top;
+            const LONG x = work.left + (work.right - work.left - w) / 2;
+            const LONG y = std::max(work.top, work.top + (work.bottom - work.top - h) / 2);
+            bounds = {x, y, x + w, y + h};
+        }
+        if (!SetWindowPos(a_window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                          bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED))
+        {
+            return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.position", GetLastError()});
+        }
+        RECT client{};
+        if (GetClientRect(a_window, &client) && client.right > 0 && client.bottom > 0 &&
+            (!framed || (client.right == LONG(a_display.width) && client.bottom == LONG(a_display.height))))
+        {
+            return SizeResult::success({std::uint32_t(client.right), std::uint32_t(client.bottom)});
+        }
+    }
+    return SizeResult::failure({ErrorCategory::PlatformFailure, "Display.client_size"});
+}
+
 /// @brief 起動 Worker の表示名、診断名と、Close 時に許容する取消結果を指定する
 struct StartupWork final
 {
@@ -159,6 +292,9 @@ class WindowsHost::State final
     // FrameController の待機点と分け、Job の通知で FPS 待機を起こさない
     std::unique_ptr<Waiter> jobWaiter;
     std::unique_ptr<JobSystem> jobs;
+    HardwareManager hardware;
+    std::optional<SystemEnvironment> environment;
+    std::optional<RenderDeviceInfo> graphics;
     std::atomic<bool> isRenderStopped = false;
     std::atomic<bool> isPresentationSuspended = false;
     // 要求寸法と実際の表示寸法は Window を所有する Main Thread だけが操作する
@@ -315,9 +451,13 @@ class WindowsHost::State final
                 return Result<void>::failure(*waitFailure);
             }
             if (!available.has_value())
+            {
                 return Result<void>::failure(*available.try_error());
+            }
             if (!*available.try_value())
+            {
                 return Result<void>::success();
+            }
             // 記録開始前に SwapChain の表示枠を取得する
             const auto readyStarted = clock->now();
             auto ready = swapChain->wait_for_frame(
@@ -349,7 +489,9 @@ class WindowsHost::State final
                 // 実際に提出した GPU 作業だけを未完了 Queue に登録する
                 auto tracked = gpuFrames->submitted(graph->submitted_completion());
                 if (!tracked.has_value())
+                {
                     return tracked;
+                }
                 std::lock_guard lock(timingMutex);
                 peakGpuFrames = std::max(peakGpuFrames, gpuFrames->pending());
                 unfinishedGpuFrames = gpuFrames->pending();
@@ -424,14 +566,18 @@ Result<bool> WindowsHost::State::prepare_startup_graph(const dx12::DX12ResourceC
             auto built = dx12::DX12MainFrameGraph::create(a_resources, swapChain, std::move(a_config), &profiler,
                                                         progress);
             if (!built.has_value())
+            {
                 return Result<void>::failure(*built.try_error());
+            }
             preparedGraph = built.take_value();
             return Result<void>::success();
         },
         &counts);
     // Worker の回収と Close の確認が完了した後で、初回 Graph を公開する
     if (result.has_value() && *result.try_value())
+    {
         graph = std::move(preparedGraph);
+    }
     return result;
 }
 
@@ -446,22 +592,30 @@ Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::stri
 
     auto title = utf8_to_utf16(a_title);
     if (!title.has_value())
+    {
         return startResult::failure(*title.try_error());
+    }
 
     // 準備専用の Title を表示し、後段へ進むときに元の Title を復元する
     const auto loadingTitle = *title.try_value() + a_work.titleSuffix;
     if (!SetWindowTextW(a_window, loadingTitle.c_str()))
+    {
         return startResult::failure(platformError(".title", GetLastError()));
+    }
     if (window->state() != WindowState::Visible)
     {
         auto shown = window->show();
         if (!shown.has_value())
+        {
             return startResult::failure(*shown.try_error());
+        }
     }
 
     const HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!readyEvent)
+    {
         return startResult::failure(platformError(".event", GetLastError()));
+    }
     const auto closeEvent = [](void *a_event) noexcept { CloseHandle(a_event); };
     const std::unique_ptr<void, decltype(closeEvent)> event(readyEvent, closeEvent);
 
@@ -477,7 +631,9 @@ Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::stri
         },
         a_work.threadName);
     if (!started.has_value())
+    {
         return startResult::failure(*started.try_error());
+    }
 
     auto worker = started.take_value();
     std::optional<Error> failure;
@@ -487,12 +643,18 @@ Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::stri
     {
         auto pumped = system->pump_events();
         if (!pumped.has_value())
+        {
             return startResult::failure(*pumped.try_error());
+        }
         isDestroyed = window->state() == WindowState::Destroyed;
         if (isDestroyed || window->state() == WindowState::CloseRequested)
+        {
             return startResult::success(false);
+        }
         if (*pumped.try_value() == PumpStatus::QuitRequested)
+        {
             return startResult::failure({ErrorCategory::InvalidState, operation + ".quit"});
+        }
         return startResult::success(true);
     };
     // 描画はまだ提出せず、終了や再描画の Message だけを Owner Thread で処理する
@@ -510,7 +672,9 @@ Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::stri
             break;
         }
         if (prepared.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
             break;
+        }
 
         if (a_progress)
         {
@@ -537,16 +701,24 @@ Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::stri
 
     // 処理の取消を通知しても、実行中の I/O や Native 処理が戻るまで借用先を維持する
     if (failure || isCanceled)
+    {
         worker->request_stop();
+    }
     auto joined = worker->join();
     if (failure)
+    {
         return startResult::failure(std::move(*failure));
+    }
     if (!joined.has_value())
+    {
         return startResult::failure(*joined.try_error());
+    }
     // join が配送した最後の Close / Destroy も、起動結果を公開する前に反映する
     auto pumped = pumpLoadingWindow();
     if (!pumped.has_value())
+    {
         return pumped;
+    }
     isCanceled = isCanceled || !*pumped.try_value();
 
     try
@@ -557,9 +729,13 @@ Result<bool> WindowsHost::State::run_startup_work(HWND a_window, const std::stri
              (!a_work.cancellationOperation.empty() && result.try_error()->operation == a_work.cancellationOperation)))
             return startResult::success(false);
         if (!result.has_value())
+        {
             return startResult::failure(*result.try_error());
+        }
         if (!SetWindowTextW(a_window, title.try_value()->c_str()))
+        {
             return startResult::failure(platformError(".title", GetLastError()));
+        }
         return startResult::success(true);
     }
     catch (...)
@@ -595,15 +771,57 @@ Result<WindowDisplayInfo> WindowsHost::display_info() const
     return m_state->window->display_info();
 }
 
+const SystemEnvironment *WindowsHost::system_environment() const noexcept
+{
+    return std::this_thread::get_id() == m_ownerId && m_state && m_state->environment ? &*m_state->environment : nullptr;
+}
+
+const RenderDeviceInfo *WindowsHost::graphics_device() const noexcept
+{
+    return std::this_thread::get_id() == m_ownerId && m_state && m_state->graphics ? &*m_state->graphics : nullptr;
+}
+
+HardwareSnapshot WindowsHost::hardware_snapshot() const noexcept
+{
+    if (std::this_thread::get_id() != m_ownerId || !m_state || m_lifecycle != Lifecycle::Running)
+    {
+        return {};
+    }
+    // キャッシュ済みの情報だけを読む。設定変更中は切り替え済みの SwapChain を正とする
+    auto hardware = m_state->hardware;
+    const auto *swap = m_state->dx12Backend->get_swap_chain();
+    const auto &presentation = m_config.presentation;
+    if (swap)
+    {
+        const bool canTear = !presentation.isVSyncEnabled && m_display.mode != DisplayMode::Fullscreen;
+        hardware.resolve(HardwareFeature::Tearing, swap->supports_tearing(), presentation.isTearingAllowed,
+                         !swap->supports_tearing() ? HardwareReason::Unsupported :
+                         !canTear ? HardwareReason::Incompatible :
+                         presentation.isTearingAllowed && !swap->is_tearing_enabled() ? HardwareReason::InitializationFailed :
+                                                                                       HardwareReason::None);
+        const bool waitable = presentation.isWaitableEnabled;
+        hardware.resolve(HardwareFeature::WaitablePresentation,
+                         waitable ? std::optional(swap->is_waitable_enabled()) : std::nullopt, waitable);
+    }
+    hardware.resolve(HardwareFeature::AsyncFileRead, !m_state->files->uses_synchronous_read_fallback(), true);
+    return hardware.snapshot();
+}
+
 Result<JobSystem *> WindowsHost::job_system()
 {
     using jobResult = Result<JobSystem *>;
     if (std::this_thread::get_id() != m_ownerId)
+    {
         return jobResult::failure({ErrorCategory::WrongThread, "WindowsHost.job_system"});
+    }
     if (!m_state || m_lifecycle != Lifecycle::Running || m_isShuttingDown)
+    {
         return jobResult::failure({ErrorCategory::InvalidState, "WindowsHost.job_system"});
+    }
     if (m_state->jobs)
+    {
         return jobResult::success(m_state->jobs.get());
+    }
 
     JobSystemDesc desc;
     if (m_config.jobWorkerCount)
@@ -612,21 +830,37 @@ Result<JobSystem *> WindowsHost::job_system()
     }
     else
     {
-        auto environment = query_windows_environment();
-        if (!environment.has_value())
-            return jobResult::failure(*environment.try_error());
-        const auto available = environment.try_value()->logicalCpuCount;
+        // 構成を照会できなければ追加 Worker を立てず、呼出 Thread で処理する
+        const auto available = m_state->environment ? m_state->environment->logicalCpuCount : 1u;
         const auto frameThreads = m_config.frame.useWorkerThreads ? 3u : 1u;
         // Main と、初期設定で動く Update／Render の CPU 枠を Job の自動割当てから外す
-        desc.workerCount = available > frameThreads ? available - frameThreads : 0u;
+        const auto afterFrame = available > frameThreads ? available - frameThreads : 0u;
+        // 両方のプールを要求していて枠が少ない場合も Job を少なくとも 1 枠残す
+        const auto reserve = afterFrame > 1u ? (std::min)(afterFrame - 1u, m_config.reservedWorkerCount) : 0u;
+        desc.workerCount = afterFrame - reserve;
     }
 
     auto waiter = create_windows_waiter();
     if (!waiter.has_value())
+    {
         return jobResult::failure(*waiter.try_error());
+    }
     auto jobs = JobSystem::create(desc, *m_state->services.threadFactory, **waiter.try_value());
+    const auto requestedWorkers = desc.workerCount;
+    if (!jobs.has_value() && requestedWorkers && jobs.try_error()->category == ErrorCategory::PlatformFailure)
+    {
+        // 一部起動済みの Worker は create が回収済み。通常の依存・停止契約を持つ直列実装へ戻す
+        report_log_error("JobSystem.inline", *jobs.try_error(), LogLevel::Warning);
+        desc.workerCount = 0;
+        jobs = JobSystem::create(desc, *m_state->services.threadFactory, **waiter.try_value());
+    }
     if (!jobs.has_value())
+    {
         return jobResult::failure(*jobs.try_error());
+    }
+    m_state->hardware.resolve(HardwareFeature::JobWorkers, true, requestedWorkers > 0,
+        desc.workerCount ? HardwareReason::None :
+        requestedWorkers ? HardwareReason::InitializationFailed : HardwareReason::Policy);
     m_state->jobWaiter = waiter.take_value();
     m_state->jobs = jobs.take_value();
     return jobResult::success(m_state->jobs.get());
@@ -720,6 +954,18 @@ Result<void> WindowsHost::initialize()
         return rollback(*servicesResult.try_error());
     }
     m_state->services = servicesResult.take_value();
+    auto environment = query_windows_environment();
+    if (environment.has_value())
+    {
+        m_state->environment = environment.take_value();
+    }
+    else
+    {
+        report_log_error("Hardware.environment", *environment.try_error(), LogLevel::Warning);
+    }
+    refresh_input_devices(m_state->hardware);
+    m_state->hardware.resolve(HardwareFeature::HighResolutionTimer, m_state->services.hasHighResolutionTimer, true);
+    m_state->hardware.resolve(HardwareFeature::JobWorkers, true, false);
     m_state->clock = m_config.clock ? m_config.clock : m_state->services.clock.get();
 
     // FileSystemがなければWindowsFileSystemを作る
@@ -793,13 +1039,17 @@ Result<void> WindowsHost::initialize()
     {
         auto loadingWindow = borrow_windows_window_handle(*m_state->window);
         if (!loadingWindow.has_value())
+        {
             return rollback(*loadingWindow.try_error());
+        }
         auto prepared = m_state->run_startup_work(
             static_cast<HWND>(*loadingWindow.try_value()), m_config.window.title,
             {L" - Loading assets", "Cue.StartupAssets", "WindowsHost.startup_assets"},
             m_config.callbacks.prepareStartupContent);
         if (!prepared.has_value())
+        {
             return rollback(*prepared.try_error());
+        }
         if (!*prepared.try_value())
         {
             m_lifecycle = Lifecycle::StartupCanceled;
@@ -822,6 +1072,42 @@ Result<void> WindowsHost::initialize()
     if (!m_state->dx12Backend)
     {
         return rollback({ErrorCategory::InvalidState, "WindowsHost.backend"});
+    }
+
+    // Device 単位の情報は最初に取得し、表示方式や Scene による差は別に解決する
+    auto *device = m_state->backend->get_render_device();
+    if (!device)
+    {
+        return rollback({ErrorCategory::InvalidState, "Hardware.device"});
+    }
+    const bool software = device->is_software_adapter();
+    auto &hardware = m_state->hardware;
+    hardware.resolve(HardwareFeature::GraphicsDevice, !software, true,
+                     software ? HardwareReason::SoftwareFallback : HardwareReason::None);
+    auto info = device->query_info();
+    if (info.has_value())
+    {
+        m_state->graphics = info.take_value();
+        const auto caps = SceneDeviceFeatures::detect(*m_state->graphics);
+        hardware.resolve(HardwareFeature::Modern, caps.modern, false);
+        hardware.resolve(HardwareFeature::MeshShader, caps.mesh, false);
+        const auto commands = m_state->dx12Backend->command_features();
+        const auto resolveCommand = [&](HardwareFeature a_feature, std::optional<bool> a_support,
+                                        bool a_hasInterface, bool a_requested = false)
+        {
+            hardware.resolve(a_feature, a_support, a_requested, a_support.value_or(false) && !a_hasInterface
+                ? HardwareReason::InitializationFailed : HardwareReason::None);
+        };
+        resolveCommand(HardwareFeature::InlineRayTracing, caps.ray, commands.rayTracing);
+        resolveCommand(HardwareFeature::RayShading, caps.ray, commands.rayTracing);
+        resolveCommand(HardwareFeature::VariableRateShading, caps.vrs, commands.shadingRate);
+        resolveCommand(HardwareFeature::RegionalShading, caps.regional, commands.shadingRate);
+        resolveCommand(HardwareFeature::EnhancedBarriers, m_state->graphics->hasEnhancedBarriers,
+                       commands.enhancedBarriers, true);
+    }
+    else
+    {
+        report_log_error("Hardware.graphics", *info.try_error(), LogLevel::Warning);
     }
 
     // Window の Client Area と同じ大きさで Back Buffer と固定 Graph を用意する
@@ -875,6 +1161,8 @@ Result<void> WindowsHost::initialize()
     // Host が選択した抽象 Pass を Graph に移し、DX12 層には Editor の具体型を伝えない
     m_isGraphRebuildable = !m_config.graph.displayPass || static_cast<bool>(m_config.graph.displayPassFactory);
     graphConfig.configure = m_config.graph.configure;
+    graphConfig.recoverBuild = m_config.graph.recoverBuild;
+    graphConfig.reuseBudgetBytes = m_config.graph.reuseBudgetBytes;
     graphConfig.displayPass = std::move(m_config.graph.displayPass);
     graphConfig.displayPassFactory = m_config.graph.displayPassFactory;
     graphConfig.isFinalColorClearEnabled = m_config.graph.isFinalColorClearEnabled;
@@ -883,7 +1171,9 @@ Result<void> WindowsHost::initialize()
         auto prepared =
             m_state->prepare_startup_graph(*resources, std::move(graphConfig), handle, m_config.window.title);
         if (!prepared.has_value())
+        {
             return rollback(*prepared.try_error());
+        }
         if (!*prepared.try_value())
         {
             m_lifecycle = Lifecycle::StartupCanceled;
@@ -895,7 +1185,9 @@ Result<void> WindowsHost::initialize()
         auto graphResult = dx12::DX12MainFrameGraph::create(*resources, *m_state->dx12Backend->get_swap_chain(),
                                                             std::move(graphConfig), &m_state->profiler);
         if (!graphResult.has_value())
+        {
             return rollback(*graphResult.try_error());
+        }
         m_state->graph = graphResult.take_value();
     }
 
@@ -1041,9 +1333,16 @@ Result<void> WindowsHost::initialize()
     {
         auto showResult = m_state->window->show();
         if (!showResult.has_value())
+        {
             return rollback(*showResult.try_error());
+        }
     }
 
+    m_display.width = m_config.window.clientSize.width;
+    m_display.height = m_config.window.clientSize.height;
+    m_display.maxFps = m_config.frame.maxFps;
+    m_display.isVSyncEnabled = m_config.presentation.isVSyncEnabled;
+    m_display.isTearingAllowed = m_config.presentation.isTearingAllowed;
     m_lifecycle = Lifecycle::Running;
     report_log("WindowsHost", "initialized");
     return Result<void>::success();
@@ -1088,21 +1387,34 @@ Result<bool> WindowsHost::step()
         return Result<bool>::failure(*pumpResult.try_error());
     }
     WindowEvent event{};
+    bool checkExclusive = false;
     // 採取済み Window Event から Close・最小化・寸法変更を反映する
     while (m_state->window->try_pop_event(event))
     {
+        if (event.type == WindowEventType::DevicesChanged || event.type == WindowEventType::FocusGained)
+        {
+            refresh_input_devices(m_state->hardware);
+        }
+        if (event.type == WindowEventType::FocusGained || event.type == WindowEventType::DisplayChanged)
+        {
+            checkExclusive = true;
+        }
         if (event.type == WindowEventType::CloseRequested)
         {
             if (m_config.callbacks.shouldClose)
             {
                 auto close = m_config.callbacks.shouldClose();
                 if (!close.has_value())
+                {
                     return Result<bool>::failure(*close.try_error());
+                }
                 if (!*close.try_value())
                 {
                     auto canceled = m_state->window->cancel_close_request();
                     if (!canceled.has_value())
+                    {
                         return Result<bool>::failure(*canceled.try_error());
+                    }
                     continue;
                 }
             }
@@ -1146,6 +1458,29 @@ Result<bool> WindowsHost::step()
     if (m_state->isCloseRequested || m_state->isDestroyed || *pumpResult.try_value() == PumpStatus::QuitRequested)
     {
         return Result<bool>::success(false);
+    }
+
+    // 他アプリへの切り替えで OS が排他を解除した場合は、再取得を繰り返さず安全な表示へ戻す
+    if (checkExclusive && m_display.mode == DisplayMode::Fullscreen && !m_pendingSettings &&
+        m_state->window->is_focused())
+    {
+        auto active = m_state->dx12Backend->get_swap_chain()->is_fullscreen();
+        if (!active.has_value())
+        {
+            return Result<bool>::failure(*active.try_error());
+        }
+        if (!*active.try_value())
+        {
+            auto next = m_display;
+            next.mode = DisplayMode::Borderless;
+            next.refreshHz = 0;
+            auto queued = request_performance_settings({m_config.frame, m_config.gpu, m_config.presentation});
+            if (!queued.has_value())
+            {
+                return Result<bool>::failure(*queued.try_error());
+            }
+            m_pendingDisplay = next;
+        }
     }
 
     // 設定変更は既存 CPU Frame を排出してから適用する
@@ -1215,6 +1550,11 @@ Result<bool> WindowsHost::step()
         if (!resizeResult.has_value())
         {
             return Result<bool>::failure(*resizeResult.try_error());
+        }
+        if (m_display.mode == DisplayMode::Windowed)
+        {
+            m_display.width = m_state->presentationSize.width;
+            m_display.height = m_state->presentationSize.height;
         }
         m_state->request_resize(m_state->requestedSize);
         // GPU / Resize 待機中の入力も次の Pump で反映してから UI を再開する
@@ -1365,6 +1705,29 @@ Result<void> WindowsHost::request_performance_settings(PerformanceSettings a_set
     return Result<void>::success();
 }
 
+Result<void> WindowsHost::request_display_settings(DisplaySettings a_display)
+{
+    auto settings = performance_settings();
+    if (!settings.has_value())
+    {
+        return Result<void>::failure(*settings.try_error());
+    }
+    if (!a_display.is_valid() || m_pendingSettings || !m_isGraphRebuildable || m_isStepping)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "WindowsHost.display"});
+    }
+    auto value = settings.take_value();
+    value.frame.maxFps = a_display.maxFps;
+    value.presentation.isVSyncEnabled = a_display.isVSyncEnabled;
+    value.presentation.isTearingAllowed = a_display.isTearingAllowed;
+    auto result = request_performance_settings(value);
+    if (result.has_value())
+    {
+        m_pendingDisplay = a_display;
+    }
+    return result;
+}
+
 /// @brief 実体の構築に成功した構成だけを公開する
 Result<PerformanceSettings> WindowsHost::performance_settings() const
 {
@@ -1405,7 +1768,13 @@ Result<PerformanceSettingsStatus> WindowsHost::performance_settings_status() con
 Result<void> WindowsHost::apply_pending_settings()
 {
     const auto settings = *m_pendingSettings;
-    const bool rebuildsGraph = settings.gpu.resourceFrameCount != m_config.gpu.resourceFrameCount ||
+    const auto display = m_pendingDisplay.value_or(m_display);
+    const bool movesWindow = display.width != m_display.width || display.height != m_display.height ||
+                             display.mode != m_display.mode || display.monitor != m_display.monitor ||
+                             display.refreshHz != m_display.refreshHz;
+    const bool rebuildsGraph = movesWindow || display.aspectWidth != m_display.aspectWidth ||
+                               display.aspectHeight != m_display.aspectHeight ||
+                               settings.gpu.resourceFrameCount != m_config.gpu.resourceFrameCount ||
                                settings.presentation != m_config.presentation;
     // 新規投入と Worker を止め、再構成中の参照をなくす
     auto paused = m_state->runtime->pause();
@@ -1435,12 +1804,65 @@ Result<void> WindowsHost::apply_pending_settings()
         swap.isTearingAllowed = settings.presentation.isTearingAllowed;
         swap.isWaitableEnabled = settings.presentation.isWaitableEnabled;
         swap.maxQueuedFrames = settings.presentation.maxQueuedFrames;
+        swap.display = m_pendingDisplay.value_or(m_display);
+        const auto window = static_cast<HWND>(*handle.try_value());
+        if (movesWindow || display.mode == DisplayMode::Fullscreen)
+        {
+            auto left = m_state->dx12Backend->get_swap_chain()->leave_fullscreen();
+            if (!left.has_value())
+            {
+                return left;
+            }
+            auto placed = place_game_window(window, swap.display);
+            if (!placed.has_value())
+            {
+                report_log_error("Display", *placed.try_error(), LogLevel::Warning);
+                swap.display.mode = DisplayMode::Windowed;
+                swap.display.monitor = 0;
+                swap.display.refreshHz = 0;
+                swap.display.width = 1280;
+                swap.display.height = 720;
+                placed = place_game_window(window, swap.display);
+                if (!placed.has_value())
+                {
+                    return Result<void>::failure(*placed.try_error());
+                }
+            }
+            const auto size = placed.take_value();
+            swap.width = size.width;
+            swap.height = size.height;
+            if (swap.display.mode == DisplayMode::Fullscreen)
+            {
+                swap.width = swap.display.width;
+                swap.height = swap.display.height;
+            }
+        }
         // 新しい表示方式に合わせて SwapChain を再生成する
         auto replaced = m_state->dx12Backend->replace_swap_chain(*handle.try_value(), swap);
+        if (!replaced.has_value() && swap.display.mode == DisplayMode::Fullscreen)
+        {
+            // 排他が拒否された場合も操作できるよう、デスクトップの表示モードに戻す
+            report_log_error("Display", *replaced.try_error(), LogLevel::Warning);
+            swap.display.mode = DisplayMode::Borderless;
+            swap.display.refreshHz = 0;
+            auto placed = place_game_window(window, swap.display);
+            if (!placed.has_value())
+            {
+                return Result<void>::failure(*placed.try_error());
+            }
+            swap.width = placed.try_value()->width;
+            swap.height = placed.try_value()->height;
+            swap.display.width = swap.width;
+            swap.display.height = swap.height;
+            replaced = m_state->dx12Backend->replace_swap_chain(*handle.try_value(), swap);
+        }
         if (!replaced.has_value())
         {
             return replaced;
         }
+        m_state->requestedSize = {swap.width, swap.height};
+        m_display = swap.display;
+        m_pendingDisplay.reset();
     }
     if (m_config.callbacks.reconfigureRenderer)
     {
@@ -1458,6 +1880,8 @@ Result<void> WindowsHost::apply_pending_settings()
         graphConfig.frameCount = settings.gpu.resourceFrameCount;
         graphConfig.clearColor = settings.presentation.clearColor;
         graphConfig.configure = m_config.graph.configure;
+        graphConfig.recoverBuild = m_config.graph.recoverBuild;
+        graphConfig.reuseBudgetBytes = m_config.graph.reuseBudgetBytes;
         graphConfig.displayPassFactory = m_config.graph.displayPassFactory;
         graphConfig.isFinalColorClearEnabled = m_config.graph.isFinalColorClearEnabled;
         // 新しい GPU 枠数に対応する Graph と物理資源を作り直す
@@ -1503,6 +1927,10 @@ Result<void> WindowsHost::apply_pending_settings()
     m_config.frame = settings.frame;
     m_config.gpu = settings.gpu;
     m_config.presentation = settings.presentation;
+    m_display.maxFps = settings.frame.maxFps;
+    m_display.isVSyncEnabled = settings.presentation.isVSyncEnabled;
+    m_display.isTearingAllowed = settings.presentation.isTearingAllowed;
+    m_pendingDisplay.reset();
     if (m_pendingSimulation)
     {
         m_config.simulation = *m_pendingSimulation;
@@ -1648,7 +2076,9 @@ Result<void> WindowsHost::shutdown()
         // Owner 上で実行中の Job 自身が呼んだ場合は、状態を変える前に拒否する
         auto stopping = m_state->jobs->request_stop();
         if (!stopping.has_value())
+        {
             return stopping;
+        }
     }
     m_lifecycle = Lifecycle::Stopped;
     // Window や Backend の生成前に失敗した場合も未使用の Pass と Callback を回収する
@@ -1678,13 +2108,17 @@ Result<void> WindowsHost::shutdown()
         auto stopWorkers = std::exchange(m_config.callbacks.shutdownRuntimeWorkers, {});
         auto stopped = stopWorkers();
         if (!stopped.has_value() && !failure)
+        {
             failure = *stopped.try_error();
+        }
     }
     if (m_state->jobs)
     {
         auto stopped = m_state->jobs->shutdown();
         if (!stopped.has_value() && !failure)
+        {
             failure = *stopped.try_error();
+        }
         m_state->jobs.reset();
         m_state->jobWaiter.reset();
     }

@@ -1,4 +1,5 @@
 #include <SceneRender/SceneRenderer.h>
+#include <SceneRender/SceneHardware.h>
 
 #include "DX12ClusteredLights.h"
 #include "DX12GameUiPass.h"
@@ -6,14 +7,20 @@
 #include "DX12SceneHiZ.h"
 #include "DX12SceneMaterials.h"
 #include "DX12SceneMeshLod.h"
+#include "DX12ScenePicking.h"
+#include "DX12SceneShadingRate.h"
+#include "DX12ScenePostProcess.h"
+#include "DX12SceneWeather.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -42,9 +49,12 @@
 #include <Assets/ResourceManager.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12FrameGraphContext.h>
+#include <DX12/DX12CommandPool.h>
 #include <DX12/DX12GpuResource.h>
+#include <DX12/DX12MainFrameGraph.h>
 #include <DX12/DX12MeshPool.h>
 #include <DX12/DX12PipelineManager.h>
+#include <DX12/DX12RayScene.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Jobs/JobSystem.h>
 #include <Math/Projection.h>
@@ -65,9 +75,6 @@ constexpr std::size_t k_maxFrames = 64;
 constexpr std::uint32_t k_depthBins = 8;
 constexpr std::uint32_t k_computeGroupSize = 64;
 constexpr std::uint32_t k_gpuHiZTileSize = 4;
-constexpr std::size_t k_gpuHiZMaxOccluders = 48;
-constexpr std::uint32_t k_gpuHiZTriangleBudget = 196'608;
-constexpr double k_gpuHiZMinProjectedRadius = 0.045;
 // 候補がすべて別 Group の場合も Reset の 1 次元 Dispatch で扱える件数
 constexpr auto k_dispatchGroupLimit = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 constexpr std::uint32_t k_maxDraws = k_dispatchGroupLimit * k_computeGroupSize / k_depthBins;
@@ -82,14 +89,56 @@ constexpr std::uint64_t scene_upload_limit(std::uint64_t a_textureBudgetBytes) n
     return (std::max)(k_minSceneUploadBytes, doubled);
 }
 
+/// @brief 材質だけで確定する表示と、後段で深度・法線・速度から色を決める表示を判定する
+[[nodiscard]] bool is_material_display(SceneDisplay a_display, bool a_hasPostProcess) noexcept
+{
+    if (a_hasPostProcess && (a_display == SceneDisplay::Depth || a_display == SceneDisplay::Occlusion ||
+                             a_display == SceneDisplay::Motion))
+    {
+        return true;
+    }
+    return a_display == SceneDisplay::BaseColor || a_display == SceneDisplay::Normal ||
+           a_display == SceneDisplay::Roughness || a_display == SceneDisplay::Metallic ||
+           a_display == SceneDisplay::MaterialId || a_display == SceneDisplay::ClusterLights ||
+           a_display == SceneDisplay::Mip || a_display == SceneDisplay::Emission ||
+           a_display == SceneDisplay::MaterialOcclusion || a_display == SceneDisplay::ShadingModel ||
+           a_display == SceneDisplay::Tangent || a_display == SceneDisplay::Anisotropy ||
+           a_display == SceneDisplay::ClearCoat || a_display == SceneDisplay::CoatRoughness ||
+           a_display == SceneDisplay::Sheen || a_display == SceneDisplay::EntityId ||
+           a_display == SceneDisplay::MeshletId;
+}
+
+/// @brief 元の Root、描画先、深度、ブレンド設定を保ったまま WARP 用の PS に差し替える
+[[nodiscard]] Result<PipelineStateHandle> create_warp_pipeline(FrameGraphBuilder &a_builder,
+                                                               GraphicsPipelineStateDesc a_pipeline,
+                                                               ShaderCompileDesc a_shader, const char *a_suffix,
+                                                               std::initializer_list<const char *> a_defines)
+{
+    a_shader.name += a_suffix;
+    a_shader.defines.insert(a_shader.defines.end(), a_defines.begin(), a_defines.end());
+    auto shader = a_builder.create_shader_blob(std::move(a_shader));
+    if (!shader.has_value())
+    {
+        return Result<PipelineStateHandle>::failure(*shader.try_error());
+    }
+    a_pipeline.name += a_suffix;
+    a_pipeline.pixelShader = shader.take_value();
+    return a_builder.create_graphics_pipeline(std::move(a_pipeline));
+}
+
 /// @brief Root Signature の Texture Table と同じ枠数の Pixel Shader を選ぶ
-ShaderCompileDesc mesh_pixel_shader(std::uint32_t a_textureSlots, bool a_isDeferred = false)
+ShaderCompileDesc mesh_pixel_shader(std::uint32_t a_textureSlots, bool a_isDeferred = false, bool a_motion = false)
 {
     ShaderCompileDesc desc{a_isDeferred ? "MeshPass.GBuffer.PS" : "MeshPass.PS", "Hlsl/StaticMesh.hlsl",
                            a_isDeferred ? "ps_gbuffer" : "ps_main", ShaderStage::Pixel};
     if (a_textureSlots != dx12::k_sceneTextureCount)
     {
         desc.defines.push_back("CUE_SCENE_TEXTURE_COUNT=" + std::to_string(a_textureSlots));
+    }
+    // 速度用の MRT がない経路では PS の出力署名からも外す
+    if (a_motion)
+    {
+        desc.defines.push_back("CUE_SCENE_MOTION=1");
     }
     return desc;
 }
@@ -123,18 +172,23 @@ using occlusionBounds = std::array<float, 4>;
     return a_views.meshMode == SceneMeshMode::Classic && a_views.lightingMode != SceneLightingMode::Deferred;
 }
 
+/// @brief IBL の入力を実際にバインドする経路。スキンの対応条件とは独立に判定する
+[[nodiscard]] bool supports_scene_ibl(const SceneRenderViews &a_views) noexcept
+{
+    return a_views.meshMode == SceneMeshMode::Classic && a_views.lightingMode != SceneLightingMode::Deferred &&
+           a_views.geometryMode == SceneGeometryMode::VertexShader;
+}
+
 /// @brief Vertex Shader を使う Classic Forward の照明で拡散 IBL を評価する
 [[nodiscard]] bool uses_diffuse_ibl(const SceneRenderViews &a_views) noexcept
 {
-    return a_views.diffuseIbl.has_value() && draws_skinned_meshes(a_views) &&
-           a_views.geometryMode == SceneGeometryMode::VertexShader;
+    return a_views.diffuseIbl.has_value() && supports_scene_ibl(a_views);
 }
 
 /// @brief 鏡面 IBL を固定の Classic Vertex／Forward 経路で評価する
 [[nodiscard]] bool uses_specular_ibl(const SceneRenderViews &a_views) noexcept
 {
-    return a_views.hasPrefilteredSkybox && a_views.specularIblIntensity > 0.0f && draws_skinned_meshes(a_views) &&
-           a_views.geometryMode == SceneGeometryMode::VertexShader;
+    return a_views.hasPrefilteredSkybox && a_views.specularIblIntensity > 0.0f && supports_scene_ibl(a_views);
 }
 
 /// @brief 候補全体の設定とは独立に、GPU 間接 Meshlet のために現在の Depth を用意するか調べる
@@ -244,7 +298,43 @@ struct LightingConstants final
     std::uint32_t flags = 0;
     dx12::ClusterLightParameters clusters;
     std::uint32_t directionalLightCount = 0;
+    std::uint32_t displayAndFilter = 0;
 };
+
+/// @brief Mesh Shader の Root は 64 DWORD を使用するため、既存の表示モードと同じ DWORD に収める
+[[nodiscard]] std::uint32_t pack_display_and_filter(const SceneRenderViews &a_views, std::size_t a_view,
+                                                    std::uint32_t a_previous = 0)
+{
+    static_assert(static_cast<std::uint32_t>(SceneDisplay::ShadingModel) == 15 &&
+                  static_cast<std::uint32_t>(SceneDisplay::EntityId) == 21 &&
+                  static_cast<std::uint32_t>(SceneDisplay::MeshletId) == 22 &&
+                  static_cast<std::uint32_t>(SceneDisplay::Overdraw) == 23 &&
+                  static_cast<std::uint32_t>(SceneDisplay::ShadingRate) == 24 &&
+                  static_cast<std::uint32_t>(SceneDisplay::GBuffer) == 25 &&
+                  static_cast<std::uint32_t>(SceneDisplay::Count) <= 32 &&
+                  static_cast<std::uint32_t>(SceneTextureFilter::Count) <= 8 && k_maxDraws * 2u < (1u << 24));
+    // レート表示の下地には実際に VRS を適用した通常の描画を使う
+    const auto display = a_view == 0 && a_views.primaryDisplay != SceneDisplay::ShadingRate
+        ? a_views.primaryDisplay : SceneDisplay::Lit;
+    // 下位 5 bit は表示、続く 3 bit は Filter、残りは前回 WVP の先頭 Record
+    return static_cast<std::uint32_t>(display) | (static_cast<std::uint32_t>(a_views.textureFilter) << 5) |
+           (a_previous << 8);
+}
+
+/// @brief 静的 Sampler を一度に登録し、実行中の切り替えで PSO や間接描画の署名を再生成しない
+[[nodiscard]] std::vector<StaticSamplerDesc> material_samplers()
+{
+    // MaterialSampling.hlsli と同じ順序に固定し、環境マップ用の s0 は常に Linear とする
+    constexpr auto pixel = ShaderVisibility::Pixel;
+    constexpr auto clamp = SamplerAddressMode::Clamp;
+    static_assert(static_cast<std::uint32_t>(SceneTextureFilter::Count) == 6);
+    return {{0, 0, pixel, SamplerFilter::Linear, clamp},
+            {1, 0, pixel, SamplerFilter::Point, clamp},
+            {2, 0, pixel, SamplerFilter::Anisotropic, clamp, 2},
+            {3, 0, pixel, SamplerFilter::Anisotropic, clamp, 4},
+            {4, 0, pixel, SamplerFilter::Anisotropic, clamp, 8},
+            {5, 0, pixel, SamplerFilter::Anisotropic, clamp, 16}};
+}
 
 // 点・スポット・平行光の後ろに、スポットの角度、影の行列、点光源の深度情報を並べる
 struct LightRecord final
@@ -265,17 +355,22 @@ constexpr std::uint32_t k_pointShadowEnabled = 32u;
 constexpr std::uint32_t k_halfLambertDiffuse = 64u;
 constexpr std::uint32_t k_diffuseIblEnabled = 128u;
 constexpr std::uint32_t k_shadowEnabledMask = k_directionalShadowEnabled | k_spotShadowEnabled | k_pointShadowEnabled;
-constexpr std::uint32_t k_directionalShadowLightShift = 8u;
-// 影を作る光源の Index は 8～15 bit、スポット光源の件数は 16～31 bit に格納する
+constexpr std::uint32_t k_softShadowFilter = 1u << 8;
+constexpr std::uint32_t k_decalsEnabled = 1u << 9;
+constexpr std::uint32_t k_screenBasis = 1u << 10;
+constexpr std::size_t k_decalRecords = 2;
 constexpr std::uint32_t k_spotLightCountShift = 16u;
 constexpr std::uint32_t k_shadowTileSize = 2048;
-constexpr std::uint32_t k_spotShadowTileSize = k_shadowTileSize / 2;
-constexpr std::uint32_t k_maxSpotShadowCount = 4;
 constexpr std::uint32_t k_pointShadowTileSize = 512;
 constexpr std::uint32_t k_pointShadowFaceCount = 6;
 constexpr std::uint32_t k_shadowAtlasWidth = k_shadowTileSize * 2;
 constexpr std::uint32_t k_shadowMatrixRecords = 2;
-constexpr std::uint32_t k_maxShadowRecords = (1 + k_maxSpotShadowCount) * k_shadowMatrixRecords + 1;
+constexpr std::uint32_t k_cascadeCount = 4;
+// 最高品質での最小辺から固定 Atlas の予算を算出する。超過した光源も直接照明には残す
+constexpr std::uint32_t k_spotGridLimit = k_shadowTileSize / 256;
+constexpr std::uint32_t k_pointGridLimit = k_pointShadowTileSize / 128;
+constexpr std::size_t k_maxSpotShadowCount = k_spotGridLimit * k_spotGridLimit;
+constexpr std::size_t k_maxPointShadowCount = k_pointGridLimit * k_pointGridLimit;
 constexpr std::uint32_t k_diffuseIblRecords = 5;
 constexpr std::uint32_t k_lightingDwordCount = sizeof(LightingConstants) / sizeof(std::uint32_t);
 
@@ -284,7 +379,7 @@ static_assert(sizeof(MeshRange) == 16 && sizeof(Page) == 12 && sizeof(Batch) == 
 static_assert(sizeof(IndirectDraw) == 24 && offsetof(IndirectDraw, arguments) == 4);
 static_assert(sizeof(SceneDebugLine) == 40 && offsetof(SceneDebugLine, color) == 24);
 static_assert(sizeof(LightingTransform) == 112 && offsetof(LightingTransform, normalRows) == 64);
-static_assert(sizeof(LightingConstants) == 64 && offsetof(LightingConstants, localLightCount) == 12 &&
+static_assert(sizeof(LightingConstants) == 68 && offsetof(LightingConstants, localLightCount) == 12 &&
               offsetof(LightingConstants, viewPosition) == 16 && offsetof(LightingConstants, flags) == 28 &&
               offsetof(LightingConstants, clusters) == 32 &&
               offsetof(LightingConstants, directionalLightCount) == 60);
@@ -294,7 +389,6 @@ static_assert(sizeof(LightRecord) == 32 && offsetof(LightRecord, range) == 12 &&
               offsetof(LightRecord, color) == 16 && offsetof(LightRecord, intensity) == 28);
 static_assert(sizeof(matrixRecord) == k_shadowMatrixRecords * sizeof(LightRecord));
 static_assert(k_pointShadowFaceCount * k_pointShadowTileSize <= k_shadowAtlasWidth);
-static_assert(k_maxRenderDirectionalLights <= (1u << (k_spotLightCountShift - k_directionalShadowLightShift)));
 static_assert(k_maxRenderSpotLights < (1u << (32u - k_spotLightCountShift)));
 
 /// @brief 距離のある光源を GPU の同じ一覧に並べ、クラスタもその Index を使う
@@ -303,30 +397,58 @@ static_assert(k_maxRenderSpotLights < (1u << (32u - k_spotLightCountShift)));
     return a_snapshot.pointLights.size() + a_snapshot.spotLights.size();
 }
 
-/// @brief 角度の補助レコードまで含め、影の行列が始まる位置を返す
+/// @brief スポットの補助レコードを含む光源一覧の長さを返す
 [[nodiscard]] std::size_t light_record_count(const SceneRenderSnapshot &a_snapshot) noexcept
 {
     return local_light_count(a_snapshot) + a_snapshot.directionalLights.size() + a_snapshot.spotLights.size();
 }
 
-/// @brief 光量のある最初の影付き平行光源を、照明一覧の並び順で選ぶ
+/// @brief 平行光源の影を描く条件を判定する
 [[nodiscard]] bool casts_directional_shadow(const RenderDirectionalLight &a_light) noexcept
 {
     return a_light.castsShadow != 0 && a_light.intensity > 0.0f;
 }
 
-/// @brief スポットライトも、光量がある最初の指定だけを深度描画に使う
+/// @brief 光量があるスポットライトだけを影の候補とする
 [[nodiscard]] bool casts_spot_shadow(const RenderSpotLight &a_light) noexcept
 {
     return a_light.castsShadow != 0 && a_light.intensity > 0.0f;
 }
 
-[[nodiscard]] std::optional<math::float4x4> spot_shadow_projection(const RenderSpotLight &a_light);
-
-/// @brief 点光源の影は、影が有効で光量のある最初の点光源に割り当てる
+/// @brief 光量がある点光源だけに 6 面の深度領域を割り当てる
 [[nodiscard]] bool casts_point_shadow(const RenderPointLight &a_light) noexcept
 {
     return a_light.castsShadow != 0 && a_light.intensity > 0.0f;
+}
+
+/// @brief 非対応 GPU や全項目が無効な Frame では加速構造と間接光の履歴を保持しない
+[[nodiscard]] bool uses_ray_lighting(const SceneRayLighting &a_mode) noexcept
+{
+    return a_mode.shadows || a_mode.occlusion || a_mode.reflections || a_mode.pathTracing || a_mode.diffuseGi;
+}
+
+/// @brief 非表示化や LOD 変更で描画順が変わっても同じ色を使うため、元の Object ID を色に変換する
+void set_entity_color(LightingTransform &a_transform, const SceneRenderSnapshot &a_snapshot, std::size_t a_object)
+{
+    // ID を持たない手動の Snapshot だけ元の配列位置を使う
+    std::uint32_t key = static_cast<std::uint32_t>(a_object + 1);
+    if (a_object < a_snapshot.objectIds.size() && !a_snapshot.objectIds[a_object].empty())
+    {
+        key = 2166136261u;
+        for (const unsigned char byte : a_snapshot.objectIds[a_object])
+        {
+            key = (key ^ byte) * 16777619u;
+        }
+    }
+    // normal の XYZ と異なる未使用の W を使い、既存の GPU レコードの大きさを維持する
+    key = (key ^ (key >> 16)) * 0x7feb352du;
+    key = (key ^ (key >> 15)) * 0x846ca68bu;
+    key ^= key >> 16;
+    for (auto &row : a_transform.normalRows)
+    {
+        row[3] = static_cast<float>(32u + (key & 0xdfu)) / 255.0f;
+        key >>= 8;
+    }
 }
 
 /// @brief 非一様 Scale と親からの Shear にも法線が接平面と直交する行列を用意する
@@ -669,7 +791,9 @@ struct RegisteredMesh final
         {
             auto retired = pool.retire(handle);
             if (!retired.has_value())
+            {
                 report_log_error("SceneRenderer.retire_mesh", *retired.try_error(), LogLevel::Error);
+            }
         }
     }
 
@@ -1345,13 +1469,103 @@ struct SceneAssetUpdate final
     }
 };
 
+/// @brief PrimitiveIndex 順に幾何法線と頂点 UV を持ち、同じ区画の全配置で共有する
+struct RayTriangle final
+{
+    math::float3 normal;
+    std::array<math::float2, 3> uv;
+};
+
+/// @brief DXR の InstanceIndex で引く。色は 24 bit に丸めず、発光と粗さも保持する
+struct RaySurface final
+{
+    std::uint32_t offset;
+    std::uint32_t texture;
+    float cutoff;
+    float metallic;
+    std::array<float, 4> color;
+    math::float3 emissive;
+    float roughness;
+    std::uint32_t emissionTexture;
+    std::uint32_t metallicRoughnessTexture;
+};
+static_assert(sizeof(RayTriangle) == 36 && sizeof(RaySurface) == 56 &&
+              offsetof(RaySurface, color) == 16 && offsetof(RaySurface, emissionTexture) == 48);
+
+/// @brief 通常の描画経路を残したまま停止できる Pipeline の種類
+enum class OptionalPipeline
+{
+    Modern,
+    MeshShader,
+    InlineRayTracing
+};
+
+struct RejectedPipeline final
+{
+    OptionalPipeline feature;
+    Error error;
+};
+
+/// @brief 描画経路が対応できない要求を、状態が切り替わったときだけ通知する
+struct SceneWarnings final
+{
+    std::size_t skippedEffects = 0;
+    bool noSkinning = false;
+    bool invalidClip = false;
+    bool noSkinShadows = false;
+    bool noIbl = false;
+    bool shadowCapacity = false;
+
+    /// @brief 公開処理の Lock を解放してから Logger を呼び、継続中の制約は毎 Frame 報告しない
+    void report_changes(const SceneWarnings &a_previous) const noexcept
+    {
+        if (skippedEffects && !a_previous.skippedEffects)
+        {
+            char message[240]{};
+            std::snprintf(message, sizeof(message), "Effect の描画上限（発生器 %zu 件、粒子 %u 個）を超えたため、"
+                          "発生器を %zu 件省略しました。", k_maxViewEffectEmitters,
+                          static_cast<unsigned>(k_maxViewEffectParticles), skippedEffects);
+            report_log("SceneRenderer", message, LogLevel::Warning);
+        }
+        if (invalidClip && !a_previous.invalidClip)
+        {
+            report_log("SceneRenderer", "アニメーションの Clip が範囲外です。再生先が無効なら先頭を再生し、"
+                                        "遷移元が無効ならブレンドを省略します。", LogLevel::Warning);
+        }
+        if (noSkinning && !a_previous.noSkinning)
+        {
+            report_log("SceneRenderer", "スキン変形には Classic の Forward または Clustered Forward が必要です。"
+                                        "現在は基準姿勢を描画します。", LogLevel::Warning);
+        }
+        if (noSkinShadows && !a_previous.noSkinShadows)
+        {
+            report_log("SceneRenderer", "変形したスキンモデルは Shadow Map に影を投影できません。",
+                       LogLevel::Warning);
+        }
+        if (noIbl && !a_previous.noIbl)
+        {
+            report_log("SceneRenderer", "現在の経路では環境マップの IBL を適用できません。"
+                                        "Classic の Forward 系と Vertex Shader を選択してください。",
+                       LogLevel::Warning);
+        }
+        if (shadowCapacity && !a_previous.shadowCapacity)
+        {
+            report_log("SceneRenderer", "Shadow Atlas に収まらないライトは影なしで描画します。",
+                       LogLevel::Warning);
+        }
+    }
+};
+
+/// @brief Frame 公開と GPU 記録の間で寿命を管理する共有状態
 struct SceneRendererState final
 {
     /// @brief Renderer の生成時に Texture の常駐予算と未使用資源の保持方針を固定する
     explicit SceneRendererState(std::uint64_t a_textureBudgetBytes, bool a_useExtendedTextureTable,
-                                bool a_keepUnusedTextures, bool a_supportsModern, bool a_supportsMeshShader)
+                                bool a_keepUnusedTextures, bool a_supportsModern, bool a_supportsMeshShader,
+                                std::optional<std::uint64_t> a_uploadBytes)
         : texturePool(a_textureBudgetBytes, a_useExtendedTextureTable),
-          uploadBudget(std::make_shared<dx12::SceneUploadBudget>(scene_upload_limit(a_textureBudgetBytes))),
+          uploadBudget(std::make_shared<dx12::SceneUploadBudget>(
+              a_uploadBytes.value_or(scene_upload_limit(a_textureBudgetBytes)))),
           keepUnusedTextures(a_keepUnusedTextures), supportsModern(a_supportsModern),
           supportsMeshShader(a_supportsMeshShader)
     {
@@ -1387,13 +1601,21 @@ struct SceneRendererState final
     dx12::DX12TexturePool texturePool;
     const std::shared_ptr<dx12::SceneUploadBudget> uploadBudget;
     const bool keepUnusedTextures;
-    const bool supportsModern;
-    const bool supportsMeshShader;
+    // Graph を再構築する Thread で拒否された機能は、UI と転送準備でも選択しない
+    std::atomic<bool> supportsModern;
+    std::atomic<bool> supportsMeshShader;
+    std::uint32_t shadingRateTier = 0;
+    std::uint32_t shadingRateTile = 0;
+    std::atomic<bool> supportsInlineRayTracing = false;
+    std::optional<RejectedPipeline> rejectedPipeline;
+    std::vector<RayTriangle> cubeRayTriangles;
     std::optional<dx12::SceneMaterialUpdate> materialUpdate;
     dx12::SceneAssetTransferCounts assetTransfers;
     std::map<std::uint64_t, PublishedFrame> pending;
     std::optional<PublishedFrame> active;
     std::optional<std::uint64_t> lastPublished;
+    SceneWarnings warnings;
+    std::atomic<bool> hasMaskedDraws = false;
     bool isStopped = false;
     bool isRendering = false;
 };
@@ -1467,6 +1689,27 @@ constexpr std::uint32_t k_meshCullEyesRootIndex = 20;
 constexpr std::uint32_t k_meshCullHiZRootIndex = 21;
 constexpr std::uint32_t k_meshCullCandidatesRootIndex = 22;
 
+/// @brief SH の後ろに件数と投影行列を置き、影の書き込み位置も同じ規則で決める
+[[nodiscard]] std::size_t decal_record_count(const SceneRenderSnapshot &a_snapshot) noexcept
+{
+    return a_snapshot.decals.empty() ? 0 : 1 + a_snapshot.decals.size() * k_decalRecords;
+}
+
+/// @brief 逆行列の各列を連続させ、余った列に Material 番号を格納する
+void append_decal(std::vector<LightRecord> &a_records, const RenderDecalData &a_decal, std::uint32_t a_material)
+{
+    const auto inverse = math::inverse(a_decal.world);
+    if (!inverse.has_value())
+    {
+        // Scale が 0 の編集中も後続の投影と Shadow の開始位置を維持する
+        a_records.resize(a_records.size() + k_decalRecords);
+        return;
+    }
+    const auto &m = inverse.try_value()->values;
+    a_records.push_back({{m[0][0], m[1][0], m[2][0]}, m[3][0], {m[0][1], m[1][1], m[2][1]}, m[3][1]});
+    a_records.push_back({{m[0][2], m[1][2], m[2][2]}, m[3][2], {}, static_cast<float>(a_material)});
+}
+
 /// @brief 公開した件数から、カリング結果を格納できる物理容量を求める
 std::uint64_t required_buffer_size(const SceneRendererState &a_scene, Buffer a_buffer) noexcept
 {
@@ -1500,17 +1743,20 @@ std::uint64_t required_buffer_size(const SceneRendererState &a_scene, Buffer a_b
     }
     else if (a_buffer == Lights)
     {
-        records = light_record_count(frame.snapshot);
-        if (uses_diffuse_ibl(frame.views) ||
-            std::ranges::any_of(frame.snapshot.directionalLights, casts_directional_shadow) ||
-            std::ranges::any_of(frame.snapshot.spotLights, casts_spot_shadow) ||
-            std::ranges::any_of(frame.snapshot.pointLights, casts_point_shadow))
-        {
-            records += k_maxShadowRecords;
-        }
+        records = light_record_count(frame.snapshot) + decal_record_count(frame.snapshot);
         if (uses_diffuse_ibl(frame.views))
         {
             records += k_diffuseIblRecords;
+        }
+        if (std::ranges::any_of(frame.snapshot.directionalLights, casts_directional_shadow) ||
+            std::ranges::any_of(frame.snapshot.spotLights, casts_spot_shadow) ||
+            std::ranges::any_of(frame.snapshot.pointLights, casts_point_shadow))
+        {
+            // 光源別の Tile 情報と行列を SH の後ろへ追記する。点光源は深度係数だけで復元できる
+            const auto suns = frame.snapshot.directionalLights.size();
+            const auto spots = (std::min)(frame.snapshot.spotLights.size(), k_maxSpotShadowCount);
+            records += local_light_count(frame.snapshot) + suns;
+            records += (suns * (frame.views.shadows.useCascades ? k_cascadeCount : 1u) + spots) * k_shadowMatrixRecords;
         }
     }
     else if (a_buffer == Transforms || a_buffer == LightingTransforms || a_buffer == Pages ||
@@ -1520,8 +1766,15 @@ std::uint64_t required_buffer_size(const SceneRendererState &a_scene, Buffer a_b
         const bool canSplitBillboard = frame.views.useBillboardLod &&
             frame.views.isPrimaryVisible && frame.views.isSecondaryVisible;
         records = frame.snapshot.objects.size() * (canSplitBillboard ? k_viewCount : 1u);
+        if (a_buffer == LightingTransforms && (frame.views.postProcess.needs_motion() ||
+                                               frame.views.primaryDisplay == SceneDisplay::Motion))
+        {
+            records *= 1u + static_cast<unsigned>(frame.views.isPrimaryVisible) +
+                       static_cast<unsigned>(frame.views.isSecondaryVisible);
+        }
     }
-    return (std::max)(std::uint64_t{1}, records) * stride;
+    // CommandCounts の先頭は既存の間接引数のまま。末尾を View ごとの Page 統計に予約する
+    return (std::max)(std::uint64_t{1}, records) * stride * (a_buffer == CommandCounts ? 5u : 1u);
 }
 
 struct DrawPage final
@@ -1693,7 +1946,12 @@ void select_hiz_occluders(std::span<const Candidate> a_candidates, std::span<occ
     {
         return a_left.score > a_right.score;
     };
-    a_draws.reserve(k_gpuHiZMaxOccluders);
+    const auto &budget = a_views.hiZBudget;
+    if (!budget.maxOccluders || !budget.maxTriangles)
+    {
+        return;
+    }
+    a_draws.reserve((std::min)(std::size_t{budget.maxOccluders}, a_candidates.size()));
     for (std::size_t index = 0; index < a_candidates.size(); ++index)
     {
         const auto &bound = a_bounds[index];
@@ -1704,7 +1962,7 @@ void select_hiz_occluders(std::span<const Candidate> a_candidates, std::span<occ
             continue;
         }
         auto groupIndex = candidate.groupIndex;
-        if (bound[3] <= 0.0f || (a_gpuInputs.empty() && a_ranges[groupIndex].indexCount / 3 > k_gpuHiZTriangleBudget))
+        if (bound[3] <= 0.0f || (a_gpuInputs.empty() && a_ranges[groupIndex].indexCount / 3 > budget.maxTriangles))
         {
             continue;
         }
@@ -1725,7 +1983,7 @@ void select_hiz_occluders(std::span<const Candidate> a_candidates, std::span<occ
         const double y1 = matrix[5];
         const double y2 = matrix[9];
         const auto radius = double(bound[3]) * std::sqrt(y0 * y0 + y1 * y1 + y2 * y2) / w;
-        if (radius < k_gpuHiZMinProjectedRadius ||
+        if (radius < budget.minimumProjectedRadius ||
             std::abs(screenX) > 1.0 + radius || std::abs(screenY) > 1.0 + radius)
         {
             continue;
@@ -1757,13 +2015,13 @@ void select_hiz_occluders(std::span<const Candidate> a_candidates, std::span<occ
         }
         const auto &range = a_ranges[groupIndex];
         const auto triangles = range.indexCount / 3;
-        if (triangles > k_gpuHiZTriangleBudget)
+        if (triangles > budget.maxTriangles)
         {
             continue;
         }
         const auto screenRadius = (std::min)(radius, 1.0);
         const auto score = screenRadius * screenRadius / (1.0 + double(triangles) / 4096.0);
-        if (a_draws.size() == k_gpuHiZMaxOccluders)
+        if (a_draws.size() == budget.maxOccluders)
         {
             if (score <= a_draws.front().score)
             {
@@ -1777,7 +2035,7 @@ void select_hiz_occluders(std::span<const Candidate> a_candidates, std::span<occ
         std::push_heap(a_draws.begin(), a_draws.end(), lowerFirst);
     }
     std::sort_heap(a_draws.begin(), a_draws.end(), lowerFirst);
-    std::uint32_t remaining = k_gpuHiZTriangleBudget;
+    std::uint32_t remaining = budget.maxTriangles;
     // 深度の作成に使った候補は、その Depth を根拠に自分や他の Occluder から除外しない
     std::erase_if(a_draws, [&](const HiZOccluder &a_draw)
     {
@@ -1820,6 +2078,7 @@ struct ResidentMeshKey final
     bool usesBillboard;
     bool usesAuthoredLods;
     bool usesAutomaticLods;
+    bool usesSkinning;
     std::optional<std::size_t> outlinedObject;
 
     /// @brief 候補や描画 Page の構造を変更する条件の一致を確認する
@@ -1830,6 +2089,20 @@ struct BillboardLodInput final
 {
     MeshSphere bounds;
     float minimumDistance = 0;
+};
+
+/// @brief 半透明区画は同じ Mesh Page を借用し、各 View の透明 Pass で奥行き順に記録する
+struct TranslucentDraw final
+{
+    std::uint32_t meshIndex;
+    MeshIndexRange indices;
+    std::uint32_t materialId;
+    std::uint32_t viewMask;
+    math::float4x4 world;
+    std::array<float, 4> baseColorOverride;
+    math::float3 worldCenter;
+    std::size_t objectIndex;
+    math::float3 localCenter;
 };
 
 /// @brief 構造の世代を再利用し、GPU 枠ごとに最後に提出した転送世代と照合する
@@ -1843,6 +2116,7 @@ struct ResidentMeshDraws final
     std::vector<RenderObjectData> objects;
     std::vector<MeshHandle> meshHandles;
     std::vector<DrawPage> drawPages;
+    std::vector<TranslucentDraw> translucentDraws;
     std::optional<SelectedMesh> selected;
     std::vector<BillboardLodInput> billboards;
     std::vector<LightingTransform> lightingTransforms;
@@ -1958,21 +2232,172 @@ struct SkinnedDraw final
     math::float3 worldCenter{};
 };
 
-/// @brief 半透明区画は同じ Mesh Page を借用し、各 View の透明 Pass で奥行き順に記録する
-struct TranslucentDraw final
+/// @brief 同じ GPU 枠では両 View が TLAS を共有し、資源や配置に変更がなければ次の利用時にも再利用する
+struct RayFrame final
 {
-    std::uint32_t meshIndex;
-    MeshIndexRange indices;
-    std::uint32_t materialId;
-    std::uint32_t viewMask;
-    math::float4x4 world;
-    std::array<float, 4> baseColorOverride;
-    math::float3 worldCenter;
+    std::shared_ptr<const dx12::DX12RayScene> scene;
+    std::shared_ptr<const sceneMeshSet> meshes;
+    std::shared_ptr<const dx12::SceneMaterialSet> materials;
+    std::shared_ptr<const std::vector<RenderObjectData>> objects;
+    std::unique_ptr<dx12::DX12GpuResource> surfaces;
+    std::unique_ptr<dx12::DX12GpuResource> surfaceUpload;
+    std::vector<dx12::DX12RayInstance> instances;
+    std::vector<std::size_t> objectIndices;
+    bool skipsSkin = false;
+    // 光源と設定は GPU 枠ごと、Probe は全枠・両 View 共通で同じ Graphics Queue 上に置く
+    std::unique_ptr<dx12::DX12GpuResource> world;
+    std::vector<std::array<float, 4>> parameters;
+    std::shared_ptr<dx12::DX12GpuResource> probes;
+    std::shared_ptr<const dx12::DX12SceneSkybox> sky;
+    bool shade = false;
+    std::vector<meshLease> leases;
+    bool prepared = false;
+    bool canReuse = false;
+    bool submitted = false;
 };
+
+/// @brief Material と深度／GBuffer を一つの Heap へ並べ、Heap 切替による先行 Table の失効を防ぐ
+struct RayDescriptors final
+{
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+    std::weak_ptr<const dx12::DX12TextureTable> textures;
+    UINT capacity = 0;
+    UINT stride = 0;
+
+    /// @brief 当該 GPU 枠の Fence 待機後にだけ、View 固有の一時 Texture を書き換える
+    Result<void> prepare(dx12::DX12FrameGraphContext &a_context, const RayFrame &a_frame,
+                         std::span<const FrameGraphResourceHandle> a_targets, std::size_t a_colorCount)
+    {
+        const auto &table = a_frame.materials->textures;
+        Microsoft::WRL::ComPtr<ID3D12Device> owner;
+        if (FAILED(a_context.command_list().GetDevice(IID_PPV_ARGS(&owner))))
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "RayDescriptors.device"});
+        }
+        auto &device = *owner.Get();
+        const auto count = table->slotCount + static_cast<UINT>(a_targets.size());
+        if (capacity < count)
+        {
+            D3D12_DESCRIPTOR_HEAP_DESC desc{};
+            desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            desc.NumDescriptors = count;
+            desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            const auto hr = device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.ReleaseAndGetAddressOf()));
+            if (FAILED(hr))
+            {
+                capacity = 0;
+                return Result<void>::failure({ErrorCategory::PlatformFailure, "RayDescriptors.heap", hr});
+            }
+            heap->SetName(L"CueEngine Ray View Descriptors");
+            capacity = count;
+            stride = device.GetDescriptorHandleIncrementSize(desc.Type);
+            textures.reset();
+        }
+        auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+        if (textures.lock() != table)
+        {
+            dx12::write_scene_texture_descriptors(device, *table, handle);
+            textures = table;
+        }
+        handle.ptr += SIZE_T{stride} * (table->slotCount - 1u);
+        auto *sky = a_frame.sky ? a_frame.sky->texture->resource.Get() : nullptr;
+        dx12::write_scene_environment_descriptor(device, sky, handle);
+        handle.ptr += stride;
+        for (std::size_t i = 0; i < a_targets.size(); ++i)
+        {
+            auto *target = a_context.resource(a_targets[i]);
+            if (!target)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidState, "RayDescriptors.texture"});
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = i < a_colorCount ? target->GetDesc().Format : DXGI_FORMAT_R32_FLOAT;
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.Texture2D.MipLevels = 1;
+            device.CreateShaderResourceView(target, &view, handle);
+            handle.ptr += stride;
+        }
+        return Result<void>::success();
+    }
+
+    /// @brief Heap 先頭を Material Table、後続の各要素を画面入力の Table として参照する
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu(UINT a_slot = 0) const noexcept
+    {
+        auto handle = heap->GetGPUDescriptorHandleForHeapStart();
+        handle.ptr += UINT64{stride} * a_slot;
+        return handle;
+    }
+};
+
+/// @brief RayScene.hlsli の TLAS・三角形・光源と設定・間接光の順を全経路で共用する
+void append_ray_inputs(RootSignatureDesc &a_root, ShaderVisibility a_visibility, bool a_probes)
+{
+    for (UINT slot = 75; slot < (a_probes ? 79u : 78u); ++slot)
+    {
+        a_root.parameters.push_back({RootParameterType::ShaderResource, a_visibility, slot});
+    }
+}
+
+/// @brief 無効な Probe は読み出さない。未設定 Root を残さないよう同じ枠の有効な SRV を渡す
+void bind_ray_inputs(ID3D12GraphicsCommandList &a_list, const RayFrame &a_frame, UINT a_first, bool a_compute,
+                     bool a_probes = true)
+{
+    const auto *probes = a_frame.probes ? a_frame.probes.get() : a_frame.surfaces.get();
+    const std::array<const dx12::DX12GpuResource *, 4> inputs{
+        &a_frame.scene->top_level(), a_frame.surfaces.get(), a_frame.world.get(), probes};
+    for (UINT i = 0; i < (a_probes ? 4u : 3u); ++i)
+    {
+        const auto address = inputs[i]->resource()->GetGPUVirtualAddress();
+        if (a_compute)
+        {
+            a_list.SetComputeRootShaderResourceView(a_first + i, address);
+        }
+        else
+        {
+            a_list.SetGraphicsRootShaderResourceView(a_first + i, address);
+        }
+    }
+}
+
+/// @brief 履歴は光源と物体の配置が同じ場合だけ再利用する。カメラは画面履歴だけが比較する
+struct RayHistoryKey final
+{
+    std::shared_ptr<const std::vector<RenderObjectData>> objects;
+    std::weak_ptr<const sceneMeshSet> meshes;
+    std::weak_ptr<const dx12::SceneMaterialSet> materials;
+    std::vector<std::array<float, 4>> parameters;
+    std::weak_ptr<const dx12::DX12SceneSkybox> sky;
+    bool skipsSkin;
+    std::uint64_t frame;
+    std::uint32_t revision;
+    std::uint32_t count;
+
+    /// @brief GPU 枠が変わっても、直前に提出した入力の内容を照合する
+    bool matches(const RayFrame &a_frame, std::uint64_t a_number, std::uint32_t a_revision) const
+    {
+        return a_frame.canReuse && frame + 1 == a_number && revision == a_revision &&
+               meshes.lock() == a_frame.meshes && materials.lock() == a_frame.materials &&
+               parameters == a_frame.parameters && sky.lock() == a_frame.sky && skipsSkin == a_frame.skipsSkin &&
+               std::ranges::equal(*objects, *a_frame.objects, [](const RenderObjectData &a_left, const RenderObjectData &a_right)
+               {
+                   return a_left.world == a_right.world && has_same_draw_binding(a_left, a_right);
+               });
+    }
+};
+
+/// @brief 破棄された記録を次の履歴に含めないため、提出時にだけ採用する候補を作る
+RayHistoryKey ray_history_key(const RayFrame &a_frame, std::uint64_t a_number, UINT a_revision, UINT a_count)
+{
+    return {a_frame.objects, a_frame.meshes, a_frame.materials, a_frame.parameters, a_frame.sky, a_frame.skipsSkin,
+            a_number, a_revision, a_count};
+}
 
 /// @brief GPU 枠の完了まで Upload と Page の借用を保持する
 struct MeshFrame final
 {
+    // 雨の遮蔽用は照明と別の領域に描く。投影物がない枠では前回の深度を使わない
+    std::array<dx12::RainProjection, k_viewCount> rain{};
     std::unique_ptr<dx12::DX12GpuResource> upload;
     std::array<std::array<BufferUploadHistory, BufferCount>, k_viewCount> uploadHistory;
     bool hasPendingUploadHistory = false;
@@ -1982,6 +2407,9 @@ struct MeshFrame final
     std::unique_ptr<dx12::DX12GpuResource> skinnedUpload;
     std::vector<SkinnedGeometry> skinnedGeometries;
     std::vector<SkinnedDraw> skinnedDraws;
+    // GPU の Transform 番号から Snapshot の物体へ戻す。常駐候補では両者が一致する
+    std::vector<std::size_t> transformObjects;
+    std::array<std::uint32_t, k_viewCount> motionOffsets{};
     std::vector<TranslucentDraw> translucentDraws;
     std::vector<SceneDebugLine> boneDebugLines;
     std::optional<dx12::DX12SkyboxUpload> skyboxUpload;
@@ -1991,9 +2419,12 @@ struct MeshFrame final
     std::shared_ptr<const dx12::SceneMaterialSet> materials;
     std::optional<SelectedMesh> selected;
     LightingConstants lighting;
-    std::array<math::float4x4, k_maxSpotShadowCount> spotShadowProjections;
-    std::uint32_t spotShadowCount = 0;
     std::array<std::uint32_t, k_viewCount> candidateCounts{};
+    std::array<dx12::SceneRateImage, k_viewCount> shadingRateImages;
+    RayFrame rays;
+    RayDescriptors rayProbe;
+    std::array<RayDescriptors, k_viewCount> rayDeferred;
+    std::array<RayDescriptors, k_viewCount> rayPost;
     std::array<std::vector<HiZOccluder>, k_viewCount> occluders;
     std::array<std::uint32_t, k_viewCount> occlusionCellCounts{};
     std::array<math::float4x4, k_viewCount> projections;
@@ -2001,6 +2432,7 @@ struct MeshFrame final
     std::uint32_t groupCount = 0;
     bool hasSeparateCandidates = false;
     bool usesMeshShader = false;
+    bool usesDefaultMaterialOnly = false;
     std::uint32_t meshletCullFlags = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shadowTextureHeap;
     std::weak_ptr<const dx12::DX12TextureTable> textureHeapMaterials;
@@ -2017,16 +2449,64 @@ struct ViewClusters final
 constexpr std::string_view k_gBufferBaseColor = "GBuffer.BaseColorMetallic";
 constexpr std::string_view k_gBufferNormal = "GBuffer.NormalRoughnessModel";
 constexpr auto k_gBufferFormat = GpuTextureFormat::Rgba16Float;
+constexpr auto k_postSurfaceFormat = GpuTextureFormat::Rgba16Float;
+constexpr auto k_shareFormat = GpuTextureFormat::Rgba8Unorm;
 constexpr auto k_visibilityFormat = GpuTextureFormat::Rg32Uint;
 constexpr std::uint32_t k_visibilityDescriptorsPerPage = 4;
 
 struct ViewTargets final
 {
     FrameGraphResourceHandle color;
+    FrameGraphResourceHandle output;
     FrameGraphResourceHandle depth;
+    FrameGraphResourceHandle motion;
+    FrameGraphResourceHandle postSurface;
+    FrameGraphResourceHandle indirectShare;
     FrameGraphResourceHandle hiZ;
     std::vector<HiZLevel> hiZLevels;
-    std::array<FrameGraphResourceHandle, 2> gBuffer{};
+    // 前回の階層と行列を今の階層の後ろへ連結したときだけ AS に先頭位置を渡す
+    std::uint32_t previousDepthOffset = 0;
+    static constexpr std::size_t k_surfaceTargetCount = 6;
+    std::array<FrameGraphResourceHandle, k_surfaceTargetCount + 1> gBuffer{};
+
+    /// @brief Material Resolve と Classic で同じ順に速度を最後の出力へ追加する
+    [[nodiscard]] std::span<const FrameGraphResourceHandle> geometry_targets() const noexcept
+    {
+        return std::span{gBuffer}.first(k_surfaceTargetCount + (motion.is_valid() ? 1 : 0));
+    }
+
+    /// @brief 照明用の材質と法線の出力先だけを列挙する
+    [[nodiscard]] std::span<const FrameGraphResourceHandle> surface_targets() const noexcept
+    {
+        return std::span{gBuffer}.first<k_surfaceTargetCount>();
+    }
+
+    /// @brief 不透明面の法線・粗さと間接光の割合は照明結果と同じ画素を更新する
+    [[nodiscard]] Result<void> describe_post_surfaces(FrameGraphBuilder &a_builder) const
+    {
+        if (postSurface.is_valid())
+        {
+            for (const auto target : {postSurface, indirectShare})
+            {
+                auto used = a_builder.use(target, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+                if (!used.has_value())
+                {
+                    return used;
+                }
+            }
+        }
+        return Result<void>::success();
+    }
+
+    /// @brief Forward は深度を書き込む面だけが同じ位置の速度を更新する
+    [[nodiscard]] Result<void> bind_forward(FrameGraphContext &a_context) const
+    {
+        if (motion.is_valid())
+        {
+            return a_context.set_render_targets(std::array{color, motion, postSurface, indirectShare}, depth);
+        }
+        return a_context.set_render_targets(color, depth);
+    }
     FrameGraphResourceHandle visibility;
 };
 
@@ -2038,19 +2518,115 @@ struct DeferredCameraConstants final
 constexpr std::uint32_t k_deferredCameraDwordCount = sizeof(DeferredCameraConstants) / sizeof(std::uint32_t);
 static_assert(k_deferredCameraDwordCount == 20);
 
+/// @brief WARP の材質用 Sampler は Graph の全 Frame で共有し、記録開始後は書き換えない
+struct MaterialFilterTable final
+{
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+    UINT stride = 0;
+
+    /// @brief 環境マップ用の固定 s0 を維持し、材質用には同じ定義から選択可能な 6 枠を作る
+    [[nodiscard]] Result<void> create(ID3D12Device &a_device)
+    {
+        const auto samplers = material_samplers();
+        D3D12_DESCRIPTOR_HEAP_DESC desc{};
+        desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        desc.NumDescriptors = static_cast<UINT>(samplers.size());
+        desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        const auto hr = a_device.CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
+        if (FAILED(hr))
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "MaterialFilterTable.heap", hr});
+        }
+        heap->SetName(L"CueEngine WARP Material Samplers");
+        stride = a_device.GetDescriptorHandleIncrementSize(desc.Type);
+        auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+        for (const auto &source : samplers)
+        {
+            D3D12_SAMPLER_DESC sampler{};
+            sampler.Filter = source.filter == SamplerFilter::Anisotropic ? D3D12_FILTER_ANISOTROPIC :
+                             source.filter == SamplerFilter::Linear ? D3D12_FILTER_MIN_MAG_MIP_LINEAR :
+                                                                     D3D12_FILTER_MIN_MAG_MIP_POINT;
+            sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler.MaxAnisotropy = source.maxAnisotropy;
+            sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            sampler.MaxLOD = D3D12_FLOAT32_MAX;
+            a_device.CreateSampler(&sampler, handle);
+            handle.ptr += stride;
+        }
+        return Result<void>::success();
+    }
+
+    /// @brief 既存の Root 番号は変更せずに WARP 用の s6 を末尾へ追加する
+    void append(RootSignatureDesc &a_root) const
+    {
+        if (heap)
+        {
+            a_root.parameters.push_back({RootParameterType::SamplerTable, ShaderVisibility::Pixel, 6});
+        }
+    }
+
+    /// @brief Heap 変更で以前の Table が失効するため、SRV と Sampler を同時に設定する
+    void bind(ID3D12GraphicsCommandList &a_list, ID3D12DescriptorHeap *a_resources, UINT a_index,
+              SceneTextureFilter a_filter) const
+    {
+        ID3D12DescriptorHeap *heaps[] = {a_resources, heap.Get()};
+        a_list.SetDescriptorHeaps(heap ? 2 : 1, heaps);
+        if (heap)
+        {
+            auto sampler = heap->GetGPUDescriptorHandleForHeapStart();
+            sampler.ptr += static_cast<UINT64>(a_filter) * stride;
+            a_list.SetGraphicsRootDescriptorTable(a_index, sampler);
+        }
+    }
+};
+
 /// @brief 描画 Pass 群が同じ Graph の資源と記録中の GPU 枠を参照する
 struct MeshGraph final
 {
+    MaterialFilterTable materialFilters;
     std::shared_ptr<SceneRendererState> scene;
+    // Graph が所有する後続の Readback Pass を同じ Graph の実行中だけ借用する
+    dx12::DX12ScenePicking *picking = nullptr;
     std::array<std::array<FrameGraphResourceHandle, BufferCount>, k_viewCount> buffers{};
     std::array<MeshFrame, k_maxFrames> frames{};
     std::array<ViewClusters, k_viewCount> clusters{};
     std::array<ViewTargets, k_viewCount> targets{};
     FrameGraphResourceHandle shadowAtlas;
+    FrameGraphResourceHandle diagnosticMask;
     SceneRenderPassOptions options;
     std::unique_ptr<ResidentMeshDraws> residentDraws;
     std::shared_ptr<const dx12::DX12SceneSkybox> submittedSkybox;
     std::uint64_t nextTopologyRevision = 0;
+    dx12::SceneHistory previous;
+    dx12::SceneHistory current;
+
+    /// @brief 任意機能の生成を拒否した Device の失敗だけを、Graph の破棄後まで保持する
+    [[nodiscard]] Result<void> setup_failure(OptionalPipeline a_feature, const Error &a_error)
+    {
+        // Shader のコンパイル失敗やリソース定義の誤りを、機器の非対応と誤認しない
+        if (dx12::can_retry_graph_setup(a_error) &&
+            (a_error.operation == "ID3D12Device.CreateRootSignature" ||
+             a_error.operation == "ID3D12Device.CreateCommandSignature" ||
+             a_error.operation == "ID3D12Device.CreateGraphicsPipelineState" ||
+             a_error.operation == "ID3D12Device.CreateComputePipelineState" ||
+             a_error.operation == "ID3D12Device2.CreatePipelineState"))
+        {
+            const std::lock_guard lock(scene->mutex);
+            scene->rejectedPipeline = RejectedPipeline{a_feature, a_error};
+        }
+        return Result<void>::failure(a_error);
+    }
+
+    /// @brief Game View の投影だけをプレビューの出力比率に合わせる
+    [[nodiscard]] float view_aspect(std::size_t a_view, const FrameGraphContext &a_context) const noexcept
+    {
+        const auto &views = scene->active->views;
+        if (a_view == 1 && views.gameWidth && views.gameHeight)
+        {
+            return float(views.gameWidth) / views.gameHeight;
+        }
+        return float(a_context.width()) / a_context.height();
+    }
 
     /// @brief GPU 枠で有効な View 数を Graph 構築時に固定する
     [[nodiscard]] std::size_t view_count() const noexcept
@@ -2063,6 +2639,33 @@ struct MeshGraph final
     {
         const auto &active = scene->active;
         return active && (a_view == 0 ? active->views.isPrimaryVisible : active->views.isSecondaryVisible);
+    }
+
+    /// @brief 参照用の画面にはラスタ用の合成やジッターを入れず、Editor の診断表示とは独立に扱う
+    [[nodiscard]] bool is_reference(std::size_t a_view) const noexcept
+    {
+        return options.enableRayLighting && is_visible(a_view) && scene->active->views.rayLighting.pathTracing &&
+               !scene->active->views.isWireframe && (a_view != 0 || scene->active->views.primaryDisplay == SceneDisplay::Lit);
+    }
+
+    /// @brief 主 View の診断色を、後続の空や粒子などの通常描画で上書きしない
+    [[nodiscard]] bool shows_mesh_data(std::size_t a_view) const noexcept
+    {
+        if (a_view != 0 || !is_visible(a_view))
+        {
+            return false;
+        }
+        const auto display = scene->active->views.primaryDisplay;
+        return display == SceneDisplay::GBuffer || display == SceneDisplay::EntityId ||
+               display == SceneDisplay::MeshletId || display == SceneDisplay::MaterialId ||
+               display == SceneDisplay::Overdraw;
+    }
+
+    /// @brief Editor の選択用 Mask は重複回数の表示と排他で使用する
+    [[nodiscard]] bool counts_coverage(std::size_t a_view) const noexcept
+    {
+        return a_view == 0 && options.enablePrimaryDebug && is_visible(a_view) &&
+               scene->active->views.primaryDisplay == SceneDisplay::Overdraw;
     }
 
     /// @brief 主 View だけ Camera を上書きできる。可視でない View に加えて Camera のない View も空描画にする
@@ -2127,7 +2730,7 @@ Result<void> prepare_skybox(MeshGraph &a_graph, dx12::DX12FrameGraphContext &a_c
     list.ResourceBarrier(1, &transition);
     upload.upload.record(list);
     transition.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    transition.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    transition.Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     list.ResourceBarrier(1, &transition);
     return Result<void>::success();
 }
@@ -2173,8 +2776,6 @@ void bind_specular_environment(ID3D12GraphicsCommandList &a_list, ID3D12Descript
                                         a_frame.specularIbl.data(), 0);
 }
 
-inline constexpr std::uint32_t k_maxEffectEmitters = 128;
-inline constexpr std::uint32_t k_maxEffectParticles = 16'384;
 inline constexpr std::uint32_t k_effectParticleStride = 80;
 inline constexpr std::uint32_t k_effectComputeConstants = 28;
 inline constexpr std::uint32_t k_effectOrderConstants = 20;
@@ -2250,7 +2851,7 @@ struct ParticleGraph final
 {
     if (a_view != k_effectPreviewIndex)
     {
-        return a_graph.scene->camera(a_view);
+        return a_graph.scene->is_reference(a_view) ? nullptr : a_graph.scene->camera(a_view);
     }
     const auto &camera = a_graph.scene->scene->active->views.effectPreviewCamera;
     return camera ? &*camera : nullptr;
@@ -2277,15 +2878,21 @@ Result<meshLease> acquire_ready(IMeshPool &a_pool, MeshHandle a_handle)
 {
     auto status = a_pool.status(a_handle);
     if (!status.has_value())
+    {
         return Result<meshLease>::failure(*status.try_error());
+    }
     if (*status.try_value() == MeshStatus::Uploading)
+    {
         return Result<meshLease>::success(nullptr);
+    }
     auto lease = a_pool.acquire(a_handle);
     if (!lease.has_value())
     {
         status = a_pool.status(a_handle);
         if (status.has_value() && *status.try_value() == MeshStatus::Uploading)
+        {
             return Result<meshLease>::success(nullptr);
+        }
     }
     return lease;
 }
@@ -2300,17 +2907,40 @@ struct CpuIndirectDraws final
     std::vector<std::uint32_t> meshCommandCounts;
 };
 
+/// @brief 奥行きを対数分割し、CPU と GPU が同じ浮動小数点の境界で判定できるようにする
+[[nodiscard]] std::array<float, k_depthBins - 1> depth_batch_limits(const RenderCameraData *a_camera, bool a_enabled)
+{
+    std::array<float, k_depthBins - 1> limits{};
+    if (a_enabled && a_camera && a_camera->nearClip > 0 && a_camera->nearClip < a_camera->farClip)
+    {
+        const auto ratio = static_cast<double>(a_camera->farClip) / a_camera->nearClip;
+        for (std::size_t index = 0; index < limits.size(); ++index)
+        {
+            const auto exponent = static_cast<double>(index + 1) / k_depthBins;
+            limits[index] = static_cast<float>(a_camera->nearClip * std::pow(ratio, exponent));
+        }
+    }
+    return limits;
+}
+
 /// @brief GPU と同じ Page・深度順で Batch を展開し、一つのコマンドで同じ Mesh を描く
 [[nodiscard]] CpuIndirectDraws build_cpu_indirect_draws(std::span<const Candidate> a_candidates,
                                                        std::span<const matrixRecord> a_transforms,
                                                        std::span<const MeshRange> a_ranges,
                                                        std::span<const DrawPage> a_pages,
                                                        std::span<const MeshletRange> a_meshletRanges,
-                                                       bool a_cullsMeshletsOnGpu)
+                                                       bool a_cullsMeshletsOnGpu,
+                                                       const std::array<float, k_depthBins - 1> &a_limits,
+                                                       bool a_collectStatistics)
 {
     const auto batch_index = [&](const Candidate &a_candidate)
     {
         const auto &matrix = a_transforms[a_candidate.transformIndex];
+        if (a_limits.front() > 0.0f)
+        {
+            const auto end = std::upper_bound(a_limits.begin(), a_limits.end(), matrix[15]);
+            return a_candidate.groupIndex * k_depthBins + static_cast<std::uint32_t>(end - a_limits.begin());
+        }
         const auto depth = matrix[15] > 0.0f ? std::clamp(matrix[14] / matrix[15], 0.0f, 1.0f) : 0.0f;
         const auto depthBin = (std::min)(static_cast<std::uint32_t>(depth * k_depthBins), k_depthBins - 1);
         return a_candidate.groupIndex * k_depthBins + depthBin;
@@ -2326,14 +2956,17 @@ struct CpuIndirectDraws final
     const auto reservedCount = lastPage.gpu.firstCommand + lastPage.maxCommands;
     draws.instances.resize(reservedCount);
     draws.arguments.resize(reservedCount);
-    draws.commandCounts.reserve(a_pages.size());
+    draws.commandCounts.resize(a_pages.size() * (a_collectStatistics ? 5u : 1u));
     if (!a_meshletRanges.empty())
     {
         draws.meshArguments.resize(reservedCount);
         draws.meshCommandCounts.reserve(a_pages.size());
     }
+    std::size_t pageIndex = 0;
     for (const auto &page : a_pages)
     {
+        std::uint64_t triangles = 0;
+        std::uint64_t submittedMeshlets = 0;
         auto instanceOffset = page.gpu.firstCommand;
         std::uint32_t commandCount = 0;
         std::uint32_t meshCommandCount = 0;
@@ -2350,11 +2983,16 @@ struct CpuIndirectDraws final
                 batch.instanceStart = instanceOffset;
                 const auto groupIndex = index / k_depthBins;
                 const auto &range = a_ranges[groupIndex];
+                if (a_collectStatistics)
+                {
+                    triangles += std::uint64_t{range.indexCount / 3u} * batch.count;
+                }
                 const auto meshlets = a_meshletRanges.empty() ? MeshletRange{} : a_meshletRanges[groupIndex];
                 // 既存の Batch ごとに一つ生成し、GPU の Grid 上限を超える Batch は Indexed Draw に渡す
                 if (meshlets.meshletCount != 0 && batch.count <= k_maxMeshDispatchGroups / meshlets.meshletCount)
                 {
                     const auto groups = batch.count * meshlets.meshletCount;
+                    submittedMeshlets += groups;
                     auto grid = groups <= k_dispatchGroupLimit
                         ? D3D12_DISPATCH_MESH_ARGUMENTS{groups, 1, 1}
                         : D3D12_DISPATCH_MESH_ARGUMENTS{
@@ -2376,7 +3014,16 @@ struct CpuIndirectDraws final
                 instanceOffset += batch.count;
             }
         }
-        draws.commandCounts.push_back(commandCount);
+        draws.commandCounts[pageIndex] = commandCount;
+        if (a_collectStatistics)
+        {
+            const auto offset = a_pages.size() + pageIndex * 4;
+            draws.commandCounts[offset] = instanceOffset - page.gpu.firstCommand;
+            draws.commandCounts[offset + 1] = static_cast<std::uint32_t>((std::min<std::uint64_t>)(submittedMeshlets, UINT32_MAX));
+            draws.commandCounts[offset + 2] = static_cast<std::uint32_t>((std::min<std::uint64_t>)(triangles, UINT32_MAX));
+            draws.commandCounts[offset + 3] = commandCount + meshCommandCount;
+        }
+        ++pageIndex;
         if (!a_meshletRanges.empty())
         {
             draws.meshCommandCounts.push_back(meshCommandCount);
@@ -2758,7 +3405,11 @@ struct SkinPoseKey final
         }
         const auto offset = objects.size() * sizeof(std::array<SkinnedObjectRecord, k_viewCount>);
         auto &records = objects.emplace_back();
-        const auto world = make_lighting_transform(object.world);
+        auto world = make_lighting_transform(object.world);
+        if (active.views.primaryDisplay == SceneDisplay::EntityId)
+        {
+            set_entity_color(world, active.snapshot, static_cast<std::size_t>(&object - active.snapshot.objects.data()));
+        }
         for (std::size_t view = 0; view < a_views.cameras.size(); ++view)
         {
             if (a_views.cameras[view])
@@ -2876,12 +3527,14 @@ class MeshUploadPass final : public FrameGraphPass
                 }
                 const auto &spec = k_buffers[index];
                 const auto name = view == 0 ? std::string(spec.name) : std::string("Secondary.") + spec.name;
+                // 全件作り直す出力だけを再利用する。部分更新する Transform や入力表は対象外
+                const bool scratch = spec.desc.isUnorderedAccess && index != Transforms;
                 // 別 View の GPU アドレスを維持して、GPU 枠ごとに必要な分だけ確保する
                 auto created = a_builder.create_growing_buffer(name, spec.desc,
                     [scene = m_graph->scene, buffer = static_cast<Buffer>(index)]() noexcept
                     {
                         return required_buffer_size(*scene, buffer);
-                    });
+                    }, scratch);
                 if (!created.has_value())
                 {
                     return Result<void>::failure(*created.try_error());
@@ -2900,7 +3553,9 @@ class MeshUploadPass final : public FrameGraphPass
             auto used = a_builder.use(m_graph->buffers[0][buffer], FrameGraphAccess::Write,
                                       FrameGraphResourceState::CopyDestination);
             if (!used.has_value())
+            {
                 return used;
+            }
         }
         for (std::size_t view = 0; view < m_graph->view_count(); ++view)
         {
@@ -2938,6 +3593,8 @@ class MeshUploadPass final : public FrameGraphPass
     void on_frame_submitted(std::uint32_t a_frameIndex) noexcept override
     {
         auto &frame = m_graph->frames[a_frameIndex];
+        // 記録後に別の Pass が失敗した場合は、前回提出した姿勢を維持する
+        m_graph->previous = std::move(m_graph->current);
         if (frame.hasPendingUploadHistory)
         {
             frame.hasSubmittedUploadHistory = true;
@@ -2950,10 +3607,30 @@ class MeshUploadPass final : public FrameGraphPass
     {
         auto *native = dynamic_cast<dx12::DX12FrameGraphContext *>(&a_context);
         if (!native || a_context.frame_index() >= m_graph->frames.size())
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.Upload.context"});
+        }
         auto &frame = m_graph->frames[a_context.frame_index()];
         frame.hasPendingUploadHistory = false;
         // Graph が同じ GPU 枠の Fence を待った後なので、前回の Page を返せる
+        if (m_graph->picking)
+        {
+            m_graph->picking->collect(a_context.frame_index());
+        }
+        frame.transformObjects.clear();
+        frame.motionOffsets = {};
+        m_graph->current = {};
+        frame.rays.leases.clear();
+        frame.rays.surfaceUpload.reset();
+        frame.rays.shade = false;
+        frame.rays.sky.reset();
+        frame.rays.probes.reset();
+        frame.rays.prepared = false;
+        const auto &activeFrame = m_graph->scene->active;
+        if (!activeFrame || !frame.rays.submitted || !uses_ray_lighting(activeFrame->views.rayLighting))
+        {
+            frame.rays = {};
+        }
         frame.meshes.clear();
         frame.pages.clear();
         frame.skinnedDraws.clear();
@@ -2966,7 +3643,6 @@ class MeshUploadPass final : public FrameGraphPass
         frame.materials.reset();
         frame.selected.reset();
         frame.lighting = {};
-        frame.spotShadowCount = 0;
         frame.candidateCounts = {};
         frame.occlusionCellCounts = {};
         for (auto &occluders : frame.occluders)
@@ -2991,12 +3667,87 @@ class MeshUploadPass final : public FrameGraphPass
         {
             return Result<void>::failure(*collected.try_error());
         }
-        if (!scene.active || scene.active->snapshot.objects.empty())
+        if (!scene.active)
         {
             m_graph->residentDraws.reset();
             return Result<void>::success();
         }
         const auto &views = scene.active->views;
+        auto &current = m_graph->current;
+        current.number = scene.active->frameNumber;
+        current.settings = views.postProcess;
+        current.lighting = views.lightingMode;
+        current.mesh = views.meshMode;
+        current.geometry = views.geometryMode;
+        const bool usesGpuSelection = uses_gpu_selection(views);
+        // Page と Material は共有する。Camera と視錐台判定は View ごとに独立させる
+        MeshViewInputs viewInputs;
+        auto &[cameras, projections, billboardBases, activeViewMask] = viewInputs;
+        // 常駐 Transform の比較対象には Object ID が含まれないため、識別色の表示中は毎回詰める
+        bool canUseGpuTransforms = usesGpuSelection && views.primaryDisplay != SceneDisplay::EntityId;
+        const bool post = m_graph->options.enablePostProcessing;
+        const auto &settings = views.postProcess;
+        const float scale = settings.dynamicResolution
+            ? std::clamp(views.dynamicScale, settings.minimumRenderScale, settings.renderScale) : settings.renderScale;
+        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+        {
+            auto &sample = current.views[view];
+            sample.display = view == 0 ? views.primaryDisplay : SceneDisplay::Lit;
+            // 診断用の ID や重複回数を拡大補間しない。速度だけは内部画素の移動を確認できる
+            const bool scaled = post && (sample.display == SceneDisplay::Lit || sample.display == SceneDisplay::Motion);
+            const auto pixels = [&](std::uint32_t a_size)
+            {
+                return scaled ? (std::max)(1u, static_cast<std::uint32_t>(std::round(a_size * scale))) : a_size;
+            };
+            sample.width = pixels(a_context.width());
+            sample.height = pixels(a_context.height());
+            // 共通の最大寸法を超えた分はプレビューとして縮小し、製品 App では実解像度で描画する
+            if (view == 1 && scaled && views.gameWidth && views.gameHeight)
+            {
+                const auto limit = (std::min)({1.0f, float(a_context.width()) / views.gameWidth,
+                                                float(a_context.height()) / views.gameHeight});
+                sample.width = pixels((std::max)(1u, std::uint32_t(views.gameWidth * limit)));
+                sample.height = pixels((std::max)(1u, std::uint32_t(views.gameHeight * limit)));
+            }
+            // Mesh がなくても空や霧を再構成できるように View の投影を先に確定する
+            const auto *camera = m_graph->camera(view);
+            if (camera)
+            {
+                auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
+                                                          m_graph->view_aspect(view, a_context),
+                                                          camera->nearClip, camera->farClip);
+                if (!projection.has_value())
+                {
+                    return Result<void>::failure(*projection.try_error());
+                }
+                cameras[view] = camera;
+                projections[view] = projection.take_value();
+                if (post && !m_graph->is_reference(view) && settings.temporalSmoothing && settings.distortion == 0 &&
+                    settings.rain == 0 &&
+                    sample.display == SceneDisplay::Lit)
+                {
+                    sample.jitter = dx12::scene_jitter(current.number, sample.width, sample.height);
+                    dx12::jitter_projection(projections[view], sample.jitter);
+                }
+                current.begin_view(view, m_graph->previous, views, *camera, projections[view], post);
+                frame.projections[view] = projections[view];
+                canUseGpuTransforms = canUseGpuTransforms && math::is_finite(camera->view);
+                if (views.useBillboardLod)
+                {
+                    auto basis = inverse_view_basis(camera->view);
+                    if (basis.has_value())
+                    {
+                        billboardBases[view] = basis.take_value();
+                    }
+                }
+                activeViewMask |= 1u << view;
+            }
+        }
+        if (scene.active->snapshot.objects.empty())
+        {
+            m_graph->residentDraws.reset();
+            return Result<void>::success();
+        }
         frame.materials = scene.active->materials;
         auto *device = scene.resources->device.device();
         if (uses_specular_ibl(views) && frame.materials && frame.materials->hasMetallicRoughness &&
@@ -3026,7 +3777,6 @@ class MeshUploadPass final : public FrameGraphPass
                                     (views.gpuMeshletConeCulling ? k_meshletConeCull : 0u) |
                                     (usesMeshletHiZ ? k_meshletOcclusionCull : 0u);
         }
-        const bool usesGpuSelection = uses_gpu_selection(views);
         const bool cullsMeshletCones = (frame.meshletCullFlags & k_meshletConeCull) != 0;
         const bool cullsMeshlets = views.frustumCulling == SceneFrustumCulling::CpuMeshlet;
         const bool cullsSections = views.frustumCulling == SceneFrustumCulling::CpuSection || cullsMeshlets ||
@@ -3046,7 +3796,7 @@ class MeshUploadPass final : public FrameGraphPass
         const auto localLightCount = local_light_count(snapshot);
         const bool hasDiffuseIbl = uses_diffuse_ibl(views);
         if (snapshot.ambientLight || localLightCount != 0 || !snapshot.directionalLights.empty() || hasDiffuseIbl ||
-            frame.specularIbl[2] > 0.0f)
+            frame.specularIbl[2] > 0.0f || (m_graph->options.enableRayLighting && views.rayLighting.diffuseGi))
         {
             const auto ambient = snapshot.ambientLight.value_or(RenderAmbientLight{{}, 0.0f});
             const auto spotLightCount = static_cast<std::uint32_t>(snapshot.spotLights.size());
@@ -3060,40 +3810,24 @@ class MeshUploadPass final : public FrameGraphPass
                 frame.lighting.flags |= k_diffuseIblEnabled;
             }
         }
-        // Page と Material は共有する。Camera と視錐台判定は View ごとに独立させる
-        MeshViewInputs viewInputs;
-        auto &[cameras, projections, billboardBases, activeViewMask] = viewInputs;
-        bool canUseGpuTransforms = usesGpuSelection;
-        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
-        {
-            const auto *camera = m_graph->camera(view);
-            if (camera)
-            {
-                auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
-                                                          float(a_context.width()) / float(a_context.height()),
-                                                          camera->nearClip, camera->farClip);
-                if (!projection.has_value())
-                {
-                    return Result<void>::failure(*projection.try_error());
-                }
-                cameras[view] = camera;
-                projections[view] = projection.take_value();
-                frame.projections[view] = projections[view];
-                canUseGpuTransforms = canUseGpuTransforms && math::is_finite(camera->view);
-                if (views.useBillboardLod)
-                {
-                    auto basis = inverse_view_basis(camera->view);
-                    if (basis.has_value())
-                    {
-                        billboardBases[view] = basis.take_value();
-                    }
-                }
-                activeViewMask |= 1u << view;
-            }
-        }
         if (activeViewMask == 0)
         {
             return Result<void>::success();
+        }
+        if (!snapshot.decals.empty())
+        {
+            frame.lighting.flags |= k_decalsEnabled;
+        }
+        // ライトなしでも遮蔽の診断と反射にはワールド法線が要る
+        if (post && (settings.ambientOcclusion > 0 || settings.reflections > 0 || settings.weather.rainfall > 0 ||
+                     views.primaryDisplay == SceneDisplay::Occlusion))
+        {
+            frame.lighting.flags |= k_screenBasis;
+        }
+        const bool tracksMotion = current.views[0].hasMotion || current.views[1].hasMotion;
+        if (tracksMotion)
+        {
+            current.capture(snapshot);
         }
         if (!frame.materials)
         {
@@ -3109,10 +3843,9 @@ class MeshUploadPass final : public FrameGraphPass
                 return skinned;
             }
         }
-        canUseGpuTransforms = canUseGpuTransforms && !hasSkinnedMeshes && !scene.active->hasTranslucentMaterials;
-
+        // スキンの姿勢は毎 Frame 別途更新し、静的区画と透明区画の入力だけを再利用する
         const ResidentMeshKey residentKey{activeViewMask, frame.meshletCullFlags, requestsMeshShader, buildsHiZ,
-            views.useBillboardLod, views.useAuthoredLods, views.lod,
+            views.useBillboardLod, views.useAuthoredLods, views.lod, hasSkinnedMeshes,
             m_graph->options.enablePrimaryDebug ? views.outlinedObject : std::nullopt};
         auto &resident = m_graph->residentDraws;
         if (!canUseGpuTransforms || (resident && (resident->key != residentKey ||
@@ -3165,7 +3898,8 @@ class MeshUploadPass final : public FrameGraphPass
                 return ready;
             }
             if (canUseGpuTransforms && prepared.canStayResident && !frame.hasSeparateCandidates &&
-                !prepared.draws.candidates.empty())
+                prepared.lightingTransforms.size() == snapshot.objects.size() &&
+                prepared.billboards.size() == snapshot.objects.size() && !prepared.draws.candidates.empty())
             {
                 auto next = std::make_unique<ResidentMeshDraws>();
                 next->revision = ++m_graph->nextTopologyRevision;
@@ -3176,6 +3910,7 @@ class MeshUploadPass final : public FrameGraphPass
                 next->draws = std::move(prepared.draws);
                 next->meshHandles = std::move(prepared.meshHandles);
                 next->drawPages = frame.pages;
+                next->translucentDraws = frame.translucentDraws;
                 next->selected = frame.selected;
                 next->billboards = std::move(prepared.billboards);
                 next->lightingTransforms = std::move(prepared.lightingTransforms);
@@ -3198,6 +3933,14 @@ class MeshUploadPass final : public FrameGraphPass
             if (reused)
             {
                 frame.pages = resident->drawPages;
+                frame.translucentDraws = resident->translucentDraws;
+                // 深度ソートの中心は毎回、現在の Object 姿勢で計算する。View ごとの順序は透明 Pass が決める
+                for (auto &draw : frame.translucentDraws)
+                {
+                    draw.world = snapshot.objects[draw.objectIndex].world;
+                    const auto center = math::transform_point(draw.localCenter, draw.world);
+                    draw.worldCenter = center.has_value() ? *center.try_value() : math::float3{};
+                }
                 frame.usesMeshShader = resident->usesMeshShader;
                 frame.selected = resident->selected;
                 if (frame.selected && residentKey.outlinedObject)
@@ -3218,6 +3961,9 @@ class MeshUploadPass final : public FrameGraphPass
 
         const auto &draws = resident ? resident->draws : prepared.draws;
         const auto &[candidates, candidateBounds, meshRanges, meshletRanges, sortedGpuInputs, pages] = draws;
+        // 登録済みでも使われない材質があるので、常駐候補を再利用した場合も今回の描画対象で判定する
+        frame.usesDefaultMaterialOnly = scene.resources->device.is_warp() &&
+            std::ranges::all_of(candidates, [](const Candidate &a_candidate) { return a_candidate.materialId == 0; });
         const auto &candidateViews = prepared.candidateViews;
         const auto &lightingTransforms = resident ? resident->lightingTransforms : prepared.lightingTransforms;
         const auto &transforms = resident ? resident->transforms : prepared.transforms;
@@ -3241,7 +3987,7 @@ class MeshUploadPass final : public FrameGraphPass
         auto indirectTime = clock::duration{};
         // CPU の光源データから GPU の共通形式へ詰める。影の担当は深度を記録する Pass が決める
         std::vector<LightRecord> lights;
-        lights.reserve(light_record_count(snapshot));
+        lights.reserve(light_record_count(snapshot) + decal_record_count(snapshot) + (hasDiffuseIbl ? k_diffuseIblRecords : 0u));
         for (const auto &light : snapshot.pointLights)
         {
             lights.push_back({light.position, light.range, light.color, light.intensity});
@@ -3255,35 +4001,14 @@ class MeshUploadPass final : public FrameGraphPass
             lights.push_back({light.direction, 0.0f, light.color, light.intensity});
         }
         // スポット光源にだけ必要な方向と角度を、照明の基本情報とは別の連続範囲に置く
-        const auto conesStart = lights.size();
         for (const auto &light : snapshot.spotLights)
         {
-            LightRecord cone{light.direction, light.cosOuterAngle, {light.cosInnerAngle, 0.0f, 0.0f}, 0.0f};
-            if (frame.spotShadowCount < k_maxSpotShadowCount && casts_spot_shadow(light))
-            {
-                if (auto projection = spot_shadow_projection(light))
-                {
-                    frame.spotShadowProjections[frame.spotShadowCount++] = *projection;
-                    // 0 は影なし。Shader と深度描画は同じ Slot を参照する
-                    cone.intensity = static_cast<float>(frame.spotShadowCount);
-                }
-            }
-            lights.push_back(cone);
-        }
-        if (frame.spotShadowCount > 0)
-        {
-            // 1 灯のときは従来の解像度、複数灯のときは右上を 4 分割する
-            const auto tileSize = frame.spotShadowCount == 1 ? k_shadowTileSize : k_spotShadowTileSize;
-            for (auto &cone : std::span{lights}.subspan(conesStart))
-            {
-                cone.color.y = static_cast<float>(tileSize);
-            }
+            lights.push_back({light.direction, light.cosOuterAngle, {light.cosInnerAngle, 0.0f, 0.0f}, 0.0f});
         }
         if (hasDiffuseIbl)
         {
-            // 影 Pass が後で埋める範囲を確保し、その直後に 2 係数ずつ格納する
+            // 差分転送する光源と SH の後ろに別の Pass が影データを書き込む
             const auto &sh = *views.diffuseIbl;
-            lights.resize(lights.size() + k_maxShadowRecords);
             for (std::size_t index = 0; index + 1 < sh.size(); index += 2)
             {
                 lights.push_back({sh[index], 0.0f, sh[index + 1], 0.0f});
@@ -3292,9 +4017,46 @@ class MeshUploadPass final : public FrameGraphPass
                               {std::cos(views.skyboxRotationRadians), std::sin(views.skyboxRotationRadians),
                                views.diffuseIblIntensity}, 0.0f});
         }
+        if (!snapshot.decals.empty())
+        {
+            lights.push_back({{}, static_cast<float>(snapshot.decals.size()), {}, 0.0f});
+            for (const auto &decal : snapshot.decals)
+            {
+                append_decal(lights, decal, frame.materials->ids.find(decal.materialId)->second);
+            }
+        }
+        // 既存の SRV の末尾へ前回の WVP を連結し、MS の Root Signature は 64 DWORD 内に保つ
+        std::vector<LightingTransform> withMotion;
+        std::span<const LightingTransform> shaderTransforms{lightingTransforms};
+        if (tracksMotion && !lightingTransforms.empty())
+        {
+            withMotion.reserve(lightingTransforms.size() * (1 + m_graph->view_count()));
+            withMotion.assign(lightingTransforms.begin(), lightingTransforms.end());
+            for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+            {
+                if (!current.views[view].canReproject)
+                {
+                    continue;
+                }
+                frame.motionOffsets[view] = static_cast<std::uint32_t>(withMotion.size());
+                for (std::size_t i = 0; i < lightingTransforms.size(); ++i)
+                {
+                    const auto object = resident ? i : frame.transformObjects[i];
+                    const auto *last = current.previous_object(m_graph->previous, snapshot, object);
+                    LightingTransform prior{math::float4x4::zero()};
+                    // Billboard へ差し替えた Quad や新規物体では前の形状を対応付けない
+                    if (last && snapshot.objects[object].world == lightingTransforms[i].world)
+                    {
+                        prior.world = last->world * m_graph->previous.views[view].viewProjection;
+                    }
+                    withMotion.push_back(prior);
+                }
+            }
+            shaderTransforms = withMotion;
+        }
         const std::array payloads = {std::as_bytes(std::span<const MeshRange>{meshRanges}),
                                      std::as_bytes(std::span<const Page>{pages}),
-                                     std::as_bytes(std::span<const LightingTransform>{lightingTransforms}),
+                                     std::as_bytes(shaderTransforms),
                                      std::as_bytes(std::span<const LightRecord>{lights})};
         std::uint64_t capacity = m_graph->view_count() *
             (required_buffer_size(scene, Transforms) + required_buffer_size(scene, Candidates));
@@ -3341,7 +4103,9 @@ class MeshUploadPass final : public FrameGraphPass
             auto created = dx12::DX12GpuResource::create_buffer(
                 *scene.resources->device.device(), {capacity, GpuMemoryUsage::Upload}, L"CueEngine Scene Upload");
             if (!created.has_value())
+            {
                 return Result<void>::failure(*created.try_error());
+            }
             frame.upload = created.take_value();
         }
         const bool usesIncremental = usesGpuSelection || views.useIncrementalUploads;
@@ -3586,8 +4350,10 @@ class MeshUploadPass final : public FrameGraphPass
             {
                 TimingTraceScope indirectScope("Scene.BuildCpuIndirect");
                 const auto indirectStarted = isTracyConnected ? clock::now() : clock::time_point{};
+                const auto limits = depth_batch_limits(cameras[view], views.useLogDepthBatches);
                 const auto draws = build_cpu_indirect_draws(viewCandidates, transforms[view], meshRanges, frame.pages,
-                                                           meshletRanges, frame.meshletCullFlags != 0);
+                                                           meshletRanges, frame.meshletCullFlags != 0, limits,
+                                                           native->captures_statistics());
                 if (isTracyConnected)
                 {
                     indirectTime += clock::now() - indirectStarted;
@@ -3707,8 +4473,14 @@ class MeshUploadPass final : public FrameGraphPass
         {
             a_prepared.billboards.reserve(snapshot.objects.size());
         }
-        const bool keepsWorldTransforms = usesGpuSelection || uses_gpu_cells(views) ||
-            (frame.lighting.flags & k_lightingEnabled) != 0;
+        const bool tracksMotion = m_graph->current.views[0].hasMotion || m_graph->current.views[1].hasMotion;
+        const bool keepsWorldTransforms = tracksMotion || !snapshot.decals.empty() || usesGpuSelection || uses_gpu_cells(views) ||
+                                          (views.useTemporalHiZ && uses_gpu_hiz(views)) ||
+                                          views.primaryDisplay == SceneDisplay::Normal ||
+                                          views.primaryDisplay == SceneDisplay::EntityId ||
+                                          views.primaryDisplay == SceneDisplay::Tangent ||
+                                          views.primaryDisplay == SceneDisplay::GBuffer ||
+            (frame.lighting.flags & (k_lightingEnabled | k_screenBasis)) != 0;
         if (keepsWorldTransforms)
         {
             lightingTransforms.reserve(snapshot.objects.size());
@@ -3726,7 +4498,7 @@ class MeshUploadPass final : public FrameGraphPass
         }
         std::uint32_t nextTransformIndex = 0;
         std::optional<LightingTransform> previousGpuLighting;
-        const auto addTransforms = [&](const math::float4x4 &a_world,
+        const auto addTransforms = [&](std::size_t a_object, const math::float4x4 &a_world,
                                        const std::array<math::float4x4, k_viewCount> &a_matrices)
         {
             if (keepsWorldTransforms)
@@ -3747,6 +4519,10 @@ class MeshUploadPass final : public FrameGraphPass
                     {
                         previousGpuLighting = lightingTransforms.back();
                     }
+                }
+                if (views.primaryDisplay == SceneDisplay::EntityId)
+                {
+                    set_entity_color(lightingTransforms.back(), snapshot, a_object);
                 }
             }
             for (std::size_t view = 0; view < m_graph->view_count(); ++view)
@@ -3828,7 +4604,24 @@ class MeshUploadPass final : public FrameGraphPass
                 const auto asset = meshAssets.find(object.meshId);
                 if (asset != meshAssets.end() && asset->second.geometry->skin.animation)
                 {
-                    a_prepared.canStayResident = false;
+                    // GPU 選別時だけ未使用の Transform 枠を残し、常駐候補の添字と Object の添字を一致させる
+                    if (a_prepared.canStayResident)
+                    {
+                        std::array<math::float4x4, k_viewCount> matrices{};
+                        for (std::size_t view = 0; view < m_graph->view_count(); ++view)
+                        {
+                            if (cameras[view])
+                            {
+                                matrices[view] = object.world * cameras[view]->view * projections[view];
+                            }
+                        }
+                        a_prepared.billboards.emplace_back();
+                        addTransforms(objectIndex, object.world, matrices);
+                        if (views.primaryPick || tracksMotion)
+                        {
+                            frame.transformObjects.push_back(objectIndex);
+                        }
+                    }
                     continue;
                 }
             }
@@ -3840,13 +4633,17 @@ class MeshUploadPass final : public FrameGraphPass
                 {
                     const auto asset = meshAssets.find(object.meshId);
                     if (asset == meshAssets.end())
+                    {
                         return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.Upload.mesh_id"});
+                    }
                     handle = asset->second.geometry->handle;
                     entry->second.asset = &asset->second;
                 }
                 auto acquired = acquire_ready(*scene.meshes, handle);
                 if (!acquired.has_value())
+                {
                     return Result<void>::failure(*acquired.try_error());
+                }
                 auto lease = acquired.take_value();
                 if (lease)
                 {
@@ -3863,7 +4660,9 @@ class MeshUploadPass final : public FrameGraphPass
                 }
             }
             if (!entry->second.leaseIndex)
+            {
                 continue;
+            }
             const auto meshIndex = *entry->second.leaseIndex;
             const auto &range = frame.meshes[meshIndex]->draw_range();
             const auto *asset = entry->second.asset;
@@ -3941,7 +4740,11 @@ class MeshUploadPass final : public FrameGraphPass
                                 const auto material = resolve_material(object, sections.empty() ? nullptr : &sections.front());
                                 const auto materialId = material ? frame.materials->ids.find(*material)->second : 0u;
                                 const auto &quad = frame.meshes[*billboardMeshIndex]->draw_range();
-                                const auto transform = addTransforms(*world, quadMatrices);
+                                const auto transform = addTransforms(objectIndex, *world, quadMatrices);
+                                if (views.primaryPick || tracksMotion)
+                                {
+                                    frame.transformObjects.push_back(objectIndex);
+                                }
                                 addDrawCandidate(*billboardMeshIndex, {quad.indexCount, quad.firstIndex, quad.baseVertex},
                                                  materialId, transform, 1u << view, object.baseColorOverride,
                                                  scene.billboardMeshlets, 0u, scene.billboardBounds, true);
@@ -3970,7 +4773,11 @@ class MeshUploadPass final : public FrameGraphPass
             {
                 continue;
             }
-            const auto transformIndex = addTransforms(object.world, matrices);
+            const auto transformIndex = addTransforms(objectIndex, object.world, matrices);
+            if (views.primaryPick || tracksMotion)
+            {
+                frame.transformObjects.push_back(objectIndex);
+            }
             if ((visibleViewMask & 1u) != 0 && keepsOutline)
             {
                 SelectedMesh selected{meshIndex, pack_scene_matrix(matrices[0]), {}};
@@ -4003,7 +4810,7 @@ class MeshUploadPass final : public FrameGraphPass
                         {range.firstIndex + (a_section ? a_section->firstIndex : 0u),
                          a_section ? a_section->indexCount : range.indexCount},
                         materialId, visibleViewMask, object.world, object.baseColorOverride.value_or(k_noBaseColorOverride),
-                        worldCenter.has_value() ? *worldCenter.try_value() : math::float3{}});
+                        worldCenter.has_value() ? *worldCenter.try_value() : math::float3{}, objectIndex, center});
                     return;
                 }
                 auto sectionViewMask = visibleViewMask;
@@ -4157,6 +4964,8 @@ class MeshUploadPass final : public FrameGraphPass
         }
         if (groups.size() > k_maxDraws)
         {
+            report_log("SceneRenderer", "LOD を含む描画グループ数が 1D Dispatch の上限を超えました。"
+                                        "複数回への分割は未対応です。", LogLevel::Warning);
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.Upload.group_capacity"});
         }
         std::vector<std::uint32_t> possibleCounts;
@@ -4224,9 +5033,13 @@ class MeshUploadPass final : public FrameGraphPass
         }
         pages.reserve(frame.pages.size());
         for (const auto &page : frame.pages)
+        {
             pages.push_back(page.gpu);
+        }
         for (auto &candidate : candidates)
+        {
             candidate.groupIndex = remap[candidate.groupIndex];
+        }
         if (usesGpuSelection)
         {
             sortedGpuInputs.reserve(sortedGroups.size());
@@ -4289,7 +5102,7 @@ class DirectionalShadowBounds final
     }
 
     /// @brief XY は [-1, 1]、光の進行方向は [0, 1] に収める。退化した軸にも最小幅を確保する
-    [[nodiscard]] math::float4x4 projection() const noexcept
+    [[nodiscard]] math::float4x4 projection(std::uint32_t a_tileSize) const noexcept
     {
         constexpr double k_minExtent = 0.01;
         auto result = math::float4x4::zero();
@@ -4298,7 +5111,7 @@ class DirectionalShadowBounds final
             const auto center = std::midpoint(m_lower[axis], m_upper[axis]);
             const auto extent = (std::max)(m_upper[axis] - m_lower[axis], k_minExtent);
             // PCF の周辺サンプルが Map 内に収まり、深度端でも丸めによる欠けが出ない余白を取る
-            const auto padded = extent * (1.0 + 4.0 / k_shadowTileSize);
+            const auto padded = extent * (1.0 + 4.0 / a_tileSize);
             const auto scale = (axis == 2 ? 1.0 : 2.0) / padded;
             result.values[0][axis] = static_cast<float>(m_axes[axis].x * scale);
             result.values[1][axis] = static_cast<float>(m_axes[axis].y * scale);
@@ -4306,6 +5119,30 @@ class DirectionalShadowBounds final
             result.values[3][axis] = static_cast<float>((axis == 2 ? 0.5 : 0.0) - center * scale);
         }
         result.values[3][3] = 1.0f;
+        return result;
+    }
+
+    /// @brief カメラから分割距離までの視錐台を球で囲み、XY のみを Texel 境界に揃える
+    /// 画面外の投影物も含めるため、光の進行方向には全体の範囲を使う
+    [[nodiscard]] math::float4x4 cascade(const math::float4x4 &a_cameraWorld, double a_extent,
+                                          double a_distance, std::uint32_t a_size) const noexcept
+    {
+        auto result = projection(a_size);
+        const auto &world = a_cameraWorld.values;
+        const auto reach = a_distance * 0.5;
+        const math::double3 center{world[3][0] - reach * world[2][0], world[3][1] - reach * world[2][1],
+                                   world[3][2] - reach * world[2][2]};
+        const auto radius = a_extent * (1.0 + 4.0 / a_size);
+        const auto texel = radius * 2.0 / a_size;
+        for (std::size_t axis = 0; axis < 2; ++axis)
+        {
+            const auto &basis = m_axes[axis];
+            const auto snapped = std::round(math::dot(basis, center) / texel) * texel;
+            result.values[0][axis] = static_cast<float>(basis.x / radius);
+            result.values[1][axis] = static_cast<float>(basis.y / radius);
+            result.values[2][axis] = static_cast<float>(basis.z / radius);
+            result.values[3][axis] = static_cast<float>(-snapped / radius);
+        }
         return result;
     }
 
@@ -4396,9 +5233,11 @@ struct PointShadowProjection final
     return result;
 }
 
-/// @brief アトラスの深度を光源ごとの Tile に描き、全 Forward View で共有する
+/// @brief アトラスの深度を光源ごとの Tile に描き、両 View の Forward と Deferred で共有する
 class SceneShadowPass final : public FrameGraphPass
 {
+    friend class SceneRayPreparePass;
+
   public:
     /// @brief 同じ FrameGraph の Mesh とライト一覧を Forward Pass と共有する
     explicit SceneShadowPass(std::shared_ptr<MeshGraph> a_graph) : m_graph(std::move(a_graph))
@@ -4420,10 +5259,11 @@ class SceneShadowPass final : public FrameGraphPass
     /// @brief 深度資源と位置 Stream 専用の深度 PSO を登録する
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
-        // DSV と SRV の両方を張り、深度パスから Forward へ FrameGraph の Barrier で受け渡す
+        // DSV と SRV の両方を張り、深度パスから照明へ FrameGraph の Barrier で受け渡す
         GpuTexture2DDesc depth;
-        depth.width = k_shadowAtlasWidth;
-        depth.height = k_shadowTileSize + k_pointShadowTileSize;
+        // 他の Pass の SRV 契約を維持し、影なし専用 Graph は 1 画素の白深度を使用する
+        depth.width = m_graph->options.enableShadowAtlas ? k_shadowAtlasWidth : 1;
+        depth.height = m_graph->options.enableShadowAtlas ? k_shadowTileSize + k_pointShadowTileSize : 1;
         depth.format = GpuTextureFormat::D32Float;
         depth.isDepthStencil = true;
         depth.isShaderReadable = true;
@@ -4433,14 +5273,18 @@ class SceneShadowPass final : public FrameGraphPass
             return Result<void>::failure(*texture.try_error());
         }
         m_graph->shadowAtlas = texture.take_value();
+        if (!m_graph->options.enableShadowAtlas)
+        {
+            return Result<void>::success();
+        }
 
         RootSignatureDesc signature;
         signature.name = "Scene.Shadows.Root";
         const auto textureSlots = m_graph->scene->texturePool.slot_count();
         signature.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 0, 0, 16},
-                                {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, 4},
+                                {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, 5},
                                 {RootParameterType::SrvTable, ShaderVisibility::Pixel, 0, 1, textureSlots}};
-        signature.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+        signature.samplers = material_samplers();
         auto root = a_builder.create_root_signature(std::move(signature));
         if (!root.has_value())
         {
@@ -4482,7 +5326,7 @@ class SceneShadowPass final : public FrameGraphPass
         return Result<void>::success();
     }
 
-    /// @brief Scene.Upload が書いたライトの直後に行列を追記し、同じ一覧を Forward へ渡す
+    /// @brief Scene.Upload が書いた光源と SH の後ろに影の一覧を追記し、両 View の照明へ渡す
     Result<void> describe_resources(FrameGraphBuilder &a_builder) override
     {
         auto depth = a_builder.use(m_graph->shadowAtlas, FrameGraphAccess::Write,
@@ -4504,116 +5348,209 @@ class SceneShadowPass final : public FrameGraphPass
         // GPU 枠の Fence 完了後に、前回の深度 Draw が借りた Mesh を返す
         shadow.meshes.clear();
         const auto &scene = *m_graph->scene;
-        if (!scene.active || !frame.materials || scene.active->views.lightingMode == SceneLightingMode::Deferred ||
-            std::ranges::all_of(frame.candidateCounts, [](std::uint32_t a_count) { return a_count == 0; }))
+        frame.rain = {};
+        const bool rain = scene.active && m_graph->options.enablePostProcessing &&
+                          scene.active->views.postProcess.weather.rainfall > 0.0f;
+        if (!m_graph->options.enableShadowAtlas)
+        {
+            const bool requested = rain || (scene.active &&
+                (scene.active->views.showShadowAtlas ||
+                 std::ranges::any_of(scene.active->snapshot.directionalLights, casts_directional_shadow) ||
+                 std::ranges::any_of(scene.active->snapshot.spotLights, casts_spot_shadow) ||
+                 std::ranges::any_of(scene.active->snapshot.pointLights, casts_point_shadow)));
+            if (requested && !m_warnedDisabled)
+            {
+                report_log("SceneRenderer", "Shadow Atlas を省略したため、影・雨の遮蔽・Atlas 表示は無効です。"
+                                            "有効にするには Graph の再構成が必要です。", LogLevel::Warning);
+            }
+            m_warnedDisabled = requested;
+            return a_context.clear_depth(m_graph->shadowAtlas, 1.0f);
+        }
+        // 半透明やスキニングの受光面が残るときは、画面外にある静的 Mesh の影も必要になる
+        if (!scene.active || !frame.materials ||
+            (!rain && frame.skinnedDraws.empty() && frame.translucentDraws.empty() &&
+             std::ranges::all_of(frame.candidateCounts, [](std::uint32_t a_count) { return a_count == 0; })))
         {
             return Result<void>::success();
         }
         const auto &snapshot = scene.active->snapshot;
-        const auto &directional = snapshot.directionalLights;
-        const auto &points = snapshot.pointLights;
-        const auto sun = std::ranges::find_if(directional, casts_directional_shadow);
-        const auto point = std::ranges::find_if(points, casts_point_shadow);
-        const auto pointProjection = point == points.end() ? std::nullopt : point_shadow_projection(*point);
-        std::optional<DirectionalShadowBounds> bounds;
-        if (sun != directional.end())
-        {
-            bounds.emplace(sun->direction);
-        }
-        if (!bounds && frame.spotShadowCount == 0 && !pointProjection)
+        const auto &views = scene.active->views;
+        const auto &settings = views.shadows;
+        // 半透明やスキン等の通常経路には従来の Atlas を残す
+        const auto sunCount =
+            static_cast<std::size_t>(std::ranges::count_if(snapshot.directionalLights, casts_directional_shadow));
+        const auto spotCount = (std::min)(k_maxSpotShadowCount,
+            static_cast<std::size_t>(std::ranges::count_if(snapshot.spotLights, casts_spot_shadow)));
+        const auto pointCount = (std::min)(k_maxPointShadowCount,
+            static_cast<std::size_t>(std::ranges::count_if(snapshot.pointLights, casts_point_shadow)));
+        if (!rain && sunCount == 0 && spotCount == 0 && pointCount == 0)
         {
             return Result<void>::success();
         }
 
-        // カメラで絞り込む前の全 Object を調べる。画面外の Mesh も画面内に影を落とせる
+        // 画面外の物体も含めて Mesh を一度だけ借り、平行光ごとに異なる投影範囲を求める
+        std::vector<DirectionalShadowBounds> bounds;
+        if (sunCount > 0)
+        {
+            bounds.reserve(sunCount);
+            for (const auto &sun : snapshot.directionalLights)
+            {
+                if (casts_directional_shadow(sun))
+                {
+                    bounds.emplace_back(sun.direction);
+                }
+            }
+        }
+        // 光源がない屋内でも、画面外の屋根を含む全メッシュで雨の奥行き範囲を決める
+        if (rain)
+        {
+            bounds.emplace_back(dx12::rain_direction(views.postProcess.weather));
+        }
         std::vector<Draw> draws;
-        auto gathered = gather_draws(scene, *frame.materials, shadow, bounds ? &*bounds : nullptr, draws);
+        auto gathered = gather_draws(scene, *frame.materials, shadow, bounds, draws);
         if (!gathered.has_value() || draws.empty())
         {
             return gathered;
         }
-        const auto directionalProjection = bounds ? std::optional{bounds->projection()} : std::nullopt;
-        if (directionalProjection && !math::is_finite(*directionalProjection))
-        {
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.DirectionalShadow.projection"});
-        }
 
-        // 各光源のレコード位置を固定し、光源構成の変化で別 Tile の深度を参照させない
-        std::array<LightRecord, k_maxShadowRecords> shadowRecords{};
-        const auto writeMatrix = [&](std::size_t a_index, const math::float4x4 &a_projection)
-        {
-            const auto records = std::bit_cast<std::array<LightRecord, k_shadowMatrixRecords>>(
-                pack_scene_matrix(a_projection));
-            std::ranges::copy(records, shadowRecords.begin() + a_index * k_shadowMatrixRecords);
-        };
-        if (directionalProjection)
-        {
-            writeMatrix(0, *directionalProjection);
-        }
-        for (std::uint32_t spot = 0; spot < frame.spotShadowCount; ++spot)
-        {
-            writeMatrix(spot + 1, frame.spotShadowProjections[spot]);
-        }
-        if (pointProjection)
-        {
-            shadowRecords.back() = {{pointProjection->depthScale, pointProjection->depthOffset,
-                                       pointProjection->nearClip}, static_cast<float>(point - points.begin()), {}, 0.0f};
-        }
+        // 深度は一度だけクリアする。Shadow Record は光源一覧と同じ順で、未割り当ては辺長 0 とする
         auto &native = static_cast<dx12::DX12FrameGraphContext &>(a_context);
-        const auto offset = light_record_count(snapshot) * sizeof(LightRecord);
-        auto uploaded = upload_shadow_records(native, shadow, shadowRecords, offset);
-        if (!uploaded.has_value())
-        {
-            return uploaded;
-        }
-        auto descriptors = update_descriptors(native, frame);
-        if (!descriptors.has_value())
-        {
-            return descriptors;
-        }
         auto initialized = begin_depth(native, frame);
         if (!initialized.has_value())
         {
             return initialized;
         }
-        std::uint32_t shadowFlags = 0;
-        if (directionalProjection)
+        if (rain)
         {
-            auto recorded = record_depth(native, draws, shadow, *directionalProjection, {0, 0, k_shadowTileSize}, false);
-            if (!recorded.has_value())
+            // 点光源 6 面の右端から先を各 View に割り当てる。光源の区画数には含めない
+            constexpr auto size = k_pointShadowTileSize;
+            static_assert((k_pointShadowFaceCount + k_viewCount) * size <= k_shadowAtlasWidth);
+            for (std::size_t view = 0; view < m_graph->view_count(); ++view)
             {
-                return recorded;
-            }
-            const auto sunIndex = static_cast<std::uint32_t>(sun - directional.begin());
-            shadowFlags |= k_directionalShadowEnabled | (sunIndex << k_directionalShadowLightShift);
-        }
-        for (std::uint32_t spot = 0; spot < frame.spotShadowCount; ++spot)
-        {
-            const auto size = frame.spotShadowCount == 1 ? k_shadowTileSize : k_spotShadowTileSize;
-            const ShadowTile tile{k_shadowTileSize + (spot % 2) * size, (spot / 2) * size, size};
-            auto recorded = record_depth(native, draws, shadow, frame.spotShadowProjections[spot], tile, true);
-            if (!recorded.has_value())
-            {
-                return recorded;
-            }
-            shadowFlags |= k_spotShadowEnabled;
-        }
-        if (pointProjection)
-        {
-            // 下段に 512 × 512 の面を並べ、上段の平行光とスポットの画素を維持する
-            for (std::uint32_t face = 0; face < k_pointShadowFaceCount; ++face)
-            {
-                const ShadowTile tile{face * k_pointShadowTileSize, k_shadowTileSize, k_pointShadowTileSize};
-                auto recorded = record_depth(native, draws, shadow, pointProjection->faces[face], tile, true);
+                const auto *camera = m_graph->camera(view);
+                if (!camera || (view == 0 && views.primaryDisplay != SceneDisplay::Lit))
+                {
+                    continue;
+                }
+                // 雨の正射影の中心だけを使う。大きな平行移動を含む View 全体の逆行列は不要
+                const auto eye = make_view_lighting({}, camera->view);
+                if ((eye.flags & k_viewPositionValid) == 0)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Rain.camera"});
+                }
+                const ShadowTile tile{static_cast<std::uint32_t>(k_pointShadowFaceCount + view) * size,
+                                      k_shadowTileSize, size};
+                const auto projection = bounds.back().cascade(math::translation_matrix(eye.viewPosition), 48.0, 0.0, size);
+                auto recorded = record_depth(native, draws, shadow, projection, tile, false);
                 if (!recorded.has_value())
                 {
                     return recorded;
                 }
+                frame.rain[view] = {projection, tile.x, tile.y, size};
+            }
+            bounds.pop_back();
+            if (sunCount == 0 && spotCount == 0 && pointCount == 0)
+            {
+                return Result<void>::success();
+            }
+        }
+        const auto localCount = local_light_count(snapshot);
+        const auto headerCount = localCount + snapshot.directionalLights.size();
+        std::vector<LightRecord> records(headerCount);
+        records.reserve(headerCount + (bounds.size() * k_cascadeCount + spotCount) * k_shadowMatrixRecords);
+        std::uint32_t shadowFlags = 0;
+        const ShadowGrid suns(bounds.size(), k_shadowTileSize, settings.directionalReduction);
+        std::size_t sunSlot = 0;
+        for (std::size_t index = 0; index < snapshot.directionalLights.size() && sunSlot < bounds.size(); ++index)
+        {
+            if (!casts_directional_shadow(snapshot.directionalLights[index]))
+            {
+                continue;
+            }
+            const auto tile = suns.tile(sunSlot);
+            auto result = record_sun(native, draws, shadow, bounds[sunSlot], tile, settings, localCount + index, records);
+            if (!result.has_value())
+            {
+                return result;
+            }
+            ++sunSlot;
+            shadowFlags |= k_directionalShadowEnabled;
+        }
+
+        // 右上の正方形はスポットライト専用。縁の PCF は各 Tile の内側に制限する
+        const ShadowGrid spots(spotCount, k_shadowTileSize, settings.spotReduction);
+        std::size_t spotSlot = 0;
+        for (std::size_t index = 0; index < snapshot.spotLights.size() && spotSlot < spotCount; ++index)
+        {
+            const auto &light = snapshot.spotLights[index];
+            if (!casts_spot_shadow(light))
+            {
+                continue;
+            }
+            const auto projection = spot_shadow_projection(light);
+            if (!projection)
+            {
+                continue;
+            }
+            auto tile = spots.tile(spotSlot++);
+            tile.x += k_shadowTileSize;
+            records[snapshot.pointLights.size() + index] = tile.header(records.size());
+            append_matrix(records, *projection);
+            auto result = record_depth(native, draws, shadow, *projection, tile, true);
+            if (!result.has_value())
+            {
+                return result;
+            }
+            shadowFlags |= k_spotShadowEnabled;
+        }
+
+        // 6 面を連続させた長方形を一つの単位として並べ、面境界をまたぐ Tap を同じ光源に留める
+        const ShadowGrid points(pointCount, k_pointShadowTileSize, settings.pointReduction);
+        std::size_t pointSlot = 0;
+        for (std::size_t index = 0; index < snapshot.pointLights.size() && pointSlot < pointCount; ++index)
+        {
+            const auto &light = snapshot.pointLights[index];
+            if (!casts_point_shadow(light))
+            {
+                continue;
+            }
+            const auto projection = point_shadow_projection(light);
+            if (!projection)
+            {
+                continue;
+            }
+            auto tile = points.tile(pointSlot++);
+            tile.x *= k_pointShadowFaceCount;
+            tile.y += k_shadowTileSize;
+            records[index] = tile.header(0);
+            records[index].color = {projection->depthScale, projection->depthOffset, projection->nearClip};
+            for (const auto &face : projection->faces)
+            {
+                auto result = record_depth(native, draws, shadow, face, tile, true);
+                if (!result.has_value())
+                {
+                    return result;
+                }
+                tile.x += tile.size;
             }
             shadowFlags |= k_pointShadowEnabled;
         }
-        // 行列、SRV、各 Tile を揃えた Frame だけ、照明 Shader に影の使用を通知する
-        frame.lighting.flags |= shadowFlags;
+
+        // 同じ Frame の光源・SH の直後に追記し、全ての記録が成功してから照明へ公開する
+        const auto offset = light_record_count(snapshot) + decal_record_count(snapshot) +
+                            (uses_diffuse_ibl(views) ? k_diffuseIblRecords : 0u);
+        auto uploaded = upload_shadow_records(native, shadow, records, offset * sizeof(LightRecord));
+        if (!uploaded.has_value())
+        {
+            return uploaded;
+        }
+        // 同じフレームに含まれる Forward の半透明描画にも共通の Atlas を渡す
+        auto descriptors = update_descriptors(native, frame);
+        if (!descriptors.has_value())
+        {
+            return descriptors;
+        }
+        frame.lighting.flags |= shadowFlags | (settings.softFilter ? k_softShadowFilter : 0u);
         return Result<void>::success();
     }
 
@@ -4623,7 +5560,45 @@ class SceneShadowPass final : public FrameGraphPass
         std::uint32_t x;
         std::uint32_t y;
         std::uint32_t size;
+
+        /// @brief 位置と辺長、影データ先頭からの相対行列位置を正確に表せる整数範囲で渡す
+        [[nodiscard]] LightRecord header(std::size_t a_matrix) const noexcept
+        {
+            return {{float(x), float(y), float(size)}, static_cast<float>(a_matrix), {}, 0.0f};
+        }
     };
+
+    bool m_warnedDisabled = false;
+
+    struct ShadowGrid final
+    {
+        /// @brief 指定数が収まる最小の正方格子を使い、設定の縮小率は各灯に適用する
+        ShadowGrid(std::size_t a_count, std::uint32_t a_extent, unsigned a_reduction)
+        {
+            while (columns * columns < a_count)
+            {
+                ++columns;
+            }
+            size = (a_extent / columns) >> a_reduction;
+        }
+
+        /// @brief 各光源種別の割り当て領域を原点とする相対位置を返す
+        [[nodiscard]] ShadowTile tile(std::size_t a_slot) const noexcept
+        {
+            const auto slot = static_cast<std::uint32_t>(a_slot);
+            return {(slot % columns) * size, (slot / columns) * size, size};
+        }
+
+        std::uint32_t columns = 1;
+        std::uint32_t size = 0;
+    };
+
+    /// @brief 行列を既存の LightRecord と同じ Stride で並べる
+    static void append_matrix(std::vector<LightRecord> &a_records, const math::float4x4 &a_matrix)
+    {
+        const auto rows = std::bit_cast<std::array<LightRecord, k_shadowMatrixRecords>>(pack_scene_matrix(a_matrix));
+        a_records.insert(a_records.end(), rows.begin(), rows.end());
+    }
 
     struct Draw final
     {
@@ -4634,18 +5609,70 @@ class SceneShadowPass final : public FrameGraphPass
         // 当該 Pass の記録中だけ公開 Snapshot から借用する
         const math::float4x4 *world;
         const MeshSphere *bounds;
+        std::array<float, 4> color;
+        const MeshData *source;
+        std::size_t objectIndex;
     };
 
     struct ShadowFrame final
     {
         std::unique_ptr<dx12::DX12GpuResource> upload;
         std::vector<meshLease> meshes;
+        bool allReady = true;
     };
+
+    /// @brief 各平行光の Tile 内で近距離 3 区間と両 View を覆う全域を分割する
+    Result<void> record_sun(dx12::DX12FrameGraphContext &a_context, std::span<const Draw> a_draws,
+                            const ShadowFrame &a_shadow, const DirectionalShadowBounds &a_bounds, ShadowTile a_tile,
+                            const SceneShadowSettings &a_settings, std::size_t a_light, std::vector<LightRecord> &a_records)
+    {
+        std::array<math::float4x4, k_cascadeCount> cascades{};
+        std::uint32_t count = 1;
+        const auto cameraView = m_graph->camera(0) ? 0u : 1u;
+        const auto *camera = m_graph->camera(cameraView);
+        if (a_settings.useCascades && camera)
+        {
+            const auto viewInverse = math::inverse(camera->view);
+            if (viewInverse.has_value())
+            {
+                const double aspect = m_graph->view_aspect(cameraView, a_context);
+                const double tangent = std::tan(camera->verticalFovRadians * 0.5);
+                const double radius = std::sqrt(0.25 + tangent * tangent * (1.0 + aspect * aspect));
+                const double extent = (std::min)(camera->farClip, a_settings.cascadeDistance);
+                count = k_cascadeCount;
+                a_tile.size /= 2;
+                for (std::uint32_t index = 0; index + 1 < count; ++index)
+                {
+                    const auto distance = extent / double(1u << ((count - 2u - index) * 2u));
+                    cascades[index] = a_bounds.cascade(*viewInverse.try_value(), radius * distance, distance, a_tile.size);
+                }
+            }
+        }
+        cascades[count - 1] = a_bounds.projection(a_tile.size);
+        a_records[a_light] = a_tile.header(a_records.size());
+        a_records[a_light].intensity = static_cast<float>(count);
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            if (!math::is_finite(cascades[index]))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.DirectionalShadow.projection"});
+            }
+            append_matrix(a_records, cascades[index]);
+            const ShadowTile tile{a_tile.x + (index % 2) * a_tile.size, a_tile.y + (index / 2) * a_tile.size,
+                                  a_tile.size};
+            auto recorded = record_depth(a_context, a_draws, a_shadow, cascades[index], tile, false);
+            if (!recorded.has_value())
+            {
+                return recorded;
+            }
+        }
+        return Result<void>::success();
+    }
 
     /// @brief 元のモデル形状を借用し、個別インポートでは選択した Model Mesh の区画だけを使う
     static Result<void> gather_draws(const SceneRendererState &a_scene, const dx12::SceneMaterialSet &a_materials,
-                                      ShadowFrame &a_shadow,
-                                     DirectionalShadowBounds *a_directionalBounds, std::vector<Draw> &a_draws)
+                                     ShadowFrame &a_shadow, std::span<DirectionalShadowBounds> a_directionalBounds,
+                                     std::vector<Draw> &a_draws)
     {
         struct Geometry final
         {
@@ -4686,6 +5713,10 @@ class SceneShadowPass final : public FrameGraphPass
                     source.leaseIndex = a_shadow.meshes.size();
                     a_shadow.meshes.push_back(acquired.take_value());
                 }
+                else
+                {
+                    a_shadow.allReady = false;
+                }
             }
             if (!source.leaseIndex)
             {
@@ -4708,9 +5739,9 @@ class SceneShadowPass final : public FrameGraphPass
                     bounds = &source.asset->modelMeshBounds[*object.modelMeshIndex];
                 }
             }
-            if (a_directionalBounds)
+            for (auto &directional : a_directionalBounds)
             {
-                a_directionalBounds->include(*bounds, object.world);
+                directional.include(*bounds, object.world);
             }
             const auto appendDraw = [&](MeshIndexRange a_indices, const SceneMeshSection *a_section)
             {
@@ -4722,7 +5753,10 @@ class SceneShadowPass final : public FrameGraphPass
                 }
                 const float alphaFactor = object.baseColorOverride
                     ? (*object.baseColorOverride)[3] : a_materials.values[materialId].baseColor[3];
-                a_draws.push_back({*source.leaseIndex, a_indices, materialId, alphaFactor, &object.world, bounds});
+                a_draws.push_back({*source.leaseIndex, a_indices, materialId, alphaFactor, &object.world, bounds,
+                                   object.baseColorOverride.value_or(a_materials.values[materialId].baseColor),
+                                   source.asset ? source.asset->geometry->source.get() : nullptr,
+                                   static_cast<std::size_t>(&object - active.snapshot.objects.data())});
             };
             if (sections.empty())
             {
@@ -4743,10 +5777,10 @@ class SceneShadowPass final : public FrameGraphPass
     Result<void> upload_shadow_records(dx12::DX12FrameGraphContext &a_context, ShadowFrame &a_shadow,
                                        std::span<const LightRecord> a_records, std::uint64_t a_offset)
     {
-        if (!a_shadow.upload)
+        if (!a_shadow.upload || a_shadow.upload->buffer_size() < a_records.size_bytes())
         {
             auto upload = dx12::DX12GpuResource::create_buffer(*m_graph->scene->resources->device.device(),
-                {sizeof(LightRecord) * k_maxShadowRecords, GpuMemoryUsage::Upload}, L"CueEngine Shadow Records Upload");
+                {a_records.size_bytes(), GpuMemoryUsage::Upload}, L"CueEngine Shadow Records Upload");
             if (!upload.has_value())
             {
                 return Result<void>::failure(*upload.try_error());
@@ -4860,7 +5894,8 @@ class SceneShadowPass final : public FrameGraphPass
             const auto &material = m_graph->frames[a_context.frame_index()].materials->values[draw.materialId];
             const std::array alpha = {std::bit_cast<std::uint32_t>(draw.alphaFactor),
                                       std::bit_cast<std::uint32_t>(material.alphaCutoff), material.alphaMode,
-                                      material.textureIndex};
+                                      material.textureIndex,
+                                      static_cast<std::uint32_t>(m_graph->scene->active->views.textureFilter)};
             constants = a_context.set_root_constants(1, alpha);
             if (!constants.has_value())
             {
@@ -5132,9 +6167,19 @@ class GpuHiZBuildPass final : public GpuHiZPass
             width = (width + 1) / 2;
             height = (height + 1) / 2;
         }
-        // Root UAV／SRV は GPU アドレスで参照するため、階層には固有のアドレスを割り当てる
-        auto buffer = a_builder.create_transient_buffer(m_name + ".Levels",
-            {std::uint64_t{elements} * sizeof(float), GpuMemoryUsage::Default, true}, false);
+        // 時間方向の遮蔽でのみ階層に VP を添え、AS へ渡す場合は前回の組も後ろに並べる
+        const auto bytes = std::uint64_t{elements} * sizeof(float);
+        auto buffer = a_builder.create_growing_buffer(m_name + ".Levels",
+            {bytes, GpuMemoryUsage::Default, true}, [graph = m_graph, bytes]() noexcept
+            {
+                const auto &views = graph->scene->active->views;
+                if (!views.useTemporalHiZ || !uses_gpu_hiz(views))
+                {
+                    return bytes;
+                }
+                const auto layers = graph->options.enableMeshShader && uses_meshlet_hiz(views) ? 2u : 1u;
+                return (bytes + sizeof(matrixRecord)) * layers;
+            });
         if (!buffer.has_value())
         {
             return Result<void>::failure(*buffer.try_error());
@@ -5143,7 +6188,8 @@ class GpuHiZBuildPass final : public GpuHiZPass
         const RootParameterDesc constants{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 4};
         const RootParameterDesc levels{RootParameterType::UnorderedAccess, ShaderVisibility::All, 0};
         auto build = create_hiz_compute(a_builder, m_name + ".Tiles", "build_tiles",
-            {constants, {RootParameterType::SrvTable, ShaderVisibility::All, 0}, levels});
+            {constants, {RootParameterType::SrvTable, ShaderVisibility::All, 0}, levels,
+             {RootParameterType::Constants, ShaderVisibility::All, 1, 0, 16}});
         if (!build.has_value())
         {
             return Result<void>::failure(*build.try_error());
@@ -5170,7 +6216,7 @@ class GpuHiZBuildPass final : public GpuHiZPass
         return a_builder.use(targets.hiZ, FrameGraphAccess::Write, FrameGraphResourceState::UnorderedAccess);
     }
 
-    /// @brief 各段の書き込みを UAV Barrier で後続段の読み取りへ公開する
+    /// @brief 8×8 スレッドが共有メモリで最大 4 段を作り、次の Dispatch へ UAV Barrier で公開する
     Result<void> execute(FrameGraphContext &a_context) override
     {
         if (m_graph->frames[a_context.frame_index()].occluders[m_view].empty())
@@ -5194,14 +6240,28 @@ class GpuHiZBuildPass final : public GpuHiZPass
         {
             return levels;
         }
-        auto constants = a_context.set_root_constants(0, std::array{a_context.width(), a_context.height(), 0u, 0u});
+        // 末尾の行列を履歴に含め、次の AS でカメラ移動前の投影を復元する
+        const auto &frame = m_graph->frames[a_context.frame_index()];
+        const auto &views = m_graph->scene->active->views;
+        const bool retainsProjection = views.useTemporalHiZ && uses_gpu_hiz(views);
+        const auto projection = retainsProjection
+            ? pack_scene_matrix(m_graph->camera(m_view)->view * frame.projections[m_view]) : matrixRecord{};
+        auto constants = a_context.set_root_constants(3, std::bit_cast<std::array<std::uint32_t, 16>>(projection));
+        if (!constants.has_value())
+        {
+            return constants;
+        }
+        const auto projectionOffset = retainsProjection ? targets.hiZLevels.back().offset + 1u : 0u;
+        constants = a_context.set_root_constants(0,
+            std::array{a_context.width(), a_context.height(), projectionOffset, 0u});
         if (!constants.has_value())
         {
             return constants;
         }
         const auto &first = targets.hiZLevels.front();
         auto dispatched = a_context.dispatch((first.width + 7) / 8, (first.height + 7) / 8, 1);
-        if (!dispatched.has_value() || targets.hiZLevels.size() == 1)
+        constexpr std::size_t k_levelsPerDispatch = 4;
+        if (!dispatched.has_value() || targets.hiZLevels.size() <= k_levelsPerDispatch)
         {
             return dispatched;
         }
@@ -5218,7 +6278,7 @@ class GpuHiZBuildPass final : public GpuHiZPass
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barrier.UAV.pResource = native.resource(targets.hiZ);
-        for (std::size_t index = 1; index < targets.hiZLevels.size(); ++index)
+        for (std::size_t index = k_levelsPerDispatch; index < targets.hiZLevels.size(); index += k_levelsPerDispatch)
         {
             const auto &previous = targets.hiZLevels[index - 1];
             const auto &output = targets.hiZLevels[index];
@@ -5257,7 +6317,7 @@ class GpuHiZCellPass final : public GpuHiZPass
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
         auto made = create_hiz_compute(a_builder, m_name, "test_cells",
-            {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 5},
+            {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 6},
              {RootParameterType::Constants, ShaderVisibility::All, 1, 0, 16},
              {RootParameterType::ShaderResource, ShaderVisibility::All, 4},
              {RootParameterType::ShaderResource, ShaderVisibility::All, 5},
@@ -5305,7 +6365,7 @@ class GpuHiZCellPass final : public GpuHiZPass
             return result;
         }
         result = a_context.set_root_constants(0, std::array{a_context.width(), a_context.height(), count,
-            static_cast<std::uint32_t>(targets.hiZLevels.size()), 0u});
+            static_cast<std::uint32_t>(targets.hiZLevels.size()), 0u, 0u});
         if (!result.has_value())
         {
             return result;
@@ -5352,7 +6412,7 @@ class GpuHiZCullPass final : public GpuHiZPass
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
         auto made = create_hiz_compute(a_builder, m_name, "test_visibility",
-            {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 5},
+            {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 6},
              {RootParameterType::ShaderResource, ShaderVisibility::All, 1},
              {RootParameterType::ShaderResource, ShaderVisibility::All, 2},
              {RootParameterType::ShaderResource, ShaderVisibility::All, 3},
@@ -5365,6 +6425,19 @@ class GpuHiZCullPass final : public GpuHiZPass
             return Result<void>::failure(*made.try_error());
         }
         m_pipeline = made.take_value();
+        auto previous = create_hiz_compute(a_builder, m_name + ".Previous", "test_previous",
+            {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 6},
+             {RootParameterType::Constants, ShaderVisibility::All, 1, 0, 16},
+             {RootParameterType::ShaderResource, ShaderVisibility::All, 1},
+             {RootParameterType::ShaderResource, ShaderVisibility::All, 2},
+             {RootParameterType::ShaderResource, ShaderVisibility::All, 8},
+             {RootParameterType::ShaderResource, ShaderVisibility::All, 4},
+             {RootParameterType::UnorderedAccess, ShaderVisibility::All, 1}}, true);
+        if (!previous.has_value())
+        {
+            return Result<void>::failure(*previous.try_error());
+        }
+        m_previousPipeline = previous.take_value();
         return Result<void>::success();
     }
 
@@ -5373,7 +6446,7 @@ class GpuHiZCullPass final : public GpuHiZPass
     {
         const auto &view = m_graph->buffers[m_view];
         const std::array inputs = {view[HiZBounds], view[Candidates], view[Transforms], m_graph->targets[m_view].hiZ,
-                                  view[HiZCellIndices], view[HiZCellVisibility]};
+                                  view[HiZCellIndices], view[HiZCellVisibility], view[LightingTransforms]};
         for (const auto input : inputs)
         {
             auto used = a_builder.use(input, FrameGraphAccess::Read, FrameGraphResourceState::NonPixelShaderRead);
@@ -5398,20 +6471,36 @@ class GpuHiZCullPass final : public GpuHiZPass
     Result<void> execute(FrameGraphContext &a_context) override
     {
         const auto &frame = m_graph->frames[a_context.frame_index()];
-        if (frame.occluders[m_view].empty() || !uses_gpu_hiz(m_graph->scene->active->views))
+        const auto *camera = m_graph->camera(m_view);
+        m_recorded = false;
+        m_graph->targets[m_view].previousDepthOffset = 0;
+        if (!camera || frame.occluders[m_view].empty() || !uses_gpu_hiz(m_graph->scene->active->views))
         {
             return Result<void>::success();
         }
         const auto &view = m_graph->buffers[m_view];
         const auto &targets = m_graph->targets[m_view];
         const auto count = frame.candidateCounts[m_view];
+        auto &native = static_cast<dx12::DX12FrameGraphContext &>(a_context);
+        const bool temporal = m_graph->scene->active->views.useTemporalHiZ;
+        const bool hasHistory = temporal && m_valid;
+        const std::array dimensions = {a_context.width(), a_context.height(), count,
+            static_cast<std::uint32_t>(targets.hiZLevels.size()), frame.occlusionCellCounts[m_view],
+            hasHistory ? 1u : 0u};
+        if (hasHistory)
+        {
+            auto first = test_previous(native, dimensions);
+            if (!first.has_value())
+            {
+                return first;
+            }
+        }
         auto pipeline = a_context.set_compute_pipeline(m_pipeline);
         if (!pipeline.has_value())
         {
             return pipeline;
         }
-        auto constants = a_context.set_root_constants(0, std::array{a_context.width(), a_context.height(), count,
-            static_cast<std::uint32_t>(targets.hiZLevels.size()), frame.occlusionCellCounts[m_view]});
+        auto constants = a_context.set_root_constants(0, dimensions);
         if (!constants.has_value())
         {
             return constants;
@@ -5431,10 +6520,121 @@ class GpuHiZCullPass final : public GpuHiZPass
         {
             return output;
         }
-        return a_context.dispatch((count + k_computeGroupSize - 1) / k_computeGroupSize, 1, 1);
+        auto current = a_context.dispatch((count + k_computeGroupSize - 1) / k_computeGroupSize, 1, 1);
+        if (!current.has_value() || !temporal)
+        {
+            return current;
+        }
+        // 前回の格納先は View 専用。Graphics Queue 内の先行読み取りの完了後にのみ同じ領域を上書きする
+        const auto bytes = sizeof(float) * (std::uint64_t{targets.hiZLevels.back().offset} + 1) + sizeof(matrixRecord);
+        if (!m_history)
+        {
+            auto created = dx12::DX12GpuResource::create_buffer(*m_graph->scene->resources->device.device(),
+                {bytes}, L"Scene Previous Hi-Z");
+            if (!created.has_value())
+            {
+                return Result<void>::failure(*created.try_error());
+            }
+            m_history = created.take_value();
+        }
+        auto &list = native.command_list();
+        auto *source = native.resource(targets.hiZ);
+        std::array<D3D12_RESOURCE_BARRIER, 2> barriers{};
+        barriers[0].Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        barriers[1].Transition = {m_history->resource(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        if (hasHistory && frame.usesMeshShader && (frame.meshletCullFlags & k_meshletOcclusionCull) != 0u)
+        {
+            // 前回の階層を上書きする前に同じ Frame の AS 用に退避する。Root SRV は一つのままにする
+            auto append = barriers;
+            append[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            append[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list.ResourceBarrier(2, append.data());
+            list.CopyBufferRegion(source, bytes, m_history->resource(), 0, bytes);
+            auto prepareSave = barriers;
+            prepareSave[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            prepareSave[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list.ResourceBarrier(2, prepareSave.data());
+            m_graph->targets[m_view].previousDepthOffset = static_cast<std::uint32_t>(bytes / sizeof(float));
+        }
+        else
+        {
+            list.ResourceBarrier(2, barriers.data());
+        }
+        list.CopyBufferRegion(m_history->resource(), 0, source, 0, bytes);
+        for (auto &barrier : barriers)
+        {
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        list.ResourceBarrier(2, barriers.data());
+        m_recordedProjection = pack_scene_matrix(camera->view * frame.projections[m_view]);
+        m_recorded = true;
+        return Result<void>::success();
+    }
+
+    /// @brief 記録の取り消しや失敗では前回の投影を公開したままにする
+    void on_frame_submitted(std::uint32_t) noexcept override
+    {
+        m_valid = m_recorded;
+        m_previousProjection = m_recordedProjection;
     }
 
   private:
+    /// @brief 前回の投影で再判定候補を求め、同じ可視性 UAV を今回の判定へ渡す
+    Result<void> test_previous(dx12::DX12FrameGraphContext &a_context,
+                               const std::array<std::uint32_t, 6> &a_dimensions)
+    {
+        const auto &view = m_graph->buffers[m_view];
+        const auto &frame = m_graph->frames[a_context.frame_index()];
+        auto result = a_context.set_compute_pipeline(m_previousPipeline);
+        if (result.has_value())
+        {
+            result = a_context.set_root_constants(0, a_dimensions);
+        }
+        if (result.has_value())
+        {
+            result = a_context.set_root_constants(1, std::bit_cast<std::array<std::uint32_t, 16>>(m_previousProjection));
+        }
+        const std::array inputs = {view[HiZBounds], m_graph->candidate_buffer(frame, m_view), view[LightingTransforms]};
+        for (std::uint32_t index = 0; index < inputs.size() && result.has_value(); ++index)
+        {
+            result = a_context.bind_buffer_srv(inputs[index], 2 + index);
+        }
+        if (result.has_value())
+        {
+            result = a_context.bind_buffer_uav(view[HiZVisibility], 6);
+        }
+        if (!result.has_value())
+        {
+            return result;
+        }
+        auto &list = a_context.command_list();
+        D3D12_RESOURCE_BARRIER read{};
+        read.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        read.Transition = {m_history->resource(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        list.ResourceBarrier(1, &read);
+        result = a_context.bind_external_buffer_srv(*m_history, 5);
+        if (result.has_value())
+        {
+            result = a_context.dispatch((a_dimensions[2] + k_computeGroupSize - 1) / k_computeGroupSize, 1, 1);
+        }
+        std::swap(read.Transition.StateBefore, read.Transition.StateAfter);
+        list.ResourceBarrier(1, &read);
+        D3D12_RESOURCE_BARRIER ready{};
+        ready.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ready.UAV.pResource = a_context.resource(view[HiZVisibility]);
+        list.ResourceBarrier(1, &ready);
+        return result;
+    }
+
+    PipelineStateHandle m_previousPipeline;
+    std::unique_ptr<dx12::DX12GpuResource> m_history;
+    matrixRecord m_previousProjection{};
+    matrixRecord m_recordedProjection{};
+    bool m_valid = false;
+    bool m_recorded = false;
     PipelineStateHandle m_pipeline;
 };
 
@@ -5761,19 +6961,35 @@ class MeshComputePass final : public FrameGraphPass
     {
         RootSignatureDesc root;
         root.name = std::string(name()) + ".Root";
-        root.parameters = {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 6}};
+        root.parameters = {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 16}};
         for (const auto &binding : m_stage.bindings)
+        {
             root.parameters.push_back({binding.type, ShaderVisibility::All, binding.shaderRegister});
+        }
         auto signature = a_builder.create_root_signature(std::move(root));
         if (!signature.has_value())
+        {
+            if (m_stage.meshShader.value_or(false))
+            {
+                return m_graph->setup_failure(OptionalPipeline::MeshShader, *signature.try_error());
+            }
             return Result<void>::failure(*signature.try_error());
+        }
         auto shader =
             a_builder.create_shader_blob({name(), "Hlsl/IndirectStaticMesh.hlsl", m_stage.entry, ShaderStage::Compute});
         if (!shader.has_value())
+        {
             return Result<void>::failure(*shader.try_error());
+        }
         auto pipeline = a_builder.create_compute_pipeline({name(), signature.take_value(), shader.take_value()});
         if (!pipeline.has_value())
+        {
+            if (m_stage.meshShader.value_or(false))
+            {
+                return m_graph->setup_failure(OptionalPipeline::MeshShader, *pipeline.try_error());
+            }
             return Result<void>::failure(*pipeline.try_error());
+        }
         m_pipeline = pipeline.take_value();
         return Result<void>::success();
     }
@@ -5788,7 +7004,9 @@ class MeshComputePass final : public FrameGraphPass
                 m_graph->buffers[m_view][binding.buffer], isUav ? FrameGraphAccess::Write : FrameGraphAccess::Read,
                 isUav ? FrameGraphResourceState::UnorderedAccess : FrameGraphResourceState::NonPixelShaderRead);
             if (!used.has_value())
+            {
                 return used;
+            }
             if (m_view != 0 && binding.buffer == Candidates)
             {
                 auto shared = a_builder.use(m_graph->buffers[0][Candidates], FrameGraphAccess::Read,
@@ -5815,15 +7033,28 @@ class MeshComputePass final : public FrameGraphPass
         }
         auto pipeline = a_context.set_compute_pipeline(m_pipeline);
         if (!pipeline.has_value())
+        {
             return pipeline;
+        }
         const auto pageCount = static_cast<std::uint32_t>(frame.pages.size());
         const auto &views = m_graph->scene->active->views;
-        const std::array counts = {candidateCount, frame.groupCount, pageCount, frame.meshletCullFlags,
-                                   uses_gpu_hiz(views) && !frame.occluders[m_view].empty() ? 1u : 0u,
-                                   uses_gpu_selection(views) ? 1u : 0u};
+        std::array<std::uint32_t, 16> counts = {candidateCount, frame.groupCount, pageCount, frame.meshletCullFlags,
+                                               uses_gpu_hiz(views) && !frame.occluders[m_view].empty() ? 1u : 0u,
+                                               uses_gpu_selection(views) ? 1u : 0u};
+        counts[6] = static_cast<dx12::DX12FrameGraphContext &>(a_context).captures_statistics() ? 1u : 0u;
+        if (views.useLogDepthBatches)
+        {
+            const auto limits = depth_batch_limits(m_graph->camera(m_view), true);
+            for (std::size_t index = 0; index < limits.size(); ++index)
+            {
+                counts[8 + index] = std::bit_cast<std::uint32_t>(limits[index]);
+            }
+        }
         auto constants = a_context.set_root_constants(0, counts);
         if (!constants.has_value())
+        {
             return constants;
+        }
         for (std::uint32_t index = 0; index < m_stage.bindings.size(); ++index)
         {
             const auto &binding = m_stage.bindings[index];
@@ -5833,13 +7064,19 @@ class MeshComputePass final : public FrameGraphPass
                              ? a_context.bind_buffer_uav(handle, index + 1)
                              : a_context.bind_buffer_srv(handle, index + 1);
             if (!bound.has_value())
+            {
                 return bound;
+            }
         }
         std::uint32_t workCount = candidateCount;
         if (m_stage.work == Work::Batch)
+        {
             workCount = frame.groupCount * k_depthBins;
+        }
         else if (m_stage.work == Work::Page)
+        {
             workCount = pageCount;
+        }
         return a_context.dispatch((workCount + k_computeGroupSize - 1) / k_computeGroupSize, 1, 1);
     }
 
@@ -5878,7 +7115,8 @@ class ClusterLightsPass final : public FrameGraphPass
     {
         const auto makeBuffer = [&](const char *a_suffix, std::uint64_t a_stride, bool a_isIndex)
         {
-            return a_builder.create_growing_buffer(std::string(name()) + a_suffix, {a_stride},
+            return a_builder.create_growing_buffer(std::string(name()) + a_suffix,
+                {a_stride, GpuMemoryUsage::Default, true},
                 [graph = m_graph, view = m_view, stride = a_stride, isIndex = a_isIndex]() noexcept
                 {
                     const auto &active = graph->scene->active;
@@ -5891,9 +7129,13 @@ class ClusterLightsPass final : public FrameGraphPass
                     {
                         return stride;
                     }
-                    const auto &grid = active->views.clusterGrid;
+                    auto grid = active->views.clusterGrid;
+                    if (active->views.lightList == SceneLightList::GpuTiles)
+                    {
+                        grid.depthSlices = 1;
+                    }
                     return stride * (isIndex ? dx12::cluster_light_index_capacity(lightCount, grid) : grid.count());
-                });
+                }, true);
         };
         auto ranges = makeBuffer(".Ranges", sizeof(dx12::ClusterLightRange), false);
         if (!ranges.has_value())
@@ -5936,14 +7178,18 @@ class ClusterLightsPass final : public FrameGraphPass
         }
         clusters.parameters[frameIndex] = {};
         const auto *camera = m_graph->camera(m_view);
+        if (!camera || m_graph->scene->active->views.lightList != SceneLightList::CpuClusters)
+        {
+            return Result<void>::success();
+        }
         const auto &active = *m_graph->scene->active;
-        if (!camera || active.views.lightingMode == SceneLightingMode::Forward)
+        if (active.views.lightingMode == SceneLightingMode::Forward)
         {
             return Result<void>::success();
         }
         const auto lightCount = local_light_count(active.snapshot);
         dx12::ClusterLightParameters parameters;
-        if (lightCount == 0 || !dx12::get_cluster_parameters(*camera, a_context.width(), a_context.height(),
+        if (lightCount == 0 || !dx12::get_cluster_parameters(*camera, m_graph->current.views[m_view].width, m_graph->current.views[m_view].height,
                                                             active.views.clusterGrid, parameters))
         {
             return Result<void>::success();
@@ -5955,7 +7201,7 @@ class ClusterLightsPass final : public FrameGraphPass
         }
         TimingTraceScope build(m_view == 0 ? "Scene.ClusterLights.Build" : "Secondary.Scene.ClusterLights.Build",
                                lightCount);
-        const auto aspect = float(a_context.width()) / float(a_context.height());
+        const auto aspect = m_graph->view_aspect(m_view, a_context);
         const auto grid = dx12::build_cluster_light_grid(*camera, aspect, parameters, active.snapshot.pointLights,
                                                         active.snapshot.spotLights);
         build.finish();
@@ -5999,6 +7245,179 @@ class ClusterLightsPass final : public FrameGraphPass
     std::array<std::unique_ptr<dx12::DX12GpuResource>, k_maxFrames> m_uploads;
 };
 
+/// @brief 同じ Frame の Light Buffer を使い、CPU への読み戻しなしで照明候補を列挙する
+class GpuClusterLightsPass final : public FrameGraphPass
+{
+  public:
+    /// @brief CPU 経路と同じ View の出力先を共有する
+    GpuClusterLightsPass(std::shared_ptr<MeshGraph> a_graph, std::size_t a_view)
+        : m_graph(std::move(a_graph)), m_view(a_view)
+    {
+    }
+
+    /// @brief PIX と GPU 時間を View ごとに識別する
+    const char *name() const noexcept override
+    {
+        return m_view == 0 ? "Scene.GpuClusterLights" : "Secondary.Scene.GpuClusterLights";
+    }
+
+    /// @brief Light Buffer 転送と同じキューで処理する
+    QueueType type() const noexcept override
+    {
+        return QueueType::Graphics;
+    }
+
+    /// @brief Light SRV と Range、Index の UAV を Root に直接割り当てる
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        RootSignatureDesc root;
+        root.name = std::string(name()) + ".Root";
+        root.parameters = {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, 32},
+                           {RootParameterType::ShaderResource, ShaderVisibility::All, 0},
+                           {RootParameterType::UnorderedAccess, ShaderVisibility::All, 0},
+                           {RootParameterType::UnorderedAccess, ShaderVisibility::All, 1}};
+        auto signature = a_builder.create_root_signature(std::move(root));
+        if (!signature.has_value())
+        {
+            return Result<void>::failure(*signature.try_error());
+        }
+        auto shader = a_builder.create_shader_blob(
+            {name(), "Hlsl/ClusterLights.hlsl", "build_light_lists", ShaderStage::Compute});
+        if (!shader.has_value())
+        {
+            return Result<void>::failure(*shader.try_error());
+        }
+        auto pipeline = a_builder.create_compute_pipeline({name(), signature.take_value(), shader.take_value()});
+        if (!pipeline.has_value())
+        {
+            return Result<void>::failure(*pipeline.try_error());
+        }
+        m_pipeline = pipeline.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief CPU 転送、GPU 書き込み、照明の順に遷移させる
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        auto used = a_builder.use(m_graph->buffers[m_view][Lights], FrameGraphAccess::Read,
+                                  FrameGraphResourceState::NonPixelShaderRead);
+        const auto &clusters = m_graph->clusters[m_view];
+        for (auto handle : {clusters.ranges, clusters.indices})
+        {
+            if (!used.has_value())
+            {
+                return used;
+            }
+            used = a_builder.use(handle, FrameGraphAccess::Write, FrameGraphResourceState::UnorderedAccess);
+        }
+        return used;
+    }
+
+    /// @brief GPU での構築に成功したときだけ Pixel Shader へ分割数を公開する
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        const auto *camera = m_graph->camera(m_view);
+        const auto frameIndex = a_context.frame_index();
+        const auto &frame = m_graph->frames[frameIndex];
+        const auto count = frame.lighting.localLightCount;
+        if (!camera || !frame.materials || count == 0 ||
+            (frame.candidateCounts[m_view] == 0 && frame.skinnedDraws.empty() && frame.translucentDraws.empty()))
+        {
+            return Result<void>::success();
+        }
+        const auto &views = m_graph->scene->active->views;
+        if (views.lightList == SceneLightList::CpuClusters || views.lightingMode == SceneLightingMode::Forward)
+        {
+            return Result<void>::success();
+        }
+        auto grid = views.clusterGrid;
+        if (views.lightList == SceneLightList::GpuTiles)
+        {
+            grid.depthSlices = 1;
+        }
+        dx12::ClusterLightParameters parameters;
+        if (!dx12::get_cluster_parameters(*camera, m_graph->current.views[m_view].width, m_graph->current.views[m_view].height, grid, parameters))
+        {
+            return Result<void>::success();
+        }
+        // 予算を各セルに等分し、一つのセルが他のセルの領域へ書き込めないようにする
+        const auto capacity = dx12::cluster_light_index_capacity(count, grid) / grid.count();
+        const auto &projection = frame.projections[m_view].values;
+        struct Constants final
+        {
+            math::float4x4 view;
+            SceneClusterGrid divisions;
+            std::uint32_t lightCount;
+            float inverseWidth, inverseHeight, logNear, logStep;
+            float projectionX, projectionY, radiusScale, nearClip;
+            float farClip, depthScale, depthOffset;
+            std::uint32_t capacity;
+        };
+        const Constants data{camera->view, grid, count, parameters.inverseWidth, parameters.inverseHeight,
+                             parameters.logNear, 1.0f / parameters.logDepthScale, projection[0][0], -projection[1][1],
+                             static_cast<float>(dx12::cluster_light_radius_scale(camera->view)), camera->nearClip,
+                             camera->farClip, -projection[2][2], -projection[3][2], static_cast<std::uint32_t>(capacity)};
+        auto &clusters = m_graph->clusters[m_view];
+        auto result = a_context.set_compute_pipeline(m_pipeline);
+        if (result.has_value())
+        {
+            result = a_context.set_root_constants(0, std::bit_cast<std::array<std::uint32_t, 32>>(data));
+        }
+        if (result.has_value())
+        {
+            result = a_context.bind_buffer_srv(m_graph->buffers[m_view][Lights], 1);
+        }
+        if (result.has_value())
+        {
+            result = a_context.bind_buffer_uav(clusters.ranges, 2);
+        }
+        if (result.has_value())
+        {
+            result = a_context.bind_buffer_uav(clusters.indices, 3);
+        }
+        if (result.has_value())
+        {
+            result = a_context.dispatch(grid.columns, grid.rows, grid.depthSlices);
+        }
+        if (result.has_value())
+        {
+            clusters.parameters[frameIndex] = parameters;
+        }
+        return result;
+    }
+
+  private:
+    std::shared_ptr<MeshGraph> m_graph;
+    std::size_t m_view;
+    PipelineStateHandle m_pipeline;
+};
+
+constexpr std::string_view k_selectionMask = "SceneDebug.SelectionMask";
+constexpr auto k_coverageFormat = GpuTextureFormat::R32Float;
+
+/// @brief 同じ VS または MS と入力レイアウトで、深度を更新せず前向きの面を 1 ずつ加算する
+[[nodiscard]] Result<PipelineStateHandle> create_coverage_pipeline(FrameGraphBuilder &a_builder,
+    GraphicsPipelineStateDesc a_pipeline, std::uint32_t a_textureSlots, bool a_usesMeshShader = false)
+{
+    auto desc = mesh_pixel_shader(a_textureSlots);
+    desc.name = a_pipeline.name + ".Overdraw.PS";
+    desc.entryPoint = a_usesMeshShader ? "ps_mesh_overdraw" : "ps_overdraw";
+    auto pixel = a_builder.create_shader_blob(std::move(desc));
+    if (!pixel.has_value())
+    {
+        return Result<PipelineStateHandle>::failure(*pixel.try_error());
+    }
+    a_pipeline.name += ".Overdraw";
+    a_pipeline.pixelShader = pixel.take_value();
+    a_pipeline.additionalRenderTargetFormats.clear();
+    a_pipeline.isDepthEnabled = false;
+    a_pipeline.isDepthWriteEnabled = false;
+    a_pipeline.isAlphaBlendEnabled = false;
+    a_pipeline.isAdditiveBlendEnabled = true;
+    a_pipeline.renderTargetFormat = k_coverageFormat;
+    return a_builder.create_graphics_pipeline(std::move(a_pipeline));
+}
+
 /// @brief 同じ間接描画を Forward の出力先、または Deferred の GBuffer へ記録する
 class MeshPass final : public FrameGraphPass
 {
@@ -6024,11 +7443,15 @@ class MeshPass final : public FrameGraphPass
         auto &targets = m_graph->targets[m_view];
         auto color = a_builder.get_texture("FinalColorTexture");
         if (!color.has_value())
+        {
             return Result<void>::failure(*color.try_error());
+        }
         targets.color = color.take_value();
         auto colorDesc = a_builder.texture_desc(targets.color);
         if (!colorDesc.has_value())
+        {
             return Result<void>::failure(*colorDesc.try_error());
+        }
         const auto colorFormat = colorDesc.take_value();
         m_format = colorFormat.format;
         m_clearColor = colorFormat.clearColor;
@@ -6041,6 +7464,48 @@ class MeshPass final : public FrameGraphPass
             }
             targets.color = secondary.take_value();
         }
+        targets.output = targets.color;
+        if (m_graph->options.enablePostProcessing)
+        {
+            // 既存の表示色の伝達関数を保ちつつ 1 を超える輝度も合成終了まで残す
+            auto hdr = colorFormat;
+            hdr.format = GpuTextureFormat::Rgba16Float;
+            hdr.isShaderReadable = true;
+            hdr.isRenderTarget = true;
+            auto texture = a_builder.create_transient_texture2d(m_view == 0 ? "Scene.Hdr" : "Secondary.Hdr", hdr);
+            if (!texture.has_value())
+            {
+                return Result<void>::failure(*texture.try_error());
+            }
+            targets.color = texture.take_value();
+            m_format = hdr.format;
+            // XY は UV 差、Z は前回 View の正の奥行き、W は再投影の有効性
+            hdr.clearColor = {};
+            auto motion = a_builder.create_transient_texture2d(m_view == 0 ? "Scene.Motion" : "Secondary.Motion", hdr);
+            if (!motion.has_value())
+            {
+                return Result<void>::failure(*motion.try_error());
+            }
+            targets.motion = motion.take_value();
+            targets.gBuffer.back() = targets.motion;
+            // Forward と Deferred の後段を共通にし、Forward のスキンも同じ入力を残す
+            hdr.format = k_postSurfaceFormat;
+            auto surface = a_builder.create_transient_texture2d(
+                m_view == 0 ? "Scene.PostSurface" : "Secondary.PostSurface", hdr);
+            if (!surface.has_value())
+            {
+                return Result<void>::failure(*surface.try_error());
+            }
+            targets.postSurface = surface.take_value();
+            hdr.format = k_shareFormat;
+            auto share = a_builder.create_transient_texture2d(
+                m_view == 0 ? "Scene.IndirectShare" : "Secondary.IndirectShare", hdr);
+            if (!share.has_value())
+            {
+                return Result<void>::failure(*share.try_error());
+            }
+            targets.indirectShare = share.take_value();
+        }
         if (m_graph->options.enableDeferred)
         {
             GpuTexture2DDesc gBuffer;
@@ -6050,7 +7515,9 @@ class MeshPass final : public FrameGraphPass
             gBuffer.isRenderTarget = true;
             gBuffer.isShaderReadable = true;
             gBuffer.clearColor = {};
-            const std::array names = {k_gBufferBaseColor, k_gBufferNormal};
+            const std::array<std::string_view, 6> names = {
+                k_gBufferBaseColor, k_gBufferNormal, "GBuffer.EmissionOcclusion", "GBuffer.Layers", "GBuffer.TangentCoat",
+                "GBuffer.Sheen"};
             for (std::size_t index = 0; index < names.size(); ++index)
             {
                 const auto prefix = m_view == 0 ? "" : "Secondary.";
@@ -6097,23 +7564,34 @@ class MeshPass final : public FrameGraphPass
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 71},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 0, 2},
                            {RootParameterType::Constants, ShaderVisibility::Pixel, 3, 0, 4}};
-        root.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+        root.samplers = material_samplers();
+        m_graph->materialFilters.append(root);
         auto rootResult = a_builder.create_root_signature(root);
         if (!rootResult.has_value())
+        {
             return Result<void>::failure(*rootResult.try_error());
+        }
         auto vertex =
             a_builder.create_shader_blob({"MeshPass.VS", "Hlsl/StaticMesh.hlsl", "vs_main", ShaderStage::Vertex});
         if (!vertex.has_value())
+        {
             return Result<void>::failure(*vertex.try_error());
-        auto pixel = a_builder.create_shader_blob(mesh_pixel_shader(textureSlots));
+        }
+        auto pixel = a_builder.create_shader_blob(mesh_pixel_shader(textureSlots, false, targets.motion.is_valid()));
         if (!pixel.has_value())
+        {
             return Result<void>::failure(*pixel.try_error());
+        }
         GraphicsPipelineStateDesc pipeline;
         pipeline.name = std::string(name()) + ".Pipeline";
         pipeline.rootSignature = rootResult.take_value();
         pipeline.vertexShader = vertex.take_value();
         pipeline.pixelShader = pixel.take_value();
         pipeline.renderTargetFormat = m_format;
+        if (targets.motion.is_valid())
+        {
+            pipeline.additionalRenderTargetFormats = {k_gBufferFormat, k_postSurfaceFormat, k_shareFormat};
+        }
         pipeline.isDepthEnabled = true;
         pipeline.depthFormat = GpuTextureFormat::D32Float;
         pipeline.cullMode = CullMode::Back;
@@ -6150,17 +7628,173 @@ class MeshPass final : public FrameGraphPass
         {
             return forward;
         }
+        if (m_view == 0 && m_graph->options.enablePrimaryDebug)
+        {
+            // 選択輪郭の Mask を最初の書き込み Pass で確保し、Game View と製品には追加しない
+            GpuTexture2DDesc mask;
+            mask.width = colorFormat.width;
+            mask.height = colorFormat.height;
+            mask.format = k_coverageFormat;
+            mask.isRenderTarget = true;
+            mask.isShaderReadable = true;
+            mask.clearColor = {};
+            auto target = a_builder.create_transient_texture2d(std::string{k_selectionMask}, mask);
+            if (!target.has_value())
+            {
+                return Result<void>::failure(*target.try_error());
+            }
+            m_graph->diagnosticMask = target.take_value();
+            auto coverage = create_coverage_pipeline(a_builder, pipeline, textureSlots);
+            if (!coverage.has_value())
+            {
+                return Result<void>::failure(*coverage.try_error());
+            }
+            m_coverage = coverage.take_value();
+        }
+        // GPU 検証で増える未使用の分岐を WARP の初回 JIT に渡さず、通常と同じ Root と描画先を使う
+        const auto createWarpVariant = [&](const char *a_suffix, const char *a_entry, WarpPipelines &a_pipelines,
+                                           const char *a_mode = nullptr) -> Result<void>
+        {
+            auto desc = mesh_pixel_shader(textureSlots, false, targets.motion.is_valid());
+            desc.name = std::string("MeshPass.") + a_suffix + ".PS";
+            desc.entryPoint = a_entry;
+            if (a_mode)
+            {
+                desc.defines.push_back("CUE_WARP_MATERIAL_SAMPLER=1");
+                desc.defines.push_back(a_mode);
+            }
+            auto shader = a_builder.create_shader_blob(std::move(desc));
+            if (!shader.has_value())
+            {
+                return Result<void>::failure(*shader.try_error());
+            }
+            auto variant = pipeline;
+            variant.name += std::string(".") + a_suffix;
+            variant.pixelShader = shader.take_value();
+            return createPipelines(variant, a_pipelines.solid, a_pipelines.wireframe);
+        };
+        if (scene.resources->device.is_warp())
+        {
+            auto result = createWarpVariant("WithoutShadows", "ps_without_shadows", m_withoutShadows);
+            if (!result.has_value())
+            {
+                return result;
+            }
+            result = createWarpVariant("DefaultMaterial", "ps_default_material", m_defaultMaterial);
+            if (!result.has_value())
+            {
+                return result;
+            }
+            result = createWarpVariant("DefaultMaterialWithoutShadows", "ps_default_material_without_shadows",
+                                       m_defaultMaterialWithoutShadows);
+            if (!result.has_value())
+            {
+                return result;
+            }
+            result = createWarpVariant("Lit", "ps_main", m_warpLit, "CUE_WARP_LIT=1");
+            if (!result.has_value())
+            {
+                return result;
+            }
+            result = createWarpVariant("LitWithoutShadows", "ps_without_shadows", m_warpLitWithoutShadows,
+                                       "CUE_WARP_LIT=1");
+            if (!result.has_value())
+            {
+                return result;
+            }
+            // 診断表示自体は Wireframe や輪郭用の描画先を持たない Graph でも選択できる
+            if (m_view == 0)
+            {
+                result = createWarpVariant("LightView", "ps_main", m_warpLightView, "CUE_WARP_LIGHT_VIEW=1");
+                if (!result.has_value())
+                {
+                    return result;
+                }
+                result = createWarpVariant("LightViewWithoutShadows", "ps_without_shadows",
+                                           m_warpLightViewWithoutShadows, "CUE_WARP_LIGHT_VIEW=1");
+                if (!result.has_value())
+                {
+                    return result;
+                }
+                result = createWarpVariant("MaterialView", "ps_without_shadows", m_warpMaterialView,
+                                           "CUE_WARP_MATERIAL_VIEW=1");
+                if (!result.has_value())
+                {
+                    return result;
+                }
+            }
+        }
+        if (m_view == 0 && m_graph->picking)
+        {
+            auto picking = m_graph->picking->setup_targets(a_builder, pipeline, mesh_pixel_shader(textureSlots));
+            if (!picking.has_value())
+            {
+                return picking;
+            }
+        }
+        if (m_graph->options.enableRayLighting)
+        {
+            // DXR 専用の Root を使う場合だけ、対応する間接描画署名を選ぶ
+            auto rayRoot = root;
+            rayRoot.name += ".DXR";
+            append_ray_inputs(rayRoot, ShaderVisibility::Pixel, true);
+            auto signature = a_builder.create_root_signature(std::move(rayRoot));
+            auto desc = mesh_pixel_shader(textureSlots, false, targets.motion.is_valid());
+            desc.name += ".DXR";
+            desc.targetProfile = "ps_6_5";
+            desc.defines.emplace_back("CUE_RAY_LIGHTING=1");
+            auto shader = a_builder.create_shader_blob(std::move(desc));
+            if (!signature.has_value() || !shader.has_value())
+            {
+                return m_graph->setup_failure(OptionalPipeline::InlineRayTracing,
+                                              signature.has_value() ? *shader.try_error() : *signature.try_error());
+            }
+            auto ray = pipeline;
+            ray.name += ".DXR";
+            ray.rootSignature = signature.take_value();
+            ray.pixelShader = shader.take_value();
+            auto created = a_builder.create_graphics_pipeline(std::move(ray));
+            if (!created.has_value())
+            {
+                return m_graph->setup_failure(OptionalPipeline::InlineRayTracing, *created.try_error());
+            }
+            m_ray = created.take_value();
+            auto indirect = scene.resources->pipelines.create_mesh_command_signature(m_ray, 0);
+            if (!indirect.has_value())
+            {
+                return m_graph->setup_failure(OptionalPipeline::InlineRayTracing, *indirect.try_error());
+            }
+            m_raySignature = indirect.take_value();
+        }
+        // Masked が同じテーブルに含まれる場合は元の PS を使い、透明部分の深度書き込みを防ぐ
+        auto opaqueDesc = mesh_pixel_shader(textureSlots, false, targets.motion.is_valid());
+        opaqueDesc.name = "MeshPass.Opaque.PS";
+        opaqueDesc.entryPoint = "ps_opaque";
+        auto opaqueShader = a_builder.create_shader_blob(std::move(opaqueDesc));
+        if (!opaqueShader.has_value())
+        {
+            return Result<void>::failure(*opaqueShader.try_error());
+        }
+        auto opaquePipeline = pipeline;
+        opaquePipeline.name += ".EarlyDepth";
+        opaquePipeline.pixelShader = opaqueShader.take_value();
+        auto opaque = a_builder.create_graphics_pipeline(std::move(opaquePipeline));
+        if (!opaque.has_value())
+        {
+            return Result<void>::failure(*opaque.try_error());
+        }
+        m_opaque = opaque.take_value();
         if (m_graph->options.enableMeshShader)
         {
             auto meshPipeline = setup_mesh_shader(a_builder, std::move(root), pipeline);
             if (!meshPipeline.has_value())
             {
-                return meshPipeline;
+                return m_graph->setup_failure(OptionalPipeline::MeshShader, *meshPipeline.try_error());
             }
         }
         if (m_graph->options.enableDeferred)
         {
-            auto geometry = a_builder.create_shader_blob(mesh_pixel_shader(textureSlots, true));
+            auto geometry = a_builder.create_shader_blob(mesh_pixel_shader(textureSlots, true, targets.motion.is_valid()));
             if (!geometry.has_value())
             {
                 return Result<void>::failure(*geometry.try_error());
@@ -6168,11 +7802,34 @@ class MeshPass final : public FrameGraphPass
             pipeline.name += ".GBuffer";
             pipeline.pixelShader = geometry.take_value();
             pipeline.renderTargetFormat = k_gBufferFormat;
-            pipeline.additionalRenderTargetFormats = {k_gBufferFormat};
+            pipeline.additionalRenderTargetFormats = {
+                k_gBufferFormat, k_gBufferFormat, k_gBufferFormat, k_gBufferFormat, k_gBufferFormat};
+            if (targets.motion.is_valid())
+            {
+                pipeline.additionalRenderTargetFormats.push_back(k_gBufferFormat);
+            }
             auto deferred = createPipelines(pipeline, m_deferred, m_deferredWireframe);
             if (!deferred.has_value())
             {
                 return deferred;
+            }
+            if (scene.resources->device.is_warp())
+            {
+                auto desc = mesh_pixel_shader(textureSlots, true, targets.motion.is_valid());
+                desc.defines.push_back("CUE_WARP_MATERIAL_SAMPLER=1");
+                auto shader = a_builder.create_shader_blob(std::move(desc));
+                if (!shader.has_value())
+                {
+                    return Result<void>::failure(*shader.try_error());
+                }
+                auto variant = pipeline;
+                variant.name += ".WarpFilter";
+                variant.pixelShader = shader.take_value();
+                auto result = createPipelines(variant, m_warpGBuffer.solid, m_warpGBuffer.wireframe);
+                if (!result.has_value())
+                {
+                    return result;
+                }
             }
         }
         if (m_graph->options.enableModern)
@@ -6198,13 +7855,15 @@ class MeshPass final : public FrameGraphPass
             auto modern = createPipelines(pipeline, m_visibility, m_visibilityWireframe);
             if (!modern.has_value())
             {
-                return modern;
+                return m_graph->setup_failure(OptionalPipeline::Modern, *modern.try_error());
             }
         }
         // Forward と GBuffer の Root Layout は共通なので、同じ間接 Command Signature を使う
         auto signature = scene.resources->pipelines.create_mesh_command_signature(m_pipeline, 0);
         if (!signature.has_value())
+        {
             return Result<void>::failure(*signature.try_error());
+        }
         m_signature = signature.take_value();
         return Result<void>::success();
     }
@@ -6212,9 +7871,31 @@ class MeshPass final : public FrameGraphPass
     /// @brief 描画先と Compute の書き込み結果を Graph に宣言する
     Result<void> describe_resources(FrameGraphBuilder &a_builder) override
     {
+        if (m_coverage.is_valid())
+        {
+            auto mask = a_builder.use(m_graph->diagnosticMask, FrameGraphAccess::Write,
+                                      FrameGraphResourceState::RenderTarget);
+            if (!mask.has_value())
+            {
+                return mask;
+            }
+        }
         const auto &buffers = m_graph->buffers[m_view];
         const auto &clusters = m_graph->clusters[m_view];
         const auto &targets = m_graph->targets[m_view];
+        if (targets.motion.is_valid())
+        {
+            auto written = a_builder.use(targets.motion, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+            if (!written.has_value())
+            {
+                return written;
+            }
+            auto surfaces = targets.describe_post_surfaces(a_builder);
+            if (!surfaces.has_value())
+            {
+                return surfaces;
+            }
+        }
         const auto sceneInputState = m_graph->options.enableMeshShader ? FrameGraphResourceState::ShaderRead
                                                                       : FrameGraphResourceState::NonPixelShaderRead;
         const std::array uses = {
@@ -6223,8 +7904,7 @@ class MeshPass final : public FrameGraphPass
             FrameGraphUse{buffers[Transforms], FrameGraphAccess::Read, sceneInputState},
             FrameGraphUse{buffers[Candidates], FrameGraphAccess::Read, sceneInputState},
             FrameGraphUse{buffers[Instances], FrameGraphAccess::Read, sceneInputState},
-            FrameGraphUse{buffers[LightingTransforms], FrameGraphAccess::Read,
-                          FrameGraphResourceState::NonPixelShaderRead},
+            FrameGraphUse{buffers[LightingTransforms], FrameGraphAccess::Read, sceneInputState},
             FrameGraphUse{buffers[Lights], FrameGraphAccess::Read,
                           FrameGraphResourceState::PixelShaderRead},
             FrameGraphUse{clusters.ranges, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead},
@@ -6238,7 +7918,9 @@ class MeshPass final : public FrameGraphPass
         {
             auto used = a_builder.use(use.resource, use.access, use.state);
             if (!used.has_value())
+            {
                 return used;
+            }
         }
         auto shadow = a_builder.use(m_graph->shadowAtlas, FrameGraphAccess::Read,
                                     FrameGraphResourceState::PixelShaderRead);
@@ -6248,7 +7930,7 @@ class MeshPass final : public FrameGraphPass
         }
         if (m_graph->options.enableDeferred)
         {
-            for (const auto target : targets.gBuffer)
+            for (const auto target : targets.surface_targets())
             {
                 auto used = a_builder.use(target, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
                 if (!used.has_value())
@@ -6296,6 +7978,10 @@ class MeshPass final : public FrameGraphPass
         {
             return a_builder.use(m_graph->buffers[0][Candidates], FrameGraphAccess::Read, sceneInputState);
         }
+        if (m_graph->picking)
+        {
+            return m_graph->picking->describe_targets(a_builder);
+        }
         return Result<void>::success();
     }
 
@@ -6319,7 +8005,7 @@ class MeshPass final : public FrameGraphPass
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "MeshPass.modern_disabled"});
         }
-        if (m_view != 0 || m_graph->options.shouldClearPrimaryColor)
+        if (m_view != 0 || m_graph->options.shouldClearPrimaryColor || m_graph->options.enablePostProcessing)
         {
             auto color = a_context.clear_render_target(targets.color, m_clearColor);
             if (!color.has_value())
@@ -6329,22 +8015,103 @@ class MeshPass final : public FrameGraphPass
         }
         auto *native = dynamic_cast<dx12::DX12FrameGraphContext *>(&a_context);
         if (!native)
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshPass.context"});
-        const auto &frame = m_graph->frames[a_context.frame_index()];
+        }
+        auto &frame = m_graph->frames[a_context.frame_index()];
+        // 非対応時や描画候補がない場合に、前回のレート画像を表示しない
+        frame.shadingRateImages[m_view].appliedRate = SceneShadingRate::Full;
+        frame.shadingRateImages[m_view].appliedRect = {};
         auto wireframe = isDeferred ? m_deferredWireframe : m_wireframe;
         auto solid = isDeferred ? m_deferred : m_pipeline;
+        if (!isModern && (!frame.usesMeshShader || m_graph->materialFilters.heap))
+        {
+            const bool useOpaque =
+                !isDeferred && views.useLogDepthBatches && frame.materials && !frame.materials->hasMasked;
+            if (useOpaque)
+            {
+                solid = m_opaque;
+            }
+            // 毎フレーム View ごとに選び直し、特殊化できない組み合わせは通常の PS に戻す
+            if (m_withoutShadows.solid.is_valid())
+            {
+                const bool shadows = (frame.lighting.flags & k_shadowEnabledMask) != 0;
+                const auto display = m_view == 0 ? views.primaryDisplay : SceneDisplay::Lit;
+                const WarpPipelines *selected = nullptr;
+                if (isDeferred)
+                {
+                    selected = &m_warpGBuffer;
+                }
+                else if (frame.usesDefaultMaterialOnly && (frame.lighting.flags & k_decalsEnabled) == 0)
+                {
+                    selected = shadows ? &m_defaultMaterial : &m_defaultMaterialWithoutShadows;
+                }
+                else if (display == SceneDisplay::Lit || display == SceneDisplay::ShadingRate)
+                {
+                    selected = shadows ? &m_warpLit : &m_warpLitWithoutShadows;
+                }
+                else if (display == SceneDisplay::DirectLight || display == SceneDisplay::IndirectLight)
+                {
+                    selected = shadows ? &m_warpLightView : &m_warpLightViewWithoutShadows;
+                }
+                else if (is_material_display(display, m_graph->options.enablePostProcessing))
+                {
+                    selected = &m_warpMaterialView;
+                }
+                else if (!shadows && !useOpaque)
+                {
+                    selected = &m_withoutShadows;
+                }
+                if (selected && selected->solid.is_valid())
+                {
+                    solid = selected->solid;
+                    wireframe = selected->wireframe;
+                }
+            }
+        }
         if (isModern)
         {
             wireframe = m_visibilityWireframe;
             solid = m_visibility;
         }
-        const auto pipelineHandle = wireframe.is_valid() && views.isWireframe ? wireframe : solid;
+        // 重複表示は通常の間接コマンドを使い、深度テスト前の重なりを Mask に記録する
+        const bool coverage = m_graph->counts_coverage(m_view);
+        if (coverage)
+        {
+            auto cleared = a_context.clear_render_target(m_graph->diagnosticMask, {});
+            if (!cleared.has_value())
+            {
+                return cleared;
+            }
+        }
+        const bool trace = frame.rays.shade && !coverage && !isDeferred && !isModern && !frame.usesMeshShader &&
+                           !views.isWireframe && (m_view != 0 || views.primaryDisplay == SceneDisplay::Lit);
+        if (trace)
+        {
+            solid = m_ray;
+        }
+        const auto pipelineHandle = coverage ? m_coverage :
+            (wireframe.is_valid() && views.isWireframe ? wireframe : solid);
         auto pipeline = a_context.set_graphics_pipeline(pipelineHandle);
         if (!pipeline.has_value())
+        {
             return pipeline;
-        const auto colorTarget = isModern ? targets.visibility : targets.color;
-        auto boundTargets = isDeferred && !isModern ? a_context.set_render_targets(targets.gBuffer, targets.depth)
-                                                     : a_context.set_render_targets(colorTarget, targets.depth);
+        }
+        if (targets.motion.is_valid())
+        {
+            for (const auto image : {targets.motion, targets.postSurface, targets.indirectShare})
+            {
+                auto cleared = a_context.clear_render_target(image, {});
+                if (!cleared.has_value())
+                {
+                    return cleared;
+                }
+            }
+        }
+        auto boundTargets = coverage ? a_context.set_render_target(m_graph->diagnosticMask) :
+            isModern ? a_context.set_render_targets(targets.visibility, targets.depth) :
+            isDeferred ? a_context.set_render_targets(targets.geometry_targets(), targets.depth) :
+                         targets.bind_forward(a_context);
         if (!boundTargets.has_value())
         {
             return boundTargets;
@@ -6361,7 +8128,7 @@ class MeshPass final : public FrameGraphPass
         else if (isDeferred)
         {
             // メモリを Alias した直後も両 RTV を初期化し、背景の材質モデルを 0 に戻す
-            for (const auto gBuffer : targets.gBuffer)
+            for (const auto gBuffer : targets.surface_targets())
             {
                 auto initialized = a_context.clear_render_target(gBuffer, {});
                 if (!initialized.has_value())
@@ -6373,7 +8140,9 @@ class MeshPass final : public FrameGraphPass
         auto clear = a_context.clear_depth(targets.depth, 1.0f);
         const auto *camera = m_graph->camera(m_view);
         if (!clear.has_value() || frame.candidateCounts[m_view] == 0 || !camera)
+        {
             return clear;
+        }
         auto inputs = bind_scene_inputs(a_context, frame, *camera);
         if (!inputs.has_value())
         {
@@ -6383,21 +8152,55 @@ class MeshPass final : public FrameGraphPass
         auto *arguments = native->indirect_buffer(buffers[Arguments]);
         auto *counts = native->indirect_buffer(buffers[CommandCounts]);
         if (!arguments || !counts)
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "MeshPass.indirect_buffers"});
+        }
+        if (native->captures_statistics() && !frame.pages.empty())
+        {
+            auto capture = native->capture_draws(buffers[CommandCounts], static_cast<std::uint32_t>(frame.pages.size()),
+                                                  frame.candidateCounts[m_view]);
+            if (!capture.has_value())
+            {
+                return capture;
+            }
+        }
         auto outputFormat = isDeferred ? k_gBufferFormat : m_format;
         if (isModern)
         {
             outputFormat = k_visibilityFormat;
         }
-        auto indexed = native->record_external_graphics(
-            outputFormat,
-            [&](ID3D12GraphicsCommandList &a_list)
+        // Visibility ID や GBuffer、デバッグ表示を粗くしない。UI 前には Scope が通常レートを復帰する
+        std::optional<dx12::SceneRateScope> shadingRate;
+        if (!isModern && !isDeferred && !views.isWireframe &&
+            (m_view != 0 || views.primaryDisplay == SceneDisplay::Lit || views.primaryDisplay == SceneDisplay::ShadingRate))
+        {
+            auto applied = shadingRate.emplace().apply(*m_graph->scene->resources->device.device(), native->command_list(),
+                                             views.shadingRate, m_graph->scene->shadingRateTier,
+                                             m_graph->scene->shadingRateTile, m_graph->current.views[m_view].width,
+                                             m_graph->current.views[m_view].height,
+                                             frame.shadingRateImages[m_view]);
+            if (!applied.has_value())
             {
+                return applied;
+            }
+        }
+        const auto recordIndexed = [&](ID3D12GraphicsCommandList &a_list, bool a_picking)
+            {
+                if (a_picking)
+                {
+                    m_graph->picking->set_viewport(a_list, a_context);
+                }
                 // Copy の完了後に公開した不変資源を Frame が保持し、COMMON は読取時に昇格する
-                if (!isModern)
+                if (!isModern || a_picking || coverage)
                 {
                     bind_materials(a_list, frame, true);
                 }
+                const bool useRay = trace && !a_picking;
+                if (useRay)
+                {
+                    bind_ray_inputs(a_list, frame.rays, m_graph->materialFilters.heap ? 14 : 13, false);
+                }
+                auto *signature = useRay ? m_raySignature.Get() : m_signature.Get();
                 a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 for (std::size_t index = 0; index < frame.pages.size(); ++index)
                 {
@@ -6413,24 +8216,50 @@ class MeshPass final : public FrameGraphPass
                     {
                         auto *buffer = dynamic_cast<dx12::DX12GpuResource *>(draw.vertices[stream].resource);
                         if (!buffer)
+                        {
                             return Result<void>::failure({ErrorCategory::InvalidState, "MeshPass.vertex_stream"});
+                        }
                         vertices[stream] = {buffer->resource()->GetGPUVirtualAddress(), draw.vertices[stream].byteSize,
                                             draw.vertices[stream].stride};
                     }
                     auto *indexBuffer = dynamic_cast<dx12::DX12GpuResource *>(draw.indices.resource);
                     if (!indexBuffer)
+                    {
                         return Result<void>::failure({ErrorCategory::InvalidState, "MeshPass.index_stream"});
+                    }
                     const D3D12_INDEX_BUFFER_VIEW indexView{
                         indexBuffer->resource()->GetGPUVirtualAddress(), draw.indices.byteSize,
                         draw.indexFormat == MeshIndexFormat::Uint16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
                     a_list.IASetVertexBuffers(0, static_cast<UINT>(vertices.size()), vertices.data());
                     a_list.IASetIndexBuffer(&indexView);
-                    a_list.ExecuteIndirect(m_signature.Get(), page.maxCommands, arguments,
+                    a_list.ExecuteIndirect(signature, page.maxCommands, arguments,
                                            page.gpu.firstCommand * sizeof(IndirectDraw), counts,
                                            index * sizeof(std::uint32_t));
                 }
                 return Result<void>::success();
-            });
+            };
+        auto indexed = native->record_external_graphics(coverage ? k_coverageFormat : outputFormat,
+            [&](ID3D12GraphicsCommandList &a_list) { return recordIndexed(a_list, false); });
+        // 選択要求時だけ同じ間接引数とマスクを再使用する。専用描画を使う形状は CPU 側へ戻す
+        if (indexed.has_value() && m_view == 0 && m_graph->picking && views.primaryPick &&
+            !frame.usesMeshShader && frame.skinnedDraws.empty() && frame.translucentDraws.empty() &&
+            !views.isWireframe)
+        {
+            shadingRate.reset();
+            auto pick = m_graph->picking->bind(a_context, *m_graph->scene->resources->device.device(),
+                views.primaryPick, frame.transformObjects, m_graph->scene->active->snapshot.objects.size());
+            if (!pick.has_value())
+            {
+                return pick;
+            }
+            pick = bind_scene_inputs(a_context, frame, *camera);
+            if (!pick.has_value())
+            {
+                return pick;
+            }
+            return native->record_external_graphics(GpuTextureFormat::Rgba32Float,
+                [&](ID3D12GraphicsCommandList &a_list) { return recordIndexed(a_list, true); });
+        }
         if (!indexed.has_value() || !frame.usesMeshShader)
         {
             return indexed;
@@ -6439,12 +8268,37 @@ class MeshPass final : public FrameGraphPass
         const bool useAmplification = frame.meshletCullFlags != 0;
         const bool cullTriangles = views.gpuMeshletTriangleCulling;
         const auto &meshPipelines = useAmplification ? m_meshCullPipelines : m_meshPipelines;
-        auto meshPipeline = a_context.set_graphics_pipeline(meshPipelines[cullTriangles]);
+        auto selectedMesh = meshPipelines[cullTriangles];
+        if (coverage)
+        {
+            selectedMesh = m_meshCoverage[useAmplification][cullTriangles];
+        }
+        else if (m_graph->materialFilters.heap)
+        {
+            // 材質診断では影を評価しない。通常表示と照明診断はそのフレームで影を使う場合だけ影付き版を選ぶ
+            const bool shadows = (frame.lighting.flags & k_shadowEnabledMask) != 0;
+            const auto display = m_view == 0 ? views.primaryDisplay : SceneDisplay::Lit;
+            if (display == SceneDisplay::DirectLight || display == SceneDisplay::IndirectLight)
+            {
+                const auto &lights = shadows ? m_meshLightView : m_meshLightViewWithoutShadows;
+                selectedMesh = lights[useAmplification][cullTriangles];
+            }
+            else if (is_material_display(display, m_graph->options.enablePostProcessing))
+            {
+                selectedMesh = m_meshMaterialView[useAmplification][cullTriangles];
+            }
+            else if (!shadows)
+            {
+                selectedMesh = m_meshWithoutShadows[useAmplification][cullTriangles];
+            }
+        }
+        auto meshPipeline = a_context.set_graphics_pipeline(selectedMesh);
         if (!meshPipeline.has_value())
         {
             return meshPipeline;
         }
-        auto meshTargets = a_context.set_render_targets(targets.color, targets.depth);
+        auto meshTargets = coverage ? a_context.set_render_target(m_graph->diagnosticMask)
+                                    : targets.bind_forward(a_context);
         if (!meshTargets.has_value())
         {
             return meshTargets;
@@ -6471,19 +8325,20 @@ class MeshPass final : public FrameGraphPass
         {
             a_root.parameters[index].visibility = ShaderVisibility::All;
         }
-        a_root.parameters[k_lightingTransformsRootIndex].visibility = ShaderVisibility::Mesh;
+        a_root.parameters[k_lightingTransformsRootIndex].visibility = ShaderVisibility::All;
         a_root.parameters.resize(k_meshSrvsRootIndex);
         for (std::uint32_t shaderRegister = 4; shaderRegister <= 9; ++shaderRegister)
         {
             a_root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Mesh, shaderRegister});
         }
         a_root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Amplification, 10});
-        // AS の Hi-Z と MS の面判定で同じ View の幅と高さを使う
-        a_root.parameters.push_back({RootParameterType::Constants, ShaderVisibility::All, 5, 0, 4});
+        // カリングの入力を 2 DWORD にまとめ、Sampler Table を含めて Root を 64 DWORD 以内に収める
+        a_root.parameters.push_back({RootParameterType::Constants, ShaderVisibility::All, 5, 0, 2});
         a_root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Amplification, 11});
         a_root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Amplification, 12});
         a_root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Amplification, 13});
         a_root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Amplification, 14});
+        m_graph->materialFilters.append(a_root);
         auto root = a_builder.create_root_signature(std::move(a_root));
         if (!root.has_value())
         {
@@ -6496,9 +8351,48 @@ class MeshPass final : public FrameGraphPass
             return Result<void>::failure(*amplification.try_error());
         }
         // 同じ Texture Table 枠数で、候補 ID を受け取る Mesh 専用の Forward PS を選ぶ
-        auto pixelDesc = mesh_pixel_shader(m_graph->scene->texturePool.slot_count());
+        auto pixelDesc = mesh_pixel_shader(m_graph->scene->texturePool.slot_count(), false,
+                                           m_graph->options.enablePostProcessing);
         pixelDesc.name = "Scene.MeshShader.PS";
         pixelDesc.entryPoint = "ps_mesh_slim";
+        // PS は各モードで一度だけ作成し、AS の有無と面カリングの全組み合わせで使い回す
+        struct WarpMeshVariant final
+        {
+            const char *suffix;
+            const char *entry;
+            const char *mode;
+            meshVariants &pipelines;
+            ShaderBlobHandle shader{};
+        };
+        std::array variants{
+            WarpMeshVariant{".WithoutShadows", "ps_mesh_without_shadows", "CUE_WARP_LIT=1", m_meshWithoutShadows},
+            WarpMeshVariant{".LightView", "ps_mesh_slim", "CUE_WARP_LIGHT_VIEW=1", m_meshLightView},
+            WarpMeshVariant{".LightViewWithoutShadows", "ps_mesh_without_shadows", "CUE_WARP_LIGHT_VIEW=1",
+                            m_meshLightViewWithoutShadows},
+            WarpMeshVariant{".MaterialView", "ps_mesh_slim", "CUE_WARP_MATERIAL_VIEW=1", m_meshMaterialView}};
+        if (m_graph->materialFilters.heap)
+        {
+            pixelDesc.defines.emplace_back("CUE_WARP_MATERIAL_SAMPLER=1");
+            for (auto &variant : variants)
+            {
+                // 副 View は通常表示だけを使う
+                if (m_view != 0 && &variant.pipelines != &m_meshWithoutShadows)
+                {
+                    continue;
+                }
+                auto desc = pixelDesc;
+                desc.name += variant.suffix;
+                desc.entryPoint = variant.entry;
+                desc.defines.emplace_back(variant.mode);
+                auto shader = a_builder.create_shader_blob(std::move(desc));
+                if (!shader.has_value())
+                {
+                    return Result<void>::failure(*shader.try_error());
+                }
+                variant.shader = shader.take_value();
+            }
+            pixelDesc.defines.emplace_back("CUE_WARP_LIT=1");
+        }
         auto pixel = a_builder.create_shader_blob(std::move(pixelDesc));
         if (!pixel.has_value())
         {
@@ -6551,6 +8445,32 @@ class MeshPass final : public FrameGraphPass
                     return Result<void>::failure(*pipeline.try_error());
                 }
                 pipelines[cullTriangles] = pipeline.take_value();
+                for (auto &variant : variants)
+                {
+                    if (!variant.shader.is_valid())
+                    {
+                        continue;
+                    }
+                    auto desc = a_pipeline;
+                    desc.name += variant.suffix;
+                    desc.pixelShader = variant.shader;
+                    auto result = a_builder.create_graphics_pipeline(std::move(desc));
+                    if (!result.has_value())
+                    {
+                        return Result<void>::failure(*result.try_error());
+                    }
+                    variant.pipelines[useAmplification][cullTriangles] = result.take_value();
+                }
+                if (m_coverage.is_valid())
+                {
+                    auto count = create_coverage_pipeline(a_builder, a_pipeline,
+                        m_graph->scene->texturePool.slot_count(), true);
+                    if (!count.has_value())
+                    {
+                        return Result<void>::failure(*count.try_error());
+                    }
+                    m_meshCoverage[useAmplification][cullTriangles] = count.take_value();
+                }
             }
         }
         // 全 Variant の Root に合わせた Command Signature を、間接描画のレイアウトを変えずに使う
@@ -6569,16 +8489,20 @@ class MeshPass final : public FrameGraphPass
                                    const RenderCameraData &a_camera, bool a_bindMeshCullInputs = false,
                                    bool a_cullTriangles = false)
     {
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        auto viewport = a_context.set_viewport_scissor(m_graph->current.views[m_view].width, m_graph->current.views[m_view].height);
         if (!viewport.has_value())
+        {
             return viewport;
+        }
         const auto &buffers = m_graph->buffers[m_view];
         const std::array srvs = {buffers[Transforms], m_graph->candidate_buffer(a_frame, m_view), buffers[Instances]};
         for (std::uint32_t index = 0; index < srvs.size(); ++index)
         {
             auto bound = a_context.bind_buffer_srv(srvs[index], index + 1);
             if (!bound.has_value())
+            {
                 return bound;
+            }
         }
         if (a_bindMeshCullInputs)
         {
@@ -6605,8 +8529,12 @@ class MeshPass final : public FrameGraphPass
             // Occluder がいない View は Build も実行されず、この Frame に有効な Depth が存在しない
             const auto flags = a_frame.occluders[m_view].empty()
                 ? a_frame.meshletCullFlags & ~k_meshletOcclusionCull : a_frame.meshletCullFlags;
-            const std::array constants{flags, a_context.width(), a_context.height(),
-                                       static_cast<std::uint32_t>(targets.hiZLevels.size())};
+            // D3D12 の最大 16384² でも先頭段は 4096²、階層の全要素数は 27 bit に収まる
+            // 1～16384 の各辺を 0 起点の 14 bit とし、上位 4 bit に判定フラグを格納する
+            static_assert((k_meshletFrustumCull | k_meshletConeCull | k_meshletOcclusionCull) < 16u);
+            const auto dimensions = (a_context.width() - 1u) | ((a_context.height() - 1u) << 14u);
+            const std::array constants{dimensions | (flags << 28u),
+                static_cast<std::uint32_t>(targets.hiZLevels.size()) | (targets.previousDepthOffset << 5)};
             auto cullFlags = a_context.set_root_constants(k_meshCullFlagsRootIndex, constants);
             if (!cullFlags.has_value())
             {
@@ -6635,7 +8563,9 @@ class MeshPass final : public FrameGraphPass
         {
             return bound;
         }
-        const auto lighting = lighting_for_view(a_frame, a_camera, clusters.parameters[a_context.frame_index()]);
+        auto lighting = lighting_for_view(a_frame, a_camera, clusters.parameters[a_context.frame_index()]);
+        lighting.displayAndFilter = pack_display_and_filter(m_graph->scene->active->views, m_view,
+                                                            a_frame.motionOffsets[m_view]);
         const auto packed = std::bit_cast<std::array<std::uint32_t, k_lightingDwordCount>>(lighting);
         return a_context.set_root_constants(k_lightingRootIndex, packed);
     }
@@ -6646,8 +8576,8 @@ class MeshPass final : public FrameGraphPass
         const auto &materials = *a_frame.materials;
         auto *heap = (a_frame.lighting.flags & k_shadowEnabledMask) != 0 || a_frame.specularIbl[2] > 0.0f
             ? a_frame.shadowTextureHeap.Get() : materials.textures->heap.Get();
-        ID3D12DescriptorHeap *heaps[] = {heap};
-        a_list.SetDescriptorHeaps(1, heaps);
+        const auto samplerRoot = a_bindsSpecular ? 13u : k_meshCullCandidatesRootIndex + 1u;
+        m_graph->materialFilters.bind(a_list, heap, samplerRoot, m_graph->scene->active->views.textureFilter);
         a_list.SetGraphicsRootShaderResourceView(4, materials.records->resource()->GetGPUVirtualAddress());
         a_list.SetGraphicsRootDescriptorTable(5, heap->GetGPUDescriptorHandleForHeapStart());
         if (a_bindsSpecular)
@@ -6670,7 +8600,7 @@ class MeshPass final : public FrameGraphPass
         }
         const bool usesMeshletCulling = a_frame.meshletCullFlags != 0;
         TimingTraceScope scope(usesMeshletCulling ? "Scene.MeshShader.CullSubmit" : "Scene.MeshShader.Submit");
-        return a_context.record_external_graphics(m_format, [&](ID3D12GraphicsCommandList &a_list)
+        return a_context.record_external_graphics(m_graph->counts_coverage(m_view) ? k_coverageFormat : m_format, [&](ID3D12GraphicsCommandList &a_list)
         {
 #if !defined(CUE_SHIPPING)
             PIXScopedEvent(&a_list, PIX_COLOR_DEFAULT, "%s",
@@ -6719,8 +8649,32 @@ class MeshPass final : public FrameGraphPass
     std::size_t m_view;
     PipelineStateHandle m_pipeline;
     PipelineStateHandle m_wireframe;
+    PipelineStateHandle m_coverage;
+    PipelineStateHandle m_ray;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_raySignature;
+    PipelineStateHandle m_opaque;
+    struct WarpPipelines final
+    {
+        PipelineStateHandle solid;
+        PipelineStateHandle wireframe;
+    };
+    WarpPipelines m_withoutShadows;
+    WarpPipelines m_defaultMaterial;
+    WarpPipelines m_defaultMaterialWithoutShadows;
+    WarpPipelines m_warpLit;
+    WarpPipelines m_warpLitWithoutShadows;
+    WarpPipelines m_warpLightView;
+    WarpPipelines m_warpLightViewWithoutShadows;
+    WarpPipelines m_warpMaterialView;
+    WarpPipelines m_warpGBuffer;
     std::array<PipelineStateHandle, 2> m_meshPipelines;
     std::array<PipelineStateHandle, 2> m_meshCullPipelines;
+    using meshVariants = std::array<std::array<PipelineStateHandle, 2>, 2>;
+    meshVariants m_meshCoverage{};
+    meshVariants m_meshMaterialView{};
+    meshVariants m_meshLightView{};
+    meshVariants m_meshWithoutShadows{};
+    meshVariants m_meshLightViewWithoutShadows{};
     PipelineStateHandle m_deferred;
     PipelineStateHandle m_deferredWireframe;
     PipelineStateHandle m_visibility;
@@ -6767,7 +8721,7 @@ class DirectMeshPass final : public FrameGraphPass
         RootSignatureDesc root;
         root.name = std::string(name()) + ".Root";
         root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 2, 0, 2},
-                           {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, k_lightingDwordCount},
+                           {RootParameterType::Constants, ShaderVisibility::All, 1, 0, k_lightingDwordCount},
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 3},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 0, 1, textureSlots - 1},
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 69},
@@ -6778,7 +8732,8 @@ class DirectMeshPass final : public FrameGraphPass
                            {RootParameterType::ShaderResource, ShaderVisibility::Vertex, 74},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 0, 2},
                            {RootParameterType::Constants, ShaderVisibility::Pixel, 3, 0, 4}};
-        root.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+        root.samplers = material_samplers();
+        m_graph->materialFilters.append(root);
         auto signature = a_builder.create_root_signature(std::move(root));
         if (!signature.has_value())
         {
@@ -6790,13 +8745,18 @@ class DirectMeshPass final : public FrameGraphPass
         {
             return Result<void>::failure(*vertex.try_error());
         }
-        auto pixelDesc = mesh_pixel_shader(textureSlots);
+        auto pixelDesc = mesh_pixel_shader(textureSlots, false,
+                                           !m_isTranslucent && m_graph->options.enablePostProcessing);
         if (m_isTranslucent)
         {
             pixelDesc.name = std::string(name()) + ".PS";
             pixelDesc.entryPoint = "ps_translucent";
+            if (m_graph->options.enablePostProcessing)
+            {
+                pixelDesc.defines.emplace_back("CUE_POST_SURFACES=1");
+            }
         }
-        auto pixel = a_builder.create_shader_blob(std::move(pixelDesc));
+        auto pixel = a_builder.create_shader_blob(pixelDesc);
         if (!pixel.has_value())
         {
             return Result<void>::failure(*pixel.try_error());
@@ -6808,6 +8768,15 @@ class DirectMeshPass final : public FrameGraphPass
         pipeline.vertexShader = vertex.take_value();
         pipeline.pixelShader = pixel.take_value();
         pipeline.renderTargetFormat = m_format;
+        if (m_graph->options.enablePostProcessing)
+        {
+            if (!m_isTranslucent)
+            {
+                pipeline.additionalRenderTargetFormats.push_back(k_gBufferFormat);
+            }
+            pipeline.additionalRenderTargetFormats.push_back(k_postSurfaceFormat);
+            pipeline.additionalRenderTargetFormats.push_back(k_shareFormat);
+        }
         pipeline.isDepthEnabled = true;
         pipeline.isDepthWriteEnabled = !m_isTranslucent;
         pipeline.isAlphaBlendEnabled = m_isTranslucent;
@@ -6821,9 +8790,25 @@ class DirectMeshPass final : public FrameGraphPass
         {
             return Result<void>::failure(*created.try_error());
         }
+        if (m_graph->scene->resources->device.is_warp())
+        {
+            auto lit = create_warp_pipeline(a_builder, pipeline, std::move(pixelDesc), ".WarpLit",
+                                            {"CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"});
+            if (!lit.has_value())
+            {
+                return Result<void>::failure(*lit.try_error());
+            }
+            m_warpLit = lit.take_value();
+        }
         m_pipeline = created.take_value();
         if (m_view == 0 && m_graph->options.enablePrimaryDebug)
         {
+            auto coverage = create_coverage_pipeline(a_builder, pipeline, textureSlots);
+            if (!coverage.has_value())
+            {
+                return Result<void>::failure(*coverage.try_error());
+            }
+            m_coverage = coverage.take_value();
             pipeline.name += ".Wireframe";
             pipeline.isWireframe = true;
             auto wireframe = a_builder.create_graphics_pipeline(std::move(pipeline));
@@ -6839,7 +8824,32 @@ class DirectMeshPass final : public FrameGraphPass
     /// @brief 静的描画後の色と深度を使い、粒子にも変形後の深度を渡す
     Result<void> describe_resources(FrameGraphBuilder &a_builder) override
     {
+        if (m_coverage.is_valid())
+        {
+            auto mask = a_builder.use(m_graph->diagnosticMask, FrameGraphAccess::Write,
+                                      FrameGraphResourceState::RenderTarget);
+            if (!mask.has_value())
+            {
+                return mask;
+            }
+        }
         const auto &targets = m_graph->targets[m_view];
+        if (targets.motion.is_valid())
+        {
+            if (!m_isTranslucent)
+            {
+                auto written = a_builder.use(targets.motion, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+                if (!written.has_value())
+                {
+                    return written;
+                }
+            }
+            auto surfaces = targets.describe_post_surfaces(a_builder);
+            if (!surfaces.has_value())
+            {
+                return surfaces;
+            }
+        }
         const auto &clusters = m_graph->clusters[m_view];
         const std::array uses{
             FrameGraphUse{targets.color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget},
@@ -6865,8 +8875,10 @@ class DirectMeshPass final : public FrameGraphPass
     {
         const auto *camera = m_graph->camera(m_view);
         const auto &frame = m_graph->frames[a_context.frame_index()];
-        if (!camera || (!m_isTranslucent && frame.skinnedDraws.empty()) ||
-            (m_isTranslucent && !m_graph->scene->active->hasTranslucentMaterials))
+        // 6 分割の GBuffer に、通常の画角で描くスキンや半透明を重ねない
+        if (!camera || (m_view == 0 && m_graph->scene->active->views.primaryDisplay == SceneDisplay::GBuffer) ||
+            (!m_isTranslucent && frame.skinnedDraws.empty()) ||
+            (m_isTranslucent && (m_graph->is_reference(m_view) || !m_graph->scene->active->hasTranslucentMaterials)))
         {
             return Result<void>::success();
         }
@@ -6886,19 +8898,39 @@ class DirectMeshPass final : public FrameGraphPass
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.SkinnedMesh.context"});
         }
         const auto &views = m_graph->scene->active->views;
-        auto selected = a_context.set_graphics_pipeline(views.isWireframe && m_wireframe.is_valid()
-                                                                ? m_wireframe : m_pipeline);
+        const bool coverage = m_graph->counts_coverage(m_view);
+        const bool warpLit = m_warpLit.is_valid() && (m_view != 0 || views.primaryDisplay == SceneDisplay::Lit);
+        auto selected = a_context.set_graphics_pipeline(coverage ? m_coverage :
+            (views.isWireframe && m_wireframe.is_valid() ? m_wireframe : (warpLit ? m_warpLit : m_pipeline)));
         if (!selected.has_value())
         {
             return selected;
         }
         const auto &targets = m_graph->targets[m_view];
-        auto bound = a_context.set_render_targets(targets.color, targets.depth);
+        // 半透明は不透明の Depth と Motion を維持し、最後に合成した反射面の情報だけを残す
+        const auto bind = [&]() -> Result<void>
+        {
+            if (coverage)
+            {
+                return a_context.set_render_target(m_graph->diagnosticMask);
+            }
+            if (!m_isTranslucent)
+            {
+                return targets.bind_forward(a_context);
+            }
+            if (targets.postSurface.is_valid())
+            {
+                return a_context.set_render_targets(
+                    std::array{targets.color, targets.postSurface, targets.indirectShare}, targets.depth);
+            }
+            return a_context.set_render_targets(targets.color, targets.depth);
+        };
+        auto bound = bind();
         if (!bound.has_value())
         {
             return bound;
         }
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        auto viewport = a_context.set_viewport_scissor(m_graph->current.views[m_view].width, m_graph->current.views[m_view].height);
         if (!viewport.has_value())
         {
             return viewport;
@@ -6913,14 +8945,15 @@ class DirectMeshPass final : public FrameGraphPass
                 return bound;
             }
         }
-        const auto lighting = lighting_for_view(frame, *camera, clusters.parameters[a_context.frame_index()]);
+        auto lighting = lighting_for_view(frame, *camera, clusters.parameters[a_context.frame_index()]);
+        lighting.displayAndFilter = pack_display_and_filter(m_graph->scene->active->views, m_view);
         const auto packed = std::bit_cast<std::array<std::uint32_t, k_lightingDwordCount>>(lighting);
         auto constants = a_context.set_root_constants(1, packed);
         if (!constants.has_value())
         {
             return constants;
         }
-        return native->record_external_graphics(m_format, [&](ID3D12GraphicsCommandList &a_list)
+        return native->record_external_graphics(coverage ? k_coverageFormat : m_format, [&](ID3D12GraphicsCommandList &a_list)
         {
             return m_isTranslucent ? record_translucent(a_list, frame, sorted, upload.get())
                                    : record_draws(a_list, frame);
@@ -6967,6 +9000,11 @@ class DirectMeshPass final : public FrameGraphPass
             }
             const auto wvp = draw.world * a_camera.view * a_frame.projections[m_view];
             objects[index] = {pack_scene_matrix(wvp), make_lighting_transform(draw.world), draw.baseColorOverride};
+            const auto &active = *m_graph->scene->active;
+            if (m_view == 0 && active.views.primaryDisplay == SceneDisplay::EntityId)
+            {
+                set_entity_color(objects[index].world, active.snapshot, draw.objectIndex);
+            }
             a_draws.push_back({depth(draw.worldCenter), index, false});
         }
         std::stable_sort(a_draws.begin(), a_draws.end(),
@@ -7033,8 +9071,7 @@ class DirectMeshPass final : public FrameGraphPass
         const auto &materials = *a_frame.materials;
         auto *heap = (a_frame.lighting.flags & k_shadowEnabledMask) != 0 || a_frame.specularIbl[2] > 0.0f
             ? a_frame.shadowTextureHeap.Get() : materials.textures->heap.Get();
-        ID3D12DescriptorHeap *heaps[]{heap};
-        a_list.SetDescriptorHeaps(1, heaps);
+        m_graph->materialFilters.bind(a_list, heap, 12, m_graph->scene->active->views.textureFilter);
         a_list.SetGraphicsRootShaderResourceView(2, materials.records->resource()->GetGPUVirtualAddress());
         a_list.SetGraphicsRootDescriptorTable(3, heap->GetGPUDescriptorHandleForHeapStart());
         const auto stride = m_graph->scene->resources->device.device()->GetDescriptorHandleIncrementSize(
@@ -7119,8 +9156,10 @@ class DirectMeshPass final : public FrameGraphPass
     std::size_t m_view;
     bool m_isTranslucent;
     std::array<std::unique_ptr<dx12::DX12GpuResource>, k_maxFrames> m_uploads;
+    PipelineStateHandle m_warpLit;
     PipelineStateHandle m_pipeline;
     PipelineStateHandle m_wireframe;
+    PipelineStateHandle m_coverage;
     GpuTextureFormat m_format = GpuTextureFormat::Rgba8Unorm;
 };
 
@@ -7157,13 +9196,15 @@ class MaterialResolvePass final : public FrameGraphPass
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 68},
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 3},
                            {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, k_lightingDwordCount},
-                           {RootParameterType::Constants, ShaderVisibility::Pixel, 3, 0, 4}};
-        root.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+                           {RootParameterType::Constants, ShaderVisibility::Pixel, 3, 0, 4},
+                           {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 69}};
+        root.samplers = material_samplers();
+        m_graph->materialFilters.append(root);
         root.isDirectResourceHeapIndexingEnabled = true;
         auto signature = a_builder.create_root_signature(std::move(root));
         if (!signature.has_value())
         {
-            return Result<void>::failure(*signature.try_error());
+            return m_graph->setup_failure(OptionalPipeline::Modern, *signature.try_error());
         }
         auto vertex = a_builder.create_shader_blob(
             {"MaterialResolve.VS", "Hlsl/FullscreenTriangle.hlsl", "vs_main", ShaderStage::Vertex});
@@ -7171,8 +9212,13 @@ class MaterialResolvePass final : public FrameGraphPass
         {
             return Result<void>::failure(*vertex.try_error());
         }
-        auto pixel = a_builder.create_shader_blob(
-            {"MaterialResolve.PS", "Hlsl/ModernVisibility.hlsl", "ps_resolve", ShaderStage::Pixel, "ps_6_6"});
+        ShaderCompileDesc resolve{"MaterialResolve.PS", "Hlsl/ModernVisibility.hlsl", "ps_resolve",
+                                  ShaderStage::Pixel, "ps_6_6"};
+        if (m_graph->options.enablePostProcessing)
+        {
+            resolve.defines.push_back("CUE_SCENE_MOTION=1");
+        }
+        auto pixel = a_builder.create_shader_blob(resolve);
         if (!pixel.has_value())
         {
             return Result<void>::failure(*pixel.try_error());
@@ -7183,11 +9229,26 @@ class MaterialResolvePass final : public FrameGraphPass
         pipeline.vertexShader = vertex.take_value();
         pipeline.pixelShader = pixel.take_value();
         pipeline.renderTargetFormat = k_gBufferFormat;
-        pipeline.additionalRenderTargetFormats = {k_gBufferFormat};
+        pipeline.additionalRenderTargetFormats = {
+                k_gBufferFormat, k_gBufferFormat, k_gBufferFormat, k_gBufferFormat, k_gBufferFormat};
+        if (m_graph->options.enablePostProcessing)
+        {
+            pipeline.additionalRenderTargetFormats.push_back(k_gBufferFormat);
+        }
+        if (m_graph->scene->resources->device.is_warp())
+        {
+            auto variant = create_warp_pipeline(a_builder, pipeline, std::move(resolve), ".WarpFilter",
+                                                {"CUE_WARP_MATERIAL_SAMPLER=1"});
+            if (!variant.has_value())
+            {
+                return m_graph->setup_failure(OptionalPipeline::Modern, *variant.try_error());
+            }
+            m_warpFilter = variant.take_value();
+        }
         auto created = a_builder.create_graphics_pipeline(std::move(pipeline));
         if (!created.has_value())
         {
-            return Result<void>::failure(*created.try_error());
+            return m_graph->setup_failure(OptionalPipeline::Modern, *created.try_error());
         }
         m_pipeline = created.take_value();
         return Result<void>::success();
@@ -7199,7 +9260,7 @@ class MaterialResolvePass final : public FrameGraphPass
         const auto &targets = m_graph->targets[m_view];
         const auto &buffers = m_graph->buffers[m_view];
         const std::array reads = {targets.visibility, buffers[Transforms], buffers[Candidates], buffers[MeshRanges],
-                                  buffers[LightingTransforms]};
+                                  buffers[LightingTransforms], buffers[Lights]};
         for (const auto handle : reads)
         {
             auto used = a_builder.use(handle, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead);
@@ -7217,7 +9278,7 @@ class MaterialResolvePass final : public FrameGraphPass
                 return used;
             }
         }
-        for (const auto handle : targets.gBuffer)
+        for (const auto handle : targets.geometry_targets())
         {
             auto used = a_builder.use(handle, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
             if (!used.has_value())
@@ -7231,12 +9292,13 @@ class MaterialResolvePass final : public FrameGraphPass
     /// @brief Fence 回収済みの枠だけを更新し、Classic と共通の GBuffer へ描画する
     Result<void> execute(FrameGraphContext &a_context) override
     {
-        if (!m_graph->is_visible(m_view) || m_graph->scene->active->views.meshMode != SceneMeshMode::Modern)
+        if (!m_graph->is_visible(m_view) || m_graph->counts_coverage(m_view) ||
+            m_graph->scene->active->views.meshMode != SceneMeshMode::Modern)
         {
             return Result<void>::success();
         }
         const auto &targets = m_graph->targets[m_view];
-        for (const auto handle : targets.gBuffer)
+        for (const auto handle : targets.geometry_targets())
         {
             auto cleared = a_context.clear_render_target(handle, {});
             if (!cleared.has_value())
@@ -7262,17 +9324,24 @@ class MaterialResolvePass final : public FrameGraphPass
         {
             return prepared;
         }
-        auto pipeline = native->set_graphics_pipeline(m_pipeline, *descriptors.heap.Get());
+        std::optional<dx12::DX12SamplerBinding> sampler;
+        if (m_graph->materialFilters.heap)
+        {
+            const auto filter = m_graph->scene->active->views.textureFilter;
+            sampler.emplace(*m_graph->materialFilters.heap.Get(), 8u, static_cast<std::uint32_t>(filter));
+        }
+        auto pipeline = native->set_graphics_pipeline(sampler ? m_warpFilter : m_pipeline, *descriptors.heap.Get(),
+                                                      sampler ? &*sampler : nullptr);
         if (!pipeline.has_value())
         {
             return pipeline;
         }
-        auto bound = native->set_render_targets(targets.gBuffer);
+        auto bound = native->set_render_targets(targets.geometry_targets());
         if (!bound.has_value())
         {
             return bound;
         }
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        auto viewport = a_context.set_viewport_scissor(m_graph->current.views[m_view].width, m_graph->current.views[m_view].height);
         if (!viewport.has_value())
         {
             return viewport;
@@ -7288,20 +9357,27 @@ class MaterialResolvePass final : public FrameGraphPass
                 return result;
             }
         }
+        auto lights = a_context.bind_buffer_srv(buffers[Lights], 7);
+        if (!lights.has_value())
+        {
+            return lights;
+        }
         auto materials = native->bind_external_graphics_srv(*frame.materials->records, 4);
         if (!materials.has_value())
         {
             return materials;
         }
-        const auto lighting = std::bit_cast<std::array<std::uint32_t, k_lightingDwordCount>>(frame.lighting);
+        auto settings = frame.lighting;
+        settings.displayAndFilter = pack_display_and_filter(m_graph->scene->active->views, m_view, frame.motionOffsets[m_view]);
+        const auto lighting = std::bit_cast<std::array<std::uint32_t, k_lightingDwordCount>>(settings);
         auto lightConstants = a_context.set_root_constants(5, lighting);
         if (!lightConstants.has_value())
         {
             return lightConstants;
         }
         const auto slot = frame.materials->textures->slotCount;
-        const std::array viewportConstants = {std::bit_cast<std::uint32_t>(1.0f / float(a_context.width())),
-                                              std::bit_cast<std::uint32_t>(1.0f / float(a_context.height())),
+        const std::array viewportConstants = {std::bit_cast<std::uint32_t>(1.0f / float(m_graph->current.views[m_view].width)),
+                                              std::bit_cast<std::uint32_t>(1.0f / float(m_graph->current.views[m_view].height)),
                                               slot, slot + 1u};
         auto constants = a_context.set_root_constants(6, viewportConstants);
         if (!constants.has_value())
@@ -7391,6 +9467,7 @@ class MaterialResolvePass final : public FrameGraphPass
 
     std::shared_ptr<MeshGraph> m_graph;
     std::size_t m_view;
+    PipelineStateHandle m_warpFilter;
     PipelineStateHandle m_pipeline;
     std::array<ViewDescriptors, k_maxFrames> m_descriptors;
 };
@@ -7434,8 +9511,13 @@ class DeferredLightingPass final : public FrameGraphPass
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 70},
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 71},
                            {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, k_lightingDwordCount},
-                           {RootParameterType::Constants, ShaderVisibility::Pixel, 2, 0, k_deferredCameraDwordCount}};
-        auto rootHandle = a_builder.create_root_signature(std::move(root));
+                           {RootParameterType::Constants, ShaderVisibility::Pixel, 2, 0, k_deferredCameraDwordCount},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 10},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 11},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 12},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 14},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 13}};
+        auto rootHandle = a_builder.create_root_signature(root);
         if (!rootHandle.has_value())
         {
             return Result<void>::failure(*rootHandle.try_error());
@@ -7446,8 +9528,14 @@ class DeferredLightingPass final : public FrameGraphPass
         {
             return Result<void>::failure(*vertex.try_error());
         }
-        auto pixel = a_builder.create_shader_blob(
-            {"DeferredLighting.PS", "Hlsl/StaticMesh.hlsl", "ps_deferred", ShaderStage::Pixel});
+        // GBuffer の Heap を維持し、Forward の Material Table とは独立した 1 枚の SRV を使う
+        ShaderCompileDesc lighting{"DeferredLighting.PS", "Hlsl/StaticMesh.hlsl", "ps_deferred", ShaderStage::Pixel};
+        lighting.defines.emplace_back("CUE_DEFERRED_LIGHTING=1");
+        if (m_graph->options.enablePostProcessing)
+        {
+            lighting.defines.emplace_back("CUE_POST_SURFACES=1");
+        }
+        auto pixel = a_builder.create_shader_blob(lighting);
         if (!pixel.has_value())
         {
             return Result<void>::failure(*pixel.try_error());
@@ -7458,6 +9546,67 @@ class DeferredLightingPass final : public FrameGraphPass
         pipeline.vertexShader = vertex.take_value();
         pipeline.pixelShader = pixel.take_value();
         pipeline.renderTargetFormat = color.try_value()->format;
+        if (m_graph->options.enablePostProcessing)
+        {
+            pipeline.additionalRenderTargetFormats = {k_postSurfaceFormat, k_shareFormat};
+        }
+        // Deferred では Geometry と独立して照明のシェーダーも分離する
+        if (m_graph->scene->resources->device.is_warp())
+        {
+            auto lit = create_warp_pipeline(a_builder, pipeline, lighting, ".WarpLit", {"CUE_WARP_LIT=1"});
+            if (!lit.has_value())
+            {
+                return Result<void>::failure(*lit.try_error());
+            }
+            m_warpLit = lit.take_value();
+            if (m_view == 0)
+            {
+                auto light = create_warp_pipeline(a_builder, pipeline, lighting, ".LightView",
+                                                  {"CUE_WARP_LIGHT_VIEW=1"});
+                if (!light.has_value())
+                {
+                    return Result<void>::failure(*light.try_error());
+                }
+                m_warpLightView = light.take_value();
+                auto diagnostic = create_warp_pipeline(a_builder, pipeline, lighting, ".MaterialView",
+                                                       {"CUE_WARP_MATERIAL_VIEW=1"});
+                if (!diagnostic.has_value())
+                {
+                    return Result<void>::failure(*diagnostic.try_error());
+                }
+                m_warpMaterialView = diagnostic.take_value();
+            }
+        }
+        m_format = pipeline.renderTargetFormat;
+        if (m_graph->options.enableRayLighting)
+        {
+            const auto slots = m_graph->scene->texturePool.slot_count();
+            root.name += ".DXR";
+            root.parameters.push_back({RootParameterType::SrvTable, ShaderVisibility::Pixel, 0, 1, slots - 1});
+            append_ray_inputs(root, ShaderVisibility::Pixel, true);
+            root.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+            auto signature = a_builder.create_root_signature(std::move(root));
+            lighting.name += ".DXR";
+            lighting.targetProfile = "ps_6_5";
+            lighting.defines.emplace_back("CUE_SCENE_TEXTURE_COUNT=" + std::to_string(slots));
+            lighting.defines.emplace_back("CUE_RAY_LIGHTING=1");
+            auto shader = a_builder.create_shader_blob(std::move(lighting));
+            if (!signature.has_value() || !shader.has_value())
+            {
+                return m_graph->setup_failure(OptionalPipeline::InlineRayTracing,
+                                              signature.has_value() ? *shader.try_error() : *signature.try_error());
+            }
+            auto ray = pipeline;
+            ray.name += ".DXR";
+            ray.rootSignature = signature.take_value();
+            ray.pixelShader = shader.take_value();
+            auto created = a_builder.create_graphics_pipeline(std::move(ray));
+            if (!created.has_value())
+            {
+                return m_graph->setup_failure(OptionalPipeline::InlineRayTracing, *created.try_error());
+            }
+            m_ray = created.take_value();
+        }
         auto created = a_builder.create_graphics_pipeline(std::move(pipeline));
         if (!created.has_value())
         {
@@ -7473,6 +9622,8 @@ class DeferredLightingPass final : public FrameGraphPass
         const auto &targets = m_graph->targets[m_view];
         const auto &clusters = m_graph->clusters[m_view];
         const std::array reads = {targets.gBuffer[0], targets.gBuffer[1], targets.depth,
+                                  targets.gBuffer[2], targets.gBuffer[3], targets.gBuffer[4], targets.gBuffer[5],
+                                  m_graph->shadowAtlas,
                                   m_graph->buffers[m_view][Lights], clusters.ranges, clusters.indices};
         for (const auto handle : reads)
         {
@@ -7482,6 +9633,11 @@ class DeferredLightingPass final : public FrameGraphPass
                 return used;
             }
         }
+        auto surfaces = targets.describe_post_surfaces(a_builder);
+        if (!surfaces.has_value())
+        {
+            return surfaces;
+        }
         return a_builder.use(targets.color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
     }
 
@@ -7490,15 +9646,16 @@ class DeferredLightingPass final : public FrameGraphPass
     {
         const auto *camera = m_graph->camera(m_view);
         const auto frameIndex = a_context.frame_index();
-        const auto &frame = m_graph->frames[frameIndex];
-        if (!camera || m_graph->scene->active->views.lightingMode != SceneLightingMode::Deferred ||
+        auto &frame = m_graph->frames[frameIndex];
+        if (!camera || m_graph->counts_coverage(m_view) ||
+            m_graph->scene->active->views.lightingMode != SceneLightingMode::Deferred ||
             frame.candidateCounts[m_view] == 0)
         {
             return Result<void>::success();
         }
 
         const auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
-                                                          float(a_context.width()) / float(a_context.height()),
+                                                          m_graph->view_aspect(m_view, a_context),
                                                           camera->nearClip, camera->farClip);
         if (!projection.has_value())
         {
@@ -7523,22 +9680,63 @@ class DeferredLightingPass final : public FrameGraphPass
         }
         const auto &perspective = projection.try_value()->values;
         cameraConstants.projection = {perspective[0][0], perspective[1][1], perspective[2][2], perspective[3][2]};
+        // 逆射影用の定数で使用しないアフィン行列の最終列に、サンプル位置を渡す
+        cameraConstants.inverseView[3] = frame.projections[m_view].values[2][0];
+        cameraConstants.inverseView[7] = frame.projections[m_view].values[2][1];
 
-        auto pipeline = a_context.set_graphics_pipeline(m_pipeline);
+        const bool trace = frame.rays.shade &&
+            (m_view != 0 || m_graph->scene->active->views.primaryDisplay == SceneDisplay::Lit);
+        auto selected = m_pipeline;
+        if (m_warpLit.is_valid())
+        {
+            const auto display = m_view == 0 ? m_graph->scene->active->views.primaryDisplay : SceneDisplay::Lit;
+            if (display == SceneDisplay::Lit || display == SceneDisplay::ShadingRate)
+            {
+                selected = m_warpLit;
+            }
+            else if (display == SceneDisplay::DirectLight || display == SceneDisplay::IndirectLight)
+            {
+                selected = m_warpLightView;
+            }
+            else if (is_material_display(display, m_graph->options.enablePostProcessing) ||
+                     display == SceneDisplay::GBuffer)
+            {
+                selected = m_warpMaterialView;
+            }
+        }
+        auto pipeline = a_context.set_graphics_pipeline(trace ? m_ray : selected);
         if (!pipeline.has_value())
         {
             return pipeline;
         }
         const auto &targets = m_graph->targets[m_view];
-        auto target = a_context.set_render_target(targets.color);
+        auto target = targets.postSurface.is_valid()
+            ? static_cast<dx12::DX12FrameGraphContext &>(a_context).set_render_targets(
+                  std::array{targets.color, targets.postSurface, targets.indirectShare})
+            : a_context.set_render_target(targets.color);
         if (!target.has_value())
         {
             return target;
         }
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        auto viewport = a_context.set_viewport_scissor(m_graph->current.views[m_view].width, m_graph->current.views[m_view].height);
         if (!viewport.has_value())
         {
             return viewport;
+        }
+        // 追加の材質値は既存のライト用 Root Parameter の後ろへ束縛する
+        for (std::uint32_t index = 2; index < targets.surface_targets().size(); ++index)
+        {
+            auto result = a_context.bind_texture2d(targets.gBuffer[index], 8 + index - 2);
+            if (!result.has_value())
+            {
+                return result;
+            }
+        }
+        // 影がない Frame も有効な SRV を束縛する。実際の読み出しは光源別フラグで制御する
+        auto atlas = a_context.bind_texture2d(m_graph->shadowAtlas, 12);
+        if (!atlas.has_value())
+        {
+            return atlas;
         }
         const std::array textures = {targets.gBuffer[0], targets.gBuffer[1], targets.depth};
         for (std::uint32_t index = 0; index < textures.size(); ++index)
@@ -7559,7 +9757,8 @@ class DeferredLightingPass final : public FrameGraphPass
                 return bound;
             }
         }
-        const auto lighting = lighting_for_view(frame, *camera, clusters.parameters[frameIndex]);
+        auto lighting = lighting_for_view(frame, *camera, clusters.parameters[frameIndex]);
+        lighting.displayAndFilter = pack_display_and_filter(m_graph->scene->active->views, m_view);
         const auto packedLighting = std::bit_cast<std::array<std::uint32_t, k_lightingDwordCount>>(lighting);
         auto constants = a_context.set_root_constants(6, packedLighting);
         if (!constants.has_value())
@@ -7573,13 +9772,46 @@ class DeferredLightingPass final : public FrameGraphPass
         {
             return reconstructed;
         }
-        return a_context.draw_instanced(3, 1);
+        if (!trace)
+        {
+            return a_context.draw_instanced(3, 1);
+        }
+        // 新しい Heap 上で GBuffer・深度・影と Material を同時に参照する
+        auto &native = static_cast<dx12::DX12FrameGraphContext &>(a_context);
+        auto &descriptors = frame.rayDeferred[m_view];
+        const auto &g = targets.gBuffer;
+        const std::array inputs{g[0], g[1], g[2], g[3], g[4], g[5], targets.depth, m_graph->shadowAtlas};
+        auto ready = descriptors.prepare(native, frame.rays, inputs, targets.surface_targets().size());
+        if (!ready.has_value())
+        {
+            return ready;
+        }
+        return native.record_external_graphics(m_format, [&](ID3D12GraphicsCommandList &a_list)
+        {
+            ID3D12DescriptorHeap *heaps[] = {descriptors.heap.Get()};
+            a_list.SetDescriptorHeaps(1, heaps);
+            constexpr std::array roots{0u, 1u, 8u, 9u, 10u, 11u, 2u, 12u};
+            for (UINT index = 0; index < roots.size(); ++index)
+            {
+                a_list.SetGraphicsRootDescriptorTable(roots[index], descriptors.gpu(frame.materials->textures->slotCount + index));
+            }
+            a_list.SetGraphicsRootDescriptorTable(13, descriptors.gpu());
+            bind_ray_inputs(a_list, frame.rays, 14, false);
+            a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            a_list.DrawInstanced(3, 1, 0, 0);
+            return Result<void>::success();
+        });
     }
 
   private:
     std::shared_ptr<MeshGraph> m_graph;
     std::size_t m_view;
+    PipelineStateHandle m_warpLit;
+    PipelineStateHandle m_warpLightView;
+    PipelineStateHandle m_warpMaterialView;
     PipelineStateHandle m_pipeline;
+    PipelineStateHandle m_ray;
+    GpuTextureFormat m_format{};
 };
 
 /// @brief 不透明描画後の未被覆 Pixel に、同じ Cubemap を各 Camera の向きから描く
@@ -7672,7 +9904,7 @@ class SceneSkyboxPass final : public FrameGraphPass
     Result<void> execute(FrameGraphContext &a_context) override
     {
         const auto *camera = m_graph->camera(m_view);
-        if (!camera || !m_graph->scene->active->views.skybox)
+        if (!camera || !m_graph->scene->active->views.skybox || m_graph->shows_mesh_data(m_view))
         {
             return Result<void>::success();
         }
@@ -7688,7 +9920,7 @@ class SceneSkyboxPass final : public FrameGraphPass
             return Result<void>::failure(*inverse.try_error());
         }
         const auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
-            float(a_context.width()) / float(a_context.height()), camera->nearClip, camera->farClip);
+            m_graph->view_aspect(m_view, a_context), camera->nearClip, camera->farClip);
         if (!projection.has_value())
         {
             return Result<void>::failure(*projection.try_error());
@@ -7726,7 +9958,7 @@ class SceneSkyboxPass final : public FrameGraphPass
         {
             return target;
         }
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        auto viewport = a_context.set_viewport_scissor(m_graph->current.views[m_view].width, m_graph->current.views[m_view].height);
         if (!viewport.has_value())
         {
             return viewport;
@@ -7755,6 +9987,713 @@ class SceneSkyboxPass final : public FrameGraphPass
     PipelineStateHandle m_pipeline;
 };
 
+/// @brief DXR 1.1 では交差した頂点列を直接取得できないため、元の三角形順で面法線を保持する
+void append_ray_triangles(const MeshData &a_mesh, MeshIndexRange a_range, std::vector<RayTriangle> &a_triangles)
+{
+    const auto positions = a_mesh.positions();
+    const auto append = [&](auto a_indices)
+    {
+        const auto indices = a_indices.subspan(a_range.firstIndex, a_range.indexCount);
+        for (std::size_t index = 0; index < indices.size(); index += 3)
+        {
+            const auto i = indices[index];
+            const auto j = indices[index + 1];
+            const auto k = indices[index + 2];
+            const auto uv = a_mesh.uv0();
+            RayTriangle face{math::cross(positions[j] - positions[i], positions[k] - positions[i]), {}};
+            if (uv.size() == positions.size())
+            {
+                face.uv = {uv[i], uv[j], uv[k]};
+            }
+            a_triangles.push_back(face);
+        }
+    };
+    if (a_mesh.index_format() == MeshIndexFormat::Uint16)
+    {
+        append(a_mesh.indices16());
+    }
+    else
+    {
+        append(a_mesh.indices32());
+    }
+}
+
+/// @brief 同一 Queue 上で書き込みの前後を区切り、画面と空間それぞれの履歴を読み出せるようにする
+void transition_ray_buffer(ID3D12GraphicsCommandList &a_list, dx12::DX12GpuResource &a_buffer,
+                           D3D12_RESOURCE_STATES a_before, D3D12_RESOURCE_STATES a_after)
+{
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {a_buffer.resource(), 0, a_before, a_after};
+    a_list.ResourceBarrier(1, &barrier);
+}
+
+/// @brief Material Table の大きさは通常描画と同じ。Compute も同じスロット番号で参照する
+ShaderCompileDesc ray_compute_shader(const MeshGraph &a_graph, std::string a_entry)
+{
+    ShaderCompileDesc desc{"RayLighting." + a_entry, "Hlsl/SceneRayLighting.hlsl", a_entry, ShaderStage::Compute, "cs_6_5"};
+    desc.defines.emplace_back("CUE_SCENE_TEXTURE_COUNT=" + std::to_string(a_graph.scene->texturePool.slot_count()));
+    return desc;
+}
+
+/// @brief シーンの加速構造と間接光を両 View の描画に先立って一度だけ更新する
+class SceneRayPreparePass final : public FrameGraphPass
+{
+  public:
+    /// @brief GPU 枠は MeshUpload と同じものを使う
+    explicit SceneRayPreparePass(std::shared_ptr<MeshGraph> a_graph) : m_graph(std::move(a_graph)) {}
+
+    /// @brief 計測上も画面ごとの反射と区別する
+    const char *name() const noexcept override { return "Scene.RayPrepare"; }
+
+    /// @brief 加速構造、Probe 書き込み、両 View の参照を同じ Queue に直列化する
+    QueueType type() const noexcept override { return QueueType::Graphics; }
+
+    /// @brief 1 Probe を 1 Group で評価する。UAV は実行時に初めて必要となる
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        RootSignatureDesc root;
+        root.name = "RayLighting.Probes";
+        root.parameters = {{RootParameterType::Constants, ShaderVisibility::All, 1, 0, 1},
+                           {RootParameterType::UnorderedAccess, ShaderVisibility::All, 1},
+                           {RootParameterType::SrvTable, ShaderVisibility::All, 0, 1,
+                            m_graph->scene->texturePool.slot_count() - 1}};
+        append_ray_inputs(root, ShaderVisibility::All, false);
+        root.parameters.push_back({RootParameterType::SrvTable, ShaderVisibility::All, 0, 2});
+        root.samplers = {{0, 0, ShaderVisibility::All, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+        auto signature = a_builder.create_root_signature(std::move(root));
+        auto shader = a_builder.create_shader_blob(ray_compute_shader(*m_graph, "update_probes"));
+        if (!signature.has_value() || !shader.has_value())
+        {
+            return m_graph->setup_failure(OptionalPipeline::InlineRayTracing,
+                                          signature.has_value() ? *shader.try_error() : *signature.try_error());
+        }
+        auto pipeline = a_builder.create_compute_pipeline({"RayLighting.Probes", signature.take_value(), shader.take_value()});
+        if (!pipeline.has_value())
+        {
+            return m_graph->setup_failure(OptionalPipeline::InlineRayTracing, *pipeline.try_error());
+        }
+        m_pipeline = pipeline.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief 光源転送後に実行する。複数 Frame にまたがる履歴は一時 Resource にしない
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        return a_builder.use(m_graph->buffers[0][Lights], FrameGraphAccess::Read, FrameGraphResourceState::ShaderRead);
+    }
+
+    /// @brief 提出が確定するまでは新しい加速構造も Probe の値も過去の状態として扱わない
+    void on_frame_submitted(std::uint32_t a_frameIndex) noexcept override
+    {
+        auto &rays = m_graph->frames[a_frameIndex].rays;
+        rays.submitted = rays.prepared;
+        m_previous = std::move(m_pending);
+        if (!m_previous)
+        {
+            m_probes.reset();
+        }
+    }
+
+    /// @brief 光源の設定と World の配置を確定し、必要な場合だけ Probe 格子を更新する
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        m_pending.reset();
+        auto &frame = m_graph->frames[a_context.frame_index()];
+        if (!frame.materials || !m_graph->scene->active ||
+            (!m_graph->camera(0) && !m_graph->camera(1)))
+        {
+            return Result<void>::success();
+        }
+        const auto &active = *m_graph->scene->active;
+        const auto &mode = active.views.rayLighting;
+        if (!uses_ray_lighting(mode) || active.views.isWireframe ||
+            (active.views.primaryDisplay != SceneDisplay::Lit && !m_graph->camera(1)))
+        {
+            return Result<void>::success();
+        }
+        auto &native = static_cast<dx12::DX12FrameGraphContext &>(a_context);
+        if (active.views.skybox && (mode.pathTracing || mode.reflections || mode.diffuseGi))
+        {
+            auto sky = prepare_skybox(*m_graph, native, frame, active.views.skybox);
+            if (!sky.has_value())
+            {
+                return sky;
+            }
+        }
+        auto &rays = frame.rays;
+        auto status = prepare(native, frame);
+        if (!status.has_value() || !rays.scene)
+        {
+            return status;
+        }
+        rays.sky = frame.skybox;
+        status = upload_world(rays, active.snapshot, mode);
+        if (!status.has_value())
+        {
+            return status;
+        }
+        rays.shade = !mode.pathTracing && (mode.diffuseGi || mode.occlusion || mode.shadows);
+        if (!mode.diffuseGi || mode.pathTracing)
+        {
+            return Result<void>::success();
+        }
+
+        // 6 方向に対して RGB と距離の一次・二次モーメントを保持する
+        constexpr UINT k_probeCount = 8 * 4 * 8;
+        if (!m_probes)
+        {
+            auto probe = dx12::DX12GpuResource::create_buffer(*m_graph->scene->resources->device.device(),
+                {k_probeCount * 6 * 32, GpuMemoryUsage::Default, true}, L"CueEngine DDGI Probes");
+            if (!probe.has_value())
+            {
+                return Result<void>::failure(*probe.try_error());
+            }
+            m_probes = probe.take_value();
+        }
+        rays.probes = m_probes;
+        const auto number = active.frameNumber;
+        const UINT samples = m_previous && m_previous->matches(rays, number, mode.resetRevision) ? m_previous->count : 0;
+        status = native.set_compute_pipeline(m_pipeline);
+        if (!status.has_value())
+        {
+            return status;
+        }
+        auto &list = native.command_list();
+        status = frame.rayProbe.prepare(native, rays, {}, 0);
+        if (!status.has_value())
+        {
+            return status;
+        }
+        native.bind_compute_heap(*frame.rayProbe.heap.Get());
+        list.SetComputeRoot32BitConstant(0, samples, 0);
+        list.SetComputeRootUnorderedAccessView(1, m_probes->resource()->GetGPUVirtualAddress());
+        list.SetComputeRootDescriptorTable(2, frame.rayProbe.gpu());
+        list.SetComputeRootDescriptorTable(6, frame.rayProbe.gpu(rays.materials->textures->slotCount - 1));
+        bind_ray_inputs(list, rays, 3, true, false);
+        transition_ray_buffer(list, *m_probes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list.Dispatch(k_probeCount, 1, 1);
+        transition_ray_buffer(list, *m_probes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        if (rays.canReuse)
+        {
+            m_pending = ray_history_key(rays, number, mode.resetRevision, samples + 1);
+        }
+        return Result<void>::success();
+    }
+
+  private:
+    /// @brief 先頭に格子設定、次に点・スポット・平行光を通常の GPU ライト一覧と同じ順で並べる
+    Result<void> upload_world(RayFrame &a_frame, const SceneRenderSnapshot &a_scene, const SceneRayLighting &a_mode)
+    {
+        const auto ambient = a_scene.ambientLight.value_or(RenderAmbientLight{{}, 0.0f});
+        const auto color = ambient.color * ambient.intensity;
+        auto &data = a_frame.parameters;
+        const auto &p = a_mode.probeCenter;
+        data.clear();
+        data.push_back({p[0], p[1], p[2], a_mode.probeSpacing});
+        data.push_back({color.x, color.y, color.z, a_mode.giIntensity});
+        data.push_back({float(a_scene.pointLights.size()), float(a_scene.spotLights.size()),
+                        float(a_scene.directionalLights.size()), a_mode.probeHistory});
+        data.push_back({float(a_mode.shadows), float(a_mode.occlusion), float(a_mode.diffuseGi), float(a_mode.denoise)});
+        const auto &view = m_graph->scene->active->views;
+        data.push_back({std::cos(view.skyboxRotationRadians), std::sin(view.skyboxRotationRadians),
+                        a_frame.sky ? view.skyboxIntensity : -1.0f, 0});
+        const auto append = [&](math::float3 a_vector, float a_range, const auto &a_light,
+                                math::float3 a_direction = {}, float a_inner = 0, float a_outer = 0)
+        {
+            data.push_back({a_vector.x, a_vector.y, a_vector.z, a_range});
+            data.push_back({a_light.color.x, a_light.color.y, a_light.color.z, a_light.intensity});
+            data.push_back({a_direction.x, a_direction.y, a_direction.z, a_outer});
+            data.push_back({a_inner, float(a_light.castsShadow), 0, 0});
+        };
+        for (const auto &light : a_scene.pointLights)
+        {
+            append(light.position, light.range, light);
+        }
+        for (const auto &light : a_scene.spotLights)
+        {
+            append(light.position, light.range, light, light.direction, light.cosInnerAngle, light.cosOuterAngle);
+        }
+        for (const auto &light : a_scene.directionalLights)
+        {
+            append(light.direction, 0, light);
+        }
+        const auto bytes = std::as_bytes(std::span{data});
+        if (!a_frame.world || a_frame.world->buffer_size() < bytes.size())
+        {
+            auto buffer = dx12::DX12GpuResource::create_buffer(*m_graph->scene->resources->device.device(),
+                {bytes.size(), GpuMemoryUsage::Upload}, L"CueEngine Ray World");
+            if (!buffer.has_value())
+            {
+                return Result<void>::failure(*buffer.try_error());
+            }
+            a_frame.world = buffer.take_value();
+        }
+        return a_frame.world->write(0, bytes);
+    }
+
+    /// @brief カメラ外の物体も対象にする。複数の配置から同じ区画を参照する場合は一つの BLAS にまとめる
+    Result<void> prepare(dx12::DX12FrameGraphContext &a_context, MeshFrame &a_frame)
+    {
+        auto &cache = a_frame.rays;
+        const auto &active = *m_graph->scene->active;
+        if (cache.prepared)
+        {
+            return Result<void>::success();
+        }
+        const bool skipsSkin = active.hasSkinnedMeshes && draws_skinned_meshes(active.views);
+        if (cache.scene && cache.canReuse && cache.meshes == active.meshAssets && cache.materials == a_frame.materials &&
+            cache.skipsSkin == skipsSkin &&
+            std::ranges::equal(*cache.objects, active.snapshot.objects, has_same_draw_binding))
+        {
+            bool moved = false;
+            for (std::size_t index = 0; index < cache.instances.size(); ++index)
+            {
+                const auto &world = active.snapshot.objects[cache.objectIndices[index]].world.values;
+                moved |= cache.instances[index].world != world;
+            }
+            if (moved)
+            {
+                // 更新対象は配置だけ。未提出の TLAS は次の記録から再利用しない
+                cache.submitted = false;
+                for (std::size_t index = 0; index < cache.instances.size(); ++index)
+                {
+                    cache.instances[index].world = active.snapshot.objects[cache.objectIndices[index]].world.values;
+                }
+                auto updated = cache.scene->refit(a_context.command_context(), cache.instances);
+                if (!updated.has_value())
+                {
+                    return Result<void>::failure(*updated.try_error());
+                }
+                cache.scene = updated.take_value();
+                cache.objects = std::make_shared<const std::vector<RenderObjectData>>(active.snapshot.objects);
+            }
+            cache.prepared = true;
+            return Result<void>::success();
+        }
+        cache = {};
+        cache.skipsSkin = skipsSkin;
+        SceneShadowPass::ShadowFrame source;
+        std::vector<SceneShadowPass::Draw> draws;
+        auto result = SceneShadowPass::gather_draws(*m_graph->scene, *a_frame.materials, source, {}, draws);
+        if (!result.has_value())
+        {
+            return result;
+        }
+
+        std::vector<dx12::DX12RayGeometry> geometry;
+        auto &instances = cache.instances;
+        std::vector<RayTriangle> triangles;
+        std::vector<RaySurface> surfaces;
+        std::vector<std::size_t> offsets;
+        std::map<std::tuple<std::size_t, unsigned, unsigned>, std::uint32_t> sections;
+        for (const auto &draw : draws)
+        {
+            const auto &material = a_frame.materials->values[draw.materialId];
+            const auto [entry, inserted] = sections.try_emplace(
+                std::tuple{draw.leaseIndex, draw.indices.firstIndex, draw.indices.indexCount},
+                static_cast<std::uint32_t>(geometry.size()));
+            if (inserted)
+            {
+                const auto &range = source.meshes[draw.leaseIndex]->draw_range();
+                const auto &vertices = range.vertices[0];
+                auto *vb = dynamic_cast<dx12::DX12GpuResource *>(vertices.resource);
+                auto *ib = dynamic_cast<dx12::DX12GpuResource *>(range.indices.resource);
+                if (!vb || !ib || !vertices.stride || range.baseVertex < 0 ||
+                    static_cast<UINT>(range.baseVertex) >= vertices.byteSize / vertices.stride)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "Scene.RayLighting.mesh"});
+                }
+                const bool usesShortIndices = range.indexFormat == MeshIndexFormat::Uint16;
+                geometry.push_back({vb->resource(), ib->resource(), UINT64(range.baseVertex) * vertices.stride,
+                    (UINT64(range.firstIndex) + draw.indices.firstIndex) * (usesShortIndices ? 2u : 4u),
+                    vertices.byteSize / vertices.stride - static_cast<UINT>(range.baseVertex), draw.indices.indexCount,
+                    vertices.stride, usesShortIndices ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT});
+                offsets.push_back(triangles.size());
+                if (draw.source)
+                {
+                    if (draw.indices.firstIndex > draw.source->index_count() ||
+                        draw.indices.indexCount > draw.source->index_count() - draw.indices.firstIndex)
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidState, "RayLighting.triangles.indices"});
+                    }
+                    append_ray_triangles(*draw.source, draw.indices, triangles);
+                }
+                else
+                {
+                    const auto &cube = m_graph->scene->cubeRayTriangles;
+                    triangles.insert(triangles.end(), cube.begin(), cube.end());
+                }
+                if (triangles.size() - offsets.back() != draw.indices.indexCount / 3)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "RayLighting.triangles.count"});
+                }
+            }
+            dx12::DX12RayInstance instance;
+            instance.geometry = entry->second;
+            instance.world = draw.world->values;
+            instance.masked = material.alphaMode == static_cast<unsigned>(MaterialAlphaMode::Masked);
+            instances.push_back(instance);
+            cache.objectIndices.push_back(draw.objectIndex);
+            surfaces.push_back({instance.geometry, material.textureIndex, material.alphaCutoff,
+                                material.metallicRoughnessBinding ? material.metallicRoughness.metallic : 0.0f,
+                                draw.color, material.layers.emissive,
+                                material.metallicRoughnessBinding ? material.metallicRoughness.roughness : -1.0f,
+                                material.emissiveTexture,
+                                material.metallicRoughnessBinding > 1 ? material.metallicRoughnessBinding - 1 : 0u});
+        }
+        if (!instances.empty())
+        {
+            auto uploaded = upload_surfaces(a_context, cache, triangles, offsets, surfaces);
+            if (!uploaded.has_value())
+            {
+                return uploaded;
+            }
+            auto built = dx12::DX12RayScene::build(a_context.command_context(), geometry, instances);
+            if (!built.has_value())
+            {
+                return Result<void>::failure(*built.try_error());
+            }
+            cache.scene = built.take_value();
+            cache.leases = std::move(source.meshes);
+            cache.materials = a_frame.materials;
+            cache.meshes = active.meshAssets;
+            cache.objects = std::make_shared<const std::vector<RenderObjectData>>(active.snapshot.objects);
+            cache.canReuse = source.allReady;
+        }
+        cache.prepared = true;
+        return Result<void>::success();
+    }
+
+    /// @brief 各配置の先頭に三角形配列のバイト位置を記録し、配置の後ろに共有区画を続ける
+    Result<void> upload_surfaces(dx12::DX12FrameGraphContext &a_context, RayFrame &a_frame,
+                                 std::span<const RayTriangle> a_faces, std::span<const std::size_t> a_offsets,
+                                 std::span<RaySurface> a_surfaces)
+    {
+        const auto head = a_surfaces.size_bytes();
+        const auto size = head + a_faces.size_bytes();
+        if (a_faces.empty() || size > UINT32_MAX)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "RayLighting.surfaces.size"});
+        }
+        auto &device = *m_graph->scene->resources->device.device();
+        auto cpu = dx12::DX12GpuResource::create_buffer(device, {size, GpuMemoryUsage::Upload}, L"CueEngine Ray Upload");
+        auto gpu = dx12::DX12GpuResource::create_buffer(device, {size}, L"CueEngine Ray Surfaces");
+        if (!cpu.has_value() || !gpu.has_value())
+        {
+            return Result<void>::failure(cpu.has_value() ? *gpu.try_error() : *cpu.try_error());
+        }
+        for (auto &surface : a_surfaces)
+        {
+            surface.offset = static_cast<UINT>(head + a_offsets[surface.offset] * sizeof(RayTriangle));
+        }
+        a_frame.surfaceUpload = cpu.take_value();
+        a_frame.surfaces = gpu.take_value();
+        auto write = a_frame.surfaceUpload->write(0, std::as_bytes(a_surfaces));
+        if (write.has_value())
+        {
+            write = a_frame.surfaceUpload->write(head, std::as_bytes(a_faces));
+        }
+        if (!write.has_value())
+        {
+            return write;
+        }
+        auto *target = a_frame.surfaces->resource();
+        auto &list = a_context.command_list();
+        list.CopyBufferRegion(target, 0, a_frame.surfaceUpload->resource(), 0, size);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {target, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE};
+        list.ResourceBarrier(1, &barrier);
+        return Result<void>::success();
+    }
+
+    std::shared_ptr<MeshGraph> m_graph;
+    PipelineStateHandle m_pipeline;
+    std::shared_ptr<dx12::DX12GpuResource> m_probes;
+    std::optional<RayHistoryKey> m_previous;
+    std::optional<RayHistoryKey> m_pending;
+};
+
+/// @brief 深度から可視点を復元し、同じ静的 Scene に対して影・環境遮蔽・反射を問い合わせる
+class SceneRayLightingPass final : public FrameGraphPass
+{
+  public:
+    /// @brief Scene／Game の深度は個別に参照し、加速構造だけを共有する
+    SceneRayLightingPass(std::shared_ptr<MeshGraph> a_graph, std::size_t a_view)
+        : m_graph(std::move(a_graph)), m_view(a_view)
+    {
+    }
+
+    /// @brief PIX と計測側で両 View を区別する
+    const char *name() const noexcept override
+    {
+        return m_view == 0 ? "Scene.RayLighting" : "Secondary.RayLighting";
+    }
+
+    /// @brief 同一 Queue の描画結果と加速構造をそのまま利用する
+    QueueType type() const noexcept override
+    {
+        return QueueType::Graphics;
+    }
+
+    /// @brief 既存の色を保持したまま反射の加算と遮蔽の減衰を同じ Blend で実行する
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        const auto color = a_builder.texture_desc(m_graph->targets[m_view].color);
+        if (!color.has_value())
+        {
+            return Result<void>::failure(*color.try_error());
+        }
+        auto vertex = a_builder.create_shader_blob(
+            {"RayLighting.VS", "Hlsl/FullscreenTriangle.hlsl", "vs_main", ShaderStage::Vertex});
+        if (!vertex.has_value())
+        {
+            return Result<void>::failure(*vertex.try_error());
+        }
+        GraphicsPipelineStateDesc resolve;
+        resolve.vertexShader = vertex.take_value();
+        resolve.renderTargetFormat = color.try_value()->format;
+        resolve.isPremultipliedAlphaBlendEnabled = true;
+        RootSignatureDesc compute;
+        compute.name = "RayLighting.Accumulate";
+        compute.parameters = {{RootParameterType::Constants, ShaderVisibility::All, 0, 0, k_words},
+                              {RootParameterType::SrvTable}, {RootParameterType::UnorderedAccess},
+                              {RootParameterType::SrvTable, ShaderVisibility::All, 0, 1,
+                               m_graph->scene->texturePool.slot_count() - 1},
+                              {RootParameterType::SrvTable, ShaderVisibility::All, 0, 2}};
+        append_ray_inputs(compute, ShaderVisibility::All, true);
+        compute.samplers = {{0, 0, ShaderVisibility::All, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
+        auto computeRoot = a_builder.create_root_signature(std::move(compute));
+        auto cs = a_builder.create_shader_blob(ray_compute_shader(*m_graph, "accumulate"));
+        if (!computeRoot.has_value() || !cs.has_value())
+        {
+            return m_graph->setup_failure(OptionalPipeline::InlineRayTracing,
+                                          computeRoot.has_value() ? *cs.try_error() : *computeRoot.try_error());
+        }
+        auto trace = a_builder.create_compute_pipeline({"RayLighting.Accumulate", computeRoot.take_value(), cs.take_value()});
+        if (!trace.has_value())
+        {
+            return m_graph->setup_failure(OptionalPipeline::InlineRayTracing, *trace.try_error());
+        }
+        m_accumulate = trace.take_value();
+        RootSignatureDesc read;
+        read.name = "RayLighting.Resolve";
+        read.parameters = {{RootParameterType::Constants, ShaderVisibility::Pixel, 0, 0, k_words},
+                           {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 3}};
+        auto readRoot = a_builder.create_root_signature(std::move(read));
+        auto ps = a_builder.create_shader_blob(
+            {"RayLighting.ResolvePS", "Hlsl/SceneRayLighting.hlsl", "resolve_history", ShaderStage::Pixel, "ps_6_5"});
+        if (!readRoot.has_value() || !ps.has_value())
+        {
+            return m_graph->setup_failure(OptionalPipeline::InlineRayTracing,
+                                          readRoot.has_value() ? *ps.try_error() : *readRoot.try_error());
+        }
+        resolve.name = "RayLighting.Resolve";
+        resolve.rootSignature = readRoot.take_value();
+        resolve.pixelShader = ps.take_value();
+        auto filtered = a_builder.create_graphics_pipeline(std::move(resolve));
+        if (!filtered.has_value())
+        {
+            return m_graph->setup_failure(OptionalPipeline::InlineRayTracing, *filtered.try_error());
+        }
+        m_resolve = filtered.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief Skybox 後、半透明合成前に配置し、GBuffer は必要としない
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        const auto &targets = m_graph->targets[m_view];
+        auto depth = a_builder.use(targets.depth, FrameGraphAccess::Read, FrameGraphResourceState::ShaderRead);
+        if (!depth.has_value())
+        {
+            return depth;
+        }
+        return a_builder.use(targets.color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
+    }
+
+    /// @brief 提出した View の画面履歴だけを残す
+    void on_frame_submitted(std::uint32_t) noexcept override
+    {
+        m_previous = std::move(m_pending);
+        if (!m_usedOutput)
+        {
+            // 表示を止めた View の履歴は最後の Fence まで CommandContext 側だけで保持する
+            m_history.reset();
+        }
+    }
+
+    /// @brief 加速構造を共有しつつ、反射先の評価と画素履歴はカメラ別に記録する
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        m_pending.reset();
+        m_usedOutput = false;
+        const auto *camera = m_graph->camera(m_view);
+        if (!camera)
+        {
+            return Result<void>::success();
+        }
+        const auto &active = *m_graph->scene->active;
+        const auto &mode = active.views.rayLighting;
+        auto &frame = m_graph->frames[a_context.frame_index()];
+        const bool debug = m_view == 0 && frame.rays.probes && mode.showProbes;
+        if ((!mode.pathTracing && !mode.reflections && !debug) || !frame.rays.prepared || !frame.rays.scene ||
+            (m_view == 0 && active.views.primaryDisplay != SceneDisplay::Lit))
+        {
+            return Result<void>::success();
+        }
+        auto *native = static_cast<dx12::DX12FrameGraphContext *>(&a_context);
+        const auto basis = inverse_view_basis(camera->view);
+        if (!basis.has_value())
+        {
+            return Result<void>::failure(*basis.try_error());
+        }
+        const auto &p = frame.projections[m_view].values;
+        const auto &t = camera->view.values[3];
+        const auto inverse = math::translation_matrix(math::double3{-t[0], -t[1], -t[2]}) * *basis.try_value();
+        Constants constants{};
+        for (unsigned row = 0; row < 4; ++row)
+        {
+            for (unsigned col = 0; col < 4; ++col)
+            {
+                constants.camera.inverseView[row * 4 + col] = static_cast<float>(inverse.values[row][col]);
+            }
+        }
+        constants.camera.projection = {p[0][0], p[1][1], p[2][2], p[3][2]};
+        constants.settings = {1.0f / m_graph->current.views[m_view].width, 1.0f / m_graph->current.views[m_view].height,
+                              p[2][0], p[2][1]};
+        constants.history = {0u, mode.pathTracing ? static_cast<UINT>(mode.pathBounces) : 0u,
+                             mode.denoise ? 1u : 0u, (debug ? 1u : 0u) | (mode.reflections ? 2u : 0u)};
+        return accumulate(*native, frame.rays, constants);
+    }
+
+  private:
+    struct Constants final
+    {
+        DeferredCameraConstants camera;
+        std::array<float, 4> settings;
+        std::array<std::uint32_t, 4> history;
+    };
+    static constexpr std::uint32_t k_words = sizeof(Constants) / sizeof(std::uint32_t);
+    static_assert(k_words == 28);
+
+    using historyKey = std::array<std::uint32_t, k_words>;
+    struct History final
+    {
+        historyKey constants{};
+        RayHistoryKey inputs;
+    };
+
+    /// @brief 同じ Graphics Queue 上の直前の提出だけを履歴に使う。変更や表示中断で各 View を独立してリセットする
+    Result<void> accumulate(dx12::DX12FrameGraphContext &a_context, const RayFrame &a_frame, Constants a_constants)
+    {
+        const auto width = m_graph->current.views[m_view].width;
+        const auto height = m_graph->current.views[m_view].height;
+        const auto bytes = UINT64(a_context.width()) * a_context.height() * 32u;
+        if (!m_history || m_history->buffer_size() != bytes)
+        {
+            auto buffer = dx12::DX12GpuResource::create_buffer(*m_graph->scene->resources->device.device(),
+                {bytes, GpuMemoryUsage::Default, true}, L"CueEngine Ray History");
+            if (!buffer.has_value())
+            {
+                return Result<void>::failure(*buffer.try_error());
+            }
+            m_history = buffer.take_value();
+            m_previous.reset();
+        }
+        const auto frame = m_graph->scene->active->frameNumber;
+        auto cameraKey = a_constants;
+        cameraKey.settings[2] = 0;
+        cameraKey.settings[3] = 0;
+        const auto key = std::bit_cast<historyKey>(cameraKey);
+        const auto revision = m_graph->scene->active->views.rayLighting.resetRevision;
+        const bool accumulates = (a_constants.history[1] != 0 || a_constants.history[2] != 0) &&
+                                 (a_constants.history[3] & 1) == 0;
+        if (accumulates && m_previous && key == m_previous->constants &&
+            m_previous->inputs.matches(a_frame, frame, revision))
+        {
+            a_constants.history[0] = m_previous->inputs.count;
+        }
+        // 参照した履歴 Buffer が Resize で差し替わっても、先行 Frame が読み終わるまで解放しない
+        auto retained = a_context.command_context().retain(m_history);
+        if (!retained.has_value())
+        {
+            return retained;
+        }
+        auto &list = a_context.command_list();
+        const auto values = std::bit_cast<historyKey>(a_constants);
+        const auto &targets = m_graph->targets[m_view];
+        auto &heap = m_graph->frames[a_context.frame_index()].rayPost[m_view];
+        auto status = heap.prepare(a_context, a_frame, std::array{targets.depth}, 0);
+        if (status.has_value())
+        {
+            status = a_context.set_compute_pipeline(m_accumulate);
+        }
+        if (status.has_value())
+        {
+            status = a_context.set_root_constants(0, values);
+        }
+        if (!status.has_value())
+        {
+            return status;
+        }
+        const auto slots = a_frame.materials->textures->slotCount;
+        a_context.bind_compute_heap(*heap.heap.Get());
+        list.SetComputeRootDescriptorTable(1, heap.gpu(slots));
+        list.SetComputeRootUnorderedAccessView(2, m_history->resource()->GetGPUVirtualAddress());
+        list.SetComputeRootDescriptorTable(3, heap.gpu());
+        list.SetComputeRootDescriptorTable(4, heap.gpu(slots - 1));
+        bind_ray_inputs(list, a_frame, 5, true);
+        transition_ray_buffer(list, *m_history, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        transition_ray_buffer(list, *m_history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+        // 画素ごとの時間平均が終わってから周辺画素を読み、入力と出力の競合を避ける
+        status = a_context.set_graphics_pipeline(m_resolve);
+        if (status.has_value())
+        {
+            status = a_context.set_render_target(targets.color);
+        }
+        if (status.has_value())
+        {
+            status = a_context.set_viewport_scissor(width, height);
+        }
+        if (status.has_value())
+        {
+            status = a_context.set_root_constants(0, values);
+        }
+        if (status.has_value())
+        {
+            status = a_context.bind_external_graphics_srv(*m_history, 1);
+        }
+        if (status.has_value())
+        {
+            status = a_context.draw_instanced(3, 1);
+        }
+        transition_ray_buffer(list, *m_history, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        // 反射のみの表示でも出力領域を再利用する。履歴を混ぜるかどうかとは分けて管理する
+        m_usedOutput = status.has_value();
+        if (status.has_value() && a_frame.canReuse && accumulates)
+        {
+            m_pending = History{key, ray_history_key(a_frame, frame, revision, a_constants.history[0] + 1u)};
+        }
+        return status;
+    }
+
+    bool m_usedOutput = false;
+    std::shared_ptr<dx12::DX12GpuResource> m_history;
+    std::optional<History> m_previous;
+    std::optional<History> m_pending;
+    PipelineStateHandle m_accumulate;
+    PipelineStateHandle m_resolve;
+
+
+    std::shared_ptr<MeshGraph> m_graph;
+    std::size_t m_view;
+};
+
 /// @brief 一回再生の経過時間から粒子の位置と生存率を GPU Buffer へ再構成する
 class SceneParticleComputePass final : public FrameGraphPass
 {
@@ -7778,7 +10717,7 @@ class SceneParticleComputePass final : public FrameGraphPass
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
         auto buffer = a_builder.create_transient_buffer(std::string(name()) + ".States",
-            {std::uint64_t{k_maxEffectParticles} * k_effectParticleStride, GpuMemoryUsage::Default, true}, false);
+            {std::uint64_t{k_maxViewEffectParticles} * k_effectParticleStride, GpuMemoryUsage::Default, true}, false);
         if (!buffer.has_value())
         {
             return Result<void>::failure(*buffer.try_error());
@@ -7925,7 +10864,7 @@ class SceneParticleSortPass final : public FrameGraphPass
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
         auto order = a_builder.create_transient_buffer(std::string(name()) + ".Order",
-            {std::bit_ceil(k_maxEffectParticles) * k_effectOrderEntryBytes, GpuMemoryUsage::Default, true}, false);
+            {std::bit_ceil(k_maxViewEffectParticles) * k_effectOrderEntryBytes, GpuMemoryUsage::Default, true}, false);
         if (!order.has_value())
         {
             return Result<void>::failure(*order.try_error());
@@ -8081,7 +11020,7 @@ class SceneParticleDrawPass final : public FrameGraphPass
     /// @brief 線形合成用 Target と Premultiplied Alpha の Billboard PSO を生成する
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
-        auto color = a_builder.texture_desc(m_graph->scene->targets[0].color);
+        auto color = a_builder.texture_desc(m_graph->scene->targets[0].output);
         if (!color.has_value())
         {
             return Result<void>::failure(*color.try_error());
@@ -8218,7 +11157,7 @@ class SceneParticleDrawPass final : public FrameGraphPass
             return a_emitter.renderMode == EffectRenderMode::Mesh || a_emitter.renderMode == EffectRenderMode::Ribbon;
         }) ? 12u : 6u;
         auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
-            float(a_context.width()) / float(a_context.height()), camera->nearClip, camera->farClip);
+            m_graph->scene->view_aspect(m_view, a_context), camera->nearClip, camera->farClip);
         if (!projection.has_value())
         {
             return Result<void>::failure(*projection.try_error());
@@ -8235,7 +11174,9 @@ class SceneParticleDrawPass final : public FrameGraphPass
         {
             return bound;
         }
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        const auto width = isPreview ? a_context.width() : m_graph->scene->current.views[m_view].width;
+        const auto height = isPreview ? a_context.height() : m_graph->scene->current.views[m_view].height;
+        auto viewport = a_context.set_viewport_scissor(width, height);
         if (!viewport.has_value())
         {
             return viewport;
@@ -8449,7 +11390,8 @@ class SceneParticleCompositePass final : public FrameGraphPass
         {
             return Result<void>::success();
         }
-        if (!isPreview && (!effect_camera(*m_graph, m_view) || effect_emitters(*m_graph, false).empty()))
+        if (!isPreview && (m_graph->scene->shows_mesh_data(m_view) || !effect_camera(*m_graph, m_view) ||
+                           effect_emitters(*m_graph, false).empty()))
         {
             return Result<void>::success();
         }
@@ -8472,7 +11414,9 @@ class SceneParticleCompositePass final : public FrameGraphPass
         {
             return target;
         }
-        auto viewport = a_context.set_viewport_scissor(a_context.width(), a_context.height());
+        const auto width = isPreview ? a_context.width() : m_graph->scene->current.views[m_view].width;
+        const auto height = isPreview ? a_context.height() : m_graph->scene->current.views[m_view].height;
+        auto viewport = a_context.set_viewport_scissor(width, height);
         if (!viewport.has_value())
         {
             return viewport;
@@ -8489,8 +11433,8 @@ class SceneParticleCompositePass final : public FrameGraphPass
             return bound;
         }
         const std::array compose = {isPreview ? 0u : 1u,
-            std::bit_cast<std::uint32_t>(1.0f / float(a_context.width())),
-            std::bit_cast<std::uint32_t>(1.0f / float(a_context.height())), 0u};
+            std::bit_cast<std::uint32_t>(1.0f / float(width)),
+            std::bit_cast<std::uint32_t>(1.0f / float(height)), 0u};
         auto constants = a_context.set_root_constants(2, compose);
         if (!constants.has_value())
         {
@@ -8501,7 +11445,7 @@ class SceneParticleCompositePass final : public FrameGraphPass
         {
             const auto &camera = *effect_camera(*m_graph, m_view);
             auto projection = math::perspective_rh_zo(camera.verticalFovRadians,
-                float(a_context.width()) / float(a_context.height()), camera.nearClip, camera.farClip);
+                m_graph->scene->view_aspect(m_view, a_context), camera.nearClip, camera.farClip);
             if (!projection.has_value())
             {
                 return Result<void>::failure(*projection.try_error());
@@ -8598,7 +11542,9 @@ class SceneVignettePass final : public FrameGraphPass
     /// @brief Frame の設定に従い、無効時は Draw を記録しない
     Result<void> execute(FrameGraphContext &a_context) override
     {
-        if (!m_graph->is_visible(m_view) || !m_graph->scene->active->views.isVignetteEnabled)
+        if (!m_graph->is_visible(m_view) || m_graph->is_reference(m_view) ||
+            !m_graph->scene->active->views.isVignetteEnabled ||
+            m_graph->shows_mesh_data(m_view))
         {
             return Result<void>::success();
         }
@@ -8625,8 +11571,6 @@ class SceneVignettePass final : public FrameGraphPass
     std::size_t m_view;
     PipelineStateHandle m_pipeline;
 };
-
-constexpr std::string_view k_selectionMask = "SceneDebug.SelectionMask";
 
 /// @brief Scene View 専用 Shader の依存と PSO を Graph に登録する
 [[nodiscard]] Result<PipelineStateHandle> create_debug_pipeline(FrameGraphBuilder &a_builder,
@@ -8720,6 +11664,7 @@ class SceneShadowAtlasPreviewPass final : public FrameGraphPass
     Result<void> execute(FrameGraphContext &a_context) override
     {
         if (!m_graph->is_visible(0) || !m_graph->scene->active->views.showShadowAtlas ||
+            m_graph->shows_mesh_data(0) || m_graph->scene->active->views.primaryDisplay == SceneDisplay::ShadingRate ||
             (m_graph->frames[a_context.frame_index()].lighting.flags & k_shadowEnabledMask) == 0)
         {
             return Result<void>::success();
@@ -8817,40 +11762,22 @@ class SceneSelectionMaskPass final : public FrameGraphPass
     /// @brief Scene Depth を使うため Graphics Queue で記録する
     QueueType type() const noexcept override { return QueueType::Graphics; }
 
-    /// @brief Scene View と同じ寸法の単一チャンネル Mask を作る
+    /// @brief MeshPass と共有する単一チャンネル Mask に選択した形状を書き込む
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
-        auto depth = a_builder.get_texture("SceneDepth");
+        auto depth = a_builder.get_texture(m_graph->options.enablePostProcessing ? "Scene.OutputDepth" : "SceneDepth");
         if (!depth.has_value())
         {
             return Result<void>::failure(*depth.try_error());
         }
         m_depth = depth.take_value();
-        auto depthDesc = a_builder.texture_desc(m_depth);
-        if (!depthDesc.has_value())
-        {
-            return Result<void>::failure(*depthDesc.try_error());
-        }
-        GpuTexture2DDesc mask;
-        mask.width = depthDesc.try_value()->width;
-        mask.height = depthDesc.try_value()->height;
-        mask.format = GpuTextureFormat::R32Float;
-        mask.isRenderTarget = true;
-        mask.isShaderReadable = true;
-        mask.clearColor = k_clear;
-        auto target = a_builder.create_transient_texture2d(std::string{k_selectionMask}, mask);
-        if (!target.has_value())
-        {
-            return Result<void>::failure(*target.try_error());
-        }
-        m_mask = target.take_value();
-
+        m_mask = m_graph->diagnosticMask;
         RootSignatureDesc root;
         root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 0, 0, 16},
-                           {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, 4},
+                           {RootParameterType::Constants, ShaderVisibility::Pixel, 1, 0, 5},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 0, 1, 1}};
-        root.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
-        auto pipeline = scene_debug_depth_pipeline(name(), mask.format);
+        root.samplers = material_samplers();
+        auto pipeline = scene_debug_depth_pipeline(name(), k_coverageFormat);
         pipeline.cullMode = CullMode::Back;
         pipeline.isFrontCounterClockwise = true;
         pipeline.inputElements = {{"POSITION", 0, 0, 0, VertexElementFormat::Float3},
@@ -8874,7 +11801,9 @@ class SceneSelectionMaskPass final : public FrameGraphPass
     Result<void> execute(FrameGraphContext &a_context) override
     {
         const auto &frame = m_graph->frames[a_context.frame_index()];
-        if (!frame.selected)
+        if (!frame.selected || m_graph->counts_coverage(0) ||
+            m_graph->scene->active->views.primaryDisplay == SceneDisplay::GBuffer ||
+            m_graph->scene->active->views.primaryDisplay == SceneDisplay::ShadingRate)
         {
             return Result<void>::success();
         }
@@ -8924,7 +11853,8 @@ class SceneSelectionMaskPass final : public FrameGraphPass
                 const auto &material = frame.materials->values[draw.materialId];
                 const std::array alpha = {std::bit_cast<std::uint32_t>(draw.alphaFactor),
                                           std::bit_cast<std::uint32_t>(material.alphaCutoff), material.alphaMode,
-                                          material.textureIndex};
+                                          material.textureIndex,
+                                          static_cast<std::uint32_t>(m_graph->scene->active->views.textureFilter)};
                 a_list.SetGraphicsRoot32BitConstants(1, static_cast<UINT>(alpha.size()), alpha.data(), 0);
                 auto texture = first;
                 texture.ptr += static_cast<UINT64>(material.textureIndex) * increment;
@@ -8978,9 +11908,12 @@ class SceneSelectionOutlinePass final : public FrameGraphPass
         }
 
         RootSignatureDesc root;
-        root.parameters = {{RootParameterType::SrvTable, ShaderVisibility::Pixel, 1}};
+        root.parameters = {{RootParameterType::SrvTable, ShaderVisibility::Pixel, 1},
+                           {RootParameterType::Constants, ShaderVisibility::Pixel, 3, 0, 6}};
         GraphicsPipelineStateDesc pipeline;
         pipeline.name = name();
+        // 輪郭と重複表示は不透明。VRS 表示だけ下地の色を残す
+        pipeline.isAlphaBlendEnabled = true;
         pipeline.renderTargetFormat = desc.try_value()->format;
         auto created = create_debug_pipeline(a_builder, std::move(pipeline), std::move(root), "vs_outline",
                                              "ps_outline");
@@ -9003,10 +11936,17 @@ class SceneSelectionOutlinePass final : public FrameGraphPass
         return a_builder.use(m_color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
     }
 
-    /// @brief 同じ Frame に有効な選択 Mesh がある時だけ輪郭を重ねる
+    /// @brief 重複回数と実効 VRS の表示は選択輪郭に優先する
     Result<void> execute(FrameGraphContext &a_context) override
     {
-        if (!m_graph->frames[a_context.frame_index()].selected)
+        if (!m_graph->is_visible(0))
+        {
+            return Result<void>::success();
+        }
+        const auto &frame = m_graph->frames[a_context.frame_index()];
+        const auto display = m_graph->scene->active->views.primaryDisplay;
+        const bool diagnostic = display == SceneDisplay::Overdraw || display == SceneDisplay::ShadingRate;
+        if (!diagnostic && (!frame.selected || display == SceneDisplay::GBuffer))
         {
             return Result<void>::success();
         }
@@ -9029,6 +11969,15 @@ class SceneSelectionOutlinePass final : public FrameGraphPass
         if (!texture.has_value())
         {
             return texture;
+        }
+        const auto &rate = frame.shadingRateImages[0];
+        const auto &rect = rate.appliedRect;
+        const std::array constants{rect[0], rect[1], rect[2], rect[3],
+            static_cast<std::uint32_t>(display), static_cast<std::uint32_t>(rate.appliedRate)};
+        auto uploaded = a_context.set_root_constants(1, constants);
+        if (!uploaded.has_value())
+        {
+            return uploaded;
         }
         return a_context.draw_instanced(3, 1);
     }
@@ -9066,7 +12015,9 @@ class SceneDebugLinesPass final : public FrameGraphPass
             return Result<void>::failure(*color.try_error());
         }
         m_color = color.take_value();
-        auto depth = a_builder.get_texture(m_view == 0 ? "SceneDepth" : "SecondaryViewDepth");
+        auto depth = a_builder.get_texture(m_graph->options.enablePostProcessing
+            ? (m_view == 0 ? "Scene.OutputDepth" : "Secondary.OutputDepth")
+            : (m_view == 0 ? "SceneDepth" : "SecondaryViewDepth"));
         if (!depth.has_value())
         {
             return Result<void>::failure(*depth.try_error());
@@ -9129,6 +12080,11 @@ class SceneDebugLinesPass final : public FrameGraphPass
             return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneDebug.lines_context"});
         }
         const auto &active = *m_graph->scene->active;
+        // 全画面の診断表示にはグリッドやガイド線を重ねない
+        if (m_graph->shows_mesh_data(m_view) || (m_view == 0 && active.views.primaryDisplay == SceneDisplay::ShadingRate))
+        {
+            return Result<void>::success();
+        }
         const auto &lines = m_isDebug ? active.views.debugLines : active.snapshot.lines;
         const auto bones = m_isDebug ? std::span<const RenderLine>{m_graph->frames[frameIndex].boneDebugLines}
                                      : std::span<const RenderLine>{};
@@ -9137,7 +12093,7 @@ class SceneDebugLinesPass final : public FrameGraphPass
             return Result<void>::success();
         }
         auto projection = math::perspective_rh_zo(camera->verticalFovRadians,
-                                                  float(a_context.width()) / float(a_context.height()),
+                                                  m_graph->view_aspect(m_view, a_context),
                                                   camera->nearClip, camera->farClip);
         if (!projection.has_value())
         {
@@ -9233,17 +12189,55 @@ class SceneRenderer final : public ISceneRenderer
     {
         auto result = shutdown();
         if (!result.has_value())
+        {
             report_log_error("SceneRenderer.shutdown", *result.try_error(), LogLevel::Error);
+        }
     }
-    /// @brief 生成時に照会した Device の機能をロックなしで返す
+    /// @brief 破棄された Graph の失敗と一致した機能を一度だけ停止し、再構築を許可する
+    bool recover_setup_failure(const Error &a_error) noexcept override
+    {
+        const std::lock_guard lock(m_state->mutex);
+        const auto rejected = std::exchange(m_state->rejectedPipeline, std::nullopt);
+        if (m_state->isStopped || !rejected || rejected->error.category != a_error.category ||
+            rejected->error.operation != a_error.operation || rejected->error.nativeCode != a_error.nativeCode)
+        {
+            return false;
+        }
+        switch (rejected->feature)
+        {
+        case OptionalPipeline::Modern:
+            return m_state->supportsModern.exchange(false);
+        case OptionalPipeline::MeshShader:
+            return m_state->supportsMeshShader.exchange(false);
+        case OptionalPipeline::InlineRayTracing:
+            return m_state->supportsInlineRayTracing.exchange(false);
+        }
+        return false;
+    }
+    /// @brief Device の照会結果と直近の Graph 初期化失敗を考慮して返す
     bool supports_modern() const noexcept override
     {
         return m_state->supportsModern;
+    }
+    /// @brief フレームの公開成功後だけ、実際に使ったマテリアルの制約を共有する
+    bool has_masked_draws() const noexcept override
+    {
+        return m_state->hasMaskedDraws;
     }
     /// @brief 切替に必要な DX12 の機能を生成時に検証して保持する
     bool supports_mesh_shader() const noexcept override
     {
         return m_state->supportsMeshShader;
+    }
+    /// @brief 生成時の Device 照会から取得した VRS Tier を通知する
+    std::uint32_t shading_rate_tier() const noexcept override
+    {
+        return m_state->shadingRateTier;
+    }
+    /// @brief 対応機でのみ Editor の Inline RayQuery を有効化する
+    bool supports_inline_ray_tracing() const noexcept override
+    {
+        return m_state->supportsInlineRayTracing;
     }
     /// @brief Copy Fence 完了済みの世代を、これから公開する Frame にだけ使用する
     Result<void> set_materials(std::span<const SceneMaterialDesc> a_materials) override
@@ -9508,7 +12502,7 @@ class SceneRenderer final : public ISceneRenderer
             }
             auto &mesh = *meshes.uploads[meshes.nextUpload];
             auto prepared = prepare_scene_mesh(*m_state->resources->device.device(), *mesh.source, mesh.ranges,
-                                               update.isLodOnly, m_state->supportsMeshShader, {}, m_state->uploadBudget,
+                                               update.isLodOnly, supports_mesh_shader(), {}, m_state->uploadBudget,
                                                mesh.lodLevels);
             if (!prepared.has_value())
             {
@@ -9592,7 +12586,9 @@ class SceneRenderer final : public ISceneRenderer
         {
             const std::lock_guard lock(m_state->mutex);
             if (m_state->isStopped || m_state->materialUpdate || (m_assetUpdate && !m_assetUpdate->isCancelled))
+            {
                 return R::failure({ErrorCategory::InvalidState, "SceneRenderer.begin_material_update"});
+            }
             current = m_state->materials;
         }
         if (m_assetUpdate || upload_usage().reservedBytes != 0)
@@ -9608,7 +12604,9 @@ class SceneRenderer final : public ISceneRenderer
         m_state->assetTransfers.textures += transfers.textures;
         m_state->assetTransfers.materialBuffers += transfers.materialBuffers;
         if (!submitted.has_value())
+        {
             return R::failure(std::move(*submitted.try_error()));
+        }
         m_state->materialUpdate.emplace(submitted.take_value());
         m_materialJobs = a_jobs && a_jobs->worker_count() != 0 ? a_jobs : nullptr;
         return R::success();
@@ -9619,15 +12617,21 @@ class SceneRenderer final : public ISceneRenderer
         using R = Result<bool>;
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped)
+        {
             return R::failure({ErrorCategory::InvalidState, "SceneRenderer.poll_material_update"});
+        }
         if (!m_state->materialUpdate)
+        {
             return R::success(true);
+        }
         auto &update = *m_state->materialUpdate;
         if (update.completion)
         {
             auto status = update.completion->completion_status();
             if (!status.has_value() || !*status.try_value())
+            {
                 return status;
+            }
             auto retired = retire_asset_staging(update, m_materialJobs);
             if (!retired.has_value() || !*retired.try_value())
             {
@@ -9676,7 +12680,7 @@ class SceneRenderer final : public ISceneRenderer
     /// @brief 非消費 Frame の容量と値を検証して公開する
     Result<void> publish_frame(std::uint64_t a_frame, SceneRenderSnapshot a_snapshot, SceneRenderViews a_views) override
     {
-        const std::lock_guard lock(m_state->mutex);
+        std::unique_lock lock(m_state->mutex);
         if (m_state->isStopped || !m_state->materials || !m_state->meshAssets || m_state->pending.size() >= k_maxFrames ||
             (m_state->lastPublished && a_frame <= *m_state->lastPublished))
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.publish_frame"});
@@ -9690,7 +12694,31 @@ class SceneRenderer final : public ISceneRenderer
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.frustum_culling"});
             }
-            if (!a_views.clusterGrid.is_valid())
+            if (!std::isfinite(a_views.hiZBudget.minimumProjectedRadius) ||
+                a_views.hiZBudget.minimumProjectedRadius < 0.0)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.hiz_budget"});
+            }
+            if (a_views.textureFilter >= SceneTextureFilter::Count)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.texture_filter"});
+            }
+            const auto &ray = a_views.rayLighting;
+            if (!std::ranges::all_of(ray.probeCenter, [](float a_value) { return std::isfinite(a_value); }) ||
+                !(ray.probeSpacing >= 0.1f && ray.probeSpacing <= 100.0f) ||
+                !(ray.giIntensity >= 0.0f && ray.giIntensity <= 5.0f) ||
+                !(ray.probeHistory >= 0.0f && ray.probeHistory <= 0.98f) ||
+                ray.pathBounces < 1 || ray.pathBounces > 8)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.ray_lighting"});
+            }
+            if (!a_views.shadingRate.is_valid())
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.shading_rate"});
+            }
+            if (!a_views.clusterGrid.is_valid() ||
+                (a_views.lightList != SceneLightList::CpuClusters && a_views.lightList != SceneLightList::GpuClusters &&
+                 (a_views.lightList != SceneLightList::GpuTiles || a_views.lightingMode != SceneLightingMode::Deferred)))
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.cluster_grid"});
             }
@@ -9700,11 +12728,22 @@ class SceneRenderer final : public ISceneRenderer
                 (a_views.lightingMode != SceneLightingMode::Forward &&
                  a_views.lightingMode != SceneLightingMode::ClusteredForward &&
                  a_views.lightingMode != SceneLightingMode::Deferred) ||
+                !std::isfinite(a_views.dynamicScale) || a_views.dynamicScale <= 0 || a_views.dynamicScale > 1 ||
+                a_views.primaryDisplay >= SceneDisplay::Count || !a_views.postProcess.is_valid() ||
+                !a_views.shadows.is_valid() ||
+                (a_views.primaryPick && (!math::is_finite(a_views.primaryPick->ndc) ||
+                 std::abs(a_views.primaryPick->ndc.x) > 1.0f || std::abs(a_views.primaryPick->ndc.y) > 1.0f ||
+                 a_views.primaryPick->ready.load(std::memory_order_acquire))) ||
                 !std::isfinite(a_views.lodBias) || !std::isfinite(a_views.animationTimeSeconds) ||
                 !std::isfinite(a_views.gpuOcclusionCellSize) || a_views.gpuOcclusionCellSize <= 0.0f ||
                 a_views.animationTimeSeconds < 0.0)
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.render_settings"});
+            }
+            if (a_views.weatherTimeSeconds &&
+                (!std::isfinite(*a_views.weatherTimeSeconds) || *a_views.weatherTimeSeconds < 0))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.weather_time"});
             }
             if (a_views.diffuseModel != SceneDiffuseModel::Lambert &&
                 a_views.diffuseModel != SceneDiffuseModel::HalfLambert)
@@ -9746,7 +12785,7 @@ class SceneRenderer final : public ISceneRenderer
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.world_lines"});
             }
-            if (a_snapshot.gameUi.size() > k_maxGameUiWidgets ||
+            if (a_snapshot.gameUi.size() > k_maxPresentedGameUiWidgets ||
                 !std::ranges::all_of(a_snapshot.gameUi, [](const GameUiWidget &a_widget)
                 {
                     return a_widget.kind <= GameUiKind::Image && valid_game_ui_rect(a_widget.rect) &&
@@ -9755,6 +12794,15 @@ class SceneRenderer final : public ISceneRenderer
                 }))
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.game_ui"});
+            }
+            // 参照を検証してから、今回の Frame が固定するテーブルの番号に変換する
+            if (a_snapshot.decals.size() > k_maxDraws ||
+                !std::ranges::all_of(a_snapshot.decals, [&](const RenderDecalData &a_decal)
+                {
+                    return math::is_finite(a_decal.world) && m_state->materials->ids.contains(a_decal.materialId);
+                }))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.decal"});
             }
             if (local_light_count(a_snapshot) > k_maxRenderPointLights ||
                 a_snapshot.spotLights.size() > k_maxRenderSpotLights ||
@@ -9767,9 +12815,18 @@ class SceneRenderer final : public ISceneRenderer
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.lights"});
             }
+            // Scene の上限は作者の光源だけに適用し、描画用 Snapshot に天体専用の 1 灯を加える
+            if (a_views.postProcess.weather.celestialLighting)
+            {
+                const auto light = dx12::celestial_light(a_views.postProcess);
+                if (light.intensity > 0)
+                {
+                    a_snapshot.directionalLights.push_back(light);
+                }
+            }
             const auto validateEmitters = [&](std::span<const RenderEffectEmitter> a_emitters)
             {
-                if (a_emitters.size() > k_maxEffectEmitters)
+                if (a_emitters.size() > k_maxViewEffectEmitters)
                 {
                     return false;
                 }
@@ -9777,7 +12834,7 @@ class SceneRenderer final : public ISceneRenderer
                 for (const auto &emitter : a_emitters)
                 {
                     particles += emitter.count;
-                    if (!is_valid_effect_emitter(emitter) || particles > k_maxEffectParticles ||
+                    if (!is_valid_effect_emitter(emitter) || particles > k_maxViewEffectParticles ||
                         (emitter.textureAssetId &&
                          !m_state->materials->ids.contains(*emitter.textureAssetId)))
                     {
@@ -9799,6 +12856,7 @@ class SceneRenderer final : public ISceneRenderer
                 }
             }
             bool hasTranslucentMaterials = false;
+            bool hasMaskedDraws = false;
             const auto validateMaterial = [&](const RenderObjectData &a_object, const SceneMeshSection *a_section)
             {
                 const auto material = resolve_material(a_object, a_section);
@@ -9809,10 +12867,11 @@ class SceneRenderer final : public ISceneRenderer
                         {ErrorCategory::InvalidArgument, "SceneRenderer.material_id:" + std::string(*material)});
                 }
                 // Visibility Buffer は alpha を書き込み前に判定できないため、この Frame だけ Classic を使う
-                if (a_views.meshMode == SceneMeshMode::Modern && found != m_state->materials->ids.end() &&
+                if (!hasMaskedDraws && found != m_state->materials->ids.end() &&
                     m_state->materials->values[found->second].alphaMode ==
                         static_cast<std::uint32_t>(MaterialAlphaMode::Masked))
                 {
+                    hasMaskedDraws = true;
                     a_views.meshMode = SceneMeshMode::Classic;
                 }
                 hasTranslucentMaterials |= found != m_state->materials->ids.end() &&
@@ -9823,6 +12882,7 @@ class SceneRenderer final : public ISceneRenderer
             std::uint32_t drawCount = 0;
             std::uint32_t drawCapacity = 0;
             bool hasSkinnedMeshes = false;
+            bool invalidClip = false;
             const bool hasTwoViews = a_views.isPrimaryVisible && a_views.isSecondaryVisible;
             for (const auto &object : a_snapshot.objects)
             {
@@ -9847,6 +12907,13 @@ class SceneRenderer final : public ISceneRenderer
                         sections = object_sections(asset->second, object.modelMeshIndex);
                         const auto &geometry = *asset->second.geometry;
                         hasSkinnedMeshes |= geometry.skin.animation != nullptr;
+                        if (geometry.skin.animation && object.animation && geometry.source->skin())
+                        {
+                            const auto clips = geometry.source->skin()->clips.size();
+                            const auto &playback = object.animation->playback;
+                            invalidClip |= playback.clip >= clips ||
+                                           (playback.fromClip && *playback.fromClip >= clips);
+                        }
                         canSplitLod = hasTwoViews && (a_views.useBillboardLod ||
                             (!geometry.lods.empty() &&
                              (geometry.lodLevels.empty() ? a_views.lod : a_views.useAuthoredLods)));
@@ -9864,6 +12931,9 @@ class SceneRenderer final : public ISceneRenderer
                 // View ごとに LOD が異なるとき、同じ区画を二つの Group に分けられる容量を予約する
                 if (sectionCount > (k_maxDraws - drawCapacity) / (canSplitLod ? 2u : 1u))
                 {
+                    lock.unlock();
+                    report_log("SceneRenderer", "複数 View の LOD を含む描画区画数が 1D Dispatch の上限を超えました。"
+                                                "複数回への分割は未対応です。", LogLevel::Warning);
                     return Result<void>::failure(
                         {ErrorCategory::InvalidArgument, "SceneRenderer.draw_capacity"});
                 }
@@ -9890,11 +12960,34 @@ class SceneRenderer final : public ISceneRenderer
                     }
                 }
             }
+            // ライトの総数が枠内のときは追加の走査を避ける
+            const auto overShadowLimit = [](const auto &a_lights, auto a_casts, std::size_t a_limit)
+            {
+                return a_lights.size() > a_limit &&
+                       static_cast<std::size_t>(std::ranges::count_if(a_lights, a_casts)) > a_limit;
+            };
+            SceneWarnings warnings;
+            warnings.skippedEffects = a_snapshot.skippedEffectEmitters;
+            warnings.noSkinning = hasSkinnedMeshes && !draws_skinned_meshes(a_views);
+            warnings.invalidClip = invalidClip && !warnings.noSkinning;
+            warnings.noSkinShadows = hasSkinnedMeshes && !warnings.noSkinning &&
+                (std::ranges::any_of(a_snapshot.directionalLights, casts_directional_shadow) ||
+                 std::ranges::any_of(a_snapshot.spotLights, casts_spot_shadow) ||
+                 std::ranges::any_of(a_snapshot.pointLights, casts_point_shadow));
+            warnings.noIbl = !supports_scene_ibl(a_views) &&
+                ((a_views.diffuseIbl && a_views.diffuseIblIntensity > 0.0f) ||
+                 (a_views.hasPrefilteredSkybox && a_views.specularIblIntensity > 0.0f));
+            warnings.shadowCapacity = overShadowLimit(a_snapshot.spotLights, casts_spot_shadow, k_maxSpotShadowCount) ||
+                overShadowLimit(a_snapshot.pointLights, casts_point_shadow, k_maxPointShadowCount);
             m_state->pending.emplace(
                 a_frame, SceneRendererState::PublishedFrame{a_frame, drawCount, drawCapacity, std::move(a_snapshot),
                                                             std::move(a_views), m_state->meshAssets, m_state->materials,
                                                             hasSkinnedMeshes, hasTranslucentMaterials});
             m_state->lastPublished = a_frame;
+            m_state->hasMaskedDraws = hasMaskedDraws;
+            const auto previous = std::exchange(m_state->warnings, warnings);
+            lock.unlock();
+            warnings.report_changes(previous);
             return Result<void>::success();
         }
         catch (const std::bad_alloc &)
@@ -9909,7 +13002,9 @@ class SceneRenderer final : public ISceneRenderer
             const std::lock_guard lock(m_state->mutex);
             auto found = m_state->pending.find(a_frame);
             if (m_state->isStopped || m_state->isRendering || !a_record || found == m_state->pending.end())
+            {
                 return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.render_frame"});
+            }
             m_state->active = std::move(found->second);
             m_state->pending.erase(m_state->pending.begin(), std::next(found));
             m_state->isRendering = true;
@@ -9935,7 +13030,10 @@ class SceneRenderer final : public ISceneRenderer
     {
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped)
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.add_passes"});
+        }
+        m_state->rejectedPipeline.reset();
         if (a_options.enableModern && (!a_options.enableDeferred || !supports_modern()))
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.modern_graph"});
@@ -9949,13 +13047,32 @@ class SceneRenderer final : public ISceneRenderer
             auto graph = std::make_shared<MeshGraph>();
             graph->scene = m_state;
             graph->options = a_options;
+            if (m_state->resources->device.is_warp())
+            {
+                auto created = graph->materialFilters.create(*m_state->resources->device.device());
+                if (!created.has_value())
+                {
+                    return created;
+                }
+            }
+            graph->options.enableRayLighting = a_options.enableRayLighting && supports_inline_ray_tracing();
             auto added = a_graph.add_pass(std::make_unique<MeshUploadPass>(graph));
             if (!added.has_value())
+            {
                 return added;
+            }
             added = a_graph.add_pass(std::make_unique<SceneShadowPass>(graph));
             if (!added.has_value())
             {
                 return added;
+            }
+            if (graph->options.enableRayLighting)
+            {
+                added = a_graph.add_pass(std::make_unique<SceneRayPreparePass>(graph));
+                if (!added.has_value())
+                {
+                    return added;
+                }
             }
             for (std::size_t view = 0; view < graph->view_count(); ++view)
             {
@@ -10010,10 +13127,26 @@ class SceneRenderer final : public ISceneRenderer
                 {
                     return added;
                 }
+                added = a_graph.add_pass(std::make_unique<GpuClusterLightsPass>(graph, view));
+                if (!added.has_value())
+                {
+                    return added;
+                }
                 added = a_graph.add_pass(std::make_unique<MeshPass>(graph, view));
                 if (!added.has_value())
                 {
                     return added;
+                }
+                if (view == 0 && a_options.enablePrimaryPicking)
+                {
+                    auto picking = std::make_unique<dx12::DX12ScenePicking>(graph->frames.size());
+                    graph->picking = picking.get();
+                    added = a_graph.add_pass(std::move(picking));
+                    if (!added.has_value())
+                    {
+                        graph->picking = nullptr;
+                        return added;
+                    }
                 }
                 added = a_graph.add_pass(std::make_unique<DirectMeshPass>(graph, view));
                 if (!added.has_value())
@@ -10041,6 +13174,39 @@ class SceneRenderer final : public ISceneRenderer
                 {
                     return added;
                 }
+                if (graph->options.enableRayLighting)
+                {
+                    added = a_graph.add_pass(std::make_unique<SceneRayLightingPass>(graph, view));
+                    if (!added.has_value())
+                    {
+                        return added;
+                    }
+                }
+                // 空・海・霧は透過物より先に合成し、空の前にある粒子とガラスを消さない
+                if (a_options.enablePostProcessing)
+                {
+                    added = dx12::add_scene_weather(a_graph, view != 0, [graph, view](std::uint32_t a_index)
+                    {
+                        dx12::WeatherFrame frame{};
+                        if (graph->is_visible(view) && !graph->is_reference(view))
+                        {
+                            const auto &active = *graph->scene->active;
+                            frame.camera = graph->camera(view);
+                            frame.scene = &active.snapshot;
+                            frame.settings = active.views.postProcess;
+                            frame.sample = graph->current.views[view];
+                            frame.rain = graph->frames[a_index].rain[view];
+                            frame.seconds = active.views.weatherTimeSeconds.value_or(active.views.animationTimeSeconds);
+                            frame.number = active.frameNumber;
+                            frame.reset = active.views.resetHistory;
+                        }
+                        return frame;
+                    });
+                    if (!added.has_value())
+                    {
+                        return added;
+                    }
+                }
                 added = a_graph.add_pass(std::make_unique<DirectMeshPass>(graph, view, true));
                 if (!added.has_value())
                 {
@@ -10056,10 +13222,13 @@ class SceneRenderer final : public ISceneRenderer
             }
             for (std::size_t view = 0; view < graph->view_count(); ++view)
             {
-                added = a_graph.add_pass(std::make_unique<SceneDebugLinesPass>(graph, view, false));
-                if (!added.has_value())
+                if (!a_options.enablePostProcessing)
                 {
-                    return added;
+                    added = a_graph.add_pass(std::make_unique<SceneDebugLinesPass>(graph, view, false));
+                    if (!added.has_value())
+                    {
+                        return added;
+                    }
                 }
                 added = a_graph.add_pass(std::make_unique<SceneParticleSortPass>(particles, view));
                 if (!added.has_value())
@@ -10081,7 +13250,41 @@ class SceneRenderer final : public ISceneRenderer
                 {
                     return added;
                 }
-                added = a_graph.add_pass(std::make_unique<SceneVignettePass>(graph, view));
+                if (a_options.enablePostProcessing)
+                {
+                    added = dx12::add_scene_post_process(a_graph, view != 0, [graph, view]()
+                    {
+                        dx12::ScenePostFrame frame;
+                        if (graph->is_visible(view))
+                        {
+                            const auto &active = *graph->scene->active;
+                            frame = {graph->camera(view), active.views.postProcess,
+                                     view == 0 ? active.views.primaryDisplay : SceneDisplay::Lit,
+                                     active.frameNumber, active.views.weatherTimeSeconds.value_or(active.views.animationTimeSeconds),
+                                     true, active.views.isVignetteEnabled, graph->current.views[view]};
+                            if (graph->is_reference(view))
+                            {
+                                // 参照結果に二度目の AO・反射・TAA や通常の画面効果を掛けない
+                                frame.options = {};
+                                frame.options.exposureEv = active.views.postProcess.exposureEv;
+                                frame.options.toneMapping = active.views.postProcess.toneMapping;
+                                frame.options.renderScale = active.views.postProcess.renderScale;
+                                frame.vignette = false;
+                            }
+                        }
+                        return frame;
+                    });
+                    if (!added.has_value())
+                    {
+                        return added;
+                    }
+                    // グリッドと選択線の色は露出や霧から独立させる
+                    added = a_graph.add_pass(std::make_unique<SceneDebugLinesPass>(graph, view, false));
+                }
+                else
+                {
+                    added = a_graph.add_pass(std::make_unique<SceneVignettePass>(graph, view));
+                }
                 if (!added.has_value())
                 {
                     return added;
@@ -10144,7 +13347,10 @@ class SceneRenderer final : public ISceneRenderer
                 {
                     return added;
                 }
-                return a_graph.add_pass(std::make_unique<SceneShadowAtlasPreviewPass>(graph));
+                if (graph->options.enableShadowAtlas)
+                {
+                    return a_graph.add_pass(std::make_unique<SceneShadowAtlasPreviewPass>(graph));
+                }
             }
             return Result<void>::success();
         }
@@ -10158,7 +13364,9 @@ class SceneRenderer final : public ISceneRenderer
     {
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isRendering)
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.discard_rendering"});
+        }
         m_state->pending.clear();
         return Result<void>::success();
     }
@@ -10167,9 +13375,13 @@ class SceneRenderer final : public ISceneRenderer
     {
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped)
+        {
             return Result<void>::success();
+        }
         if (m_state->isRendering)
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.shutdown_rendering"});
+        }
         std::optional<Error> failure;
         // 未公開 Mesh は退役させる。提出済み Copy は MeshPool / CommandPool が回収する
         if (m_assetUpdate)
@@ -10182,9 +13394,13 @@ class SceneRenderer final : public ISceneRenderer
             auto &update = *m_state->materialUpdate;
             auto waited = update.completion ? update.completion->wait() : Result<void>::success();
             if (waited.has_value())
+            {
                 update.release_staging();
+            }
             else
+            {
                 failure.emplace(std::move(*waited.try_error()));
+            }
             // 正常完了を証明できない Copy は Command Pool の停止まで所有権を維持する
             m_state->materialUpdate.reset();
         }
@@ -10202,12 +13418,17 @@ class SceneRenderer final : public ISceneRenderer
         }
         m_state->isStopped = true;
         m_state->pending.clear();
+        // 組み込み形状の Meshlet は MeshPool 外にも所有権があるため、Device の終了前に解放する
+        m_state->cubeMeshlets.reset();
+        m_state->billboardMeshlets.reset();
         m_state->meshAssets.reset();
         m_state->materials.reset();
         m_state->texturePool.publish(nullptr);
         auto collected = m_state->meshes->collect();
         if (failure)
+        {
             return Result<void>::failure(std::move(*failure));
+        }
         return collected.has_value() ? Result<void>::success() : Result<void>::failure(*collected.try_error());
     }
 
@@ -10302,7 +13523,7 @@ class SceneRenderer final : public ISceneRenderer
                 auto submitted = start_scene_preparation<PreparedSceneMesh>(*a_update.jobs,
                     [device = Microsoft::WRL::ComPtr<ID3D12Device>(m_state->resources->device.device()),
                      source = mesh.source, ranges = mesh.ranges, levels = mesh.lodLevels,
-                     withLod = a_update.isLodOnly, withMeshlets = m_state->supportsMeshShader,
+                     withLod = a_update.isLodOnly, withMeshlets = supports_mesh_shader(),
                      budget = m_state->uploadBudget](std::stop_token a_stop)
                     {
                         return prepare_scene_mesh(*device.Get(), *source, ranges, withLod, withMeshlets, a_stop, budget,
@@ -10357,7 +13578,9 @@ class SceneRenderer final : public ISceneRenderer
         {
             const std::lock_guard lock(m_state->mutex);
             if (m_state->isStopped || m_state->materialUpdate || (m_assetUpdate && !m_assetUpdate->isCancelled))
+            {
                 return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.set_assets"});
+            }
             meshes = m_state->meshAssets;
             materials = m_state->materials;
         }
@@ -10373,23 +13596,31 @@ class SceneRenderer final : public ISceneRenderer
                 m_state->assetTransfers.materialBuffers += transfers.materialBuffers;
             }
             if (!created.has_value())
+            {
                 return Result<void>::failure(*created.try_error());
+            }
             materials = created.take_value();
         }
         if (a_meshes && (!a_meshes->empty() || !meshes->empty()))
         {
             auto created = prepare_meshes(*m_state->meshes, *meshes, *a_meshes,
-                                          *m_state->resources->device.device(), m_state->supportsMeshShader);
+                                          *m_state->resources->device.device(), supports_mesh_shader());
             if (!created.has_value())
+            {
                 return Result<void>::failure(*created.try_error());
+            }
             meshes = created.take_value();
         }
         const std::lock_guard lock(m_state->mutex);
         if (m_state->isStopped)
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.set_assets"});
+        }
         // Copy Fence 完了済みの資源だけを、以後公開する Frame と Texture Pool へまとめて反映する
         if (a_materials)
+        {
             m_state->texturePool.publish(materials->textures);
+        }
         m_state->meshAssets = std::move(meshes);
         m_state->materials = std::move(materials);
         return Result<void>::success();
@@ -10414,7 +13645,8 @@ enum class SceneRendererMode
                                                                     const MeshData *a_builtinCube,
                                                                      bool a_useDefaultCube,
                                                                      std::uint64_t a_textureBudgetBytes,
-                                                                     SceneRendererMode a_mode = SceneRendererMode::Standard)
+                                                                     SceneRendererMode a_mode = SceneRendererMode::Standard,
+                                                                     std::optional<std::uint64_t> a_uploadBytes = {})
 {
     using RendererResult = Result<std::unique_ptr<ISceneRenderer>>;
     auto *native = dynamic_cast<dx12::DX12Backend *>(&a_backend);
@@ -10448,16 +13680,19 @@ enum class SceneRendererMode
         }
         // 製品では読み込まれている Scene の参照を常駐対象とし、旧 Frame には旧世代を保持させる
         const auto info = native->get_render_device()->query_info();
-        const auto shaderModel = info.has_value() ? info.try_value()->shaderModel.value_or(GraphicsVersion{})
-                                                  : GraphicsVersion{};
-        const bool supportsModern = info.has_value() && info.try_value()->resourceBindingTier == 3u &&
-            (shaderModel.major > 6 || (shaderModel.major == 6 && shaderModel.minor >= 6));
-        const bool supportsMeshShader = a_mode != SceneRendererMode::Product && info.has_value() &&
-            info.try_value()->hasMeshShaders.value_or(false) &&
-            (shaderModel.major > 6 || (shaderModel.major == 6 && shaderModel.minor >= 5));
+        const auto capabilities = info.has_value() ? SceneDeviceFeatures::detect(*info.try_value()) : SceneDeviceFeatures{};
+        const bool supportsModern = capabilities.modern.value_or(false);
+        const bool supportsMeshShader = a_mode != SceneRendererMode::Product && capabilities.mesh.value_or(false);
         auto state = std::make_shared<SceneRendererState>(a_textureBudgetBytes, useExtendedTextureTable,
                                                           a_mode != SceneRendererMode::Product, supportsModern,
-                                                          supportsMeshShader);
+                                                          supportsMeshShader, a_uploadBytes);
+        if (info.has_value())
+        {
+            const auto commands = native->command_features();
+            state->shadingRateTier = commands.shadingRate ? info.try_value()->shadingRateTier.value_or(0) : 0;
+            state->shadingRateTile = info.try_value()->shadingRateTileSize.value_or(0);
+            state->supportsInlineRayTracing = commands.rayTracing && capabilities.ray.value_or(false);
+        }
         state->resources = native->get_resource_context();
         state->meshes = meshes;
         state->backend = native;
@@ -10470,13 +13705,19 @@ enum class SceneRendererMode
             // 編集・Play は Project の選択前にも組み込み ID を共通 Model Loader で解決する
             auto assets = ResourceManager::create_builtin();
             if (!assets.has_value())
+            {
                 return RendererResult::failure(*assets.try_error());
+            }
             const auto cubeId = AssetId::parse(k_cubeMeshId, AssetKind::Model);
             if (!cubeId.has_value())
+            {
                 return RendererResult::failure(*cubeId.try_error());
+            }
             const auto cube = (*assets.try_value())->load_model(*cubeId.try_value());
             if (!cube.has_value())
+            {
                 return RendererResult::failure(*cube.try_error());
+            }
             defaultCube = (*cube.try_value())->mesh;
             cubeMesh = defaultCube.get();
         }
@@ -10486,6 +13727,10 @@ enum class SceneRendererMode
                 return RendererResult::failure(
                     {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_definition:" + std::string(k_cubeMeshId)});
             state->cubeBounds = make_mesh_sphere(cubeMesh->positions());
+            if (state->supportsInlineRayTracing)
+            {
+                append_ray_triangles(*cubeMesh, {0, cubeMesh->index_count()}, state->cubeRayTriangles);
+            }
             state->cubeOccluders = dx12::select_scene_occluders(*cubeMesh);
             // 登録後に待機や初期化が失敗した場合も、Renderer の停止処理が GPU 資源を回収する
             auto prepared = prepare_scene_mesh(*state->resources->device.device(), *cubeMesh, {}, false,
@@ -10498,7 +13743,9 @@ enum class SceneRendererMode
             state->cubeMeshlets = std::move(preparedCube.meshlets);
             auto uploaded = state->meshes->upload_unpublished(std::move(preparedCube.upload));
             if (!uploaded.has_value())
+            {
                 return RendererResult::failure(*uploaded.try_error());
+            }
             state->cube = uploaded.take_value();
             auto ready = state->meshes->wait_ready(state->cube);
             if (!ready.has_value())
@@ -10541,7 +13788,9 @@ enum class SceneRendererMode
         state->meshes->publish_upload_pages();
         auto material = renderer->set_materials({});
         if (!material.has_value())
+        {
             return RendererResult::failure(*material.try_error());
+        }
         return RendererResult::success(std::move(renderer));
     }
     catch (const std::bad_alloc &)
@@ -10550,6 +13799,19 @@ enum class SceneRendererMode
     }
 }
 } // namespace
+
+Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend, SceneMemoryBudget a_budget)
+{
+    return create_renderer(a_backend, nullptr, true, a_budget.textureBytes, SceneRendererMode::Editor,
+                           a_budget.uploadBytes);
+}
+
+Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend, const MeshData *a_builtinCube,
+                                                              SceneMemoryBudget a_budget)
+{
+    return create_renderer(a_backend, a_builtinCube, false, a_budget.textureBytes, SceneRendererMode::Product,
+                           a_budget.uploadBytes);
+}
 
 Result<std::unique_ptr<ISceneRenderer>> create_scene_renderer(IBackend &a_backend)
 {

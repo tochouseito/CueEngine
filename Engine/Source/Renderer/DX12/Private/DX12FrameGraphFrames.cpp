@@ -1,7 +1,12 @@
 #include <DX12/DX12FrameGraphFrames.h>
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <exception>
+#include <format>
 #include <limits>
 #include <memory>
 #include <new>
@@ -24,28 +29,9 @@ bool matches_imported_texture(const FrameGraphResourcePlan &a_planned, ID3D12Res
                               bool a_needsSrv, bool a_needsDsv) noexcept
 {
     const auto native = a_resource.GetDesc();
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    switch (a_planned.textureDesc.format)
+    const auto format = native_resource_format(a_planned.textureDesc);
+    if (format == DXGI_FORMAT_UNKNOWN)
     {
-    case GpuTextureFormat::Rgba8Unorm:
-        format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        break;
-    case GpuTextureFormat::Bgra8Unorm:
-        format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        break;
-    case GpuTextureFormat::Rgba16Float:
-        format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        break;
-    case GpuTextureFormat::R32Float:
-        format = DXGI_FORMAT_R32_FLOAT;
-        break;
-    case GpuTextureFormat::Rg32Uint:
-        format = DXGI_FORMAT_R32G32_UINT;
-        break;
-    case GpuTextureFormat::D32Float:
-        format = a_planned.textureDesc.isShaderReadable ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_D32_FLOAT;
-        break;
-    default:
         return false;
     }
     return native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && native.Width == a_planned.textureDesc.width &&
@@ -56,6 +42,238 @@ bool matches_imported_texture(const FrameGraphResourcePlan &a_planned, ID3D12Res
            (!a_needsDsv || (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0);
 }
 } // namespace
+
+#if defined(CUE_ENABLE_TRACYX)
+/// @brief Graph の構成は接続ごとに一度だけ転送し、提出と GPU 完了を論理 Frame で結ぶ
+struct DX12FrameGraphFrames::TracyGraph final
+{
+    std::uint64_t planId = 0;
+    std::optional<std::uint64_t> connection;
+    std::vector<std::string> definitions;
+    std::vector<FrameGraphResourceHandle> growing;
+    std::uint64_t sampleFrame = 0;
+    VideoMemoryBudget local;
+    std::chrono::steady_clock::time_point nextQuery{};
+
+    /// @brief 空白を含む名前は行末に保持し、制御文字が記録形式を壊さないようにする
+    static std::string label(std::string_view a_name)
+    {
+        std::string name(a_name.substr(0, 512));
+        std::replace_if(name.begin(), name.end(), [](unsigned char a_character) { return a_character < 32; }, ' ');
+        return name.empty() ? "(unnamed)" : name;
+    }
+
+    /// @brief 物理配置は先頭の描画枠で調べ、Plan や Native Resource への参照を残さない
+    TracyGraph(const FrameGraphPlan &a_plan, DX12FrameGraphResources &a_graph, ID3D12Device &a_device)
+        : planId(a_plan.id())
+    {
+        const auto prefix = std::format("CueFG1 {} ", planId);
+        std::vector<std::size_t> slots(a_plan.resources().size());
+        for (std::size_t index = 0; index < a_plan.alias_slots().size(); ++index)
+        {
+            for (const auto resource : a_plan.alias_slots()[index].resources)
+            {
+                slots[resource.index] = index + 1;
+            }
+        }
+        for (const auto &resource : a_plan.resources())
+        {
+            if (!resource.firstUse || !resource.lastUse)
+            {
+                continue;
+            }
+            std::uint64_t size = 0;
+            if (resource.frameBufferSize)
+            {
+                growing.push_back(resource.handle);
+            }
+            else if (auto *physical = a_graph.resource(resource.handle); physical && physical->resource())
+            {
+                const auto desc = physical->resource()->GetDesc();
+                const auto bytes = a_device.GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+                if (bytes != (std::numeric_limits<UINT64>::max)())
+                {
+                    size = bytes;
+                }
+            }
+            const auto *kind = resource.isImported                        ? "Imported"
+                               : resource.frameBufferSize                 ? "Growing"
+                               : resource.kind == GpuResourceKind::Buffer ? "Buffer"
+                                                                          : "Texture";
+            definitions.push_back(prefix + std::format("R {} {} {} {} {} {} {}", resource.handle.index,
+                                                       *resource.firstUse, *resource.lastUse, kind,
+                                                       slots[resource.handle.index], size, label(resource.name)));
+        }
+        // 各 State は列挙値ではなく名前で伝え、Capture を後から開いても解釈を維持する
+        const auto state = [](FrameGraphResourceState a_state) -> const char *
+        {
+            switch (a_state)
+            {
+            case FrameGraphResourceState::Common:
+                return "Common";
+            case FrameGraphResourceState::GenericRead:
+                return "GenericRead";
+            case FrameGraphResourceState::CopySource:
+                return "CopySource";
+            case FrameGraphResourceState::CopyDestination:
+                return "CopyDest";
+            case FrameGraphResourceState::ShaderRead:
+                return "ShaderRead";
+            case FrameGraphResourceState::PixelShaderRead:
+                return "PixelRead";
+            case FrameGraphResourceState::NonPixelShaderRead:
+                return "NonPixelRead";
+            case FrameGraphResourceState::UnorderedAccess:
+                return "UAV";
+            case FrameGraphResourceState::IndirectArgument:
+                return "Indirect";
+            case FrameGraphResourceState::RenderTarget:
+                return "RTV";
+            case FrameGraphResourceState::DepthRead:
+                return "DepthRead";
+            case FrameGraphResourceState::DepthWrite:
+                return "DepthWrite";
+            case FrameGraphResourceState::Present:
+                return "Present";
+            default:
+                return "Unknown";
+            }
+        };
+        const auto addBarriers =
+            [&](std::size_t a_pass, const char *a_phase, const std::vector<FrameGraphBarrierPlan> &a_barriers)
+        {
+            for (const auto &barrier : a_barriers)
+            {
+                definitions.push_back(
+                    prefix + std::format("B {} {} {} {} {} {}", a_pass, a_phase, barrier.resource.index,
+                                         barrier.kind == FrameGraphBarrierKind::Transition ? "Transition" : "UAV",
+                                         state(barrier.before), state(barrier.after)));
+            }
+        };
+        addBarriers(0, "Initial", a_plan.initial_barriers());
+        for (std::size_t index = 0; index < a_plan.passes().size(); ++index)
+        {
+            const auto &pass = a_plan.passes()[index];
+            const auto *queue = pass.queue == QueueType::Graphics  ? "Graphics"
+                                : pass.queue == QueueType::Compute ? "Compute"
+                                                                   : "Copy";
+            definitions.push_back(prefix +
+                                  std::format("P {} {} {} {}", index, pass.handle.index, queue, label(pass.name)));
+            for (const auto dependency : pass.dependencies)
+            {
+                definitions.push_back(prefix + std::format("D {} {}", index, dependency.index));
+            }
+            for (const auto &use : pass.uses)
+            {
+                definitions.push_back(prefix + std::format("U {} {} {} {}", index, use.resource.index,
+                                                           use.access == FrameGraphAccess::Read ? "Read" : "Write",
+                                                           state(use.state)));
+            }
+            addBarriers(index, "Before", pass.barriersBefore);
+            addBarriers(index, "After", pass.barriersAfter);
+        }
+        if (!a_plan.passes().empty())
+        {
+            addBarriers(a_plan.passes().size() - 1, "Final", a_plan.final_barriers());
+        }
+    }
+
+    /// @brief 実行中の枠の Buffer 容量を記録し、DXGI の予算照会は接続時と一定間隔に制限する
+    void submit(std::uint64_t a_logicalFrame, std::uint32_t a_slot, DX12FrameGraphResources &a_graph,
+                DX12RenderDevice &a_device)
+    {
+        const auto id = tracy_connection_id();
+        if (connection != id)
+        {
+            for (const auto &record : definitions)
+            {
+                trace_tracy_graph(record);
+            }
+            connection = id;
+            nextQuery = {};
+        }
+        const auto frameId = a_logicalFrame + 1;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextQuery)
+        {
+            nextQuery = now + std::chrono::milliseconds(500);
+            auto result = a_device.query_memory_budget(VideoMemorySegment::Local);
+            sampleFrame = result.has_value() ? frameId : 0;
+            local = result.has_value() ? result.take_value() : VideoMemoryBudget{};
+        }
+        std::uint64_t dynamicBytes = 0;
+        for (const auto handle : growing)
+        {
+            if (auto *buffer = a_graph.resource(handle))
+            {
+                dynamicBytes += buffer->buffer_size();
+            }
+        }
+        char record[192]{};
+        const auto length =
+            std::snprintf(record, sizeof(record), "CueFG1 %llu F %llu %u %llu %llu %llu %llu", planId, frameId, a_slot,
+                          dynamicBytes, sampleFrame, local.currentUsageBytes, local.budgetBytes);
+        if (length > 0 && static_cast<std::size_t>(length) < sizeof(record))
+        {
+            trace_tracy_graph({record, static_cast<std::size_t>(length)});
+        }
+    }
+
+    /// @brief 同名 Pass の曖昧さを避けるため、完了後に実行順と ns を固定長の送信枠へまとめる
+    void complete(std::uint64_t a_logicalFrame, std::span<const GpuPassTiming> a_timings,
+                  const std::vector<bool> &a_recorded, const std::vector<DrawReadback> &a_draws) const noexcept
+    {
+        if (connection != tracy_connection_id())
+        {
+            return;
+        }
+        // View 名は Pass 定義から取得する。実際に描画か演算を行った Pass だけを送る
+        for (std::size_t index = 0; index < a_timings.size(); ++index)
+        {
+            const auto &stats = a_timings[index].pipeline;
+            if (!a_recorded[index] ||
+                (stats.inputVertices <= 0 && stats.pixelInvocations <= 0 && stats.computeInvocations <= 0 &&
+                 stats.amplificationInvocations <= 0 && stats.meshInvocations <= 0 && stats.candidateInstances < 0))
+            {
+                continue;
+            }
+            char record[320]{};
+            const auto length = std::snprintf(record, sizeof(record),
+                "CueFG1 %llu S %llu %zu %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld",
+                planId, a_logicalFrame + 1, index,
+                stats.inputVertices, stats.inputPrimitives, stats.vertexInvocations, stats.pixelInvocations,
+                stats.computeInvocations, stats.amplificationInvocations, stats.meshInvocations, stats.meshPrimitives,
+                stats.candidateInstances, stats.submittedInstances, stats.submittedMeshlets, stats.submittedTriangles,
+                a_draws[index].commands);
+            if (length > 0 && static_cast<std::size_t>(length) < sizeof(record))
+            {
+                trace_tracy_graph({record, static_cast<std::size_t>(length)});
+            }
+        }
+        for (std::size_t index = 0; index < a_timings.size();)
+        {
+            char record[1024]{};
+            const auto length =
+                std::snprintf(record, sizeof(record), "CueFG1 %llu T %llu %zu", planId, a_logicalFrame + 1, index);
+            if (length <= 0 || length > 128)
+            {
+                return;
+            }
+            auto *cursor = record + length;
+            while (index < a_timings.size() && std::end(record) - cursor >= 22)
+            {
+                const auto &timing = a_timings[index];
+                *cursor++ = ' ';
+                cursor = std::to_chars(cursor, std::end(record),
+                                       a_recorded[index] && timing.isAvailable ? timing.duration.count() : -1)
+                             .ptr;
+                ++index;
+            }
+            trace_tracy_graph({record, static_cast<std::size_t>(cursor - record)});
+        }
+    }
+};
+#endif
 
 /// @brief create の内部でだけ空の枠配列を構築する
 DX12FrameGraphFrames::DX12FrameGraphFrames(CreateToken) noexcept
@@ -107,7 +325,9 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                     continue;
                 }
                 if (use.state == FrameGraphResourceState::DepthRead || use.state == FrameGraphResourceState::DepthWrite)
+                {
                     needsDsv[use.resource.index] = true;
+                }
                 if (use.state == FrameGraphResourceState::RenderTarget)
                 {
                     needsRtv[use.resource.index] = true;
@@ -131,6 +351,11 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
         frames->m_borrowedRtvResource = borrowedRtvResource;
         frames->m_graphId = a_plan.resources().empty() ? 0 : a_plan.resources().front().handle.graphId;
         frames->m_frames.resize(frameCount);
+        frames->m_collectPipelineStatistics = a_config.collectPipelineStatistics;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS9 options9{};
+        frames->m_supportsMeshStatistics =
+            SUCCEEDED(device.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &options9, sizeof(options9))) &&
+            options9.MeshShaderPipelineStatsSupported;
         frames->m_passTimings.reserve(a_plan.passes().size());
         for (const auto &pass : a_plan.passes())
         {
@@ -139,16 +364,24 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
         }
         D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
         if (SUCCEEDED(device.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))))
+        {
             frames->m_timestampSupported[2] = options.CopyQueueTimestampQueriesSupported != FALSE;
+        }
         if (a_plan.passes().size() > (std::numeric_limits<UINT>::max)() / 2)
+        {
             return FramesResult::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.query_count"});
+        }
         // GPU が同時に参照できる各枠へ物理資源と計測領域を用意する
         for (auto &frame : frames->m_frames)
         {
             frame.views.resize(a_plan.resources().size());
             frame.recordedPasses.resize(a_plan.passes().size(), false);
+            frame.recordedStatistics.resize(a_plan.passes().size(), false);
+            frame.drawReadbacks.resize(a_plan.passes().size());
             for (const auto &pass : a_plan.passes())
+            {
                 frame.timings.push_back({pass.name, pass.queue, {}, false});
+            }
             if (!a_plan.passes().empty())
             {
                 const UINT queryCount = static_cast<UINT>(a_plan.passes().size() * 2);
@@ -189,7 +422,9 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                 for (std::size_t type = 0; type < frame.timestampReadbacks.size(); ++type)
                 {
                     if (!frame.queries[type])
+                    {
                         continue;
+                    }
                     // 専用 Heap と GPU Resource をまとめて生成する
                     const auto created = device.device()->CreateCommittedResource(
                         &heap, D3D12_HEAP_FLAG_NONE, &readback, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
@@ -203,6 +438,39 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                         return FramesResult::failure(
                             {ErrorCategory::PlatformFailure, "ID3D12Resource.SetTimestampName", named});
                 }
+                // Graphics Queue の描画・Dispatch に限定する。Queue をまたいだ Resolve は行わない
+                bool allocateStatistics = a_config.collectPipelineStatistics;
+#if defined(CUE_ENABLE_TRACYX)
+                allocateStatistics = true;
+#endif
+                if (allocateStatistics && frame.queries[static_cast<std::size_t>(QueueType::Graphics)])
+                {
+                    D3D12_QUERY_HEAP_DESC desc{};
+                    desc.Count = static_cast<UINT>(a_plan.passes().size());
+                    desc.Type = frames->m_supportsMeshStatistics ? D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1
+                                                                : D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+                    auto hr = device.device()->CreateQueryHeap(&desc, IID_PPV_ARGS(&frame.pipelineQueries));
+                    if (SUCCEEDED(hr))
+                    {
+                        frame.pipelineQueries->SetName(L"FrameGraph Pipeline Statistics");
+                        readback.Width = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1) * desc.Count;
+                        hr = device.device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &readback,
+                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&frame.pipelineReadback));
+                    }
+                    if (SUCCEEDED(hr))
+                    {
+                        frame.pipelineReadback->SetName(L"FrameGraph Pipeline Statistics Readback");
+                    }
+                    else if (a_config.collectPipelineStatistics)
+                    {
+                        return FramesResult::failure({ErrorCategory::PlatformFailure, "FrameGraph.pipeline_stats", hr});
+                    }
+                    else
+                    {
+                        // 自動計測用のメモリ確保に失敗しても描画を継続する
+                        frame.pipelineQueries.Reset();
+                    }
+                }
             }
             // 確定した Alias Slot の配置から、この枠の一時資源を実体化する
             auto graphResult = DX12FrameGraphResources::create(device, a_plan);
@@ -211,6 +479,10 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                 return FramesResult::failure(*graphResult.try_error());
             }
             frame.graph = graphResult.take_value();
+            if (a_config.reuseBudgetBytes)
+            {
+                frame.graph->set_reuse_budget(*a_config.reuseBudgetBytes);
+            }
             // 論理 Resource の Index と各枠の Native View を対応付ける
             for (const auto &planned : a_plan.resources())
             {
@@ -259,7 +531,9 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                     auto dsvResult =
                         native ? viewManager.create_dsv(*native) : viewManager.reserve(DX12ViewType::DepthStencil);
                     if (!dsvResult.has_value())
+                    {
                         return FramesResult::failure(*dsvResult.try_error());
+                    }
                     views.dsv = dsvResult.take_value();
                 }
                 if (!views.needsSrv)
@@ -279,6 +553,16 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                 views.isPrepared = native != nullptr;
             }
         }
+#if defined(CUE_ENABLE_TRACYX)
+        try
+        {
+            frames->m_tracyGraph = std::make_unique<TracyGraph>(a_plan, *frames->m_frames.front().graph, *device.device());
+        }
+        catch (const std::bad_alloc &)
+        {
+            // 計測用メタデータが確保できない場合も Graph 本体の生成結果は保持する
+        }
+#endif
         return FramesResult::success(std::move(frames));
     }
     catch (const std::bad_alloc &)
@@ -343,7 +627,9 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
                                 return static_cast<std::size_t>(a_timing.queue) == type && frame.recordedPasses[index];
                             });
             if (!readback || !hasRecorded)
+            {
                 continue;
+            }
             const auto byteSize = frame.timings.size() * 2 * sizeof(std::uint64_t);
             const D3D12_RANGE range{0, byteSize};
             void *mapped = nullptr;
@@ -357,7 +643,9 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
             {
                 auto &timing = frame.timings[index];
                 if (static_cast<std::size_t>(timing.queue) != type)
+                {
                     continue;
+                }
                 // Queue 固有の周波数を使って Tick 差を時間へ変換する
                 const auto frequency = frame.frequencies[type];
                 timing.isAvailable =
@@ -368,12 +656,18 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
                     const long double nanos =
                         static_cast<long double>(ticks[index * 2 + 1] - ticks[index * 2]) * 1000000000.0L / frequency;
                     if (nanos <= (std::numeric_limits<std::chrono::nanoseconds::rep>::max)())
+                    {
                         timing.duration = std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(nanos));
+                    }
                     else
+                    {
                         timing.isAvailable = false;
+                    }
 #if defined(CUE_ENABLE_TRACYX)
                     if (timing.isAvailable)
+                    {
                         trace_tracy_gpu_pass(timing.name, frame.logicalFrame, timing.duration);
+                    }
 #endif
                 }
 #if defined(CUE_ENABLE_TIMING_TRACE)
@@ -401,7 +695,9 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
                 if (static_cast<std::size_t>(timing.queue) == type)
                 {
                     if (timing.isAvailable)
+                    {
                         m_passTimings[index].add(timing.duration);
+                    }
                     timing.statistics = m_passTimings[index].statistics();
                 }
             }
@@ -409,9 +705,106 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
             readback->Unmap(0, &written);
             frame.hasGpuSample = true;
         }
+        // Query が記録された枠だけを完了後に一括で読む。追加の Fence 待ちは行わない
+        for (auto &timing : frame.timings)
+        {
+            timing.pipeline = {};
+        }
+        if (frame.captureStatistics && frame.pipelineReadback)
+        {
+            const D3D12_RANGE range{0, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1) * frame.timings.size()};
+            void *mapped = nullptr;
+            const auto hr = frame.pipelineReadback->Map(0, &range, &mapped);
+            if (FAILED(hr))
+            {
+                return Result<void>::failure({ErrorCategory::PlatformFailure, "FrameGraph.map_pipeline_stats", hr});
+            }
+            for (std::size_t index = 0; index < frame.timings.size(); ++index)
+            {
+                if (!frame.recordedStatistics[index])
+                {
+                    continue;
+                }
+                D3D12_QUERY_DATA_PIPELINE_STATISTICS1 data{};
+                const auto bytes = m_supportsMeshStatistics ? sizeof(data) : sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+                std::memcpy(&data, static_cast<const std::byte *>(mapped) + index * sizeof(data), bytes);
+                auto &stats = frame.timings[index].pipeline;
+                stats.inputVertices = static_cast<std::int64_t>(data.IAVertices);
+                stats.inputPrimitives = static_cast<std::int64_t>(data.IAPrimitives);
+                stats.vertexInvocations = static_cast<std::int64_t>(data.VSInvocations);
+                stats.pixelInvocations = static_cast<std::int64_t>(data.PSInvocations);
+                stats.computeInvocations = static_cast<std::int64_t>(data.CSInvocations);
+                if (m_supportsMeshStatistics)
+                {
+                    stats.amplificationInvocations = static_cast<std::int64_t>(data.ASInvocations);
+                    stats.meshInvocations = static_cast<std::int64_t>(data.MSInvocations);
+                    stats.meshPrimitives = static_cast<std::int64_t>(data.MSPrimitives);
+                }
+                auto &draws = frame.drawReadbacks[index];
+                if (draws.pages != 0)
+                {
+                    // 各 Page の 4 項目を 64 bit で加算する。32 bit を超えた入力は無効値にする
+                    const D3D12_RANGE bytesToRead{0, sizeof(std::uint32_t) * 4 * draws.pages};
+                    void *records = nullptr;
+                    if (SUCCEEDED(draws.buffer->resource()->Map(0, &bytesToRead, &records)))
+                    {
+                        const auto *items = static_cast<const std::uint32_t *>(records);
+                        stats.candidateInstances = draws.candidates;
+                        stats.submittedInstances = 0;
+                        stats.submittedMeshlets = 0;
+                        stats.submittedTriangles = 0;
+                        draws.commands = 0;
+                        for (std::size_t page = 0; page < draws.pages; ++page)
+                        {
+                            stats.submittedInstances += items[4 * page];
+                            draws.commands += items[4 * page + 3];
+                            const auto meshlets = items[4 * page + 1];
+                            if (meshlets == UINT32_MAX)
+                            {
+                                stats.submittedMeshlets = -1;
+                            }
+                            else if (stats.submittedMeshlets >= 0)
+                            {
+                                stats.submittedMeshlets += meshlets;
+                            }
+                            const auto triangles = items[4 * page + 2];
+                            if (triangles == UINT32_MAX)
+                            {
+                                stats.submittedTriangles = -1;
+                            }
+                            else if (stats.submittedTriangles >= 0)
+                            {
+                                stats.submittedTriangles += triangles;
+                            }
+                        }
+                        const D3D12_RANGE none{0, 0};
+                        draws.buffer->resource()->Unmap(0, &none);
+                    }
+                }
+            }
+            const D3D12_RANGE written{0, 0};
+            frame.pipelineReadback->Unmap(0, &written);
+        }
+#if defined(CUE_ENABLE_TRACYX)
+        if (m_tracyGraph && frame.logicalFrame != k_unknownTimingFrame && tracy_is_connected())
+        {
+            m_tracyGraph->complete(frame.logicalFrame, frame.timings, frame.recordedPasses, frame.drawReadbacks);
+        }
+#endif
         frame.completion.reset();
     }
     std::fill(frame.recordedPasses.begin(), frame.recordedPasses.end(), false);
+    std::fill(frame.recordedStatistics.begin(), frame.recordedStatistics.end(), false);
+    for (auto &draws : frame.drawReadbacks)
+    {
+        draws.pages = 0;
+        draws.commands = -1;
+        draws.counts = nullptr;
+    }
+    frame.captureStatistics = m_collectPipelineStatistics;
+#if defined(CUE_ENABLE_TRACYX)
+    frame.captureStatistics = frame.captureStatistics || tracy_is_connected();
+#endif
     // 同じ Slot を再利用するまでに旧 Binding の GPU 参照が終わった
     for (auto &views : frame.views)
     {
@@ -447,16 +840,62 @@ void DX12FrameGraphFrames::set_timestamp_frequency(std::uint32_t a_frameIndex, Q
     }
 }
 
+/// @brief 同じ枠で Compute と Draw の計測有無が変わらないようにする
+bool DX12FrameGraphFrames::captures_statistics(std::uint32_t a_frameIndex) const noexcept
+{
+    return a_frameIndex < m_frames.size() && m_frames[a_frameIndex].captureStatistics &&
+           m_frames[a_frameIndex].pipelineQueries;
+}
+
+/// @brief Page 数に応じた転送先を Fence 回収済みの枠に用意する
+Result<void> DX12FrameGraphFrames::capture_draws(std::uint32_t a_frameIndex, std::uint32_t a_passIndex,
+                                                 ID3D12Resource &a_counts, std::uint32_t a_pages,
+                                                 std::uint32_t a_candidates)
+{
+    const auto size = sizeof(std::uint32_t) * 4 * a_pages;
+    if (!captures_statistics(a_frameIndex) || a_passIndex >= m_frames[a_frameIndex].drawReadbacks.size() ||
+        a_pages == 0 || a_counts.GetDesc().Width < size + sizeof(std::uint32_t) * a_pages)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.capture_draws"});
+    }
+    auto &draws = m_frames[a_frameIndex].drawReadbacks[a_passIndex];
+    if (!draws.buffer || draws.buffer->buffer_size() < size)
+    {
+        auto created = DX12GpuResource::create_buffer(*m_device->device(), {size, GpuMemoryUsage::Readback},
+                                                      L"FrameGraph Indirect Statistics");
+        if (!created.has_value())
+        {
+            return Result<void>::failure(*created.try_error());
+        }
+        draws.buffer = created.take_value();
+    }
+    draws.pages = a_pages;
+    draws.counts = &a_counts;
+    draws.candidates = a_candidates;
+    return Result<void>::success();
+}
+
 /// @brief Pass Payload の開始時刻を記録する
 void DX12FrameGraphFrames::begin_pass(std::uint32_t a_frameIndex, std::size_t a_passIndex,
                                       ID3D12GraphicsCommandList &a_list) noexcept
 {
     if (a_frameIndex >= m_frames.size() || a_passIndex >= m_frames[a_frameIndex].timings.size())
+    {
         return;
+    }
     auto &frame = m_frames[a_frameIndex];
     const auto type = static_cast<std::size_t>(frame.timings[a_passIndex].queue);
+    if (frame.captureStatistics && frame.pipelineQueries && frame.timings[a_passIndex].queue == QueueType::Graphics)
+    {
+        const auto query = m_supportsMeshStatistics ? D3D12_QUERY_TYPE_PIPELINE_STATISTICS1
+                                                    : D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+        a_list.BeginQuery(frame.pipelineQueries.Get(), query, static_cast<UINT>(a_passIndex));
+        frame.recordedStatistics[a_passIndex] = true;
+    }
     if (frame.queries[type])
+    {
         a_list.EndQuery(frame.queries[type].Get(), D3D12_QUERY_TYPE_TIMESTAMP, static_cast<UINT>(a_passIndex * 2));
+    }
 }
 
 /// @brief Pass Payload の二つの Query を同じ Queue で Readback へ転送する
@@ -464,13 +903,41 @@ void DX12FrameGraphFrames::end_pass(std::uint32_t a_frameIndex, std::size_t a_pa
                                     ID3D12GraphicsCommandList &a_list) noexcept
 {
     if (a_frameIndex >= m_frames.size() || a_passIndex >= m_frames[a_frameIndex].timings.size())
+    {
         return;
+    }
     auto &frame = m_frames[a_frameIndex];
     const auto type = static_cast<std::size_t>(frame.timings[a_passIndex].queue);
     if (!frame.queries[type] || !frame.timestampReadbacks[type])
+    {
         return;
+    }
     const UINT first = static_cast<UINT>(a_passIndex * 2);
     a_list.EndQuery(frame.queries[type].Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
+    if (frame.recordedStatistics[a_passIndex])
+    {
+        const auto query = m_supportsMeshStatistics ? D3D12_QUERY_TYPE_PIPELINE_STATISTICS1
+                                                    : D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+        const auto index = static_cast<UINT>(a_passIndex);
+        a_list.EndQuery(frame.pipelineQueries.Get(), query, index);
+        a_list.ResolveQueryData(frame.pipelineQueries.Get(), query, index, 1, frame.pipelineReadback.Get(),
+                                a_passIndex * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1));
+        auto &draws = frame.drawReadbacks[a_passIndex];
+        if (draws.counts)
+        {
+            // 既存の IndirectArgument 状態を復元してから Graph の後続 Barrier に制御を返す
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {draws.counts, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            a_list.ResourceBarrier(1, &barrier);
+            const auto offset = sizeof(std::uint32_t) * draws.pages;
+            a_list.CopyBufferRegion(draws.buffer->resource(), 0, draws.counts, offset, offset * 4);
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            a_list.ResourceBarrier(1, &barrier);
+            draws.counts = nullptr;
+        }
+    }
     // 計測済み Query を CPU 読取り用 Buffer へ書き出す
     a_list.ResolveQueryData(frame.queries[type].Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, 2,
                             frame.timestampReadbacks[type].Get(), first * sizeof(std::uint64_t));
@@ -588,7 +1055,9 @@ Result<void> DX12FrameGraphFrames::prepare_imported_views(std::uint32_t a_frameI
         {
             auto result = m_viewManager->write_texture2d(views.dsv, *native);
             if (!result.has_value())
+            {
                 return result;
+            }
         }
         if (views.needsSrv)
         {
@@ -621,6 +1090,19 @@ Result<void> DX12FrameGraphFrames::mark_submitted(std::uint32_t a_frameIndex,
     frame.completion = std::move(a_completion);
 #if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
     frame.logicalFrame = timing_trace_frame();
+#endif
+#if defined(CUE_ENABLE_TRACYX)
+    if (m_tracyGraph && frame.logicalFrame != k_unknownTimingFrame && tracy_is_connected())
+    {
+        try
+        {
+            m_tracyGraph->submit(frame.logicalFrame, a_frameIndex, *frame.graph, *m_device);
+        }
+        catch (const std::bad_alloc &)
+        {
+            // 計測の失敗で提出済み GPU 作業の所有状態を変更しない
+        }
+    }
 #endif
     return Result<void>::success();
 }
@@ -753,7 +1235,9 @@ Result<void> DX12FrameGraphFrames::shutdown()
             {
                 auto result = m_viewManager->release(views.dsv);
                 if (!result.has_value())
+                {
                     return result;
+                }
                 views.dsv = {};
             }
             if (views.rtv.is_valid())

@@ -8,6 +8,8 @@
 namespace cue
 {
 inline constexpr std::size_t k_maxGameUiWidgets = 64;
+// 製品の解像度変更確認はゲーム側の入力・描画枠を消費しない
+inline constexpr std::size_t k_maxPresentedGameUiWidgets = k_maxGameUiWidgets + 1;
 inline constexpr std::size_t k_maxGameUiTextBytes = 256;
 
 /// @brief Game View と製品 App で共有する画面上の要素
@@ -71,6 +73,14 @@ struct GameUiWidget final
     /// @brief 同じ表示値の場合に Renderer が CPU 側の合成結果を再利用する
     bool operator==(const GameUiWidget &) const = default;
 };
+
+/// @brief Script の装飾用 Label・Bar は背後へのクリックを遮らない
+[[nodiscard]] inline bool hit_game_ui_button(const GameUiWidget &a_widget, float a_x, float a_y) noexcept
+{
+    const auto &[left, top, width, height] = a_widget.rect;
+    return a_widget.kind == GameUiKind::Button && a_x >= left && a_x < left + width &&
+           a_y >= top && a_y < top + height;
+}
 
 /// @brief Script と Play IPC が同じ境界で非有限値や画面外の矩形を拒否する
 [[nodiscard]] inline bool valid_game_ui_rect(const std::array<float, 4> &a_rect) noexcept

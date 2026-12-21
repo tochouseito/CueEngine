@@ -43,6 +43,9 @@ constexpr std::uint32_t k_skyboxSceneVersion = 18;
 constexpr std::uint32_t k_diffuseIblSceneVersion = 19;
 constexpr std::uint32_t k_specularIblSceneVersion = 20;
 constexpr std::uint32_t k_objectComponentsSceneVersion = 21;
+constexpr std::uint32_t k_animationPhysicsSceneVersion = 22;
+constexpr std::uint32_t k_decalSceneVersion = 23;
+constexpr std::uint8_t k_maxColliderLayer = 31;
 constexpr std::string_view k_pointLightPrefabVersion = "4";
 constexpr std::string_view k_audioPrefabVersion = "5";
 constexpr std::string_view k_materialSlotPrefabVersion = "6";
@@ -54,6 +57,8 @@ constexpr std::string_view k_spotShadowPrefabVersion = "11";
 constexpr std::string_view k_pointShadowPrefabVersion = "12";
 constexpr std::string_view k_effectPrefabVersion = "13";
 constexpr std::string_view k_objectComponentsPrefabVersion = "14";
+constexpr std::string_view k_animationPhysicsPrefabVersion = "15";
+constexpr std::string_view k_decalPrefabVersion = "16";
 constexpr std::string_view k_directionalShadowKey = "directionalLight.castsShadow";
 constexpr std::string_view k_spotShadowKey = "spotLight.castsShadow";
 constexpr std::string_view k_pointShadowKey = "pointLight.castsShadow";
@@ -74,7 +79,10 @@ constexpr std::size_t k_effectAutoplayField = k_effectAssetField + 1;
 constexpr std::size_t k_meshAnimationField = k_effectAutoplayField + 1;
 constexpr std::size_t k_lineRendererField = k_meshAnimationField + 1;
 constexpr std::size_t k_gameUiField = k_lineRendererField + 1;
-constexpr std::array<std::string_view, k_gameUiField + 3> k_objectKeys{
+constexpr std::size_t k_locomotionField = k_gameUiField + 3;
+constexpr std::size_t k_colliderLayerField = k_locomotionField + 1;
+constexpr std::size_t k_decalField = k_colliderLayerField + 1;
+constexpr std::array<std::string_view, k_decalField + 1> k_objectKeys{
     "name", "active", "camera.projection", "camera.fovYRadians", "camera.near", "camera.far",
     "mesh.assetId", "material.assetId", "collider.shape", "collider.halfExtents", "collider.offset",
     "collider.radius", "collider.halfHeight", "collider.isTrigger", "rigidBody.motion", "rigidBody.mass",
@@ -83,7 +91,8 @@ constexpr std::array<std::string_view, k_gameUiField + 3> k_objectKeys{
     "directionalLight.color", "directionalLight.intensity", k_directionalShadowKey,
     "spotLight.color", "spotLight.intensity", "spotLight.range", "spotLight.innerAngleDegrees",
     "spotLight.outerAngleDegrees", k_spotShadowKey, k_pointShadowKey, "effect.assetId", "effect.playOnStart",
-    "mesh.animation", "line.renderer", "ui.element", "ui.text", "ui.textureAssetId"};
+    "mesh.animation", "line.renderer", "ui.element", "ui.text", "ui.textureAssetId", "mesh.locomotion", "collider.layer",
+    "material.decal"};
 constexpr std::array<std::string_view, 5> k_colliderShapes{"box", "sphere", "capsule", "mesh", "box2d"};
 constexpr std::array<std::string_view, 3> k_rigidBodyMotions{"static", "kinematic", "dynamic"};
 constexpr auto k_transformKeys = []
@@ -101,6 +110,12 @@ constexpr auto k_transformKeys = []
 {
     return a_object.gameUi || a_object.line || (a_object.mesh && a_object.mesh->animation) || (a_object.collider &&
         (a_object.collider->shape == SceneColliderShape::Mesh || a_object.collider->shape == SceneColliderShape::Box2D));
+}
+
+/// @brief 移動アニメーション・Layer が必要な場合にだけ保存形式を進める
+[[nodiscard]] bool uses_animation_physics_fields(const SceneObjectDescriptor &a_object) noexcept
+{
+    return (a_object.mesh && a_object.mesh->locomotion) || (a_object.collider && a_object.collider->layer != 0);
 }
 
 /// @brief 一つの Script の必須項目を追跡し、不完全・重複項目を既定値で補完しない
@@ -597,6 +612,27 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         object.mesh->animation = AnimationPlayback{static_cast<std::uint16_t>(clip), start, speed, playing != 0.0f,
             looping != 0.0f, from < 0.0f ? std::nullopt : std::optional{static_cast<std::uint16_t>(from)}, transition};
     }
+    if (const auto value = a_values[k_locomotionField]; !value.empty())
+    {
+        const auto fields = parse_numbers<6>(value);
+        if (!object.mesh || !fields.has_value())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_locomotion"});
+        }
+        const auto &[idle, walk, run, minWalk, minRun, blend] = *fields.try_value();
+        const auto isClip = [](float a_value)
+        {
+            return a_value >= 0.0f && a_value <= (std::numeric_limits<std::uint16_t>::max)() &&
+                   std::trunc(a_value) == a_value;
+        };
+        if (!isClip(idle) || !isClip(walk) || !isClip(run))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_locomotion_clip"});
+        }
+        object.mesh->locomotion = AnimationLocomotion{
+            {static_cast<std::uint16_t>(idle), static_cast<std::uint16_t>(walk), static_cast<std::uint16_t>(run)},
+            minWalk, minRun, blend};
+    }
     if (const auto value = a_values[k_lineRendererField]; !value.empty())
     {
         const auto fields = parse_numbers<10>(value);
@@ -614,6 +650,25 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
     if (!collider.has_value())
     {
         return collider;
+    }
+    if (!a_values[k_decalField].empty())
+    {
+        if (!object.material || a_values[k_decalField] != "true")
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.material_decal"});
+        }
+        object.material->isDecal = true;
+    }
+    if (const auto value = a_values[k_colliderLayerField]; !value.empty())
+    {
+        unsigned layer = 0;
+        const auto *end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, layer);
+        if (!object.collider || parsed.ec != std::errc{} || parsed.ptr != end || layer > k_maxColliderLayer)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.collider_layer"});
+        }
+        object.collider->layer = static_cast<std::uint8_t>(layer);
     }
     auto rigidBody = read_rigid_body(object, values.subspan<14, 3>());
     if (!rigidBody.has_value())
@@ -774,7 +829,7 @@ Result<void> validate_physics(const SceneObjectDescriptor &a_object)
     if (a_object.collider)
     {
         const auto &collider = *a_object.collider;
-        if (static_cast<std::size_t>(collider.shape) >= k_colliderShapes.size() ||
+        if (static_cast<std::size_t>(collider.shape) >= k_colliderShapes.size() || collider.layer > k_maxColliderLayer ||
             !valid_positive(collider.halfExtents.x) || !valid_positive(collider.halfExtents.y) ||
             !valid_positive(collider.halfExtents.z) || !valid_positive(collider.radius) ||
             !valid_positive(collider.halfHeight) || !std::isfinite(collider.offset.x) ||
@@ -887,7 +942,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 {
     try
     {
-        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_objectComponentsSceneVersion) ||
+        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_decalSceneVersion) ||
             !is_valid_uuid_text(a_descriptor.sceneId) || !valid_name(a_descriptor.name))
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
         if (const auto &ambientLight = a_descriptor.ambientLight)
@@ -916,7 +971,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             }
             if (skybox->isSpecularIblEnabled || skybox->specularIblIntensity != 1.0f || skybox->hasCookedSpecularIbl)
             {
-                a_descriptor.formatVersion = k_specularIblSceneVersion;
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_specularIblSceneVersion);
             }
         }
         std::unordered_set<std::string_view> ids;
@@ -963,6 +1018,11 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
                     return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_animation"});
                 }
             }
+            if (object.mesh && object.mesh->locomotion &&
+                (is_builtin_mesh_id(object.mesh->assetId) || !is_valid_animation_locomotion(*object.mesh->locomotion)))
+            {
+                return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_locomotion"});
+            }
             if (object.line && !is_valid_render_line(*object.line))
             {
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.line"});
@@ -976,7 +1036,11 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             }
             if (uses_extended_object_components(object))
             {
-                a_descriptor.formatVersion = k_objectComponentsSceneVersion;
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_objectComponentsSceneVersion);
+            }
+            if (uses_animation_physics_fields(object))
+            {
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_animationPhysicsSceneVersion);
             }
             if (object.mesh && object.mesh->modelMeshIndex)
             {
@@ -988,9 +1052,10 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             }
             if (object.material)
             {
-                if (!object.mesh || !is_valid_asset_id(object.material->assetId))
+                if (object.mesh.has_value() == object.material->isDecal || !is_valid_asset_id(object.material->assetId))
                     return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.material_asset"});
-                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, 3u);
+                a_descriptor.formatVersion =
+                    (std::max)(a_descriptor.formatVersion, object.material->isDecal ? k_decalSceneVersion : 3u);
             }
             if (!object.materialSlotOverrides.empty())
             {
@@ -1226,7 +1291,9 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                     header[0] != k_audioPrefabVersion && header[0] != k_materialSlotPrefabVersion &&
                     header[0] != k_modelMeshPrefabVersion && header[0] != k_directionalLightPrefabVersion &&
                     header[0] != k_directionalShadowPrefabVersion && header[0] != k_spotLightPrefabVersion &&
-                    header[0] != k_spotShadowPrefabVersion && header[0] != k_pointShadowPrefabVersion)
+                    header[0] != k_spotShadowPrefabVersion && header[0] != k_pointShadowPrefabVersion &&
+                    header[0] != k_effectPrefabVersion && header[0] != k_objectComponentsPrefabVersion &&
+                    header[0] != k_animationPhysicsPrefabVersion && header[0] != k_decalPrefabVersion)
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
                 }
@@ -1301,9 +1368,14 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
         const bool hasModelMeshIndices = std::ranges::any_of(descriptor.objects,
             [](const SceneObjectDescriptor &a_object) { return a_object.mesh && a_object.mesh->modelMeshIndex; });
         const bool hasExtendedComponents = std::ranges::any_of(descriptor.objects, uses_extended_object_components);
+        const bool hasDecals = std::ranges::any_of(descriptor.objects, [](const auto &a_object)
+                                                    { return a_object.material && a_object.material->isDecal; });
+        const bool hasAnimationPhysics = std::ranges::any_of(descriptor.objects, uses_animation_physics_fields);
         if (a_isPrefab)
         {
-            const bool supportsNextComponents = header[0] == k_objectComponentsPrefabVersion;
+            const bool supportsDecals = header[0] == k_decalPrefabVersion;
+            const bool supportsAnimationPhysics = supportsDecals || header[0] == k_animationPhysicsPrefabVersion;
+            const bool supportsNextComponents = supportsAnimationPhysics || header[0] == k_objectComponentsPrefabVersion;
             const bool supportsEffects = supportsNextComponents || header[0] == k_effectPrefabVersion;
             const bool supportsPointShadows = supportsEffects || header[0] == k_pointShadowPrefabVersion;
             const bool supportsSpotShadows = supportsPointShadows || header[0] == k_spotShadowPrefabVersion;
@@ -1322,14 +1394,17 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 (hasDirectionalLights && !supportsDirectionalLights) ||
                 (hasDirectionalShadow && !supportsDirectionalShadows) || (hasSpotLights && !supportsSpotLights) ||
                 (hasSpotShadow && !supportsSpotShadows) || (hasPointShadow && !supportsPointShadows) ||
-                (hasEffects && !supportsEffects) || (hasExtendedComponents && !supportsNextComponents))
+                (hasEffects && !supportsEffects) || (hasExtendedComponents && !supportsNextComponents) ||
+                (hasAnimationPhysics && !supportsAnimationPhysics) || (hasDecals && !supportsDecals))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
             }
             descriptor.formatVersion = header[0] == "3" ? 6u : header[0] == "2" ? 5u : hasMaterials ? 3u : 1u;
             if (supportsPointLights)
             {
-                descriptor.formatVersion = supportsNextComponents ? k_objectComponentsSceneVersion
+                descriptor.formatVersion = supportsDecals ? k_decalSceneVersion
+                                         : supportsAnimationPhysics ? k_animationPhysicsSceneVersion
+                    : supportsNextComponents ? k_objectComponentsSceneVersion
                     : supportsEffects ? k_effectSceneVersion
                     : supportsPointShadows ? k_pointShadowSceneVersion
                     : supportsSpotShadows ? k_spotShadowSceneVersion
@@ -1361,7 +1436,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             const auto *last = header[0].data() + header[0].size();
             const auto parsed = std::from_chars(header[0].data(), last, version);
             if (parsed.ec != std::errc{} || parsed.ptr != last || header[0].front() == '0' ||
-                version < 1 || version > k_objectComponentsSceneVersion)
+                version < 1 || version > k_decalSceneVersion)
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1381,7 +1456,9 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 (version < k_skyboxSceneVersion && descriptor.skybox) ||
                 (version < k_diffuseIblSceneVersion && !skybox[3].empty()) ||
                 (version < k_specularIblSceneVersion && (!skybox[6].empty() || !skybox[8].empty())) ||
-                (version < k_objectComponentsSceneVersion && hasExtendedComponents))
+                (version < k_objectComponentsSceneVersion && hasExtendedComponents) ||
+                (version < k_animationPhysicsSceneVersion && hasAnimationPhysics) ||
+                (version < k_decalSceneVersion && hasDecals))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1706,7 +1783,12 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             const bool hasEffects = std::ranges::any_of(m_descriptor.objects,
                 [](const SceneObjectDescriptor &a_object) { return a_object.effect.has_value(); });
             const bool hasExtendedComponents = std::ranges::any_of(m_descriptor.objects, uses_extended_object_components);
-            text += hasExtendedComponents ? k_objectComponentsPrefabVersion
+            const bool hasAnimationPhysics = std::ranges::any_of(m_descriptor.objects, uses_animation_physics_fields);
+            const bool hasDecals = std::ranges::any_of(m_descriptor.objects, [](const auto &a_object)
+                                                        { return a_object.material && a_object.material->isDecal; });
+            text += hasDecals ? k_decalPrefabVersion
+                    : hasAnimationPhysics ? k_animationPhysicsPrefabVersion
+                : hasExtendedComponents ? k_objectComponentsPrefabVersion
                 : hasEffects ? k_effectPrefabVersion
                 : hasPointShadow ? k_pointShadowPrefabVersion
                 : hasSpotShadow ? k_spotShadowPrefabVersion
@@ -1818,9 +1900,22 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                                   animation->fromClip ? static_cast<float>(*animation->fromClip) : -1.0f,
                                   animation->transitionSeconds);
                 }
+                if (const auto &locomotion = object.mesh->locomotion)
+                {
+                    const auto &clips = locomotion->clips;
+                    append_values(text, "mesh.locomotion", static_cast<float>(clips[0]), static_cast<float>(clips[1]),
+                                  static_cast<float>(clips[2]), locomotion->walkSpeed, locomotion->runSpeed,
+                                  locomotion->blendSeconds);
+                }
             }
             if (object.material)
+            {
                 text += "material.assetId=" + object.material->assetId + '\n';
+                if (object.material->isDecal)
+                {
+                    text += "material.decal=true\n";
+                }
+            }
             for (const auto &slot : object.materialSlotOverrides)
             {
                 text += k_materialSlotKey;
@@ -1837,6 +1932,10 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 append_values(text, "collider.radius", collider->radius);
                 append_values(text, "collider.halfHeight", collider->halfHeight);
                 text += collider->isTrigger ? "collider.isTrigger=true\n" : "collider.isTrigger=false\n";
+                if (collider->layer != 0)
+                {
+                    text += "collider.layer=" + std::to_string(collider->layer) + '\n';
+                }
             }
             if (const auto &rigidBody = object.rigidBody)
             {

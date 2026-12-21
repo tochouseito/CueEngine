@@ -33,7 +33,9 @@ namespace
 cue::Path path(cue::Result<cue::Path> a_path)
 {
     if (!a_path.has_value())
+    {
         throw std::runtime_error("fixture path");
+    }
     return a_path.take_value();
 }
 /// @brief Fixture の親を作り、完全転送で小さい設定を保存する
@@ -46,7 +48,9 @@ std::string read(cue::IFileSystem &a_files, const cue::Path &a_file)
 {
     auto data = a_files.read_all(a_file, 65536);
     if (!data.has_value())
+    {
         return {};
+    }
     const auto &bytes = *data.try_value();
     return {bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size()};
 }
@@ -123,7 +127,9 @@ int engine_smoke(int a_count, wchar_t **a_arguments)
     {
         auto progressed = service->poll();
         if (!progressed.has_value())
+        {
             pollingError = *progressed.try_error();
+        }
         const auto state = service->status().state;
         if (state == cue::GameBuildState::Succeeded || state == cue::GameBuildState::Failed ||
             state == cue::GameBuildState::Cancelled || pollingError)
@@ -139,14 +145,18 @@ int engine_smoke(int a_count, wchar_t **a_arguments)
     std::fwrite(status.log.data(), 1, status.log.size(), stdout);
     std::fflush(stdout);
     if (!isComplete)
+    {
         std::fputs("Engine build timed out after 15 minutes\n", stderr);
+    }
     const auto *error = status.error ? &*status.error : (pollingError ? &*pollingError : nullptr);
     if (error)
         std::fprintf(stderr, "Engine build failed: %s (%lld)\n", error->operation.c_str(),
                      static_cast<long long>(error->nativeCode));
     auto stopped = service->shutdown();
     if (!stopped.has_value())
+    {
         std::fprintf(stderr, "Engine build shutdown failed: %s\n", stopped.try_error()->operation.c_str());
+    }
     return succeeded && stopped.has_value() ? 0 : 1;
 }
 } // namespace
@@ -155,9 +165,12 @@ int engine_smoke(int a_count, wchar_t **a_arguments)
 int wmain(int a_count, wchar_t **a_arguments)
 {
     if (a_count > 1 && std::wstring_view(a_arguments[1]) == L"--engine-smoke")
+    {
         return engine_smoke(a_count, a_arguments);
-    CHECK(a_count == 2);
-    auto helperText = cue::utf16_to_utf8(a_arguments[1]);
+    }
+    const bool checkSettings = a_count == 3 && std::wstring_view(a_arguments[1]) == L"--settings";
+    CHECK(a_count == 2 || checkSettings);
+    auto helperText = cue::utf16_to_utf8(a_arguments[checkSettings ? 2 : 1]);
     CHECK(helperText.has_value());
     auto helper = cue::Path::create(*helperText.try_value());
     CHECK(helper.has_value());
@@ -184,6 +197,34 @@ int wmain(int a_count, wchar_t **a_arguments)
         "sourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=FixtureGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
+    if (checkSettings)
+    {
+        // CMake が生成した同じ版別ファイルを、Editor と同じ読み込み経路で確認する
+        for (int version = 1; version <= 9; ++version)
+        {
+            const auto input = read(files, path(helper.try_value()->join(std::to_string(version) + "/AppBuildSettings.cueappsettings")));
+            CHECK(!input.empty());
+            CHECK(write(files, path(root.join("AppBuildSettings.cueappsettings")), input));
+            const auto loaded = cue::load_game_app_settings(files, *project.try_value());
+            if (version == 9)
+            {
+                CHECK(!loaded.has_value());
+                continue;
+            }
+            CHECK(loaded.has_value());
+            const auto &value = *loaded.try_value();
+            CHECK(value.windowTitle == "Fixture Title" && value.executableName == "FixtureApp");
+            CHECK(value.gpuTextureBudgetMiB == (version >= 2 ? 384 : 256));
+            CHECK((value.lightingMode == cue::SceneLightingMode::Deferred) == (version >= 3));
+            CHECK(value.streamingMaxQueued == (version >= 8 ? 17 : 256));
+            CHECK(value.cpuCacheMiB == (version >= 8 ? 0 : 64));
+            if (version == 8)
+            {
+                CHECK(value.sceneResources == cue::SceneResourceSettings{false, 512, 0});
+            }
+        }
+        return 0;
+    }
     auto appSettings = cue::load_game_app_settings(files, *project.try_value());
     CHECK(appSettings.has_value() && *appSettings.try_value() == cue::GameAppSettings{});
     CHECK(appSettings.try_value()->gpuTextureBudgetMiB == 256);
@@ -218,6 +259,50 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(cue::save_game_app_settings(files, *project.try_value(), vignette).has_value());
     appSettings = cue::load_game_app_settings(files, *project.try_value());
     CHECK(appSettings.has_value() && *appSettings.try_value() == vignette);
+    auto layered = japanese;
+    layered.postProcess.bloom = 0.75f;
+    layered.postProcess.weather.ocean = true;
+    layered.postProcess.weather.fogMode = 2;
+    layered.postProcess.weather.seaLevel = -2.25f;
+    layered.postProcess.weather.rainfall = 0.5f;
+    layered.postProcess.lensDirt = 0.8f;
+    layered.postProcess.historyWeight = 0.7f;
+    layered.postProcess.occlusionRadius = 1.25f;
+    layered.postProcess.reflectionDistance = 8.5f;
+    layered.postProcess.bloomSpread = 0.1f;
+    layered.postProcess.exposureEv = -0.3f;
+    layered.postProcess.proceduralSky = true;
+    layered.postProcess.edgeSmoothing = true;
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == layered);
+    layered.display = {1920, 1080, 120, cue::DisplayMode::Fullscreen, 2, 144, 16, 10, true, false};
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == layered);
+    // 旧版は従来の予算で復元し、明示指定したときだけ v8 で保持する
+    CHECK(layered.cpuCacheMiB == 64 && layered.streamingMaxQueued == 256);
+    layered.sceneResources = {false, 512, 0};
+    layered.cpuCacheMiB = 0;
+    layered.streamingMaxQueued = 4096;
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == layered);
+    auto invalidBudget = layered;
+    invalidBudget.streamingMaxQueued = 0;
+    CHECK(!cue::save_game_app_settings(files, *project.try_value(), invalidBudget).has_value());
+    invalidBudget.streamingMaxQueued = 4097;
+    CHECK(!cue::validate_game_app_settings(invalidBudget).has_value());
+    invalidBudget.streamingMaxQueued = 1;
+    invalidBudget.cpuCacheMiB = 65537;
+    CHECK(!cue::validate_game_app_settings(invalidBudget).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == layered);
+    layered.display.isTearingAllowed = true;
+    CHECK(!cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
+    layered.display.isTearingAllowed = false;
+    layered.postProcess.focusDistance = 0.0f;
+    CHECK(!cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
     CHECK(!cue::validate_game_app_settings({"", "", 256, static_cast<cue::SceneLightingMode>(-1)}).has_value());
     CHECK(cue::save_game_app_settings(files, *project.try_value(), {}).has_value());
     appSettings = cue::load_game_app_settings(files, *project.try_value());
@@ -264,7 +349,9 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(service->shutdown().has_value());
     const auto deadline = GetTickCount64() + 5000;
     while (read(files, path(output.join("Finished.txt"))) != "finished" && GetTickCount64() < deadline)
+    {
         Sleep(10);
+    }
     CHECK(read(files, path(output.join("Finished.txt"))) == "finished");
     CHECK(service->shutdown().has_value() && !service->start(*project.try_value(), target).has_value());
     service = second.take_value();

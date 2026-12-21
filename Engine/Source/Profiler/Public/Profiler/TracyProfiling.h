@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <source_location>
+#include <span>
 #include <string_view>
 
 namespace cue
@@ -29,6 +30,19 @@ void end_zone(Zone &a_zone) noexcept;
 #if defined(CUE_ENABLE_TRACYX)
 /// @brief 終了時の GPU 計測など、接続中だけ必要な処理を判定する
 [[nodiscard]] bool tracy_is_connected() noexcept;
+
+/// @brief 接続の切替を検出し、再接続後の Capture にも Graph 定義を送る
+[[nodiscard]] std::uint64_t tracy_connection_id() noexcept;
+
+/// @brief Graph の記録を Tracy へ複写する。文字列は呼出中だけ借用し、切断時は出力しない
+void trace_tracy_graph(std::string_view a_record) noexcept;
+
+/// @brief ユーザー指定間隔で同一 Render Thread の先頭一回だけ画像を予約する
+[[nodiscard]] std::uint64_t reserve_tracy_image(std::uint64_t a_frame) noexcept;
+
+/// @brief 完了した描画枠を元の FrameMark に帰属させる。切断・過大な遅延時は破棄する
+void trace_tracy_image(std::uint64_t a_serial, std::uint64_t a_connection, std::span<const std::uint32_t> a_rgba,
+                       std::uint16_t a_width, std::uint16_t a_height) noexcept;
 
 /// @brief Render の開始を FrameMark として通知し、Agent へ同じ境界の時刻を渡す
 /// 同じ FrameController の Render Thread から、論理 Frame ごとに一度だけ呼ぶ

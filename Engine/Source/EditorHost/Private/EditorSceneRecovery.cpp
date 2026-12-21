@@ -1,5 +1,6 @@
 #include "EditorSceneRecovery.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <span>
@@ -7,8 +8,10 @@
 #include <utility>
 
 #include <Editor/SceneDocument.h>
+#include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
 #include <Project/Project.h>
+#include <Scene/Prefab.h>
 
 namespace cue
 {
@@ -19,9 +22,14 @@ constexpr std::size_t k_headerLimit = 128 * 1024;
 using RecoveryResult = Result<std::pair<Scene, std::optional<Path>>>;
 
 /// @brief 存在する祖先がすべて Directory の場合だけ復旧先を利用する
-[[nodiscard]] Result<Path> recovery_file(IFileSystem &a_files, const Project &a_project)
+[[nodiscard]] Result<Path> recovery_file(IFileSystem &a_files, const Project &a_project, std::string_view a_slot)
 {
-    auto file = a_project.root().join("Intermediate/Editor/Scene.cuerecovery");
+    if (!a_slot.empty() && !is_valid_uuid_text(a_slot))
+    {
+        return Result<Path>::failure({ErrorCategory::InvalidArgument, "EditorRecovery.slot"});
+    }
+    // 空の ID は旧バージョンの単一ファイルだけに対応する
+    auto file = a_project.root().join("Intermediate/Editor/Scene" + std::string(a_slot) + ".cuerecovery");
     if (!file.has_value())
     {
         return file;
@@ -81,11 +89,12 @@ template <typename T>
 
 /// @brief 変更されていない通常 File だけを保存先として引き継ぐ
 [[nodiscard]] std::optional<Path> original_scene(IFileSystem &a_files, const Project &a_project,
-                                                  std::string_view a_path, std::size_t a_size, std::uint64_t a_hash)
+                                                  std::string_view a_path, std::size_t a_size, std::uint64_t a_hash,
+                                                  std::string *a_savedText)
 {
     auto path = Path::create(a_path);
     const auto &root = a_project.content_directory().utf8();
-    if (!path.has_value() || !path.try_value()->is_absolute() || path.try_value()->extension() != ".cuescene" ||
+    if (!path.has_value() || !path.try_value()->is_absolute() || (path.try_value()->extension() != ".cuescene" && path.try_value()->extension() != ".cueprefab") ||
         !path.try_value()->utf8().starts_with(root + '/'))
     {
         return std::nullopt;
@@ -107,24 +116,99 @@ template <typename T>
     {
         return std::nullopt;
     }
-    auto previous = Scene::load(a_files, *path.try_value());
-    if (!previous.has_value())
+    auto loadBaseline = [&]() -> Result<std::string>
     {
-        return std::nullopt;
-    }
-    auto baseline = previous.try_value()->serialize();
+        if (path.try_value()->extension() == ".cueprefab")
+        {
+            const auto previous = Prefab::load(a_files, *path.try_value());
+            return previous.has_value() ? previous.try_value()->objects().serialize()
+                                        : Result<std::string>::failure(*previous.try_error());
+        }
+        const auto previous = Scene::load(a_files, *path.try_value());
+        return previous.has_value() ? previous.try_value()->serialize()
+                                    : Result<std::string>::failure(*previous.try_error());
+    };
+    auto baseline = loadBaseline();
     if (!baseline.has_value() || baseline.try_value()->size() != a_size ||
         scene_fingerprint(*baseline.try_value()) != a_hash)
     {
         return std::nullopt;
     }
+    if (a_savedText)
+    {
+        *a_savedText = baseline.take_value();
+    }
     return path.take_value();
 }
 } // namespace
 
-Result<bool> has_scene_recovery(IFileSystem &a_files, const Project &a_project, std::string_view a_gitHead)
+Result<std::vector<std::pair<std::string, std::string>>> list_scene_recoveries(
+    IFileSystem &a_files, const Project &a_project, std::string_view a_gitHead)
 {
-    auto file = recovery_file(a_files, a_project);
+    using entries = std::vector<std::pair<std::string, std::string>>;
+    using result = Result<entries>;
+    auto legacy = recovery_file(a_files, a_project, {});
+    if (!legacy.has_value())
+    {
+        return result::failure(*legacy.try_error());
+    }
+    const auto folder = legacy.try_value()->parent();
+    const auto present = a_files.exists(folder);
+    if (!present.has_value() || !*present.try_value())
+    {
+        return present.has_value() ? result::success({}) : result::failure(*present.try_error());
+    }
+    const auto files = a_files.list_directory(folder);
+    if (!files.has_value())
+    {
+        return result::failure(*files.try_error());
+    }
+    entries found;
+    for (const auto &path : *files.try_value())
+    {
+        const auto stem = path.stem();
+        if (path.extension() != ".cuerecovery" || !stem.starts_with("Scene"))
+        {
+            continue;
+        }
+        auto slot = stem.substr(5);
+        if (!slot.empty() && !is_valid_uuid_text(slot))
+        {
+            continue;
+        }
+        // 記録の本文をすべて展開せず、復旧候補のヘッダだけを読む
+        auto match = has_scene_recovery(a_files, a_project, a_gitHead, slot);
+        if (!match.has_value() || !*match.try_value())
+        {
+            continue;
+        }
+        auto opened = a_files.open(path);
+        if (!opened.has_value())
+        {
+            continue;
+        }
+        std::string header(k_headerLimit, '\0');
+        auto size = (*opened.try_value())->read(std::as_writable_bytes(std::span(header)));
+        if (!size.has_value())
+        {
+            continue;
+        }
+        std::string_view text(header.data(), *size.try_value());
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            (void)take_line(text);
+        }
+        auto source = take_line(text);
+        const auto name = source && !source->empty() ? source->substr(source->find_last_of('/') + 1) : "Untitled";
+        found.emplace_back(slot, std::string(name) + (slot.empty() ? "" : " (" + slot.substr(0, 8) + ")"));
+    }
+    std::ranges::sort(found);
+    return result::success(std::move(found));
+}
+
+Result<bool> has_scene_recovery(IFileSystem &a_files, const Project &a_project, std::string_view a_gitHead, std::string_view a_slot)
+{
+    auto file = recovery_file(a_files, a_project, a_slot);
     if (!file.has_value())
     {
         return Result<bool>::failure(*file.try_error());
@@ -149,9 +233,9 @@ Result<bool> has_scene_recovery(IFileSystem &a_files, const Project &a_project, 
 }
 
 Result<void> write_scene_recovery(IFileSystem &a_files, const Project &a_project, const SceneDocument &a_document,
-                                   std::string_view a_gitHead)
+                                   std::string_view a_gitHead, std::string_view a_slot)
 {
-    auto file = recovery_file(a_files, a_project);
+    auto file = recovery_file(a_files, a_project, a_slot);
     if (!file.has_value())
     {
         return Result<void>::failure(*file.try_error());
@@ -180,9 +264,10 @@ Result<void> write_scene_recovery(IFileSystem &a_files, const Project &a_project
     return written.has_value() ? Result<void>::success() : Result<void>::failure(*written.try_error());
 }
 
-RecoveryResult read_scene_recovery(IFileSystem &a_files, const Project &a_project, std::string_view a_gitHead)
+RecoveryResult read_scene_recovery(IFileSystem &a_files, const Project &a_project, std::string_view a_gitHead,
+                                   std::string_view a_slot, std::string *a_savedText)
 {
-    auto file = recovery_file(a_files, a_project);
+    auto file = recovery_file(a_files, a_project, a_slot);
     if (!file.has_value())
     {
         return RecoveryResult::failure(*file.try_error());
@@ -212,12 +297,12 @@ RecoveryResult read_scene_recovery(IFileSystem &a_files, const Project &a_projec
         return RecoveryResult::failure(*scene.try_error());
     }
     return RecoveryResult::success(
-        {scene.take_value(), original_scene(a_files, a_project, *originalPath, baselineSize, baselineHash)});
+        {scene.take_value(), original_scene(a_files, a_project, *originalPath, baselineSize, baselineHash, a_savedText)});
 }
 
-Result<void> remove_scene_recovery(IFileSystem &a_files, const Project &a_project)
+Result<void> remove_scene_recovery(IFileSystem &a_files, const Project &a_project, std::string_view a_slot)
 {
-    auto file = recovery_file(a_files, a_project);
+    auto file = recovery_file(a_files, a_project, a_slot);
     if (!file.has_value())
     {
         return Result<void>::failure(*file.try_error());

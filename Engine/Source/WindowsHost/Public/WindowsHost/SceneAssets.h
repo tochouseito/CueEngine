@@ -21,9 +21,13 @@ class MemoryAllocator;
 class ResourceManager;
 class Scene;
 class ThreadFactory;
+struct EffectResource;
 struct MaterialResource;
 struct ModelResource;
 struct ProjectTextureCache;
+
+/// @brief Editor・製品起動・追加読込で表面係数と全 Map を同じ描画定義へ変換する
+[[nodiscard]] SceneMaterialDesc make_scene_material_desc(const MaterialResource &a_resource);
 
 /// @brief 描画登録前の Mesh・Material・Texture を同じ Asset 世代として所有する
 struct SceneAssets final
@@ -40,6 +44,7 @@ struct ProductSceneAssets final
     std::vector<std::shared_ptr<const ModelResource>> models;
     std::vector<std::shared_ptr<const MaterialResource>> materials;
     std::shared_ptr<const TextureResource> skybox;
+    std::vector<std::shared_ptr<const EffectResource>> effects;
 };
 
 /// @brief Catalog の Cubemap を背景用に読み、検証済みの CPU 資源を返す
@@ -62,7 +67,8 @@ struct ProductSceneAssets final
                                                      std::shared_ptr<const ProjectTextureCache> *a_textureCache = nullptr,
                                                      std::stop_token a_stop = {},
                                                      std::optional<std::span<const RenderObjectData>> a_objects = {},
-                                                     std::span<const std::string_view> a_effectTextures = {});
+                                                     std::span<const std::string_view> a_effectTextures = {},
+                                                     std::span<const RenderDecalData> a_decals = {});
 
 /// @brief 同じ Pack を実行中も利用できるよう安定した所有権を返す。旧 App の任意 Pack が欠損なら空の成功
 /// 開く処理の間は呼出 Thread が待機する。FileSystem と Allocator は Pack より長く維持する

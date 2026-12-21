@@ -46,7 +46,6 @@ constexpr std::uint64_t k_maxTotalShaderSize = 64 * 1024 * 1024;
 constexpr std::uint64_t k_maxPackedTableBytes = 64 * 1024 * 1024;
 // Audio は固定の Metadata に続いて WAV/Ogg のストリームをそのまま格納する
 constexpr std::size_t k_audioHeaderSize = 24;
-constexpr std::uint64_t k_maxPackedAudioBytes = 1024ull * 1024 * 1024;
 
 /// @brief Pack Writer の型番号を読み、型ごとの読み込み容量を検証する
 std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_size, bool a_hasScene,
@@ -56,19 +55,27 @@ std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_s
     {
     case 1:
         if (a_size > k_ddsHeaderSize && a_size <= k_maxDdsSize)
+        {
             return AssetKind::Texture;
+        }
         break;
     case 2:
         if (a_size != 0 && a_size <= k_maxMaterialSize)
+        {
             return AssetKind::Material;
+        }
         break;
     case 3:
         if (a_size > detail::k_modelHeaderSize && a_size <= detail::k_maxModelSize)
+        {
             return AssetKind::Model;
+        }
         break;
     case 4:
         if (a_hasScene && a_size != 0 && a_size <= k_maxSceneAssetBytes)
+        {
             return AssetKind::Scene;
+        }
         break;
     case 5:
         if (a_hasShaders && a_size > sizeof(std::uint32_t) + k_minDxbcSize &&
@@ -88,7 +95,7 @@ std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_s
         }
         break;
     case 8:
-        if (a_hasAudio && a_size > k_audioHeaderSize && a_size <= k_audioHeaderSize + k_maxPackedAudioBytes)
+        if (a_hasAudio && a_size > k_audioHeaderSize && a_size <= k_audioHeaderSize + k_maxAudioStreamBytes)
         {
             return AssetKind::Audio;
         }
@@ -109,7 +116,9 @@ T read_number(std::span<const std::byte> a_bytes, std::size_t a_offset) noexcept
 {
     T number = 0;
     for (std::size_t index = 0; index < sizeof(T); ++index)
+    {
         number |= static_cast<T>(std::to_integer<unsigned char>(a_bytes[a_offset + index])) << (index * 8);
+    }
     return number;
 }
 
@@ -124,7 +133,9 @@ bool is_valid_shader_key(std::string_view a_key) noexcept
     {
         const auto separator = a_key.find('|');
         if (separator == 0 || separator == std::string_view::npos)
+        {
             return false;
+        }
         a_key.remove_prefix(separator + 1);
     }
     return true;
@@ -140,7 +151,9 @@ bool is_valid_dxil_container(std::span<const std::byte> a_data) noexcept
 
     const auto partCount = read_number<std::uint32_t>(a_data, 28);
     if (partCount == 0 || partCount > (a_data.size() - k_minDxbcSize) / sizeof(std::uint32_t))
+    {
         return false;
+    }
     const auto partsBegin = k_minDxbcSize + partCount * sizeof(std::uint32_t);
     bool hasDxil = false;
     for (std::size_t index = 0; index < partCount; ++index)
@@ -148,14 +161,20 @@ bool is_valid_dxil_container(std::span<const std::byte> a_data) noexcept
         const auto offset = read_number<std::uint32_t>(a_data, k_minDxbcSize + index * sizeof(std::uint32_t));
         constexpr std::size_t partHeaderSize = 8;
         if (offset < partsBegin || offset > a_data.size() - partHeaderSize)
+        {
             return false;
+        }
         const auto size = read_number<std::uint32_t>(a_data, offset + 4);
         if (size > a_data.size() - offset - partHeaderSize)
+        {
             return false;
+        }
         if (std::string_view(reinterpret_cast<const char *>(a_data.data() + offset), 4) == "DXIL")
         {
             if (hasDxil || size == 0)
+            {
                 return false;
+            }
             hasDxil = true;
         }
     }
@@ -167,17 +186,25 @@ Result<void> read_extent(IFile &a_file, std::uint64_t a_base, std::span<std::byt
 {
     const auto seek = a_file.seek(static_cast<std::int64_t>(a_base), SeekOrigin::Begin);
     if (!seek.has_value())
+    {
         return Result<void>::failure(*seek.try_error());
+    }
     if (*seek.try_value() != a_base)
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetPack.seek"});
+    }
     while (!a_target.empty())
     {
         const auto progress = a_file.read(a_target);
         if (!progress.has_value())
+        {
             return Result<void>::failure(*progress.try_error());
+        }
         const auto count = *progress.try_value();
         if (count == 0 || count > a_target.size())
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetPack.truncated"});
+        }
         a_target = a_target.subspan(count);
     }
     return Result<void>::success();
@@ -191,17 +218,25 @@ Result<void> verify_model_dependencies(const AssetPackEntry &a_entry, const Mode
     using R = Result<void>;
     const auto version = model_asset_format_version(a_model);
     if (a_entry.formatVersion != version)
+    {
         return R::failure({ErrorCategory::InvalidArgument, "AssetPack.model_version:" + a_entry.id.text()});
+    }
     const auto references = detail::model_material_ids(a_model);
     for (const auto id : references)
     {
         const auto *entry = a_find(id);
         if (!entry)
+        {
             return R::failure({ErrorCategory::InvalidArgument, "AssetPack.missing_dependency:" + std::string(id)});
+        }
         if (entry->id.kind() != AssetKind::Material)
+        {
             return R::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_type:" + std::string(id)});
+        }
         if (a_legacyDeps)
+        {
             a_legacyDeps->push_back(entry->id);
+        }
     }
     if (a_hasIndex && !std::ranges::equal(a_entry.dependencies, references, {},
                                         [](const AssetId &a_id) { return std::string_view(a_id.text()); }))
@@ -215,7 +250,7 @@ Result<void> verify_material_dependencies(const AssetPackEntry &a_entry, const M
                                          bool a_hasIndex, Find a_find, std::vector<AssetId> *a_legacyDeps = nullptr)
 {
     using R = Result<void>;
-    std::array<std::string_view, 2> ids{};
+    std::array<std::string_view, 7> ids{};
     std::size_t count = 0;
     if (a_material.baseColorTexture)
     {
@@ -225,8 +260,19 @@ Result<void> verify_material_dependencies(const AssetPackEntry &a_entry, const M
     {
         ids[count++] = *a_material.metallicRoughnessTexture;
     }
-    const auto references = std::span(ids).first(count);
+    const auto &surface = a_material.surface;
+    for (const auto *id : {&surface.normalTexture, &surface.emissiveTexture, &surface.occlusionTexture,
+                           &surface.anisotropyTexture, &surface.coatNormalTexture})
+    {
+        if (*id)
+        {
+            ids[count++] = **id;
+        }
+    }
+    // 共有 ORM 画像や色と発光で兼用する画像は索引に一度だけ載る
+    auto references = std::span(ids).first(count);
     std::ranges::sort(references);
+    references = references.first(static_cast<std::size_t>(std::ranges::unique(references).begin() - references.begin()));
     for (const auto id : references)
     {
         const auto *entry = a_find(id);
@@ -284,12 +330,16 @@ struct AssetPack::ReadBuffer final
         const auto cancelled = []
         { return decodeResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"}); };
         if (a_stop.stop_requested())
+        {
             return cancelled();
+        }
         if (!a_cpuJobs)
         {
             auto result = a_decode(std::move(*this));
             if (a_stop.stop_requested())
+            {
                 return cancelled();
+            }
             return result;
         }
 
@@ -302,19 +352,27 @@ struct AssetPack::ReadBuffer final
         auto submitted = a_cpuJobs->submit([work, decode = std::move(a_decode), a_stop](std::stop_token a_jobStop)
         {
             if (a_stop.stop_requested() || a_jobStop.stop_requested())
+            {
                 return Result<void>::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+            }
             work->result.emplace(decode(std::move(work->payload)));
             return Result<void>::success();
         });
         if (!submitted.has_value())
+        {
             return decodeResult::failure(*submitted.try_error());
+        }
 
         // I/O Worker からのみ待つ。Job 完了確認後に Decode の成否を移す
         auto finished = a_cpuJobs->wait(*submitted.try_value());
         if (a_stop.stop_requested())
+        {
             return cancelled();
+        }
         if (!finished.has_value())
+        {
             return decodeResult::failure(*finished.try_error());
+        }
         return std::move(*work->result);
     }
 };
@@ -343,18 +401,24 @@ Result<AssetPack> AssetPack::open(IFileSystem &a_files, const Path &a_file, cons
 {
     using packResult = Result<AssetPack>;
     if (!a_file.is_absolute())
+    {
         return packResult::failure({ErrorCategory::InvalidArgument, "AssetPack.absolute_path"});
+    }
     try
     {
         auto opened = a_files.open(a_file);
         if (!opened.has_value())
+        {
             return packResult::failure(*opened.try_error());
+        }
         AssetPack pack;
         pack.m_cursorFile = std::make_unique<CursorFile>(opened.take_value());
         pack.m_allocator = &a_allocator;
         const auto length = pack.m_cursorFile->file->size();
         if (!length.has_value())
+        {
             return packResult::failure(*length.try_error());
+        }
         return initialize(std::move(pack), *length.try_value(), true);
     }
     catch (const std::bad_alloc &)
@@ -381,21 +445,29 @@ Result<AssetPack> AssetPack::open_positioned(IFileSystem &a_files, const Path &a
 {
     using packResult = Result<AssetPack>;
     if (a_stop.stop_requested())
+    {
         return packResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+    }
     if (!a_file.is_absolute())
+    {
         return packResult::failure({ErrorCategory::InvalidArgument, "AssetPack.absolute_path"});
+    }
     try
     {
         auto opened = a_files.open_async(a_file);
         if (!opened.has_value())
+        {
             return packResult::failure(*opened.try_error());
+        }
         AssetPack pack;
         pack.m_asyncFile = opened.take_value();
         pack.m_allocator = &a_allocator;
         pack.m_stop = std::move(a_stop);
         const auto length = pack.m_asyncFile->size();
         if (!length.has_value())
+        {
             return packResult::failure(*length.try_error());
+        }
         return initialize(std::move(pack), *length.try_value(), a_loadMetadata);
     }
     catch (const std::bad_alloc &)
@@ -409,15 +481,21 @@ Result<AssetPack> AssetPack::initialize(AssetPack a_pack, std::uint64_t a_fileSi
     using packResult = Result<AssetPack>;
     const auto index = a_pack.load_index(a_fileSize);
     if (!index.has_value())
+    {
         return packResult::failure(*index.try_error());
+    }
     if (a_loadMetadata)
     {
         const auto metadata = a_pack.load_metadata();
         if (!metadata.has_value())
+        {
             return packResult::failure(*metadata.try_error());
+        }
     }
     if (a_pack.m_stop.stop_requested())
+    {
         return packResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+    }
 
     // 組み込み Mesh は Payload のない仮想 Entry として登録する
     a_pack.m_builtinModels.reserve(k_builtinMeshIds.size());
@@ -437,11 +515,15 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
 {
     using indexResult = Result<void>;
     if (a_fileSize < k_headerSize || a_fileSize > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()))
+    {
         return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.size"});
+    }
 
     const auto headerRead = read_range(0, k_headerSize, m_stop);
     if (!headerRead.has_value())
+    {
         return indexResult::failure(*headerRead.try_error());
+    }
     const auto header = headerRead.try_value()->bytes();
     const std::string_view magic(reinterpret_cast<const char *>(header.data()), k_tableMagic.size());
     const bool isLegacy = magic == k_legacyMagic;
@@ -463,10 +545,14 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     const auto indexSize = entriesSize + static_cast<std::size_t>(dependencyCount) * k_dependencySize;
     std::uint64_t nextOffset = k_headerSize + indexSize;
     if (nextOffset > a_fileSize)
+    {
         return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.index_range"});
+    }
     const auto indexRead = read_range(k_headerSize, indexSize, m_stop);
     if (!indexRead.has_value())
+    {
         return indexResult::failure(*indexRead.try_error());
+    }
 
     const auto rows = indexRead.try_value()->bytes();
     m_index.reserve(count);
@@ -476,7 +562,9 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     for (std::uint32_t row = 0; row < count; ++row)
     {
         if (m_stop.stop_requested())
+        {
             return indexResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+        }
         const auto record = rows.subspan(row * entrySize, entrySize);
         const std::string_view assetId(reinterpret_cast<const char *>(record.data()), k_assetIdSize);
         const auto offset = read_number<std::uint64_t>(record, 40);
@@ -491,7 +579,7 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         const bool hasVersion2 = *kind == AssetKind::Material ||
                                  (*kind == AssetKind::Model && size > detail::k_modelV2HeaderSize);
         const bool hasExtendedVersion = !isLegacy && hasVersion2;
-        const auto maxVersion = *kind == AssetKind::Model ? 5u : 4u;
+        const auto maxVersion = *kind == AssetKind::Material ? 6u : *kind == AssetKind::Model ? 5u : 4u;
         if (version == 0 || version > maxVersion || (version == 2 && !hasVersion2) ||
             (version >= 3 && !hasExtendedVersion))
         {
@@ -503,7 +591,9 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
             m_usesCookedShaders = true;
             totalShaderSize += size;
             if (totalShaderSize > k_maxTotalShaderSize)
+            {
                 return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.shader_budget"});
+            }
         }
         if (*kind == AssetKind::Table)
         {
@@ -522,10 +612,12 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
                                                 *kind == AssetKind::Audio;
             auto maxForEntry = hasObjects ? count : (cannotHaveDependencies ? 0u : 1u);
             if (*kind == AssetKind::Model && version >= 2)
+            {
                 maxForEntry = (std::min)(count, static_cast<std::uint32_t>(k_maxModelMaterialSlots));
+            }
             if (*kind == AssetKind::Material && version >= 3)
             {
-                maxForEntry = (std::min)(count, 2u);
+                maxForEntry = (std::min)(count, version >= 6u ? 7u : version >= 5u ? 5u : 2u);
             }
             if (*kind == AssetKind::Effect)
             {
@@ -538,19 +630,25 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         }
         auto id = AssetId::parse(assetId, *kind);
         if (!id.has_value())
+        {
             return indexResult::failure(*id.try_error());
+        }
         m_index.push_back({id.take_value(), version, offset, size, {}});
         nextOffset += size;
     }
     if (nextOffset != a_fileSize || nextDependency != dependencyCount)
+    {
         return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.trailing_data"});
+    }
 
     if (!isLegacy)
     {
         for (std::uint32_t row = 0; row < count; ++row)
         {
             if (m_stop.stop_requested())
+            {
                 return indexResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+            }
             const auto record = rows.subspan(row * entrySize, entrySize);
             const auto dependency = read_number<std::uint32_t>(record, 60);
             const auto number = read_number<std::uint32_t>(record, 64);
@@ -565,7 +663,9 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
                 const auto target = read_number<std::uint32_t>(
                     rows, entriesSize + (dependency + dependencyIndex) * k_dependencySize);
                 if (target >= count || (dependencyIndex != 0 && target <= lastTarget))
+                {
                     return indexResult::failure({ErrorCategory::InvalidArgument, "AssetPack.dependency_index"});
+                }
                 const auto &id = m_index[target].id;
                 const auto kind = entry.id.kind();
                 if (kind == AssetKind::Model && entry.formatVersion >= 2 && id.kind() != AssetKind::Material)
@@ -601,7 +701,9 @@ Result<void> AssetPack::load_metadata()
     for (auto &entry : m_index)
     {
         if (m_stop.stop_requested())
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+        }
         // Scene 本文と依存の照合は、Scene の Schema が分かる Loader に委ねる
         if (entry.id.kind() == AssetKind::Scene || entry.id.kind() == AssetKind::Shader ||
             entry.id.kind() == AssetKind::Prefab || entry.id.kind() == AssetKind::Table ||
@@ -612,39 +714,57 @@ Result<void> AssetPack::load_metadata()
             const auto prefixSize = entry.formatVersion >= 2 ? detail::k_modelV2HeaderSize : detail::k_modelHeaderSize;
             auto read = read_range(entry.offset, prefixSize, m_stop);
             if (!read.has_value())
+            {
                 return Result<void>::failure(*read.try_error());
+            }
             const auto headerSize = detail::model_header_size(read.try_value()->bytes(), entry.size);
             if (!headerSize.has_value())
+            {
                 return Result<void>::failure(*headerSize.try_error());
+            }
             if (*headerSize.try_value() > prefixSize)
             {
                 read = read_range(entry.offset, *headerSize.try_value(), m_stop);
                 if (!read.has_value())
+                {
                     return Result<void>::failure(*read.try_error());
+                }
             }
             auto model = detail::decode_model_header(read.try_value()->bytes(), entry.size);
             if (!model.has_value())
+            {
                 return Result<void>::failure(*model.try_error());
+            }
             if (model.try_value()->assetId != entry.id.text())
+            {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetPack.model_id"});
+            }
             const auto dependency = verify_model_dependencies(
                 entry, *model.try_value(), m_hasIndexedDependencies, lookupDependency,
                 m_hasIndexedDependencies ? nullptr : &entry.dependencies);
             if (!dependency.has_value())
+            {
                 return Result<void>::failure(*dependency.try_error());
+            }
             m_models.push_back(model.take_value());
             continue;
         }
         if (entry.id.kind() == AssetKind::Texture)
+        {
             continue;
+        }
         auto material = read_material_entry(entry, m_stop);
         if (!material.has_value())
+        {
             return Result<void>::failure(*material.try_error());
+        }
         const auto dependency = verify_material_dependencies(
             entry, *material.try_value(), m_hasIndexedDependencies, lookupDependency,
             m_hasIndexedDependencies ? nullptr : &entry.dependencies);
         if (!dependency.has_value())
+        {
             return Result<void>::failure(*dependency.try_error());
+        }
         m_materials.push_back(material.take_value());
     }
     return Result<void>::success();
@@ -671,7 +791,9 @@ Result<AssetPack::ReadBuffer> AssetPack::read_range(std::uint64_t a_offset, std:
 
     auto started = m_asyncFile->read(a_offset, a_size, *m_allocator);
     if (!started.has_value())
+    {
         return rangeResult::failure(*started.try_error());
+    }
     auto request = started.take_value();
 
     // Stop を通知する Thread は取消だけを要求し、完了確認と Buffer の回収は読込 Thread が行う
@@ -689,11 +811,15 @@ Result<AssetPack::ReadBuffer> AssetPack::read_range(std::uint64_t a_offset, std:
     });
     auto waited = request->wait();
     if (!waited.has_value())
+    {
         return rangeResult::failure(*waited.try_error());
+    }
 
     auto completion = waited.take_value();
     if (a_stop.stop_requested() || completion.status == AsyncReadStatus::Cancelled)
+    {
         return rangeResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+    }
     if (completion.status != AsyncReadStatus::Completed || completion.bytesRead != a_size ||
         completion.buffer.size() != a_size)
         return rangeResult::failure({ErrorCategory::InvalidArgument, "AssetPack.truncated"});
@@ -754,9 +880,13 @@ Result<const AssetPackEntry *> AssetPack::lookup(const AssetId &a_id) const
     using R = Result<const AssetPackEntry *>;
     const auto *found = find(a_id.text());
     if (!found)
+    {
         return R::failure({ErrorCategory::InvalidArgument, "AssetPack.missing_asset:" + a_id.text()});
+    }
     if (found->id.kind() != a_id.kind())
+    {
         return R::failure({ErrorCategory::InvalidArgument, "AssetPack.type_mismatch:" + a_id.text()});
+    }
     return R::success(found);
 }
 
@@ -783,19 +913,27 @@ Result<TextureData> AssetPack::read_texture(std::string_view a_assetId, std::sto
 {
     using R = Result<TextureData>;
     if (!m_cursorFile && !m_asyncFile)
+    {
         return R::failure({ErrorCategory::InvalidState, "AssetPack.closed"});
+    }
     const auto id = AssetId::parse(a_assetId, AssetKind::Texture);
     if (!id.has_value())
+    {
         return R::failure(*id.try_error());
+    }
     const auto entry = lookup(*id.try_value());
     if (!entry.has_value())
+    {
         return R::failure(*entry.try_error());
+    }
     const auto &range = **entry.try_value();
     try
     {
         auto read = read_range(range.offset, static_cast<std::size_t>(range.size), a_stop);
         if (!read.has_value())
+        {
             return R::failure(*read.try_error());
+        }
         auto texture = std::move(*read.try_value()).decode(
             [](ReadBuffer &&a_payload) { return decode_texture_dds(std::move(a_payload.data)); }, a_stop, a_cpuJobs);
         if (auto *error = texture.try_error(); error && error->operation.starts_with("TextureDds."))
@@ -822,31 +960,47 @@ Result<ModelData> AssetPack::read_model(std::string_view a_assetId, std::stop_to
 {
     using R = Result<ModelData>;
     if (!m_cursorFile && !m_asyncFile)
+    {
         return R::failure({ErrorCategory::InvalidState, "AssetPack.closed"});
+    }
     const auto id = AssetId::parse(a_assetId, AssetKind::Model);
     if (!id.has_value())
+    {
         return R::failure(*id.try_error());
+    }
     const auto entry = lookup(*id.try_value());
     if (!entry.has_value())
+    {
         return R::failure(*entry.try_error());
+    }
     const auto &range = **entry.try_value();
     if (range.id.is_builtin())
+    {
         return R::failure({ErrorCategory::InvalidArgument, "AssetPack.builtin_requires_loader"});
+    }
     try
     {
         auto read = read_range(range.offset, static_cast<std::size_t>(range.size), a_stop);
         if (!read.has_value())
+        {
             return R::failure(*read.try_error());
+        }
         auto model = std::move(*read.try_value()).decode(
             [](ReadBuffer &&a_payload) { return decode_model_asset(a_payload.bytes()); }, a_stop, a_cpuJobs);
         if (!model.has_value())
+        {
             return model;
+        }
         if (model.try_value()->asset.assetId != a_assetId)
+        {
             return R::failure({ErrorCategory::InvalidArgument, "AssetPack.model_id"});
+        }
         const auto dependency = verify_model_dependencies(
             range, model.try_value()->asset, m_hasIndexedDependencies, [this](std::string_view a_id) { return find(a_id); });
         if (!dependency.has_value())
+        {
             return R::failure(*dependency.try_error());
+        }
         return model;
     }
     catch (const std::bad_alloc &)
@@ -859,24 +1013,34 @@ Result<MaterialAsset> AssetPack::read_material(std::string_view a_assetId, std::
 {
     using materialResult = Result<MaterialAsset>;
     if (!m_cursorFile && !m_asyncFile)
+    {
         return materialResult::failure({ErrorCategory::InvalidState, "AssetPack.closed"});
+    }
     try
     {
         const auto id = AssetId::parse(a_assetId, AssetKind::Material);
         if (!id.has_value())
+        {
             return materialResult::failure(*id.try_error());
+        }
         const auto entry = lookup(*id.try_value());
         if (!entry.has_value())
+        {
             return materialResult::failure(*entry.try_error());
+        }
         const auto &range = **entry.try_value();
         auto material = read_material_entry(range, a_stop);
         if (!material.has_value())
+        {
             return material;
+        }
         const auto dependency = verify_material_dependencies(
             range, *material.try_value(), m_hasIndexedDependencies,
             [this](std::string_view a_id) { return find(a_id); });
         if (!dependency.has_value())
+        {
             return materialResult::failure(*dependency.try_error());
+        }
         return material;
     }
     catch (const std::bad_alloc &)
@@ -890,7 +1054,9 @@ Result<MaterialAsset> AssetPack::read_material_entry(const AssetPackEntry &a_ent
     using materialResult = Result<MaterialAsset>;
     const auto read = read_range(a_entry.offset, static_cast<std::size_t>(a_entry.size), a_stop);
     if (!read.has_value())
+    {
         return materialResult::failure(*read.try_error());
+    }
     const auto bytes = read.try_value()->bytes();
     auto material = parse_material_asset({reinterpret_cast<const char *>(bytes.data()), bytes.size()});
     if (const auto *definition = material.try_value())
@@ -1084,6 +1250,11 @@ Result<AudioClip> AssetPack::read_audio(const AssetId &a_id, std::stop_token a_s
         const auto loopEnd = read_number<std::uint64_t>(bytes, 16);
         const auto base = value.offset + k_audioHeaderSize;
         const auto size = value.size - k_audioHeaderSize;
+        if (encoding == 1 && size > k_maxWaveBytes)
+        {
+            return Result<AudioClip>::failure(
+                {ErrorCategory::InvalidArgument, "Audio.wave.over_16_MiB.use_Ogg_Vorbis:" + a_id.text()});
+        }
         if ((encoding != 1 && encoding != 2) || reserved != 0 || size < (encoding == 1 ? 44u : 27u) ||
             (loopEnd != 0 && loopStart >= loopEnd))
         {
@@ -1170,21 +1341,29 @@ Result<std::vector<CookedShader>> AssetPack::read_shaders() const
 {
     using shaderResult = Result<std::vector<CookedShader>>;
     if (!m_cursorFile && !m_asyncFile)
+    {
         return shaderResult::failure({ErrorCategory::InvalidState, "AssetPack.closed"});
+    }
     try
     {
         std::vector<CookedShader> shaders;
         for (const auto &entry : m_index)
         {
             if (m_stop.stop_requested())
+            {
                 return shaderResult::failure({ErrorCategory::InvalidState, "AssetPack.cancelled"});
+            }
             if (entry.id.kind() != AssetKind::Shader)
+            {
                 continue;
+            }
 
             // Payload は Key の Byte 数、UTF-8 Key、DXBC Container の順に連結する
             const auto read = read_range(entry.offset, static_cast<std::size_t>(entry.size), m_stop);
             if (!read.has_value())
+            {
                 return shaderResult::failure(*read.try_error());
+            }
             const auto bytes = read.try_value()->bytes();
             const auto keySize = read_number<std::uint32_t>(bytes, 0);
             const auto content = bytes.subspan(sizeof(std::uint32_t));
@@ -1194,7 +1373,9 @@ Result<std::vector<CookedShader>> AssetPack::read_shaders() const
                 return shaderResult::failure({ErrorCategory::InvalidArgument, "AssetPack.shader_size:" + entry.id.text()});
             const std::string_view key(reinterpret_cast<const char *>(content.data()), keySize);
             if (!is_valid_shader_key(key))
+            {
                 return shaderResult::failure({ErrorCategory::InvalidArgument, "AssetPack.shader_key:" + entry.id.text()});
+            }
             const auto bytecode = content.subspan(keySize);
             if (!is_valid_dxil_container(bytecode))
                 return shaderResult::failure(

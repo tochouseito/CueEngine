@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <Foundation/Result.h>
@@ -56,6 +57,10 @@ class FrameGraphContext
 
     /// @brief DepthWrite 宣言済み Texture を Clear する。非対応 Backend は失敗する
     [[nodiscard]] virtual Result<void> clear_depth(FrameGraphResourceHandle a_depth, float a_value = 1.0f);
+
+    /// @brief Write 宣言済みの描画先全体を未定義にする。非対応 Backend は失敗する
+    [[nodiscard]] virtual Result<void> discard_attachment(FrameGraphResourceHandle a_target);
+
     /// @brief Color と Depth の描画先を一組として設定する
     [[nodiscard]] virtual Result<void> set_render_targets(FrameGraphResourceHandle a_color,
                                                           FrameGraphResourceHandle a_depth);
@@ -87,6 +92,12 @@ class FrameGraphContext
     [[nodiscard]] virtual Result<void> set_compute_pipeline(PipelineStateHandle a_pipeline);
     /// @brief 描画範囲を Graph の幅と高さの中へ設定する
     [[nodiscard]] virtual Result<void> set_viewport_scissor(std::uint32_t a_width, std::uint32_t a_height);
+    /// @brief 論理画面と寸法が異なる外部出力の描画領域を指定する
+    [[nodiscard]] virtual Result<void> set_output_viewport(FrameGraphResourceHandle, std::uint32_t, std::uint32_t,
+                                                          std::uint32_t, std::uint32_t)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.output_viewport.unsupported"});
+    }
     /// @brief 現在の Graphics Pipeline、描画先と Binding を使って Draw を記録する
     [[nodiscard]] virtual Result<void> draw_instanced(std::uint32_t a_vertexCount, std::uint32_t a_instanceCount,
                                                       std::uint32_t a_firstVertex = 0,
@@ -201,11 +212,20 @@ class FrameGraph final
     /// @brief Build 前の Pass を追加し、所有権を Graph へ移す
     [[nodiscard]] Result<void> add_pass(std::unique_ptr<FrameGraphPass> a_pass);
 
+    /// @brief 指定した位置に名前付き Texture から外部 Texture または FinalColor への出力 Pass を追加する
+    /// Build 時点で同一形状・形式の両 Texture が先に宣言されている必要がある
+    [[nodiscard]] Result<void> export_texture2d(std::string a_source, std::string a_destination,
+                                                QueueType a_queue = QueueType::Graphics);
+
     /// @brief setup、宣言、依存検証を行い Plan を確定する。失敗・取消時は Graph を破棄して再生成する
     [[nodiscard]] Result<void> build(const frameGraphBuildProgress &a_progress = {});
 
     /// @brief Plan に含まれる Pass が実行可能なままか検証する
     [[nodiscard]] Result<void> validate_enabled() const;
+
+    /// @brief Backend は開始 Barrier 後、終了 Barrier 前に実行順 Index の Pass を一度だけ記録する
+    /// Context の借用は呼出中だけ有効。失敗時は記録を破棄し、提出しない
+    [[nodiscard]] Result<void> execute_pass(std::size_t a_order, FrameGraphContext &a_context) const;
 
     /// @brief Pool から Command を借り、記録、提出、完了点の登録を行う
     ///

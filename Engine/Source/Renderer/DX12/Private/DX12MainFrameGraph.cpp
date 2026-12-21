@@ -1,11 +1,13 @@
 #include <DX12/DX12MainFrameGraph.h>
 
 #include <Profiler/TimingTrace.h>
+#include <Profiler/TransferTrace.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -26,8 +28,19 @@
 #include <Platform/Diagnostics.h>
 #include <RHI/CommandCompletion.h>
 
+#include "DX12GpuDiagnostics.h"
+
 namespace cue::dx12
 {
+/// @brief ドライバーが機能を拒否し得る HRESULT に限る。Device Lost やメモリ不足を代替経路で隠さない
+bool can_retry_graph_setup(const Error &a_error) noexcept
+{
+    const auto code = a_error.nativeCode;
+    return a_error.category == ErrorCategory::PlatformFailure &&
+           (code == DXGI_ERROR_UNSUPPORTED || code == E_NOINTERFACE || code == E_NOTIMPL ||
+            code == E_INVALIDARG || code == DXGI_ERROR_INVALID_CALL || code == E_FAIL);
+}
+
 /// @brief Factory が成功するまで所有状態を公開しない
 DX12MainFrameGraph::DX12MainFrameGraph(CreateToken) noexcept
 {
@@ -101,13 +114,46 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
                                                                    : a_profiler->create_metric("Graph.FrameFenceWait");
         // Graph が消費する設定とは別に、Resize で再実行する Callback と Factory を保持する
         const bool hasOneShotDisplayPass = a_config.displayPass != nullptr;
-        MainFrameGraphConfig compositionConfig;
-        compositionConfig.configure = a_config.configure;
-        compositionConfig.displayPass = std::move(a_config.displayPass);
-        compositionConfig.displayPassFactory = a_config.displayPassFactory;
-        compositionConfig.isFinalColorClearEnabled = a_config.isFinalColorClearEnabled;
-        // 抽象 Pass の組立てと論理 Plan の Build を先に完了させる
-        auto compositionResult = create_main_frame_graph(colorDesc, {pipelines}, std::move(compositionConfig), a_progress);
+        const auto build = [&]()
+        {
+            MainFrameGraphConfig compositionConfig;
+            compositionConfig.configure = a_config.configure;
+            compositionConfig.display = a_swapChain.output_config().display;
+            compositionConfig.displayPass = std::move(a_config.displayPass);
+            compositionConfig.displayPassFactory = a_config.displayPassFactory;
+            compositionConfig.isFinalColorClearEnabled = a_config.isFinalColorClearEnabled;
+            return create_main_frame_graph(colorDesc, {pipelines}, std::move(compositionConfig), a_progress);
+        };
+        auto compositionResult = build();
+        // 失敗した Graph とその Pipeline が破棄された後で、停止した機能を除いて Pass を再登録する
+        // Modern・Mesh Shader・Inline RayQuery が各一度ずつ失敗しても復旧できる回数に制限する
+        constexpr unsigned k_maxRetries = 3;
+        for (unsigned attempt = 0; !compositionResult.has_value() && attempt < k_maxRetries; ++attempt)
+        {
+            const auto &error = *compositionResult.try_error();
+            if (hasOneShotDisplayPass || !a_config.recoverBuild || !can_retry_graph_setup(error) ||
+                FAILED(device.device()->GetDeviceRemovedReason()))
+            {
+                break;
+            }
+            try
+            {
+                if (!a_config.recoverBuild(error))
+                {
+                    break;
+                }
+            }
+            catch (const std::bad_alloc &)
+            {
+                throw;
+            }
+            catch (...)
+            {
+                return GraphResult::failure({ErrorCategory::InvalidState, "DX12MainFrameGraph.recoverBuild"});
+            }
+            report_log_error("DX12MainFrameGraph.fallback", error, LogLevel::Warning);
+            compositionResult = build();
+        }
         if (!compositionResult.has_value())
         {
             return GraphResult::failure(*compositionResult.try_error());
@@ -116,7 +162,8 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         // Plan に従って枠ごとの一時 Resource と RTV／SRV を生成する
         // BackBuffer の RTV は SwapChain から借用するため、Graph 側で重複生成しない
         auto framesResult = DX12FrameGraphFrames::create(a_resources, *composition.graph->plan(),
-                                                         {a_config.frameCount, composition.backBuffer}, a_profiler);
+            {a_config.frameCount, composition.backBuffer, a_config.collectPipelineStatistics, a_config.reuseBudgetBytes},
+            a_profiler);
         if (!framesResult.has_value())
         {
             return GraphResult::failure(*framesResult.try_error());
@@ -125,6 +172,7 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         result->m_poolLeases.resize(a_config.frameCount);
         result->m_externalBindings.resize(a_config.frameCount);
         result->m_isPrepared.resize(a_config.frameCount, false);
+        result->m_diagnostics.resize(a_config.frameCount);
         // Graph は Build で生成した Pipeline の解放責任を持ち、Manager と SwapChain は非所有で参照する
         result->m_graph = std::move(composition.graph);
         result->m_backBuffer = composition.backBuffer;
@@ -133,14 +181,19 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         result->m_swapChain = &a_swapChain;
         result->m_configure = std::move(a_config.configure);
         result->m_displayPassFactory = std::move(a_config.displayPassFactory);
+        result->m_recoverBuild = std::move(a_config.recoverBuild);
         result->m_clearColor = a_config.clearColor;
         result->m_frameCount = a_config.frameCount;
         result->m_hasOneShotDisplayPass = hasOneShotDisplayPass;
         result->m_isFinalColorClearEnabled = a_config.isFinalColorClearEnabled;
+        result->m_collectPipelineStatistics = a_config.collectPipelineStatistics;
+        result->m_reuseBudgetBytes = a_config.reuseBudgetBytes;
         // Frame ごとの Callback 配列を先に確保し、記録時の生成を避ける
         auto cacheResult = result->build_execution_cache();
         if (!cacheResult.has_value())
+        {
             return GraphResult::failure(*cacheResult.try_error());
+        }
         return GraphResult::success(std::move(result));
     }
     catch (const std::bad_alloc &)
@@ -257,6 +310,8 @@ Result<void> DX12MainFrameGraph::prepare_frame(std::uint32_t a_frameIndex)
     {
         return beginResult;
     }
+    // 同じ枠の完了を確認した後でだけ GPU の診断と任意のサムネイルを回収する
+    m_diagnostics[a_frameIndex].collect(*m_graph->plan());
     m_initialRecorded[a_frameIndex] = false;
     m_frameRecordDurations[a_frameIndex] = {};
     try
@@ -327,7 +382,9 @@ Result<void> DX12MainFrameGraph::record_range(std::uint32_t a_frameIndex, DX12Gp
     }
     auto *resources = m_frames->graph_resources(a_frameIndex);
     if (!resources)
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "DX12MainFrameGraph.record_range.resources"});
+    }
     const auto start = m_clock->now();
     auto &prepared = m_prepared[a_frameIndex];
     if (prepared.planId == 0)
@@ -336,7 +393,9 @@ Result<void> DX12MainFrameGraph::record_range(std::uint32_t a_frameIndex, DX12Gp
         auto preparation = DX12FrameGraphExecutor::prepare(*m_graph->plan(), *resources,
                                                            m_externalBindings[a_frameIndex], a_context, prepared);
         if (!preparation.has_value())
+        {
             return preparation;
+        }
     }
     m_recordingContexts[a_frameIndex] = &a_context;
     const auto callbacks = std::span<const dx12FrameGraphPassCallback>(m_callbacks[a_frameIndex]);
@@ -346,8 +405,18 @@ Result<void> DX12MainFrameGraph::record_range(std::uint32_t a_frameIndex, DX12Gp
         a_passCount, a_includeFinal,
         !m_initialRecorded[a_frameIndex] && a_firstPass == 0 && a_context.type() == QueueType::Graphics);
     m_recordingContexts[a_frameIndex] = nullptr;
+#if defined(CUE_ENABLE_TRACYX)
+    if (result.has_value() && a_includeFinal && tracy_is_connected() && a_context.type() == QueueType::Graphics)
+    {
+        // 表示前に BackBuffer は PRESENT へ戻っている。取得後も同じ状態に戻す
+        auto *backBuffer = m_swapChain->back_buffer(m_swapChain->current_index());
+        m_diagnostics[a_frameIndex].capture(*m_pipelineManager->device(), *a_context.command_list(), *backBuffer);
+    }
+#endif
     if (result.has_value() && a_firstPass == 0 && a_context.type() == QueueType::Graphics)
+    {
         m_initialRecorded[a_frameIndex] = true;
+    }
     m_frameRecordDurations[a_frameIndex] += m_clock->now() - start;
     return result;
 }
@@ -361,7 +430,9 @@ Result<void> DX12MainFrameGraph::build_execution_cache()
         // 外部 Pool に属する Resource の Index を事前に絞る
         for (const auto &resource : m_graph->plan()->resources())
             if (resource.pool)
+            {
                 m_poolResourceIndices.push_back(resource.handle.index);
+            }
         const auto &passes = m_graph->plan()->passes();
         m_prepared.resize(m_frameCount);
         m_callbacks.resize(m_frameCount);
@@ -375,8 +446,9 @@ Result<void> DX12MainFrameGraph::build_execution_cache()
         {
             m_externalBindings[frame].reserve(m_poolResourceIndices.size() + 1);
             m_poolLeases[frame].reserve(m_poolResourceIndices.size());
-            m_queueByPass[frame].resize(passes.size(), nullptr);
-            m_fenceByPass[frame].resize(passes.size(), 0);
+            // 除外後の実行順と元の Pass Handle は連番で対応しない場合がある
+            m_queueByPass[frame].resize(m_graph->plan()->declared_pass_count(), nullptr);
+            m_fenceByPass[frame].resize(m_graph->plan()->declared_pass_count(), 0);
             auto &callbacks = m_callbacks[frame];
             callbacks.clear();
             callbacks.reserve(passes.size());
@@ -385,7 +457,9 @@ Result<void> DX12MainFrameGraph::build_execution_cache()
             {
                 auto *pass = m_graph->pass(passes[index].handle);
                 if (!pass)
+                {
                     return Result<void>::failure({ErrorCategory::InvalidState, "DX12MainFrameGraph.cache.pass"});
+                }
                 callbacks.emplace_back(
                     [this, pass, frame, index](ID3D12GraphicsCommandList &a_list,
                                                const DX12FrameGraphPassContext &a_resources) -> Result<void>
@@ -402,11 +476,14 @@ Result<void> DX12MainFrameGraph::build_execution_cache()
                                                        .plan = *m_graph->plan(),
                                                        .pass = m_graph->plan()->passes()[index],
                                                        .frames = *m_frames,
-                                                       .pipelines = *m_pipelineManager});
+                                                       .pipelines = *m_pipelineManager,
+                                                       .diagnostics = &m_diagnostics[frame],
+                                                       .passIndex = static_cast<std::uint32_t>(index)});
                         m_frames->begin_pass(frame, index, a_list);
                         // Pass 本体の前後を GPU Timestamp の計測区間にする
-                        auto result = pass->execute(context);
+                        auto result = m_graph->execute_pass(index, context);
                         m_frames->end_pass(frame, index, a_list);
+                        m_diagnostics[frame].finish_pass(a_list);
                         return result;
                     });
             }
@@ -456,7 +533,9 @@ Result<bool> DX12MainFrameGraph::execute_graphics(std::uint32_t a_frameIndex, IC
     }
     auto frequency = m_swapChain->graphics_queue()->get_timestamp_frequency();
     if (!frequency.has_value())
+    {
         return Result<bool>::failure(*frequency.try_error());
+    }
     m_frames->set_timestamp_frequency(a_frameIndex, QueueType::Graphics, *frequency.try_value(),
                                       m_swapChain->graphics_queue()->identity());
     auto result =
@@ -539,7 +618,9 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
     auto *graphicsQueue = m_swapChain->graphics_queue();
     auto graphicsFrequency = graphicsQueue->get_timestamp_frequency();
     if (!graphicsFrequency.has_value())
+    {
         return fail(*graphicsFrequency.try_error());
+    }
     m_frames->set_timestamp_frequency(a_frameIndex, QueueType::Graphics, *graphicsFrequency.try_value(),
                                       graphicsQueue->identity());
     std::uint64_t initialFence = 0;
@@ -548,26 +629,38 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
         // 複数 Queue の Pass より先に必要な初期 Barrier を Graphics へ提出する
         auto initialCommandResult = commandPool.acquire(QueueType::Graphics);
         if (!initialCommandResult.has_value())
+        {
             return fail(*initialCommandResult.try_error());
+        }
         auto initialCommand = initialCommandResult.take_value();
         auto *initialContext = dynamic_cast<DX12GpuCommandContext *>(initialCommand.get());
         if (!initialContext)
+        {
             return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.initial_context"});
+        }
         auto recorded = record_range(a_frameIndex, *initialContext, 0, 0, false);
         if (!recorded.has_value())
+        {
             return fail(*recorded.try_error());
+        }
         auto closed = initialCommand->close();
         if (!closed.has_value())
+        {
             return fail(*closed.try_error());
+        }
         auto submitted = commandPool.submit(*graphicsQueue, *initialCommand);
         if (!submitted.has_value())
+        {
             return Result<bool>::failure(*submitted.try_error());
+        }
         auto token = submitted.take_value();
         initialFence = token->fence_value();
         const auto initialIdentity = token->queue_identity();
         submissions.push_back(std::move(token));
         if (initialFence == 0 || initialIdentity != graphicsQueue->identity())
+        {
             return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.initial_fence"});
+        }
     }
     // 同じ Queue 種類で連続する Pass を一つの提出範囲へまとめる
     for (std::size_t index = 0; index < passes.size();)
@@ -601,13 +694,17 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             queue = copyQueue.get();
         }
         std::size_t end = index + 1;
-        while (end < passes.size() && passes[end].queue == type)
+        while (end < passes.size() && passes[end].queue == type && !passes[end].startsSubmission)
+        {
             ++end;
+        }
         if (m_frames->timestamp_supported(type))
         {
             auto frequency = queue->get_timestamp_frequency();
             if (!frequency.has_value())
+            {
                 return fail(*frequency.try_error());
+            }
             m_frames->set_timestamp_frequency(a_frameIndex, type, *frequency.try_value(), queue->identity());
         }
         if (initialFence != 0 && queue != graphicsQueue)
@@ -615,7 +712,9 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             // 初期 Barrier を持つ Graphics 提出の完了を Queue 側で待つ
             auto waitResult = queue->wait_for_queue(*graphicsQueue, initialFence);
             if (!waitResult.has_value())
+            {
                 return fail(*waitResult.try_error());
+            }
         }
         // 別 Queue の依存 Pass が発行した Fence を範囲ごとに確認する
         for (std::size_t passIndex = index; passIndex < end; ++passIndex)
@@ -625,7 +724,9 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
                     std::any_of(passes.begin() + index, passes.begin() + passIndex,
                                 [dependency](const auto &a_pass) { return a_pass.handle.index == dependency.index; });
                 if (isInBatch)
+                {
                     continue;
+                }
                 if (dependency.index >= queueByPass.size() || !queueByPass[dependency.index] ||
                     fenceByPass[dependency.index] == 0)
                 {
@@ -640,6 +741,20 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
                     {
                         return fail(*waitResult.try_error());
                     }
+#if defined(CUE_ENABLE_TRACYX)
+                    // 同一 Queue の順序依存と、実際に別 Queue へ発行した待機を区別する
+                    if (tracy_is_connected() && timing_trace_frame() != k_unknownTimingFrame)
+                    {
+                        char marker[144]{};
+                        const auto length = std::snprintf(marker, sizeof(marker), "CueFG1 %llu W %llu %zu %u %llu",
+                            m_graph->plan()->id(), timing_trace_frame() + 1, passIndex, dependency.index,
+                            fenceByPass[dependency.index]);
+                        if (length > 0 && static_cast<std::size_t>(length) < sizeof(marker))
+                        {
+                            trace_tracy_graph({marker, static_cast<std::size_t>(length)});
+                        }
+                    }
+#endif
                 }
             }
         // この範囲の Queue 種類に対応する Command を借りる
@@ -687,9 +802,13 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             fenceByPass[passes[passIndex].handle.index] = fence;
         }
         if (type == QueueType::Compute)
+        {
             latestComputeFence = fence;
+        }
         else if (type == QueueType::Copy)
+        {
             latestCopyFence = fence;
+        }
         index = end;
     }
     if (latestComputeFence != 0)
@@ -769,6 +888,10 @@ Result<void> DX12MainFrameGraph::mark_submitted(std::uint32_t a_frameIndex,
         clear_frame(a_frameIndex);
         return frameResult;
     }
+    m_diagnostics[a_frameIndex].submitted();
+#if defined(CUE_ENABLE_TRACYX)
+    trace_frame_activity(timing_trace_frame());
+#endif
     for (auto &lease : m_poolLeases[a_frameIndex])
     {
         // 外部資源の最終利用も同じ GPU 完了点に結び付ける
@@ -818,7 +941,8 @@ Result<void> DX12MainFrameGraph::resize(const DX12ResourceContext &a_resources, 
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12MainFrameGraph.resize"});
     }
-    if (m_graph && m_frames && m_graph->width() == a_width && m_graph->height() == a_height)
+    if (m_graph && m_frames && m_swapChain->output_config().width == a_width &&
+        m_swapChain->output_config().height == a_height)
     {
         return Result<void>::success();
     }
@@ -839,11 +963,14 @@ Result<void> DX12MainFrameGraph::resize(const DX12ResourceContext &a_resources, 
     rebuildConfig.frameCount = m_frameCount;
     rebuildConfig.clearColor = m_clearColor;
     rebuildConfig.isFinalColorClearEnabled = m_isFinalColorClearEnabled;
+    rebuildConfig.collectPipelineStatistics = m_collectPipelineStatistics;
+    rebuildConfig.reuseBudgetBytes = m_reuseBudgetBytes;
     try
     {
         // Callback の複製失敗は旧 Graph と BackBuffer に手を触れる前に返す
         rebuildConfig.configure = m_configure;
         rebuildConfig.displayPassFactory = m_displayPassFactory;
+        rebuildConfig.recoverBuild = m_recoverBuild;
     }
     catch (const std::bad_alloc &)
     {
@@ -880,6 +1007,7 @@ Result<void> DX12MainFrameGraph::resize(const DX12ResourceContext &a_resources, 
     m_graph = std::move(rebuilt->m_graph);
     m_backBuffer = rebuilt->m_backBuffer;
     m_frames = std::move(rebuilt->m_frames);
+    m_diagnostics = std::move(rebuilt->m_diagnostics);
     m_pipelineManager = rebuilt->m_pipelineManager;
     m_poolLeases = std::move(rebuilt->m_poolLeases);
     m_externalBindings = std::move(rebuilt->m_externalBindings);
@@ -910,6 +1038,11 @@ Result<void> DX12MainFrameGraph::shutdown()
     {
         return result;
     }
+    for (auto &diagnostics : m_diagnostics)
+    {
+        diagnostics.collect(*m_graph->plan());
+    }
+    m_diagnostics.clear();
     m_frames.reset();
     // GPU 完了済みの追加共有参照も、Device の Leak 検証より前に回収する
     m_latestCompletion.reset();

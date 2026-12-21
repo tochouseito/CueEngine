@@ -13,6 +13,7 @@
 #include <DX12/DX12GpuResource.h>
 #include <DX12/DX12GpuResourcePool.h>
 #include <DX12/DX12RenderDevice.h>
+#include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Diagnostics.h>
 
 namespace cue::dx12
@@ -132,6 +133,15 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
                     return GraphResult::failure(
                         {ErrorCategory::InvalidState, "DX12FrameGraphResources.create.pool_resource"});
                 }
+                // Alias 後の未初期化などを Debug Layer の報告から論理リソースまで追えるようにする
+                if (!planned.name.empty())
+                {
+                    const auto label = utf8_to_utf16(planned.name);
+                    if (label.has_value())
+                    {
+                        resource->resource()->SetName(label.try_value()->c_str());
+                    }
+                }
                 graph->m_poolResources[handle.index] = resource;
                 graph->m_poolLeases.push_back(std::move(lease));
                 D3D12_RESOURCE_BARRIER activation{};
@@ -172,6 +182,23 @@ DX12GpuResource *DX12FrameGraphResources::resource(FrameGraphResourceHandle a_ha
     return m_poolResources[a_handle.index];
 }
 
+/// @brief 使用中の実体には触れず、再利用待ちだけを予算に収める
+void DX12FrameGraphResources::set_reuse_budget(std::uint64_t a_bytes) noexcept
+{
+    m_reuseBudget = a_bytes;
+    while (m_cachedBytes > m_reuseBudget)
+    {
+        m_cachedBytes -= m_cachedBuffers.front().allocationBytes;
+        m_cachedBuffers.erase(m_cachedBuffers.begin());
+    }
+}
+
+/// @brief 再利用待ちの容量を返す
+std::uint64_t DX12FrameGraphResources::cached_buffer_bytes() const noexcept
+{
+    return m_cachedBytes;
+}
+
 /// @brief 既存の GPU 枠の完了を確認してから、新しい容量を一括公開する
 Result<void> DX12FrameGraphResources::prepare_buffers(const FrameGraphPlan &a_plan)
 {
@@ -188,7 +215,10 @@ Result<void> DX12FrameGraphResources::prepare_buffers(const FrameGraphPlan &a_pl
             const auto required = (std::max)(planned.bufferDesc.byteSize, planned.frameBufferSize());
             const auto &buffer = m_growingBuffers[index];
             const auto previous = buffer ? buffer->buffer_size() : 0;
-            if (previous >= required)
+            // 小さい揺らぎでは増設済みの領域を維持する。履歴依存の入力は縮小しない
+            const bool shrink = planned.allowsRecycling && previous > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
+                                required <= previous / 4;
+            if (previous >= required && !shrink)
             {
                 continue;
             }
@@ -206,12 +236,36 @@ Result<void> DX12FrameGraphResources::prepare_buffers(const FrameGraphPlan &a_pl
                 }
             }
             auto desc = planned.bufferDesc;
-            const auto doubled = previous <= (std::numeric_limits<std::uint64_t>::max)() / 2 ? previous * 2 : 0;
+            const auto doubled = !shrink && previous <= (std::numeric_limits<std::uint64_t>::max)() / 2
+                                     ? previous * 2 : 0;
             desc.byteSize = (std::max)(required, doubled);
-            auto created = DX12GpuResource::create_buffer(*m_device->device(), desc, L"CueEngine FrameGraph Buffer");
-            if (!created.has_value() && desc.byteSize != required)
+            if (planned.allowsRecycling)
             {
-                // 確保の余裕が足りなければ、今回必要な容量だけで試す
+                // 同じ容量、Heap、型、アクセス権だけを貸し出す。生存する参照や View は持たない
+                const auto match = std::find_if(m_cachedBuffers.begin(), m_cachedBuffers.end(),
+                    [&desc](const CachedBuffer &a_cached)
+                    {
+                        const auto native = a_cached.resource->resource()->GetDesc();
+                        const auto flags = desc.isUnorderedAccess ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                                                                   : D3D12_RESOURCE_FLAG_NONE;
+                        return native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                               native.Format == DXGI_FORMAT_UNKNOWN && native.Width == desc.byteSize &&
+                               native.Flags == flags && a_cached.resource->memory_usage() == desc.memory;
+                    });
+                if (match != m_cachedBuffers.end())
+                {
+                    pending.emplace_back(index, std::move(match->resource));
+                    m_cachedBytes -= match->allocationBytes;
+                    m_cachedBuffers.erase(match);
+                    continue;
+                }
+            }
+            auto created = DX12GpuResource::create_buffer(*m_device->device(), desc, L"CueEngine FrameGraph Buffer");
+            if (!created.has_value() && (desc.byteSize != required || m_cachedBytes != 0))
+            {
+                // 予算が逼迫した場合は予備を全て返し、必要な容量だけで試す
+                m_cachedBuffers.clear();
+                m_cachedBytes = 0;
                 desc.byteSize = required;
                 created = DX12GpuResource::create_buffer(*m_device->device(), desc, L"CueEngine FrameGraph Buffer");
             }
@@ -221,8 +275,27 @@ Result<void> DX12FrameGraphResources::prepare_buffers(const FrameGraphPlan &a_pl
             }
             pending.emplace_back(index, created.take_value());
         }
+        if (!pending.empty())
+        {
+            // 一括公開を始めた後は、保持リストの拡張失敗を起こさない
+            m_cachedBuffers.reserve(m_cachedBuffers.size() + pending.size());
+        }
         for (auto &[index, buffer] : pending)
         {
+            auto &old = m_growingBuffers[index];
+            if (old && m_reuseBudget && a_plan.resources()[m_growingIndices[index]].allowsRecycling)
+            {
+                const auto native = old->resource()->GetDesc();
+                const auto bytes = m_device->device()->GetResourceAllocationInfo(0, 1, &native).SizeInBytes;
+                if (bytes > 0 && bytes <= m_reuseBudget)
+                {
+                    const auto limit = m_reuseBudget;
+                    set_reuse_budget(limit - bytes);
+                    m_reuseBudget = limit;
+                    m_cachedBuffers.push_back({std::move(old), bytes});
+                    m_cachedBytes += bytes;
+                }
+            }
             m_poolResources[m_growingIndices[index]] = buffer.get();
             m_growingBuffers[index] = std::move(buffer);
         }
@@ -283,6 +356,7 @@ Result<void> DX12FrameGraphResources::shutdown()
     m_poolResources.clear();
     m_poolLeases.clear();
     m_growingBuffers.clear();
+    set_reuse_budget(0);
     if (m_pool)
     {
         // Lease の返却後に Pool の資源をまとめて停止する

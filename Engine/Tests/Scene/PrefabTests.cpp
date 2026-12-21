@@ -167,6 +167,26 @@ bool verify_invalid_definitions()
     return true;
 }
 
+/// @brief 投影は Mesh を持たない Object のみで、旧形式への紛れ込みも拒否する
+bool verify_decal_definition()
+{
+    auto text = std::string(k_definition);
+    text += "material.assetId=2e6e88c2-1900-4ad9-be5e-000000000004\nmaterial.decal=true\n";
+    CHECK(!Prefab::parse(text).has_value());
+    text.replace(std::string_view("prefabVersion=").size(), 1, "16");
+    const auto prefab = Prefab::parse(text);
+    CHECK(prefab.has_value());
+    const auto &projector = prefab.try_value()->objects().descriptor().objects.back();
+    CHECK(projector.material && projector.material->isDecal && !projector.mesh);
+    const auto saved = prefab.try_value()->serialize();
+    CHECK(saved.has_value() && saved.try_value()->starts_with("prefabVersion=16\n") &&
+          saved.try_value()->find("material.decal=true") != std::string::npos &&
+          Prefab::parse(*saved.try_value()).has_value());
+    text += "mesh.assetId=cue://engine/mesh/cube\n";
+    CHECK(!Prefab::parse(text).has_value());
+    return true;
+}
+
 /// @brief 新しい Prefab は Script の割当を保持し、v1 は従来の読込み契約を維持する
 bool verify_script_definition()
 {
@@ -329,6 +349,6 @@ int main()
 #endif
     const auto prefab = Prefab::parse(k_definition);
     return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_default_transform() &&
-           verify_invalid_definitions() && verify_script_definition() && verify_physics_definition() &&
+           verify_invalid_definitions() && verify_decal_definition() && verify_script_definition() && verify_physics_definition() &&
            verify_rollback(*prefab.try_value()) ? 0 : 1;
 }

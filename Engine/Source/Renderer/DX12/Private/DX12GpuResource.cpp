@@ -1,5 +1,6 @@
 #include <DX12/DX12GpuResource.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <string>
 
 #include <Platform/Diagnostics.h>
+#include <Profiler/TransferTrace.h>
 
 namespace cue::dx12
 {
@@ -18,8 +20,10 @@ Error resource_error(const char *a_operation, HRESULT a_result)
     return {ErrorCategory::PlatformFailure, a_operation, static_cast<std::int64_t>(a_result)};
 }
 
+} // namespace
+
 /// @brief RHI の画素形式を Native 形式へ変換する
-DXGI_FORMAT native_format(GpuTextureFormat a_format) noexcept
+DXGI_FORMAT native_texture_format(GpuTextureFormat a_format) noexcept
 {
     switch (a_format)
     {
@@ -35,11 +39,47 @@ DXGI_FORMAT native_format(GpuTextureFormat a_format) noexcept
         return DXGI_FORMAT_R32G32_UINT;
     case GpuTextureFormat::D32Float:
         return DXGI_FORMAT_D32_FLOAT;
+    case GpuTextureFormat::R8Unorm:
+        return DXGI_FORMAT_R8_UNORM;
+    case GpuTextureFormat::R8Uint:
+        return DXGI_FORMAT_R8_UINT;
+    case GpuTextureFormat::R16Float:
+        return DXGI_FORMAT_R16_FLOAT;
+    case GpuTextureFormat::Rg16Float:
+        return DXGI_FORMAT_R16G16_FLOAT;
+    case GpuTextureFormat::Rg32Float:
+        return DXGI_FORMAT_R32G32_FLOAT;
+    case GpuTextureFormat::Rgba32Float:
+        return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case GpuTextureFormat::R11G11B10Float:
+        return DXGI_FORMAT_R11G11B10_FLOAT;
+    case GpuTextureFormat::Rgb10A2Unorm:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case GpuTextureFormat::Rgb9E5SharedExp:
+        return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    case GpuTextureFormat::Bc6hUnsignedFloat:
+        return DXGI_FORMAT_BC6H_UF16;
+    case GpuTextureFormat::Bc6hSignedFloat:
+        return DXGI_FORMAT_BC6H_SF16;
+    case GpuTextureFormat::Bc7Unorm:
+        return DXGI_FORMAT_BC7_UNORM;
     default:
         return DXGI_FORMAT_UNKNOWN;
     }
 }
 
+/// @brief DSV の D32 と SRV の R32 を同じ Depth Resource から作れるようにする
+DXGI_FORMAT native_resource_format(const GpuTexture2DDesc &a_desc) noexcept
+{
+    if (a_desc.format == GpuTextureFormat::D32Float && a_desc.isShaderReadable)
+    {
+        return DXGI_FORMAT_R32_TYPELESS;
+    }
+    return native_texture_format(a_desc.format);
+}
+
+namespace
+{
 /// @brief 任意の Debug 名を設定し、失敗を診断へ残す
 void set_resource_name(ID3D12Resource &a_resource, std::wstring_view a_name, const wchar_t *a_fallback)
 {
@@ -78,41 +118,75 @@ Result<D3D12_RESOURCE_DESC> DX12GpuResource::buffer_desc(GpuBufferDesc a_desc)
     return Result<D3D12_RESOURCE_DESC>::success(desc);
 }
 
-/// @brief 二次元 Texture の形状と形式を検証して Native 定義を返す
-Result<D3D12_RESOURCE_DESC> DX12GpuResource::texture2d_desc(GpuTexture2DDesc a_desc)
+namespace
 {
-    const DXGI_FORMAT format = native_format(a_desc.format);
-    const std::uint32_t maxDimension = a_desc.width > a_desc.height ? a_desc.width : a_desc.height;
-    if (a_desc.width == 0 || a_desc.height == 0 || a_desc.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-        a_desc.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || a_desc.mipLevels == 0 ||
-        a_desc.mipLevels > std::bit_width(maxDimension) ||
+/// @brief Native と同様に 3D の場合だけ配列数を奥行きとして扱う
+Result<D3D12_RESOURCE_DESC> texture_desc(GpuResourceKind a_kind, const GpuTexture2DDesc &a_desc)
+{
+    const bool isVolume = a_kind == GpuResourceKind::Texture3D;
+    const bool isLine = a_kind == GpuResourceKind::Texture1D;
+    const std::uint32_t limit = isVolume ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+                                        : isLine ? D3D12_REQ_TEXTURE1D_U_DIMENSION : D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    const std::uint32_t sliceLimit = isVolume ? limit : isLine ? D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION
+                                                              : D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+    const auto extent = (std::max)({a_desc.width, a_desc.height, isVolume ? a_desc.arraySize : 1u});
+    if (a_desc.width == 0 || a_desc.height == 0 || a_desc.width > limit || a_desc.height > limit ||
+        a_desc.arraySize == 0 || a_desc.arraySize > sliceLimit || (isLine && a_desc.height != 1) ||
+        a_desc.mipLevels == 0 || a_desc.mipLevels > std::bit_width(extent) ||
+        (is_block_compressed(a_desc.format) && (isVolume || isLine || a_desc.width % 4 != 0 || a_desc.height % 4 != 0)) ||
+        (is_sample_only_format(a_desc.format) && (a_desc.isRenderTarget || a_desc.isUnorderedAccess)) ||
         (a_desc.isDepthStencil != (a_desc.format == GpuTextureFormat::D32Float)) ||
         (a_desc.isDepthStencil &&
-         (a_desc.isRenderTarget || a_desc.mipLevels != 1 ||
+         (a_desc.isRenderTarget || a_desc.isUnorderedAccess || isVolume || isLine || a_desc.mipLevels != 1 ||
           !std::isfinite(a_desc.clearDepth) || a_desc.clearDepth < 0 || a_desc.clearDepth > 1)) ||
-        format == DXGI_FORMAT_UNKNOWN)
+        !is_valid_texture_format(a_desc.format))
     {
-        return Result<D3D12_RESOURCE_DESC>::failure({ErrorCategory::InvalidArgument, "DX12GpuResource.texture2d_desc"});
+        return Result<D3D12_RESOURCE_DESC>::failure({ErrorCategory::InvalidArgument, "DX12GpuResource.texture_desc"});
     }
     D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Dimension = isVolume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                              : isLine ? D3D12_RESOURCE_DIMENSION_TEXTURE1D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = a_desc.width;
     desc.Height = a_desc.height;
-    desc.DepthOrArraySize = 1;
+    desc.DepthOrArraySize = a_desc.arraySize;
     desc.MipLevels = a_desc.mipLevels;
-    // DSV の D32 と SRV の R32 を同じ Depth Resource から作れるようにする
-    desc.Format = a_desc.isDepthStencil && a_desc.isShaderReadable ? DXGI_FORMAT_R32_TYPELESS : format;
+    desc.Format = native_resource_format(a_desc);
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = a_desc.isDepthStencil   ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                  : a_desc.isRenderTarget ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                                          : D3D12_RESOURCE_FLAG_NONE;
+    if (a_desc.isUnorderedAccess)
+    {
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
     return Result<D3D12_RESOURCE_DESC>::success(desc);
+}
+} // namespace
+
+/// @brief 二次元の Placed Resource にも同じ制限と形式変換を用いる
+Result<D3D12_RESOURCE_DESC> DX12GpuResource::texture2d_desc(GpuTexture2DDesc a_desc)
+{
+    return texture_desc(GpuResourceKind::Texture2D, a_desc);
 }
 
 /// @brief Buffer の Heap 用途に固定された State で Committed Resource を作る
 Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_buffer(ID3D12Device &a_device, GpuBufferDesc a_desc,
                                                                         std::wstring_view a_name)
+{
+    return create_committed_buffer(a_device, a_desc, a_name, false);
+}
+
+/// @brief DXR の構築結果は一般 Buffer から遷移できないため作成時に専用 State を指定する
+Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_acceleration_structure(
+    ID3D12Device &a_device, std::uint64_t a_bytes, std::wstring_view a_name)
+{
+    return create_committed_buffer(a_device, {a_bytes, GpuMemoryUsage::Default, true}, a_name, true);
+}
+
+/// @brief Heap 用途と DXR 用途に応じて初期 State を決定する
+Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_committed_buffer(
+    ID3D12Device &a_device, GpuBufferDesc a_desc, std::wstring_view a_name, bool a_forRayTracing)
 {
     using ResourceResult = Result<std::unique_ptr<DX12GpuResource>>;
     // 容量と Heap 用途を検証して Native の Buffer 定義へ変換する
@@ -128,6 +202,10 @@ Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_buffer(ID3D12De
     {
     case GpuMemoryUsage::Default:
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        if (a_forRayTracing)
+        {
+            initialState = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        }
         break;
     case GpuMemoryUsage::Upload:
         heap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -157,14 +235,44 @@ Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_buffer(ID3D12De
     return ResourceResult::success(std::move(resource));
 }
 
-/// @brief Default Heap に Texture を作り転送前の COMMON State で公開する
+/// @brief 一次元の配列長を Native の DepthOrArraySize に渡す
+Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture1d(ID3D12Device &a_device,
+                                                                         GpuTexture1DDesc a_desc,
+                                                                         std::wstring_view a_name)
+{
+    GpuTexture2DDesc desc{a_desc.width, 1, a_desc.mipLevels, a_desc.format, a_desc.isRenderTarget, true, a_desc.clearColor};
+    desc.arraySize = a_desc.arraySize;
+    desc.isUnorderedAccess = a_desc.isUnorderedAccess;
+    return create_texture(a_device, GpuResourceKind::Texture1D, desc, a_name);
+}
+
+/// @brief 奥行きに沿って縮小する Mip を持つ Volume を生成する
+Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture3d(ID3D12Device &a_device,
+                                                                         GpuTexture3DDesc a_desc,
+                                                                         std::wstring_view a_name)
+{
+    GpuTexture2DDesc desc{a_desc.width, a_desc.height, a_desc.mipLevels, a_desc.format,
+                          a_desc.isRenderTarget, true, a_desc.clearColor};
+    desc.arraySize = a_desc.depth;
+    desc.isUnorderedAccess = a_desc.isUnorderedAccess;
+    return create_texture(a_device, GpuResourceKind::Texture3D, desc, a_name);
+}
+
+/// @brief 二次元と配列の Texture を生成する
 Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture2d(ID3D12Device &a_device,
                                                                            GpuTexture2DDesc a_desc,
                                                                            std::wstring_view a_name)
 {
+    return create_texture(a_device, GpuResourceKind::Texture2D, a_desc, a_name);
+}
+
+/// @brief Default Heap に Texture を作り転送前の COMMON State で公開する
+Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture(
+    ID3D12Device &a_device, GpuResourceKind a_kind, const GpuTexture2DDesc &a_desc, std::wstring_view a_name)
+{
     using ResourceResult = Result<std::unique_ptr<DX12GpuResource>>;
     // Texture の寸法・Format・用途を Native 定義へ変換する
-    auto descResult = texture2d_desc(a_desc);
+    auto descResult = texture_desc(a_kind, a_desc);
     if (!descResult.has_value())
     {
         return ResourceResult::failure(*descResult.try_error());
@@ -181,18 +289,23 @@ Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture2d(ID3D1
         clearValue.Color[index] = a_desc.clearColor[index];
     }
     if (a_desc.isDepthStencil)
+    {
         clearValue.DepthStencil = {a_desc.clearDepth, 0};
+    }
     // 専用 Heap と GPU Resource をまとめて生成する
     const HRESULT result = a_device.CreateCommittedResource(
         &heap, D3D12_HEAP_FLAG_NONE, descResult.try_value(), D3D12_RESOURCE_STATE_COMMON,
         (a_desc.isRenderTarget || a_desc.isDepthStencil) ? &clearValue : nullptr, IID_PPV_ARGS(&resource->m_resource));
     if (FAILED(result))
     {
-        return ResourceResult::failure(resource_error("ID3D12Device.CreateCommittedResource.Texture2D", result));
+        return ResourceResult::failure(resource_error("ID3D12Device.CreateCommittedResource.Texture", result));
     }
-    resource->m_kind = GpuResourceKind::Texture2D;
+    resource->m_kind = a_kind;
     resource->m_memory = GpuMemoryUsage::Default;
-    set_resource_name(*resource->m_resource.Get(), a_name, L"CueEngine DX12 Texture2D");
+    set_resource_name(*resource->m_resource.Get(), a_name,
+                      a_kind == GpuResourceKind::Texture1D ? L"CueEngine DX12 Texture1D"
+                      : a_kind == GpuResourceKind::Texture3D ? L"CueEngine DX12 Texture3D"
+                                                          : L"CueEngine DX12 Texture2D");
     return ResourceResult::success(std::move(resource));
 }
 
@@ -261,6 +374,7 @@ Result<void> DX12GpuResource::write(std::uint64_t a_offset, std::span<const std:
     std::memcpy(static_cast<std::byte *>(mapped) + a_offset, a_data.data(), a_data.size());
     const D3D12_RANGE written{static_cast<SIZE_T>(a_offset), static_cast<SIZE_T>(a_offset + a_data.size())};
     m_resource->Unmap(0, &written);
+    trace_upload_write(a_data.size());
     return Result<void>::success();
 }
 

@@ -69,6 +69,16 @@ class FailureBehaviour final : public cue::Behaviour
         }
         if (m_mode == 11)
         {
+            // 機器状態を Scale、入力を Position に分け、Play の各設定が同時に反映されるか調べる
+            const auto tearing = hardware_status(cue::HardwareFeature::Tearing);
+            if (tearing.isRequested && tearing.reason == cue::HardwareReason::Unsupported && !tearing.isEnabled)
+            {
+                transform.scale.x = 2.0f;
+            }
+            else if (tearing.isEnabled && tearing.reason == cue::HardwareReason::None)
+            {
+                transform.scale.x = 3.0f;
+            }
             // 親に返る Transform を使い、子の Script が実際の Tick で受け取った入力だけを記録する
             auto received = input();
             if (!received.has_value())

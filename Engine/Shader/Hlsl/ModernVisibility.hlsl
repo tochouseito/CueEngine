@@ -145,7 +145,7 @@ GBufferOutput ps_resolve(float4 a_position : SV_Position)
     input.color = 0.15 + 0.75 * mul(interpolation.weights, float3x3(abs(normal0), abs(normal1), abs(normal2)));
     input.materialId = candidate.materialId;
     input.baseColorOverride = candidate.baseColorOverride;
-    if ((lightingFlags & k_lightingEnabled) != 0)
+    if (needs_world_basis())
     {
         const float3 normal = mul(interpolation.weights, float3x3(normal0, normal1, normal2));
         const LightingTransform lighting = lightingTransforms[candidate.transformIndex];
@@ -156,6 +156,42 @@ GBufferOutput ps_resolve(float4 a_position : SV_Position)
     // 同じ Triangle 上で外挿した Quad の左右・上下から、Classic と同じ単位の Texture 勾配を渡す
     const float2 uvDx = mul(interpolation.quadRightWeights - interpolation.quadWeights, triangleUv);
     const float2 uvDy = mul(interpolation.quadDownWeights - interpolation.quadWeights, triangleUv);
-    const SurfaceRecord surface = evaluate_surface(input, true, uvDx, uvDy);
-    return pack_gbuffer(surface.baseColor, surface.metallicRoughness, input.worldNormal, surface.usesPbr);
+    float3 positionDx = 0.0;
+    float3 positionDy = 0.0;
+    if (needs_world_basis())
+    {
+        const float3x3 positionsLocal = float3x3(asfloat(positions.Load3(first * 12)), asfloat(positions.Load3(second * 12)),
+                                            asfloat(positions.Load3(third * 12)));
+        const float3 local = mul(interpolation.weights, positionsLocal);
+        input.worldPosition = mul(float4(local, 1.0), lightingTransforms[candidate.transformIndex].world).xyz;
+        const float3x3 basis = (float3x3)lightingTransforms[candidate.transformIndex].world;
+        positionDx = mul(mul(interpolation.quadRightWeights - interpolation.quadWeights, positionsLocal), basis);
+        positionDy = mul(mul(interpolation.quadDownWeights - interpolation.quadWeights, positionsLocal), basis);
+    }
+    SurfaceRecord surface = evaluate_surface(input, true, uvDx, uvDy, positionDx, positionDy);
+    apply_decals(surface, input.worldPosition, input.worldNormal, positionDx, positionDy);
+    if (scene_display() == k_showEntity)
+    {
+        input.color = entity_color(lightingTransforms[candidate.transformIndex]);
+    }
+    else if (scene_display() == k_showMeshlet)
+    {
+        input.color = 0.25;
+    }
+    if (shows_geometry_color())
+    {
+        return pack_gbuffer(debug_material(input, uvDx, uvDy), 0.0, float3(0, 0, 1), false);
+    }
+    GBufferOutput result = pack_surface(surface);
+#ifdef CUE_SCENE_MOTION
+    // Visibility の面と同じ透視補正済みの重心座標で前回位置を復元する
+    if ((displayAndFilter >> 8) != 0)
+    {
+        const float3 local = mul(interpolation.weights, float3x3(asfloat(positions.Load3(first * 12)),
+            asfloat(positions.Load3(second * 12)), asfloat(positions.Load3(third * 12))));
+        const float3 clip = mul(interpolation.weights, float3x3(firstClip.xyw, secondClip.xyw, thirdClip.xyw));
+        result.motion = motion_vector(clip, previous_clip(local, candidate.transformIndex));
+    }
+#endif
+    return result;
 }

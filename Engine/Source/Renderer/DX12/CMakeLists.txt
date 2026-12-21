@@ -50,6 +50,7 @@ add_library(Cue.Renderer.DX12 STATIC
     Private/DX12FrameGraphContext.cpp
     Private/DX12FrameGraphResources.cpp
     Private/DX12GpuResource.cpp
+    Private/DX12GpuDiagnostics.cpp
     Private/DX12GpuResourcePool.cpp
     Private/DX12GameUiPass.cpp
     Private/DX12MainFrameGraph.cpp
@@ -57,8 +58,12 @@ add_library(Cue.Renderer.DX12 STATIC
     Private/DX12SceneMaterials.cpp
     Private/DX12TexturePool.cpp
     Private/DX12SceneRenderer.cpp
+    Private/DX12ScenePicking.cpp
+    Private/DX12ScenePostProcess.cpp
+    Private/DX12SceneWeather.cpp
     Private/DX12SceneHiZ.cpp
     Private/DX12PlacedResourceAllocator.cpp
+    Private/DX12RayScene.cpp
     Private/DX12RenderDevice.cpp
     Private/DX12QueuePool.cpp
     Private/DX12ResourceLeakChecker.cpp
@@ -70,7 +75,8 @@ add_library(Cue.Renderer.DX12 STATIC
 )
 
 target_include_directories(Cue.Renderer.DX12 PUBLIC Public)
-target_include_directories(Cue.Renderer.DX12 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/Generated")
+target_include_directories(Cue.Renderer.DX12 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/Generated"
+    "${CUE_SHADER_SOURCE_DIRECTORY}")
 target_link_libraries(Cue.Renderer.DX12
     PUBLIC Cue.Foundation Cue.Profiler Cue.Renderer.FrameGraph Cue.Renderer.Passes Cue.Renderer.RHI Cue.Renderer.SceneRender
     PRIVATE Cue.Animation Cue.Foundation.Windows Cue.Jobs Cue.Platform.Windows

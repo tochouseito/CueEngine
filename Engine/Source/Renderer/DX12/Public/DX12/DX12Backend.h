@@ -18,6 +18,14 @@ class IFileSystem;
 
 namespace cue::dx12
 {
+/// @brief Device が対応を報告しても実際の Graphics List のインターフェースが使えるとは限らない
+struct DX12CommandFeatures final
+{
+    bool enhancedBarriers = false;
+    bool shadingRate = false;
+    bool rayTracing = false;
+};
+
 class DX12RenderDevice;
 enum class AdapterSelection;
 class DX12QueuePool;
@@ -53,7 +61,8 @@ struct DX12DescriptorHeapConfig final
     std::uint32_t cpuSamplerCapacity = 64;
     std::uint32_t shaderSamplerCapacity = 64;
     // Back Buffer と一時 RenderTarget の RTV を保持する容量
-    std::uint32_t rtvCapacity = 64;
+    // 2 View の材質・速度・Bloom 各段はヒープを共有しても GPU 枠ごとに別の RTV を持つ
+    std::uint32_t rtvCapacity = 192;
     std::uint32_t dsvCapacity = 32;
 };
 
@@ -88,6 +97,9 @@ public:
       IFileSystem *a_files = nullptr, Clock *a_clock = nullptr,
       std::shared_ptr<const std::vector<CookedShader>> a_cookedShaders = {},
       const Path &a_pipelineCacheDirectory = {});
+
+  /// @brief 初期化時に Graphics Pool の実物で確認した任意機能を返す
+  [[nodiscard]] DX12CommandFeatures command_features() const noexcept { return m_commandFeatures; }
 
   /// @brief 明示停止されていない Queue の GPU 作業も待って解放する
   ~DX12Backend() override;
@@ -143,6 +155,7 @@ public:
   [[nodiscard]] DX12SwapChain *get_swap_chain() noexcept;
 
 private:
+    DX12CommandFeatures m_commandFeatures;
     std::unique_ptr<DX12RenderDevice> m_device;
     // Queue / Command の Lease が生存する間も Descriptor Heap を保持する
     std::shared_ptr<DX12DescriptorHeapState> m_descriptors;

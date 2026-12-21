@@ -84,7 +84,9 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                 {
                     auto view = math::view_from_transform(a_transform.world_pose());
                     if (!view.has_value())
+                    {
                         validationError = *view.try_error();
+                    }
                     else
                     {
                         const auto &projection = a_component.projection();
@@ -100,19 +102,25 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                 return Result<void>::success();
             });
         if (!cameras.has_value())
+        {
             return Result<SceneRenderSnapshot>::failure(*cameras.try_error());
+        }
         auto meshes = a_world.for_each<TransformComponent, MeshRendererComponent>(
             [&](EntityHandle a_entity, TransformComponent &a_transform, MeshRendererComponent &a_mesh) -> Result<void>
             {
                 if (a_transform.is_dirty())
+                {
                     hasDirtyTransform = true;
+                }
                 else
                 {
                     try
                     {
                         auto material = a_world.find_component<MaterialComponent>(a_entity);
                         if (!material.has_value())
+                        {
                             validationError = *material.try_error();
+                        }
                         else
                         {
                             RenderObjectData object{a_transform.world_matrix(), std::string(a_mesh.mesh_id())};
@@ -173,7 +181,29 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                 return Result<void>::success();
             });
         if (!meshes.has_value())
+        {
             return Result<SceneRenderSnapshot>::failure(*meshes.try_error());
+        }
+        // 投影 Object は通常の Mesh 候補に含めず、親子関係を解決した行列だけを渡す
+        const auto decals = a_world.for_each<const TransformComponent, const MaterialComponent>(
+            [&](EntityHandle, const TransformComponent &a_transform, const MaterialComponent &a_material)
+            {
+                if (!a_material.isDecal)
+                {
+                    return Result<void>::success();
+                }
+                if (a_transform.is_dirty())
+                {
+                    hasDirtyTransform = true;
+                    return Result<void>::success();
+                }
+                snapshot.decals.push_back({a_transform.world_matrix(), std::string(a_material.material_id())});
+                return Result<void>::success();
+            });
+        if (!decals.has_value())
+        {
+            return Result<SceneRenderSnapshot>::failure(*decals.try_error());
+        }
         const auto lines = a_world.for_each<const TransformComponent, const LineRendererComponent>(
             [&](EntityHandle, const TransformComponent &a_transform, const LineRendererComponent &a_line)
             {
@@ -198,6 +228,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         }
         if (a_resolveEffect)
         {
+            auto remainingParticles = k_maxViewEffectParticles;
             auto effects = a_world.for_each<const TransformComponent, const EffectComponent>(
                 [&](EntityHandle, const TransformComponent &a_transform, const EffectComponent &a_effect) -> Result<void>
                 {
@@ -231,6 +262,14 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                             if (auto emitter =
                                     sample_effect_emitter(definitions[index], a_effect.ageSeconds, index, a_effect.seed))
                             {
+                                // 一部だけ生成すると放出時刻や軌跡が変わるため、収まらない発生器だけを除外する
+                                if (snapshot.effectEmitters.size() >= k_maxViewEffectEmitters ||
+                                    emitter->count > remainingParticles)
+                                {
+                                    ++snapshot.skippedEffectEmitters;
+                                    continue;
+                                }
+                                remainingParticles -= emitter->count;
                                 emitter->origin = pose.position;
                                 emitter->direction = *direction.try_value();
                                 snapshot.effectEmitters.push_back(std::move(*emitter));
@@ -376,7 +415,9 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
             return Result<SceneRenderSnapshot>::failure(*spotLights.try_error());
         }
         if (hasAllocationFailure)
+        {
             return Result<SceneRenderSnapshot>::failure({ErrorCategory::PlatformFailure, "RenderScene.allocation"});
+        }
         if (hasLightOverflow)
         {
             return Result<SceneRenderSnapshot>::failure({ErrorCategory::InvalidState, "RenderScene.local_light_capacity"});
@@ -390,7 +431,9 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
             return Result<SceneRenderSnapshot>::failure(
                 {ErrorCategory::InvalidState, "RenderScene.transform_not_synchronized"});
         if (validationError)
+        {
             return Result<SceneRenderSnapshot>::failure(std::move(*validationError));
+        }
         auto widgets = extract_game_ui(a_world);
         if (!widgets.has_value())
         {

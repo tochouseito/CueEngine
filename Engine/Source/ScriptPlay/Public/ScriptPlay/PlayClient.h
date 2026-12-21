@@ -7,7 +7,9 @@
 #include <string_view>
 #include <vector>
 
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/GameInput.h>
+#include <Foundation/Hardware.h>
 #include <Foundation/Path.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
@@ -58,6 +60,10 @@ struct PlayViewSnapshot final
     std::uint64_t tick = 0;
     SceneRenderSnapshot render;
     std::vector<PlayObjectTransform> transforms;
+    DisplaySettings display;
+    std::uint64_t displayRevision = 0;
+    // 埋め込み Play の音声は Editor でなく子プロセスが所有する
+    bool hasAudioOutput = false;
 };
 
 /// @brief 実行中 Transform の変更応答。保存用 Scene と Undo 履歴へ反映しない
@@ -104,9 +110,11 @@ class PlayClient final
     /// @brief Metadata 専用の短命な子 Process を開始する。結果は poll 後の types で得る
     [[nodiscard]] Result<void> describe();
     /// @brief 未保存 Scene を複写して新しい Play Session を開始する
-    [[nodiscard]] Result<void> start(const Scene &a_scene);
+    [[nodiscard]] Result<void> start(const Scene &a_scene, DisplaySettings a_display = {},
+                                     HardwareSnapshot a_hardware = {});
     /// @brief DLL 読込前に接続待機する子を起動し、所有 Scene を転送する。実行開始は continue_debug で許可する
-    [[nodiscard]] Result<void> start_debug(const Scene &a_scene);
+    [[nodiscard]] Result<void> start_debug(const Scene &a_scene, DisplaySettings a_display = {},
+                                           HardwareSnapshot a_hardware = {});
     /// @brief 待機中の所有子へ接続済み Debugger を確認し、Script 開始を予約する。未接続では状態を変えない
     [[nodiscard]] Result<void> continue_debug();
     /// @brief 所有する生存子の PID を返す。Owner 以外・終了後は 0。PID の寿命は次の poll / 停止まで
@@ -127,6 +135,10 @@ class PlayClient final
                                                       const math::floatTransform &a_transform);
     /// @brief 埋め込み Play の入力を次の非待機 poll へ予約する。旧世代の子と停止中は受け取らない
     [[nodiscard]] Result<void> submit_input(const GameInputFrame &a_input);
+    /// @brief Game View から変えた表示条件を、次のゲーム更新の前に反映する
+    [[nodiscard]] Result<void> submit_display(const DisplaySettings &a_display);
+    /// @brief Owner Thread から埋め込み Play に実効状態の変化を送る。失敗した場合は同じ値で再試行できる
+    [[nodiscard]] Result<void> submit_hardware(const HardwareSnapshot &a_hardware);
     /// @brief 最後の確定値を Owner Thread だけに貸す。次の poll / start / stop / 破棄で失効する
     /// 開始前・停止中・失敗後は nullptr。低速な Editor に対して Snapshot を無制限に蓄積しない
     [[nodiscard]] const PlayViewSnapshot *view_snapshot() const noexcept;
@@ -148,7 +160,8 @@ class PlayClient final
     /// @brief Pipe Server と停止時回収する Job を作り、明示した子実行 File を起動する
     [[nodiscard]] Result<void> launch(bool a_describe, bool a_isDebug = false);
     /// @brief Scene を検証・複写してから指定した通常 / Debug 子を起動する
-    [[nodiscard]] Result<void> start_session(const Scene &a_scene, bool a_isDebug);
+    [[nodiscard]] Result<void> start_session(const Scene &a_scene, bool a_isDebug, DisplaySettings a_display,
+                                             const HardwareSnapshot &a_hardware);
     std::unique_ptr<State> m_state;
 };
 } // namespace cue

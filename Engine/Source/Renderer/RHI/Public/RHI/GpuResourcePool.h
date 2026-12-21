@@ -80,6 +80,12 @@ public:
     /// @brief Buffer を一意所有し、その世代付き Handle を返す
     [[nodiscard]] virtual Result<GpuResourceHandle> create_buffer(GpuBufferDesc a_desc) = 0;
 
+    /// @brief 一次元 Texture とその配列を転送完了後も世代付き Handle で管理する
+    [[nodiscard]] virtual Result<GpuResourceHandle> create_texture1d(GpuTexture1DDesc a_desc) = 0;
+
+    /// @brief Volume を専用の世代付き Handle で管理する
+    [[nodiscard]] virtual Result<GpuResourceHandle> create_texture3d(GpuTexture3DDesc a_desc) = 0;
+
     /// @brief Default Heap の Texture を一意所有し、その Handle を返す
     [[nodiscard]] virtual Result<GpuResourceHandle> create_texture2d(GpuTexture2DDesc a_desc) = 0;
 

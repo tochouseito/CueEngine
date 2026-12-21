@@ -18,6 +18,7 @@
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
+#include <Runtime/PhysicsSettings.h>
 #include <Runtime/WorldHandle.h>
 #include <Scene/Scene.h>
 #include <ScriptRuntime/ScriptSystem.h>
@@ -28,6 +29,8 @@ class JobSystem;
 class ResourceManager;
 class SceneStreaming;
 class World;
+struct EffectResource;
+struct TextureResource;
 struct MaterialResource;
 struct ModelResource;
 struct SceneResource;
@@ -64,6 +67,10 @@ struct SceneLoadingConfig final
     JobSystem *jobs = nullptr;
     // 動的 Scene / Prefab の追加に使用する。未指定なら publishAssets で同期公開する
     SceneAssetPreparation prepareAssets;
+    // 起動 Scene だけを編集する Play IPC の制約は、対象 Host にだけ通知する
+    bool hasPlayInspector = false;
+    std::vector<std::shared_ptr<const EffectResource>> startupEffects;
+    PhysicsSettings physics;
 };
 
 /// @brief Play / 製品に共通する実行 World と Script を一意所有する。Window / Renderer / IPC は持たない
@@ -93,7 +100,8 @@ class GameSession final
                                                                      ResourceManager *a_assets = nullptr,
                                                                      SceneLoadingConfig a_scenes = {},
                                                                      InputActionMap a_inputActions = {},
-                                                                     std::unique_ptr<IAudioSystem> a_audio = {});
+                                                                     std::unique_ptr<IAudioSystem> a_audio = {},
+                                                                     ScriptDisplayState *a_display = nullptr);
     /// @brief 外部の時間入力で Script と Transform を更新する。FPS 制御は Host が担当する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input = {});
     /// @brief 描画側へ渡せる独立した値を抽出する。World / Component の借用を含めない
@@ -113,6 +121,13 @@ class GameSession final
     /// @brief Owner Thread で Session が次の操作を受け付けられるか返す
     [[nodiscard]] bool is_running() const noexcept;
 
+    /// @brief Owner Thread で起動 Scene の空を描画してよいか確認する
+    [[nodiscard]] bool has_startup_scene() const noexcept;
+    /// @brief Owner Thread で公開済みの追加 Scene が保持する Sprite の所有参照を取得する
+    [[nodiscard]] std::shared_ptr<const TextureResource> sprite(std::string_view a_id) const noexcept;
+    /// @brief Session 所有 Thread で出力先の有無を確認する。無音での継続中は false を返す
+    [[nodiscard]] bool has_audio_output() const noexcept { return m_audio && m_audio->has_output(); }
+
   private:
     /// @brief Thread・再入・停止・終端失敗を検証する
     [[nodiscard]] Result<void> check_running() const;
@@ -131,6 +146,10 @@ class GameSession final
     ResourceManager *m_assets = nullptr;
     std::optional<Error> m_failure;
     std::optional<EntityHandle> m_gameUiCapture;
+    bool m_hasStartupAudio = false;
+    bool m_warnedMissingDuration = false;
+    bool m_warnedUiCapacity = false;
+    bool m_warnedEffectCapacity = false;
     std::uint64_t m_completedTicks = 0;
     double m_animationTimeSeconds = 0.0;
     bool m_isBusy = false;

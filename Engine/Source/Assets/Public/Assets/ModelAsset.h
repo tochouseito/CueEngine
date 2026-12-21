@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include <Assets/AssetIdentifiers.h>
 #include <Assets/MeshData.h>
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
@@ -17,14 +18,7 @@ namespace cue
 {
 class IFileSystem;
 
-inline constexpr std::size_t k_maxModelMaterialSlots = 1024;
 inline constexpr std::size_t k_maxModelLodLevels = 4;
-
-/// @brief Model の永続 Slot は UUID と、既定 Slot 用に予約した文字列を許す
-[[nodiscard]] inline bool is_valid_model_material_slot_id(std::string_view a_id) noexcept
-{
-    return a_id == "default" || is_valid_uuid_text(a_id);
-}
 
 /// @brief Model 全体の Index 列にある描画範囲と Material Slot の参照
 struct ModelSubMesh final

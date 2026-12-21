@@ -18,6 +18,7 @@
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/EffectComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/PhysicsComponents.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Prefab.h>
@@ -202,6 +203,68 @@ bool verify_components()
     CHECK(player.animation()->elapsedSeconds == 0.125);
     CHECK(player.seek_animation(0.25f).has_value() && !player.animation()->playback.fromClip &&
           player.animation()->playback.startSeconds == 0.25f);
+    CHECK(world->shutdown().has_value());
+    return true;
+}
+
+/// @brief Scene と Prefab の遷移設定から同じ状態を作り、再生中の Pose を Snapshot へ渡す
+bool verify_locomotion_schema()
+{
+    auto original = cue::Scene::parse(cue::tests::k_sceneText);
+    CHECK(original.has_value());
+    auto descriptor = original.try_value()->descriptor();
+    auto &object = descriptor.objects[0];
+    constexpr cue::AnimationLocomotion k_locomotion{{0, 1, 2}, 0.5f, 3.0f, 0.25f};
+    object.mesh = cue::SceneMeshDescriptor{"d2df3714-e31d-4b90-b779-b39c23f550cb"};
+    object.mesh->locomotion = k_locomotion;
+    object.collider.emplace().layer = 31;
+
+    auto prefabDescriptor = descriptor;
+    prefabDescriptor.objects[0].scripts.push_back({"a57073d8-0790-4c3a-beb1-57374ca84bb5", "test.Movement", 1, true, {}});
+    const auto prefab = cue::Prefab::create(std::move(prefabDescriptor));
+    CHECK(prefab.has_value());
+    const auto prefabText = prefab.try_value()->serialize();
+    CHECK(prefabText.has_value() && prefabText.try_value()->starts_with("prefabVersion=15\n"));
+    const auto prefabParsed = cue::Prefab::parse(*prefabText.try_value());
+    CHECK(prefabParsed.has_value());
+    const auto &prefabObject = prefabParsed.try_value()->objects().descriptor().objects.front();
+    CHECK(prefabObject.mesh->locomotion == k_locomotion && prefabObject.collider->layer == 31);
+    CHECK(prefabObject.scripts.size() == 1 && prefabObject.scripts.front().typeId == "test.Movement");
+
+    const auto scene = cue::Scene::create(descriptor);
+    CHECK(scene.has_value());
+    const auto sceneText = scene.try_value()->serialize();
+    CHECK(sceneText.has_value() && sceneText.try_value()->starts_with("formatVersion=22\n"));
+    const auto sceneParsed = cue::Scene::parse(*sceneText.try_value());
+    CHECK(sceneParsed.has_value());
+    const auto &sceneObject = sceneParsed.try_value()->descriptor().objects.front();
+    CHECK(sceneObject.mesh->locomotion == k_locomotion && sceneObject.collider->layer == 31);
+    object.mesh->locomotion->runSpeed = 0.25f;
+    CHECK(!cue::Scene::create(descriptor).has_value());
+
+    auto created = cue::World::create();
+    CHECK(created.has_value());
+    auto world = created.take_value();
+    const auto instance = cue::instantiate_scene(*sceneParsed.try_value(), *world);
+    CHECK(instance.has_value() && world->initialize().has_value());
+    const auto entity = world->find_by_id(*instance.try_value(), sceneObject.objectId);
+    CHECK(entity.has_value());
+    const auto mesh = world->get_component<cue::MeshRendererComponent>(*entity.try_value());
+    const auto collider = world->get_component<cue::ColliderComponent>(*entity.try_value());
+    CHECK(mesh.has_value() && collider.has_value() && (*collider.try_value())->layer == 31);
+    auto &player = **mesh.try_value();
+    CHECK(player.animation() && player.animation()->playback.clip == 0);
+    CHECK(!player.set_animation_speed(-1.0f).has_value() && player.set_animation_speed(0.5f).has_value());
+    player.advance_animation(0.125);
+    CHECK(player.animation()->playback.clip == 1 && player.animation()->playback.fromClip == 0);
+    CHECK(player.set_animation_speed(3.0f).has_value());
+    player.advance_animation(0.125);
+    CHECK(player.animation()->playback.clip == 1);
+    player.advance_animation(0.125);
+    const auto snapshot = cue::extract_render_scene(*world);
+    CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1);
+    const auto &pose = snapshot.try_value()->objects[0].animation;
+    CHECK(pose && pose->playback.clip == 2 && pose->playback.fromClip == 1 && pose->fromStartSeconds == 0.25);
     CHECK(world->shutdown().has_value());
     return true;
 }
@@ -703,6 +766,38 @@ bool verify_effect_schema()
                                          std::nullopt, std::nullopt, lookup);
     CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.empty());
     CHECK(world->shutdown().has_value());
+
+    // 1 つずつは有効な Asset でも複数 Scene の合計が上限を超える場合がある
+    auto combined = cue::World::create();
+    CHECK(combined.has_value());
+    auto sharedWorld = combined.take_value();
+    for (unsigned index = 0; index < 5; ++index)
+    {
+        CHECK(cue::instantiate_scene(*scene.try_value(), *sharedWorld).has_value());
+    }
+    CHECK(sharedWorld->initialize().has_value());
+    std::vector<cue::EffectEmitterDesc> definitions(1);
+    definitions.front().count = 4096;
+    const auto sharedLookup = [&](std::string_view)
+    {
+        return cue::Result<std::span<const cue::EffectEmitterDesc>>::success(
+            std::span<const cue::EffectEmitterDesc>{definitions});
+    };
+    snapshot = cue::extract_render_scene(*sharedWorld, false, cue::SceneCameraSource::Preview, std::nullopt,
+                                         std::nullopt, sharedLookup);
+    CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.size() == 4 &&
+          snapshot.try_value()->skippedEffectEmitters == 1);
+    definitions.assign(26, cue::EffectEmitterDesc{});
+    snapshot = cue::extract_render_scene(*sharedWorld, false, cue::SceneCameraSource::Preview, std::nullopt,
+                                         std::nullopt, sharedLookup);
+    CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.size() == 128 &&
+          snapshot.try_value()->skippedEffectEmitters == 2);
+    definitions.resize(1);
+    snapshot = cue::extract_render_scene(*sharedWorld, false, cue::SceneCameraSource::Preview, std::nullopt,
+                                         std::nullopt, sharedLookup);
+    CHECK(snapshot.has_value() && snapshot.try_value()->effectEmitters.size() == 5 &&
+          snapshot.try_value()->skippedEffectEmitters == 0);
+    CHECK(sharedWorld->shutdown().has_value());
     return true;
 }
 /// @brief 保存された Canvas の配置、画像の Pack 依存、Checkbox と Slider の入力を確認する
@@ -779,7 +874,7 @@ bool verify_authored_game_ui()
 /// @brief Scene の描画 Component と World への実体化を Renderer なしで確認する
 int main()
 {
-    return verify_components() && verify_skybox_schema() && verify_lighting_schema() && verify_directional_light_schema() &&
+    return verify_components() && verify_locomotion_schema() && verify_skybox_schema() && verify_lighting_schema() && verify_directional_light_schema() &&
         verify_spot_light_schema() && verify_audio_source_schema() && verify_effect_schema() &&
         verify_authored_game_ui() ? 0 : 1;
 }

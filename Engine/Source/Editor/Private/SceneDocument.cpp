@@ -1,5 +1,6 @@
 #include <Editor/SceneDocument.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace cue
@@ -28,6 +29,15 @@ std::string_view SceneDocument::selected_object_id() const noexcept
 {
     return m_selected;
 }
+std::span<const std::string> SceneDocument::secondary_selection() const noexcept
+{
+    return m_secondary;
+}
+bool SceneDocument::is_selected(std::string_view a_objectId) const noexcept
+{
+    return !a_objectId.empty() &&
+           (m_selected == a_objectId || std::binary_search(m_secondary.begin(), m_secondary.end(), a_objectId));
+}
 bool SceneDocument::is_dirty() const noexcept
 {
     return !m_hasSavedBaseline || m_text != m_savedText;
@@ -35,6 +45,10 @@ bool SceneDocument::is_dirty() const noexcept
 std::string_view SceneDocument::saved_text() const noexcept
 {
     return m_savedText;
+}
+bool SceneDocument::needs_overwrite_confirmation() const noexcept
+{
+    return m_hasCapturedInitialTarget && !m_savedText.empty();
 }
 bool SceneDocument::can_undo() const noexcept
 {
@@ -57,7 +71,9 @@ void SceneDocument::append_command(Command a_command) noexcept
 {
     m_history.erase(m_history.begin() + m_cursor, m_history.end());
     if (m_history.size() == k_historyLimit)
+    {
         m_history.erase(m_history.begin());
+    }
     m_history.push_back(std::move(a_command));
     m_cursor = m_history.size();
 }

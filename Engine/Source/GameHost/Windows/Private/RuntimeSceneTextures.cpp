@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <Assets/ResourceManager.h>
+#include <GameRuntime/GameSession.h>
 
 namespace cue
 {
@@ -17,7 +18,9 @@ namespace
 {
     std::string id = "cue://runtime/material/";
     if (a_object.materialId)
+    {
         id += *a_object.materialId;
+    }
     id += '/';
     id += a_object.textureOverride->assetId;
     return id;
@@ -151,10 +154,9 @@ Result<void> RuntimeSceneTextures::begin_update(ISceneRenderer &a_renderer, std:
                                               "GameApp.texture_material_id:" + binding.baseId});
             }
             // Script の Texture 上書きでも、元 Material の質感と描画方式を引き継ぐ
-            definition.baseColor = base->baseColor;
-            definition.metallicRoughness = base->metallicRoughness;
-            definition.metallicRoughnessTexture = base->metallicRoughnessTexture;
-            definition.alpha = base->alpha;
+            definition = *base;
+            definition.assetId = id;
+            definition.texture = binding.texture;
         }
         definitions.push_back(std::move(definition));
     }
@@ -163,7 +165,7 @@ Result<void> RuntimeSceneTextures::begin_update(ISceneRenderer &a_renderer, std:
 
 Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std::span<const SceneMaterialDesc> a_base,
                                                  SceneRenderSnapshot &a_snapshot, JobSystem *a_jobs,
-                                                 ResourceManager *a_resources)
+                                                 ResourceManager *a_resources, const GameSession *a_session)
 {
     using frameResult = Result<bool>;
     try
@@ -173,7 +175,9 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
         {
             auto ready = a_renderer.poll_asset_update();
             if (!ready.has_value())
+            {
                 return frameResult::failure(*ready.try_error());
+            }
             m_isSceneDiscarding = !*ready.try_value();
         }
         auto overrideReady = poll_override(a_renderer);
@@ -186,7 +190,9 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
         for (const auto &object : a_snapshot.objects)
         {
             if (object.textureOverride)
+            {
                 desired.try_emplace(override_id(object), Material{object.materialId.value_or(""), object.textureOverride});
+            }
         }
         // 動的 Scene の Effect と UI も同じ更新世代を使い、起動時の Texture と重複して登録しない
         const auto addSprite = [&](const std::string &a_textureId) -> Result<void>
@@ -195,6 +201,14 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
                 std::ranges::find(a_base, a_textureId, &SceneMaterialDesc::assetId) != a_base.end())
             {
                 return Result<void>::success();
+            }
+            if (a_session)
+            {
+                if (auto texture = a_session->sprite(a_textureId))
+                {
+                    desired.try_emplace(a_textureId, Material{{}, std::move(texture)});
+                    return Result<void>::success();
+                }
             }
             const auto id = AssetId::parse(a_textureId, AssetKind::Texture);
             if (!id.has_value())
@@ -283,7 +297,9 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
         for (auto &object : a_snapshot.objects)
         {
             if (!object.textureOverride)
+            {
                 continue;
+            }
             const auto id = override_id(object);
             const auto existing = m_active.find(id);
             if (existing != m_active.end() && existing->second.texture == object.textureOverride)
@@ -301,6 +317,15 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
             {
                 // 転送中の短い Burst も表示できるよう、既定 Sprite で描画する
                 emitter.textureAssetId.reset();
+            }
+        }
+        for (auto &widget : a_snapshot.gameUi)
+        {
+            if (!widget.textureAssetId.empty() && !m_active.contains(widget.textureAssetId) &&
+                std::ranges::find(a_base, widget.textureAssetId, &SceneMaterialDesc::assetId) == a_base.end())
+            {
+                // 古い世代の Descriptor を参照せず、転送完了まではテキスト・矩形だけを表示する
+                widget.textureAssetId.clear();
             }
         }
         return frameResult::success(hasApplied);

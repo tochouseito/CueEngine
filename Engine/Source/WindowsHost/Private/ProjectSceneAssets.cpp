@@ -364,7 +364,8 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_cont
 Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog,
                                        std::shared_ptr<const ProjectTextureCache> *a_textureCache, std::stop_token a_stop,
                                        std::optional<std::span<const RenderObjectData>> a_objects,
-                                       std::span<const std::string_view> a_effectTextures)
+                                       std::span<const std::string_view> a_effectTextures,
+                                       std::span<const RenderDecalData> a_decals)
 {
     using AssetResult = Result<SceneAssets>;
     try
@@ -409,6 +410,10 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             // Scene をまたいで同じ ID を持つ参照を一件にまとめ、別 Scene の描画資源は GPU に送らない
             std::set<std::string_view> modelIds;
             std::set<std::string_view> materialIds;
+            for (const auto &decal : a_decals)
+            {
+                materialIds.insert(decal.materialId);
+            }
             for (const auto &object : *a_objects)
             {
                 modelIds.insert(object.meshId);

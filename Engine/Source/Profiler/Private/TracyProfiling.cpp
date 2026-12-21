@@ -1,20 +1,47 @@
 #include <Profiler/TracyProfiling.h>
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 
+#include <tracy/Tracy.hpp>
 #include <tracy/TracyC.h>
 #include <tracyx/LiveFrameBridge.hpp>
 #include <windows.h>
+#include <psapi.h>
 
+#include <Memory/MemoryActivity.h>
 #include <Profiler/TimingTrace.h>
+#include <Profiler/TransferTrace.h>
 
 namespace cue
 {
 namespace
 {
+// 画像は各 Render Thread で FrameMark を発行した区間にだけ割り当てる
+thread_local std::uint64_t s_imageFrame = k_unknownTimingFrame;
+thread_local std::uint64_t s_imageSerial = 0;
+thread_local std::uint64_t s_imageConnection = 0;
+std::atomic<std::uint64_t> s_uploadBytes{0};
+std::atomic<std::uint64_t> s_copyBytes{0};
+
+struct FrameActivity final
+{
+    std::uint64_t connection = 0;
+    std::uint64_t lastFrame = k_unknownTimingFrame;
+    std::uint64_t upload = 0;
+    std::uint64_t copy = 0;
+    MemoryActivity memory;
+    std::uint64_t sampleFrame = 0;
+    std::uint64_t resident = 0;
+    std::chrono::steady_clock::time_point nextQuery{};
+};
+thread_local FrameActivity s_activity;
+
 /// @brief Agent が利用できない場合も、Tracy の CPU 計測とゲームの実行を継続する
 [[nodiscard]] tracyx::LiveFrameBridge *frame_bridge() noexcept
 {
@@ -73,6 +100,130 @@ bool tracy_is_connected() noexcept
     return TracyCIsConnected;
 }
 
+/// @brief On-demand Client で接続ごとに更新される世代を取得する
+std::uint64_t tracy_connection_id() noexcept
+{
+    return tracy::GetProfiler().ConnectionId();
+}
+
+/// @brief 通常の Message として記録し、保存済み Capture とライブの双方へ同じデータを渡す
+void trace_tracy_graph(std::string_view a_record) noexcept
+{
+    if (TracyCIsConnected && !a_record.empty() && a_record.size() < 65535)
+    {
+        TracyCMessageC(a_record.data(), a_record.size(), 0xB194EA);
+    }
+}
+
+/// @brief 通常 Build はヘッダーで除外し、開発計測時もロックや Message 生成は行わない
+void trace_upload_write(std::uint64_t a_bytes) noexcept
+{
+    s_uploadBytes.fetch_add(a_bytes, std::memory_order_relaxed);
+}
+
+/// @brief GPU 用コマンドに記録した実データの長さを加算する
+void trace_copy_recorded(std::uint64_t a_bytes) noexcept
+{
+    s_copyBytes.fetch_add(a_bytes, std::memory_order_relaxed);
+}
+
+/// @brief 初回は接続前の処理を含めない。以後は前回提出からの差分を採取する
+void trace_frame_activity(std::uint64_t a_frame) noexcept
+{
+    if (a_frame == k_unknownTimingFrame || !tracy_is_connected())
+    {
+        return;
+    }
+    auto &last = s_activity;
+    const auto connection = tracy_connection_id();
+    if (last.connection == connection && last.lastFrame == a_frame)
+    {
+        return;
+    }
+    const auto upload = s_uploadBytes.load(std::memory_order_relaxed);
+    const auto copy = s_copyBytes.load(std::memory_order_relaxed);
+    const auto memory = memory_activity();
+    const auto frame = a_frame + 1;
+    if (last.connection != connection || last.lastFrame == k_unknownTimingFrame)
+    {
+        last = {connection, a_frame, upload, copy, memory};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= last.nextQuery)
+    {
+        last.nextQuery = now + std::chrono::milliseconds(500);
+        PROCESS_MEMORY_COUNTERS process{};
+        last.sampleFrame = GetProcessMemoryInfo(GetCurrentProcess(), &process, sizeof(process)) ? frame : 0;
+        last.resident = process.WorkingSetSize;
+    }
+    char record[256]{};
+    const auto held = memory.allocated >= memory.released ? memory.allocated - memory.released : 0;
+    const auto length = std::snprintf(record, sizeof(record), "CueMem1 %llu %llu %llu %llu %llu %llu %llu %llu",
+        frame, held, memory.allocated - last.memory.allocated, memory.released - last.memory.released,
+        upload - last.upload, copy - last.copy, last.sampleFrame, last.resident);
+    if (length > 0 && static_cast<std::size_t>(length) < sizeof(record))
+    {
+        trace_tracy_graph({record, static_cast<std::size_t>(length)});
+    }
+    last.memory = memory;
+    last.lastFrame = a_frame;
+    last.upload = upload;
+    last.copy = copy;
+}
+
+/// @brief 撮影は既定無効。特定 Frame の指定があれば間隔指定よりも優先し、対象外は転送しない
+std::uint64_t reserve_tracy_image(std::uint64_t a_frame) noexcept
+{
+    struct ImageRequest final
+    {
+        std::uint64_t frame = 0;
+        std::uint64_t interval = 0;
+    };
+    static const auto request = []() noexcept -> ImageRequest
+    {
+        char value[32]{};
+        auto length = GetEnvironmentVariableA("CUE_TRACY_IMAGE_FRAME", value, sizeof(value));
+        const bool single = length != 0;
+        if (!single)
+        {
+            length = GetEnvironmentVariableA("CUE_TRACY_IMAGE_INTERVAL", value, sizeof(value));
+        }
+        if (length == 0 || length >= sizeof(value))
+        {
+            return {};
+        }
+        std::uint64_t frames = 0;
+        const auto parsed = std::from_chars(value, value + length, frames);
+        if (parsed.ec != std::errc{} || parsed.ptr != value + length)
+        {
+            return {};
+        }
+        return single ? ImageRequest{frames, 0} : ImageRequest{0, frames >= 2 ? frames : 0};
+    }();
+    if (a_frame == k_unknownTimingFrame || a_frame != s_imageFrame ||
+        (request.frame != a_frame + 1 && (!request.interval || a_frame % request.interval != 0)) ||
+        !tracy_is_connected() || s_imageConnection != tracy_connection_id())
+    {
+        return 0;
+    }
+    s_imageFrame = k_unknownTimingFrame;
+    return s_imageSerial;
+}
+
+/// @brief FrameMark が Render の先頭にあるので、次の Mark 発行後が Tracy の画像 Offset 0
+void trace_tracy_image(std::uint64_t a_serial, std::uint64_t a_connection, std::span<const std::uint32_t> a_rgba,
+                       std::uint16_t a_width, std::uint16_t a_height) noexcept
+{
+    if (a_serial == 0 || a_serial >= s_imageSerial || s_imageSerial - a_serial > 256 ||
+        a_connection != s_imageConnection || a_connection != tracy_connection_id() || !tracy_is_connected() ||
+        !a_width || !a_height || a_width % 4 || a_height % 4 ||
+        a_rgba.size() != static_cast<std::size_t>(a_width) * a_height || a_rgba.size() > 320u * 180u)
+    {
+        return;
+    }
+    TracyCFrameImage(a_rgba.data(), a_width, a_height, static_cast<std::uint8_t>(s_imageSerial - a_serial - 1), 0);
+}
+
 void mark_tracy_frame(std::uint64_t a_frame) noexcept
 {
     if (a_frame == k_unknownTimingFrame || !TracyCIsConnected)
@@ -82,6 +233,15 @@ void mark_tracy_frame(std::uint64_t a_frame) noexcept
     LARGE_INTEGER before{}, after{};
     const bool hasBefore = QueryPerformanceCounter(&before) != FALSE;
     TracyCFrameMark;
+    s_imageFrame = a_frame;
+    s_imageConnection = tracy_connection_id();
+    ++s_imageSerial;
+    if (s_activity.connection != s_imageConnection || s_activity.lastFrame == k_unknownTimingFrame)
+    {
+        s_activity = {s_imageConnection, a_frame == 0 ? k_unknownTimingFrame - 1 : a_frame - 1,
+                      s_uploadBytes.load(std::memory_order_relaxed), s_copyBytes.load(std::memory_order_relaxed),
+                      memory_activity()};
+    }
     if (hasBefore && QueryPerformanceCounter(&after) && before.QuadPart > 0 && after.QuadPart >= before.QuadPart)
     {
         // TracyX の Session と同じ 1 始まりに揃える

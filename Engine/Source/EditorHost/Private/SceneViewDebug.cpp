@@ -432,7 +432,8 @@ struct PickRay final
 /// @brief Möller–Trumbore で最前面の三角形を探す。鏡映を含めて描画と同じ表面だけを選択する
 template <class Index>
 [[nodiscard]] double closest_triangle(const PickRay &a_ray, std::span<const math::float3> a_positions,
-                                      std::span<const Index> a_indices, double a_winding, double a_limit) noexcept
+                                      std::span<const Index> a_indices, double a_winding, double a_limit,
+                                      math::double3 &a_normal) noexcept
 {
     double closest = a_limit;
     const auto vertex = [&](std::size_t a_index)
@@ -467,6 +468,7 @@ template <class Index>
         if (distance >= 0 && distance <= 1 && distance < closest)
         {
             closest = distance;
+            a_normal = math::cross(edge1, edge2) * a_winding;
         }
     }
     return closest;
@@ -632,11 +634,49 @@ std::optional<EditorSceneViewCamera> scene_view_debug_camera(const math::floatTr
     return EditorSceneViewCamera{view.take_value(), projection.take_value()};
 }
 
+std::optional<EditorSceneViewSurface> scene_pick_surface(const EditorSceneViewCamera &a_camera,
+                                                        const ScenePickQuery &a_query)
+{
+    const auto projection = math::inverse(to_double(a_camera.projection));
+    const auto view = math::inverse(to_double(a_camera.view));
+    if (!projection.has_value() || !view.has_value() || !a_query.objectIndex ||
+        !math::is_finite(a_query.depthGradient))
+    {
+        return std::nullopt;
+    }
+    // 同じ面上の隣接点を透視除算で復元し、画素の Y 反転を戻した NDC の向きで外積を取る
+    const auto inverse = *projection.try_value() * *view.try_value();
+    const math::double3 pixel{a_query.pixelCenter.x, a_query.pixelCenter.y, a_query.depth};
+    const auto point = math::transform_point(pixel, inverse);
+    constexpr double k_step = 1.0e-6;
+    const auto right = math::transform_point(pixel + math::double3{1, 0, a_query.depthGradient.x} * k_step, inverse);
+    const auto up = math::transform_point(pixel + math::double3{0, 1, a_query.depthGradient.y} * k_step, inverse);
+    if (!point.has_value() || !right.has_value() || !up.has_value())
+    {
+        return std::nullopt;
+    }
+    const auto &p = *point.try_value();
+    const auto unit = math::normalize(math::cross((*right.try_value() - p) * (1.0 / k_step),
+                                                  (*up.try_value() - p) * (1.0 / k_step)));
+    if (const auto *n = unit.try_value())
+    {
+        return EditorSceneViewSurface{
+            {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
+            {static_cast<float>(n->x), static_cast<float>(n->y), static_cast<float>(n->z)}};
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot &a_frame,
                                                        const EditorSceneViewCamera &a_camera, math::float2 a_ndc,
                                                        std::span<const SceneViewMeshBounds> a_bounds,
-                                                       std::string_view a_cameraFallbackId)
+                                                       std::string_view a_cameraFallbackId,
+                                                       std::optional<EditorSceneViewSurface> *a_surface)
 {
+    if (a_surface)
+    {
+        a_surface->reset();
+    }
     if (a_frame.objects.size() != a_frame.objectIds.size() || !math::is_finite(a_ndc) ||
         std::abs(a_ndc.x) > 1 || std::abs(a_ndc.y) > 1)
     {
@@ -724,15 +764,34 @@ std::optional<std::string_view> pick_scene_view_object(const SceneRenderSnapshot
         {
             continue;
         }
+        math::double3 localNormal{};
         const double hit = mesh->index_format() == MeshIndexFormat::Uint16
             ? closest_triangle(localRay, mesh->positions(), mesh->indices16().subspan(firstIndex, indexCount), winding,
-                               closest)
+                               closest, localNormal)
             : closest_triangle(localRay, mesh->positions(), mesh->indices32().subspan(firstIndex, indexCount), winding,
-                               closest);
+                               closest, localNormal);
         if (hit < closest)
         {
             closest = hit;
             selected = a_frame.objectIds[index];
+            if (!a_surface)
+            {
+                continue;
+            }
+            // 法線は逆転置で戻し、親の非均一 Scale や負 Scale でも三角形の向きと一致させる
+            a_surface->reset();
+            const auto worldNormal = math::transform_direction(localNormal, math::transpose(*inverseBasis.try_value()));
+            if (const auto *normal = worldNormal.try_value())
+            {
+                const auto unit = math::normalize(*normal);
+                if (const auto *n = unit.try_value())
+                {
+                    const auto p = worldRay->origin + worldRay->direction * hit;
+                    *a_surface = EditorSceneViewSurface{
+                        {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)},
+                        {static_cast<float>(n->x), static_cast<float>(n->y), static_cast<float>(n->z)}};
+                }
+            }
         }
     }
     return selected;
@@ -834,6 +893,16 @@ Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRender
         for (std::size_t index = 0; index < scene.objects.size(); ++index)
         {
             const auto &object = scene.objects[index];
+            const auto others = a_scene.secondarySelection;
+            const bool isSecondary = std::binary_search(others.begin(), others.end(), object.objectId);
+            if (isSecondary && object.mesh && a_views.debugLines.size() + k_boxEdges.size() <= lineLimit)
+            {
+                // 輪郭・軸・Gizmo は主選択に限定し、追加選択には Bounds を描いて範囲を示す
+                if (const auto member = scene_view_debug_object(scene, a_scene.parents, index))
+                {
+                    add_bounds(a_views.debugLines, *member, a_bounds);
+                }
+            }
             const auto lineCount = guide_line_count(object);
             if (lineCount == 0 || a_views.debugLines.size() + lineCount > lineLimit ||
                 (selected && selected->object == &object))
@@ -842,7 +911,7 @@ Result<void> build_scene_view_debug(SceneRenderViews &a_views, const SceneRender
             }
             if (const auto guide = scene_view_debug_object(scene, a_scene.parents, index))
             {
-                add_object_guides(a_views.debugLines, *guide, a_aspect, a_cameraPosition, false);
+                add_object_guides(a_views.debugLines, *guide, a_aspect, a_cameraPosition, isSecondary);
             }
         }
         if (selected)

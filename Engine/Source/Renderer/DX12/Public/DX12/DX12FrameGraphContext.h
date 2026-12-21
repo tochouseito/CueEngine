@@ -15,7 +15,9 @@ namespace cue::dx12
 {
 class DX12FrameGraphFrames;
 class DX12GpuResource;
+class DX12GpuDiagnostics;
 class DX12PipelineManager;
+struct DX12SamplerBinding;
 
 /// @brief Pass 記録中だけ使う Frame 情報と非所有の依存参照
 ///
@@ -29,8 +31,10 @@ struct DX12FrameGraphRecordContext final
     const DX12FrameGraphPassContext &resources;
     const FrameGraphPlan &plan;
     const FrameGraphPassPlan &pass;
-    const DX12FrameGraphFrames &frames;
+    DX12FrameGraphFrames &frames;
     DX12PipelineManager &pipelines;
+    DX12GpuDiagnostics *diagnostics = nullptr;
+    std::uint32_t passIndex = 0;
 };
 
 /// @brief 論理 Resource 操作を DX12 Command に変換する記録時 Context
@@ -42,6 +46,13 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief 記録中の List、Pass 宣言、枠ごとの Resource と View を借用する
     explicit DX12FrameGraphContext(const DX12FrameGraphRecordContext &a_record) noexcept;
 
+    /// @brief GPU 計測が有効な枠だけ間接引数の統計を書き込む
+    [[nodiscard]] bool captures_statistics() const noexcept;
+
+    /// @brief Draw の入力数を現在の Pass と同じ枠に記録する
+    [[nodiscard]] Result<void> capture_draws(FrameGraphResourceHandle a_counts, std::uint32_t a_pages,
+                                            std::uint32_t a_candidates);
+
     /// @brief Pass が RenderTarget と宣言した任意の Texture を Clear する
     [[nodiscard]] Result<void> clear_render_target(FrameGraphResourceHandle a_target,
                                                    const std::array<float, 4> &a_color) override;
@@ -51,6 +62,10 @@ class DX12FrameGraphContext final : public FrameGraphContext
 
     /// @brief DepthWrite 宣言と DSV を検証し、Depth を Clear する
     [[nodiscard]] Result<void> clear_depth(FrameGraphResourceHandle a_depth, float a_value = 1.0f) override;
+
+    /// @brief 現在の Graphics Pass が書き込む Color / Depth の内容を破棄する
+    [[nodiscard]] Result<void> discard_attachment(FrameGraphResourceHandle a_target) override;
+
     /// @brief RTV と DepthWrite 宣言済み DSV を同時に設定する
     [[nodiscard]] Result<void> set_render_targets(FrameGraphResourceHandle a_color,
                                                   FrameGraphResourceHandle a_depth) override;
@@ -64,9 +79,20 @@ class DX12FrameGraphContext final : public FrameGraphContext
     [[nodiscard]] Result<void> bind_texture2d(FrameGraphResourceHandle a_source,
                                               std::uint32_t a_rootParameter) override;
     /// @brief Graph 外の読み取り専用 Default Buffer を Graphics Root の SRV に設定する
+    /// @brief Pass が所有し書込状態を保証した履歴 Buffer を Graphics の Root UAV に設定する
+    [[nodiscard]] Result<void> bind_external_buffer_uav(const DX12GpuResource &a_buffer,
+                                                        std::uint32_t a_rootParameter);
+
+    /// @brief 描画専用。呼出側が遷移と GPU 完了までの寿命を保証する
+    [[nodiscard]] Result<void> bind_external_graphics_uav(const DX12GpuResource &a_buffer,
+                                                          std::uint32_t a_rootParameter);
+
     /// 呼出側が Shader 読み取り可能な State と提出完了までの寿命を保証する
     [[nodiscard]] Result<void> bind_external_graphics_srv(const DX12GpuResource &a_buffer,
                                                          std::uint32_t a_rootParameter);
+    /// @brief Graph 外の読み取り専用 Default Buffer を現在の Pipeline へ渡す。寿命と状態は所有者が保証する
+    [[nodiscard]] Result<void> bind_external_buffer_srv(const DX12GpuResource &a_buffer,
+                                                       std::uint32_t a_rootParameter);
 
     /// @brief Pass の Read 宣言と Root 定義を検証し、Buffer SRV を設定する
     [[nodiscard]] Result<void> bind_buffer_srv(FrameGraphResourceHandle a_source,
@@ -74,6 +100,8 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief Pass の UnorderedAccess 宣言と Root 定義を検証し、Buffer UAV を設定する
     [[nodiscard]] Result<void> bind_buffer_uav(FrameGraphResourceHandle a_buffer,
                                                std::uint32_t a_rootParameter) override;
+    /// @brief 診断用 Shader から呼び出す Root UAV を一つ設定する。各 Pass で一度だけ呼ぶ
+    [[nodiscard]] Result<void> bind_gpu_diagnostics(std::uint32_t a_rootParameter);
     /// @brief 32 Bit 定数の個数を検証して Root Parameter 全体を設定する
     [[nodiscard]] Result<void> set_root_constants(std::uint32_t a_rootParameter,
                                                    std::span<const std::uint32_t> a_values) override;
@@ -83,11 +111,16 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief 直接 Indexing を使う Graphics Root より先に、指定された Resource Heap を設定する
     /// 呼出側は Heap をバインドして描画した Frame の GPU 完了まで保持する
     [[nodiscard]] Result<void> set_graphics_pipeline(PipelineStateHandle a_pipeline,
-                                                    ID3D12DescriptorHeap &a_resourceHeap);
+                                                    ID3D12DescriptorHeap &a_resourceHeap,
+                                                    const DX12SamplerBinding *a_sampler = nullptr);
     /// @brief Compute Root と PSO を設定する
     [[nodiscard]] Result<void> set_compute_pipeline(PipelineStateHandle a_pipeline) override;
     /// @brief Graph の描画範囲内へ Viewport と Scissor を設定する
     [[nodiscard]] Result<void> set_viewport_scissor(std::uint32_t a_width, std::uint32_t a_height) override;
+    /// @brief 描画先の Resource 寸法で検証して中央表示する
+    [[nodiscard]] Result<void> set_output_viewport(FrameGraphResourceHandle a_target, std::uint32_t a_x,
+                                                   std::uint32_t a_y, std::uint32_t a_width,
+                                                   std::uint32_t a_height) override;
     /// @brief Graphics の設定と Binding を検証して Draw を記録する
     [[nodiscard]] Result<void> draw_instanced(std::uint32_t a_vertexCount, std::uint32_t a_instanceCount,
                                               std::uint32_t a_firstVertex = 0,
@@ -109,6 +142,20 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief Backend 固有 Pass が必要な場合だけ Native List を借用する
     [[nodiscard]] ID3D12GraphicsCommandList &command_list() const noexcept;
 
+    /// @brief Compute で専用の SRV Heap に切り替える。次回の Graph Texture 参照では再度 Heap を設定する
+    void bind_compute_heap(ID3D12DescriptorHeap &a_heap) noexcept
+    {
+        ID3D12DescriptorHeap *heaps[] = {&a_heap};
+        command_list().SetDescriptorHeaps(1, heaps);
+        m_isSrvHeapBound = false;
+    }
+
+    /// @brief DXR 構築資源を GPU 完了まで保持するため、現在記録中の Context を借用する
+    [[nodiscard]] DX12GpuCommandContext &command_context() const noexcept
+    {
+        return *m_command;
+    }
+
     /// @brief 検証済み RTV へ外部 Graphics 記録を行い、変更された Binding の追跡状態を失効させる
     ///
     /// Callback は記録だけを行い、Reset / Close / Submit / Barrier を実行しない
@@ -128,7 +175,8 @@ class DX12FrameGraphContext final : public FrameGraphContext
   private:
     /// @brief Native の設定に成功した場合にだけ Graphics Binding の追跡を更新する
     [[nodiscard]] Result<void> bind_graphics_pipeline(PipelineStateHandle a_pipeline,
-                                                     ID3D12DescriptorHeap *a_resourceHeap);
+                                                     ID3D12DescriptorHeap *a_resourceHeap,
+                                                     const DX12SamplerBinding *a_sampler = nullptr);
     /// @brief 描画先をすべて検証してから Output Merger を設定する
     [[nodiscard]] Result<void> bind_render_targets(std::span<const FrameGraphResourceHandle> a_colors,
                                                    std::optional<FrameGraphResourceHandle> a_depth);
@@ -144,8 +192,10 @@ class DX12FrameGraphContext final : public FrameGraphContext
     const DX12FrameGraphPassContext *m_resources = nullptr;
     const FrameGraphPlan *m_plan = nullptr;
     const FrameGraphPassPlan *m_pass = nullptr;
-    const DX12FrameGraphFrames *m_frames = nullptr;
+    DX12FrameGraphFrames *m_frames = nullptr;
     DX12PipelineManager *m_pipelines = nullptr;
+    DX12GpuDiagnostics *m_diagnostics = nullptr;
+    std::uint32_t m_passIndex = 0;
     PipelineStateHandle m_pipeline;
     std::span<const GpuTextureFormat> m_pipelineFormats;
     std::optional<GpuTextureFormat> m_targetFormat;

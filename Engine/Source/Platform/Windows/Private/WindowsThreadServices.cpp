@@ -46,6 +46,7 @@ class ThreadTimer final
         // 待機に使う Thread 固有の Timer を生成する
         m_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
+        m_isHighResolution = m_timer != nullptr;
         if (!m_timer)
         {
             // 待機に使う Thread 固有の Timer を生成する
@@ -69,6 +70,12 @@ class ThreadTimer final
 
     ThreadTimer(const ThreadTimer &) = delete;
     ThreadTimer &operator=(const ThreadTimer &) = delete;
+
+    /// @brief 取消待機にも使用できる Timer の精度を返す
+    [[nodiscard]] bool has_high_resolution() const noexcept
+    {
+        return m_isHighResolution && m_stop;
+    }
 
     /// @brief 相対期限を 100 ns 単位で切り上げ、通知に短縮されず停止だけを受け付ける
     [[nodiscard]] std::optional<WaitStatus> sleep(std::chrono::nanoseconds a_duration, std::stop_token a_token) noexcept
@@ -100,7 +107,15 @@ class ThreadTimer final
   private:
     HANDLE m_timer = nullptr;
     HANDLE m_stop = nullptr;
+    bool m_isHighResolution = false;
 };
+
+/// @brief 診断と実際の待機で同じ Timer を参照し、Main と Worker の期限を分離する
+[[nodiscard]] ThreadTimer &current_thread_timer() noexcept
+{
+    thread_local ThreadTimer timer;
+    return timer;
+}
 
 /// @brief Worker終了待ちの間も呼出Thread宛てのWindow Messageを処理する
 Result<void> wait_for_thread_with_messages(HANDLE a_thread)
@@ -213,9 +228,7 @@ public:
         {
             return WaitStatus::TimedOut;
         }
-        // Timer は Thread ごとに所有し、Main と Worker の同時 Sleep でも Set の期限を分離する
-        thread_local ThreadTimer timer;
-        if (auto status = timer.sleep(a_duration, a_stopToken))
+        if (auto status = current_thread_timer().sleep(a_duration, a_stopToken))
         {
             return *status;
         }
@@ -455,6 +468,7 @@ Result<WindowsThreadServices> create_windows_thread_services()
         services.clock = create_clock();
         services.waiter = std::make_unique<WindowsWaiter>();
         services.threadFactory = std::make_unique<WindowsThreadFactory>();
+        services.hasHighResolutionTimer = current_thread_timer().has_high_resolution();
         return Result<WindowsThreadServices>::success(std::move(services));
     }
     catch (const std::exception&)

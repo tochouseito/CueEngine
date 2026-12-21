@@ -1,3 +1,5 @@
+#include "MaterialSampling.hlsli"
+
 cbuffer DirectionalShadowTransform : register(b0)
 {
     row_major float4x4 worldLightViewProjection;
@@ -9,13 +11,13 @@ cbuffer ShadowAlpha : register(b1)
     float alphaCutoff;
     uint alphaMode;
     uint textureIndex;
+    uint textureFilter;
 };
 
 #ifndef CUE_SCENE_TEXTURE_COUNT
 #define CUE_SCENE_TEXTURE_COUNT 128
 #endif
 Texture2D<float4> materialTextures[CUE_SCENE_TEXTURE_COUNT] : register(t0, space1);
-SamplerState materialSampler : register(s0);
 
 struct ShadowPixelInput
 {
@@ -37,7 +39,8 @@ void ps_directional_shadow(ShadowPixelInput a_input)
     if (alphaMode == 1)
     {
         const float texelAlpha = textureIndex == 0 ? 1.0 :
-            materialTextures[NonUniformResourceIndex(textureIndex)].Sample(materialSampler, a_input.uv).a;
+            sample_material(materialTextures[NonUniformResourceIndex(textureIndex)], textureFilter,
+                            a_input.uv, ddx(a_input.uv), ddy(a_input.uv)).a;
         clip(alphaFactor * texelAlpha - alphaCutoff);
     }
 }

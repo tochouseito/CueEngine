@@ -16,6 +16,7 @@ enum class DX12ViewType
     RenderTarget,
     ShaderResource,
     DepthStencil,
+    UnorderedAccess,
 };
 
 /// @brief View の用途と世代付き Slot を識別する非所有 Handle
@@ -31,12 +32,15 @@ struct DX12ViewHandle final
     }
 };
 
-/// @brief 二次元 Texture の View 範囲を指定する
+/// @brief Texture の View 範囲を指定する
 struct DX12TextureViewDesc final
 {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // UNKNOWN は Resource の Format を使う
     std::uint32_t firstMip = 0;
-    std::uint32_t mipCount = 0; // 0 は RTV では 1、SRV では残りの Mip 全体
+    std::uint32_t mipCount = 0; // 0 は書き込み時に 1、SRV では残りの Mip 全体
+    std::uint32_t firstSlice = 0;
+    // 0 は残り全体。3D の RTV、UAV は指定 Mip の奥行き、3D の SRV は常に全体
+    std::uint32_t sliceCount = 0;
 };
 
 /// @brief Texture View の検証、生成と Descriptor Slot 操作を集約する
@@ -81,10 +85,21 @@ class DX12ViewManager final
     /// @brief Resource と View 範囲を検証して SRV を生成する
     [[nodiscard]] Result<DX12ViewHandle> create_srv(ID3D12Resource &a_resource, DX12TextureViewDesc a_desc = {});
 
+    /// @brief 指定 Mip と Slice への Shader 書き込み用に UAV を生成する
+    [[nodiscard]] Result<DX12ViewHandle> create_uav(ID3D12Resource &a_resource, DX12TextureViewDesc a_desc = {});
+
     /// @brief Depth 専用 Texture に DSV を生成する
     [[nodiscard]] Result<DX12ViewHandle> create_dsv(ID3D12Resource &a_resource, DX12TextureViewDesc a_desc = {});
 
-    /// @brief Slot を変更せず Resource、Device、Format と Mip 範囲を検証する
+    /// @brief 次元に応じて Format と Mip、Slice の範囲を検証する
+    [[nodiscard]] Result<void> validate_texture(ID3D12Resource &a_resource, DX12ViewType a_type,
+                                                DX12TextureViewDesc a_desc = {}) const;
+
+    /// @brief 全次元で有効な予約 Slot に書き込む。失敗時は既存の View を保持する
+    [[nodiscard]] Result<void> write_texture(DX12ViewHandle a_handle, ID3D12Resource &a_resource,
+                                             DX12TextureViewDesc a_desc = {});
+
+    /// @brief 従来の二次元単体の契約で検証する
     [[nodiscard]] Result<void> validate_texture2d(ID3D12Resource &a_resource, DX12ViewType a_type,
                                                   DX12TextureViewDesc a_desc = {}) const;
 
@@ -100,7 +115,7 @@ class DX12ViewManager final
     /// @brief 所属と世代を検証して Native CPU Handle を借用する
     [[nodiscard]] Result<D3D12_CPU_DESCRIPTOR_HANDLE> cpu_handle(DX12ViewHandle a_handle) const;
 
-    /// @brief SRV の所属と世代を検証して Native GPU Handle を借用する
+    /// @brief SRV と UAV の所属と世代を検証して Native GPU Handle を借用する
     [[nodiscard]] Result<D3D12_GPU_DESCRIPTOR_HANDLE> gpu_handle(DX12ViewHandle a_handle) const;
 
     /// @brief SRV を Bind する Heap を Manager の利用期間中だけ借用する

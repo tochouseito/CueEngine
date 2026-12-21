@@ -10,6 +10,8 @@ enum class GpuResourceKind
 {
     Buffer,
     Texture2D,
+    Texture1D,
+    Texture3D,
 };
 
 /// @brief Resource の配置先と CPU からのアクセス方法を指定する
@@ -29,6 +31,47 @@ enum class GpuTextureFormat
     R32Float,
     D32Float,
     Rg32Uint,
+    R8Unorm,
+    R8Uint,
+    R16Float,
+    Rg16Float,
+    Rg32Float,
+    Rgba32Float,
+    R11G11B10Float,
+    Rgb10A2Unorm,
+    Rgb9E5SharedExp,
+    Bc6hUnsignedFloat,
+    Bc6hSignedFloat,
+    Bc7Unorm,
+};
+
+/// @brief 型変換で混入した未定義の画素形式を除外する
+[[nodiscard]] constexpr bool is_valid_texture_format(GpuTextureFormat a_format) noexcept
+{
+    return a_format >= GpuTextureFormat::Rgba8Unorm && a_format <= GpuTextureFormat::Bc7Unorm;
+}
+
+/// @brief 先頭 Mip の縦横を 4 画素単位に制限する形式を識別する
+[[nodiscard]] constexpr bool is_block_compressed(GpuTextureFormat a_format) noexcept
+{
+    return a_format == GpuTextureFormat::Bc6hUnsignedFloat || a_format == GpuTextureFormat::Bc6hSignedFloat ||
+           a_format == GpuTextureFormat::Bc7Unorm;
+}
+
+/// @brief 書き込み用の Color View として公開しない形式を識別する
+[[nodiscard]] constexpr bool is_sample_only_format(GpuTextureFormat a_format) noexcept
+{
+    return is_block_compressed(a_format) || a_format == GpuTextureFormat::Rgb9E5SharedExp;
+}
+
+/// @brief Texture の遷移対象を指定する。個数 0 は開始位置から末尾まで
+struct GpuTextureRange final
+{
+    std::uint32_t firstMip = 0;
+    std::uint32_t mipCount = 0;
+    // 3D Texture の奥行き全体は Mip あたり一つの Subresource
+    std::uint32_t firstSlice = 0;
+    std::uint32_t sliceCount = 0;
 };
 
 /// @brief Buffer の容量と Heap 用途を指定する
@@ -40,6 +83,18 @@ struct GpuBufferDesc final
     GpuMemoryUsage memory = GpuMemoryUsage::Default;
     // Default Heap の Buffer を Shader から書き込めるように生成する
     bool isUnorderedAccess = false;
+};
+
+/// @brief 曲線や変換表用の一次元 Color Texture を指定する
+struct GpuTexture1DDesc final
+{
+    std::uint32_t width = 0;
+    std::uint16_t mipLevels = 1;
+    GpuTextureFormat format = GpuTextureFormat::Rgba8Unorm;
+    std::uint16_t arraySize = 1;
+    bool isUnorderedAccess = false;
+    bool isRenderTarget = false;
+    std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 /// @brief Default Heap に置く二次元 Texture の形状を指定する
@@ -60,6 +115,21 @@ struct GpuTexture2DDesc final
     // Depth Texture は D32Float を使い、後続 Pass でサンプリングする場合は isShaderReadable を指定する
     bool isDepthStencil = false;
     float clearDepth = 1.0f;
+    std::uint16_t arraySize = 1;
+    bool isUnorderedAccess = false;
+};
+
+/// @brief Volume、立体的な照明分布や色変換表用の三次元 Color Texture を指定する
+struct GpuTexture3DDesc final
+{
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint16_t depth = 0;
+    std::uint16_t mipLevels = 1;
+    GpuTextureFormat format = GpuTextureFormat::Rgba8Unorm;
+    bool isUnorderedAccess = false;
+    bool isRenderTarget = false;
+    std::array<float, 4> clearColor{0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 /// @brief Backend が所有する GPU Resource の共通契約

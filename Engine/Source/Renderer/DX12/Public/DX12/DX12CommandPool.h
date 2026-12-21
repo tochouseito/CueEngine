@@ -9,11 +9,20 @@
 
 #include <Foundation/Result.h>
 #include <RHI/Command.h>
+#include <RHI/GpuResource.h>
 
 namespace cue::dx12
 {
 class DX12RenderDevice;
 class DX12PipelineManager;
+class DX12GpuResource;
+
+/// @brief 既存の ResourceBarrier と共用する場合は COMMON 境界でだけ経路を切り替える
+enum class DX12BarrierMode
+{
+    Automatic,
+    Legacy,
+};
 
 /// @brief DX12 Allocator と Command List を一組として保持する
 ///
@@ -53,6 +62,18 @@ public:
     /// 呼出側は Reset、Close、ExecuteCommandLists を直接呼ばない
     [[nodiscard]] ID3D12GraphicsCommandList* command_list() const noexcept;
 
+    /// @brief この Graphics List の自動経路で Enhanced Barrier を使えるか返す
+    [[nodiscard]] bool has_enhanced_barriers() const noexcept;
+
+    /// @brief Graphics List 上の単一 Plane Texture で指定した Mip と配列 Slice だけを遷移する
+    /// GPU 完了まで Resource を呼出側で保持する。3D は各 Mip の全 Z が一つの遷移単位
+    /// 状態は呼出側で追跡し、同一 Subresource の経路切り替え前に必ず COMMON へ戻す
+    /// 範囲、State、所属 Device が不正な場合は List を変更せず失敗を返す
+    [[nodiscard]] Result<void> transition_texture(const DX12GpuResource &a_texture,
+                                                  D3D12_RESOURCE_STATES a_before, D3D12_RESOURCE_STATES a_after,
+                                                  GpuTextureRange a_range = {},
+                                                  DX12BarrierMode a_mode = DX12BarrierMode::Automatic);
+
     /// @brief Native 記録が参照する所有値を Reset または GPU 完了後の破棄まで保持する
     [[nodiscard]] Result<void> retain(std::shared_ptr<const void> a_reference);
 
@@ -67,6 +88,7 @@ private:
     // GPU の実行完了まで保持する Command の記録領域
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> m_list;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> m_barrierList;
     // この Command の最終提出を覆う Fence の所有参照
     Microsoft::WRL::ComPtr<ID3D12Fence> m_submissionFence;
     // GPU 完了まで保持する PSO、Root Signature、転送資源の共有参照

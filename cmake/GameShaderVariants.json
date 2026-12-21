@@ -1,5 +1,53 @@
 [
     {
+        "id": "fc4e76e3-a981-4a18-b64f-78cba563eee1",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "cs_atmosphere",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "8bc6ef86-2ded-461e-870d-3d850b212cd4",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "cs_rows",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "fa6198a5-1d14-4b7c-b060-54ec881bca1c",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "cs_columns",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "7576abe2-e85a-44f5-9664-3808a7b60f41",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "ps_ocean",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "374c7829-f607-4ece-a8cd-db7ae7f98503",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "ps_weather",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "fe75fe3f-485f-4a0e-84b6-8931aea50712",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "vs_rain",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "38b26f95-d619-4063-930e-25c2288b626d",
+        "file": "Hlsl/SceneWeather.hlsl",
+        "entry": "ps_rain",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "6d41553e-17e4-483f-9a35-a8c378dc863f",
+        "file": "Hlsl/ClusterLights.hlsl",
+        "entry": "build_light_lists",
+        "profile": "cs_6_0"
+    },
+    {
         "id": "a15adfc8-82d3-4df8-bd32-52f891370a11",
         "file": "Hlsl/SceneHiZ.hlsl",
         "entry": "vs_occluder",
@@ -17,6 +65,13 @@
         "file": "Hlsl/SceneHiZ.hlsl",
         "entry": "reduce_depth",
         "profile": "cs_6_0"
+    },
+    {
+        "id": "faab27c4-98d1-4608-9a5d-d5043f3adce2",
+        "file": "Hlsl/SceneHiZ.hlsl",
+        "entry": "test_previous",
+        "profile": "cs_6_0",
+        "defines": ["CUE_HIZ_CULL=1"]
     },
     {
         "id": "75e102a9-6f8a-43b1-8380-0404bfac03e8",
@@ -70,6 +125,20 @@
         "profile": "vs_6_0"
     },
     {
+        "id": "193fdbb5-7ece-46c0-96de-00d0d419fa80",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_POST_SURFACES=1"]
+    },
+    {
+        "id": "742ba0f9-b7d3-481b-86aa-f5f0402eb502",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_POST_SURFACES=1"]
+    },
+    {
         "id": "3f65513c-f2ea-459f-a69c-1eb21b1c7ec4",
         "file": "Hlsl/StaticMesh.hlsl",
         "entry": "ps_translucent",
@@ -89,6 +158,13 @@
         "profile": "ps_6_0"
     },
     {
+        "id": "5665696a-9505-479d-88b4-4d2c1bfdb4b8",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
+    },
+    {
         "id": "18e5d1d1-b57e-4c83-9b31-958f75f55564",
         "file": "Hlsl/StaticMesh.hlsl",
         "entry": "ps_main",
@@ -96,10 +172,454 @@
         "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
     },
     {
+        "id": "7854ab04-c005-4b08-b7cc-360cd4a84a74",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "33f2af00-d621-4496-88f7-425251977ceb",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "d0ca2c72-fc52-4791-87e5-e497cd075145",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "d07e0f5a-af13-43c8-95df-aa16e15bdd68",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "debf363d-d2df-4098-a8c9-d586cd5dc69c",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "ad166569-dafa-4cdd-909f-6ef865867591",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "64e30a03-3114-432b-9001-9c5a16c1611e",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "28a9b0a8-669f-4d9a-b0ee-29703f63e3a5",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "292f64cb-b292-43c6-b636-7d37829c23f5",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "5acd52dd-7dbe-4751-a5e4-10b3757a108e",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material_without_shadows",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "ac63fdad-40f7-41f9-8d85-94ce1b8b6610",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "43313305-b376-4943-9768-a35d2a384a53",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "143180b3-8748-4c7f-be07-5cceaad37fe8",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_default_material_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "e1c2fb7f-bcc2-4b2e-a7b4-b67b22d98f31",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "15ec7423-6323-4f4c-ac82-3427dfb3aeb4",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "d3289a20-7e0a-4dff-8959-99958caa2fd6",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "0def7b47-5bbb-48e1-ba22-939ebfbb8331",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "460e37d5-e100-4b12-99b2-fce672f1fa29",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "4ee55905-b188-4739-9455-15f94077efdb",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "23905090-8b81-4736-84b8-c39f98d41914",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "0ee99356-c0e6-4303-b737-c9ac57ba41bb",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "26e27745-d699-4260-ab7f-494b997f1ab9",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "9dba292d-e45e-4b3a-9e64-94d8b4912ec1",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "abf39d19-4bc2-462f-9d98-8b5acc4a8d38",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "d4a6712b-3032-4ffa-abef-162d7bc81394",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "5e2f8546-4d69-47f5-b6a0-2d321b5c5111",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "ea10f810-db1e-4e03-b89a-279f03516173",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "64a2087a-6e03-47a7-9737-4edcb8146f30",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "a7683381-b92f-479b-b119-b325f2f88fb7",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "0cb036fe-f53a-4c51-a4b8-fe35e5766596",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "b6684bd2-7f5c-4aed-a546-13eeea8e7494",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "3219ab5b-7b00-4a1e-9b60-f672dbac9d1a",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "5cafd231-b069-45df-996c-8015d415a5e8",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "42e75337-75c5-45c8-b139-6aa9d725a609",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1"]
+    },
+    {
+        "id": "d6a07402-8d9e-40ce-b84b-e85a886672bb",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1"]
+    },
+    {
+        "id": "5191898e-c1c2-4fa0-bfdd-2b2a7bd837a2",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1"]
+    },
+    {
+        "id": "2ae3cbc5-9a29-4a34-a590-da71d0d89419",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1"]
+    },
+    {
+        "id": "15ece3db-69eb-432d-902f-0dac7d6a2e1b",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_POST_SURFACES=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "5ffe2492-d9e6-4717-9afd-2cd6e4b2773f",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_POST_SURFACES=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "5bf94c34-498d-4c9f-9879-567cc5bb7dcb",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "64eaa7ed-3fa3-48d8-8026-8add3faa4405",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_translucent",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "f4bccadc-3b69-4630-be55-ec041cd3337a",
+        "file": "Hlsl/ModernVisibility.hlsl",
+        "entry": "ps_resolve",
+        "profile": "ps_6_6",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1"]
+    },
+    {
+        "id": "e0d6c262-3ee6-4cc4-95b2-7bc6a9be44da",
+        "file": "Hlsl/ModernVisibility.hlsl",
+        "entry": "ps_resolve",
+        "profile": "ps_6_6",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1"]
+    },
+    {
+        "id": "70bece1c-3972-4f9d-a14d-8d6e0e73982a",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "babd0499-f17d-45de-9971-8e3725a2c634",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "12696d16-1c2b-4239-a3ad-adeafdd3da46",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_POST_SURFACES=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "d66d10ab-61de-4642-a77b-787abbfd38ac",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_POST_SURFACES=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "66515039-644a-497b-bd02-e3f3387d9460",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "8b7fac04-714e-42a4-a447-9279e334a5c3",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_POST_SURFACES=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "cddc3800-375c-47ca-92d2-a427e27e2cdf",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_opaque",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "899e6717-1c28-4e09-9bd7-e89cc131d2a0",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_opaque",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "b72a4ffc-3adc-48ac-a9d7-9737cc04331f",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_opaque",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
+    },
+    {
+        "id": "f8ae8988-2177-43cf-ba4f-56ad77c82f30",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_opaque",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
         "id": "01a27d3e-b27a-741a-9d1f-178ef4671e5d",
         "file": "Hlsl/StaticMesh.hlsl",
         "entry": "ps_mesh_slim",
         "profile": "ps_6_0"
+    },
+    {
+        "id": "fc520d30-7ec5-456c-b5af-94fe2bb33eb7",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "83a6e742-07e8-4d67-b77f-2361eb017dc7",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "9a38084e-35b5-4896-964d-13db6513a07e",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "f5304862-8d60-48cc-a547-8ac738b27368",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "032d54d0-d771-42ef-aae6-1693aaa48450",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "2dc8f658-4087-4fa6-9ecf-dc95324bdfa8",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "fedf3470-856c-4ba0-ba6a-a113470b5407",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "53d0af24-da60-495b-86b4-f9da4826dfc9",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "9b319597-b581-450e-a4ac-b396848e8aee",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "34d2f85f-4dd9-4527-90ef-e02454ced9a1",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "3bd450bf-90dc-4c4f-9348-1756c089a21f",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
     },
     {
         "id": "01a27d3e-b280-7236-8062-09d8081f0635",
@@ -109,10 +629,94 @@
         "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
     },
     {
+        "id": "90eb59e1-f46c-47a5-a058-23630a9885f0",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "9428753e-6da6-44bf-93f9-750b06e7e135",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "4e28f767-2aae-45a2-a9b1-d1066f9493d6",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "12b33f51-8f0c-4bbd-bd18-3b8c2c86f335",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "2cd160ea-57c8-4542-8a49-99a5f029bd07",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
+        "id": "eeb216e5-5ec8-4b09-b5d3-563e3f6e1328",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
+        "id": "c52182f0-3830-42a5-8fcd-cd0bf11bf314",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "20806eb0-4013-4f52-81c5-e3b17140562d",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIT=1"]
+    },
+    {
+        "id": "484a6136-a0d1-4e5d-a2f9-ac82533a5d9e",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "c4100798-6e51-418e-a719-1ab9c9911eb4",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_without_shadows",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_LIGHT_VIEW=1"]
+    },
+    {
+        "id": "e21759da-1fb0-4089-b403-8b6f4e891dc0",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_mesh_slim",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1", "CUE_WARP_MATERIAL_SAMPLER=1", "CUE_WARP_MATERIAL_VIEW=1"]
+    },
+    {
         "id": "d122b980-c45d-4c97-9b6d-85cf9a989c9c",
         "file": "Hlsl/StaticMesh.hlsl",
         "entry": "ps_gbuffer",
         "profile": "ps_6_0"
+    },
+    {
+        "id": "06206bfc-bcb0-4d39-bd11-03f79dbdae1a",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_MOTION=1"]
     },
     {
         "id": "4d52f75f-f3f9-4c5c-9b13-bc9e6eaa08ec",
@@ -122,10 +726,25 @@
         "defines": ["CUE_SCENE_TEXTURE_COUNT=256"]
     },
     {
+        "id": "b1b37659-5657-4104-aa41-74276a0fec3c",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_gbuffer",
+        "profile": "ps_6_0",
+        "defines": ["CUE_SCENE_TEXTURE_COUNT=256", "CUE_SCENE_MOTION=1"]
+    },
+    {
         "id": "1f267c96-d1a6-4074-b3c1-adcaf899bba6",
         "file": "Hlsl/StaticMesh.hlsl",
         "entry": "ps_deferred",
-        "profile": "ps_6_0"
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1"]
+    },
+    {
+        "id": "b41f2616-08d1-4277-86b8-70c072b2613d",
+        "file": "Hlsl/StaticMesh.hlsl",
+        "entry": "ps_deferred",
+        "profile": "ps_6_0",
+        "defines": ["CUE_DEFERRED_LIGHTING=1", "CUE_POST_SURFACES=1"]
     },
     {
         "id": "e041fa51-1c07-4b6f-b16b-3e27832a0182",
@@ -187,6 +806,13 @@
         "file": "Hlsl/ModernVisibility.hlsl",
         "entry": "ps_resolve",
         "profile": "ps_6_6"
+    },
+    {
+        "id": "892f659c-778a-44da-8be9-c5ff0fc8e700",
+        "file": "Hlsl/ModernVisibility.hlsl",
+        "entry": "ps_resolve",
+        "profile": "ps_6_6",
+        "defines": ["CUE_SCENE_MOTION=1"]
     },
     {
         "id": "6c85e857-62b4-4f09-a581-38656879beca",
@@ -303,6 +929,24 @@
     {
         "id": "31bc3692-7924-4fb3-908f-ea6f9232f858",
         "file": "Hlsl/Skybox.hlsl",
+        "entry": "ps_main",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "d6378c41-aec9-4b75-bcd4-fdcc256b7057",
+        "file": "Hlsl/ScenePostProcess.hlsl",
+        "entry": "measure_luminance",
+        "profile": "cs_6_0"
+    },
+    {
+        "id": "91cdf696-a5e5-4ad1-be75-29c7308d9ed1",
+        "file": "Hlsl/ScenePostProcess.hlsl",
+        "entry": "ps_bloom",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "7797a4bd-d46c-494d-9dc5-babcca692a71",
+        "file": "Hlsl/ScenePostProcess.hlsl",
         "entry": "ps_main",
         "profile": "ps_6_0"
     },

@@ -9,14 +9,18 @@
 #include <thread>
 #include <vector>
 
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/Result.h>
 #include <Passes/MainFrameGraph.h>
 #include <Platform/Clock.h>
+#include <Platform/HardwareManager.h>
+#include <Platform/SystemEnvironment.h>
 #include <Platform/Thread.h>
 #include <Platform/Window.h>
 #include <Profiler/Profiler.h>
 #include <RHI/FrameExecution.h>
 #include <RHI/Presentation.h>
+#include <RHI/RenderDevice.h>
 #include <Runtime/FrameController.h>
 #include <WindowsHost/HostLogging.h>
 #include <WindowsHost/InputLatency.h>
@@ -102,6 +106,8 @@ struct WindowsHostConfig final
     bool isStartupGraphPreparedInBackground = false;
     // 未指定時は利用可能な CPU から初期の Frame 用 Thread 数を引く。0 は呼出 Thread での直列実行
     std::optional<std::uint32_t> jobWorkerCount;
+    // 物理などの専用プール用に Job の自動割当てから外す数。明示指定した Job 数には影響しない
+    std::uint32_t reservedWorkerCount = 0;
 };
 
 /// @brief Windows の Window、Runtime、Renderer Backend を所有し、終了まで Message を処理する
@@ -173,6 +179,17 @@ class WindowsHost final
 
     /// @brief Owner Thread で設定要求を保存する。UI Callback 内でも呼べる。適用は次の静止境界
     [[nodiscard]] Result<void> request_performance_settings(PerformanceSettings a_settings);
+    /// @brief 製品 Window の Owner が step の外で予約し、次の静止境界で再構築する
+    [[nodiscard]] Result<void> request_display_settings(DisplaySettings a_display);
+    /// @brief Owner Thread が参照する採用状態。起動前と停止後は未照会の値を返す
+    [[nodiscard]] HardwareSnapshot hardware_snapshot() const noexcept;
+    /// @brief 起動時に検出した CPU と OS 情報を借用する。Owner Thread 限定で shutdown まで有効
+    [[nodiscard]] const SystemEnvironment *system_environment() const noexcept;
+    /// @brief 実際に採用した GPU の情報を借用する。Owner Thread 限定で shutdown まで有効
+    [[nodiscard]] const RenderDeviceInfo *graphics_device() const noexcept;
+    /// @brief 適用後の値。非対応の出力では安全なウィンドウ設定に戻る
+    [[nodiscard]] DisplaySettings display_settings() const noexcept { return m_display; }
+
     /// @brief 最後に適用できた設定の所有値を返す。Owner Thread 専用
     [[nodiscard]] Result<PerformanceSettings> performance_settings() const;
     /// @brief 要求値、実効値と表示同期の Fallback 理由を Owner Thread へ返す
@@ -212,6 +229,8 @@ class WindowsHost final
     bool m_isShuttingDown = false;
     // 安全な Frame 境界まで保持する未適用の設定要求
     std::optional<PerformanceSettings> m_pendingSettings;
+    std::optional<DisplaySettings> m_pendingDisplay;
+    DisplaySettings m_display;
     // 性能設定と同じ停止境界で反映する Simulation の変更要求
     std::optional<SimulationConfig> m_pendingSimulation;
     bool m_isGraphRebuildable = true;

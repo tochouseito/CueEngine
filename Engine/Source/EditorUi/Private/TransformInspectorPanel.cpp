@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -359,12 +361,13 @@ void draw_play_transform(const SceneObjectDescriptor &a_object, const EditorUiCo
 }
 /// @brief 追加と割り当て変更で同じ Material 操作を使う。空の ID は既定 Material に戻す
 void request_material(std::vector<EditorAction> &a_actions, std::string_view a_objectId,
-                      std::string_view a_materialId)
+                      std::string_view a_materialId, bool a_isDecal)
 {
     EditorAction action;
     action.kind = EditorActionKind::SetMaterial;
     action.objectId = a_objectId;
     action.materialAssetId = a_materialId;
+    action.isDecal = a_isDecal;
     a_actions.push_back(std::move(action));
 }
 
@@ -385,7 +388,12 @@ const ModelAsset *material_model(const SceneObjectDescriptor &a_object, const Ed
 {
     const auto clips = a_context.selectedModelClips;
     const auto *none = a_context.text("None", "なし");
-    const auto *preview = a_value && *a_value < clips.size() ? clips[*a_value].name.c_str() : none;
+    const auto *preview = none;
+    if (a_value)
+    {
+        preview = *a_value < clips.size() ? clips[*a_value].name.c_str()
+                                         : a_context.text("Missing Clip", "クリップなし");
+    }
     if (!ImGui::BeginCombo(a_id, preview))
     {
         return false;
@@ -411,9 +419,35 @@ const ModelAsset *material_model(const SceneObjectDescriptor &a_object, const Ed
     return changed;
 }
 
+/// @brief 連続ドラッグでは数値を UI に保持し、終了時だけ Scene 再構築と Undo 登録を要求する
+bool drag_animation_value(EditorUiState &a_state, const char *a_label, float *a_value, float a_speed,
+                          float a_min, float a_max, const char *a_format, ImGuiSliderFlags a_flags)
+{
+    const auto id = ImGui::GetID(a_label);
+    const bool pending = a_state.animationInputId == id;
+    float value = pending ? a_state.animationInputValue : *a_value;
+    const bool changed = ImGui::DragFloat(a_label, &value, a_speed, a_min, a_max, a_format, a_flags);
+    if (ImGui::IsItemActive())
+    {
+        a_state.animationInputId = id;
+        a_state.animationInputValue = value;
+        return false;
+    }
+    if (pending)
+    {
+        a_state.animationInputId = 0;
+    }
+    if ((!changed && (!pending || !ImGui::IsItemDeactivatedAfterEdit())) || value == *a_value)
+    {
+        return false;
+    }
+    *a_value = value;
+    return true;
+}
+
 /// @brief Scene View の姿勢を見ながら、Play 開始時の Object 固有の再生条件を設定する
 void draw_animation_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                              std::vector<EditorAction> &a_actions)
+                              EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
     if (a_context.selectedModelClips.empty())
     {
@@ -422,6 +456,59 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
     auto mesh = *a_object.mesh;
     auto animation = mesh.animation.value_or(AnimationPlayback{});
     ImGui::Separator();
+    auto useLocomotion = mesh.locomotion.has_value();
+    draw_inspector_field_label(a_context.text("Locomotion", "移動アニメーション"));
+    bool locomotionChanged = ImGui::Checkbox("##Locomotion", &useLocomotion);
+    if (useLocomotion)
+    {
+        auto locomotion = mesh.locomotion.value_or(AnimationLocomotion{});
+        const auto clips = a_context.selectedModelClips;
+        const std::array labels{a_context.text("Idle", "待機"), a_context.text("Walk", "歩行"),
+                                a_context.text("Run", "走行")};
+        for (std::size_t index = 0; index < labels.size(); ++index)
+        {
+            EditorIdScope stateId(labels[index]);
+            auto &state = locomotion.clips[index];
+            if (!mesh.locomotion && state >= clips.size())
+            {
+                state = static_cast<std::uint16_t>(clips.size() - 1);
+            }
+            std::optional<std::uint16_t> clip{state};
+            draw_inspector_field_label(labels[index]);
+            if (select_animation_clip(a_context, "##StateClip", clip, false))
+            {
+                state = *clip;
+                locomotionChanged = true;
+            }
+        }
+        draw_inspector_field_label(a_context.text("Walk at (m/s)", "歩行速度（m/s）"));
+        locomotionChanged = drag_animation_value(a_state, "##WalkSpeed", &locomotion.walkSpeed, 0.01f, 0.01f,
+                            std::nextafter(locomotion.runSpeed, 0.0f), "%.2f", ImGuiSliderFlags_AlwaysClamp) ||
+                            locomotionChanged;
+        draw_inspector_field_label(a_context.text("Run at (m/s)", "走行速度（m/s）"));
+        locomotionChanged = drag_animation_value(a_state, "##RunSpeed", &locomotion.runSpeed, 0.01f,
+                            std::nextafter(locomotion.walkSpeed, (std::numeric_limits<float>::max)()),
+                            (std::numeric_limits<float>::max)(), "%.2f", ImGuiSliderFlags_AlwaysClamp) ||
+                            locomotionChanged;
+        draw_inspector_field_label(a_context.text("Blend Time (s)", "遷移時間（秒）"));
+        locomotionChanged = drag_animation_value(a_state, "##LocomotionBlend", &locomotion.blendSeconds, 0.01f, 0.0f, 60.0f,
+                            "%.3f", ImGuiSliderFlags_AlwaysClamp) || locomotionChanged;
+        mesh.locomotion = locomotion;
+    }
+    else
+    {
+        mesh.locomotion.reset();
+    }
+    if (locomotionChanged)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = mesh;
+    }
+    if (useLocomotion)
+    {
+        return;
+    }
+
     auto useCustom = mesh.animation.has_value();
     draw_inspector_field_label(a_context.text("Custom Playback", "個別再生"));
     bool changed = ImGui::Checkbox("##CustomPlayback", &useCustom);
@@ -437,13 +524,13 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
         const auto &clips = a_context.selectedModelClips;
         const auto duration = clips[(std::min)(static_cast<std::size_t>(animation.clip), clips.size() - 1)].durationSeconds;
         draw_inspector_field_label(a_context.text("Start (s)", "開始位置（秒）"));
-        if (ImGui::DragFloat("##AnimationStart", &animation.startSeconds, 0.01f, 0.0f, duration, "%.3f",
+        if (drag_animation_value(a_state, "##AnimationStart", &animation.startSeconds, 0.01f, 0.0f, duration, "%.3f",
                              ImGuiSliderFlags_AlwaysClamp))
         {
             changed = true;
         }
         draw_inspector_field_label(a_context.text("Speed", "速度"));
-        changed = ImGui::DragFloat("##AnimationSpeed", &animation.speed, 0.01f, 0.0f, 16.0f, "%.2f",
+        changed = drag_animation_value(a_state, "##AnimationSpeed", &animation.speed, 0.01f, 0.0f, 16.0f, "%.2f",
                                    ImGuiSliderFlags_AlwaysClamp) || changed;
         draw_inspector_field_label(a_context.text("Play on Start", "開始時に再生"));
         changed = ImGui::Checkbox("##AnimationPlay", &animation.isPlaying) || changed;
@@ -456,7 +543,7 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
             if (animation.fromClip)
             {
                 draw_inspector_field_label(a_context.text("Blend Time (s)", "遷移時間（秒）"));
-                changed = ImGui::DragFloat("##BlendTime", &animation.transitionSeconds, 0.01f, 0.0f, 60.0f, "%.3f",
+                changed = drag_animation_value(a_state, "##BlendTime", &animation.transitionSeconds, 0.01f, 0.0f, 60.0f, "%.3f",
                                            ImGuiSliderFlags_AlwaysClamp) || changed;
             }
             else
@@ -574,8 +661,10 @@ void draw_material_slot_inspector(const SceneObjectDescriptor &a_object, const M
 void draw_material_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                              EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit)
 {
-    if (!a_object.mesh)
+    if (!a_object.mesh && !a_object.material)
+    {
         return;
+    }
     const std::string_view id = a_object.material ? std::string_view(a_object.material->assetId) : std::string_view{};
     const auto found = std::ranges::find(a_context.materials, id, &EditorMaterialChoice::assetId);
     const char *defaultLabel = a_context.text("Default", "既定");
@@ -595,7 +684,7 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
     if (draw_inspector_reference("##Material", defaultLabel, value, ScriptAssetKind::Material, {}, a_context,
                                  a_state, a_canEdit))
     {
-        request_material(a_actions, a_object.objectId, value.text);
+        request_material(a_actions, a_object.objectId, value.text, !a_object.mesh);
     }
     draw_material_edit_button(a_context, a_state, value.text);
 }
@@ -639,7 +728,7 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
         emit_editor_action(a_actions, EditorActionKind::AddComponent, a_object.objectId);
         a_actions.back().component = a_kind;
     };
-    if (!a_object.mesh && ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）")))
+    if (!a_object.mesh && !a_object.material && ImGui::MenuItem(a_context.text("Mesh (Cube)", "メッシュ（キューブ）")))
     {
         request(EditorComponentKind::Mesh);
     }
@@ -691,9 +780,10 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
     };
     const auto *model = material_model(a_object, a_context);
     const bool hasSlots = model && !model->materialSlots.empty();
-    if (!hasSlots && !a_object.material && ImGui::BeginMenu(a_context.text("Material", "マテリアル"),
-                                               a_object.mesh && a_context.canManageAssets &&
-                                                   !a_context.materials.empty()))
+    const char *materialLabel = a_object.mesh ? a_context.text("Material", "マテリアル")
+                                              : a_context.text("Decal", "デカール");
+    if (!hasSlots && !a_object.material &&
+        ImGui::BeginMenu(materialLabel, a_context.canManageAssets && !a_context.materials.empty()))
     {
         const MenuScope menu;
         for (const auto &choice : a_context.materials)
@@ -703,7 +793,7 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
             ImGui::PopID();
             if (selected)
             {
-                request_material(a_actions, a_object.objectId, choice.assetId);
+                request_material(a_actions, a_object.objectId, choice.assetId, !a_object.mesh);
             }
         }
     }
@@ -938,6 +1028,13 @@ void draw_collider_inspector(const SceneObjectDescriptor &a_object, const Editor
         draw_inspector_field_label(a_context.text("Is Trigger", "トリガー"));
         changed = ImGui::Checkbox("##ColliderTrigger", &value.isTrigger) || changed;
     }
+    int layer = value.layer;
+    draw_inspector_field_label(a_context.text("Collision Layer", "衝突レイヤー"));
+    if (ImGui::DragInt("##ColliderLayer", &layer, 1.0f, 0, 31, "%d", ImGuiSliderFlags_AlwaysClamp))
+    {
+        value.layer = static_cast<std::uint8_t>(layer);
+        changed = true;
+    }
     if (changed)
     {
         emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
@@ -991,8 +1088,8 @@ void draw_point_light_inspector(const SceneObjectDescriptor &a_object, const Edi
     changed = ImGui::Checkbox("##PointCastsShadow", &light.castsShadow) || changed;
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
     {
-        ImGui::SetTooltip("%s", a_context.text("One point light can cast shadows in this scene.",
-                                              "このシーンで影を落とせる点光源は1つです。"));
+        ImGui::SetTooltip("%s", a_context.text("Up to 16 point lights share the shadow atlas.",
+                                              "影が有効な点光源から最大16灯でアトラスを分割します。"));
     }
     if (changed)
     {
@@ -1016,8 +1113,8 @@ void draw_directional_light_inspector(const SceneObjectDescriptor &a_object, con
     changed = ImGui::Checkbox("##DirectionalCastsShadow", &light.castsShadow) || changed;
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
     {
-        ImGui::SetTooltip("%s", a_context.text("One directional light can cast shadows in this scene.",
-                                              "このシーンで影を落とせる平行光源は1つです。"));
+        ImGui::SetTooltip("%s", a_context.text("Up to 16 directional lights share the shadow atlas.",
+                                              "影が有効な平行光源から最大16灯でアトラスを分割します。"));
     }
     if (changed)
     {
@@ -1044,8 +1141,8 @@ void draw_spot_light_inspector(const SceneObjectDescriptor &a_object, const Edit
     changed = ImGui::Checkbox("##SpotCastsShadow", &light.castsShadow) || changed;
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
     {
-        ImGui::SetTooltip("%s", a_context.text("One spot light can cast shadows in this scene.",
-                                              "このシーンで影を落とせるスポットライトは1つです。"));
+        ImGui::SetTooltip("%s", a_context.text("Up to 64 spot lights share the shadow atlas.",
+                                              "影が有効なスポットライトから最大64灯でアトラスを分割します。"));
     }
     if (changed)
     {
@@ -1207,7 +1304,7 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
         }
         else
         {
-            draw_animation_inspector(a_object, a_context, a_actions);
+            draw_animation_inspector(a_object, a_context, a_state, a_actions);
         }
     }, canRemove ? &keepMesh : nullptr, [&] { return *a_object.mesh; });
     if (!keepMesh)
@@ -1305,14 +1402,15 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     const auto *model = material_model(a_object, a_context);
     const bool hasSlots = model && !model->materialSlots.empty();
     bool keepMaterial = true;
-    drawSection(a_object.mesh.has_value() && !hasSlots,
-        a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial"),
+    drawSection((a_object.mesh || a_object.material) && !hasSlots,
+        a_object.mesh ? a_context.text("Material###InspectorMaterial", "マテリアル###InspectorMaterial")
+                      : a_context.text("Decal###InspectorDecal", "デカール###InspectorDecal"),
         [&] { draw_material_inspector(a_object, a_context, a_state, a_actions, canEdit && a_context.canManageAssets); },
         canRemove && a_context.canManageAssets && a_object.material ? &keepMaterial : nullptr,
         [&] { return a_object.material.value_or(SceneMaterialDescriptor{}); });
     if (!keepMaterial)
     {
-        request_material(a_actions, a_object.objectId, {});
+        request_material(a_actions, a_object.objectId, {}, !a_object.mesh);
     }
     drawSection(hasSlots || !a_object.materialSlotOverrides.empty(),
         a_context.text("Material Slots###InspectorMaterialSlots", "マテリアルスロット###InspectorMaterialSlots"),
@@ -1357,7 +1455,9 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
         // Editor と Play の入力 Scope を分離し、終了時に編集中の値を保存正本へ反映しない
         const auto inputId = a_state.wasPlaying ? a_state.playTransform.activeInputId : a_state.activeInputId;
         if (inputId && ImGui::GetActiveID() == inputId)
+        {
             ImGui::ClearActiveID();
+        }
         a_state.playTransform = {};
         a_state.hasEdit = false;
         a_state.activeField = -1;
@@ -1378,7 +1478,9 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
             }
     }
     if (!a_context.isPlaying)
+    {
         synchronize_input(a_document, a_state, object);
+    }
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
     const float height = (std::max)(a_context.displayHeight, 1.0f);

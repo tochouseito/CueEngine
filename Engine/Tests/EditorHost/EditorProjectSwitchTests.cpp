@@ -47,7 +47,9 @@ std::string read(cue::IFileSystem &a_files, const cue::Path &a_file)
 {
     auto bytes = a_files.read_all(a_file, 65536);
     if (!bytes.has_value())
+    {
         return {};
+    }
     const auto &data = *bytes.try_value();
     return std::string(data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size());
 }
@@ -79,7 +81,9 @@ class BuildFixture final : public cue::IGameBuildService
     {
         ++configureRequests;
         if (a_purpose != cue::GameBuildPurpose::IdeProject || failConfigure)
+        {
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Test.configure_rejected"});
+        }
         current = {};
         current.state = cue::GameBuildState::Configuring;
         current.target = a_target;
@@ -152,8 +156,9 @@ bool make_project(cue::IFileSystem &a_files, const cue::Path &a_root, std::strin
            write(a_files, joined(a_root, "Project.cueproj"), descriptor);
 }
 
-/// @brief 外部入力・Logger 出力を分離し、実 WARP の Worker / Single 構成を同じ契約で作る
+/// @brief 外部入力・Logger 出力を分離し、選択した Adapter の Worker / Single 構成を同じ契約で作る
 cue::EditorHostConfig host_config(cue::tests::TemporaryFiles &a_fixture, bool a_useWorkers,
+                                  cue::dx12::AdapterSelection a_adapter,
                                   std::unique_ptr<cue::IFileSystem> a_files)
 {
     cue::EditorHostConfig config;
@@ -170,9 +175,9 @@ cue::EditorHostConfig host_config(cue::tests::TemporaryFiles &a_fixture, bool a_
     config.storage.logsOverride = joined(a_fixture.root, "Logs");
     config.storage.shaderCacheOverride = joined(a_fixture.root, "ShaderCache");
     config.storage.psoCacheOverride = joined(a_fixture.root, "PsoCache");
-    config.createBackend = [](cue::IFileSystem *a_files, cue::Clock &a_clock)
+    config.createBackend = [a_adapter](cue::IFileSystem *a_files, cue::Clock &a_clock)
     {
-        auto backend = cue::dx12::DX12Backend::create(cue::dx12::AdapterSelection::Warp, {}, a_files, &a_clock);
+        auto backend = cue::dx12::DX12Backend::create(a_adapter, {}, a_files, &a_clock);
         return backend.has_value() ? cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value())
                                    : cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
     };
@@ -186,13 +191,15 @@ bool step_frames(cue::EditorHost &a_host, unsigned a_count = 6)
     {
         auto result = a_host.step();
         if (!result.has_value() || !*result.try_value())
+        {
             return false;
+        }
     }
     return true;
 }
 
 /// @brief 未選択から複数 Project を再読込し、失敗・Busy・旧 Build の失効を確認する
-int test_switching(bool a_useWorkers)
+int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
 {
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated && fixture.files);
@@ -215,7 +222,7 @@ int test_switching(bool a_useWorkers)
     auto *observedFiles = probe.get();
     auto builder = std::make_unique<BuildFixture>();
     auto *observedBuild = builder.get();
-    auto config = host_config(fixture, a_useWorkers, std::move(probe));
+    auto config = host_config(fixture, a_useWorkers, a_adapter, std::move(probe));
     config.gameBuildService = std::move(builder);
     cue::EditorHost host(std::move(config));
     CHECK(!host.request_open_project(first).has_value());
@@ -333,7 +340,7 @@ int test_switching(bool a_useWorkers)
     CHECK(host.scene()->descriptor().name == "Reloaded A");
     CHECK(host.shutdown().has_value());
     CHECK(!host.can_open_project() && !host.request_open_project(second).has_value());
-    auto reopenedConfig = host_config(fixture, a_useWorkers, nullptr);
+    auto reopenedConfig = host_config(fixture, a_useWorkers, a_adapter, nullptr);
     cue::EditorHost reopened(std::move(reopenedConfig));
     CHECK(reopened.initialize().has_value());
     CHECK(reopened.request_open_project(first).has_value() && step_frames(reopened));
@@ -343,7 +350,7 @@ int test_switching(bool a_useWorkers)
 }
 
 /// @brief 未保存の旧 Document を保存・破棄・取消した場合だけ切替が進むことを確認する
-int test_dirty_document(bool a_useWorkers, bool a_shouldSave)
+int test_dirty_document(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers, bool a_shouldSave)
 {
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated && fixture.files);
@@ -360,7 +367,7 @@ int test_dirty_document(bool a_useWorkers, bool a_shouldSave)
     CHECK(project.has_value());
     auto probe = std::make_unique<cue::tests::FileSystemProbe>(files);
     auto *observedFiles = probe.get();
-    auto config = host_config(fixture, a_useWorkers, std::move(probe));
+    auto config = host_config(fixture, a_useWorkers, a_adapter, std::move(probe));
     config.project = project.take_value();
     // Scene を明示しない Library 起動は、新規で未保存だが保存先が既知の Document を用意する
     cue::EditorHost host(std::move(config));
@@ -407,7 +414,7 @@ int test_dirty_document(bool a_useWorkers, bool a_shouldSave)
 }
 
 /// @brief 外部 Checkout で未保存確認を取り消し、切替先を保存せずに読み込む
-int test_git_checkout(bool a_useWorkers)
+int test_git_checkout(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
 {
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated && fixture.files);
@@ -428,7 +435,7 @@ int test_git_checkout(bool a_useWorkers)
     CHECK(project.has_value());
     auto probe = std::make_unique<cue::tests::FileSystemProbe>(files);
     auto *observed = probe.get();
-    auto config = host_config(fixture, a_useWorkers, std::move(probe));
+    auto config = host_config(fixture, a_useWorkers, a_adapter, std::move(probe));
     config.project = project.take_value();
     auto builder = std::make_unique<BuildFixture>();
     auto *observedBuild = builder.get();
@@ -468,14 +475,20 @@ int test_git_checkout(bool a_useWorkers)
 } // namespace
 
 /// @brief Single / Worker の両方で、同一 Editor Process の Project 再読込と保存境界を検証する
-int main()
+int main(int a_count, char **a_args)
 {
+    // 既定の WARP 検証を維持し、実 GPU の再検証ではソフトウェアへの代替を許さない
+    CHECK(a_count == 1 || (a_count == 2 && std::string_view(a_args[1]) == "--hardware"));
+    const auto adapter = a_count == 2 ? cue::dx12::AdapterSelection::HardwareOnly : cue::dx12::AdapterSelection::Warp;
     for (const bool useWorkers : {false, true})
     {
-        CHECK(test_switching(useWorkers) == 0);
-        CHECK(test_dirty_document(useWorkers, true) == 0);
-        CHECK(test_dirty_document(useWorkers, false) == 0);
-        CHECK(test_git_checkout(useWorkers) == 0);
+        std::fprintf(stderr, "ProjectSwitch workers=%d switch\n", useWorkers);
+        CHECK(test_switching(adapter, useWorkers) == 0);
+        std::fprintf(stderr, "ProjectSwitch workers=%d save and discard\n", useWorkers);
+        CHECK(test_dirty_document(adapter, useWorkers, true) == 0);
+        CHECK(test_dirty_document(adapter, useWorkers, false) == 0);
+        std::fprintf(stderr, "ProjectSwitch workers=%d checkout\n", useWorkers);
+        CHECK(test_git_checkout(adapter, useWorkers) == 0);
     }
     return 0;
 }

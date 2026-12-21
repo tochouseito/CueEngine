@@ -67,6 +67,14 @@ int main()
     {
         return 3;
     }
+    // 詳細な CPU Set を使えない動作でも OS の稼働数を超えず、実行可能な CPU が残る
+    const auto fallback = cue::query_windows_environment(cue::WindowsCpuDiscovery::AffinityOnly);
+    if (!fallback.has_value() || !fallback.try_value()->usesCpuSetFallback ||
+        !fallback.try_value()->logicalCpuCount ||
+        fallback.try_value()->logicalCpuCount > GetActiveProcessorCount(ALL_PROCESSOR_GROUPS))
+    {
+        return 6;
+    }
     if (GetActiveProcessorGroupCount() == 1)
     {
         const ScopedProcessAffinity affinity;
@@ -78,6 +86,12 @@ int main()
         if (!constrained.has_value() || constrained.try_value()->logicalCpuCount != 1)
         {
             return 5;
+        }
+        // Affinity のみでの起動でも 1 CPU 制限下では不要な Worker を増やさない
+        const auto single = cue::query_windows_environment(cue::WindowsCpuDiscovery::AffinityOnly);
+        if (!single.has_value() || !single.try_value()->usesCpuSetFallback || single.try_value()->logicalCpuCount != 1)
+        {
+            return 7;
         }
     }
     return 0;

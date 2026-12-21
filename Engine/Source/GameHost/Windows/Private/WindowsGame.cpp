@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -34,8 +35,11 @@
 #include <Platform/Windows/WindowsPlatform.h>
 #include <RHI/BackendFactory.h>
 #include <Scene/Scene.h>
+#include <SceneRender/SceneHardware.h>
 #include <SceneRender/SceneRenderer.h>
+#include <SceneRender/SceneResolution.h>
 #include <ScriptRuntime/ScriptModule.h>
+#include <WindowsHost/GameFramePolicy.h>
 #include <WindowsHost/SceneAssets.h>
 #include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
@@ -72,16 +76,24 @@ Result<Scene> load_packed_scene(ProductPack &a_source, std::string_view a_id, st
 {
     auto id = AssetId::parse(a_id, AssetKind::Scene);
     if (!id.has_value())
+    {
         return Result<Scene>::failure(*id.try_error());
+    }
     auto loaded = a_source.resources->load_scene(*id.try_value(), a_stop);
     if (!loaded.has_value())
+    {
         return Result<Scene>::failure(*loaded.try_error());
+    }
     auto entry = a_source.pack->lookup(*id.try_value());
     if (!entry.has_value())
+    {
         return Result<Scene>::failure(*entry.try_error());
+    }
     auto scene = Scene::parse_packed((*loaded.try_value())->bytes(), *id.try_value(), (*entry.try_value())->dependencies);
     if (scene.has_value())
+    {
         a_source.startupScene = loaded.take_value();
+    }
     return scene;
 }
 
@@ -96,10 +108,14 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
         // 配布済み V1 App の Scene は従来の相対 Path から読む。描画依存は共通 Loader に渡す
         auto file = a_directory.join(a_startup.startupScene);
         if (!file.has_value())
+        {
             return contentResult::failure(*file.try_error());
+        }
         auto scene = Scene::load(a_files, *file.try_value());
         if (!scene.has_value())
+        {
             return contentResult::failure(*scene.try_error());
+        }
         looseScene.emplace(scene.take_value());
     }
 
@@ -113,24 +129,34 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
     auto source = std::make_unique<ProductPack>();
     auto allocator = MemoryAllocator::create();
     if (!allocator.has_value())
+    {
         return contentResult::failure(*allocator.try_error());
+    }
     source->allocator = allocator.take_value();
     auto pack = open_product_asset_pack(a_files, a_directory, needsPack, *source->allocator, a_stop);
     if (!pack.has_value())
+    {
         return contentResult::failure(*pack.try_error());
+    }
     source->pack = pack.take_value();
     auto resources = create_product_resource_manager(source->pack.get(), source->cpuJobs);
     if (!resources.has_value())
+    {
         return contentResult::failure(*resources.try_error());
+    }
     source->resources = resources.take_value();
 
     auto scene = looseScene ? Result<Scene>::success(std::move(*looseScene))
                             : load_packed_scene(*source, a_startup.startupSceneAssetId, a_stop);
     if (!scene.has_value())
+    {
         return contentResult::failure(*scene.try_error());
+    }
     auto assets = load_product_assets(*scene.try_value(), *source->resources, a_stop);
     if (!assets.has_value())
+    {
         return contentResult::failure(*assets.try_error());
+    }
     source->startupAssets = assets.take_value();
     source->startupSkybox = scene.try_value()->descriptor().skybox;
 
@@ -140,7 +166,9 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
         // 固定描画経路が使用する Cook 済み Shader を Backend の生成前に用意する
         auto loaded = source->pack->read_shaders();
         if (!loaded.has_value())
+        {
             return contentResult::failure(*loaded.try_error());
+        }
         shaders = std::make_shared<const std::vector<CookedShader>>(loaded.take_value());
     }
     return contentResult::success({scene.take_value(), std::move(shaders), std::move(source)});
@@ -151,7 +179,9 @@ Result<void> start_runtime_resources(ProductPack &a_source, JobSystem *a_cpuJobs
 {
     auto factory = create_windows_thread_factory();
     if (!factory.has_value())
+    {
         return Result<void>::failure(*factory.try_error());
+    }
     a_source.cpuJobs = a_cpuJobs;
     return a_source.resources->start_async(**factory.try_value(),
         {.maxQueued = a_startup.streamingMaxQueued, .maxCachedBytes = a_startup.streamingCpuCacheBytes});
@@ -168,10 +198,14 @@ Result<void> validate_legacy_shader_files(IFileSystem &a_files, const Path &a_di
     {
         auto file = a_directory.join(name);
         if (!file.has_value())
+        {
             return Result<void>::failure(*file.try_error());
+        }
         auto info = a_files.stat(*file.try_value());
         if (!info.has_value())
+        {
             return Result<void>::failure(*info.try_error());
+        }
         if (!*info.try_value() || (**info.try_value()).type != FileType::Regular)
             return Result<void>::failure(
                 {ErrorCategory::InvalidArgument, "GameApp.resource_missing:" + file.try_value()->utf8()});
@@ -220,21 +254,34 @@ void report_script(std::uint32_t a_severity, std::string_view a_message)
 Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScriptGetModuleFunction a_entry,
                                                    AppValidationMetrics &a_metrics, ResourceManager &a_resources,
                                                    InputActionMap a_inputActions,
-                                                   SceneLoadingConfig a_loading = {})
+                                                   SceneLoadingConfig a_loading = {}, ScriptDisplayState *a_display = nullptr)
 {
     using sessionResult = Result<std::unique_ptr<GameSession>>;
     auto module = RuntimeGameModule::from_static(a_entry);
     if (!module.has_value())
+    {
         return sessionResult::failure(*module.try_error());
+    }
     a_metrics.isStaticRegistration = true;
+    auto audio = create_windows_session_audio(&a_resources);
+    if (a_display)
+    {
+        // start() からも出力の有無を判定できるようにしてから Session へ所有権を渡す
+        HardwareManager hardware(a_display->hardware);
+        hardware.update_audio(audio && audio->has_output());
+        a_display->hardware = hardware.snapshot();
+    }
     auto session = GameSession::create(a_scene, module.take_value(), report_script, &a_resources,
-                                       std::move(a_loading), std::move(a_inputActions),
-                                       create_windows_session_audio(&a_resources));
+                                       std::move(a_loading), std::move(a_inputActions), std::move(audio), a_display);
     if (!session.has_value())
+    {
         return session;
+    }
     auto snapshot = (*session.try_value())->snapshot();
     if (!snapshot.has_value())
+    {
         return sessionResult::failure(*snapshot.try_error());
+    }
     observe_app_snapshot(a_metrics, *snapshot.try_value());
     return session;
 }
@@ -254,6 +301,15 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     std::vector<SceneMaterialDesc> preparedMaterials;
     RuntimeSceneTextures textures;
     // 停止時に Session が未公開の Scene を取り消すため、Renderer と捕捉先を先に構築する
+    // 製品では World と Window の Owner が同一。更新中は要求値だけを変更する
+    ScriptDisplayState display{a_startup.display};
+    std::uint64_t appliedRevision = 0;
+    std::optional<DisplaySettings> previousDisplay;
+    std::optional<std::chrono::steady_clock::time_point> confirmationDeadline;
+    bool confirmDisplay = false;
+    bool cancelDisplay = false;
+    bool toggleFullscreen = false;
+    bool applyingDisplay = false;
     std::unique_ptr<GameSession> session;
     WindowsGameInput input;
     dx12::DX12PipelineManager *pipelines = nullptr;
@@ -262,13 +318,14 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     AppValidationImage capture;
     std::optional<Error> captureFailure;
     WindowsHost *windowHost = nullptr;
+    SceneResolution resolution;
+    std::atomic<float> renderScale{a_startup.postProcess.renderScale};
     WindowsHostConfig config;
     config.window = {a_startup.windowTitle, {a_startup.windowWidth, a_startup.windowHeight}};
     // 初期の製品 Host は World Owner を Main と Update で共用し、Thread 移譲を行わない
-    config.frame = {1, false, a_startup.targetFramesPerSecond};
-    config.gpu.resourceFrameCount = 1;
-    config.gpu.maxFramesInFlight = 1;
-    config.simulation.frequencyHz = 60;
+    configure_game_frames(config, a_startup.targetFramesPerSecond, PhysicsSettings{}.maxWorkers);
+    config.presentation.isVSyncEnabled = display.settings.isVSyncEnabled;
+    config.presentation.isTearingAllowed = display.settings.isTearingAllowed;
     config.storage.mode = StorageMode::Product;
     config.storage.applicationName = a_startup.applicationName;
     config.isStartupGraphPreparedInBackground = !a_startup.startupSceneAssetId.empty();
@@ -280,6 +337,19 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             if (a_message.message == WM_SETFOCUS)
             {
                 input.set_captured(true);
+            }
+            if (a_message.message == WM_SYSKEYDOWN && a_message.wParam == VK_RETURN &&
+                (a_message.lParam & (1LL << 29)) && !(a_message.lParam & (1LL << 30)))
+            {
+                toggleFullscreen = true;
+                return WindowsMessageResult{true, 0};
+            }
+            if (confirmationDeadline && a_message.message == WM_KEYDOWN &&
+                (a_message.wParam == VK_RETURN || a_message.wParam == VK_ESCAPE))
+            {
+                confirmDisplay = a_message.wParam == VK_RETURN;
+                cancelDisplay = !confirmDisplay;
+                return WindowsMessageResult{true, 0};
             }
             input.handle(a_message);
             return WindowsMessageResult{};
@@ -295,7 +365,9 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     config.callbacks.prepareStartupContent = [&](std::stop_token a_stop)
     {
         if (a_stop.stop_requested())
+        {
             return Result<void>::success();
+        }
         const auto started = std::chrono::steady_clock::now();
         auto loaded = load_startup_content(a_files, a_directory, a_startup, a_stop);
         if (!loaded.has_value())
@@ -308,40 +380,53 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             return Result<void>::failure(error);
         }
         if (a_stop.stop_requested())
+        {
             return Result<void>::success();
+        }
         auto validated = validate_startup_content(a_files, a_directory, *loaded.try_value());
         if (!validated.has_value())
+        {
             return validated;
+        }
         assetPreparationDuration = std::chrono::steady_clock::now() - started;
         // Worker は CPU の所有値だけを書き、Main は Worker の回収後に読み取る
         if (!a_stop.stop_requested())
+        {
             content.emplace(loaded.take_value());
+        }
         return Result<void>::success();
     };
     config.callbacks.createBackend = [&, storageConfig = config.storage](IFileSystem *a_fileSystem, Clock &a_clock)
     {
         using backendResult = Result<std::unique_ptr<IBackend>>;
         if (!content)
+        {
             return backendResult::failure({ErrorCategory::InvalidState, "GameApp.startup_content.unavailable"});
+        }
         const auto &shaders = content->shaders;
-        if (!a_options.isWarp && !shaders)
-            return create_backend(a_fileSystem, &a_clock);
 
         // 通常起動は製品ごとのユーザー領域を使う。自動検証は明示した一時 Directory 内だけに書く
         Path cacheDirectory;
         if (shaders && a_options.pipelineCacheDirectory)
+        {
             cacheDirectory = *a_options.pipelineCacheDirectory;
+        }
         else if (shaders && !a_options.isRequested)
         {
             auto storage = resolve_storage_paths(a_files, storageConfig);
             if (!storage.has_value())
+            {
                 return backendResult::failure(*storage.try_error());
+            }
             cacheDirectory = std::move(storage.try_value()->psoCache);
         }
-        const auto selection = a_options.isWarp ? dx12::AdapterSelection::Warp : dx12::AdapterSelection::HardwarePreferred;
+        // 製品は既定で実 GPU を要求し、検証で明示的に指定した場合だけ WARP を使う
+        const auto selection = a_options.isWarp ? dx12::AdapterSelection::Warp : dx12::AdapterSelection::HardwareOnly;
         auto backend = dx12::DX12Backend::create(selection, {}, a_fileSystem, &a_clock, shaders, cacheDirectory);
         if (!backend.has_value())
+        {
             return backendResult::failure(*backend.try_error());
+        }
         auto created = backend.take_value();
         pipelines = &created->get_resource_context()->get_pipeline_manager();
         return backendResult::success(std::move(created));
@@ -361,9 +446,17 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             fallbackCube.emplace(cube.take_value());
         }
         const auto *cube = assets.builtinCube ? assets.builtinCube.get() : &*fallbackCube;
-        auto created = create_scene_renderer(a_backend, cube, a_startup.streamingGpuTextureBytes);
+        SceneMemoryBudget budget;
+        budget.textureBytes = a_startup.streamingGpuTextureBytes;
+        if (a_startup.sceneResources.uploadMiB != 0)
+        {
+            budget.uploadBytes = a_startup.sceneResources.uploadMiB * 1024ull * 1024;
+        }
+        auto created = create_scene_renderer(a_backend, cube, budget);
         if (!created.has_value())
+        {
             return Result<void>::failure(*created.try_error());
+        }
         renderer = created.take_value();
         auto published = renderer->set_assets(assets.render.meshes, assets.render.materials);
         if (a_options.report)
@@ -400,29 +493,66 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         }
         return published;
     };
+    config.graph.reuseBudgetBytes = a_startup.sceneResources.reuseMiB * 1024ull * 1024;
     config.graph.configure = [&](FrameGraph &a_graph, FrameGraphResourceHandle)
     {
         // 製品 App では照明方式が起動時に固定され、Deferred の場合だけ GBuffer を構築する
         auto added = renderer->add_passes(
-            a_graph, {.enableDeferred = a_startup.lightingMode == SceneLightingMode::Deferred});
+            a_graph, {.enableDeferred = a_startup.lightingMode == SceneLightingMode::Deferred,
+                      .enablePostProcessing = a_startup.postProcess != ScenePostProcess{},
+                      .enableShadowAtlas = a_startup.sceneResources.enableShadowAtlas});
         return added.has_value() && a_options.image ? add_app_validation_capture(a_graph, capture) : std::move(added);
+    };
+    // 製品の Graph は Classic と VS を採用する。対応 GPU でも未収録の経路を利用可能と報告しない
+    const auto refreshHardware = [&]()
+    {
+        HardwareManager hardware(windowHost->hardware_snapshot());
+        hardware.resolve(HardwareFeature::AsyncFileRead, !a_files.uses_synchronous_read_fallback(), true);
+        auto next = resolve_scene_hardware(hardware.snapshot(), {});
+        // 出力喪失と初期化失敗を区別するため、Session 側の直前の状態を引き継ぐ
+        if (session)
+        {
+            const auto index = static_cast<std::size_t>(HardwareFeature::AudioOutput);
+            next.features[index] = display.hardware.features[index];
+            HardwareManager output(next);
+            output.update_audio(session->has_audio_output());
+            next = output.snapshot();
+        }
+        display.hardware = next;
     };
     config.callbacks.main = [&](std::uint64_t, std::stop_token)
     {
+        // Graph の計測は所有する Main で読み、Update には最新の倍率だけを公開する
+        if (a_startup.postProcess.dynamicResolution)
+        {
+            auto performance = windowHost->graph_performance();
+            if (!performance.has_value())
+            {
+                return Result<void>::failure(*performance.try_error());
+            }
+            renderScale.store(resolution.update(a_startup.postProcess, *performance.try_value()),
+                              std::memory_order_relaxed);
+        }
         if (session)
+        {
             return Result<void>::success();
+        }
         // I/O 成功後の最初の Frame で Owner Thread に World を構築する
         runtimeSource = std::move(content->source);
         if (runtimeSource->pack)
         {
             auto initializedJobs = windowHost->job_system();
             if (!initializedJobs.has_value())
+            {
                 return Result<void>::failure(*initializedJobs.try_error());
+            }
             assetJobs = *initializedJobs.try_value();
         }
         auto started = start_runtime_resources(*runtimeSource, assetJobs, a_startup);
         if (!started.has_value())
+        {
             return started;
+        }
         SceneLoadingConfig loading;
         loading.jobs = assetJobs;
         if (runtimeSource->pack)
@@ -442,6 +572,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
                 return Scene::parse_packed(a_resource.bytes(), *id.try_value(), (*entry.try_value())->dependencies);
             };
         }
+        loading.startupEffects = std::move(runtimeSource->startupAssets.effects);
         loading.startupModels = std::move(runtimeSource->startupAssets.models);
         loading.startupMaterials = std::move(runtimeSource->startupAssets.materials);
         const auto renderAssets = [](std::span<const std::shared_ptr<const ModelResource>> a_models,
@@ -460,9 +591,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             }
             for (const auto &material : a_materials)
             {
-                materials.push_back({material->material.assetId, material->material.baseColor, material->texture,
-                                     material->material.metallicRoughness, material->metallicRoughnessTexture,
-                                     effective_material_alpha(material->material)});
+                materials.push_back(make_scene_material_desc(*material));
             }
             return std::pair{std::move(meshes), std::move(materials)};
         };
@@ -501,10 +630,13 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             textures.cancel_scene_assets(*renderer);
             preparedMaterials.clear();
         };
+        refreshHardware();
         auto created = start_session(content->scene, a_entry, a_metrics, *runtimeSource->resources,
-                                     std::move(a_inputActions), std::move(loading));
+                                     std::move(a_inputActions), std::move(loading), &display);
         if (!created.has_value())
+        {
             return Result<void>::failure(*created.try_error());
+        }
         session = created.take_value();
         content.reset();
         return Result<void>::success();
@@ -512,26 +644,53 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     config.callbacks.simulationUpdate = [&](const SimulationStep &a_step, std::stop_token)
     {
         // 製品 Host の Simulation は Window と同じ Owner Thread。0 更新の Frame では入力を保持する
-        return session->update(std::chrono::duration_cast<std::chrono::nanoseconds>(a_step.deltaTime),
-                               input.take_frame());
+        refreshHardware();
+        // 確認中の Enter / Escape やポインターをゲームへ二重配送しない
+        auto frame = input.take_frame();
+        if (confirmationDeadline)
+        {
+            frame = {};
+            frame.didReset = true;
+        }
+        return session->update(std::chrono::round<std::chrono::nanoseconds>(a_step.deltaTime), frame);
     };
     config.callbacks.prepareFrame = [&](const FrameSimulationInfo &a_frame, std::stop_token)
     {
-        auto snapshot = session->snapshot();
+        auto snapshot = session->snapshot(a_startup.postProcess.needs_motion());
         if (!snapshot.has_value())
+        {
             return Result<void>::failure(*snapshot.try_error());
+        }
+        if (confirmationDeadline)
+        {
+            auto &widgets = snapshot.try_value()->gameUi;
+            const auto seconds = std::chrono::ceil<std::chrono::seconds>(
+                *confirmationDeadline - std::chrono::steady_clock::now()).count();
+            widgets.insert(widgets.begin(), {GameUiKind::Button, {0.15f, 0.04f, 0.7f, 0.08f},
+                               "表示設定を維持しますか？  Enter 決定 / Esc 戻す  " +
+                                   std::to_string((std::max)(seconds, 0LL)) + " 秒"});
+        }
         observe_app_snapshot(a_metrics, *snapshot.try_value());
+        const auto rejected = textures.budget_rejections();
         auto bound = textures.prepare_frame(*renderer, activeMaterials, *snapshot.try_value(), assetJobs,
-                                            runtimeSource->resources.get());
+                                            runtimeSource->resources.get(), session.get());
         if (!bound.has_value())
+        {
             return Result<void>::failure(*bound.try_error());
+        }
+        if (textures.budget_rejections() != rejected)
+        {
+            report_log("GameApp", "GPU の Texture 予算を超えたため、既定の描画へ戻します", LogLevel::Warning);
+        }
         SceneRenderViews views;
         views.lightingMode = a_startup.lightingMode;
         views.useScreenEdgeLod = a_startup.useScreenEdgeLod;
         views.useBillboardLod = a_startup.useBillboardLod;
         views.isVignetteEnabled = a_startup.isVignetteEnabled;
+        views.postProcess = a_startup.postProcess;
+        views.dynamicScale = renderScale.load(std::memory_order_relaxed);
         views.animationTimeSeconds = snapshot.try_value()->animationTimeSeconds;
-        if (const auto &skybox = runtimeSource->startupSkybox)
+        if (const auto &skybox = runtimeSource->startupSkybox; skybox && session->has_startup_scene())
         {
             views.skybox = runtimeSource->startupAssets.skybox;
             views.skyboxRotationRadians = skybox->rotationRadians;
@@ -601,7 +760,9 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     const auto startupStarted = std::chrono::steady_clock::now();
     auto initialized = host.initialize();
     if (!initialized.has_value())
+    {
         return initialized;
+    }
     // 従来の Host 初期化計測には、起動前に行っていた Asset の読込時間を含めない
     a_metrics.hostInitializationNanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startupStarted -
@@ -619,6 +780,18 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         a_metrics.startupPsoDiskSaveFailures = stats.diskSaveFailures;
         a_metrics.startupPsoCreationNanoseconds = stats.creationNanoseconds;
     }
+    // 排他への移行は Window の表示と初期化が完了した後に行う
+    // start() がすでに変更を要求していても、復帰先にはプロジェクトの起動値を使う
+    if (a_startup.display != host.display_settings())
+    {
+        auto queued = host.request_display_settings(a_startup.display);
+        if (!queued.has_value())
+        {
+            auto stopped = host.shutdown();
+            return stopped.has_value() ? std::move(queued) : std::move(stopped);
+        }
+        applyingDisplay = true;
+    }
     std::optional<Error> failure;
     while (true)
     {
@@ -629,7 +802,70 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             break;
         }
         if (!*stepped.try_value())
+        {
             break;
+        }
+        if (!host.has_pending_performance_settings())
+        {
+            if (applyingDisplay)
+            {
+                applyingDisplay = false;
+                // 切り替え中の update() から新しい要求が届いていれば、実効値で上書きしない
+                input.set_display(host.display_settings());
+                if (previousDisplay)
+                {
+                    confirmationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                }
+            }
+            if (appliedRevision == display.revision && display.settings != host.display_settings())
+            {
+                display.settings = host.display_settings();
+                input.set_display(display.settings);
+            }
+            if (confirmationDeadline && (confirmDisplay || cancelDisplay ||
+                                         std::chrono::steady_clock::now() >= *confirmationDeadline))
+            {
+                if (!confirmDisplay && previousDisplay)
+                {
+                    display.settings = *previousDisplay;
+                    ++display.revision;
+                    applyingDisplay = true;
+                }
+                previousDisplay.reset();
+                confirmationDeadline.reset();
+                confirmDisplay = cancelDisplay = false;
+            }
+            if (toggleFullscreen)
+            {
+                auto &value = display.settings;
+                value.mode = value.mode == DisplayMode::Windowed ? DisplayMode::Fullscreen : DisplayMode::Windowed;
+                value.refreshHz = 0;
+                value.isTearingAllowed = false;
+                ++display.revision;
+                toggleFullscreen = false;
+            }
+            if (appliedRevision != display.revision)
+            {
+                appliedRevision = display.revision;
+                const auto old = host.display_settings();
+                if (!applyingDisplay && !previousDisplay &&
+                    (old.mode != display.settings.mode || old.width != display.settings.width ||
+                     old.height != display.settings.height || old.monitor != display.settings.monitor ||
+                     old.refreshHz != display.settings.refreshHz || old.aspectWidth != display.settings.aspectWidth ||
+                     old.aspectHeight != display.settings.aspectHeight))
+                {
+                    previousDisplay = old;
+                }
+                auto queued = host.request_display_settings(display.settings);
+                if (!queued.has_value())
+                {
+                    failure = *queued.try_error();
+                    break;
+                }
+                applyingDisplay = true;
+                confirmationDeadline.reset();
+            }
+        }
         auto progress = host.frame_progress();
         if (!progress.has_value())
         {
@@ -647,7 +883,9 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
             }
         }
         if (a_options.maxFrames != 0 && a_metrics.completedRenders >= a_options.maxFrames)
+        {
             break;
+        }
     }
     // 停止処理でまとめて返す範囲を除き、実行中に回収した分だけを記録する
     if (meshPool)
@@ -659,17 +897,25 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     if (!stopped.has_value())
     {
         if (failure)
+        {
             report_failure(*stopped.try_error(), false);
+        }
         else
+        {
             failure = *stopped.try_error();
+        }
     }
     auto shutdown = stopSession();
     if (!shutdown.has_value())
     {
         if (failure)
+        {
             report_failure(*shutdown.try_error(), false);
+        }
         else
+        {
             failure = *shutdown.try_error();
+        }
     }
     a_metrics.textureBudgetRejections = textures.budget_rejections();
     if (!failure && captureFailure)
@@ -703,10 +949,14 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
         {
             auto directory = (*files.try_value())->executable_directory();
             if (!directory.has_value())
+            {
                 return Result<void>::failure(*directory.try_error());
+            }
             auto startup = load_game_startup(**files.try_value(), *directory.try_value());
             if (!startup.has_value())
+            {
                 return Result<void>::failure(*startup.try_error());
+            }
             if (startup.try_value()->platform != a_identity.platform ||
                 startup.try_value()->architecture != a_identity.architecture ||
                 startup.try_value()->configuration != a_identity.configuration)
@@ -723,23 +973,34 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
             // 検証専用起動は Window を作らず、製品と同じ Pack の読込と Scene の解決を確認する
             auto content = load_startup_content(**files.try_value(), *directory.try_value(), *startup.try_value(), {});
             if (!content.has_value())
+            {
                 return Result<void>::failure(*content.try_error());
+            }
             auto validated = validate_startup_content(**files.try_value(), *directory.try_value(), *content.try_value());
             if (!validated.has_value())
+            {
                 return validated;
+            }
             auto &source = *content.try_value()->source;
             auto started = start_runtime_resources(source, nullptr, *startup.try_value());
             if (!started.has_value())
+            {
                 return started;
+            }
+            ScriptDisplayState display{startup.try_value()->display};
             auto session = start_session(content.try_value()->scene, a_entry, metrics, *source.resources,
-                                         inputActions.take_value());
+                                         inputActions.take_value(), {}, &display);
             if (!session.has_value())
+            {
                 return Result<void>::failure(*session.try_error());
+            }
             auto stopped = (*session.try_value())->shutdown();
             auto drained = source.resources->shutdown();
             metrics.hasNormalShutdown = stopped.has_value() && drained.has_value();
             if (!stopped.has_value() && !drained.has_value())
+            {
                 report_failure(*drained.try_error(), false);
+            }
             return stopped.has_value() ? std::move(drained) : std::move(stopped);
         }();
         auto report = write_app_validation_report(**files.try_value(), *options.try_value(), metrics);
@@ -747,7 +1008,9 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
         {
             report_failure(*report.try_error(), !options.try_value()->isRequested);
             if (executed.has_value())
+            {
                 return 1;
+            }
         }
         if (!executed.has_value())
         {

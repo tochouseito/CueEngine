@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -28,6 +29,25 @@ struct AnimationPlayback final
            a_value.speed >= 0.0f && a_value.speed <= 16.0f &&
            std::isfinite(a_value.transitionSeconds) && a_value.transitionSeconds >= 0.0f &&
            (a_value.fromClip.has_value() || a_value.transitionSeconds == 0.0f);
+}
+
+/// @brief 移動速度で Idle・Walk・Run を選ぶ Object 固有の設定
+struct AnimationLocomotion final
+{
+    std::array<std::uint16_t, 3> clips{0, 1, 2};
+    float walkSpeed = 0.1f;
+    float runSpeed = 3.0f;
+    float blendSeconds = 0.2f;
+
+    /// @brief 同値の編集を Undo 履歴に追加しない
+    [[nodiscard]] bool operator==(const AnimationLocomotion &) const noexcept = default;
+};
+
+/// @brief 入力がちょうどしきい値と等しいときは速い方の状態へ移る
+[[nodiscard]] inline bool is_valid_animation_locomotion(const AnimationLocomotion &a_value) noexcept
+{
+    return a_value.walkSpeed > 0.0f && a_value.runSpeed > a_value.walkSpeed &&
+           std::isfinite(a_value.runSpeed) && std::isfinite(a_value.blendSeconds) && a_value.blendSeconds >= 0.0f;
 }
 
 /// @brief Update が確定した Object の経過時間と再生設定を二つの View へ渡す
