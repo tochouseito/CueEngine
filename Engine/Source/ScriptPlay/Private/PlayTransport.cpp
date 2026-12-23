@@ -28,12 +28,12 @@
 #include <Math/Vector2.h>
 #include <Scene/Scene.h>
 
+#include "PlayProtocol.h"
+
 namespace cue
 {
 namespace
 {
-constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 28;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -489,8 +489,8 @@ struct Endpoint final
             outgoing.size() - sent + k_headerBytes + a_payload.bytes.size() > k_maxQueueBytes)
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Play.queue_limit"});
         Writer header;
-        header.u32(k_magic);
-        header.u32(k_version);
+        header.u32(play_protocol::k_magic);
+        header.u32(play_protocol::k_version);
         header.u32(static_cast<std::uint32_t>(a_kind));
         header.u32(static_cast<std::uint32_t>(a_payload.bytes.size()));
         header.u64(session);
@@ -628,7 +628,8 @@ struct Endpoint final
             const auto length = header.u32();
             const auto id = header.u64();
             const auto request = header.u64();
-            if (magic != k_magic || version != k_version || id != session || length > k_maxMessageBytes)
+            if (magic != play_protocol::k_magic || version != play_protocol::k_version || id != session ||
+                length > k_maxMessageBytes)
             {
                 return Result<std::vector<Packet>>::failure({ErrorCategory::InvalidArgument, "Play.header"});
             }

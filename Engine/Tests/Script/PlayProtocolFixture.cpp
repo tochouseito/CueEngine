@@ -12,6 +12,8 @@
 // Shell API は Win32 の型宣言後に Include する
 #include <shellapi.h>
 
+#include <PlayProtocol.h>
+
 namespace
 {
 /// @brief Protocol の既知 Header を作る Test 用 Little Endian Writer
@@ -25,8 +27,8 @@ void append(std::vector<std::uint8_t> &a_bytes, std::uint64_t a_value, unsigned 
 void message(std::vector<std::uint8_t> &a_bytes, std::uint32_t a_kind, std::uint32_t a_length, std::uint64_t a_session,
              std::uint64_t a_request = 0, bool a_isValid = true)
 {
-    append(a_bytes, a_isValid ? 0x4355504c : 0, 4);
-    append(a_bytes, 27, 4);
+    append(a_bytes, a_isValid ? cue::play_protocol::k_magic : 0, 4);
+    append(a_bytes, cue::play_protocol::k_version, 4);
     append(a_bytes, a_kind, 4);
     append(a_bytes, a_length, 4);
     append(a_bytes, a_session, 8);
@@ -128,7 +130,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     if (pipe == INVALID_HANDLE_VALUE)
         return 1;
     std::vector<std::uint8_t> bytes;
-    if (module.find(L"large-metadata") != std::wstring::npos)
+    if (module.find(L"bad-protocol-version") != std::wstring::npos)
+    {
+        // Header の版だけを変え、本文の解釈よりも先に拒否されることを検査する
+        message(bytes, 101, 4, session);
+        append(bytes, 0, 4);
+        bytes[4] ^= 1;
+    }
+    else if (module.find(L"large-metadata") != std::wstring::npos)
     {
         std::vector<std::uint8_t> payload;
         append(payload, 256, 4);

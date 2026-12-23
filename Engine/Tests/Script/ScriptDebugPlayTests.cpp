@@ -13,10 +13,12 @@
 #include <Foundation/DisplaySettingsFormat.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Windows/WindowsFileSystem.h>
+#include <PlayProtocol.h>
 #include <Scene/Scene.h>
 #include <ScriptPlay/PlayServer.h>
 
 #include "../Support/DebugConnection.h"
+#include "../Support/RotateCubeCamera.h"
 
 namespace
 {
@@ -70,8 +72,8 @@ int test_untrusted_continue()
         const cue::HardwareSnapshot hardware{};
         for (const unsigned kind : {1u, 4u})
         {
-            append(bytes, 0x4355504c, 4);
-            append(bytes, 27, 4);
+            append(bytes, cue::play_protocol::k_magic, 4);
+            append(bytes, cue::play_protocol::k_version, 4);
             append(bytes, kind, 4);
             append(bytes, kind == 1 ? 12 + display.size() + hardware.features.size() * 8 : 0, 4);
             append(bytes, wrongSession && kind == 4 ? 732 : 731, 8);
@@ -111,6 +113,7 @@ cue::Result<cue::Scene> make_scene()
     object.transform = cue::math::floatTransform{};
     object.scripts = {{"6c78eb99-aee8-4602-9fba-66fa96080f99", "sample.RotateCube", 1, true, {}}};
     descriptor.objects.push_back(std::move(object));
+    cue::tests::add_rotate_cube_camera(descriptor);
     return cue::Scene::create(std::move(descriptor));
 }
 

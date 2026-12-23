@@ -11,6 +11,8 @@
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12RenderDevice.h>
 
+#include "../Support/RotateCubeCamera.h"
+
 namespace
 {
 constexpr const char *k_decalId = "fd361ede-a074-4679-a442-18b522a20203";
@@ -44,13 +46,7 @@ cue::Result<cue::Scene> make_scene(double a_mode)
     script.properties.push_back({"mode", cue::ScriptPropertyKind::Number, a_mode, false});
     cube.scripts.push_back(std::move(script));
     descriptor.objects.push_back(std::move(cube));
-    cue::SceneObjectDescriptor camera;
-    camera.objectId = "35f6ad62-88f0-49dc-b067-f318c116eb61";
-    camera.name = "Camera";
-    camera.transform.emplace();
-    camera.transform->position = {0, 0, 3};
-    camera.camera.emplace();
-    descriptor.objects.push_back(std::move(camera));
+    cue::tests::add_rotate_cube_camera(descriptor);
     auto &light = descriptor.objects.emplace_back();
     light.objectId = "b443d41d-3909-4895-b70e-82ae77e95df2";
     light.name = "Point Light";
@@ -329,7 +325,8 @@ int test_decal_play(const cue::Path &a_executable, const cue::Path &a_module)
 int test_protocol(const cue::Path &a_fixture)
 {
     for (const auto &[name, expected] :
-         {std::pair{"bad-view-nan.dll", "Play.view_protocol"},
+         {std::pair{"bad-protocol-version.dll", "Play.header"},
+          std::pair{"bad-view-nan.dll", "Play.view_protocol"},
           std::pair{"bad-view-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-id-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-material.dll", "Play.view_protocol"},
@@ -357,7 +354,13 @@ int test_protocol(const cue::Path &a_fixture)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         CUE_EMBEDDED_CHECK((*client.try_value())->state() == cue::PlayState::Failed);
-        CUE_EMBEDDED_CHECK((*client.try_value())->error() == expected);
+        const auto &error = (*client.try_value())->error();
+        if (error != expected)
+        {
+            std::fprintf(stderr, "Embedded Play %s expected %s, received %.*s\n", name, expected,
+                         static_cast<int>(error.size()), error.data());
+            return 1;
+        }
         CUE_EMBEDDED_CHECK(!(*client.try_value())->view_snapshot());
     }
     return 0;

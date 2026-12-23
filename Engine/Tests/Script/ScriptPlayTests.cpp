@@ -7,6 +7,8 @@
 
 #include <Scene/Scene.h>
 
+#include "../Support/RotateCubeCamera.h"
+
 namespace
 {
 constexpr const char *k_objectId = "9a00d731-7759-424c-9ade-fd086d624551";
@@ -51,6 +53,10 @@ cue::Result<cue::Scene> make_scene(std::string a_type = "sample.RotateCube", dou
         script.properties.push_back({"mode", cue::ScriptPropertyKind::Number, a_mode, false});
     object.scripts.push_back(std::move(script));
     descriptor.objects.push_back(std::move(object));
+    if (a_type == "sample.RotateCube")
+    {
+        cue::tests::add_rotate_cube_camera(descriptor);
+    }
     return cue::Scene::create(std::move(descriptor));
 }
 
@@ -134,13 +140,6 @@ int test_play(const cue::Path &a_executable, const cue::Path &a_module)
         return __LINE__;
     auto visibleScene = scene.try_value()->descriptor();
     visibleScene.objects[0].mesh = cue::SceneMeshDescriptor{};
-    cue::SceneObjectDescriptor camera;
-    camera.objectId = "35f6ad62-88f0-49dc-b067-f318c116eb61";
-    camera.name = "Camera";
-    camera.transform = cue::math::floatTransform{};
-    camera.transform->position = {0, 0, 3};
-    camera.camera = cue::SceneCameraDescriptor{};
-    visibleScene.objects.push_back(std::move(camera));
     auto withCamera = cue::Scene::create(std::move(visibleScene));
     if (!withCamera.has_value())
         return __LINE__;
@@ -281,10 +280,16 @@ int test_rotate_cube_input(const cue::Path &a_executable, const cue::Path &a_mod
             {
                 return false;
             }
-            if (const auto *view = client->view_snapshot(); view && view->transforms.size() == 1 &&
-                a_match(view->transforms.front().transform.position))
+            // Camera も同じ Snapshot に入るため、並び順に依存せず Cube の位置だけを調べる
+            if (const auto *view = client->view_snapshot())
             {
-                return true;
+                for (const auto &object : view->transforms)
+                {
+                    if (object.objectId == k_objectId && a_match(object.transform.position))
+                    {
+                        return true;
+                    }
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
