@@ -32,7 +32,9 @@ int run_tests()
     auto srv = srvResult.take_value();
     auto foreignHeap = foreignHeapResult.take_value();
     if ((hasForeignDevice && DX12ViewManager::create(*device, *foreignHeap, *srv).has_value()) ||
-        DX12ViewManager::create(*device, *srv, *rtv).has_value())
+        DX12ViewManager::create(*device, *srv, *rtv).has_value() ||
+        DX12ViewManager::create(*device, *rtv, *srv, nullptr, srv.get()).has_value() ||
+        DX12ViewManager::create(*device, *rtv, *srv, nullptr, rtv.get()).has_value())
     {
         return 3;
     }
@@ -128,13 +130,23 @@ int run_tests()
         return 13;
     }
     auto volumeWrite = manager->create_uav(field, {DXGI_FORMAT_UNKNOWN, 2, 1, 1, 1});
-    if (!volumeWrite.has_value() || !manager->gpu_handle(*volumeWrite.try_value()).has_value() ||
-        !manager->release(*volumeWrite.try_value()).has_value())
+    if (!volumeWrite.has_value())
+    {
+        return __LINE__;
+    }
+    // 同じ Heap の SRV と偽っても CPU 側の対を失わず、本来の UAV を返せる
+    const auto uav = volumeWrite.take_value();
+    auto wrong = uav;
+    wrong.type = DX12ViewType::ShaderResource;
+    if (manager->cpu_handle(wrong).has_value() || manager->gpu_handle(wrong).has_value() ||
+        manager->release(wrong).has_value() || !manager->cpu_handle(uav).has_value() ||
+        !manager->gpu_handle(uav).has_value() || !manager->release(uav).has_value())
     {
         return 14;
     }
     auto volumeRead = manager->create_srv(field, {DXGI_FORMAT_UNKNOWN, 1, 3});
-    if (!volumeRead.has_value() || !manager->release(*volumeRead.try_value()).has_value())
+    if (!volumeRead.has_value() || manager->cpu_handle(uav).has_value() || manager->gpu_handle(uav).has_value() ||
+        manager->release(uav).has_value() || !manager->release(*volumeRead.try_value()).has_value())
     {
         return 15;
     }

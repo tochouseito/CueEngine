@@ -6,16 +6,23 @@
 #include <span>
 
 #include <Foundation/Result.h>
+#include <RenderData/AnimationPlayback.h>
 #include <RenderData/SkeletalAnimationData.h>
 
 namespace cue
 {
+/// @brief 選択した Joint の移動と回転を Update 区間の差分として返す。ループする区間は境界で分割する
+[[nodiscard]] Result<math::floatTransform> root_motion_delta(const SkinnedMeshData &a_skin,
+    const AnimationPlaybackFrame &a_frame, double a_previousSeconds, double a_seconds);
+
 /// @brief 別 Clip の姿勢を現在の姿勢へ寄せる比率。0 は遷移元、1 は遷移先を表す
 struct AnimationTransitionSample final
 {
     std::size_t fromClip;
     float fromTimeSeconds;
     float weight;
+    // 呼出中だけ借用する。割込み時は単一の遷移元に代えて直前の合成姿勢を復元する
+    std::span<const AnimationPoseStep> interruptedPose;
 };
 
 /// @brief 骨格と圧縮済み Clip を所有し、一つの再生経路で Scratch を再利用する
@@ -50,7 +57,9 @@ public:
     /// 時刻は Clip の端に丸める。ループの判断は呼出側が行う。失敗時は出力を変更しない
     [[nodiscard]] Result<void> sample(std::size_t a_clipIndex, float a_timeSeconds,
                                       std::span<math::float4x4> a_modelMatrices,
-                                      std::optional<AnimationTransitionSample> a_transition = {});
+                                      std::optional<AnimationTransitionSample> a_transition = {},
+                                      std::span<const AnimationLayer> a_layers = {}, double a_layerSeconds = 0.0,
+                                      AnimationMotion a_motion = {});
 
 private:
     std::unique_ptr<State> m_state;

@@ -135,6 +135,17 @@ int test_parse()
     const auto loaded = cue::parse_game_startup(packed_config() + weather + "\n");
     CHECK(loaded.has_value() && loaded.try_value()->postProcess == post);
     CHECK(!cue::parse_game_startup(packed_config() + weather + ",0\n").has_value());
+    post.weather.useSolarClock = true;
+    post.weather.solarHour = 18.25f;
+    post.weather.localFogX = -15;
+    post.weather.localFogRadius = 6;
+    post.weather.localFogDensity = 0.45f;
+    const auto volume = "postProcess=" + cue::serialize_scene_post_process(post);
+    CHECK(volume.starts_with("postProcess=5,"));
+    const auto restoredVolume = cue::parse_game_startup(packed_config() + volume + "\n");
+    CHECK(restoredVolume.has_value() && restoredVolume.try_value()->postProcess == post);
+    post.weather.localFogRadius = 0;
+    CHECK(!post.is_valid());
     CHECK(!cue::parse_game_startup(packed_config() + weather.substr(0, weather.rfind(',')) + "\n").has_value());
     post.weather.fogMode = 3;
     CHECK(!post.is_valid());
@@ -175,6 +186,11 @@ int test_parse()
     CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,65537,0\n").has_value());
     CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,23,01\n").has_value());
     CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=2,32,0\n").has_value());
+    const auto limited = cue::parse_game_startup(packed_config() + "sceneResources=1,32,0,8192\n");
+    CHECK(limited.has_value() && limited.try_value()->sceneResources.effectParticleBudget == 8192);
+    CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,32,0,0\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,32,0,262145\n").has_value());
+    CHECK(!cue::parse_game_startup(packed_config() + "sceneResources=1,32,0,8192,1\n").has_value());
     const auto streaming = cue::parse_game_startup(packed_config() +
         "streamingMaxQueued=3\nstreamingCpuCacheMiB=16\nstreamingGpuTextureMiB=0\n");
     CHECK(streaming.has_value() && streaming.try_value()->streamingMaxQueued == 3 &&

@@ -42,6 +42,14 @@ struct SceneWeather final
 {
     float windSpeed = 3.0f;
     float windAzimuth = 0.0f;
+    // 手動角度を既定とし、時計を使う場合は 6 時に日の出、18 時に日没とする
+    bool useSolarClock = false;
+    float solarHour = 12.0f;
+    float localFogX = 0.0f;
+    float localFogY = 0.0f;
+    float localFogZ = 0.0f;
+    float localFogRadius = 5.0f;
+    float localFogDensity = 0.0f;
     float sunAzimuth = 36.869896f;
     float sunPower = 1.0f;
     float moonPower = 0.1f;
@@ -82,6 +90,9 @@ struct SceneWeather final
             return std::isfinite(a_value) && a_value >= a_min && a_value <= a_max;
         };
         return within(windSpeed, 0.0f, 40.0f) && within(windAzimuth, -180.0f, 180.0f) &&
+               within(solarHour, 0.0f, 24.0f) && within(localFogRadius, 0.01f, 5000.0f) &&
+               within(localFogDensity, 0.0f, 10.0f) && within(localFogX, -1000000.0f, 1000000.0f) &&
+               within(localFogY, -1000000.0f, 1000000.0f) && within(localFogZ, -1000000.0f, 1000000.0f) &&
                within(sunAzimuth, -180.0f, 180.0f) && within(sunPower, 0.0f, 20.0f) &&
                within(moonPower, 0.0f, 4.0f) && within(haze, 1.0f, 10.0f) &&
                within(groundAlbedo, 0.0f, 1.0f) && within(starPower, 0.0f, 10.0f) &&

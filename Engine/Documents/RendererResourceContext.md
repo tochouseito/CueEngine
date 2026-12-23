@@ -1,6 +1,6 @@
 # Renderer の依存 Context と View 管理
 
-関連 Issue: #69
+関連 Issue: #40、#42、#47、#69
 
 同期・再利用契約の更新: #90、#91、#97、#99
 
@@ -18,13 +18,54 @@ Context は型付き Getter で参照を渡し、Object の生成・破棄や Gl
 Context は依存先の Thread 契約を変更せず、Host は Render 処理を停止してから Backend を停止する。
 低水準の Device、Allocator、ViewManager の生成では必要な依存を直接渡し、生成時の循環参照を作らない。
 
-`DX12ViewManager` は RTV/SRV の Resource 所属、用途、Format、Mip 範囲を検証し、Slot を割り当てて Native View を作る。
-現行 RHI が扱う単一配列要素・非 MSAA の Color Texture2D が対象である。
-Typeless、Depth、Texture Array、Buffer View などは対応機能の導入時に契約を追加する。
-Native View 生成 API は HRESULT を返さないため、Native 診断は Debug Layer で確認する。
+## FrameGraph の Command 記録
 
-View Handle は用途と Descriptor の所属・世代を保持する。利用者が Handle を保持し、GPU 完了後に Manager へ返却する。
-Manager は Resource を所有しない。Resource の Owner が最終 GPU 利用まで実体を維持する。
+Pass は `FrameGraphContext` に記録し、Queue の選択、Barrier、提出、Queue 間の Fence 待機を Graph に任せる。提出前に中止する場合は未提出の Lease を返す。提出後は完了を確認してから Allocator と Frame の資源を再利用する。
+
+- `copy_upload_buffer` は宣言済みの CopyDestination に指定範囲を転送する。転送元と `bind_external_buffer_srv` の入力は Graph 外の所有者が状態を管理し、提出完了まで保持する。
+- `bind_mesh` の `Page` 指定は VB の先頭を使い、各描画の BaseVertex を適用する。`Mesh` 指定では VB をずらして頂点 ID を Mesh 基準にするため、直接描画の BaseVertex は 0 にする。どちらも IB は Page 基準で扱う。必要な頂点属性は PSO の入力から決める。
+- `execute_indirect` は引数と件数を IndirectArgument の読取として宣言した場合に限り記録できる。Root 0 の定数と描画引数を合わせた Stride、両方の Offset と最大件数を検証する。DX12 は Command Signature を PSO と一緒に保持する。間接実行後の Root 0 は通常描画の前に設定し直す。
+- Descriptor Heap を切り替えると、以前の Heap を参照していた Table の設定は失効する。Material、環境 Cube と任意の Sampler は同時に設定し、Frame がその世代を保持する。
+
+`Cue.Renderer.DX12.MainFrameGraph` では Copy Queue から Graphics Queue へ間接引数を渡し、直接描画と間接描画を左右に並べた BackBuffer の色を検証する。無効な範囲や Queue の拒否、Compute Dispatch と表示用の全画面描画も同じ Graph で確認する。
+
+## ResourcePool が所有する View
+
+`IBackend::get_resource_pool()` の `create_buffer_view()` と `create_texture_view()` が所有 Resource の世代を検証し、成功時だけ `GpuViewHandle` を返す。Handle は Resource、用途、Pool 内で再利用しない View ID を持つ。
+`DX12ViewManager` は CBV、SRV、UAV に共通の Shader-visible Heap を使う。RTV、DSV と ImGui の Heap はそれぞれ独立する。
+
+- Buffer の範囲は Byte 単位で指定する。CBV は先頭とサイズを 256 Byte 境界に合わせ、最大 64 KiB とする。SRV と UAV は Raw、Structured、R32Uint、R32Sint、R32Float を指定できる。
+- Texture は Resource の Format と用途を検証して Mip と Slice を選択する。Texture2D は生成時に Shader 読み取りを許可した場合だけ SRV を作れる。
+- 記録時は Resource を `acquire()` し、DX12 側で同じ Lease と View を `borrow_view()` に渡す。UAV、RTV、DSV には Write が必要。提出後は Lease に `mark_submitted()` で完了点を登録してから Lease を返す。
+- `release_view()` は同じ Resource に対する全 Lease の返却と全 Queue の完了を確認する。未完了なら後で再試行し、確認失敗なら Error を呼び出し元に返す。すべての View を返却してから Resource を `retire()` する。
+
+### 名前と Frame 枠
+
+`register_resource_name(handle, "Camera", frameIndex)` と `register_view_name(view, "Camera", frameIndex)` で既存の Handle を任意に登録できる。
+`find_resource("Camera", frameIndex)` と `find_view("Camera", frameIndex)` は一致する枠の非所有 Handle を返す。単体の既定は枠 0 とする。
+複数枠では必要な個数の Resource と View を作成してから個別に登録する。検索で枠の剰余や待機を行わない。名前を付けなくても既存の生成・借用経路を使える。
+
+- 名前は Pool が複製する。同じ Pool 内の Resource と View は別の索引を持つため、同じ名前と枠を共有できる。
+- 1 Handle につき登録は 1 件とする。同一の索引で名前と枠が重複する登録、空の名前、埋め込み NUL は拒否する。
+- 検索は所有権を移さない。取得した Handle にも `acquire()` と `borrow_view()` の世代・排他検証が適用される。
+- View は返却成功時、Resource は退役成功時に登録を外す。GPU 完了を待つ実体が残っていても、退役した名前は再利用できる。返却や退役を拒否した場合は登録を維持する。
+
+### UAV の Clear
+
+`DX12ViewManager` は UAV ごとに Backend の `CpuView` と `ShaderView` から 1 枠ずつ予約する。
+非可視の CPU 側で UAV を作成し、同じ Descriptor を Shader 可視側へ複製する。片方の確保に失敗した場合は両側の空き容量を元に戻す。
+View の寿命で両枠をまとめて管理する。ImGui 用 Heap は借用しない。
+
+`DX12GpuCommandContext::clear_uav_uint()` は整数・Raw・Structured、`clear_uav_float()` は浮動小数点・正規化形式を受け付ける。
+どちらも記録中の Graphics または Compute と、同じ Device 上の対象 Resource の未提出 Write Lease が必要になる。
+Resource の全 Subresource が `COMMON` の独立した記録区間で呼び出す。全体を `UNORDERED_ACCESS` へ遷移し、View の範囲だけをクリアして全体を `COMMON` に戻す。
+Heap の切り替えを伴うため後続の描画では Heap と Descriptor Table を設定し直す。FrameGraph が状態や Bind を追跡している Pass の途中では呼び出さない。
+提出後は完了点を Lease に登録する。
+
+## FrameGraph と SwapChain が直接管理する View
+
+独自の View を持つ内部 Pool は Manager の指定を省略できる。その場合は Pool 経由の View 生成を拒否する。
+外部 Resource の Owner は最終 GPU 利用まで実体を維持し、利用者が GPU 完了後に直接 Manager へ View を返却する。
 外部 Texture は Slot を先に予約し、描画枠の GPU 完了後にその枠の Slot へ View を書き込む。
 SwapChain の Back Buffer にも同じ View 生成 API を使い、Graph はその RTV を借用する。
 

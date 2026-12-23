@@ -769,14 +769,55 @@ int test_display_settings(bool a_tryExclusive)
     return 0;
 }
 
+/// @brief 描画失敗の原因を保持し、停止後に Callback を再実行しない
+int test_render_failure()
+{
+    cue::WindowsHostConfig config{{"Render failure", {160, 120}}, {1, false, 0}, {}};
+    config.presentation.isWaitableEnabled = false;
+    config.gpu = {1, 1};
+    int calls = 0;
+    config.callbacks.recordFrame = [&](std::uint64_t, std::stop_token, const cue::FrameCallback &)
+    {
+        ++calls;
+        return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, "Test.render"});
+    };
+    cue::WindowsHost host(std::move(config));
+    if (!host.initialize().has_value())
+    {
+        return 1;
+    }
+    const auto failed = host.step();
+    if (failed.has_value() || failed.try_error()->operation != "Test.render")
+    {
+        return 2;
+    }
+    const auto stopped = host.shutdown();
+    if (!stopped.has_value() && stopped.try_error()->operation != "Test.render")
+    {
+        return 3;
+    }
+    return host.shutdown().has_value() && !host.step().has_value() && calls == 1 ? 0 : 4;
+}
+
 /// @brief GPU を明示的に停止し、単一 Thread でも二枠を投入してから Pump へ戻ることを確認する
-int test_single_gpu_overlap()
+int test_single_gpu_overlap(bool a_closeWhileWaiting)
 {
     cue::WindowsHostConfig config{{"GPU overlap", {320, 240}}, {2, false, 0}, {3, false, false}};
     config.presentation.isWaitableEnabled = false;
     config.gpu = {2, 2};
     Microsoft::WRL::ComPtr<ID3D12Fence> gate;
     ID3D12CommandQueue *queue = nullptr;
+    HWND handle = nullptr;
+    config.callbacks.initializeWindow = [&](cue::Window &a_window)
+    {
+        auto native = cue::borrow_windows_window_handle(a_window);
+        if (!native.has_value())
+        {
+            return cue::Result<void>::failure(*native.try_error());
+        }
+        handle = static_cast<HWND>(*native.try_value());
+        return cue::Result<void>::success();
+    };
     bool rendererReady = false;
     int mainCalls = 0;
     config.callbacks.isRendererReady = [&] { return cue::Result<bool>::success(rendererReady); };
@@ -826,7 +867,10 @@ int test_single_gpu_overlap()
     auto progress = host.frame_progress();
     auto stats = host.graph_performance();
     if (!progress.has_value() || progress.try_value()->submittedFrames != 2 || mainCalls != 2 || !stats.has_value() ||
-        stats.try_value()->peakUnfinishedGpuFrames != 2 || gate->GetCompletedValue() != 0)
+        stats.try_value()->peakUnfinishedGpuFrames != 2 || gate->GetCompletedValue() != 0 ||
+        stats.try_value()->mainGpuBlocked.totalSampleCount != 0 ||
+        stats.try_value()->mainResourceBlocked.totalSampleCount != 1 ||
+        stats.try_value()->gpuQueueBlocked.totalSampleCount != 0)
     {
         return 3;
     }
@@ -836,8 +880,34 @@ int test_single_gpu_overlap()
     {
         return 4;
     }
+    // 先行する描画を止めたまま、即時成功と実際に待機した確認を区別する
+    const auto blocked = host.graph_performance();
+    if (!blocked.has_value() || blocked.try_value()->mainGpuBlocked.totalSampleCount != 1 ||
+        blocked.try_value()->mainGpuWait.totalSampleCount != 4 ||
+        blocked.try_value()->mainGpuWait.totalDuration != blocked.try_value()->mainGpuBlocked.totalDuration)
+    {
+        return 7;
+    }
+    if (a_closeWhileWaiting)
+    {
+        if (!PostMessageW(handle, WM_CLOSE, 0, 0))
+        {
+            return 8;
+        }
+        auto closed = host.step();
+        if (!closed.has_value() || *closed.try_value() || mainCalls != 2 || gate->GetCompletedValue() != 0 ||
+            std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(250))
+        {
+            return 9;
+        }
+    }
     release.request_stop();
     release.join();
+    if (a_closeWhileWaiting)
+    {
+        gate.Reset();
+        return host.shutdown().has_value() ? 0 : 10;
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (mainCalls < 3 && std::chrono::steady_clock::now() < deadline)
     {
@@ -1096,39 +1166,66 @@ int main(int a_count, char **a_arguments)
         const int result = test_frame_jobs();
         return result == 0 ? 0 : report_failure("frame jobs", 90 + result);
     }
-    if (const int result = test_single_gpu_overlap(); result != 0)
+    // CTest は時間上限を検証単位ごとに設ける。引数なしの実行は全経路を通す
+    const std::string_view mode = a_count == 2 ? a_arguments[1] : "";
+    if (a_count > 2 || (!mode.empty() && mode != "--lifecycle" && mode != "--wait-stop" && mode != "--pacing" &&
+                        mode != "--resize"))
     {
-        return report_failure("single GPU overlap", 70 + result);
+        return report_failure("invalid mode", 1);
     }
-    if (const int result = test_failed_initialization(); result != 0)
+    if (mode.empty() || mode == "--lifecycle")
     {
-        return report_failure("initialization", 10 + result);
+        if (const int result = test_single_gpu_overlap(false); result != 0)
+        {
+            return report_failure("single GPU overlap", 70 + result);
+        }
+        if (const int result = test_failed_initialization(); result != 0)
+        {
+            return report_failure("initialization", 10 + result);
+        }
+        if (const int result = test_invalid_config(); result != 0)
+        {
+            return report_failure("config", 15 + result);
+        }
+        if (const int result = test_window_lifecycle(); result != 0)
+        {
+            return report_failure("lifecycle", 20 + result);
+        }
+        if (const int result = test_worker_frame_progress(); result != 0)
+        {
+            return report_failure("worker", 30 + result);
+        }
+        if (const int result = test_callback_shutdown_retry(); result != 0)
+        {
+            return report_failure("shutdown retry", 40 + result);
+        }
     }
-    if (const int result = test_invalid_config(); result != 0)
+    if (mode.empty() || mode == "--wait-stop")
     {
-        return report_failure("config", 15 + result);
-    }
-    if (const int result = test_window_lifecycle(); result != 0)
-    {
-        return report_failure("lifecycle", 20 + result);
-    }
-    if (const int result = test_worker_frame_progress(); result != 0)
-    {
-        return report_failure("worker", 30 + result);
-    }
-    if (const int result = test_callback_shutdown_retry(); result != 0)
-    {
-        return report_failure("shutdown retry", 40 + result);
+        if (const int result = test_single_gpu_overlap(true); result != 0)
+        {
+            return report_failure("close during GPU wait", result);
+        }
+        if (const int result = test_render_failure(); result != 0)
+        {
+            return report_failure("render failure", result);
+        }
     }
     for (const bool usesWorkers : {false, true})
     {
-        if (const int result = test_input_during_frame_wait(usesWorkers); result != 0)
+        if (mode.empty() || mode == "--pacing")
         {
-            return report_failure(usesWorkers ? "input pacing worker" : "input pacing single", 60 + result);
+            if (const int result = test_input_during_frame_wait(usesWorkers); result != 0)
+            {
+                return report_failure(usesWorkers ? "input pacing worker" : "input pacing single", 60 + result);
+            }
         }
-        if (const int result = test_resize_presentation(usesWorkers); result != 0)
+        if (mode.empty() || mode == "--resize")
         {
-            return report_failure(usesWorkers ? "resize worker" : "resize single", 50 + result);
+            if (const int result = test_resize_presentation(usesWorkers); result != 0)
+            {
+                return report_failure(usesWorkers ? "resize worker" : "resize single", 50 + result);
+            }
         }
     }
     return 0;

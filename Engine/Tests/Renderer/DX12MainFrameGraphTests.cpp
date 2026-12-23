@@ -25,6 +25,7 @@
 #include <Platform/Windows/WindowsPlatform.h>
 #include <Profiler/GpuDiagnostics.h>
 #include <Profiler/TimingTrace.h>
+#include <RHI/MeshPool.h>
 
 namespace
 {
@@ -312,6 +313,13 @@ class ComputePass final : public cue::FrameGraphPass
         {
             return binding;
         }
+        // Compute Queue では Mesh の記録を受け付けず、後続の Dispatch は有効なままにする
+        if (a_context.bind_mesh({}, cue::MeshVertexOrigin::Page).has_value() ||
+            a_context.draw_indexed_instanced(3, 1, 0, 0, 0).has_value() ||
+            a_context.execute_indirect({{}, {}, 0, 0, 1, 32, cue::MeshIndirectKind::DispatchMesh, 5}).has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ComputePass.mesh"});
+        }
         auto &native = static_cast<cue::dx12::DX12FrameGraphContext &>(a_context);
         if (native.bind_gpu_diagnostics(1).has_value() || !native.bind_gpu_diagnostics(0).has_value() ||
             native.bind_gpu_diagnostics(0).has_value())
@@ -336,12 +344,196 @@ class ComputePass final : public cue::FrameGraphPass
     cue::FrameGraphResourceHandle m_color;
 };
 
+/// @brief VB の先頭に未使用頂点を置き、二通りの BaseVertex の扱いを同じ図形で照合する
+struct MeshTestData final
+{
+    std::array<float, 12> positions{0, 0, 0, -0.4f, -0.5f, 0, 0, 0.5f, 0, 0.4f, -0.5f, 0};
+    std::array<std::uint32_t, 3> indices{0, 1, 2};
+    // 定数、DrawIndexed の引数、実行件数の順。IB は Upload 全体を基準にする
+    std::array<std::uint32_t, 7> commands{1, 3, 1, sizeof(positions) / 4, 1, 0, 1};
+};
+
+/// @brief Copy Queue で引数と件数を同じ Default Buffer に格納する
+class MeshUploadPass final : public cue::FrameGraphPass
+{
+  public:
+    /// @brief 転送元はテストが全 Queue の完了まで保持する
+    explicit MeshUploadPass(cue::IGpuResource &a_upload) : m_upload(a_upload) {}
+    /// @brief 転送 Pass を実行順の検証で識別する
+    [[nodiscard]] const char *name() const noexcept override { return "MeshUpload"; }
+    /// @brief 転送専用 Queue に記録する
+    [[nodiscard]] cue::QueueType type() const noexcept override { return cue::QueueType::Copy; }
+    /// @brief 間接引数と件数を格納できる最小サイズで作成する
+    [[nodiscard]] cue::Result<void> setup(cue::FrameGraphBuilder &a_builder) override
+    {
+        auto result = a_builder.create_transient_buffer("MeshCommands", {sizeof(MeshTestData::commands)});
+        if (!result.has_value())
+        {
+            return cue::Result<void>::failure(*result.try_error());
+        }
+        m_buffer = result.take_value();
+        return cue::Result<void>::success();
+    }
+    /// @brief 後続の読取に必要な転送先を宣言する
+    [[nodiscard]] cue::Result<void> describe_resources(cue::FrameGraphBuilder &a_builder) override
+    {
+        return a_builder.use(m_buffer, cue::FrameGraphAccess::Write, cue::FrameGraphResourceState::CopyDestination);
+    }
+    /// @brief 両側の範囲超過を拒否し、最後に正しい範囲だけを転送する
+    [[nodiscard]] cue::Result<void> execute(cue::FrameGraphContext &a_context) override
+    {
+        constexpr auto bytes = sizeof(MeshTestData::commands);
+        constexpr auto offset = offsetof(MeshTestData, commands);
+        if (a_context.copy_upload_buffer(m_upload, m_buffer, bytes, offset + 1).has_value() ||
+            a_context.copy_upload_buffer(m_upload, m_buffer, bytes, offset, 1).has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "MeshUpload.range"});
+        }
+        return a_context.copy_upload_buffer(m_upload, m_buffer, bytes, offset);
+    }
+
+  private:
+    cue::IGpuResource &m_upload;
+    cue::FrameGraphResourceHandle m_buffer;
+};
+
+/// @brief 直接描画と間接描画の結果を最終 BackBuffer の左右に残す
+class MeshCommandPass final : public cue::FrameGraphPass
+{
+  public:
+    /// @brief テストが保持する頂点と最終出力を借用する
+    MeshCommandPass(cue::IGpuResource &a_upload, cue::FrameGraphResourceHandle a_target)
+        : m_upload(a_upload), m_target(a_target) {}
+    /// @brief 描画 Pass を実行順の検証で識別する
+    [[nodiscard]] const char *name() const noexcept override { return "MeshCommands"; }
+    /// @brief Graphics Queue から Copy の結果を参照する
+    [[nodiscard]] cue::QueueType type() const noexcept override { return cue::QueueType::Graphics; }
+    /// @brief Position だけの頂点入力と左右の切替用定数を用意する
+    [[nodiscard]] cue::Result<void> setup(cue::FrameGraphBuilder &a_builder) override
+    {
+        cue::RootSignatureDesc signature;
+        signature.parameters = {{cue::RootParameterType::Constants, cue::ShaderVisibility::Vertex, 0},
+                                {cue::RootParameterType::ShaderResource, cue::ShaderVisibility::Vertex, 0}};
+        auto root = a_builder.create_root_signature(std::move(signature));
+        auto vs = a_builder.create_shader_blob({"MeshTest.VS", CUE_TEST_SHADER_PATH, "vs_mesh", cue::ShaderStage::Vertex});
+        auto ps = a_builder.create_shader_blob({"MeshTest.PS", CUE_TEST_SHADER_PATH, "ps_mesh", cue::ShaderStage::Pixel});
+        if (!root.has_value() || !vs.has_value() || !ps.has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "MeshCommands.shaders"});
+        }
+        cue::GraphicsPipelineStateDesc desc;
+        desc.name = "MeshTest.PSO";
+        desc.rootSignature = root.take_value();
+        desc.vertexShader = vs.take_value();
+        desc.pixelShader = ps.take_value();
+        desc.inputElements = {{"POSITION", 0, 0, 0, cue::VertexElementFormat::Float3}};
+        auto pipeline = a_builder.create_graphics_pipeline(std::move(desc));
+        if (!pipeline.has_value())
+        {
+            return cue::Result<void>::failure(*pipeline.try_error());
+        }
+        m_pipeline = pipeline.take_value();
+        return cue::Result<void>::success();
+    }
+    /// @brief Copy 側からの同期と表示 Pass への受け渡しを定義する
+    [[nodiscard]] cue::Result<void> describe_resources(cue::FrameGraphBuilder &a_builder) override
+    {
+        auto commands = a_builder.get_buffer("MeshCommands");
+        if (!commands.has_value())
+        {
+            return cue::Result<void>::failure(*commands.try_error());
+        }
+        m_buffer = commands.take_value();
+        auto read = a_builder.use(m_buffer, cue::FrameGraphAccess::Read, cue::FrameGraphResourceState::IndirectArgument);
+        if (!read.has_value())
+        {
+            return read;
+        }
+        return a_builder.use(m_target, cue::FrameGraphAccess::Write, cue::FrameGraphResourceState::RenderTarget);
+    }
+    /// @brief 不正な入力を拒否した後も左右の三角形が描画できることを検証する
+    [[nodiscard]] cue::Result<void> execute(cue::FrameGraphContext &a_context) override
+    {
+        cue::MeshDrawRange range;
+        range.vertices[0] = {&m_upload, sizeof(MeshTestData::positions), 3 * sizeof(float)};
+        range.indices = {&m_upload, offsetof(MeshTestData, commands), sizeof(std::uint32_t)};
+        range.indexFormat = cue::MeshIndexFormat::Uint32;
+        range.firstIndex = offsetof(MeshTestData, indices) / sizeof(std::uint32_t);
+        range.indexCount = 3;
+        range.baseVertex = 1;
+        // 失敗した Mesh 設定では半端な IA 状態を残さない
+        auto invalidRange = range;
+        invalidRange.vertices[0].stride = 0;
+        auto invalidIndex = range;
+        invalidIndex.indices.byteSize = sizeof(MeshTestData) + sizeof(std::uint32_t);
+        constexpr std::array left{0u};
+        if (!a_context.set_graphics_pipeline(m_pipeline).has_value() ||
+            !a_context.set_render_target(m_target).has_value() ||
+            !a_context.set_viewport_scissor(64, 64).has_value() ||
+            !a_context.set_root_constants(0, left).has_value() ||
+            a_context.bind_external_buffer_srv(m_upload, 1, sizeof(MeshTestData)).has_value() ||
+            a_context.bind_external_buffer_srv(m_upload, 1, 1).has_value() ||
+            a_context.bind_external_buffer_srv(m_upload, 0).has_value() ||
+            !a_context.bind_external_buffer_srv(m_upload, 1, offsetof(MeshTestData, indices)).has_value() ||
+            a_context.bind_mesh(invalidRange, cue::MeshVertexOrigin::Page).has_value() ||
+            a_context.bind_mesh(invalidIndex, cue::MeshVertexOrigin::Page).has_value() ||
+            a_context.draw_indexed_instanced(3, 1, range.firstIndex, 0, 0).has_value() ||
+            !a_context.bind_mesh(range, cue::MeshVertexOrigin::Mesh).has_value() ||
+            a_context.draw_indexed_instanced(3, 1, range.firstIndex, 1, 0).has_value() ||
+            a_context.draw_indexed_instanced(4, 1, range.firstIndex, 0, 0).has_value() ||
+            !a_context.draw_indexed_instanced(3, 1, range.firstIndex, 0, 0).has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "MeshCommands.direct"});
+        }
+
+        const cue::FrameGraphMeshCommands commands{m_buffer, m_buffer, 0, 24, 1, 24};
+        if (a_context.execute_indirect(commands).has_value() ||
+            !a_context.bind_mesh(range, cue::MeshVertexOrigin::Page).has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "MeshCommands.origin"});
+        }
+        // 失敗後も有効な Binding を維持し、範囲外、未宣言、Stage 不一致を記録前に拒否する
+        for (const cue::FrameGraphMeshCommands invalid : std::array<cue::FrameGraphMeshCommands, 8>{{
+                 {m_buffer, m_buffer, 0, 24, 2, 24}, {m_buffer, m_buffer, 0, 28, 1, 24},
+                 {m_buffer, m_buffer, 1, 24, 1, 24}, {m_buffer, m_buffer, 0, 1, 1, 24},
+                 {m_buffer, m_buffer, 0, 24, 1, 20}, {m_target, m_buffer, 0, 24, 1, 24},
+                 {m_buffer, {}, 0, 24, 1, 24}, {m_buffer, m_buffer, 0, 24, 1, 16, cue::MeshIndirectKind::DispatchMesh}}})
+        {
+            if (a_context.execute_indirect(invalid).has_value())
+            {
+                return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "MeshCommands.invalid"});
+            }
+        }
+        auto drawn = a_context.execute_indirect(commands);
+        if (!drawn.has_value())
+        {
+            return drawn;
+        }
+        if (a_context.draw_indexed_instanced(3, 1, range.firstIndex, 1, 0).has_value())
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "MeshCommands.stale_root"});
+        }
+        return cue::Result<void>::success();
+    }
+
+  private:
+    cue::IGpuResource &m_upload;
+    cue::FrameGraphResourceHandle m_target;
+    cue::FrameGraphResourceHandle m_buffer;
+    cue::PipelineStateHandle m_pipeline;
+};
+
 /// @brief Pass 自身の setup で作った RenderTexture に色を書き込む
 class ProduceColorPass final : public cue::FrameGraphPass
 {
   public:
     /// @brief 最終出力へつながらない同形状の Pass も同じ条件で宣言する
     explicit ProduceColorPass(bool a_isUnused = false) noexcept : m_isUnused(a_isUnused) {}
+
+    [[nodiscard]] bool allows_native_render_pass() const noexcept override
+    {
+        return true;
+    }
 
     [[nodiscard]] const char *name() const noexcept override
     {
@@ -374,6 +566,8 @@ class ProduceColorPass final : public cue::FrameGraphPass
     }
     [[nodiscard]] cue::Result<void> execute(cue::FrameGraphContext &a_context) override
     {
+        const auto &native = static_cast<const cue::dx12::DX12FrameGraphContext &>(a_context);
+        std::printf("ProduceColorPass native=%d\n", native.native_render_pass_active());
         if (m_isUnused || a_context.clear_render_target(m_output, {0.0f, 0.0f, 0.0f, 1.0f}).has_value())
         {
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ProduceColorPass.unexpected_clear"});
@@ -441,7 +635,7 @@ class BatchTestPass final : public cue::FrameGraphPass
 };
 
 /// @brief 固定 Pass の State 計画と WARP の Back Buffer 画素を確認する
-int run_tests()
+int run_tests(cue::dx12::AdapterSelection a_adapter)
 {
     auto systemResult = cue::create_windows_window_system();
     if (!systemResult.has_value())
@@ -460,12 +654,18 @@ int run_tests()
         return 3;
     }
     auto handleResult = cue::borrow_windows_window_handle(*window);
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(a_adapter);
     if (!handleResult.has_value() || !deviceResult.has_value())
     {
         return 4;
     }
     auto device = deviceResult.take_value();
+    const auto info = device->query_info();
+    if (info.has_value())
+    {
+        std::printf("Adapter=%s RenderPassTier=%u\n", info.try_value()->adapterName.c_str(),
+                    info.try_value()->renderPassTier.value_or(UINT32_MAX));
+    }
     auto rtvResult = cue::dx12::DX12DescriptorAllocator::create(*device->device(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8);
     auto srvResult =
         cue::dx12::DX12DescriptorAllocator::create(*device->device(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, true);
@@ -602,6 +802,19 @@ int run_tests()
     }
     auto pool = poolResult.take_value();
     auto queuePool = queuePoolResult.take_value();
+    // 一つの Upload 領域に頂点・Index・間接引数を用意し、最後の GPU 完了まで保持する
+    const MeshTestData meshData;
+    auto meshBuffer = cue::dx12::DX12GpuResource::create_buffer(
+        *device->device(), {sizeof(meshData), cue::GpuMemoryUsage::Upload});
+    if (!meshBuffer.has_value())
+    {
+        return 95;
+    }
+    auto upload = meshBuffer.take_value();
+    if (!upload->write(0, std::as_bytes(std::span(&meshData, 1))).has_value())
+    {
+        return 95;
+    }
     auto poolBufferResult = pool->create_buffer({64});
     cue::GpuTexture2DDesc poolTextureDesc{64, 64};
     poolTextureDesc.isRenderTarget = true;
@@ -622,7 +835,7 @@ int run_tests()
         resources, *swapChain,
         {2, clearColor,
          [&customCallCount, &customEnabled, &poolCallCount, &computeCallCount, &pool, poolBuffer,
-          poolTexture](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle a_finalColor) -> cue::Result<void>
+          poolTexture, &upload](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle a_finalColor) -> cue::Result<void>
          {
              auto testResult =
                  a_graph.add_pass(std::make_unique<TestPass>(a_finalColor, customCallCount, customEnabled));
@@ -660,6 +873,16 @@ int run_tests()
              {
                  return poolTextureReadResult;
              }
+             auto copied = a_graph.add_pass(std::make_unique<MeshUploadPass>(*upload));
+             if (!copied.has_value())
+             {
+                 return copied;
+             }
+             auto mesh = a_graph.add_pass(std::make_unique<MeshCommandPass>(*upload, a_finalColor));
+             if (!mesh.has_value())
+             {
+                 return mesh;
+             }
              return a_graph.add_pass(std::make_unique<ComputePass>(computeCallCount, a_finalColor));
          }});
     if (!extendedResult.has_value())
@@ -667,20 +890,21 @@ int run_tests()
         return 19;
     }
     auto extended = extendedResult.take_value();
-    if (extended->plan().declared_pass_count() != 10 || extended->plan().passes().size() != 9 ||
+    if (extended->plan().declared_pass_count() != 12 || extended->plan().passes().size() != 11 ||
         extended->plan().passes()[0].name != "ClearFinalColor" ||
         extended->plan().passes()[1].name != "AfterClear" || extended->plan().passes()[2].name != "ProduceColor" ||
         extended->plan().passes()[3].name != "Export.FinalColorTexture" ||
         extended->plan().passes()[4].name != "PoolRead" ||
         extended->plan().passes()[5].name != "PoolTextureWrite" ||
-        extended->plan().passes()[6].name != "PoolTextureRead" || extended->plan().passes()[7].name != "Compute" ||
-        extended->plan().passes()[8].name != "PresentToSwapChain" ||
+        extended->plan().passes()[6].name != "PoolTextureRead" || extended->plan().passes()[7].name != "MeshUpload" ||
+        extended->plan().passes()[8].name != "MeshCommands" || extended->plan().passes()[9].name != "Compute" ||
+        extended->plan().passes()[10].name != "PresentToSwapChain" ||
         extended->plan().passes()[2].barriersAfter.size() != 1 ||
         extended->plan().passes()[2].barriersAfter[0].after != cue::FrameGraphResourceState::Common ||
         extended->plan().passes()[3].barriersBefore[0].before != cue::FrameGraphResourceState::Common ||
         extended->plan().passes()[3].barriersAfter.size() != 2 ||
         extended->plan().passes()[3].barriersAfter[0].after != cue::FrameGraphResourceState::Common ||
-        extended->plan().passes()[8].barriersBefore[0].before != cue::FrameGraphResourceState::NonPixelShaderRead)
+        extended->plan().passes()[10].barriersBefore[0].before != cue::FrameGraphResourceState::NonPixelShaderRead)
     {
         return 20;
     }
@@ -739,7 +963,14 @@ int run_tests()
         return red >= 203 && red <= 205 && green >= 25 && green <= 27 && blue >= 76 && blue <= 78 &&
                std::to_integer<int>(pixels[offset + 3]) == 255;
     };
-    if (!outputMatches(0, 0) || !outputMatches(63, 63))
+    // 背景は維持され、左の直接描画と右の間接描画の両方が緑になる
+    const auto green = [&](std::size_t a_x)
+    {
+        const auto offset = 32 * layout.Footprint.RowPitch + a_x * 4;
+        return pixels[offset] == std::byte{} && pixels[offset + 1] == std::byte{255} &&
+               pixels[offset + 2] == std::byte{} && pixels[offset + 3] == std::byte{255};
+    };
+    if (!outputMatches(0, 0) || !outputMatches(63, 63) || !green(16) || !green(48))
     {
         return 29;
     }
@@ -751,7 +982,7 @@ int run_tests()
     if (diagnostics.size() != initialDiagnostics + 17 || diagnostics[initialDiagnostics].code != 100 ||
         diagnostics[initialDiagnostics].values != std::array<std::uint32_t, 3>{11, 22, 33} ||
         !diagnostics[initialDiagnostics + 1].isAssertion || diagnostics[initialDiagnostics + 1].code != 101 ||
-        diagnostics.back().dropped != 3 || diagnostics.back().pass != 7 ||
+        diagnostics.back().dropped != 3 || diagnostics.back().pass != 9 ||
         std::strcmp(diagnostics.back().passName.data(), "Compute") != 0 ||
         (cue::timing_trace_frame() != cue::k_unknownTimingFrame && diagnostics.back().frame != 33))
     {
@@ -801,10 +1032,13 @@ int run_tests()
     computeQueue.reset();
     const auto measured = stress->performance();
     if (measured.record.sampleCount != 2 || measured.frameWait.sampleCount != 2 || measured.completedGpuFrames != 1 ||
+        measured.frameBlocked.totalSampleCount > 1 || measured.frameWait.totalDuration != measured.frameBlocked.totalDuration ||
         measured.gpuPasses.size() != 98 || !measured.gpuPasses.front().isAvailable ||
         !measured.gpuPasses[1].isAvailable || measured.gpuPasses[1].queue != cue::QueueType::Compute ||
         !stress->shutdown().has_value())
+    {
         return 65;
+    }
 #if defined(CUE_ENABLE_TIMING_TRACE)
     if (gpuTrace.count != 196)
     {
@@ -1048,11 +1282,11 @@ bool check_resize_messages(ID3D12InfoQueue &a_queue, bool a_checkLeaks)
 }
 
 /// @brief WARP 上で連続 Resize、再構築 Callback、GPU 待機と表示画素を一つの寿命で検証する
-int run_resize_tests()
+int run_resize_tests(cue::dx12::AdapterSelection a_adapter)
 {
     std::fprintf(stderr, "MainFrameGraph resize: create owners\n");
     auto systemResult = cue::create_windows_window_system();
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(a_adapter);
     if (!systemResult.has_value() || !deviceResult.has_value())
     {
         return 101;
@@ -1378,16 +1612,18 @@ int run_resize_tests()
 } // namespace
 
 /// @brief 固定 Main Graph だけで Clear 色を表示できることを確認する
-int main()
+int main(int a_count, char **a_args)
 {
+    const auto adapter = a_count == 2 && std::strcmp(a_args[1], "--hardware") == 0
+                             ? cue::dx12::AdapterSelection::HardwareOnly : cue::dx12::AdapterSelection::Warp;
     std::fprintf(stderr, "MainFrameGraph: original graph tests\n");
-    const auto result = run_tests();
+    const auto result = run_tests(adapter);
     if (result != 0)
     {
         std::fprintf(stderr, "MainFrameGraph: original graph tests failed, code %d\n", result);
         return result;
     }
-    const auto resizeResult = run_resize_tests();
+    const auto resizeResult = run_resize_tests(adapter);
     std::fprintf(stderr, "MainFrameGraph: resize tests completed, code %d\n", resizeResult);
     return resizeResult;
 }

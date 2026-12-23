@@ -1,4 +1,4 @@
-#include <Platform/Diagnostics.h>
+#include <Foundation/Diagnostics.h>
 
 #include <atomic>
 #include <chrono>
@@ -71,7 +71,7 @@ class ControlledSink final : public cue::ILogSink
     SinkState &m_state;
 };
 
-/// @brief 旧 API と新 API の Metadata、並列報告と登録解除の寿命を検証する
+/// @brief 通常ログと Error の Metadata、並列報告と登録解除の寿命を検証する
 int test_routing()
 {
     SinkState state;
@@ -93,13 +93,13 @@ int test_routing()
     {
         return __LINE__;
     }
-    cue::report_error("Legacy", {cue::ErrorCategory::PlatformFailure, "日本語", 123}, cue::DiagnosticSeverity::Warning);
-    cue::report_message("Legacy", "message", cue::DiagnosticSeverity::Error);
+    cue::report_log_error("Gameplay", {cue::ErrorCategory::PlatformFailure, "日本語", 123}, cue::LogLevel::Warning);
+    cue::report_log("Gameplay", "message", cue::LogLevel::Error);
     cue::report_log("New", "fatal", cue::LogLevel::Fatal);
     cue::report_log(nullptr, "ignored");
     cue::report_log("ignored", nullptr);
     if (state.lines.size() != 3 || state.lines[0].find("[Warning]") == std::string::npos ||
-        state.lines[0].find("Legacy: 日本語") == std::string::npos ||
+        state.lines[0].find("Gameplay: 日本語") == std::string::npos ||
         state.lines[0].find("nativeCode=123") == std::string::npos || state.flushCount != 1)
     {
         return __LINE__;

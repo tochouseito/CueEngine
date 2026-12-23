@@ -27,6 +27,7 @@ constexpr std::string_view k_magicV2 = "CUEMODL2";
 constexpr std::string_view k_magicV3 = "CUEMODL3";
 constexpr std::string_view k_magicV4 = "CUEMODL4";
 constexpr std::string_view k_magicV5 = "CUEMODL5";
+constexpr std::string_view k_magicV6 = "CUEMODL6";
 constexpr std::size_t k_idSize = 36;
 constexpr std::size_t k_modelIdOffset = 8;
 constexpr std::size_t k_materialIdOffset = 44;
@@ -93,7 +94,7 @@ bool has_magic(std::span<const std::byte> a_bytes, std::string_view a_magic) noe
 [[nodiscard]] bool has_metadata(std::span<const std::byte> a_bytes) noexcept
 {
     return has_magic(a_bytes, k_magicV2) || has_magic(a_bytes, k_magicV3) || has_magic(a_bytes, k_magicV4) ||
-           has_magic(a_bytes, k_magicV5);
+           has_magic(a_bytes, k_magicV5) || has_magic(a_bytes, k_magicV6);
 }
 
 /// @brief 名称は UTF-8 とし、制御文字を Tool や表示用 Protocol へ渡さない
@@ -287,7 +288,7 @@ void append_skin_value(std::vector<std::byte> &a_bytes, const T &a_value)
 }
 
 /// @brief 直列化前に Skin Payload の総バイト数を求め、Model 既定の容量上限を適用できるようにする
-std::uint64_t skin_size(const SkinnedMeshData &a_skin) noexcept
+std::uint64_t skin_size(const SkinnedMeshData &a_skin, bool a_hasCurves) noexcept
 {
     std::uint64_t bytes = k_skinHeaderBytes + a_skin.vertices.size() * k_skinVertexBytes;
     for (const auto &joint : a_skin.joints)
@@ -301,6 +302,12 @@ std::uint64_t skin_size(const SkinnedMeshData &a_skin) noexcept
         {
             bytes += k_skinTrackBytes + 4 * sizeof(float) * (track.translations.size() + track.scales.size()) +
                      5 * sizeof(float) * track.rotations.size();
+            if (a_hasCurves)
+            {
+                bytes += 3 * sizeof(std::uint32_t) +
+                         6 * sizeof(float) * (track.translationCurve.tangents.size() + track.scaleCurve.tangents.size()) +
+                         8 * sizeof(float) * track.rotationCurve.tangents.size();
+            }
         }
     }
     return bytes;
@@ -308,18 +315,28 @@ std::uint64_t skin_size(const SkinnedMeshData &a_skin) noexcept
 
 /// @brief 長さは各軌跡に持たせ、空の軌跡から Bind Pose の値を選べるようにする
 template<typename T>
-void append_skin_keys(std::vector<std::byte> &a_bytes, const std::vector<AnimationKey<T>> &a_keys)
+void append_skin_keys(std::vector<std::byte> &a_bytes, const std::vector<AnimationKey<T>> &a_keys,
+                      const AnimationCurve<T> &a_curve, bool a_hasCurves)
 {
+    if (a_hasCurves)
+    {
+        append_number(a_bytes, static_cast<std::uint32_t>(a_curve.interpolation));
+    }
     append_number(a_bytes, static_cast<std::uint32_t>(a_keys.size()));
     for (const auto &key : a_keys)
     {
         append_skin_float(a_bytes, key.timeSeconds);
         append_skin_value(a_bytes, key.value);
     }
+    for (const auto &pair : a_curve.tangents)
+    {
+        append_skin_value(a_bytes, pair.incoming);
+        append_skin_value(a_bytes, pair.outgoing);
+    }
 }
 
-/// @brief V5 の Geometry 後方に、骨階層、Clip、Geometry と同じ順の頂点 Weight を保存する
-void append_skin(std::vector<std::byte> &a_bytes, const SkinnedMeshData &a_skin)
+/// @brief V5 の並びを維持し、V6 のみ Channel ごとの補間と接線を格納する
+void append_skin(std::vector<std::byte> &a_bytes, const SkinnedMeshData &a_skin, bool a_hasCurves)
 {
     append_number(a_bytes, static_cast<std::uint32_t>(a_skin.joints.size()));
     append_number(a_bytes, static_cast<std::uint32_t>(a_skin.clips.size()));
@@ -344,9 +361,9 @@ void append_skin(std::vector<std::byte> &a_bytes, const SkinnedMeshData &a_skin)
         append_skin_float(a_bytes, clip.durationSeconds);
         for (const auto &track : clip.tracks)
         {
-            append_skin_keys(a_bytes, track.translations);
-            append_skin_keys(a_bytes, track.rotations);
-            append_skin_keys(a_bytes, track.scales);
+            append_skin_keys(a_bytes, track.translations, track.translationCurve, a_hasCurves);
+            append_skin_keys(a_bytes, track.rotations, track.rotationCurve, a_hasCurves);
+            append_skin_keys(a_bytes, track.scales, track.scaleCurve, a_hasCurves);
         }
     }
     for (const auto &vertex : a_skin.vertices)
@@ -392,10 +409,22 @@ bool read_skin_value(MetadataReader &a_reader, T &a_value) noexcept
 
 /// @brief 読み取れるバイト数で Key Count を先に制限し、切り詰めた Payload から確保しない
 template<typename T>
-bool read_skin_keys(MetadataReader &a_reader, std::vector<AnimationKey<T>> &a_keys)
+bool read_skin_keys(MetadataReader &a_reader, std::vector<AnimationKey<T>> &a_keys,
+                    AnimationCurve<T> &a_curve, bool a_hasCurves)
 {
+    if (a_hasCurves)
+    {
+        const auto method = a_reader.number();
+        if (!method || *method > static_cast<std::uint32_t>(AnimationInterpolation::CubicSpline))
+        {
+            return false;
+        }
+        a_curve.interpolation = static_cast<AnimationInterpolation>(*method);
+    }
     const auto count = a_reader.number();
-    constexpr auto keyBytes = (std::is_same_v<T, math::floatQuaternion> ? 5 : 4) * sizeof(float);
+    constexpr auto k_components = std::is_same_v<T, math::floatQuaternion> ? 4u : 3u;
+    const bool isCubic = a_curve.interpolation == AnimationInterpolation::CubicSpline;
+    const auto keyBytes = (1 + k_components * (isCubic ? 3 : 1)) * sizeof(float);
     if (!count || *count > a_reader.remaining() / keyBytes)
     {
         return false;
@@ -408,12 +437,23 @@ bool read_skin_keys(MetadataReader &a_reader, std::vector<AnimationKey<T>> &a_ke
             return false;
         }
     }
-    return true;
+    if (isCubic)
+    {
+        a_curve.tangents.resize(*count);
+        for (auto &pair : a_curve.tangents)
+        {
+            if (!read_skin_value(a_reader, pair.incoming) || !read_skin_value(a_reader, pair.outgoing))
+            {
+                return false;
+            }
+        }
+    }
+    return a_curve.is_valid(a_keys.size());
 }
 
-/// @brief 既知の頂点数を使って V5 の尾部を切り分け、可変長の骨格を境界内で確保する
+/// @brief 既知の頂点数を使って V5 / V6 の尾部を切り分け、可変長の骨格を境界内で確保する
 Result<std::shared_ptr<const SkinnedMeshData>> read_skin(std::span<const std::byte> a_bytes,
-                                                         std::uint32_t a_vertices)
+                                                         std::uint32_t a_vertices, bool a_hasCurves)
 {
     using R = Result<std::shared_ptr<const SkinnedMeshData>>;
     const auto vertexBytes = std::size_t{a_vertices} * k_skinVertexBytes;
@@ -469,8 +509,9 @@ Result<std::shared_ptr<const SkinnedMeshData>> read_skin(std::span<const std::by
         clip.tracks.resize(*jointCount);
         for (auto &track : clip.tracks)
         {
-            if (!read_skin_keys(reader, track.translations) || !read_skin_keys(reader, track.rotations) ||
-                !read_skin_keys(reader, track.scales))
+            if (!read_skin_keys(reader, track.translations, track.translationCurve, a_hasCurves) ||
+                !read_skin_keys(reader, track.rotations, track.rotationCurve, a_hasCurves) ||
+                !read_skin_keys(reader, track.scales, track.scaleCurve, a_hasCurves))
             {
                 return R::failure({ErrorCategory::InvalidArgument, "ModelAsset.skin_keys"});
             }
@@ -646,7 +687,7 @@ Result<std::size_t> model_header_size(std::span<const std::byte> a_prefix, std::
             return R::failure({ErrorCategory::InvalidArgument, "ModelAsset.metadata_size"});
     }
     const auto geometryEnd = fixedSize + metadataSize + geometry_size(vertices, indices, attributes, indexWidth);
-    if (has_magic(a_prefix, k_magicV5))
+    if (has_magic(a_prefix, k_magicV5) || has_magic(a_prefix, k_magicV6))
     {
         const auto minSkin = k_skinHeaderBytes + k_skinJointBytes + k_skinClipBytes + k_skinTrackBytes +
                              std::uint64_t{vertices} * k_skinVertexBytes;
@@ -674,7 +715,8 @@ Result<ModelAsset> decode_model_header(std::span<const std::byte> a_header, std:
     {
         const std::string_view assetId(reinterpret_cast<const char *>(a_header.data() + k_modelIdOffset), k_idSize);
         ModelAsset asset{std::string(assetId), std::move(a_source), std::nullopt, {}, {}};
-        asset.isSkinned = has_magic(a_header, k_magicV5);
+        asset.hasAnimationCurves = has_magic(a_header, k_magicV6);
+        asset.isSkinned = asset.hasAnimationCurves || has_magic(a_header, k_magicV5);
         if (has_metadata(a_header))
         {
             const auto parsed = read_metadata(asset, a_header.first(*headerSize.try_value()));
@@ -835,7 +877,14 @@ Result<std::vector<std::byte>> encode_model_asset(const ModelAsset &a_asset, con
         const auto metadata = validate_metadata(a_asset, vertices, indices);
         if (!metadata.has_value())
             return R::failure(*metadata.try_error());
-        const auto size = baseSize + metadata.try_value()->byteCount + (a_mesh.skin() ? skin_size(*a_mesh.skin()) : 0);
+        // Linear 専用の既存 Model は V5 のまま再出力できる
+        const bool hasCurves = a_mesh.skin() && (a_asset.hasAnimationCurves ||
+            std::ranges::any_of(a_mesh.skin()->clips, [](const AnimationClipDesc &a_clip)
+            {
+                return std::ranges::any_of(a_clip.tracks, &AnimationTrackDesc::has_custom_curve);
+            }));
+        const auto size = baseSize + metadata.try_value()->byteCount +
+                          (a_mesh.skin() ? skin_size(*a_mesh.skin(), hasCurves) : 0);
         if (size > detail::k_maxModelSize)
             return R::failure({ErrorCategory::InvalidArgument, "ModelAsset.size"});
         if (!vertices_match_indices(a_asset, a_mesh))
@@ -844,7 +893,7 @@ Result<std::vector<std::byte>> encode_model_asset(const ModelAsset &a_asset, con
         std::vector<std::byte> bytes;
         bytes.reserve(static_cast<std::size_t>(size));
         const bool hasWeld = model_asset_format_version(a_asset) == 4u;
-        const auto magic = a_mesh.skin() ? k_magicV5 : hasWeld ? k_magicV4 :
+        const auto magic = a_mesh.skin() ? (hasCurves ? k_magicV6 : k_magicV5) : hasWeld ? k_magicV4 :
             a_asset.lodLevels.empty() ? k_magicV2 : k_magicV3;
         append_text(bytes, magic);
         append_text(bytes, a_asset.assetId);
@@ -891,7 +940,7 @@ Result<std::vector<std::byte>> encode_model_asset(const ModelAsset &a_asset, con
         append_geometry(bytes, a_mesh);
         if (a_mesh.skin())
         {
-            append_skin(bytes, *a_mesh.skin());
+            append_skin(bytes, *a_mesh.skin(), hasCurves);
         }
         return R::success(std::move(bytes));
     }
@@ -950,7 +999,7 @@ Result<ModelData> decode_model_asset(std::span<const std::byte> a_bytes, Path a_
         }, descriptor.indices);
         if (asset.try_value()->isSkinned)
         {
-            auto skin = read_skin(a_bytes.subspan(offset), vertices);
+            auto skin = read_skin(a_bytes.subspan(offset), vertices, asset.try_value()->hasAnimationCurves);
             if (!skin.has_value())
             {
                 return R::failure(*skin.try_error());

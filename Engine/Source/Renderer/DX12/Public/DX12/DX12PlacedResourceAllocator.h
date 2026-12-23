@@ -48,7 +48,7 @@ public:
         DX12RenderDevice& a_device, std::uint64_t a_pageSize = 16ull * 1024 * 1024);
 
     /// @brief 未返却の Resource に Heap の寿命を委ねる
-    ~DX12PlacedResourceAllocator() = default;
+    ~DX12PlacedResourceAllocator();
 
     DX12PlacedResourceAllocator(const DX12PlacedResourceAllocator&) = delete;
     DX12PlacedResourceAllocator& operator=(const DX12PlacedResourceAllocator&) = delete;

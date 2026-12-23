@@ -11,19 +11,18 @@
 #include <Foundation/Result.h>
 #include <FrameGraph/FrameGraphBuilder.h>
 #include <RHI/Command.h>
-#include <RHI/GpuResourcePool.h>
+
 
 namespace cue::dx12
 {
 class DX12GpuResource;
-class DX12GpuResourcePool;
+struct DX12FrameGraphSlot;
 class DX12RenderDevice;
 
 /// @brief FrameGraph の一時 Resource と初回使用前の Aliasing Barrier を所有する
 ///
 /// 一つの Graph Plan を一つの直列 Queue で実行する前提。外部 Resource は所有しない
-/// Alias Slot の Resource は専用 ResourcePool が所有し、Graph が配置順を管理する
-/// Pool Lease は Graph の GPU 完了まで保持し、shutdown で待機後に返す
+/// 一時資源は Alias Slot ごとに一括所有し、GPU 完了後に同一 Device 内で再利用する
 /// 共通の Resource と Barrier は shutdown まで、可変 Buffer は次回の増設まで有効
 class DX12FrameGraphResources final
 {
@@ -39,7 +38,11 @@ public:
     ///
     /// 途中失敗では全 Resource を解放し、部分生成物を公開しない
     [[nodiscard]] static Result<std::unique_ptr<DX12FrameGraphResources>> create(
-        DX12RenderDevice& a_device, const FrameGraphPlan& a_plan);
+        DX12RenderDevice& a_device, const FrameGraphPlan& a_plan,
+        std::uint64_t a_reuseBudgetBytes = 16ull * 1024 * 1024);
+
+    /// @brief Resize で不要になった回収済みの一時 Resource を破棄する。使用中の枠は保持する
+    static void clear_reuse_cache(DX12RenderDevice& a_device);
 
     /// @brief 登録済み GPU 作業を待ってから Resource を解放する
     ~DX12FrameGraphResources();
@@ -80,9 +83,11 @@ public:
     [[nodiscard]] Result<void> shutdown();
 
 private:
-    std::unique_ptr<DX12GpuResourcePool> m_pool;
+    /// @brief 枠内で待機中の可変 Buffer のみを解放する
+    void trim_buffers(std::uint64_t a_bytes) noexcept;
+
+    std::vector<std::unique_ptr<DX12FrameGraphSlot>> m_slots;
     std::vector<DX12GpuResource*> m_poolResources;
-    std::vector<gpuResourceLease> m_poolLeases;
     DX12RenderDevice* m_device = nullptr;
     std::vector<std::uint32_t> m_growingIndices;
     std::vector<std::unique_ptr<DX12GpuResource>> m_growingBuffers;

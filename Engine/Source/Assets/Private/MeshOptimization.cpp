@@ -12,7 +12,24 @@
 
 namespace cue
 {
-void optimize_mesh_vertex_cache(std::span<std::uint32_t> a_indices)
+namespace
+{
+/// @brief 区画のローカル番号で頂点再利用を整え、位置があれば不透明面を手前から描ける順に寄せる
+void reorder_local_triangles(std::span<std::uint32_t> a_indices, std::size_t a_vertexCount,
+                             std::span<const math::float3> a_positions)
+{
+    meshopt_optimizeVertexCache(a_indices.data(), a_indices.data(), a_indices.size(), a_vertexCount);
+    if (!a_positions.empty())
+    {
+        // 位置は常に先頭から XYZ の 3 要素。キャッシュ効率に対する最適化の許容係数を 5 % に抑える
+        constexpr float k_cacheThreshold = 1.05f;
+        meshopt_optimizeOverdraw(a_indices.data(), a_indices.data(), a_indices.size(), &a_positions.front().x,
+                                 a_vertexCount, sizeof(math::float3), k_cacheThreshold);
+    }
+}
+
+/// @brief 検証済みの 1 区画を扱う。Sparse な参照でも作業領域を区画の大きさに抑える
+void reorder_triangles(std::span<std::uint32_t> a_indices, std::span<const math::float3> a_positions)
 {
     if (a_indices.size() < 12 || a_indices.size() % 3 != 0)
     {
@@ -37,7 +54,16 @@ void optimize_mesh_vertex_cache(std::span<std::uint32_t> a_indices)
             const auto vertex = std::ranges::lower_bound(vertices, index);
             local.push_back(static_cast<std::uint32_t>(vertex - vertices.begin()));
         }
-        meshopt_optimizeVertexCache(local.data(), local.data(), local.size(), vertices.size());
+        std::vector<math::float3> localPositions;
+        if (!a_positions.empty())
+        {
+            localPositions.reserve(vertices.size());
+            for (const auto vertex : vertices)
+            {
+                localPositions.push_back(a_positions[vertex]);
+            }
+        }
+        reorder_local_triangles(local, vertices.size(), localPositions);
         for (std::size_t index = 0; index < local.size(); ++index)
         {
             a_indices[index] = vertices[local[index]];
@@ -46,8 +72,7 @@ void optimize_mesh_vertex_cache(std::span<std::uint32_t> a_indices)
     }
     if (first == 0)
     {
-        meshopt_optimizeVertexCache(a_indices.data(), a_indices.data(), a_indices.size(),
-                                    static_cast<std::size_t>(vertexCount));
+        reorder_local_triangles(a_indices, static_cast<std::size_t>(vertexCount), a_positions);
         return;
     }
     std::vector<std::uint32_t> local;
@@ -56,10 +81,54 @@ void optimize_mesh_vertex_cache(std::span<std::uint32_t> a_indices)
     {
         local.push_back(index - first);
     }
-    meshopt_optimizeVertexCache(local.data(), local.data(), local.size(), static_cast<std::size_t>(vertexCount));
+    reorder_local_triangles(local, static_cast<std::size_t>(vertexCount),
+                            a_positions.empty() ? a_positions : a_positions.subspan(first));
     for (std::size_t index = 0; index < local.size(); ++index)
     {
         a_indices[index] = local[index] + first;
+    }
+}
+
+} // namespace
+
+void optimize_mesh_vertex_cache(std::span<std::uint32_t> a_indices)
+{
+    reorder_triangles(a_indices, {});
+}
+
+Result<void> MeshData::optimize_triangle_order(std::uint32_t a_firstIndex, std::uint32_t a_indexCount,
+                                               MeshTriangleOrder a_order)
+{
+    if (a_firstIndex % 3 != 0 || a_firstIndex > index_count() || a_indexCount == 0 || a_indexCount % 3 != 0 ||
+        a_indexCount > index_count() - a_firstIndex ||
+        (a_order != MeshTriangleOrder::Preserve && a_order != MeshTriangleOrder::VertexCache &&
+         a_order != MeshTriangleOrder::VertexCacheAndOverdraw))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshData.triangle_order"});
+    }
+    if (a_order == MeshTriangleOrder::Preserve || a_indexCount < 12)
+    {
+        return Result<void>::success();
+    }
+    try
+    {
+        // 入力が 16 bit のときも最適化は 32 bit で行い、すべて成功してから対象範囲だけを更新する
+        std::visit([&](auto &a_indices)
+        {
+            auto section = std::span(a_indices).subspan(a_firstIndex, a_indexCount);
+            std::vector<std::uint32_t> ordered(section.begin(), section.end());
+            reorder_triangles(ordered, a_order == MeshTriangleOrder::VertexCacheAndOverdraw
+                ? positions() : std::span<const math::float3>{});
+            for (std::size_t i = 0; i < section.size(); ++i)
+            {
+                section[i] = static_cast<typename decltype(section)::value_type>(ordered[i]);
+            }
+        }, m_descriptor.indices);
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "MeshData.triangle_order.allocation"});
     }
 }
 
@@ -671,7 +740,8 @@ Result<MeshLodIndices> build_mesh_lod_indices(const MeshData &a_mesh, std::span<
                     return R::success(std::move(result));
                 }
                 auto levelIndices = output.first(count);
-                optimize_mesh_vertex_cache(levelIndices);
+                // 半透明 Pass は元の区画をそのまま使う。LOD は不透明 Pass 専用のため段ごとに最適化する
+                reorder_triangles(levelIndices, positions);
                 // 完全一致は並べ替えの後に適用し、同一深度の Triangle の描画順を維持する
                 if (weldMode == ModelLodVertexWeld::ExactAttributes)
                 {

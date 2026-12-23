@@ -10,8 +10,8 @@ struct Meshlet
 };
 
 StructuredBuffer<Meshlet> meshlets : register(t4);
-StructuredBuffer<uint> meshletVertices : register(t5);
-StructuredBuffer<uint> meshletTriangles : register(t6);
+StructuredBuffer<uint> meshletIndices : register(t5);
+RWByteAddressBuffer meshletOutput : register(u0);
 ByteAddressBuffer pagePositions : register(t7);
 ByteAddressBuffer pageNormals : register(t8);
 ByteAddressBuffer pageUvs : register(t9);
@@ -58,6 +58,7 @@ static const uint k_meshletCullThreads = 64;
 static const uint k_meshletCullFrustum = 1u;
 static const uint k_meshletCullNormalCone = 2u;
 static const uint k_meshletCullOcclusion = 4u;
+static const uint k_meshletCaptureOutput = 8u;
 
 struct MeshletPayload
 {
@@ -259,8 +260,20 @@ void as_frustum(uint3 a_group : SV_GroupID, uint a_lane : SV_GroupIndex)
         const uint prefix = (word == 0 ? 0 : countbits(g_visibleMasks[0])) + countbits(mask & (bit - 1u));
         g_meshletPayload.workIndices[prefix] = work;
     }
+    // Hi-Z の再判定を含む最終結果を Group ごとに一度だけ加算する
+    const uint visibleCount = countbits(g_visibleMasks[0]) + countbits(g_visibleMasks[1]);
+    if ((meshletCullFlags & k_meshletCaptureOutput) != 0 && a_lane == 0 && visibleCount != 0)
+    {
+        // SM 6.5 でも 64 bit の件数を保持できるよう、下位の桁上がりだけを上位へ反映する
+        uint previous;
+        meshletOutput.InterlockedAdd(0, visibleCount, previous);
+        if (previous > 0xffffffffu - visibleCount)
+        {
+            meshletOutput.InterlockedAdd(4, 1u);
+        }
+    }
     // DispatchMesh の同期で Payload を公開する。可視数が 0 の Group も全 Lane が到達する
-    DispatchMesh(countbits(g_visibleMasks[0]) + countbits(g_visibleMasks[1]), 1, 1, g_meshletPayload);
+    DispatchMesh(visibleCount, 1, 1, g_meshletPayload);
 }
 
 #ifdef CUE_MESH_TRIANGLE_CULL
@@ -336,7 +349,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
     {
         candidateIndex = instanceIndices[meshInstanceStart + instance];
         candidate = candidates[candidateIndex];
-        vertex = baseVertex + meshletVertices[meshlet.vertexOffset + a_lane];
+        vertex = baseVertex + meshletIndices[meshlet.vertexOffset + a_lane];
         position = asfloat(pagePositions.Load3(vertex * 12));
         clip = mul(float4(position, 1.0), transforms[candidate.transformIndex].worldViewProjection);
         const float2 viewportHalf = float2(meshlet_viewport()) * 0.5;
@@ -366,7 +379,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
         const uint index = a_lane + slot * k_meshletVertices;
         if (isActive && index < meshlet.triangleCount)
         {
-            const uint packed = meshletTriangles[meshlet.triangleOffset + index];
+            const uint packed = meshletIndices[meshlet.triangleOffset + index];
             const uint3 indices = uint3(packed, packed >> 8, packed >> 16) & 0xffu;
             localIndices[slot] = indices;
             if (!is_triangle_back_facing(indices))
@@ -453,7 +466,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
     {
         const uint candidateIndex = instanceIndices[meshInstanceStart + instance];
         const Candidate candidate = candidates[candidateIndex];
-        const uint vertex = baseVertex + meshletVertices[meshlet.vertexOffset + index];
+        const uint vertex = baseVertex + meshletIndices[meshlet.vertexOffset + index];
         VertexInput input;
         input.position = asfloat(pagePositions.Load3(vertex * 12));
         input.normal = asfloat(pageNormals.Load3(vertex * 12));
@@ -463,7 +476,7 @@ void emit_meshlet(uint a_work, uint a_lane, out MeshPixelInput a_vertices[k_mesh
     for (uint index = a_lane; index < meshlet.triangleCount; index += k_meshShaderThreads)
     {
         // 元の Index 順と面の向きを保つため、下位 8 bit から順に復元する
-        const uint packed = meshletTriangles[meshlet.triangleOffset + index];
+        const uint packed = meshletIndices[meshlet.triangleOffset + index];
         a_triangles[index] = uint3(packed, packed >> 8, packed >> 16) & 0xffu;
     }
 #endif

@@ -138,6 +138,16 @@ struct DX12PlacedResourceAllocator::Allocation final
     bool isActive = false;
 };
 
+/// @brief 生成を終えた Allocator から全 Page の所有を外し、利用中の領域だけを Allocation に残す
+DX12PlacedResourceAllocator::~DX12PlacedResourceAllocator()
+{
+    if (m_state)
+    {
+        std::lock_guard lock(m_state->mutex);
+        m_state->pages.clear();
+    }
+}
+
 /// @brief create の内部でのみ空の Allocator を構築する
 DX12PlacedResourceAllocator::DX12PlacedResourceAllocator(CreateToken) noexcept
 {
@@ -458,7 +468,7 @@ Result<std::vector<std::unique_ptr<DX12GpuResource>>> DX12PlacedResourceAllocato
         for (std::size_t index = 0; index < a_descs.size(); ++index)
         {
             const auto &desc = a_descs[index];
-            auto resource = std::make_unique<DX12GpuResource>(DX12GpuResource::CreateToken{});
+            auto resource = std::make_unique<DX12GpuResource>(DX12GpuResource::CreateToken{}, *m_state->device.Get());
             D3D12_CLEAR_VALUE clearValue{};
             const D3D12_CLEAR_VALUE *optimizedClear = nullptr;
             if ((desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0)

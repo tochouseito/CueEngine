@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+#include <RenderData/EffectParticleSettings.h>
+
 namespace cue
 {
 /// @brief Renderer の生成から停止まで固定する予算。転送枠の 0 は Texture 容量からの自動計算
@@ -14,21 +16,29 @@ struct SceneResourceSettings final
     bool enableShadowAtlas = true;
     std::uint32_t uploadMiB = 0;
     std::uint32_t reuseMiB = 16;
+    std::uint32_t effectParticleBudget = k_maxViewEffectParticles;
 
+    /// @brief 設定の保存と製品描画プレビューの差分を調べる
     bool operator==(const SceneResourceSettings &) const = default;
 
     /// @brief 想定外の桁数や負値が巨大な予算にならないようにする
     [[nodiscard]] bool is_valid() const noexcept
     {
-        return uploadMiB <= 65536 && reuseMiB <= 65536;
+        return uploadMiB <= 65536 && reuseMiB <= 65536 && effectParticleBudget >= 1 &&
+               effectParticleBudget <= k_maxViewEffectParticles;
     }
 };
 
-/// @brief App 設定と起動設定で同じ三項目を順に保存する
+/// @brief 粒子予算が既定なら従来の 3 項目を維持する
 [[nodiscard]] inline std::string serialize_scene_resources(const SceneResourceSettings &a_value)
 {
-    return std::string(a_value.enableShadowAtlas ? "1," : "0,") + std::to_string(a_value.uploadMiB) + "," +
-           std::to_string(a_value.reuseMiB);
+    auto text = std::string(a_value.enableShadowAtlas ? "1," : "0,") + std::to_string(a_value.uploadMiB) + "," +
+                std::to_string(a_value.reuseMiB);
+    if (a_value.effectParticleBudget != k_maxViewEffectParticles)
+    {
+        text += "," + std::to_string(a_value.effectParticleBudget);
+    }
+    return text;
 }
 
 /// @brief 空欄・重複・符号・余分な桁を許さず読み込む
@@ -52,8 +62,15 @@ struct SceneResourceSettings final
         const auto [ptr, error] = std::from_chars(a_value.data(), end, a_destination);
         return error == std::errc{} && ptr == end;
     };
-    if (separator == std::string_view::npos || !parse(a_text.substr(0, separator), result.uploadMiB) ||
-        !parse(a_text.substr(separator + 1), result.reuseMiB) || !result.is_valid())
+    if (separator == std::string_view::npos || !parse(a_text.substr(0, separator), result.uploadMiB))
+    {
+        return std::nullopt;
+    }
+    a_text.remove_prefix(separator + 1);
+    const auto particles = a_text.find(',');
+    if (!parse(a_text.substr(0, particles), result.reuseMiB) ||
+        (particles != std::string_view::npos && !parse(a_text.substr(particles + 1), result.effectParticleBudget)) ||
+        !result.is_valid())
     {
         return std::nullopt;
     }

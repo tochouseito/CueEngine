@@ -179,7 +179,11 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_20
+    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_22
+                              ? sizeof(CueScriptEngineApi)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_21
+                              ? offsetof(CueScriptEngineApi, control_effect)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_20
                               ? offsetof(CueScriptEngineApi, get_hardware_status)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_19
                               ? offsetof(CueScriptEngineApi, get_display_settings)
@@ -232,6 +236,10 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_20)
     {
         g_checkedLegacyPrefix = a_api->get_display_settings && a_api->set_display_settings;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_21)
+    {
+        g_checkedLegacyPrefix = a_api->get_hardware_status != nullptr;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -326,7 +334,7 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
         const bool hasLifecycle = a_version >= CUE_SCRIPT_ABI_VERSION_11;
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_15 ? sizeof(CueScriptModuleApi)
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_15 ? offsetof(CueScriptModuleApi, animation_event)
                             : hasLifecycle                         ? offsetof(CueScriptModuleApi, collision)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
                                                                    : offsetof(CueScriptModuleApi, set_extended_property);
@@ -1195,12 +1203,13 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 20〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 22〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19, CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
+         {CUE_SCRIPT_ABI_VERSION_22, CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19,
+          CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
           CUE_SCRIPT_ABI_VERSION_16,
           CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
           CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12,
@@ -2220,12 +2229,21 @@ struct ObservedCollision final
 
 std::vector<ObservedCollision> g_collisions;
 bool g_shouldThrowCollision = false;
+std::vector<std::uint32_t> g_animationEvents;
 
 class ObserveCollision final : public cue::Behaviour
 {
   public:
     /// @brief 通常の更新を行った Tick と接触 Callback の Tick を照合する
     void update() override { m_tick = update_tick(); }
+    /// @brief 同じ Tick で対象の有効な Script だけが受け取ったことを確認する
+    void on_animation_event(std::uint32_t a_clip, std::uint32_t a_eventId) override
+    {
+        if (a_clip == 4 && update_tick() == m_tick)
+        {
+            g_animationEvents.push_back(a_eventId);
+        }
+    }
     /// @brief 新しい接触が届いたことを記録する
     void OnCollisionEnter(const cue::ScriptCollision &a_event) override
     {
@@ -2321,6 +2339,10 @@ int test_collision_dispatch()
     CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value());
     CUE_RUNTIME_SCRIPT_CHECK(g_collisions == std::vector<ObservedCollision>{
         {CollisionPhase::Enter, fixture.entity.index, true, true}, {CollisionPhase::Enter, other.index, true, true}});
+    g_animationEvents.clear();
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.scripts->dispatch_animation_event(world, fixture.entity, 4, 17).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_animationEvents == std::vector<std::uint32_t>{17});
+
     g_collisions.clear();
     events->event.phase = CollisionPhase::Stay;
     CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value());

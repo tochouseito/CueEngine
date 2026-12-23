@@ -4,6 +4,8 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 
 namespace cue
 {
@@ -19,6 +21,9 @@ struct TimingStatistics final
     std::chrono::nanoseconds p95Duration{};
     // 保持窓内の最大値。Process 全期間の最大値ではない
     std::chrono::nanoseconds maxDuration{};
+    // 区間差分用の累計。保持窓から外れた標本も含み、合計を表現できない場合は無効にする
+    std::uint64_t totalSampleCount = 0;
+    std::optional<std::chrono::nanoseconds> totalDuration = std::chrono::nanoseconds::zero();
 };
 
 /// @brief 直近 120 Sample の容量を固定し、Frame ごとの Allocation を避ける
@@ -32,6 +37,16 @@ class TimingSamples final
     {
         // 負の時間を除き、今回の値を最新標本として保持する
         m_last = (std::max)(a_duration, std::chrono::nanoseconds::zero());
+        // 累計の桁あふれは直近の分布に影響させない
+        ++m_totalSampleCount;
+        if (m_totalDuration && m_last <= (std::chrono::nanoseconds::max)() - *m_totalDuration)
+        {
+            *m_totalDuration += m_last;
+        }
+        else
+        {
+            m_totalDuration.reset();
+        }
         // 120 件に達したら、上書きする最古の値を集計から除く
         if (m_count == m_samples.size())
         {
@@ -70,6 +85,8 @@ class TimingSamples final
     {
         TimingStatistics result{};
         result.sampleCount = m_count;
+        result.totalSampleCount = m_totalSampleCount;
+        result.totalDuration = m_totalDuration;
         result.lastDuration = m_last;
         // 未計測は件数 0 のまま返し、標本を作らない
         if (m_count == 0)
@@ -92,6 +109,8 @@ class TimingSamples final
     std::array<std::chrono::nanoseconds, 120> m_ordered{};
     std::chrono::nanoseconds::rep m_sumQuotient = 0;
     std::chrono::nanoseconds::rep m_sumRemainder = 0;
+    std::uint64_t m_totalSampleCount = 0;
+    std::optional<std::chrono::nanoseconds> m_totalDuration = std::chrono::nanoseconds::zero();
     std::size_t m_next = 0;
     std::size_t m_count = 0;
     std::chrono::nanoseconds m_last{};

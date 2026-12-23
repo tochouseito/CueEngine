@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -155,23 +156,34 @@ bool verify_components()
     CHECK(world->shutdown().has_value());
 
     auto animatedDescriptor = reloaded.try_value()->descriptor();
-    const cue::AnimationPlayback playback{1, 0.5f, 2.0f, true, false, 0, 0.25f};
+    cue::AnimationPlayback playback{1, 0.5f, 2.0f, true, false, 0, 0.25f};
+    playback.layers = std::make_shared<const cue::AnimationLayers>(cue::AnimationLayers{
+        {2, 0.25f, 1.0f, 0.75f, false, false, {0.0f, 0.5f, 1.0f}},
+        {3, 0.0f, 2.0f, 0.25f, true, true, {}}});
+    cue::AnimationRig rig;
+    rig.rootMotion = 0;
+    rig.ankles = std::array<std::uint16_t, 2>{3, 6};
+    rig.stepHeight = 0.25f;
+    playback.rig = std::make_shared<const cue::AnimationRig>(rig);
     animatedDescriptor.objects[0].mesh->animation = playback;
+    animatedDescriptor.objects[0].mesh->animationMarkers = {{1, 0.5f, 4}, {0, 0.25f, 2}, {0, 0.0f, 1}, {0, 0.75f, 3}};
     const cue::RenderLine line{{0.0f, -1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.2f, 0.4f, 0.6f, 1.0f}};
     animatedDescriptor.objects[0].line = line;
     animatedDescriptor.objects[0].transform = cue::math::floatTransform{{2.0f, 0.0f, 0.0f}};
     animatedDescriptor.objects[0].transform->scale.y = 2.0f;
     auto animated = cue::Scene::create(animatedDescriptor);
-    CHECK(animated.has_value() && animated.try_value()->descriptor().formatVersion == 21);
+    CHECK(animated.has_value() && animated.try_value()->descriptor().formatVersion == 22);
     auto animatedText = animated.try_value()->serialize();
     CHECK(animatedText.has_value());
     auto animatedReload = cue::Scene::parse(*animatedText.try_value());
     CHECK(animatedReload.has_value() && animatedReload.try_value()->descriptor().objects[0].mesh->animation == playback);
     CHECK(animatedReload.try_value()->descriptor().objects[0].line == line);
+    CHECK(animatedReload.try_value()->descriptor().objects[0].mesh->animationMarkers ==
+          animatedDescriptor.objects[0].mesh->animationMarkers);
     auto animatedPrefab = cue::Prefab::create(animatedDescriptor);
     CHECK(animatedPrefab.has_value());
     auto animatedPrefabText = animatedPrefab.try_value()->serialize();
-    CHECK(animatedPrefabText.has_value() && animatedPrefabText.try_value()->starts_with("prefabVersion=14\n"));
+    CHECK(animatedPrefabText.has_value() && animatedPrefabText.try_value()->starts_with("prefabVersion=15\n"));
     auto animatedPrefabReload = cue::Prefab::parse(*animatedPrefabText.try_value());
     CHECK(animatedPrefabReload.has_value() &&
           animatedPrefabReload.try_value()->objects().descriptor().objects[0].mesh->animation == playback);
@@ -194,10 +206,45 @@ bool verify_components()
     auto animatedMesh = world->get_component<cue::MeshRendererComponent>(*animatedEntity.try_value());
     CHECK(animatedMesh.has_value());
     auto &player = **animatedMesh.try_value();
+    // 経過時間が 1 周を超えても、遷移先の通知だけを同一 Tick に時刻順で受け取る
+    auto events = player;
+    CHECK(events.play_animation(0, 0.0f, 2.0f, true, 1.0f).has_value());
+    std::vector<std::uint16_t> sent;
+    bool valid = true;
+    const auto emit = [&](const cue::AnimationPlayback &a_playback, double a_before, double a_after, bool a_initial)
+    {
+        valid = valid && events.emit_animation_markers(a_playback, a_before, a_after, a_initial, 1.0,
+            [&](const cue::AnimationMarker &a_marker)
+            {
+                sent.push_back(a_marker.eventId);
+                return true;
+            });
+    };
+    events.advance_animation(0.625, 1.0f, emit);
+    const std::vector<std::uint16_t> expected{1, 2, 3, 1, 2};
+    CHECK(valid && sent == expected);
+    sent.clear();
+    CHECK(events.seek_animation(0.25f).has_value());
+    events.advance_animation(0.125, 1.0f, emit);
+    CHECK(valid && sent.empty());
+    CHECK(events.set_animation_playing(false).has_value());
+    events.advance_animation(0.5, 1.0f, emit);
+    CHECK(sent.empty());
     player.advance_animation(0.25);
     CHECK(player.play_animation(2, 0.0f, 1.0f, true, 0.5f).has_value());
     CHECK(player.animation()->playback.fromClip == 1 && player.animation()->fromStartSeconds == 1.0);
+    CHECK(player.animation()->layerOffsetSeconds == 0.25 && player.animation()->playback.layers &&
+          *player.animation()->playback.layers == *playback.layers);
     player.advance_animation(0.125);
+    auto interrupted = player;
+    CHECK(interrupted.play_animation(0, 0.0f, 1.0f, true, 0.25f).has_value());
+    const auto captured = interrupted.animation()->interruptedPose;
+    CHECK(captured && captured->size() == 2 && (*captured)[0].clip == 1 && (*captured)[0].seconds == 1.25 &&
+          (*captured)[1].clip == 2 && (*captured)[1].seconds == 0.125 && (*captured)[1].weight == 0.25f);
+    CHECK(interrupted.play_animation(0, 0.0f, 1.0f, true, 0.25f).has_value());
+    CHECK(interrupted.animation()->interruptedPose->size() == 2);
+    interrupted.advance_animation(0.25);
+    CHECK(!interrupted.animation()->interruptedPose);
     CHECK(player.set_animation_playing(false).has_value());
     player.advance_animation(0.25);
     CHECK(player.animation()->elapsedSeconds == 0.125);
@@ -265,6 +312,51 @@ bool verify_locomotion_schema()
     CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1);
     const auto &pose = snapshot.try_value()->objects[0].animation;
     CHECK(pose && pose->playback.clip == 2 && pose->playback.fromClip == 1 && pose->fromStartSeconds == 0.25);
+
+    // 旧設定の状態遷移と独立して、位相同期と攻撃の優先度を Scene 保存後も保持する
+    auto synced = k_locomotion;
+    synced.synchronizeStride = true;
+    auto motionScene = scene.try_value()->descriptor();
+    auto &motionMesh = *motionScene.objects[0].mesh;
+    motionMesh.locomotion = synced;
+    motionMesh.animation.emplace().layers = std::make_shared<const cue::AnimationLayers>(cue::AnimationLayers{
+        {3, 0.0f, 1.0f, 1.0f, false, false, {0.0f, 1.0f}, 0.1f, true, true, 4},
+        {4, 0.0f, 1.0f, 1.0f, false, false, {0.0f, 1.0f}, 0.1f, true, true, 2}});
+    auto enabled = cue::Scene::create(motionScene);
+    CHECK(enabled.has_value());
+    auto synchronizedText = enabled.try_value()->serialize();
+    CHECK(synchronizedText.has_value());
+    auto restored = cue::Scene::parse(*synchronizedText.try_value());
+    CHECK(restored.has_value());
+    const auto &configured = *restored.try_value()->descriptor().objects[0].mesh;
+    CHECK(configured.animation == motionMesh.animation && configured.locomotion == synced);
+    CHECK(player.configure_locomotion(synced, configured.animation->layers).has_value());
+    CHECK(player.set_animation_speed(1.75f).has_value());
+    player.advance_animation(0.25);
+    CHECK(player.animation()->motion.runWeight == 0.5f);
+    CHECK(player.play_animation(3, 0.0f, 1.0f, false, 0.0f).has_value());
+    CHECK(player.play_animation(4, 0.0f, 1.0f, false, 0.0f).has_value());
+    CHECK(player.action_clip() == 3 && player.animation()->playback.clip == 1);
+    const std::array attackMarkers{cue::AnimationMarker{3, 0.5f, 99}};
+    CHECK(player.set_animation_markers(attackMarkers).has_value());
+    unsigned exits = 0;
+    const auto onInterval = [&](const cue::AnimationPlayback &a_clip, double a_before, double a_after, bool a_start)
+    {
+        if (a_clip.clip == 3 && !player.emit_animation_markers(a_clip, a_before, a_after, a_start, 0.5,
+            [&](const cue::AnimationMarker &a_marker)
+            {
+                exits += a_marker.eventId == 99;
+                return true;
+            }))
+        {
+            exits = 100;
+        }
+    };
+    CHECK(player.set_animation_speed(3.0f).has_value());
+    player.advance_animation(0.25, {}, onInterval, 0.5f);
+    CHECK(player.animation()->motion.runWeight == 1.0f && player.animation()->motion.actionSeconds == 0.25);
+    player.advance_animation(0.25, {}, onInterval, 0.5f);
+    CHECK(!player.action_clip() && exits == 1 && player.animation()->elapsedSeconds == 0.75);
     CHECK(world->shutdown().has_value());
     return true;
 }
@@ -733,6 +825,9 @@ bool verify_effect_schema()
     emitters[1].lifetime = 1.0f;
     emitters[1].playback.startDelay = 0.15f;
     emitters[1].blendMode = cue::EffectBlendMode::Alpha;
+    emitters[1].renderMode = cue::EffectRenderMode::Mesh;
+    emitters[1].modelAssetId = "f149fddd-d27b-4fd4-9ebe-48a220f7ff40";
+    emitters[1].materialAssetId = "d35cc395-7476-480e-9f8b-914fecebf70f";
     const cue::effectEmitterResolver lookup = [&](std::string_view a_id)
         -> cue::Result<std::span<const cue::EffectEmitterDesc>>
     {
@@ -752,6 +847,8 @@ bool verify_effect_schema()
           snapshot.try_value()->effectEmitters.front().blendMode == cue::EffectBlendMode::Additive &&
           snapshot.try_value()->effectEmitters.back().count == 10 &&
           snapshot.try_value()->effectEmitters.back().blendMode == cue::EffectBlendMode::Alpha &&
+          snapshot.try_value()->effectEmitters.back().modelAssetId == emitters[1].modelAssetId &&
+          snapshot.try_value()->effectEmitters.back().materialAssetId == emitters[1].materialAssetId &&
           snapshot.try_value()->effectEmitters.back().playback.startDelay == 0.15f &&
           snapshot.try_value()->effectEmitters.front().seed != snapshot.try_value()->effectEmitters.back().seed &&
           resolved == 1);
@@ -777,7 +874,7 @@ bool verify_effect_schema()
     }
     CHECK(sharedWorld->initialize().has_value());
     std::vector<cue::EffectEmitterDesc> definitions(1);
-    definitions.front().count = 4096;
+    definitions.front().count = cue::k_maxEffectParticleCount;
     const auto sharedLookup = [&](std::string_view)
     {
         return cue::Result<std::span<const cue::EffectEmitterDesc>>::success(

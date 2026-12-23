@@ -26,6 +26,7 @@
 namespace cue
 {
 class ThreadFactory;
+struct ModelResource;
 
 namespace detail
 {
@@ -44,11 +45,15 @@ struct MaterialResource final
     std::shared_ptr<const TextureResource> coatNormalTexture;
 };
 
-/// @brief Effect と参照先の全 Sprite Texture を同じ読込結果として所有する
+/// @brief Effect と参照先の全描画資源を同じ読込結果として所有する
 struct EffectResource final
 {
     EffectAsset asset;
     std::vector<std::shared_ptr<const TextureResource>> textures;
+    // 子孫の定義は一度だけ保持する。全階層の描画資源を Root でまとめて所有する
+    std::vector<EffectResource> childEffects;
+    std::vector<std::shared_ptr<const ModelResource>> models;
+    std::vector<std::shared_ptr<const MaterialResource>> materials;
 };
 
 /// @brief 読込済み Model と、既定 Material の所有値

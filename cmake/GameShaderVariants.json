@@ -42,6 +42,12 @@
         "profile": "ps_6_0"
     },
     {
+        "id": "4761a368-e01b-4c5f-9652-07b56dc102ae",
+        "file": "Hlsl/ClusterLights.hlsl",
+        "entry": "build_tile_lists",
+        "profile": "cs_6_0"
+    },
+    {
         "id": "6d41553e-17e4-483f-9a35-a8c378dc863f",
         "file": "Hlsl/ClusterLights.hlsl",
         "entry": "build_light_lists",
@@ -91,6 +97,12 @@
         "id": "2ac75e23-56a1-4396-a6f4-a6c8171275d9",
         "file": "Hlsl/DirectionalShadow.hlsl",
         "entry": "vs_directional_shadow",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "d1b0b280-096b-43e8-a284-c0adcf8a1396",
+        "file": "Hlsl/DirectionalShadow.hlsl",
+        "entry": "vs_skin_shadow",
         "profile": "vs_6_0"
     },
     {
@@ -942,6 +954,12 @@
         "id": "91cdf696-a5e5-4ad1-be75-29c7308d9ed1",
         "file": "Hlsl/ScenePostProcess.hlsl",
         "entry": "ps_bloom",
+        "profile": "ps_6_0"
+    },
+    {
+        "id": "8850a2d6-9d6c-42cb-a331-7e67211bd9fb",
+        "file": "Hlsl/ScenePostProcess.hlsl",
+        "entry": "ps_bokeh_prefilter",
         "profile": "ps_6_0"
     },
     {

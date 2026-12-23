@@ -419,6 +419,33 @@ struct ScriptModule::State final
             return script_exception_status();
         }
     }
+    /// @brief 通常 Update と同じ Script 実行境界で Animation のイベントを受け取る
+    static CueScriptStatus CUE_SCRIPT_CALL animation_event(void *a_context, CueScriptInstance a_token,
+        const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
+        std::uint32_t a_clip, std::uint32_t a_eventId) noexcept
+    {
+        if (!a_context || !valid_engine(a_api) || a_update.deltaNanoseconds < 0 || a_eventId == 0)
+        {
+            return invalid_status("Script.animation_event.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto found = state.instances.find(a_token);
+        if (found == state.instances.end() || !found->second.hasStarted || !found->second.hasEnteredEnable ||
+            found->second.hasStopped || found->second.hasFailed)
+        {
+            return invalid_status("Script.animation_event.lifecycle");
+        }
+        const GameObject object(*a_api, a_entity, &state.access);
+        const GameObject::UpdateContext context{std::chrono::nanoseconds(a_update.deltaNanoseconds), a_update.tick};
+        return invoke(found->second, [&]()
+        {
+            auto &script = *found->second.behaviour;
+            GameObject::CallbackScope callback(script, object, context);
+            script.on_animation_event(a_clip, a_eventId);
+            return callback.finish(Result<void>::success());
+        }, &object);
+    }
+
     /// @brief 物理更新を終えた有効な Instance へ接触結果を配送する
     static CueScriptStatus CUE_SCRIPT_CALL collision(void *a_context, CueScriptInstance a_token,
                                                      const CueScriptEngineApi *a_api, CueScriptEntity a_entity,
@@ -678,7 +705,7 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::property_option,
              State::enable,
              State::disable,
-             State::collision};
+             State::collision, State::animation_event};
     return {};
 }
 } // namespace cue

@@ -24,7 +24,8 @@ namespace cue
 std::optional<RenderEffectEmitter> sample_effect_emitter(const EffectEmitterDesc &a_emitter,
                                                         double a_age, std::size_t a_index, std::uint32_t a_seed)
 {
-    if (!a_emitter.playback.isLooping && a_age >= effect_playback_end(a_emitter.playback, a_emitter.lifetime))
+    if (!a_emitter.node.isEnabled || a_emitter.node.kind != EffectNodeKind::Emitter ||
+        (!a_emitter.playback.isLooping && a_age >= effect_playback_end(a_emitter.playback, a_emitter.lifetime)))
     {
         return std::nullopt;
     }
@@ -38,10 +39,17 @@ std::optional<RenderEffectEmitter> sample_effect_emitter(const EffectEmitterDesc
     // 旧 Asset の最初の Seed を維持し、後続 Emitter の軌道を独立させる
     emitter.seed = a_seed + static_cast<std::uint32_t>(a_index) * 0x85ebca6bu;
     emitter.textureAssetId = a_emitter.textureAssetId;
+    if (a_emitter.renderMode == EffectRenderMode::Mesh)
+    {
+        emitter.modelAssetId = a_emitter.modelAssetId;
+    }
+    emitter.materialAssetId = a_emitter.materialAssetId;
     emitter.playback = a_emitter.playback;
     emitter.blendMode = a_emitter.blendMode;
     emitter.renderMode = a_emitter.renderMode;
     emitter.motion = a_emitter.motion;
+    emitter.particles = a_emitter.particles;
+    emitter.advanced = a_emitter.advanced;
     return emitter;
 }
 
@@ -226,67 +234,6 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         {
             return Result<SceneRenderSnapshot>::failure(*lines.try_error());
         }
-        if (a_resolveEffect)
-        {
-            auto remainingParticles = k_maxViewEffectParticles;
-            auto effects = a_world.for_each<const TransformComponent, const EffectComponent>(
-                [&](EntityHandle, const TransformComponent &a_transform, const EffectComponent &a_effect) -> Result<void>
-                {
-                    if (!a_effect.playOnStart || a_effect.effectAssetId.empty())
-                    {
-                        return Result<void>::success();
-                    }
-                    if (a_transform.is_dirty())
-                    {
-                        hasDirtyTransform = true;
-                        return Result<void>::success();
-                    }
-                    auto resolved = a_resolveEffect(a_effect.effectAssetId);
-                    if (!resolved.has_value())
-                    {
-                        validationError = *resolved.try_error();
-                        return Result<void>::success();
-                    }
-                    const auto pose = a_transform.world_pose();
-                    auto direction = math::rotate(pose.rotation, math::float3{0.0f, 1.0f, 0.0f});
-                    if (!direction.has_value())
-                    {
-                        validationError = *direction.try_error();
-                        return Result<void>::success();
-                    }
-                    try
-                    {
-                        const auto definitions = *resolved.try_value();
-                        for (std::size_t index = 0; index < definitions.size(); ++index)
-                        {
-                            if (auto emitter =
-                                    sample_effect_emitter(definitions[index], a_effect.ageSeconds, index, a_effect.seed))
-                            {
-                                // 一部だけ生成すると放出時刻や軌跡が変わるため、収まらない発生器だけを除外する
-                                if (snapshot.effectEmitters.size() >= k_maxViewEffectEmitters ||
-                                    emitter->count > remainingParticles)
-                                {
-                                    ++snapshot.skippedEffectEmitters;
-                                    continue;
-                                }
-                                remainingParticles -= emitter->count;
-                                emitter->origin = pose.position;
-                                emitter->direction = *direction.try_value();
-                                snapshot.effectEmitters.push_back(std::move(*emitter));
-                            }
-                        }
-                    }
-                    catch (const std::bad_alloc &)
-                    {
-                        hasAllocationFailure = true;
-                    }
-                    return Result<void>::success();
-                });
-            if (!effects.has_value())
-            {
-                return Result<SceneRenderSnapshot>::failure(*effects.try_error());
-            }
-        }
         auto lights = a_world.for_each<const TransformComponent, const PointLightComponent>(
             [&](EntityHandle, const TransformComponent &a_transform, const PointLightComponent &a_light) -> Result<void>
             {
@@ -413,6 +360,50 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         if (!spotLights.has_value())
         {
             return Result<SceneRenderSnapshot>::failure(*spotLights.try_error());
+        }
+        // 常設の光源を優先し、演出の光源は残った予算内で追加する
+        if (a_resolveEffect)
+        {
+            auto remainingParticles = k_maxViewEffectParticles;
+            auto effects = a_world.for_each<const TransformComponent, const EffectComponent>(
+                [&](EntityHandle a_entity, const TransformComponent &a_transform, const EffectComponent &a_effect) -> Result<void>
+                {
+                    if (!a_effect.playOnStart || a_effect.effectAssetId.empty())
+                    {
+                        return Result<void>::success();
+                    }
+                    if (a_transform.is_dirty())
+                    {
+                        hasDirtyTransform = true;
+                        return Result<void>::success();
+                    }
+                    auto resolved = a_resolveEffect(a_effect.effectAssetId);
+                    if (!resolved.has_value())
+                    {
+                        validationError = *resolved.try_error();
+                        return Result<void>::success();
+                    }
+                    auto key = effect_instance_key(a_entity.world, a_entity.index);
+                    key = effect_instance_key(key, a_entity.generation);
+                    key = effect_instance_key(key, a_effect.playbackRevision);
+                    for (const unsigned char ch : a_effect.effectAssetId)
+                    {
+                        key = effect_instance_key(key, ch);
+                    }
+                    const EffectSampleInput input{a_transform.world_pose(), a_effect.ageSeconds, a_effect.seed,
+                                                  a_effect.parameters, {}, 0, key};
+                    auto appended = append_effect_snapshot(snapshot, remainingParticles, *resolved.try_value(),
+                                                           input, a_resolveEffect);
+                    if (!appended.has_value())
+                    {
+                        validationError = *appended.try_error();
+                    }
+                    return Result<void>::success();
+                });
+            if (!effects.has_value())
+            {
+                return Result<SceneRenderSnapshot>::failure(*effects.try_error());
+            }
         }
         if (hasAllocationFailure)
         {

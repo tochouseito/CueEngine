@@ -15,6 +15,7 @@
 #include <Assets/BuiltinMesh.h>
 #include <Assets/MaterialProperties.h>
 
+#include "EffectDependencies.h"
 #include "ResourceRequests.h"
 
 namespace cue
@@ -118,19 +119,43 @@ namespace
             {
                 return 0;
             }
-            std::size_t bytes = sizeof(EffectResource) + a_resource->asset.assetId.size() +
-                                a_resource->asset.source.utf8().size();
-            for (const auto &emitter : a_resource->asset.emitters)
+            const auto definitionSize = [](const EffectAsset &a_effect)
             {
-                bytes += sizeof(EffectEmitterDesc) + emitter.name.size();
-                if (emitter.textureAssetId)
+                std::size_t size = sizeof(EffectResource) + a_effect.assetId.size() + a_effect.source.utf8().size();
+                for (const auto &emitter : a_effect.emitters)
                 {
-                    bytes += emitter.textureAssetId->size();
+                    size += sizeof(EffectEmitterDesc) + emitter.name.size() + emitter.node.assetId.size();
+                    for (const auto *id : {&emitter.textureAssetId, &emitter.modelAssetId, &emitter.materialAssetId})
+                    {
+                        if (*id)
+                        {
+                            size += (*id)->size();
+                        }
+                    }
+                    for (const auto &module : emitter.modules)
+                    {
+                        size += sizeof(EffectModule) + module.parameter.size() + module.keys.size() * sizeof(EffectKey) +
+                                module.graph.size() * sizeof(EffectExpression);
+                    }
                 }
+                return size;
+            };
+            std::size_t bytes = definitionSize(a_resource->asset);
+            for (const auto &child : a_resource->childEffects)
+            {
+                bytes += definitionSize(child.asset);
             }
             for (const auto &texture : a_resource->textures)
             {
                 bytes += sizeof(texture) + texture_size(texture.get());
+            }
+            for (const auto &model : a_resource->models)
+            {
+                bytes += sizeof(model) + retained_size(resourceValue{model}, a_seen);
+            }
+            for (const auto &material : a_resource->materials)
+            {
+                bytes += sizeof(material) + material_size(material.get());
             }
             return bytes;
         }
@@ -520,41 +545,120 @@ Result<EffectResource> ResourceManager::read_effect_impl(std::string_view a_asse
         {
             return effectResult::failure(*valid.try_error());
         }
-        std::vector<std::shared_ptr<const TextureResource>> textures;
-        const auto textureIds = effect_texture_asset_ids(*asset.try_value());
-        textures.reserve(textureIds.size());
-        for (const auto textureId : textureIds)
+        // 同一 Worker 内で子定義を解決し、走査中の参照が挿入で無効にならないようにする
+        std::map<std::string, EffectAsset, std::less<>> definitions;
+        const auto resolve = [&](const std::string &a_key) -> Result<const EffectAsset *>
         {
-            const auto dependency = AssetId::parse(textureId, AssetKind::Texture);
-            if (!dependency.has_value())
+            using childResult = Result<const EffectAsset *>;
+            if (a_stop.stop_requested())
             {
-                return effectResult::failure(*dependency.try_error());
+                return childResult::failure(cancelled());
             }
-            if (a_isWorker)
+            if (const auto found = definitions.find(a_key); found != definitions.end())
             {
-                // 単一 Worker でも自身が生成した Texture 要求を待ち続けない
-                auto loaded = load_dependency(*dependency.try_value(), a_stop);
+                return childResult::success(&found->second);
+            }
+            const auto childId = AssetId::parse(a_key, AssetKind::Effect);
+            if (!childId.has_value())
+            {
+                return childResult::failure(*childId.try_error());
+            }
+            auto child = m_state->loaders.readEffect(*childId.try_value(), a_stop);
+            if (!child.has_value())
+            {
+                return childResult::failure(*child.try_error());
+            }
+            if (child.try_value()->assetId != a_key)
+            {
+                return childResult::failure({ErrorCategory::InvalidState, "ResourceManager.effect_id"});
+            }
+            const auto checked = validate_effect_asset(*child.try_value());
+            if (!checked.has_value())
+            {
+                return childResult::failure(*checked.try_error());
+            }
+            const auto inserted = definitions.emplace(a_key, child.take_value());
+            return childResult::success(&inserted.first->second);
+        };
+        auto tree = detail::validate_effect_tree(*asset.try_value(), resolve);
+        if (!tree.has_value())
+        {
+            return effectResult::failure(*tree.try_error());
+        }
+        // 子 Effect も含めて ID ごとに一度だけ解決する。Model の既定 Material は ModelResource が保持する
+        EffectResource result;
+        const auto load = [&]<class T>(AssetKind a_kind, std::vector<std::shared_ptr<const T>> &a_output,
+                                       auto a_read) -> Result<void>
+        {
+            auto ids = effect_reference_asset_ids(*asset.try_value(), a_kind);
+            for (const auto &entry : definitions)
+            {
+                const auto childIds = effect_reference_asset_ids(entry.second, a_kind);
+                ids.insert(ids.end(), childIds.begin(), childIds.end());
+            }
+            std::ranges::sort(ids);
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            a_output.reserve(ids.size());
+            for (const auto id : ids)
+            {
+                const auto dependency = AssetId::parse(id, a_kind);
+                if (!dependency.has_value())
+                {
+                    return Result<void>::failure(*dependency.try_error());
+                }
+                const auto &key = *dependency.try_value();
+                if (a_isWorker)
+                {
+                    // 単一 Worker でも自身が生成した依存要求を待ち続けない
+                    auto loaded = load_dependency(key, a_stop);
+                    if (!loaded.has_value())
+                    {
+                        return Result<void>::failure(*loaded.try_error());
+                    }
+                    auto *value = std::get_if<std::shared_ptr<const T>>(loaded.try_value());
+                    if (!value || !*value)
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidState, "ResourceManager.effect_dependency"});
+                    }
+                    a_output.push_back(std::move(*value));
+                    continue;
+                }
+                auto loaded = (this->*a_read)(key, a_stop);
                 if (!loaded.has_value())
                 {
-                    return effectResult::failure(*loaded.try_error());
+                    return Result<void>::failure(*loaded.try_error());
                 }
-                auto *texture = std::get_if<std::shared_ptr<const TextureResource>>(loaded.try_value());
-                if (!texture || !*texture)
-                {
-                    return effectResult::failure({ErrorCategory::InvalidState, "ResourceManager.effect_texture"});
-                }
-                textures.push_back(std::move(*texture));
-                continue;
+                a_output.push_back(loaded.take_value());
             }
-            auto loaded = load_texture(*dependency.try_value(), a_stop);
-            if (!loaded.has_value())
-            {
-                return effectResult::failure(*loaded.try_error());
-            }
-            textures.push_back(loaded.take_value());
+            return Result<void>::success();
+        };
+        auto textures = load(AssetKind::Texture, result.textures, &ResourceManager::load_texture);
+        if (!textures.has_value())
+        {
+            return effectResult::failure(*textures.try_error());
         }
-        return a_stop.stop_requested() ? effectResult::failure(cancelled()) :
-                                         effectResult::success({asset.take_value(), std::move(textures)});
+        auto models = load(AssetKind::Model, result.models, &ResourceManager::load_model);
+        if (!models.has_value())
+        {
+            return effectResult::failure(*models.try_error());
+        }
+        auto materials = load(AssetKind::Material, result.materials, &ResourceManager::load_material);
+        if (!materials.has_value())
+        {
+            return effectResult::failure(*materials.try_error());
+        }
+        if (a_stop.stop_requested())
+        {
+            return effectResult::failure(cancelled());
+        }
+        // 借用中の ID を使い終えてから定義を移動する
+        result.asset = asset.take_value();
+        result.childEffects.reserve(definitions.size());
+        for (auto &entry : definitions)
+        {
+            result.childEffects.push_back({std::move(entry.second)});
+        }
+        return effectResult::success(std::move(result));
     }
     catch (const std::bad_alloc &)
     {

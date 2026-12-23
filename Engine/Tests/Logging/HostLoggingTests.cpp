@@ -4,7 +4,7 @@
 #include <string>
 
 #include <EditorHost/EditorHost.h>
-#include <Platform/Diagnostics.h>
+#include <Foundation/Diagnostics.h>
 
 #include "../Support/FileSystemProbe.h"
 #include "../Support/TemporaryFiles.h"
@@ -112,7 +112,7 @@ int test_rollback(cue::tests::TemporaryFiles &a_temporary)
         {
             logFile = *owner->log_file_path();
         }
-        cue::report_message("Legacy", "旧診断", cue::DiagnosticSeverity::Warning);
+        cue::report_log("Gameplay", "診断", cue::LogLevel::Warning);
         cue::report_log_error("Test", {cue::ErrorCategory::PlatformFailure, "native", 42}, cue::LogLevel::Error);
         return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Test.initialize.failed"});
     };
@@ -125,7 +125,7 @@ int test_rollback(cue::tests::TemporaryFiles &a_temporary)
         return __LINE__;
     }
     const auto text = read_text(*a_temporary.files, logFile);
-    if (text.find("Legacy: 旧診断") == std::string::npos || text.find("nativeCode=42") == std::string::npos ||
+    if (text.find("Gameplay: 診断") == std::string::npos || text.find("nativeCode=42") == std::string::npos ||
         text.find("Test.initialize.failed") == std::string::npos ||
         text.find("WindowsHost: stopped") == std::string::npos)
     {

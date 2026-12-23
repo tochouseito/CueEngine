@@ -2,7 +2,18 @@
 
 Issue: [#84](https://github.com/tochouseito/CueEngine/issues/84)
 
-## 判定対象
+## 2026-12-23　現行の Editor で再検証
+
+**#84 の判定は完了**。#22 と #59 の GPU リサイズを含む Windows x64 の Debug、Development、Release で確認した。旧 Demo Window は #82 の仕様変更に従い対象外とし、現行の Editor と動的 Texture の描画を検証した。
+
+- `scripts/codex_build.ps1` で各構成をビルドした。Development と Release は `DX12SceneRenderer.cpp` のコンパイル記録で `/O2` を確認した。[補助描画先の初期化と画面効果の検証](M24RendererExtensions.md) も参照。
+- `Cue.EditorHost.Process` と `ResizeMinimizeRestore` で、RotateCube を指定した製品 Editor の起動、応答、6 秒以上の継続、最大化・最小化・復帰、Close と正常終了を確認した。`NoProject` と `ProjectMissingArgument` で引数なし起動と不正な引数の処理も確認した。
+- `Cue.EditorHost.Lifecycle` で GPU 枠 1・2・3 と各 120 フレーム以上の消費、単一スレッドと Worker でのリサイズ、初期化失敗後の停止を検査した。`Cue.Editor.ImGui*` で入力とフォーカス、動的 Texture、RTX 3060 と WARP の画素と資源寿命を検査した。Debug Layer の重大エラーと Live Object の検査範囲はテストが保持する Device に限る。
+- `Cue.Renderer.DX12.MainFrameGraph` の WARP 検査に加え、実 GPU では読み戻しを追加した検証用 EditorHost で Play 中の Game View を確認した。ゲーム側の CuePlayHost と DLL は Debug に固定した。GPU 枠 1 で後続の描画を待ち、1280×720 → 960×540 → 1280×720 の画像を取得した。各構成で復帰後の RGB は変更前と全画素が一致した。
+- 別プロセスの `Cue.WindowsHost.ResizeMinimizeRestore` は Development の初回だけ復帰段階で失敗した。単独で 5 回連続合格したが、初回の原因は未特定。Editor の起動・復帰試験では再現しなかった。
+- 今回は対象を絞った CTest と GPU の読み戻しによる判定で、全 CTest、マウスでウィンドウの縁をドラッグする手動操作、任意の GPU 障害注入は実施していない。手順、構成別ログ、画素照合はローカルの `out/verify84/Results.md` に記録した。
+
+## 2026-10-06 の判定対象
 
 対象は EditorHost の Test / TEST の Window 一つ、公式 Win32 / DX12 Backend、Main UI → Update → Render の進行と資源寿命。元 Issue の Demo / FinalColor Image 表示はユーザー指定の Test UI へ変更済み。動的 Texture の表示と更新は GPU Test で検証する。Scene 編集、DockSpace、Multi-Viewport、日本語 Font、任意 DrawCallback は対象外
 
@@ -45,9 +56,9 @@ Visual Studio では生成済み `out/build/windows-vs2026/CueEngine.slnx` の C
 
 構成別の Build / CTest ログは `out/validation/M05-84/<configuration>-build.log` / `<configuration>-tests.log` に保存した（Git 管理対象外）。最新実行の個別 Test 出力は `out/build/windows-vs2026/Testing/Temporary/LastTest.log` を参照する。検査中だけ Device を保持し Live Object Report を取得するため、Test の終了検査では Warning の対話 Break を無効にし、Message 内容で Leak を失敗判定する
 
-## M05 Gate に残る前提
+## 2026-10-07 時点で残っていた前提
 
-**M05 全体の完了判定は保留**。#59 の GPU Resize 実装は develop へ統合済み
+当時は M05 全体の完了判定を保留した。#59 の GPU Resize 実装は develop へ統合済み
 
 2026-10-07 の #59 検証では、SwapChain / FinalColor / RTV / SRV / Graph の再生成、WARP 四隅の画素、WindowsHost / EditorHost の最小化・復帰、ImGui Snapshot と Worker の継続を確認し、Debug の全 CTest は 38 / 38 成功した。詳細は [Presentation Resize](PresentationResize.md) を参照する。上の Development / Release 結果は #84 時点の記録であり、#59 変更後の両構成は未実施
 

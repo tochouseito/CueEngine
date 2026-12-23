@@ -137,7 +137,7 @@ int test_trickled_input()
 }
 
 /// @brief 実 EditorHost の各 Buffering / Waitable 経路で入力を反映した Frame と Present を確認する
-int test_host(std::uint32_t a_buffers, bool a_waitable, bool a_rendersUi = true)
+int test_host(std::uint32_t a_buffers, std::uint32_t a_queue, bool a_rendersUi = true)
 {
     OffsetClock clock;
     cue::tests::TemporaryFiles temporary;
@@ -152,7 +152,8 @@ int test_host(std::uint32_t a_buffers, bool a_waitable, bool a_rendersUi = true)
     config.storage.dataRootOverride = temporary.root;
     config.frame.maxFps = 0;
     config.gpu = {a_buffers, a_buffers};
-    config.presentation.isWaitableEnabled = a_waitable;
+    config.presentation.isWaitableEnabled = a_queue != 0;
+    config.presentation.maxQueuedFrames = a_queue ? a_queue : 1;
     config.presentation.isTearingAllowed = true;
     if (!a_rendersUi)
     {
@@ -169,6 +170,7 @@ int test_host(std::uint32_t a_buffers, bool a_waitable, bool a_rendersUi = true)
         ++uiFrames;
         ImGui::Begin("Input Test");
         ImGui::Text("Frame %llu", static_cast<unsigned long long>(uiFrames));
+        ImGui::TextUnformatted(ImGui::IsKeyDown(ImGuiKey_A) ? "Pressed" : "Released");
         ImGui::End();
         return cue::Result<void>::success();
     };
@@ -222,10 +224,12 @@ int test_host(std::uint32_t a_buffers, bool a_waitable, bool a_rendersUi = true)
             {
                 return __LINE__;
             }
-            std::printf("buffers=%u waitable=%d events=%llu frame=%llu present=%llu input_cpu_ms=%.3f\n", a_buffers,
-                        a_waitable, static_cast<unsigned long long>(value.presentedEvents),
+            std::printf("buffers=%u queue=%u events=%llu frame=%llu present=%llu "
+                        "input_present_ms=%.3f input_cpu_ms=%.3f\n",
+                        a_buffers, a_queue, static_cast<unsigned long long>(value.presentedEvents),
                         static_cast<unsigned long long>(value.lastFrame),
                         static_cast<unsigned long long>(value.lastPresent),
+                        std::chrono::duration<double, std::milli>(value.toPresentStart.lastDuration).count(),
                         std::chrono::duration<double, std::milli>(value.toCpuComplete.lastDuration).count());
             measured = true;
             break;
@@ -299,15 +303,15 @@ int main()
     }
     for (const auto buffers : {1u, 2u, 3u})
     {
-        for (const bool waitable : {false, true})
+        for (const auto queue : {0u, 1u, 2u})
         {
-            if (const auto result = test_host(buffers, waitable); result != 0)
+            if (const auto result = test_host(buffers, queue); result != 0)
             {
                 return result;
             }
         }
     }
-    if (const auto result = test_host(2, false, false); result != 0)
+    if (const auto result = test_host(2, 0, false); result != 0)
     {
         return result;
     }

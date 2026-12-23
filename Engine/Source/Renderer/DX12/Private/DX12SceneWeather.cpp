@@ -43,7 +43,9 @@ using vector4 = std::array<float, 4>;
 /// @brief 方位は -Z から +X へ正回転とし、光源と Shader に同じ向きを渡す
 [[nodiscard]] math::float3 sun_position(const ScenePostProcess &a_settings) noexcept
 {
-    const float angle = a_settings.sunElevation * k_radians;
+    // 太陽と月、方向ライトは同一の軌道を参照する。南中時刻の前後でも方位が反転する
+    const float angle = (a_settings.weather.useSolarClock ? (a_settings.weather.solarHour - 6.0f) * 15.0f
+                                                         : a_settings.sunElevation) * k_radians;
     const float azimuth = a_settings.weather.sunAzimuth * k_radians;
     return {std::cos(angle) * std::sin(azimuth), std::sin(angle), -std::cos(angle) * std::cos(azimuth)};
 }
@@ -76,9 +78,10 @@ struct WeatherData final
     vector4 effects;
     vector4 previousEye;
     vector4 temporal;
+    vector4 localFog;
     std::array<FogLight, k_fogLights + k_maxRenderDirectionalLights + 1> lights;
 };
-static_assert(sizeof(WeatherData) == (16 + 14 + 3 * (k_fogLights + k_maxRenderDirectionalLights + 1)) *
+static_assert(sizeof(WeatherData) == (16 + 15 + 3 * (k_fogLights + k_maxRenderDirectionalLights + 1)) *
                                     sizeof(vector4));
 
 /// @brief 視線積分の回数を一定に保つため、視点が影響範囲に近い局所光から選ぶ
@@ -253,7 +256,7 @@ class WeatherPrepare final : public FrameGraphPass
         const auto frame = v.read(a_context.frame_index());
         const auto &post = frame.settings;
         const auto &w = post.weather;
-        v.composite = post.proceduralSky || post.fogDensity > 0 || w.rainfall > 0 ||
+        v.composite = post.proceduralSky || post.fogDensity > 0 || w.localFogDensity > 0 || w.rainfall > 0 ||
                       post.flare > 0 || post.lightShafts > 0;
         v.ocean = w.ocean;
         v.rain = w.rainfall > 0;
@@ -309,12 +312,13 @@ class WeatherPrepare final : public FrameGraphPass
                                 v.lastSettings == post && v.width == frame.sample.width &&
                                 v.height == frame.sample.height && dt >= 0 && dt <= 0.25;
         v.writeIndex ^= 1;
-        data.temporal = {float(v.writeIndex), continuous ? 1.0f : 0.0f, float(dt), 0};
+        data.temporal = {float(v.writeIndex), continuous ? 1.0f : 0.0f, float(dt), w.localFogDensity};
+        data.localFog = {w.localFogX, w.localFogY, w.localFogZ, w.localFogRadius};
         v.submitted = false;
         v.width = frame.sample.width;
         v.height = frame.sample.height;
         v.drops = static_cast<std::uint32_t>(std::ceil(w.rainfall * 16384));
-        if (post.fogDensity > 0 && w.fogMode != 0)
+        if ((post.fogDensity > 0 || w.localFogDensity > 0) && w.fogMode != 0)
         {
             gather_lights(data, *frame.scene, eye);
         }
@@ -429,7 +433,7 @@ class WeatherPass final : public FrameGraphPass
         for (const auto &input : m_inputs)
         {
             root.parameters.push_back({input.texture ? RootParameterType::SrvTable : RootParameterType::ShaderResource,
-                input.texture ? ShaderVisibility::Pixel : ShaderVisibility::All, input.slot});
+                input.texture && m_stage != Stage::Rain ? ShaderVisibility::Pixel : ShaderVisibility::All, input.slot});
         }
         if (compute)
         {
@@ -530,7 +534,7 @@ class WeatherPass final : public FrameGraphPass
         for (const auto &input : m_inputs)
         {
             auto read = a_builder.use(input.handle, access::Read,
-                input.texture ? state::PixelShaderRead : (is_compute() ? state::NonPixelShaderRead : state::ShaderRead));
+                input.texture && m_stage != Stage::Rain ? state::PixelShaderRead : (is_compute() ? state::NonPixelShaderRead : state::ShaderRead));
             if (!read.has_value())
             {
                 return read;

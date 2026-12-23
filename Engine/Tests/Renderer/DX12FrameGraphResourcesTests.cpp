@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <span>
 #include <vector>
 
@@ -32,14 +33,13 @@ bool validate_indirect_buffer(cue::dx12::DX12RenderDevice& a_device)
 {
     using cue::FrameGraphAccess;
     using cue::FrameGraphResourceState;
-    using cue::GpuMemoryUsage;
     auto builderResult = cue::FrameGraphBuilder::create();
     if (!builderResult.has_value())
     {
         return false;
     }
     auto builder = builderResult.take_value();
-    auto buffer = builder->create_transient_buffer({64, GpuMemoryUsage::Default, true});
+    auto buffer = builder->create_inferred_buffer("Indirect", 64);
     auto texture = builder->create_transient_texture2d({4, 4});
     auto plain = builder->create_transient_buffer({64});
     auto generate = builder->add_pass("GenerateIndirect");
@@ -100,6 +100,10 @@ public:
     /// @brief 所有者の終了時だけ安全な解放を許可する
     cue::Result<void> wait() override
     {
+        if (failed)
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::Fatal, "BufferCompletion.wait"});
+        }
         done = true;
         return cue::Result<void>::success();
     }
@@ -180,8 +184,111 @@ bool validate_buffer_reuse(cue::dx12::DX12RenderDevice& a_device)
     return graph->cached_buffer_bytes() == 0 && graph->resource(handle) == original;
 }
 
+/// @brief 実行順と Graph が異なっても同じ Slot を借り、未完了や仕様差、予算超過では再利用しない
+bool validate_graph_reuse(cue::dx12::DX12RenderDevice &a_device)
+{
+    using namespace cue;
+    using namespace cue::dx12;
+    DX12FrameGraphResources::clear_reuse_cache(a_device);
+    const auto makeGraph = [&](std::uint32_t a_width, bool a_sample, std::uint64_t a_budget,
+                               FrameGraphResourceHandle &a_handle) -> std::unique_ptr<DX12FrameGraphResources>
+    {
+        auto created = FrameGraphBuilder::create();
+        if (!created.has_value())
+        {
+            return {};
+        }
+        auto builder = created.take_value();
+        auto color = builder->create_inferred_texture2d("Texture", {a_width, 16});
+        auto pass = builder->add_pass("Clear");
+        if (!color.has_value() || !pass.has_value())
+        {
+            return {};
+        }
+        a_handle = color.take_value();
+        if (!builder->write_attachment(pass.take_value(), a_handle, {FrameGraphLoad::Clear}).has_value())
+        {
+            return {};
+        }
+        if (a_sample)
+        {
+            auto reader = builder->add_pass("Read");
+            if (!reader.has_value() ||
+                !builder->use(reader.take_value(), a_handle, FrameGraphAccess::Read,
+                              FrameGraphResourceState::ShaderRead).has_value())
+            {
+                return {};
+            }
+        }
+        auto plan = builder->build();
+        if (!plan.has_value())
+        {
+            return {};
+        }
+        auto graph = DX12FrameGraphResources::create(a_device, *plan.try_value(), a_budget);
+        if (!graph.has_value() || !(*graph.try_value())->resource(a_handle))
+        {
+            return {};
+        }
+        return graph.take_value();
+    };
+    constexpr std::uint64_t k_budget = 32ull * 1024 * 1024;
+    FrameGraphResourceHandle first{};
+    FrameGraphResourceHandle next{};
+    auto original = makeGraph(16, true, k_budget, first);
+    auto fence = std::make_shared<BufferCompletion>();
+    if (!original || !original->mark_submitted(fence).has_value())
+    {
+        return false;
+    }
+    const auto generation = original->resource(first)->generation();
+    fence->failed = true;
+    const bool premature = original->shutdown().has_value();
+    fence->failed = false;
+    auto concurrent = makeGraph(16, true, k_budget, next);
+    if (premature || !concurrent || concurrent->resource(next)->generation() == generation ||
+        !original->shutdown().has_value() || !fence->done)
+    {
+        return false;
+    }
+    auto mismatch = makeGraph(16, false, k_budget, next);
+    if (!mismatch || mismatch->resource(next)->generation() == generation)
+    {
+        return false;
+    }
+    auto resized = makeGraph(32, true, k_budget, next);
+    if (!resized || resized->resource(next)->generation() == generation)
+    {
+        return false;
+    }
+    auto match = makeGraph(16, true, k_budget, next);
+    if (!match || match->resource(first) || match->resource(next)->generation() != generation ||
+        !match->shutdown().has_value())
+    {
+        return false;
+    }
+    DX12FrameGraphResources::clear_reuse_cache(a_device);
+    auto reset = makeGraph(16, true, k_budget, next);
+    if (!reset || reset->resource(next)->generation() == generation || !reset->shutdown().has_value())
+    {
+        return false;
+    }
+    auto disabled = makeGraph(16, true, 0, next);
+    if (!disabled)
+    {
+        return false;
+    }
+    const auto disabledGeneration = disabled->resource(next)->generation();
+    if (!disabled->shutdown().has_value())
+    {
+        return false;
+    }
+    auto fresh = makeGraph(16, true, k_budget, next);
+    return fresh && fresh->resource(next)->generation() != disabledGeneration;
+}
+
 /// @brief WARP で Alias の同一 Offset、Activation 順、GPU Copy と Fence 回収を検証する
-int main()
+int main(int a_count, char **a_args)
 {
     auto builderResult = cue::FrameGraphBuilder::create();
     if (!builderResult.has_value())
@@ -240,7 +347,9 @@ int main()
         return 5;
     }
 
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(
+        a_count == 2 && std::string_view(a_args[1]) == "--hardware" ? cue::dx12::AdapterSelection::HardwareOnly
+                                                                    : cue::dx12::AdapterSelection::Warp);
     if (!deviceResult.has_value())
     {
         return 6;
@@ -251,7 +360,7 @@ int main()
     {
         infoQueue->ClearStoredMessages();
     }
-    if (!validate_indirect_buffer(*device) || !validate_buffer_reuse(*device))
+    if (!validate_indirect_buffer(*device) || !validate_buffer_reuse(*device) || !validate_graph_reuse(*device))
     {
         return 25;
     }
@@ -270,9 +379,8 @@ int main()
     {
         return 23;
     }
-    auto unsupportedPlanResult = unsupportedBuilder->build();
-    if (!unsupportedPlanResult.has_value() ||
-        cue::dx12::DX12FrameGraphResources::create(*device, *unsupportedPlanResult.try_value()).has_value())
+    // 明示 Flag と矛盾する宣言は DX12 実体化を待たず Build で失敗する
+    if (unsupportedBuilder->build().has_value())
     {
         return 24;
     }

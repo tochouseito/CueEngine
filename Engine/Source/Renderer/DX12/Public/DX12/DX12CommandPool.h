@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <d3d12.h>
@@ -10,12 +12,14 @@
 #include <Foundation/Result.h>
 #include <RHI/Command.h>
 #include <RHI/GpuResource.h>
+#include <RHI/GpuResourcePool.h>
 
 namespace cue::dx12
 {
 class DX12RenderDevice;
 class DX12PipelineManager;
 class DX12GpuResource;
+class DX12GpuResourcePool;
 
 /// @brief 既存の ResourceBarrier と共用する場合は COMMON 境界でだけ経路を切り替える
 enum class DX12BarrierMode
@@ -74,12 +78,41 @@ public:
                                                   GpuTextureRange a_range = {},
                                                   DX12BarrierMode a_mode = DX12BarrierMode::Automatic);
 
+    /// @brief 同一 Texture の互いに重ならない範囲をまとめて遷移する
+    /// 全範囲を検証後に記録し、失敗時は状態を変えない。状態と寿命の管理は transition_texture と同じ
+    [[nodiscard]] Result<void> transition_texture_ranges(const DX12GpuResource &a_texture,
+                                                         D3D12_RESOURCE_STATES a_before, D3D12_RESOURCE_STATES a_after,
+                                                         std::span<const GpuTextureRange> a_ranges,
+                                                         DX12BarrierMode a_mode = DX12BarrierMode::Automatic);
+
+    /// @brief Upload から Texture または Texture から Readback へ指定した Subresource 全体を転送する
+    /// 呼出側が COPY_DEST / COPY_SOURCE へ遷移して完了まで両 Resource を維持する。3D の Slice は 0
+    /// Buffer は GetCopyableFootprints の行ピッチを使い、Offset は 512 Byte 境界とする
+    [[nodiscard]] Result<void> copy_texture_buffer(const DX12GpuResource &a_texture, const DX12GpuResource &a_buffer,
+                                                   std::uint32_t a_mip, std::uint32_t a_slice,
+                                                   std::uint64_t a_offset = 0);
+
+    /// @brief Graphics / Compute で整数、Raw、Structured の UAV 範囲をクリアする
+    /// 全体が COMMON の Resource に限定し、クリア後も COMMON に戻す。提出後に Write Lease へ完了点を登録する
+    /// View Heap を設定するため、後続描画の Heap と Descriptor Table は改めて Bind する
+    [[nodiscard]] Result<void> clear_uav_uint(const DX12GpuResourcePool &a_pool, const IGpuResourceLease &a_lease,
+                                              GpuViewHandle a_view, const std::array<std::uint32_t, 4> &a_values);
+
+    /// @brief Float / 正規化形式の UAV を clear_uav_uint と同じ状態・寿命の契約でクリアする
+    [[nodiscard]] Result<void> clear_uav_float(const DX12GpuResourcePool &a_pool, const IGpuResourceLease &a_lease,
+                                               GpuViewHandle a_view, const std::array<float, 4> &a_values);
+
     /// @brief Native 記録が参照する所有値を Reset または GPU 完了後の破棄まで保持する
     [[nodiscard]] Result<void> retain(std::shared_ptr<const void> a_reference);
 
 private:
     friend class DX12CommandPool;
     friend class DX12PipelineManager;
+
+    /// @brief View の型、Write Lease と Device を検証してから遷移と Clear を記録する
+    template <class Value>
+    [[nodiscard]] Result<void> clear_uav(const DX12GpuResourcePool &a_pool, const IGpuResourceLease &a_lease,
+                                         GpuViewHandle a_view, const std::array<Value, 4> &a_values);
 
     /// @brief GPU 完了確認後または未提出のときだけ Allocator と List を再記録可能にする
     [[nodiscard]] Result<void> reset_for_recording();

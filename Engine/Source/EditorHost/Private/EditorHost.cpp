@@ -10,7 +10,9 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <set>
+#include <stop_token>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -23,6 +25,7 @@
 #include <Assets/DiffuseIbl.h>
 #include <Assets/EffectAsset.h>
 #include <Assets/SpecularIbl.h>
+#include <Audio/WindowsAudioSystem.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12PipelineManager.h>
 #include <Editor/EditorApplication.h>
@@ -33,7 +36,9 @@
 #include <EngineInstallation/EngineVersion.h>
 #include <Foundation/ScopedFlag.h>
 #include <Foundation/Windows/Uuid.h>
+#include <GameRuntime/EffectAudio.h>
 #include <Math/Projection.h>
+#include <ModelImport/AnimationRetarget.h>
 #include <ModelImport/GlbImporter.h>
 #include <ModelImport/ObjImporter.h>
 #include <ModelImport/SceneImporter.h>
@@ -41,6 +46,7 @@
 #include <RHI/Backend.h>
 #include <RHI/RenderDevice.h>
 #include <Platform/Windows/WindowsEnvironment.h>
+#include <RenderData/EffectParticleSettings.h>
 #include <SceneRender/SceneHardware.h>
 #include <SceneRender/SceneRenderer.h>
 #include <SceneRender/SceneResolution.h>
@@ -126,6 +132,9 @@ void draw_post_process_controls(EditorLanguage a_language, ScenePostProcess &a_p
         ImGui::Checkbox(text("Procedural sky###proceduralSky", "空の自動生成###proceduralSky"), &a_post.proceduralSky);
         slider(text("Sun altitude###sunElevation", "太陽高度###sunElevation"),
                a_post.sunElevation, -90.0f, 90.0f);
+        ImGui::Checkbox(text("Solar clock###useSolarClock", "時刻で天体を動かす###useSolarClock"),
+                        &weather.useSolarClock);
+        slider(text("Time of day###solarHour", "時刻###solarHour"), weather.solarHour, 0.0f, 24.0f);
         slider(text("Sun azimuth###sunAzimuth", "太陽方位###sunAzimuth"), weather.sunAzimuth, -180.0f, 180.0f);
         ImGui::Checkbox(text("Light scene with sun and moon###celestialLighting", "太陽と月を光源に追加###celestialLighting"), &weather.celestialLighting);
         slider(text("Sun intensity###sunPower", "太陽の強度###sunPower"), weather.sunPower, 0.0f, 20.0f);
@@ -151,6 +160,11 @@ void draw_post_process_controls(EditorLanguage a_language, ScenePostProcess &a_p
         {
             weather.fogMode = static_cast<std::uint32_t>(fogMode);
         }
+        slider(text("Local fog density###localFogDensity", "局所霧の濃度###localFogDensity"), weather.localFogDensity, 0.0f, 10.0f);
+        slider(text("Fog center X###fogX", "局所霧の中心 X###fogX"), weather.localFogX, -1000.0f, 1000.0f);
+        slider(text("Fog center Y###fogY", "局所霧の中心 Y###fogY"), weather.localFogY, -1000.0f, 1000.0f);
+        slider(text("Fog center Z###fogZ", "局所霧の中心 Z###fogZ"), weather.localFogZ, -1000.0f, 1000.0f);
+        slider(text("Local fog radius###fogRadius", "局所霧の半径###fogRadius"), weather.localFogRadius, 0.01f, 5000.0f);
         slider(text("Base height###fogBase", "基準高度###fogBase"), weather.fogBase, -1000.0f, 3000.0f);
         slider(text("Start distance###fogStart", "開始距離###fogStart"), weather.fogStart, 0,
                (std::min)(1000.0f, weather.fogEnd - 0.01f));
@@ -246,6 +260,130 @@ void draw_post_process_controls(EditorLanguage a_language, ScenePostProcess &a_p
     return emittersResult::success((**effect.try_value()).emitters);
 }
 
+/// @brief Effect Editor の試聴専用。Play の音量・出力・再生時間には干渉しない
+class EffectPreviewAudio final
+{
+  public:
+    /// @brief Catalog や FileSystem の破棄・交換の前に、借用中の読み込みを終了する
+    void reset()
+    {
+        m_output.reset();
+        m_previous.reset();
+        m_failed = false;
+        m_warned = false;
+        m_unavailable = false;
+    }
+
+    /// @brief 表示中かつ明示的に試聴を有効にした Preview の進んだ時間だけを評価する
+    void update(const EditorEffectPreview *a_preview, const AssetCatalog *a_catalog, IFileSystem *a_files,
+                EditorLanguage a_language, std::string &a_notice)
+    {
+        if (!a_preview || !a_preview->playAudio || !a_catalog || !a_files)
+        {
+            reset();
+            return;
+        }
+        if (!a_preview->isPlaying || !a_preview->hasParticles)
+        {
+            // 停止・Seek 中は発音済みの長い音も止め、再開時の追いかけ再生を防ぐ
+            m_output.reset();
+            m_previous.reset();
+            return;
+        }
+        if (m_unavailable)
+        {
+            return;
+        }
+        if (!m_output)
+        {
+            auto output = create_windows_audio_system(
+                [a_catalog, a_files](std::string_view a_id, std::stop_token a_stop)
+                { return a_catalog->read_audio(*a_files, a_id, a_stop); },
+                [this](const Error &a_error) { report(a_error); });
+            if (output.has_value())
+            {
+                m_output = output.take_value();
+            }
+            else
+            {
+                report(*output.try_error());
+            }
+        }
+        if (!m_output || !m_output->has_output())
+        {
+            // 出力先がない環境では毎 Frame 再初期化せず、試聴を再度 ON にした時に再試行する
+            a_notice = editor_text(a_language, "Warning: no audio output. Enable preview sound again to retry.",
+                                   "警告：音声出力がありません。再試行するには試聴を入れ直してください。");
+            m_output.reset();
+            m_unavailable = true;
+            return;
+        }
+
+        // 再生途中で試聴を有効にした場合は、現在時刻より前のノードを一斉に鳴らさない
+        const auto now = a_preview->ageSeconds;
+        const bool wrapped = m_previous && a_preview->audioLoopEnd > a_preview->audioLoopStart;
+        const double before = now == 0.0 && !wrapped && m_previous != 0.0 ? -1.0 : m_previous.value_or(now);
+        m_previous = now;
+        if (wrapped || now > before)
+        {
+            const EffectAudioStep step{before, now, a_preview->audioLoopStart, a_preview->audioLoopEnd,
+                                       a_preview->hiddenNodes, a_preview->soloNode};
+            const auto result = emit_effect_audio(a_preview->emitters, step,
+                [a_catalog](std::string_view a_id) { return resolve_effect_emitters(*a_catalog, a_id); },
+                [this](std::string_view a_id, float a_gain)
+                {
+                    const auto played = m_output->play(a_id, AudioBus::Sfx, false, a_gain);
+                    if (!played.has_value())
+                    {
+                        report(*played.try_error());
+                    }
+                });
+            if (!result.has_value())
+            {
+                report(*result.try_error());
+            }
+        }
+        if (!m_warned && m_failed.load())
+        {
+            a_notice = editor_text(a_language, "Warning: an effect sound could not be played. Check the log.",
+                                   "警告：試聴できない音源があります。ログを確認してください。");
+            m_warned = true;
+        }
+    }
+
+  private:
+    /// @brief 音声 Thread から UI に触れず、同じ試聴中にログを繰り返さない
+    void report(const Error &a_error)
+    {
+        if (!m_failed.exchange(true))
+        {
+            report_log_error("EffectPreview", a_error, LogLevel::Warning);
+        }
+    }
+
+    std::optional<double> m_previous;
+    bool m_unavailable = false;
+    bool m_warned = false;
+    std::atomic<bool> m_failed{false};
+    // Worker が参照する診断用の Atomic よりも先に破棄する
+    std::unique_ptr<IAudioSystem> m_output;
+};
+
+/// @brief モジュールは Content 直下の専用フォルダー内だけで交換し、任意 Path の入力を許さない
+[[nodiscard]] Result<Path> module_path(const Path &a_root, std::string_view a_name)
+{
+    if (a_name.empty() || a_name.size() >= 72 ||
+        !std::ranges::all_of(a_name, [](unsigned char a_c)
+        {
+            return (a_c >= 'a' && a_c <= 'z') || (a_c >= 'A' && a_c <= 'Z') || (a_c >= '0' && a_c <= '9') ||
+                   a_c == '_' || a_c == '-' || a_c >= 128;
+        }))
+    {
+        return Result<Path>::failure({ErrorCategory::InvalidArgument, "EffectModule.invalid_name"});
+    }
+    return a_root.join("EffectModules/" + std::string(a_name) + ".cuefxmodule");
+}
+
 /// @brief Assets の選択中 Folder に上書きせず、既定値を持つ Effect を作る
 [[nodiscard]] Result<void> create_editor_effect(IFileSystem &a_files, const Path &a_contentRoot,
                                                 const Path &a_folder)
@@ -278,19 +416,27 @@ void draw_post_process_controls(EditorLanguage a_language, ScenePostProcess &a_p
     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.effect_name_unavailable"});
 }
 
-/// @brief Preview と Scene で使う Texture をまとめ、同じ画像を一度だけ登録する
-[[nodiscard]] std::vector<std::string_view> scene_texture_references(std::span<const RenderEffectEmitter> a_scene,
-                                                                    std::span<const RenderEffectEmitter> a_preview,
-                                                                    std::span<const GameUiWidget> a_gameUi)
+/// @brief Preview・Scene・UI で使う描画資源をまとめ、同じ Asset を一度だけ登録する
+[[nodiscard]] SceneEffectReferences scene_effect_references(std::span<const RenderEffectEmitter> a_scene,
+                                                           std::span<const RenderEffectEmitter> a_preview,
+                                                           std::span<const GameUiWidget> a_gameUi)
 {
-    std::vector<std::string_view> ids;
+    SceneEffectReferences ids;
     for (const auto emitters : {a_scene, a_preview})
     {
         for (const auto &emitter : emitters)
         {
             if (emitter.textureAssetId)
             {
-                ids.emplace_back(*emitter.textureAssetId);
+                ids.textures.emplace_back(*emitter.textureAssetId);
+            }
+            if (emitter.modelAssetId)
+            {
+                ids.models.emplace_back(*emitter.modelAssetId);
+            }
+            if (emitter.materialAssetId)
+            {
+                ids.materials.emplace_back(*emitter.materialAssetId);
             }
         }
     }
@@ -298,12 +444,15 @@ void draw_post_process_controls(EditorLanguage a_language, ScenePostProcess &a_p
     {
         if (!widget.textureAssetId.empty())
         {
-            ids.emplace_back(widget.textureAssetId);
+            ids.textures.emplace_back(widget.textureAssetId);
         }
     }
-    std::ranges::sort(ids);
-    const auto duplicate = std::ranges::unique(ids);
-    ids.erase(duplicate.begin(), duplicate.end());
+    for (auto *group : {&ids.textures, &ids.models, &ids.materials})
+    {
+        std::ranges::sort(*group);
+        const auto duplicate = std::ranges::unique(*group);
+        group->erase(duplicate.begin(), duplicate.end());
+    }
     return ids;
 }
 
@@ -361,9 +510,22 @@ struct RenderAssetIds final
 
 /// @brief 再読込済みの直接参照を記録し、失敗した同じ要求は次の操作まで繰り返さない
 [[nodiscard]] RenderAssetIds requested_asset_ids(std::span<const RenderObjectData> a_objects,
-                                                  std::span<const RenderDecalData> a_decals)
+                                                  std::span<const RenderDecalData> a_decals,
+                                                  const SceneEffectReferences &a_effects)
 {
     RenderAssetIds ids;
+    for (const auto id : a_effects.textures)
+    {
+        ids.effectTextures.emplace(id);
+    }
+    for (const auto id : a_effects.models)
+    {
+        ids.meshes.emplace(id);
+    }
+    for (const auto id : a_effects.materials)
+    {
+        ids.materials.emplace(id);
+    }
     for (const auto &decal : a_decals)
     {
         ids.materials.insert(decal.materialId);
@@ -455,9 +617,24 @@ void show_timing(const char *a_name, const TimingStatistics &a_statistics)
         show_timing("Main", a_frameTiming.main);
         show_timing("Update", a_frameTiming.update);
         show_timing("Render", a_frameTiming.render);
+        ImGui::Text(text("Completed Render frames: %llu", "Render 完了フレーム数: %llu"),
+                    static_cast<unsigned long long>(a_frameTiming.render.totalSampleCount));
         // 平均 FPS だけでは見えない Frame Pacing の揺れを実際の完了間隔で確認する
         show_timing(text("Frame interval", "フレーム間隔"), intervals);
         show_timing(text("FPS wait", "FPS 制限の待機"), a_frameTiming.limitWait);
+        // 直近 120 回の確認と直近 120 回の待機は別の母集団。件数は系列開始からの累計で比較する
+        const auto showWait = [&](const char *a_label, const TimingStatistics &a_checks,
+                                  const TimingStatistics &a_waits)
+        {
+            show_timing(a_label, a_checks);
+            ImGui::Indent();
+            ImGui::Text(text("Wait path / checks: %llu / %llu", "待機経路 / 確認回数: %llu / %llu"),
+                        static_cast<unsigned long long>(a_waits.totalSampleCount),
+                        static_cast<unsigned long long>(a_checks.totalSampleCount));
+            show_timing(text("Wait only", "待機時のみ"), a_waits);
+            ImGui::Unindent();
+        };
+        showWait(text("Frame permit", "フレーム開始許可"), a_frameTiming.permitWait, a_frameTiming.permitBlocked);
         show_timing(text("Post-Present readiness wait", "Present 後の準備待ち"), a_frameTiming.presentationWait);
         show_timing(text("Cycle interval", "サイクル間隔"), a_frameTiming.cycleInterval);
         show_timing(text("Frame adopted -> Render start", "フレーム採用 → Render 開始"),
@@ -489,22 +666,26 @@ void show_timing(const char *a_name, const TimingStatistics &a_statistics)
         show_timing(text("UI build", "UI 構築"), a_uiTiming.uiBuild);
         show_timing(text("Snapshot copy", "スナップショットのコピー"), a_uiTiming.snapshotCopy);
         show_timing(text("ImGui lock wait", "ImGui ロック待ち"), a_uiTiming.contextWait);
-        show_timing(text("ImGui GPU fence wait", "ImGui GPU フェンス待ち"), a_uiTiming.gpuWait);
+        show_timing(text("ImGui GPU fence (wait only)", "ImGui GPU フェンス（待機時のみ）"), a_uiTiming.gpuWait);
+        showWait(text("ImGui ring reuse", "ImGui リング再利用"), a_uiTiming.ringWait, a_uiTiming.ringBlocked);
         show_timing(text("Graph record", "グラフのコマンド記録"), a_graphPerformance.record);
-        show_timing(text("Graph frame fence wait", "グラフのフレームフェンス待ち"), a_graphPerformance.frameWait);
+        showWait(text("Graph frame fence wait", "グラフのフレームフェンス待ち"), a_graphPerformance.frameWait,
+                 a_graphPerformance.frameBlocked);
         show_timing(text("Present total", "Present 全体"), a_graphPerformance.present);
         show_timing("Present API", a_graphPerformance.presentApi);
         show_timing(text("Presentation statistics", "表示統計の取得"), a_graphPerformance.presentationStatistics);
         show_timing(text("Main admission wait (per check)", "Main の開始待ち（確認単位）"),
                     a_graphPerformance.admissionWait);
-        show_timing(text("Main GPU wait (per check)", "Main の GPU 待ち（確認単位）"), a_graphPerformance.mainGpuWait);
-        show_timing(text("Main DXGI wait (per check)", "Main の DXGI 待ち（確認単位）"),
-                    a_graphPerformance.mainPresentationWait);
-        show_timing(text("Main resource wait (per check)", "Main のリソース待ち（確認単位）"),
-                    a_graphPerformance.mainResourceWait);
-        show_timing(text("GPU queue limit wait", "GPU キュー上限の待機"), a_graphPerformance.gpuQueueWait);
-        show_timing(text("Pre-record readiness wait", "コマンド記録前の準備待ち"),
-                    a_graphPerformance.presentationReadyWait);
+        showWait(text("Main GPU wait", "Main の GPU 待ち"), a_graphPerformance.mainGpuWait,
+                 a_graphPerformance.mainGpuBlocked);
+        showWait(text("Main DXGI wait", "Main の DXGI 待ち"), a_graphPerformance.mainPresentationWait,
+                 a_graphPerformance.mainPresentationBlocked);
+        showWait(text("Main resource wait", "Main のリソース待ち"), a_graphPerformance.mainResourceWait,
+                 a_graphPerformance.mainResourceBlocked);
+        showWait(text("GPU queue limit wait", "GPU キュー上限の待機"), a_graphPerformance.gpuQueueWait,
+                 a_graphPerformance.gpuQueueBlocked);
+        showWait(text("Pre-record readiness wait", "コマンド記録前の準備待ち"),
+                 a_graphPerformance.presentationReadyWait, a_graphPerformance.presentationReadyBlocked);
         show_timing(text("Present return interval", "Present 復帰の間隔"), a_graphPerformance.presentInterval);
         show_timing(text("Display interval (DXGI derived)", "表示間隔（DXGI から算出）"),
                     a_graphPerformance.displayInterval);
@@ -579,6 +760,7 @@ struct EditorHost::ShaderReload final
     std::atomic<State> state = State::Idle;
     const dx12::DX12ResourceContext *resources = nullptr;
     IFileSystem *files = nullptr;
+    std::chrono::steady_clock::time_point nextCheck{};
     std::optional<Result<std::size_t>> result;
 };
 
@@ -611,11 +793,13 @@ struct EditorHost::EditingState final
     bool useGpuPicking = true;
     std::string error;
     std::string notice;
+    EffectModuleLibrary effectLibrary;
     EditorLanguage language = EditorLanguage::English;
     SceneFrustumCulling frustumCulling = SceneFrustumCulling::Off;
     SceneIndirectBuild indirectBuild = SceneIndirectBuild::Gpu;
     SceneLightingMode lightingMode = SceneLightingMode::Forward;
     SceneDiffuseModel diffuseModel = SceneDiffuseModel::Lambert;
+    std::uint32_t effectParticleBudget = k_maxViewEffectParticles;
     bool isVignetteEnabled = false;
     ScenePostProcess postProcess{};
     std::chrono::steady_clock::time_point weatherStart = std::chrono::steady_clock::now();
@@ -667,6 +851,8 @@ struct EditorHost::EditingState final
     std::vector<ModelAsset> models;
     std::vector<SceneViewMeshBounds> meshBounds;
     std::unique_ptr<AssetCatalog> assetCatalog;
+    std::shared_ptr<const EditorRetargetData> retarget;
+    EffectPreviewAudio previewAudio;
     RenderAssetIds registeredRenderAssets;
     RenderAssetIds requestedRenderAssets;
     std::shared_ptr<const ProjectTextureCache> textureCache;
@@ -694,7 +880,7 @@ struct EditorHost::EditingState final
     bool canSaveAppSettings = true;
     bool previewAppRendering = false;
     GameDisplayPreview gameDisplay;
-    // 音声は Play のプロセスが所有する。停止時に未照会へ戻す
+    // ゲーム音声は Play のプロセスが所有する。停止時に未照会へ戻す
     HardwareManager playHardware;
     DisplaySettings lastPlayDisplay;
     DisplaySettings displayBeforePlay;
@@ -768,6 +954,11 @@ EditorHost::EditorHost(EditorHostConfig a_config)
                           m_shaderReload = std::make_unique<ShaderReload>();
                           m_shaderReload->resources = backend->get_resource_context();
                           m_shaderReload->files = m_windows.file_system();
+                          if (const auto *paths = m_windows.storage_paths())
+                          {
+                              const auto &resources = *m_shaderReload->resources;
+                              resources.pipelines.enable_shader_cache(resources.device, paths->shaderCache);
+                          }
                       }
                       auto result = m_imgui->initialize_renderer(a_backend, a_gpuFrames);
                       if (!result.has_value())
@@ -1216,21 +1407,17 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
                 return Result<void>::failure(*snapshot.try_error());
             }
             const std::span<const RenderObjectData> objects = snapshot.try_value()->objects;
-            const auto textureIds = scene_texture_references(snapshot.try_value()->effectEmitters, {},
-                                                              snapshot.try_value()->gameUi);
+            const auto references = scene_effect_references(snapshot.try_value()->effectEmitters, {},
+                                                             snapshot.try_value()->gameUi);
             auto assets = load_project_assets(files, *catalog.try_value(), &prepared->textureCache, {}, objects,
-                                              textureIds, snapshot.try_value()->decals);
+                                              references, snapshot.try_value()->decals);
             if (!assets.has_value())
             {
                 return Result<void>::failure(*assets.try_error());
             }
             prepared->renderAssets = assets.take_value();
             prepared->registeredRenderAssets = render_asset_ids(prepared->renderAssets);
-            prepared->requestedRenderAssets = requested_asset_ids(objects, snapshot.try_value()->decals);
-            for (const auto id : textureIds)
-            {
-                prepared->requestedRenderAssets.effectTextures.emplace(id);
-            }
+            prepared->requestedRenderAssets = requested_asset_ids(objects, snapshot.try_value()->decals, references);
             prepared->meshBounds = collect_scene_view_bounds(prepared->renderAssets.meshes);
         }
         prepared->isGitReload = a_isGitReload;
@@ -1460,7 +1647,9 @@ Result<void> EditorHost::apply_project_change()
     editing.materialAssets.clear();
     editing.models.clear();
     editing.meshBounds = std::move(m_pendingProject->meshBounds);
+    editing.previewAudio.reset();
     editing.assetCatalog.reset();
+    editing.retarget.reset();
     editing.registeredRenderAssets = std::move(m_pendingProject->registeredRenderAssets);
     editing.requestedRenderAssets = std::move(m_pendingProject->requestedRenderAssets);
     editing.textureCache = std::move(m_pendingProject->textureCache);
@@ -1887,6 +2076,10 @@ Result<void> EditorHost::shutdown()
     auto ide = m_ideService ? m_ideService->shutdown() : Result<void>::success();
     // Build の子孫だけを停止する。独立起動した製品は継続し、監視 Handle を解放する
     auto build = m_gameBuildService ? m_gameBuildService->shutdown() : Result<void>::success();
+    if (m_editing)
+    {
+        m_editing->previewAudio.reset();
+    }
     auto windows = m_windows.shutdown();
     if (!windows.has_value())
     {
@@ -1998,6 +2191,17 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
     m_frameTiming = frameTiming.take_value();
     m_uiTiming = uiTiming.take_value();
     traceStatistics.finish();
+    // 開発時の監視は秒単位とし、差し替えは手動再読み込みと同じ Render のフレーム境界で行う
+    if (m_editing && m_shaderReload &&
+        m_shaderReload->state.load(std::memory_order_acquire) == ShaderReload::State::Idle &&
+        std::chrono::steady_clock::now() >= m_shaderReload->nextCheck)
+    {
+        m_shaderReload->nextCheck = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        if (m_shaderReload->resources->pipelines.shader_sources_changed())
+        {
+            m_shaderReload->state.store(ShaderReload::State::Requested, std::memory_order_release);
+        }
+    }
     if (m_editing && m_shaderReload &&
         m_shaderReload->state.load(std::memory_order_acquire) == ShaderReload::State::Completed)
     {
@@ -2038,6 +2242,60 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             EditorUiContext context;
             context.language = m_editing->language;
             context.gameDisplay = &m_editing->gameDisplay;
+            if (m_project && m_windows.file_system())
+            {
+                auto &library = m_editing->effectLibrary;
+                context.effectLibrary = &library;
+                library.save = [this](std::string_view a_name, std::span<const EffectModule> a_modules)
+                {
+                    auto path = module_path(m_project->content_directory(), a_name);
+                    if (!path.has_value())
+                    {
+                        return Result<void>::failure(*path.try_error());
+                    }
+                    auto &files = *m_windows.file_system();
+                    auto created = files.create_directories(path.try_value()->parent());
+                    if (!created.has_value())
+                    {
+                        return created;
+                    }
+                    auto saved = save_effect_module_library(files, *path.try_value(), a_modules);
+                    m_editing->needsAssetRefresh |= saved.has_value();
+                    return saved;
+                };
+                library.load = [this](std::string_view a_name)
+                {
+                    using ModuleResult = Result<std::vector<EffectModule>>;
+                    auto path = module_path(m_project->content_directory(), a_name);
+                    if (!path.has_value())
+                    {
+                        return ModuleResult::failure(*path.try_error());
+                    }
+                    auto bytes = m_windows.file_system()->read_all(*path.try_value(), k_maxEffectAssetBytes);
+                    if (!bytes.has_value())
+                    {
+                        return ModuleResult::failure(*bytes.try_error());
+                    }
+                    const auto &data = *bytes.try_value();
+                    std::string_view text(data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size());
+                    constexpr std::string_view header = "cuefxmodule=1";
+                    if (!text.starts_with(header) || text.size() == header.size() ||
+                        (text[header.size()] != '\r' && text[header.size()] != '\n'))
+                    {
+                        return ModuleResult::failure({ErrorCategory::InvalidArgument, "EffectModule.version"});
+                    }
+                    text.remove_prefix(header.size());
+                    while (!text.empty() && (text.front() == '\n' || text.front() == '\r'))
+                    {
+                        text.remove_prefix(1);
+                    }
+                    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+                    {
+                        text.remove_suffix(1);
+                    }
+                    return parse_effect_modules(text);
+                };
+            }
             context.drawGraphicsPreferences = [this] { return build_graphics_preferences_ui(); };
             context.drawInputPreferences = [this]
             {
@@ -2091,6 +2349,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             }
             context.materials = m_editing->materials;
             context.models = m_editing->models;
+            context.retarget = m_editing->retarget;
             if (m_editing->application)
             {
                 const auto &document = m_editing->application->document();
@@ -2104,6 +2363,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                     if (model != m_editing->meshBounds.end() && model->mesh && model->mesh->skin())
                     {
                         context.selectedModelClips = model->mesh->skin()->clips;
+                        context.selectedModelJoints = model->mesh->skin()->joints;
                     }
                 }
             }
@@ -2329,6 +2589,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 views.lightingMode = settings.lightingMode;
                 views.useScreenEdgeLod = settings.useScreenEdgeLod;
                 views.useBillboardLod = settings.useBillboardLod;
+                views.effectParticleBudget = settings.sceneResources.effectParticleBudget;
                 views.isVignetteEnabled = settings.isVignetteEnabled;
                 views.postProcess = settings.postProcess;
                 views.dynamicScale = m_editing->resolution.update(views.postProcess, m_graphPerformance);
@@ -2359,6 +2620,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 views.useAuthoredLods = m_editing->useAuthoredLods;
                 views.useScreenEdgeLod = m_editing->useScreenEdgeLod;
                 views.useBillboardLod = m_editing->useBillboardLod;
+                views.effectParticleBudget = m_editing->effectParticleBudget;
                 views.lodBias = m_editing->lodBias;
                 views.useOcclusionCulling = m_editing->useOcclusionCulling;
                 views.useGpuOcclusionCulling = m_editing->useGpuOcclusionCulling;
@@ -2380,7 +2642,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         }
         if (m_hasSceneView && m_editing && m_editing->ui)
         {
-            if (const auto *preview = m_editing->ui->effect_preview())
+            const auto *preview = m_editing->ui->effect_preview();
+            m_editing->previewAudio.update(preview, m_editing->assetCatalog.get(), m_windows.file_system(),
+                                           m_editing->language, m_editing->notice);
+            if (preview)
             {
                 // Scene のカメラ操作や Play の時間を Effect のプレビューへ持ち込まない
                 constexpr float k_defaultDistance = 4.5f;
@@ -2406,15 +2671,29 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                     return Result<void>::failure(*view.try_error());
                 }
                 views.effectPreviewCamera = RenderCameraData{view.take_value()};
+                views.effectPreview = preview->settings;
                 if (preview->hasParticles)
                 {
-                    views.effectPreviewEmitters.reserve(preview->emitters.size());
-                    for (std::size_t index = 0; index < preview->emitters.size(); ++index)
+                    // 下書きは Scene と同じ評価器を使うが、光源や表示フィルターを共有しない
+                    SceneRenderSnapshot sampled;
+                    auto remaining = k_maxViewEffectParticles;
+                    effectEmitterResolver resolve;
+                    if (const auto *catalog = m_editing->assetCatalog.get())
                     {
-                        if (auto emitter = sample_effect_emitter(preview->emitters[index], preview->ageSeconds, index))
-                        {
-                            views.effectPreviewEmitters.push_back(std::move(*emitter));
-                        }
+                        resolve = [catalog](std::string_view a_id) { return resolve_effect_emitters(*catalog, a_id); };
+                    }
+                    const EffectSampleInput input{{}, preview->ageSeconds, preview->seed, preview->parameters,
+                                                  preview->hiddenNodes, preview->soloNode, preview->playbackKey};
+                    auto result = append_effect_snapshot(sampled, remaining, preview->emitters, input, resolve);
+                    if (!result.has_value())
+                    {
+                        m_editing->error = result.try_error()->operation;
+                    }
+                    else
+                    {
+                        views.effectPreviewEmitters = std::move(sampled.effectEmitters);
+                        views.effectPreviewLights = std::move(sampled.pointLights);
+                        views.effectPreviewSpotLights = std::move(sampled.spotLights);
                     }
                 }
             }
@@ -2494,18 +2773,28 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         {
             if (hasFrameScene || views.effectPreviewCamera)
             {
-                const auto textureIds = scene_texture_references(frameScene.effectEmitters, views.effectPreviewEmitters,
-                                                                  frameScene.gameUi);
-                auto refreshed = refresh_render_assets(frameScene.objects, textureIds, frameScene.decals);
+                const auto references = scene_effect_references(frameScene.effectEmitters, views.effectPreviewEmitters,
+                                                                frameScene.gameUi);
+                auto refreshed = refresh_render_assets(frameScene.objects, references, frameScene.decals);
                 if (!refreshed.has_value())
                 {
                     m_editing->error = refreshed.try_error()->operation;
                 }
-                // 制作中に Texture が消えても、未登録 SRV を GPU に渡さず編集を維持する
+                // 制作中に参照先が消えても、未登録の資源を GPU に渡さず既定の形状・色で編集を維持する
                 for (auto *emitters : {&frameScene.effectEmitters, &views.effectPreviewEmitters})
                 {
                     for (auto &emitter : *emitters)
                     {
+                        if (emitter.modelAssetId &&
+                            !m_editing->registeredRenderAssets.meshes.contains(*emitter.modelAssetId))
+                        {
+                            emitter.modelAssetId.reset();
+                        }
+                        if (emitter.materialAssetId &&
+                            !m_editing->registeredRenderAssets.materials.contains(*emitter.materialAssetId))
+                        {
+                            emitter.materialAssetId.reset();
+                        }
                         if (emitter.textureAssetId &&
                             !m_editing->registeredRenderAssets.materials.contains(*emitter.textureAssetId))
                         {
@@ -3612,6 +3901,7 @@ Result<void> EditorHost::refresh_editor_assets()
         m_editing->materialAssets.assign(materialAssets.begin(), materialAssets.end());
         m_editing->models = std::move(models);
         m_editing->needsRenderAssetRefresh |= m_editing->assetCatalog != nullptr;
+        m_editing->previewAudio.reset();
         m_editing->assetCatalog = std::make_unique<AssetCatalog>(catalog.take_value());
         // 画像の再取り込みで永続 ID が同じ場合も、新しい Catalog 世代から読み直す
         m_editing->skyboxTextureId.clear();
@@ -3630,7 +3920,7 @@ Result<void> EditorHost::refresh_editor_assets()
 
 /// @brief 表示中の Snapshot に必要な描画資源だけを Editor の Renderer へ公開する
 Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData> a_objects,
-                                               std::span<const std::string_view> a_effectTextures,
+                                               const SceneEffectReferences &a_effects,
                                                std::span<const RenderDecalData> a_decals)
 {
     auto &editing = *m_editing;
@@ -3641,22 +3931,20 @@ Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData>
     if (!editing.needsRenderAssetRefresh &&
         std::ranges::all_of(a_decals, [&](const auto &a_decal)
                             { return editing.requestedRenderAssets.materials.contains(a_decal.materialId); }) &&
-        std::ranges::equal(a_effectTextures, editing.requestedRenderAssets.effectTextures) && std::ranges::all_of(a_objects,
-        [&](const auto &a_object) { return editing.requestedRenderAssets.contains(a_object); }))
+        std::ranges::all_of(a_effects.models, [&](auto a_id) { return editing.requestedRenderAssets.meshes.contains(a_id); }) &&
+        std::ranges::all_of(a_effects.materials, [&](auto a_id) { return editing.requestedRenderAssets.materials.contains(a_id); }) &&
+        std::ranges::equal(a_effects.textures, editing.requestedRenderAssets.effectTextures) &&
+        std::ranges::all_of(a_objects, [&](const auto &a_object) { return editing.requestedRenderAssets.contains(a_object); }))
     {
         return Result<void>::success();
     }
     editing.needsRenderAssetRefresh = false;
     try
     {
-        editing.requestedRenderAssets = requested_asset_ids(a_objects, a_decals);
-        for (const auto id : a_effectTextures)
-        {
-            editing.requestedRenderAssets.effectTextures.emplace(id);
-        }
+        editing.requestedRenderAssets = requested_asset_ids(a_objects, a_decals, a_effects);
         auto cache = editing.textureCache;
         auto decoded = load_project_assets(*m_windows.file_system(), *editing.assetCatalog, &cache, {}, a_objects,
-                                           a_effectTextures, a_decals);
+                                           a_effects, a_decals);
         if (!decoded.has_value())
         {
             return Result<void>::failure(*decoded.try_error());
@@ -4284,6 +4572,68 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 }
                 editing.needsAssetRefresh = true;
                 editing.notice = editor_text(editing.language, "Audio loop saved.", "ループ範囲を保存しました。");
+                return Result<void>::success();
+            }
+            case EditorActionKind::LoadAnimationRetarget:
+            case EditorActionKind::SaveAnimationRetarget:
+            {
+                if (!m_project || !can_open_project() || !editing.assetCatalog || !action.retarget)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.retarget_busy"});
+                }
+                const auto target = std::ranges::find_if(editing.models, [&](const ModelAsset &a_model)
+                {
+                    return a_model.source.utf8() == action.assetPath.utf8();
+                });
+                if (target == editing.models.end() || !target->isSkinned)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.retarget_target"});
+                }
+                auto &files = *m_windows.file_system();
+                if (action.kind == EditorActionKind::SaveAnimationRetarget)
+                {
+                    auto saved = save_animation_retarget(files, *editing.assetCatalog, *target, *action.retarget);
+                    if (!saved.has_value())
+                    {
+                        return saved;
+                    }
+                    editing.needsAssetRefresh = true;
+                    editing.notice = editor_text(editing.language, "Retargeted clips saved.", "変換したクリップを保存しました。");
+                    return Result<void>::success();
+                }
+                // 同じ転送元を選び直した場合のみ、再取り込み用の手動設定を復元する
+                auto loaded = load_animation_retarget(files, *target);
+                if (!loaded.has_value())
+                {
+                    return Result<void>::failure(*loaded.try_error());
+                }
+                auto data = std::make_shared<EditorRetargetData>();
+                data->targetId = target->assetId;
+                data->profile = *action.retarget;
+                if (*loaded.try_value() && (*loaded.try_value())->sourceModel == data->profile.sourceModel)
+                {
+                    data->profile = std::move(**loaded.try_value());
+                }
+                auto source = editing.assetCatalog->model(data->profile.sourceModel);
+                if (!source.has_value())
+                {
+                    return Result<void>::failure(*source.try_error());
+                }
+                auto model = read_model_asset(files, (*source.try_value())->source);
+                if (!model.has_value())
+                {
+                    return Result<void>::failure(*model.try_error());
+                }
+                const auto &skin = model.try_value()->mesh.skin();
+                if (!skin)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorAssets.retarget_source"});
+                }
+                for (const auto &joint : skin->joints)
+                {
+                    data->sourceJoints.push_back(joint.name);
+                }
+                editing.retarget = std::move(data);
                 return Result<void>::success();
             }
             case EditorActionKind::ImportModel:
@@ -5502,7 +5852,9 @@ Result<void> EditorHost::build_graphics_preferences_ui()
             {
                 ImGui::TextWrapped("%s", text("Both views use App rendering. Turn off to restore Editor settings.",
                                               "両ビューで製品の描画設定を使用中です。OFF で編集用の設定に戻ります。"));
-                if (app.sceneResources != SceneResourceSettings{})
+                auto fixedResources = app.sceneResources;
+                fixedResources.effectParticleBudget = k_maxViewEffectParticles;
+                if (fixedResources != SceneResourceSettings{})
                 {
                     ImGui::TextWrapped("%s", text(
                         "Warning: shadow atlas and buffer budgets are applied only at App startup.",
@@ -5511,6 +5863,7 @@ Result<void> EditorHost::build_graphics_preferences_ui()
             }
             else if (editing.lightingMode != app.lightingMode || editing.useScreenEdgeLod != app.useScreenEdgeLod ||
                      editing.useBillboardLod != app.useBillboardLod || editing.diffuseModel != SceneDiffuseModel::Lambert ||
+                     editing.effectParticleBudget != app.sceneResources.effectParticleBudget ||
                      editing.textureFilter != SceneTextureFilter::Trilinear ||
                      editing.geometryMode != SceneGeometryMode::VertexShader || editing.meshMode != SceneMeshMode::Classic ||
                      editing.isVignetteEnabled != app.isVignetteEnabled || editing.postProcess != app.postProcess)
@@ -5548,6 +5901,14 @@ Result<void> EditorHost::build_graphics_preferences_ui()
             {
                 editing.textureFilter = static_cast<SceneTextureFilter>(filter);
             }
+            auto particles = static_cast<int>(editing.effectParticleBudget);
+            if (ImGui::DragInt(text("Particle limit###EffectBudget", "粒子数上限###EffectBudget"), &particles,
+                               64.0f, 1, static_cast<int>(k_maxViewEffectParticles), "%d", ImGuiSliderFlags_AlwaysClamp))
+            {
+                editing.effectParticleBudget = static_cast<std::uint32_t>(particles);
+            }
+            ImGui::SetItemTooltip("%s", text("Shared by Scene and Game views. Effect Editor preview is independent.",
+                                              "Scene と Game で共有します。エフェクトエディタのプレビューは別枠です。"));
             const bool supportsModern = m_sceneRenderer && m_sceneRenderer->supports_modern();
             const auto modern = hardware_status(false).status(HardwareFeature::Modern);
             int meshMode = static_cast<int>(modern.isEnabled ? SceneMeshMode::Modern : SceneMeshMode::Classic);
@@ -5743,6 +6104,14 @@ Result<void> EditorHost::build_graphics_preferences_ui()
                                &shadow.cascadeDistance, 1.0f, 1000.0f, "%.1f m", ImGuiSliderFlags_AlwaysClamp);
             ImGui::EndDisabled();
             ImGui::Checkbox(text("Soft PCF###softPcf", "影の境界をぼかす###softPcf"), &shadow.softFilter);
+            ImGui::Checkbox(text("Directional contact shadows###contactShadows", "平行光の接触影###contactShadows"),
+                            &shadow.contactShadows);
+            ImGui::BeginDisabled(!shadow.contactShadows);
+            ImGui::SliderFloat(text("Contact distance###contactDistance", "接触距離###contactDistance"),
+                               &shadow.contactDistance, 0.001f, 2.0f, "%.3f m", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat(text("Contact strength###contactStrength", "接触影の強度###contactStrength"),
+                               &shadow.contactStrength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::EndDisabled();
             const auto resolution = [](const char *a_name, unsigned &a_reduction)
             {
                 int choice = static_cast<int>(a_reduction);

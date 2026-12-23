@@ -200,13 +200,13 @@ int wmain(int a_count, wchar_t **a_arguments)
     if (checkSettings)
     {
         // CMake が生成した同じ版別ファイルを、Editor と同じ読み込み経路で確認する
-        for (int version = 1; version <= 9; ++version)
+        for (int version = 1; version <= 10; ++version)
         {
             const auto input = read(files, path(helper.try_value()->join(std::to_string(version) + "/AppBuildSettings.cueappsettings")));
             CHECK(!input.empty());
             CHECK(write(files, path(root.join("AppBuildSettings.cueappsettings")), input));
             const auto loaded = cue::load_game_app_settings(files, *project.try_value());
-            if (version == 9)
+            if (version == 10)
             {
                 CHECK(!loaded.has_value());
                 continue;
@@ -221,6 +221,10 @@ int wmain(int a_count, wchar_t **a_arguments)
             if (version == 8)
             {
                 CHECK(value.sceneResources == cue::SceneResourceSettings{false, 512, 0});
+            }
+            if (version == 9)
+            {
+                CHECK(value.sceneResources == cue::SceneResourceSettings{false, 512, 0, 12345});
             }
         }
         return 0;
@@ -288,6 +292,15 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
     appSettings = cue::load_game_app_settings(files, *project.try_value());
     CHECK(appSettings.has_value() && *appSettings.try_value() == layered);
+    layered.sceneResources.effectParticleBudget = 8192;
+    CHECK(cue::save_game_app_settings(files, *project.try_value(), layered).has_value());
+    appSettings = cue::load_game_app_settings(files, *project.try_value());
+    CHECK(appSettings.has_value() && *appSettings.try_value() == layered);
+    auto invalidParticles = layered;
+    invalidParticles.sceneResources.effectParticleBudget = 0;
+    CHECK(!cue::save_game_app_settings(files, *project.try_value(), invalidParticles).has_value());
+    invalidParticles.sceneResources.effectParticleBudget = 262145;
+    CHECK(!cue::validate_game_app_settings(invalidParticles).has_value());
     auto invalidBudget = layered;
     invalidBudget.streamingMaxQueued = 0;
     CHECK(!cue::save_game_app_settings(files, *project.try_value(), invalidBudget).has_value());
@@ -410,9 +423,14 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(service->start(*project.try_value(), target).has_value());
     CHECK(wait(*service, cue::GameBuildState::Failed));
     CHECK(service->status().error && service->status().error->operation.starts_with("AssetPack.scene_missing:"));
+    CHECK(write(files, mode, "legacy-loose"));
+    CHECK(service->start(*project.try_value(), target).has_value());
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation == "GameBuild.legacy_package_rebuild_required");
     CHECK(write(files, mode, "packed"));
     CHECK(service->start(*project.try_value(), target).has_value());
-    CHECK(wait(*service, cue::GameBuildState::Succeeded));
+    CHECK(wait(*service, cue::GameBuildState::Failed));
+    CHECK(service->status().error && service->status().error->operation == "GameBuild.cooked_shaders_missing");
     auto copiedScene = files.exists(path(service->status().outputDirectory.join("Content/Scenes/Start.cuescene")));
     CHECK(copiedScene.has_value() && !*copiedScene.try_value());
     CHECK(write(files, mode, "packed-cooked-missing"));

@@ -1,0 +1,123 @@
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <Audio/WindowsAudioSystem.h>
+#include <Foundation/Windows/UtfConversion.h>
+
+#include <Windows.h>
+#include <mmdeviceapi.h>
+#include <wrl/client.h>
+
+namespace
+{
+/// @brief 1 ms の無音波形。機器やユーザーの音量を変えずに実デバイスの再生経路を通す
+cue::AudioClip sample_clip(std::atomic<bool> &a_read)
+{
+    static constexpr unsigned char k_wave[] = {
+        'R', 'I', 'F', 'F', 52, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0,
+        1, 0, 1, 0, 64, 31, 0, 0, 128, 62, 0, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 16, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    cue::AudioClip clip;
+    clip.size = sizeof(k_wave);
+    clip.read = [&a_read](std::uint64_t a_offset, std::size_t a_size, std::stop_token)
+    {
+        using readResult = cue::Result<std::vector<std::byte>>;
+        if (a_offset > sizeof(k_wave) || a_size > sizeof(k_wave) - a_offset)
+        {
+            return readResult::failure({cue::ErrorCategory::InvalidArgument, "Test.audio.range"});
+        }
+        std::vector<std::byte> bytes(a_size);
+        std::memcpy(bytes.data(), k_wave + a_offset, a_size);
+        a_read.store(true);
+        return readResult::success(std::move(bytes));
+    };
+    return clip;
+}
+
+/// @brief 未接続の場合だけ Skip。出力の切替・復帰と再生中の資源解放を検証する
+int check_endpoints()
+{
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> outputs;
+    UINT count = 0;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(enumerator.GetAddressOf()))) ||
+        FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, outputs.GetAddressOf())) ||
+        FAILED(outputs->GetCount(&count)))
+    {
+        return 1;
+    }
+    if (count == 0)
+    {
+        return 77;
+    }
+    std::atomic<bool> read{false};
+    std::atomic<bool> failed{false};
+    auto created = cue::create_windows_audio_system(
+        [&read](std::string_view, std::stop_token)
+        { return cue::Result<cue::AudioClip>::success(sample_clip(read)); },
+        [&failed](const cue::Error &a_error)
+        {
+            std::fprintf(stderr, "%s\n", a_error.operation.c_str());
+            failed.store(true);
+        });
+    if (!created.has_value())
+    {
+        std::fprintf(stderr, "%s\n", created.try_error()->operation.c_str());
+        return 2;
+    }
+    auto audio = std::move(*created.try_value());
+    if (audio->select_output("NonexistentEndpoint").has_value() || !audio->has_output())
+    {
+        return 3;
+    }
+    for (UINT i = 0; i < count; ++i)
+    {
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        LPWSTR id = nullptr;
+        if (FAILED(outputs->Item(i, device.GetAddressOf())) || FAILED(device->GetId(&id)))
+        {
+            return 4;
+        }
+        const auto endpoint = cue::utf16_to_utf8(id);
+        CoTaskMemFree(id);
+        read.store(false);
+        if (!endpoint.has_value() || !audio->select_output(*endpoint.try_value()).has_value() ||
+            !audio->play("test-wave-" + std::to_string(i), cue::AudioBus::Bgm, true).has_value())
+        {
+            return 5;
+        }
+        for (int poll = 0; poll < 500 && !read.load(); ++poll)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!read.load() || failed.load())
+        {
+            return 6;
+        }
+    }
+    if (!audio->select_output({}).has_value() || !audio->has_output())
+    {
+        return 7;
+    }
+    std::printf("Active output endpoints: %u\n", count);
+    audio.reset();
+    return failed.load() ? 8 : 0;
+}
+} // namespace
+
+int main()
+{
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+    {
+        return 9;
+    }
+    const int status = check_endpoints();
+    CoUninitialize();
+    return status;
+}

@@ -139,7 +139,7 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     /// @brief 初回は CPU 系列を登録し、Resize では既存 Handle の履歴を共有して Graph を再生成する
     [[nodiscard]] static Result<std::unique_ptr<DX12MainFrameGraph>> create_internal(
         const DX12ResourceContext &a_resources, DX12SwapChain &a_swapChain, DX12MainFrameGraphConfig a_config,
-        Profiler *a_profiler, ProfileMetric a_recordTimings = {}, ProfileMetric a_frameWaitTimings = {},
+        Profiler *a_profiler, ProfileMetric a_recordTimings = {}, WaitMetric a_frameWaitTimings = {},
         const frameGraphBuildProgress &a_progress = {});
 
     /// @brief 全 Pass が Graphics の場合は単一 Queue に記録して提出する
@@ -177,11 +177,9 @@ class DX12MainFrameGraph final : public IFrameGraphRecorder
     std::vector<DX12GpuCommandContext *> m_recordingContexts;
     std::vector<bool> m_initialRecorded;
     std::vector<std::chrono::nanoseconds> m_frameRecordDurations;
-    std::vector<std::vector<IQueueContext *>> m_queueByPass;
-    std::vector<std::vector<std::uint64_t>> m_fenceByPass;
     mutable std::mutex m_performanceMutex;
     ProfileMetric m_recordTimings;
-    ProfileMetric m_frameWaitTimings;
+    WaitMetric m_frameWaitTimings;
     std::vector<GpuPassTiming> m_gpuPasses;
     std::uint64_t m_completedGpuFrames = 0;
     DX12SwapChain *m_swapChain = nullptr;

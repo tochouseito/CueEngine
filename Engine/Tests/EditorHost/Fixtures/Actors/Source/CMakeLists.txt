@@ -1,0 +1,1 @@
+cue_add_game_scripts(LocomotionCheckGame)

@@ -17,7 +17,7 @@
 namespace cue
 {
 Result<std::unique_ptr<AssetPack>> open_product_asset_pack(IFileSystem &a_files, const Path &a_appDirectory,
-                                                          bool a_requiresPack, const MemoryAllocator &a_allocator,
+                                                          const MemoryAllocator &a_allocator,
                                                           std::stop_token a_stop)
 {
     using packResult = Result<std::unique_ptr<AssetPack>>;
@@ -36,8 +36,9 @@ Result<std::unique_ptr<AssetPack>> open_product_asset_pack(IFileSystem &a_files,
         return packResult::failure(*info.try_error());
     }
     if (!*info.try_value())
-        return a_requiresPack ? packResult::failure({ErrorCategory::InvalidArgument, "GameApp.asset_pack_missing"})
-                              : packResult::success(nullptr);
+    {
+        return packResult::failure({ErrorCategory::InvalidArgument, "GameApp.asset_pack_missing"});
+    }
     auto pack = AssetPack::open_index_async(a_files, *file.try_value(), a_allocator, a_stop);
     if (!pack.has_value())
     {
@@ -53,32 +54,29 @@ Result<std::unique_ptr<AssetPack>> open_product_asset_pack(IFileSystem &a_files,
     }
 }
 
-Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(const AssetPack *a_pack, JobSystem *&a_cpuJobs)
+Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(const AssetPack &a_source, JobSystem *&a_cpuJobs)
 {
-    if (!a_pack)
-    {
-        return ResourceManager::create_builtin();
-    }
+    const auto *pack = &a_source;
     try
     {
         // Pack の索引だけを開いた段階では、要求を受けた ID の本文だけを検証する
         return ResourceManager::create_for_startup({
-            [a_pack, &a_cpuJobs](const AssetId &a_id, std::stop_token a_stop)
-            { return detail::make_texture_resource(a_pack->read_texture(a_id.text(), a_stop, a_cpuJobs), a_id.text()); },
-            [a_pack](const AssetId &a_id, std::stop_token a_stop)
-            { return a_pack->read_material(a_id.text(), a_stop); },
-            [a_pack, &a_cpuJobs](const AssetId &a_id, std::stop_token a_stop)
-            { return a_pack->read_model(a_id.text(), a_stop, a_cpuJobs); },
-            [a_pack](const AssetId &a_id, std::stop_token a_stop)
-            { return a_pack->read_scene_buffer(a_id, a_stop); },
-            [a_pack](const AssetId &a_id, std::stop_token a_stop)
-            { return a_pack->read_prefab(a_id, a_stop); },
-            [a_pack](std::stop_token a_stop)
-            { return a_pack->read_tables(a_stop); },
-            [a_pack](const AssetId &a_id, std::stop_token a_stop)
-            { return a_pack->read_audio(a_id, a_stop); },
-            [a_pack](const AssetId &a_id, std::stop_token a_stop)
-            { return a_pack->read_effect(a_id, a_stop); },
+            [pack, &a_cpuJobs](const AssetId &a_id, std::stop_token a_stop)
+            { return detail::make_texture_resource(pack->read_texture(a_id.text(), a_stop, a_cpuJobs), a_id.text()); },
+            [pack](const AssetId &a_id, std::stop_token a_stop)
+            { return pack->read_material(a_id.text(), a_stop); },
+            [pack, &a_cpuJobs](const AssetId &a_id, std::stop_token a_stop)
+            { return pack->read_model(a_id.text(), a_stop, a_cpuJobs); },
+            [pack](const AssetId &a_id, std::stop_token a_stop)
+            { return pack->read_scene_buffer(a_id, a_stop); },
+            [pack](const AssetId &a_id, std::stop_token a_stop)
+            { return pack->read_prefab(a_id, a_stop); },
+            [pack](std::stop_token a_stop)
+            { return pack->read_tables(a_stop); },
+            [pack](const AssetId &a_id, std::stop_token a_stop)
+            { return pack->read_audio(a_id, a_stop); },
+            [pack](const AssetId &a_id, std::stop_token a_stop)
+            { return pack->read_effect(a_id, a_stop); },
         });
     }
     catch (const std::bad_alloc &)
@@ -168,6 +166,26 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
             }
             selected.skybox = loaded.take_value();
         }
+        // 起動 Scene に Effect しかない場合も Model・Material を通常の登録世代へ含める
+        // 参照先の文字列と ResourceManager のキャッシュは selected.effects が保持する
+        for (const auto id : effectIds)
+        {
+            auto effect = a_manager.read_effect(id, a_stop);
+            if (!effect.has_value())
+            {
+                return assetResult::failure(*effect.try_error());
+            }
+            auto resource = std::make_shared<const EffectResource>(effect.take_value());
+            for (const auto &model : resource->models)
+            {
+                modelIds.insert(model->asset.assetId);
+            }
+            for (const auto &material : resource->materials)
+            {
+                materialIds.insert(material->material.assetId);
+            }
+            selected.effects.push_back(std::move(resource));
+        }
         selected.models.reserve(modelIds.size());
         selected.render.meshes.reserve(modelIds.size());
         for (const auto &text : modelIds)
@@ -225,18 +243,14 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
             selected.materials.push_back(std::move(material));
         }
         std::set<std::string, std::less<>> spriteTextures;
-        for (const auto id : effectIds)
+        for (const auto &resource : selected.effects)
         {
-            auto effect = a_manager.read_effect(id, a_stop);
-            if (!effect.has_value())
-            {
-                return assetResult::failure(*effect.try_error());
-            }
-            // GameSession にも同じ定義を渡し、起動直後の Snapshot で再読込しない
-            auto resource = std::make_shared<const EffectResource>(effect.take_value());
-            selected.effects.push_back(resource);
             for (const auto &texture : resource->textures)
             {
+                if (texture->data.isCube)
+                {
+                    return assetResult::failure({ErrorCategory::InvalidArgument, "Scene.effect_texture_not_2d"});
+                }
                 if (spriteTextures.insert(texture->assetId).second)
                 {
                     selected.render.materials.push_back({texture->assetId, {1, 1, 1, 1}, texture});

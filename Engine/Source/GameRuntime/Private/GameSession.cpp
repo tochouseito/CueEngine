@@ -5,10 +5,12 @@
 #include <set>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <Assets/EffectAsset.h>
 #include <Assets/ResourceManager.h>
 #include <Foundation/ScopedFlag.h>
+#include <GameRuntime/EffectAudio.h>
 #include <Jobs/JobSystem.h>
 #include <Physics/PhysicsSystem.h>
 #include <Runtime/Components/EffectComponent.h>
@@ -20,6 +22,7 @@
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 
+#include "GameAnimation.h"
 #include "SceneStreaming.h"
 
 namespace cue
@@ -91,7 +94,9 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                 std::set<std::string_view> requested;
                 for (const auto &object : a_scene.descriptor().objects)
                 {
-                    if (!object.mesh || !object.mesh->locomotion || !requested.insert(object.mesh->assetId).second)
+                    if (!object.mesh || (!object.mesh->locomotion && object.mesh->animationMarkers.empty() &&
+                        !(object.mesh->animation && (object.mesh->animation->layers || object.mesh->animation->rig))) ||
+                        !requested.insert(object.mesh->assetId).second)
                     {
                         continue;
                     }
@@ -107,7 +112,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
                     }
                     else if (a_report)
                     {
-                        a_report(1, "Play.animation: 移動制御用 Model が取得できず、単発動作の長さを確認できません");
+                        a_report(1, "Play.animation: Model が取得できず、移動制御とイベントの Clip 長を確認できません");
                     }
                 }
             }
@@ -163,6 +168,13 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
             [simulation](World &a_world, const PhysicsBoxOverlap &a_overlap)
             { return simulation->overlap_box(a_world, a_overlap); },
         });
+        auto animation = std::make_unique<GameAnimation>(scenes.get(), *simulation, *scripts);
+        auto *animationSystem = animation.get();
+        auto addedAnimation = world->add_system(std::move(animation));
+        if (!addedAnimation.has_value())
+        {
+            return SessionResult::failure(*addedAnimation.try_error());
+        }
         auto addedPhysics = world->add_system(physics.take_value());
         if (!addedPhysics.has_value())
         {
@@ -210,6 +222,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         auto session = std::make_unique<GameSession>(CreateToken{}, std::move(world), *instance.try_value(), scripts,
                                                       std::move(scenes), ambientLight, std::move(a_audio), a_assets);
         session->m_hasStartupAudio = hasStartupAudio;
+        session->m_animation = animationSystem;
         return SessionResult::success(std::move(session));
     }
     catch (...)
@@ -307,12 +320,20 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
     m_warnedUiCapacity = overflow;
     // Effect は Script/Physics の確定後の Tick 時間だけ進め、失敗した更新を描画に反映しない
     const auto seconds = (std::max)(std::chrono::duration<double>(a_deltaTime).count(), 0.0);
-    auto effects = m_world->for_each<EffectComponent>([seconds](EntityHandle, EffectComponent &a_effect)
+    auto effects = m_world->for_each<EffectComponent>([this, seconds](EntityHandle, EffectComponent &a_effect)
     {
-        if (a_effect.playOnStart)
+        if (a_effect.playOnStart && !a_effect.isPaused && a_effect.speed > 0.0f)
         {
             // 長時間のループでも短い放出間隔を失わないよう、経過時間を Double で積算する
-            a_effect.ageSeconds += seconds;
+            const double before = a_effect.hasPendingStart ? -1.0 : a_effect.ageSeconds;
+            a_effect.ageSeconds += seconds * a_effect.speed;
+            a_effect.hasPendingStart = false;
+            // Snapshot の複数回取得で同じ音が重ならないよう、更新境界でだけ再生要求を発行する
+            if (m_assets && m_audio && m_audio->has_output() && !a_effect.effectAssetId.empty() &&
+                a_effect.ageSeconds > before)
+            {
+                return trigger_effect_audio(a_effect.effectAssetId, before, a_effect.ageSeconds);
+            }
         }
         return Result<void>::success();
     });
@@ -321,32 +342,74 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
         m_failure = *effects.try_error();
         return effects;
     }
-    auto animated = m_world->for_each<MeshRendererComponent>([this, seconds](EntityHandle, MeshRendererComponent &a_mesh)
+    if (m_animation)
     {
-        std::optional<float> duration;
-        if (a_mesh.needs_animation_duration())
+        auto grounded = m_animation->ground_feet(*m_world, seconds);
+        if (!grounded.has_value())
         {
-            if (m_scenes)
-            {
-                duration = m_scenes->clip_duration(a_mesh.mesh_id(), a_mesh.animation()->playback.clip);
-            }
-            if (!duration && !m_warnedMissingDuration)
-            {
-                m_scripts->warn("GameSession.animation: Clip の長さが不明なため、単発再生から移動ループへ自動復帰できません");
-                m_warnedMissingDuration = true;
-            }
+            m_failure = *grounded.try_error();
+            return grounded;
         }
-        a_mesh.advance_animation(seconds, duration);
-        return Result<void>::success();
-    });
-    if (!animated.has_value())
-    {
-        m_failure = *animated.try_error();
-        return animated;
     }
     m_animationTimeSeconds += seconds;
     ++m_completedTicks;
     return Result<void>::success();
+}
+
+Result<void> GameSession::trigger_effect_audio(std::string_view a_assetId, double a_before, double a_after)
+{
+    const auto nodes = effect_nodes(a_assetId);
+    if (!nodes.has_value())
+    {
+        return Result<void>::failure(*nodes.try_error());
+    }
+    return emit_effect_audio(*nodes.try_value(), {a_before, a_after},
+        [this](std::string_view a_id) { return effect_nodes(a_id); },
+        [this](std::string_view a_id, float a_gain)
+        {
+            const auto played = m_audio->play(a_id, AudioBus::Sfx, false, a_gain);
+            if (!played.has_value() && !m_warnedEffectAudio)
+            {
+                m_scripts->warn(played.try_error()->operation);
+                m_warnedEffectAudio = true;
+            }
+        });
+}
+
+Result<std::span<const EffectEmitterDesc>> GameSession::effect_nodes(std::string_view a_assetId)
+{
+    using effectResult = Result<std::span<const EffectEmitterDesc>>;
+    if (m_scenes)
+    {
+        if (const auto *resource = m_scenes->effect(a_assetId))
+        {
+            return effectResult::success(resource->asset.emitters);
+        }
+    }
+    if (const auto found = m_effectTemplates.find(a_assetId); found != m_effectTemplates.end())
+    {
+        return effectResult::success(found->second);
+    }
+    auto resource = m_assets->read_effect(a_assetId);
+    if (!resource.has_value())
+    {
+        return effectResult::failure(*resource.try_error());
+    }
+    try
+    {
+        // read_effect が検証した同一世代の子孫を使い、再生中の個別再読込を防ぐ
+        for (auto &child : resource.try_value()->childEffects)
+        {
+            m_effectTemplates.try_emplace(child.asset.assetId, std::move(child.asset.emitters));
+        }
+        const auto stored = m_effectTemplates.try_emplace(std::string(a_assetId),
+                                                          std::move(resource.try_value()->asset.emitters));
+        return effectResult::success(stored.first->second);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return effectResult::failure({ErrorCategory::PlatformFailure, "GameSession.effect_cache.allocation"});
+    }
 }
 
 Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
@@ -360,37 +423,7 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
     effectEmitterResolver resolveEffect;
     if (m_assets)
     {
-        resolveEffect = [this](std::string_view a_assetId) -> Result<std::span<const EffectEmitterDesc>>
-        {
-            using effectResult = Result<std::span<const EffectEmitterDesc>>;
-            if (m_scenes)
-            {
-                if (const auto *resource = m_scenes->effect(a_assetId))
-                {
-                    return effectResult::success(resource->asset.emitters);
-                }
-            }
-            if (const auto found = m_effectTemplates.find(a_assetId); found != m_effectTemplates.end())
-            {
-                return effectResult::success(found->second);
-            }
-            auto resource = m_assets->read_effect(a_assetId);
-            if (!resource.has_value())
-            {
-                return effectResult::failure(*resource.try_error());
-            }
-            try
-            {
-                const auto stored =
-                    m_effectTemplates.emplace(std::string(a_assetId), std::move(resource.try_value()->asset.emitters));
-                return effectResult::success(stored.first->second);
-            }
-            catch (const std::bad_alloc &)
-            {
-                return effectResult::failure(
-                    {ErrorCategory::PlatformFailure, "GameSession.effect_cache.allocation"});
-            }
-        };
+        resolveEffect = [this](std::string_view a_assetId) { return effect_nodes(a_assetId); };
     }
     auto snapshot = extract_render_scene(*m_world, a_includeObjectIds, SceneCameraSource::Main, m_instance,
                                          std::nullopt, resolveEffect);

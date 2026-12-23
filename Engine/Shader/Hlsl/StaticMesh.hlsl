@@ -117,13 +117,7 @@ TextureCube<float4> specularEnvironment : register(t0, space2);
 #include "RayScene.hlsli"
 #endif
 
-struct LightingTransform
-{
-    row_major float4x4 world;
-    float4 normalX;
-    float4 normalY;
-    float4 normalZ;
-};
+#include "SkinDeform.hlsli"
 
 // SceneDisplay と同じ番号を使い、追加の Root 定数や頂点属性を使わない
 static const uint k_showModel = 15;
@@ -287,12 +281,6 @@ PixelInput vs_main(VertexInput a_input, uint a_instanceId : SV_InstanceID)
     return transform_vertex(a_input, candidate);
 }
 
-struct SkinInfluences
-{
-    uint2 packedJoints;
-    float4 weights;
-};
-
 struct SkinnedObjectRecord
 {
     row_major float4x4 worldViewProjection;
@@ -306,8 +294,6 @@ cbuffer SkinDrawRecord : register(b2)
     uint translucentSkinEnabled;
 };
 
-StructuredBuffer<SkinInfluences> skinInfluences : register(t72);
-StructuredBuffer<LightingTransform> skinPalette : register(t73);
 StructuredBuffer<SkinnedObjectRecord> skinObjects : register(t74);
 
 PixelInput vs_skinned(VertexInput a_input, uint a_vertex : SV_VertexID);
@@ -342,34 +328,8 @@ PixelInput vs_translucent(VertexInput a_input, uint a_vertex : SV_VertexID)
 // 入力 VB の原点を Model の先頭に合わせ、同じ Vertex ID で重みを読む
 PixelInput vs_skinned(VertexInput a_input, uint a_vertex : SV_VertexID)
 {
-    const SkinInfluences influences = skinInfluences[a_vertex];
-    const uint4 joints = uint4(influences.packedJoints.x & 0xffff, influences.packedJoints.x >> 16,
-                               influences.packedJoints.y & 0xffff, influences.packedJoints.y >> 16);
-    float3 position = 0.0;
-    float3 normal = 0.0;
-    float totalWeight = 0.0;
-    [unroll]
-    for (uint index = 0; index < 4; ++index)
-    {
-        const float weight = influences.weights[index];
-        if (weight > 0.0)
-        {
-            const LightingTransform bone = skinPalette[joints[index]];
-            position += weight * mul(float4(a_input.position, 1.0), bone.world).xyz;
-            const float3 transformed = a_input.normal.x * bone.normalX.xyz +
-                                       a_input.normal.y * bone.normalY.xyz + a_input.normal.z * bone.normalZ.xyz;
-            const float lengthSquared = dot(transformed, transformed);
-            if (lengthSquared > 0.00000001)
-            {
-                normal += weight * transformed * rsqrt(lengthSquared);
-            }
-            totalWeight += weight;
-        }
-    }
-    // 静止部分や法線が打ち消し合う場合は、基準頂点の値を保つ
-    position = totalWeight > 0.0 ? position / totalWeight : a_input.position;
-    const float normalLengthSquared = dot(normal, normal);
-    normal = normalLengthSquared > 0.00000001 ? normal * rsqrt(normalLengthSquared) : a_input.normal;
+    float3 normal;
+    const float3 position = deform_skin_vertex(a_input.position, a_input.normal, a_vertex, normal);
 
     const SkinnedObjectRecord object = skinObjects[0];
     PixelInput output;
@@ -462,7 +422,8 @@ float load_shadow_depth(int2 a_texel)
 }
 
 // 各深度と比較してから補間し、隣のライトのタイルを PCF が参照しないようにする
-float sample_shadow_tile(int2 a_tileOrigin, int a_size, uint a_matrixStart, float3 a_worldPosition, float a_depthBias)
+float sample_shadow_tile(int2 a_tileOrigin, int a_size, uint a_matrixStart, float3 a_worldPosition,
+                         float a_depthBias, float3 a_contact)
 {
     const LightRecord firstRows = sceneLights[a_matrixStart];
     const LightRecord lastRows = sceneLights[a_matrixStart + 1u];
@@ -486,6 +447,20 @@ float sample_shadow_tile(int2 a_tileOrigin, int a_size, uint a_matrixStart, floa
     const float2 baseTexel = floor(texel);
     const int2 lastTexel = int2(a_size - 1, a_size - 1);
     const float receiverDepth = ndc.z - a_depthBias;
+    // 直交投影の深度差を使い、通常の Bias で離れた接地部の影を補う。PCF の範囲とは独立させる
+    float contact = 1.0;
+    [branch]
+    if (a_contact.x > 0.0 && a_contact.y > 0.0)
+    {
+        const int2 nearest = clamp(int2(round(texel)), int2(0, 0), lastTexel);
+        const float separation = ndc.z - load_shadow_depth(a_tileOrigin + nearest);
+        // 受光面の傾きと画素中心のずれに相当する深度差は、同じ面の自己遮蔽とみなす
+        const float epsilon = max(2e-7, length(texel - float2(nearest)) * a_contact.z + 2e-7);
+        if (separation > epsilon)
+        {
+            contact -= a_contact.y * (1.0 - smoothstep(a_contact.x * 0.5, a_contact.x, separation));
+        }
+    }
     // 広いフィルタでは固定の 4 Tap を省く。複数の投影先で同じ処理を展開しない
     [branch]
     if ((lightingFlags & k_softShadowFilter) != 0)
@@ -498,7 +473,7 @@ float sample_shadow_tile(int2 a_tileOrigin, int a_size, uint a_matrixStart, floa
             const int2 p = a_tileOrigin + clamp(int2(round(texel)) + offset, int2(0, 0), lastTexel);
             sum += step(receiverDepth, load_shadow_depth(p));
         }
-        return sum / 9.0;
+        return min(contact, sum / 9.0);
     }
 
     const int2 lower = a_tileOrigin + clamp(int2(baseTexel), int2(0, 0), lastTexel);
@@ -511,7 +486,7 @@ float sample_shadow_tile(int2 a_tileOrigin, int a_size, uint a_matrixStart, floa
 
     const float4 visible = step(receiverDepth, depths);
     const float2 weight = texel - baseTexel;
-    return lerp(lerp(visible.x, visible.y, weight.x), lerp(visible.z, visible.w, weight.x), weight.y);
+    return min(contact, lerp(lerp(visible.x, visible.y, weight.x), lerp(visible.z, visible.w, weight.x), weight.y));
 }
 
 // 透視投影では深度の差が遠方ほど小さくなるため、Receiver Bias をライトまでの距離に適用する
@@ -684,7 +659,8 @@ float sample_directional_shadow(uint a_lightIndex, float3 a_worldPosition, float
                 float kernel = (lightingFlags & k_softShadowFilter) != 0 ? 2.2 : 1.5;
                 float padding = kernel * slope * 2.0 * sz / max(size * sx, 1e-6);
                 visibility += remaining * weight *
-                    sample_shadow_tile(tile, size, start, a_worldPosition, max(bias, padding));
+                    sample_shadow_tile(tile, size, start, a_worldPosition, max(bias, padding),
+                                       float3(entry.color.x * sz, entry.color.y, padding / kernel));
                 remaining *= 1.0 - weight;
                 if (remaining <= 0.0)
                 {
@@ -735,7 +711,7 @@ float local_light_visibility(uint a_lightIndex, float3 a_position, float3 a_toLi
         const float bias = perspective_shadow_bias(a_range, saturate(a_cosine), a_distanceToLight);
         const float3 receiver = a_position + a_toLight * bias;
         const float k_roundingBias = 1.0e-7;
-        return angular * sample_shadow_tile(tileOrigin, size, matrixStart, receiver, k_roundingBias);
+        return angular * sample_shadow_tile(tileOrigin, size, matrixStart, receiver, k_roundingBias, float3(0, 0, 0));
     }
 #endif
     return angular;

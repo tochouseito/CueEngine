@@ -143,8 +143,8 @@ void package(const std::filesystem::path &a_project, std::string_view a_config, 
     std::filesystem::copy_file(self(), output / L"FixtureApp.exe",
                                std::filesystem::copy_options::overwrite_existing);
     auto scene = read(root / L"Content" / L"Scenes" / L"Start.cuescene");
-    const bool isPacked = a_mode.starts_with("packed");
-    const bool usesCookedShaders = a_mode.starts_with("packed-cooked");
+    const bool isPacked = a_mode != "wrong-scene" && a_mode != "legacy-loose";
+    const bool usesCookedShaders = isPacked && a_mode != "packed";
     std::string sceneField;
     if (isPacked)
     {

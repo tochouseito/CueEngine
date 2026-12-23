@@ -26,6 +26,8 @@ struct GpuPipelineStatistics final
     std::int64_t submittedInstances = -1;
     std::int64_t submittedMeshlets = -1;
     std::int64_t submittedTriangles = -1;
+    // AS の最終判定を通った Meshlet 数。MS のスレッド起動数や出力三角形数とは独立
+    std::int64_t outputMeshlets = -1;
 };
 
 /// @brief GPU 完了後に確定した Pass の経過時間。未対応 Queue は未計測として保持する
@@ -70,5 +72,12 @@ struct MainFrameGraphPerformance final
     TimingStatistics mainGpuWait;
     TimingStatistics mainPresentationWait;
     TimingStatistics mainResourceWait;
+    // 上の確認単位の時間に対応する待機発生時だけの系列。totalSampleCount は累積の発生回数
+    TimingStatistics gpuQueueBlocked;
+    TimingStatistics presentationReadyBlocked;
+    TimingStatistics frameBlocked;
+    TimingStatistics mainGpuBlocked;
+    TimingStatistics mainPresentationBlocked;
+    TimingStatistics mainResourceBlocked;
 };
 } // namespace cue

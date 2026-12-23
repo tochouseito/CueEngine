@@ -87,6 +87,7 @@ struct ModelAsset final
     std::vector<ModelMaterialSlot> materialSlots;
     std::vector<ModelLodLevel> lodLevels;
     bool isSkinned = false;
+    bool hasAnimationCurves = false;
 };
 
 /// @brief Model の保存項目に対応するバージョンを返す。検証済みの Model を受け取る
@@ -94,7 +95,7 @@ struct ModelAsset final
 {
     if (a_asset.isSkinned)
     {
-        return 5u;
+        return a_asset.hasAnimationCurves ? 6u : 5u;
     }
     for (const auto &level : a_asset.lodLevels)
     {

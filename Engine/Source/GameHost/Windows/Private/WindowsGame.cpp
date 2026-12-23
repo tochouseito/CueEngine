@@ -1,7 +1,6 @@
 #include <GameHost/Windows/WindowsGame.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -102,30 +101,11 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
                                             const GameStartupConfig &a_startup, std::stop_token a_stop)
 {
     using contentResult = Result<StartupContent>;
-    std::optional<Scene> looseScene;
+    // 旧形式の Project もビルド時に現行 Pack へ Cook する。製品では生の Scene に戻らない
     if (a_startup.startupSceneAssetId.empty())
     {
-        // 配布済み V1 App の Scene は従来の相対 Path から読む。描画依存は共通 Loader に渡す
-        auto file = a_directory.join(a_startup.startupScene);
-        if (!file.has_value())
-        {
-            return contentResult::failure(*file.try_error());
-        }
-        auto scene = Scene::load(a_files, *file.try_value());
-        if (!scene.has_value())
-        {
-            return contentResult::failure(*scene.try_error());
-        }
-        looseScene.emplace(scene.take_value());
+        return contentResult::failure({ErrorCategory::InvalidArgument, "GameApp.legacy_package_rebuild_required"});
     }
-
-    const bool needsPack = !looseScene || looseScene->descriptor().skybox.has_value() ||
-        std::ranges::any_of(looseScene->descriptor().objects, [](const auto &a_object)
-    {
-        return a_object.material.has_value() || !a_object.materialSlotOverrides.empty() ||
-               (a_object.effect && !a_object.effect->effectAssetId.empty()) ||
-               (a_object.mesh && a_object.mesh->assetId != k_cubeMeshId);
-    });
     auto source = std::make_unique<ProductPack>();
     auto allocator = MemoryAllocator::create();
     if (!allocator.has_value())
@@ -133,21 +113,20 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
         return contentResult::failure(*allocator.try_error());
     }
     source->allocator = allocator.take_value();
-    auto pack = open_product_asset_pack(a_files, a_directory, needsPack, *source->allocator, a_stop);
+    auto pack = open_product_asset_pack(a_files, a_directory, *source->allocator, a_stop);
     if (!pack.has_value())
     {
         return contentResult::failure(*pack.try_error());
     }
     source->pack = pack.take_value();
-    auto resources = create_product_resource_manager(source->pack.get(), source->cpuJobs);
+    auto resources = create_product_resource_manager(*source->pack, source->cpuJobs);
     if (!resources.has_value())
     {
         return contentResult::failure(*resources.try_error());
     }
     source->resources = resources.take_value();
 
-    auto scene = looseScene ? Result<Scene>::success(std::move(*looseScene))
-                            : load_packed_scene(*source, a_startup.startupSceneAssetId, a_stop);
+    auto scene = load_packed_scene(*source, a_startup.startupSceneAssetId, a_stop);
     if (!scene.has_value())
     {
         return contentResult::failure(*scene.try_error());
@@ -160,17 +139,21 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
     source->startupAssets = assets.take_value();
     source->startupSkybox = scene.try_value()->descriptor().skybox;
 
-    std::shared_ptr<const std::vector<CookedShader>> shaders;
-    if (source->pack && source->pack->uses_cooked_shaders())
+    // DXC や入力 HLSL を必要としないよう、検証専用起動でも同じ DXIL を照合する
+    if (!source->pack->uses_cooked_shaders())
     {
-        // 固定描画経路が使用する Cook 済み Shader を Backend の生成前に用意する
-        auto loaded = source->pack->read_shaders();
-        if (!loaded.has_value())
-        {
-            return contentResult::failure(*loaded.try_error());
-        }
-        shaders = std::make_shared<const std::vector<CookedShader>>(loaded.take_value());
+        return contentResult::failure({ErrorCategory::InvalidArgument, "GameApp.cooked_shaders_missing"});
     }
+    auto loaded = source->pack->read_shaders();
+    if (!loaded.has_value())
+    {
+        return contentResult::failure(*loaded.try_error());
+    }
+    if (loaded.try_value()->empty())
+    {
+        return contentResult::failure({ErrorCategory::InvalidArgument, "GameApp.cooked_shaders_missing"});
+    }
+    auto shaders = std::make_shared<const std::vector<CookedShader>>(loaded.take_value());
     return contentResult::success({scene.take_value(), std::move(shaders), std::move(source)});
 }
 
@@ -185,38 +168,6 @@ Result<void> start_runtime_resources(ProductPack &a_source, JobSystem *a_cpuJobs
     a_source.cpuJobs = a_cpuJobs;
     return a_source.resources->start_async(**factory.try_value(),
         {.maxQueued = a_startup.streamingMaxQueued, .maxCachedBytes = a_startup.streamingCpuCacheBytes});
-}
-
-/// @brief 旧 Package に必要な Shader Compile 入力が配布先にあるか検証する
-Result<void> validate_legacy_shader_files(IFileSystem &a_files, const Path &a_directory)
-{
-    constexpr std::array<const char *, 5> required{"dxcompiler.dll", "dxil.dll",
-                                                   "EngineResources/Shader/Hlsl/StaticMesh.hlsl",
-                                                   "EngineResources/Shader/Hlsl/IndirectStaticMesh.hlsl",
-                                                   "EngineResources/Shader/Hlsl/FullscreenTriangle.hlsl"};
-    for (const auto *name : required)
-    {
-        auto file = a_directory.join(name);
-        if (!file.has_value())
-        {
-            return Result<void>::failure(*file.try_error());
-        }
-        auto info = a_files.stat(*file.try_value());
-        if (!info.has_value())
-        {
-            return Result<void>::failure(*info.try_error());
-        }
-        if (!*info.try_value() || (**info.try_value()).type != FileType::Regular)
-            return Result<void>::failure(
-                {ErrorCategory::InvalidArgument, "GameApp.resource_missing:" + file.try_value()->utf8()});
-    }
-    return Result<void>::success();
-}
-
-/// @brief Cook 済み Shader を持たない旧配布物では、Backend 初期化前に従来の入力を確認する
-Result<void> validate_startup_content(IFileSystem &a_files, const Path &a_directory, const StartupContent &a_content)
-{
-    return a_content.shaders ? Result<void>::success() : validate_legacy_shader_files(a_files, a_directory);
 }
 
 /// @brief 起動・実行失敗を共通診断へ送り、通常起動の失敗だけ Native Dialog で示す
@@ -328,7 +279,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     config.presentation.isTearingAllowed = display.settings.isTearingAllowed;
     config.storage.mode = StorageMode::Product;
     config.storage.applicationName = a_startup.applicationName;
-    config.isStartupGraphPreparedInBackground = !a_startup.startupSceneAssetId.empty();
+    config.isStartupGraphPreparedInBackground = true;
     config.callbacks.initializeWindow = [&](Window &a_window)
     {
         input.set_captured(a_window.is_focused());
@@ -383,11 +334,6 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         {
             return Result<void>::success();
         }
-        auto validated = validate_startup_content(a_files, a_directory, *loaded.try_value());
-        if (!validated.has_value())
-        {
-            return validated;
-        }
         assetPreparationDuration = std::chrono::steady_clock::now() - started;
         // Worker は CPU の所有値だけを書き、Main は Worker の回収後に読み取る
         if (!a_stop.stop_requested())
@@ -407,11 +353,11 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
 
         // 通常起動は製品ごとのユーザー領域を使う。自動検証は明示した一時 Directory 内だけに書く
         Path cacheDirectory;
-        if (shaders && a_options.pipelineCacheDirectory)
+        if (a_options.pipelineCacheDirectory)
         {
             cacheDirectory = *a_options.pipelineCacheDirectory;
         }
-        else if (shaders && !a_options.isRequested)
+        else if (!a_options.isRequested)
         {
             auto storage = resolve_storage_paths(a_files, storageConfig);
             if (!storage.has_value())
@@ -539,15 +485,12 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         }
         // I/O 成功後の最初の Frame で Owner Thread に World を構築する
         runtimeSource = std::move(content->source);
-        if (runtimeSource->pack)
+        auto initializedJobs = windowHost->job_system();
+        if (!initializedJobs.has_value())
         {
-            auto initializedJobs = windowHost->job_system();
-            if (!initializedJobs.has_value())
-            {
-                return Result<void>::failure(*initializedJobs.try_error());
-            }
-            assetJobs = *initializedJobs.try_value();
+            return Result<void>::failure(*initializedJobs.try_error());
         }
+        assetJobs = *initializedJobs.try_value();
         auto started = start_runtime_resources(*runtimeSource, assetJobs, a_startup);
         if (!started.has_value())
         {
@@ -555,23 +498,20 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         }
         SceneLoadingConfig loading;
         loading.jobs = assetJobs;
-        if (runtimeSource->pack)
+        loading.parseScene = [&](const SceneResource &a_resource) -> Result<Scene>
         {
-            loading.parseScene = [&](const SceneResource &a_resource) -> Result<Scene>
+            auto id = AssetId::parse(a_resource.assetId, AssetKind::Scene);
+            if (!id.has_value())
             {
-                auto id = AssetId::parse(a_resource.assetId, AssetKind::Scene);
-                if (!id.has_value())
-                {
-                    return Result<Scene>::failure(*id.try_error());
-                }
-                auto entry = runtimeSource->pack->lookup(*id.try_value());
-                if (!entry.has_value())
-                {
-                    return Result<Scene>::failure(*entry.try_error());
-                }
-                return Scene::parse_packed(a_resource.bytes(), *id.try_value(), (*entry.try_value())->dependencies);
-            };
-        }
+                return Result<Scene>::failure(*id.try_error());
+            }
+            auto entry = runtimeSource->pack->lookup(*id.try_value());
+            if (!entry.has_value())
+            {
+                return Result<Scene>::failure(*entry.try_error());
+            }
+            return Scene::parse_packed(a_resource.bytes(), *id.try_value(), (*entry.try_value())->dependencies);
+        };
         loading.startupEffects = std::move(runtimeSource->startupAssets.effects);
         loading.startupModels = std::move(runtimeSource->startupAssets.models);
         loading.startupMaterials = std::move(runtimeSource->startupAssets.materials);
@@ -686,6 +626,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         views.lightingMode = a_startup.lightingMode;
         views.useScreenEdgeLod = a_startup.useScreenEdgeLod;
         views.useBillboardLod = a_startup.useBillboardLod;
+        views.effectParticleBudget = a_startup.sceneResources.effectParticleBudget;
         views.isVignetteEnabled = a_startup.isVignetteEnabled;
         views.postProcess = a_startup.postProcess;
         views.dynamicScale = renderScale.load(std::memory_order_relaxed);
@@ -975,11 +916,6 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
             if (!content.has_value())
             {
                 return Result<void>::failure(*content.try_error());
-            }
-            auto validated = validate_startup_content(**files.try_value(), *directory.try_value(), *content.try_value());
-            if (!validated.has_value())
-            {
-                return validated;
             }
             auto &source = *content.try_value()->source;
             auto started = start_runtime_resources(source, nullptr, *startup.try_value());

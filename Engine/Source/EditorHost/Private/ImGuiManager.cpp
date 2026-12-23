@@ -817,10 +817,10 @@ Result<ImGuiTimingInfo> ImGuiManager::timing_info() const
     {
         return Result<ImGuiTimingInfo>::failure(*valid.try_error());
     }
+    const auto renderer = m_state->renderer ? m_state->renderer->info() : ImGuiRendererInfo{};
     return Result<ImGuiTimingInfo>::success(
         {m_state->uiBuildTimes.statistics(), m_state->snapshotCopyTimes.statistics(),
-         m_state->contextWaitTimes.statistics(),
-         m_state->renderer ? m_state->renderer->info().gpuWait : TimingStatistics{}});
+         m_state->contextWaitTimes.statistics(), renderer.gpuWait, renderer.ringWait, renderer.ringBlocked});
 }
 
 /// @brief 内部の排他状態を公開せず Owner へ進行数を返す

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <iterator>
@@ -20,6 +21,7 @@
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Runtime/Components/CameraComponent.h>
+#include <Runtime/Components/EffectComponent.h>
 #include <Runtime/Components/GameUiComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
@@ -1679,6 +1681,110 @@ struct ScriptSystem::State final
         });
     }
 
+    /// @brief 別の Effect Instance や Asset 本体を変更せず、対象の上書き値だけを挿入・解除する
+    static Result<void> write_effect_parameter(EffectComponent &a_effect, CueScriptString a_name, double a_value,
+                                                bool a_clear)
+    {
+        constexpr std::size_t k_maxOverrides = 64;
+        if (!a_name.data || !a_name.size || a_name.size > 96 ||
+            std::abs(a_value) > (std::numeric_limits<float>::max)())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.parameter"});
+        }
+        const std::string_view name(a_name.data, a_name.size);
+        if (!is_valid_utf8_text(name) || name.find_first_of("\r\n") != std::string_view::npos)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.name"});
+        }
+        auto &parameters = a_effect.parameters;
+        const auto found = std::ranges::find_if(parameters, [name](const auto &a_item) { return a_item.first == name; });
+        if (a_clear)
+        {
+            if (found != parameters.end())
+            {
+                parameters.erase(found);
+            }
+        }
+        else if (found != parameters.end())
+        {
+            found->second = static_cast<float>(a_value);
+        }
+        else if (parameters.size() >= k_maxOverrides)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.parameter_limit"});
+        }
+        else
+        {
+            parameters.emplace_back(name, static_cast<float>(a_value));
+        }
+        return Result<void>::success();
+    }
+
+    /// @brief Callback 中の World 所有 Thread だけが再生状態を変更する。入力不正時は元の状態を維持する
+    static CueScriptStatus CUE_SCRIPT_CALL control_effect(void *a_context, CueScriptEntity a_target,
+        std::uint32_t a_action, double a_value, CueScriptString a_name) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            if (!std::isfinite(a_value))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.value"});
+            }
+            auto found = a_world.get_component<EffectComponent>(entity(a_target));
+            if (!found.has_value())
+            {
+                return Result<void>::failure(*found.try_error());
+            }
+            auto &effect = **found.try_value();
+            switch (a_action)
+            {
+            case CUE_SCRIPT_EFFECT_PLAY:
+            case CUE_SCRIPT_EFFECT_STOP:
+                effect.playOnStart = a_action == CUE_SCRIPT_EFFECT_PLAY;
+                effect.hasPendingStart = effect.playOnStart;
+                effect.ageSeconds = 0;
+                ++effect.playbackRevision;
+                effect.isPaused = false;
+                break;
+            case CUE_SCRIPT_EFFECT_PAUSE:
+            case CUE_SCRIPT_EFFECT_RESUME:
+                effect.isPaused = effect.playOnStart && a_action == CUE_SCRIPT_EFFECT_PAUSE;
+                break;
+            case CUE_SCRIPT_EFFECT_SEEK:
+                // 長時間の Seek でもフレーム単位の精度を失わない範囲に限定する
+                if (a_value < 0 || a_value > (std::numeric_limits<std::uint32_t>::max)())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.time"});
+                }
+                effect.ageSeconds = a_value;
+                ++effect.playbackRevision;
+                effect.hasPendingStart = false;
+                break;
+            case CUE_SCRIPT_EFFECT_SPEED:
+                if (a_value < 0 || a_value > 64)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.speed"});
+                }
+                effect.speed = static_cast<float>(a_value);
+                break;
+            case CUE_SCRIPT_EFFECT_SEED:
+                if (a_value < 0 || a_value > (std::numeric_limits<std::uint32_t>::max)() ||
+                    a_value != std::floor(a_value))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.seed"});
+                }
+                effect.seed = static_cast<std::uint32_t>(a_value);
+                break;
+            case CUE_SCRIPT_EFFECT_SET:
+            case CUE_SCRIPT_EFFECT_CLEAR:
+                return write_effect_parameter(effect, a_name, a_value, a_action == CUE_SCRIPT_EFFECT_CLEAR);
+            default:
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.command"});
+            }
+            return Result<void>::success();
+        });
+    }
+
     /// @brief Callback の所有 World で検証済み Entity の Mesh へ再生操作を適用する
     template <typename Callback>
     static CueScriptStatus animation_call(void *a_context, CueScriptEntity a_target, Callback a_operation) noexcept
@@ -2295,6 +2401,10 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         {
             apiSize = offsetof(CueScriptEngineApi, get_hardware_status);
         }
+        else if (version == CUE_SCRIPT_ABI_VERSION_21)
+        {
+            apiSize = offsetof(CueScriptEngineApi, control_effect);
+        }
         state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
                          State::get_transform, State::set_transform, State::find_by_name, State::report,
                          State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
@@ -2309,7 +2419,8 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::raycast, State::add_force, State::add_impulse, State::get_ui_value, State::set_ui_value,
                          State::play_animation, State::set_animation_playing, State::seek_animation, State::read_gamepads,
                          State::set_animation_speed, State::physics_cast, State::overlap_box,
-                         State::get_display_settings, State::set_display_settings, State::get_hardware_status};
+                         State::get_display_settings, State::set_display_settings, State::get_hardware_status,
+                         State::control_effect};
         return SystemResult::success(std::make_unique<ScriptSystem>(CreateToken{}, std::move(state)));
     }
     catch (...)
@@ -2464,6 +2575,50 @@ Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_co
         if (!result.has_value())
         {
             return result;
+        }
+    }
+    return m_state->deactivate_changed_entities(a_world);
+}
+
+Result<void> ScriptSystem::dispatch_animation_event(World &a_world, EntityHandle a_receiver,
+                                                     std::uint32_t a_clip, std::uint32_t a_eventId)
+{
+    auto owner = m_state->module->check_owner();
+    if (!owner.has_value())
+    {
+        return owner;
+    }
+    if (m_state->world != &a_world || !m_state->isRunning || m_state->isBusy)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.animation_event.lifecycle"});
+    }
+    const auto &api = m_state->module->api();
+    if (api.abiVersion <= CUE_SCRIPT_ABI_VERSION_22)
+    {
+        return Result<void>::success();
+    }
+    ScopedFlag busy(m_state->isBusy);
+    for (const auto &record : m_state->records)
+    {
+        if (record.entity != a_receiver || !record.isActive || !record.isReady)
+        {
+            continue;
+        }
+        auto active = State::can_update_entity(a_world, a_receiver);
+        if (!active.has_value())
+        {
+            return Result<void>::failure(*active.try_error());
+        }
+        if (!*active.try_value())
+        {
+            break;
+        }
+        State::CallbackScope scope(*m_state, a_world, record, true);
+        auto notified = checked(api.animation_event(api.context, record.token, &m_state->engine, entity(a_receiver),
+                                                   m_state->lastUpdate, a_clip, a_eventId));
+        if (!notified.has_value())
+        {
+            return notified;
         }
     }
     return m_state->deactivate_changed_entities(a_world);

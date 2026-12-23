@@ -104,23 +104,23 @@ Scene View 右上の「通常」から表示を選ぶ。描画方式は環境設
 
 | Issue | 機能 | 現在の対応範囲と残作業 |
 | --- | --- | --- |
-| [#200](https://github.com/tochouseito/CueEngine/issues/200) | RHIでTexture1D・Texture3DとHDR形式を扱う | 1D・3D・配列の生成と用途別View、形式検証。全形式の転送検証は未完 |
+| [#200](https://github.com/tochouseito/CueEngine/issues/200) | RHIでTexture1D・Texture3DとHDR形式を扱う | 1D・3D・配列の生成と用途別View、形式検証。全18形式の往復転送をWARP・実GPUで検証 |
 | [#201](https://github.com/tochouseito/CueEngine/issues/201) | RHIでMipと配列要素ごとに状態遷移を管理する | Mip・配列範囲の検証とバリア。全Passでの範囲宣言への移行は未完 |
 | [#202](https://github.com/tochouseito/CueEngine/issues/202) | DX12のEnhanced Barriersと従来方式を切り替える | 対応判定と従来方式への復帰。全リソースの一括移行は対象外 |
-| [#203](https://github.com/tochouseito/CueEngine/issues/203) | Render PassのLoad・Store・Discardを制御する | Load・Store・Discard宣言と破棄。Native Render Passへの変換は未接続 |
+| [#203](https://github.com/tochouseito/CueEngine/issues/203) | Render PassのLoad・Store・Discardを制御する | 宣言を対応 Pass の BeginRenderPass／EndRenderPass に変換。WARP は個別命令を使用 |
 | [#204](https://github.com/tochouseito/CueEngine/issues/204) | VRSで画面領域ごとのシェーディング頻度を調整する | 固定レートと領域別の設定、描画後に通常レートへ復帰 |
-| [#205](https://github.com/tochouseito/CueEngine/issues/205) | Shader変更と依存ファイルを検出してPSOを再生成する | 手動再読込。変更ファイルの自動監視は未接続 |
+| [#205](https://github.com/tochouseito/CueEngine/issues/205) | Shader変更と依存ファイルを検出してPSOを再生成する | Editorで本体・Includeを監視。次のRender境界で再生成し、失敗時は旧世代を維持 |
 | [#206](https://github.com/tochouseito/CueEngine/issues/206) | FrameGraphで未使用Passを除外する | 出力・外部副作用を起点に、未使用の処理を除外 |
-| [#207](https://github.com/tochouseito/CueEngine/issues/207) | FrameGraphでResource Flagと開始状態を推論する | 使用宣言から必要なフラグと開始状態を推論 |
+| [#207](https://github.com/tochouseito/CueEngine/issues/207) | FrameGraphでResource Flagと開始状態を推論する | 使用宣言から必要なフラグと開始状態を推論し、明示した用途との矛盾を Build 時に拒否 |
 | [#208](https://github.com/tochouseito/CueEngine/issues/208) | FrameGraphの出力を外部リソースへExportする | 外部リソースへの出力と状態の検証 |
-| [#209](https://github.com/tochouseito/CueEngine/issues/209) | Graphをまたいで同一仕様の一時リソースを再利用する | 拡張バッファの再利用。汎用の予算付き一時リソースプールは未完 |
+| [#209](https://github.com/tochouseito/CueEngine/issues/209) | Graphをまたいで同一仕様の一時リソースを再利用する | 可変 Buffer のほか、Fence 完了後の Placed Buffer／Texture を Device 内で同一仕様の Alias Slot ごとに再利用 |
 | [#210](https://github.com/tochouseito/CueEngine/issues/210) | FrameGraphの非同期ComputeとQueue間同期を最適化する | 独立処理と依存先のQueue間同期を分離 |
 | [#211](https://github.com/tochouseito/CueEngine/issues/211) | FrameGraphとGPU資源の計測情報をTracyXに渡す | 描画フレーム番号、依存、使用期間、転送と診断の送信 |
 | [#212](https://github.com/tochouseito/CueEngine/issues/212) | GPUのInstance遮蔽を前回と今回のHi-Zで二段階判定する | 前回の候補を今回のHi-Zで再検査。遮蔽物移動時も比較 |
 | [#213](https://github.com/tochouseito/CueEngine/issues/213) | Meshletの遮蔽を二段階で再判定する | AS内で再検査対象を圧縮し、元の順序で一度だけ投入 |
 | [#214](https://github.com/tochouseito/CueEngine/issues/214) | Hi-Zの複数Mipを一括生成する | タイル内で複数段を縮約。奇数寸法を検証 |
-| [#215](https://github.com/tochouseito/CueEngine/issues/215) | GPUカリング段階ごとの統計を記録する | 描画・カリング統計の収集と送信。すべての中間段階の内訳は未完 |
-| [#216](https://github.com/tochouseito/CueEngine/issues/216) | メッシュの三角形順序を調整しOverdrawを削減する | 深度順のグループ化とEarly Z。任意のメッシュ内の三角形再配置は未完 |
+| [#215](https://github.com/tochouseito/CueEngine/issues/215) | GPUカリング段階ごとの統計を記録する | View 別の Instance・Meshlet・三角形の入出力を GPU 完了後に TracyX へ送信 |
+| [#216](https://github.com/tochouseito/CueEngine/issues/216) | メッシュの三角形順序を調整しOverdrawを削減する | LOD・Material区画ごとに頂点キャッシュ最適化後の不透明な三角形を再配置。半透明順を維持 |
 | [#217](https://github.com/tochouseito/CueEngine/issues/217) | 接線生成とNormal Mapをマテリアルに追加する | UVと位置の微分から接線を復元。縮退時は元の法線を使用 |
 | [#218](https://github.com/tochouseito/CueEngine/issues/218) | Emissiveと発光テクスチャを追加する | 発光色・強度・テクスチャを保存し描画 |
 | [#219](https://github.com/tochouseito/CueEngine/issues/219) | マテリアルのAOマップを間接光へ適用する | AOマップを間接光に適用 |
@@ -129,28 +129,28 @@ Scene View 右上の「通常」から表示を選ぶ。描画方式は環境設
 | [#222](https://github.com/tochouseito/CueEngine/issues/222) | Sheenをマテリアルに追加する | 視線角度に応じた反射の強度・色・粗さを設定 |
 | [#223](https://github.com/tochouseito/CueEngine/issues/223) | Decalをシーンに投影する | Transform で投影範囲と向きを編集し、色・法線を合成 |
 | [#224](https://github.com/tochouseito/CueEngine/issues/224) | 反射モデル別のGBufferと解決処理を拡張する | 追加の材質情報をDeferred用のGBufferに保存 |
-| [#225](https://github.com/tochouseito/CueEngine/issues/225) | Tiled Deferredのライトリストを追加する | Deferred用のタイル単位ライト一覧 |
+| [#225](https://github.com/tochouseito/CueEngine/issues/225) | Tiled Deferredのライトリストを追加する | GBuffer後に深度の最小・最大をタイル単位で集計。背景を除き、半透明では全灯を参照 |
 | [#226](https://github.com/tochouseito/CueEngine/issues/226) | クラスタ生成とライト交差判定をGPUへ移す | GPUでView別のライト一覧を生成 |
 | [#227](https://github.com/tochouseito/CueEngine/issues/227) | 平行光源の影をCascaded Shadow Mapsにする | Forward／Deferred 共通。影を有効にした平行光源ごとに近距離3区間と全域1区間を生成 |
 | [#228](https://github.com/tochouseito/CueEngine/issues/228) | Shadow Atlasとライト別解像度を拡張する | 4096×2560 の固定 Atlas を有効灯数に応じて種別ごとに再分割。平行光16灯、点光源16灯、スポット64灯まで。影の枠を超えた光源も直接照明は維持 |
-| [#229](https://github.com/tochouseito/CueEngine/issues/229) | 影のフィルターと接触影を追加する | 平行光・スポットのタイル内 PCF と点光源の面をまたぐ PCF。独立した接触影は未対応 |
+| [#229](https://github.com/tochouseito/CueEngine/issues/229) | 影のフィルターと接触影を追加する | 平行光・スポットのタイル内 PCF と点光源の面をまたぐ PCF。平行光の接触影は個別に有効化し、距離と強度を調整可能 |
 | [#230](https://github.com/tochouseito/CueEngine/issues/230) | SSAOを追加する | 深度・法線と実空間の半径で遮蔽を求め、色成分ごとの間接光へ適用 |
 | [#231](https://github.com/tochouseito/CueEngine/issues/231) | 不透明・半透明のSSRを追加する | 交差区間の細分化、粗さによる反射の調整、最後に合成した半透明面の深度と不透明度 |
 | [#232](https://github.com/tochouseito/CueEngine/issues/232) | モーションベクトルと再投影用の履歴を管理する | View ごとの色・深度と、ID で追跡する剛体とカメラの速度による再投影 |
 | [#233](https://github.com/tochouseito/CueEngine/issues/233) | DXRのBLASとTLASを構築・更新する | 静的な Opaque／Masked の BLAS を共有し、配置だけの変更時は TLAS を差分更新 |
-| [#234](https://github.com/tochouseito/CueEngine/issues/234) | DXRパイプラインとInline RayQueryを追加する | Inline RayQuery。専用のDispatchRaysパイプラインは未対応 |
+| [#234](https://github.com/tochouseito/CueEngine/issues/234) | DXRパイプラインとInline RayQueryを追加する | 最近接検索は同じ TLAS で Inline RayQuery と DispatchRays を切替可能。照明処理は Inline 対応機に限定 |
 | [#235](https://github.com/tochouseito/CueEngine/issues/235) | レイトレーシングで影を描画する | 平行光、点光源、スポットライトの直接光を個別に遮蔽 |
 | [#236](https://github.com/tochouseito/CueEngine/issues/236) | レイトレーシングで反射を描画する | 交差先の材質、光源、発光と環境を評価。受け面の粗さで反射方向を変更 |
 | [#237](https://github.com/tochouseito/CueEngine/issues/237) | レイトレーシングでAOを生成する | 間接光のみを遮蔽。通常 4 方向、ノイズ低減時は 8 方向と距離による重み付け |
 | [#238](https://github.com/tochouseito/CueEngine/issues/238) | 参照用Path Tracingと累積描画を追加する | 1～8 交差、局所光と平行光、GGX、環境マップ、View ごとの蓄積・リセット |
 | [#239](https://github.com/tochouseito/CueEngine/issues/239) | レイトレーシングのノイズを低減する | 反射・参照画像の時間蓄積と深度・法線による空間フィルター |
 | [#240](https://github.com/tochouseito/CueEngine/issues/240) | Light ProbeとIrradiance Volumeで間接光を補間する | World 固定の DDGI 格子、照度と距離分布の更新、時間蓄積、8 点補間と Scene View の可視化 |
-| [#241](https://github.com/tochouseito/CueEngine/issues/241) | 大気散乱・太陽・月・星空と昼夜変化を追加する | 太陽高度と方位による空・月・星と、任意で昼夜に連動する平行光 |
-| [#242](https://github.com/tochouseito/CueEngine/issues/242) | 高さ霧とローカルなボリューム霧を追加する | 高さ霧・レイマーチ・フロクセル。局所ボリュームは未対応 |
+| [#241](https://github.com/tochouseito/CueEngine/issues/241) | 大気散乱・太陽・月・星空と昼夜変化を追加する | 太陽高度・方位の手動設定と24時間の時刻指定。月・星・平行光を同じ太陽位置に連動 |
+| [#242](https://github.com/tochouseito/CueEngine/issues/242) | 高さ霧とローカルなボリューム霧を追加する | 高さ霧・レイマーチ・フロクセルに、中心・半径・濃度を指定する球状の局所霧を加算 |
 | [#243](https://github.com/tochouseito/CueEngine/issues/243) | ノイズを自動生成し立体的な雲を描画する | 立体的な密度場、風、天体散乱、履歴の再投影 |
-| [#244](https://github.com/tochouseito/CueEngine/issues/244) | 光源の遮蔽に応じた光芒を描画する | 天体方向の深度と雲の透過率に応じた光芒 |
+| [#244](https://github.com/tochouseito/CueEngine/issues/244) | 光源の遮蔽に応じた光芒を描画する | 天体の遮蔽率を周辺深度から補間し、画面端で減衰。雲の透過率も反映 |
 | [#245](https://github.com/tochouseito/CueEngine/issues/245) | FFT Oceanと水面LOD・泡を追加する | 逆 FFT による波高・法線・白波と画素の大きさに応じた遠景の簡略化 |
-| [#246](https://github.com/tochouseito/CueEngine/issues/246) | 雨粒と屋内遮蔽・水しぶきを追加する | ワールド空間の雨粒、雨方向の遮蔽マップ、面上の波紋 |
+| [#246](https://github.com/tochouseito/CueEngine/issues/246) | 雨粒と屋内遮蔽・水しぶきを追加する | 雨方向の最初の衝突面でGPU粒子を短い放物線のしぶきに変更。屋内遮蔽と波紋 |
 | [#247](https://github.com/tochouseito/CueEngine/issues/247) | 雨天の濡れ表現とレンズの水滴を追加する | 遮蔽されていない面の濡れとレンズの水滴を個別に設定 |
 | [#248](https://github.com/tochouseito/CueEngine/issues/248) | HDRシーンカラーとトーンマッピングを追加する | 後処理用のFP16中間色、トーンマッピング、UIとの分離 |
 | [#249](https://github.com/tochouseito/CueEngine/issues/249) | 手動露出・輝度ヒストグラム・自動露出を追加する | View別の64区間の輝度分布、手動EV補正と自動露出 |
@@ -199,6 +199,7 @@ Debug の WARP は Pixel Shader にデバッグ情報を残して最適化する
 
 | 引数 | 確認箇所 |
 | --- | --- |
+| `--overdraw-hardware` | 頂点描画の統計と、対応 GPU での Meshlet 出力数。AS なし、視錐台判定、三角形判定、全件棄却、視点復帰を 2 View で検証 |
 | `--debug-views-hardware` | Scene View の ID、GBuffer、材質、重複描画、VRS の画素と Game View の独立性。対応時は Modern と Mesh Shader も検証 |
 | `--post-hardware` | 主・副 View の SSAO、SSR、ブルーム、露出、材質、内部倍率の変更、時間補間、カメラ移動・遮蔽解除・出力リサイズ時の履歴 |
 | `--scene-renderer-hardware` | 影の有無と方向変更、光源成分、View別の描画 |
@@ -210,6 +211,35 @@ Debug の WARP は Pixel Shader にデバッグ情報を残して最適化する
 | `--ray-post-hardware` | HDR と通常の画面効果がある構成で同じ項目を検証 |
 
 ソフトウェア描画の `--post` と `--pick` は別途検証する。実GPUでの成功だけでは WARP の動作を保証できない。計測の比較には同じ解像度、カメラ、GPU、構成と採取区間を使用する。
+
+### 2026-12-23　#215 GPU カリング統計
+
+TracyX の MeshPass（Scene View）と Secondary.MeshPass（Game View）で、候補と提出 Instance、入力と出力 Meshlet、入力三角形と MS 出力プリミティブを確認する。`Output meshlets` は Hi-Z の再判定を終えた AS が `DispatchMesh` へ渡す数。後段の三角形判定で全ての面が消えても、その Meshlet は数える。AS なしでは実際に投入した Meshlet 数を使い、頂点描画のみでは 0 とする。
+
+計測時だけ View ごとにカウンターを初期化して加算する。既存の GPU 枠の再利用時に読み戻し、元のフレーム番号で `CueFG1 S` の末尾に追記する。旧記録の 8・12・13 項目には出力数がないため非表示とし、計測済みの 0 と区別する。
+
+GeForce RTX 3060、Debug、Classic／Forward、2 枠で、1 個 1 Meshlet・12 三角形の Cube を使用。14 フレーム × 2 View の全 28 件で、2 フレーム後の直接読取値と TracyX のライブ受信・保存後の再読込が一致した。下表は Scene View ／ Game View の順。
+
+| フレーム | 条件 | Instance 入力→提出 | Meshlet 入力→出力 | 三角形 入力→出力 |
+| --- | --- | --- | --- | --- |
+| 1–2 | AS なし | 3→3 ／ 3→3 | 3→3 ／ 3→3 | 36→36 ／ 36→36 |
+| 3–4 | AS 視錐台 | 3→3 ／ 3→3 | 3→2 ／ 3→1 | 36→24 ／ 36→12 |
+| 5–6 | GPU 区画判定を追加 | 3→2 ／ 3→1 | 2→2 ／ 1→1 | 24→24 ／ 12→12 |
+| 7–8 | 三角形判定も有効 | 3→2 ／ 3→1 | 2→2 ／ 1→1 | 24→8 ／ 12→2 |
+| 9–10 | AS で全件棄却 | 3→3 ／ 3→3 | 3→0 ／ 3→0 | 36→0 ／ 36→0 |
+| 11–12 | 視点復帰・CPU 間接引数 | 3→3 ／ 3→3 | 3→2 ／ 3→1 | 36→24 ／ 36→12 |
+| 13–14 | GPU 間接引数・AS 3 グループ | 135→135 ／ 135→135 | 135→90 ／ 135→45 | 1620→1080 ／ 1620→540 |
+
+フレーム 5 と 7 では `MS invocations` が 64 ／ 32 から 128 ／ 64 になっても、出力 Meshlet は 2 ／ 1 のまま。全件棄却時を除き、各 View の読み戻し画素はカリング無効時と一致した。
+
+`--overdraw-hardware` の回帰試験と WARP の `--overdraw`、CTest の GpuOcclusionCells・FilterMesh・SceneHiZ・FrameGraphFrames が成功。TracyX は Release の Viewer ビルドと Core・LiveFrameBridge のテストが成功した。変更前の保存済みキャプチャ 16 件も Viewer と同じパーサーで開き、従来の全 13 項目が一致し、出力 Meshlet だけが未計測になった。
+
+### 2026-12-23　#261 Scene View の Gizmo スナップ
+
+拡縮の刻みはドラッグ開始時のローカル Scale に対する倍率。単軸の操作では倍率が変わった軸だけを丸め、中央ハンドルでは全軸に同じ倍率を適用する。刻み 0.4 で X 軸を 27 ピクセル動かした再現試験では、初期値 (1, 1, 1) に対して修正前は (2.4, 0.8, 0.8)、修正後は (2.4, 1, 1) になった。
+
+- Windows x64 の Debug、Development、Release で `Cue.Editor.Ui`、`Cue.Editor.Application`、`Cue.Editor.Document`、`Cue.Editor.SceneViewDebug`、`Cue.EditorHost.Process` が合格。UI の回帰テストでは押下時の不変性、X と Y、回転させた負の Z、全軸の拡縮、Undo と Redo を確認した。別途、Debug で Ctrl による一時スナップも確認した。
+- 実 GPU 専用の設定で非表示の Debug EditorHost を起動し、Scene View に ImGui 入力を送った。初期値 (2, 3, 4) から各操作を独立して試し、刻み 0.4 で X は (3.2, 3, 4)、Y は (2, 2.4, 4)、中央は (2.4, 3.6, 4.8) になった。刻み 0.3 の X 軸、0.35 m の移動、20 度の回転も含めた 6 操作で、Undo と Redo 後の位置・回転・拡縮が操作前後と一致した。
 
 ## DDGI と DXR の検証結果
 
@@ -231,6 +261,39 @@ Windows x64 Debug、GeForce RTX 3060 の `--post-hardware` で 2 つの View に
 
 製品向け Release Shader は 79 種（新規コンパイル 43、再利用 36）の Cook を確認した。設定形式 v1〜v3 の読み込みと製品 App のパッケージ化を含め、関連 CTest は重複を除く 36 件中 35 件が成功した。残る `Cue.Renderer.DX12.PostProcess` はソフトウェア描画の WARP で 240 秒を超え、単独で再実行しても 20 分で完了せず停止した。上記の画素値は実 GPU で確認した結果であり、WARP で同じ出力になるかは未確認。
 
+### 2026-12-23　最適化を有効にした構成での再検証
+
+Development と Release の初回描画では、HDR の背景色が補助描画先にも登録され、描画時のゼロクリアと一致しなかった。両 View とも Motion、PostSurface、IndirectShare はゼロのクリア色を持つ独立した記述子で作成する。回帰テストは HDR 2 枚と補助描画先 6 枚の登録色を、最初の描画前に検査する。修正前の Development では `Scene.Motion` でこの検査に失敗した。
+
+Windows x64、RTX 3060、Classic / Forward、Mesh Shader 無効。Debug、Development、Release で `CueDX12SceneRendererTests.exe --post-hardware` と `--weather-hardware` を実行した。追加の画素検証には同じテストの描画経路を使い、64×64 の Scene と Game の出力を GPU から読み戻した。以下の画素値は 8 bit。
+
+| Issue | 確認結果 |
+| --- | --- |
+| #243 雲 | カメラを横に移動し、雲量 0 と 0.85、風速 0 と 12 m/s を比較した。7 フレームで手前の地形の延べ 13,455 画素は不変で、風速変更で空の 9,937〜9,946 画素が変化した。 |
+| #248 HDR | 輝度 4 と 12 のトーンマッピング後の赤成分は 231 と 246。後者を −2 EV にすると 225。HUD の 256 画素は変化しなかった。 |
+| #249 露出 | 明暗の異なる 2 視点の赤成分は手動で 33 と 231、自動で両方 120。カメラ交換後も両方 120、−2 EV で両方 61。 |
+| #251 Motion Blur | 上下左右の移動で各 110 画素が変わり、移動軸に沿って残像が出た。静止時と停止後は無効時と全画素が一致した。 |
+| #253 レンズ効果 | 光源を動かすとフレアの位置が変わり、遮蔽時は無効時と一致した。歪みと色収差を単独で切り替え、設定を戻すと元の画像に戻った。 |
+| #254 フィルム粒子・CRT・ヴィネット | 粒子のばらつき、走査線の輝度、ヴィネットの範囲と強度の変化を確認した。HUD は変化しなかった。 |
+| #256 空間 AA・シャープニング | 境界の隣接 2 画素の赤成分は無効時 (5, 188)、平滑化 (57, 181)、鮮鋭化 (0, 200)、併用 (0, 193)。変化は輪郭付近に限られた。 |
+
+WARP の `Cue.Renderer.DX12.PostProcess` は Debug 116.60 秒、Development 33.55 秒、Release 20.41 秒でいずれも制限の 240 秒以内に完了した。`FilterViews` と `Vignette` も 3 構成で合格した。これらはテスト実行時間で、GPU の描画時間や実 GPU と WARP の画素一致を示すものではない。
+
+### 2026-12-23　#252 被写界深度とボケの再検証
+
+強くぼかすと 16 点のサンプルの間に小さな発光面が入り、中心が暗く抜けていた。小半径では円内の画素を中心まで集計し、大半径では各 View の線形 HDR と重みを縦横 1/4 に縮小してから円内を合成する。縮小時は 8×8 画素を距離で重み付けし、隣接する区画にも光を配分する。半径 4〜7 画素で元解像度と縮小像の結果を補間する。合焦面が背景へにじまないよう、参照元の深度からもぼかし半径を求める。
+
+Windows x64、RTX 3060、Classic / Forward、Mesh Shader 無効。Debug、Development、Release の各構成で、暗い背景の手前に 4×4 画素の白い発光面を置き、64×64 の Scene と Game を読み戻した。明部はトーンマッピング後の赤成分が 128 を超える画素とし、上下左右につながる領域を数えた。
+
+| 条件 | 修正前 | 修正後 |
+| --- | --- | --- |
+| 合焦距離 2.95 m、絞り設定 12 | 明部 52 画素 | 16 画素。被写界深度を無効にした画像と全画素一致 |
+| 合焦距離 10 m、絞り設定 12 | 8 領域、中心の赤成分 32 / 255 | 1 領域、中心の赤成分 224 / 255 |
+
+絞り設定を 1〜24 で変えると明部は 36 画素から 2,136 画素まで単調に広がった。発光面を横に移動した 9 位置でも明部は各 1 領域で、同じカメラの Scene と Game は一致した。区画境界で発光面の重心が X = 33 から 34 に移ると、背景の赤成分を差し引いたボケの重心は 33.06 から 33.95 に移った。被写界深度を使わない比較画像も各構成 74 枚が修正前と一致した。
+
+回帰テストは `CueDX12SceneRendererTests.exe --post-hardware`（実 GPU）と `--post`（WARP）で実行できる。内部解像度 61×43 の右端に幅 1 画素の発光面がある場合も、端の区画の実際の中心に合わせて集計する。製品向け Release の Shader Cook では `ps_bokeh_prefilter` を含む 151 種を確認した。
+
 ## デカールとマテリアルの検証結果
 
 Windows x64 Debug、GeForce RTX 3060 で以下を確認した。
@@ -246,6 +309,20 @@ Windows x64 Debug、GeForce RTX 3060 でテスト用の 2 つの View を GPU �
 - `--debug-views-hardware` で Classic／Forward、Classic／Deferred、Modern／Deferred、Classic／Forward の Mesh Shader 経路を確認した。内部倍率 0.5、画角 60 度、奥行き 2.5 の Cube の移動量 ±0.1 に対し、速度を示す赤成分は正方向 198、負方向 57、静止時 128 の許容差内だった。描画順の変更、新規 ID、履歴リセット、TAA 有効時の GPU Picking も確認した。
 - `--post-hardware` で内部倍率 1.0、0.5、0.75 と出力 64×64 から 81×57 への変更を確認した。遮蔽物を外したフレームは、同じジッター位相で履歴を明示破棄したフレームと全画素が一致した。履歴を蓄積したフレームとは差が出た。
 - 倍率の自動調整はテスト用の GPU 計測値を入力し、変更の判定回数、上下限、重複通知、欠測、Copy Queue の除外を確認した。実ゲームの GPU 負荷に対する効果は未計測。
+
+## 接触影と Ray Query の実機検証
+
+- Windows x64 / Debug / GeForce RTX 3060 で `CueDX12SceneRendererTests --point-shadow-hardware` を実行。Forward と Deferred の両方で、平行光の接触影を PCF の設定と独立して切り替えた。2 つの View それぞれで有効時は 4,096 画素のうち 30 画素の平行光成分だけが暗くなり、点光源・スポットの成分は変化しなかった。強度を 0 に戻したときは無効時の画素と一致した。
+- 接触影は平行光の既存の Shadow Map から光源に沿った短距離の遮蔽物を検出する。画面空間での追加のレイ探索は行わない。Shadow Map の範囲外や 1 テクセル未満の遮蔽物は検出できない。
+- Windows x64 の Debug、Development、Release で `CueDX12RaySceneTests` を実行。GeForce RTX 3060 での最近接の Instance ID は Inline と DispatchRays の双方で順に 7、12、未命中、23、未命中となった。`--warp` で非対応時に無効になることを確認した。DXR 1.0 限定の経路選択は模擬機能値で検証した。1.0 限定の実機は未検証。
+
+## 三角形の並べ替えと天候の実機検証
+
+Windows x64 の Debug で `CueDX12SceneRendererTests` を実行し、GeForce RTX 3060 の出力を確認した。
+
+- #216　`--triangle-order-hardware` で頂点キャッシュ向けの並べ替えだけの場合と、さらに Overdraw 向けの並べ替えを行った場合を比較した。どちらも入力インデックス 48、三角形 16、VS 呼び出し 32、PS 呼び出し 7,376 だった。この規模のモデルでは PS 呼び出しの削減は確認できていない。
+- #244　`--weather-hardware` で光芒を加える前後の画素の各バイトの差を合計した。全遮蔽で 0、部分遮蔽で 908,606、遮蔽なしで 1,429,416、画面端で 652,920、画面外で 0 になった。遮蔽と画面端での減衰を検査するための値で、物理的な光量への換算は行っていない。
+- #242　同じ試験で局所霧を視野内に置くと画素が変化し、視野外に移すと元の画像と全画素が一致した。
 
 ## 先行実装の確認範囲
 

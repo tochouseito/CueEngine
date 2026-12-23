@@ -1,16 +1,11 @@
-#include <Platform/Diagnostics.h>
+#include <Foundation/Diagnostics.h>
 
-#include <algorithm>
-#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <shared_mutex>
+#include <utility>
 
-#if defined(CUE_DEBUG_OUTPUT)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
+#include "EmergencyOutput.h"
 
 namespace cue
 {
@@ -20,29 +15,6 @@ namespace
 std::shared_mutex g_routeMutex;
 ILogger *g_logger = nullptr;
 thread_local bool g_isReporting = false;
-
-/// @brief File / Logger の故障中も Allocation と再帰を使わず Debugger へ報告する
-void emergency_output(const LogRecord &a_record) noexcept
-{
-#if defined(CUE_DEBUG_OUTPUT)
-    char text[1024]{};
-    std::snprintf(text, sizeof(text), "[CueEngine emergency level=%u] %.*s: %.*s (nativeCode=%lld)\n",
-                  static_cast<unsigned>(a_record.level),
-                  static_cast<int>(std::min(a_record.source.size(), std::size_t(128))),
-                  a_record.source.empty() ? "" : a_record.source.data(),
-                  static_cast<int>(std::min(a_record.message.size(), std::size_t(700))),
-                  a_record.message.empty() ? "" : a_record.message.data(),
-                  static_cast<long long>(a_record.nativeCode.value_or(0)));
-    wchar_t wide[1024]{};
-    // UTF-8 を UTF-16 へ変換し、不正な入力を拒否する
-    if (MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, 1024) != 0)
-    {
-        OutputDebugStringW(wide);
-    }
-#else
-    static_cast<void>(a_record);
-#endif
-}
 
 /// @brief File / Sink からの診断が Logger へ再帰しないよう Scope を明示する
 class ReportingScope final
@@ -66,7 +38,7 @@ void dispatch(const LogRecord &a_record) noexcept
     // 登録 Logger への同期配送を再入と例外から保護する
     if (g_isReporting)
     {
-        emergency_output(a_record);
+        detail::emergency_output(a_record);
         return;
     }
     ReportingScope reporting;
@@ -85,15 +57,15 @@ void dispatch(const LogRecord &a_record) noexcept
                     auto flushed = g_logger->flush();
                     if (!flushed.has_value())
                     {
-                        emergency_output(a_record);
+                        detail::emergency_output(a_record);
                     }
                 }
                 return;
             }
-            emergency_output(a_record);
+            detail::emergency_output(a_record);
             LogRecord failure{LogLevel::Error, "Logger", result.try_error()->operation};
             failure.nativeCode = result.try_error()->nativeCode;
-            emergency_output(failure);
+            detail::emergency_output(failure);
             return;
         }
     }
@@ -101,22 +73,7 @@ void dispatch(const LogRecord &a_record) noexcept
     {
         // Logger の整形・配送例外を業務処理の主原因へ上書きしない
     }
-    emergency_output(a_record);
-}
-
-/// @brief 移行用の重大度を通常の LogLevel に対応させる
-LogLevel convert_level(DiagnosticSeverity a_severity) noexcept
-{
-    switch (a_severity)
-    {
-    case DiagnosticSeverity::Warning:
-        return LogLevel::Warning;
-    case DiagnosticSeverity::Error:
-        return LogLevel::Error;
-    case DiagnosticSeverity::Fatal:
-        return LogLevel::Fatal;
-    }
-    return LogLevel::Error;
+    detail::emergency_output(a_record);
 }
 } // namespace
 
@@ -181,17 +138,5 @@ void report_log_error(const char *a_source, const Error &a_error, LogLevel a_lev
         record.location = a_location;
         dispatch(record);
     }
-}
-
-void report_error(const char *a_source, const Error &a_error, DiagnosticSeverity a_severity,
-                  std::source_location a_location) noexcept
-{
-    report_log_error(a_source, a_error, convert_level(a_severity), a_location);
-}
-
-void report_message(const char *a_source, const char *a_message, DiagnosticSeverity a_severity,
-                    std::source_location a_location) noexcept
-{
-    report_log(a_source, a_message, convert_level(a_severity), a_location);
 }
 } // namespace cue

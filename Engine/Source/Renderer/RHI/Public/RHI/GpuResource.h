@@ -74,6 +74,37 @@ struct GpuTextureRange final
     std::uint32_t sliceCount = 0;
 };
 
+/// @brief Resource を参照する用途を識別する
+enum class GpuViewType
+{
+    RenderTarget,
+    ShaderResource,
+    DepthStencil,
+    UnorderedAccess,
+    ConstantBuffer,
+};
+
+/// @brief Constant は要素型を持たず、Structured だけが構造体の大きさを指定する
+enum class GpuBufferViewFormat
+{
+    Constant,
+    Raw,
+    Structured,
+    R32Uint,
+    R32Sint,
+    R32Float,
+};
+
+/// @brief Buffer 先頭からの Byte 範囲を指定する。暗黙の切り上げや末尾への拡張は行わない
+struct GpuBufferViewDesc final
+{
+    GpuViewType type = GpuViewType::ConstantBuffer;
+    GpuBufferViewFormat format = GpuBufferViewFormat::Constant;
+    std::uint64_t byteOffset = 0;
+    std::uint64_t byteSize = 0;
+    std::uint32_t structureStride = 0;
+};
+
 /// @brief Buffer の容量と Heap 用途を指定する
 struct GpuBufferDesc final
 {

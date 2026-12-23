@@ -1,0 +1,38 @@
+formatVersion=22
+sceneId=f77d9341-383e-412b-b6e4-05d87e0c57de
+name=Locomotion Validation
+ambientLight.color=1,1,1
+ambientLight.intensity=1
+
+[object 9c96c28a-6ba5-42ce-a486-d4011357cffd]
+name=Animated marker
+active=true
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+mesh.assetId=21f20640-188e-4212-ba01-43431bd4fa9e
+mesh.animation=0,0,1,1,1,-1,0;3,0,1,1,0,0,0.12/1,1:0,1,1,1|1,0.1,11|2,0.1,12|3,0.2,33
+mesh.locomotion=0,1,2,0.5,3,0.3/sync
+script.aef92d04-d344-49ae-9dfe-b2deda955015.typeId=test.Locomotion
+script.aef92d04-d344-49ae-9dfe-b2deda955015.schemaVersion=1
+script.aef92d04-d344-49ae-9dfe-b2deda955015.enabled=true
+
+[object ba52032f-9844-4fe1-9cf5-36c242db8eae]
+name=Independent
+active=true
+transform.position=0,-1.2,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+mesh.assetId=21f20640-188e-4212-ba01-43431bd4fa9e
+mesh.animation=1,0,0.5,1,1,-1,0;3,0,1,0.75,0,1,0.1:0,0,1,0
+
+[object 4d035b79-781e-4548-b39c-776e41de6056]
+name=Camera
+active=true
+transform.position=0,0,4
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719755
+camera.near=0.1
+camera.far=100

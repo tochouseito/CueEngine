@@ -25,6 +25,8 @@ struct DX12DescriptorHeapState final
 {
     std::array<std::unique_ptr<DX12DescriptorAllocator>, static_cast<std::size_t>(DX12DescriptorHeapRole::Count)>
         allocators;
+    // Lease が Backend より長生きしても、Manager を必ず Allocator より先に破棄する
+    std::unique_ptr<DX12ViewManager> views;
 };
 
 /// @brief Factory が成功するまで空の所有状態を保持する
@@ -107,14 +109,6 @@ Result<std::unique_ptr<DX12Backend>> DX12Backend::create(AdapterSelection a_sele
         return BackendResult::failure(*commandPoolResult.try_error());
     }
 
-    // ResourcePool は Device を保持し、生成後の GPU Resource を一元管理する
-    // 常駐 GPU 資源を所有する ResourcePool を用意する
-    auto resourcePoolResult = DX12GpuResourcePool::create(**deviceResult.try_value());
-    if (!resourcePoolResult.has_value())
-    {
-        return BackendResult::failure(*resourcePoolResult.try_error());
-    }
-
     // Mesh は必要時だけ Page を確保し、Copy Queue の転送完了後に描画へ公開する
     auto meshPoolResult = DX12MeshPool::create(**deviceResult.try_value(), **commandPoolResult.try_value(),
                                               **queuePoolResult.try_value());
@@ -133,10 +127,19 @@ Result<std::unique_ptr<DX12Backend>> DX12Backend::create(AdapterSelection a_sele
     auto viewResult = DX12ViewManager::create(
         **deviceResult.try_value(), *descriptors->allocators[static_cast<std::size_t>(DX12DescriptorHeapRole::Rtv)],
         *descriptors->allocators[static_cast<std::size_t>(DX12DescriptorHeapRole::ShaderView)],
-        descriptors->allocators[static_cast<std::size_t>(DX12DescriptorHeapRole::Dsv)].get());
+        descriptors->allocators[static_cast<std::size_t>(DX12DescriptorHeapRole::Dsv)].get(),
+        descriptors->allocators[static_cast<std::size_t>(DX12DescriptorHeapRole::CpuView)].get());
     if (!viewResult.has_value())
     {
         return BackendResult::failure(*viewResult.try_error());
+    }
+    descriptors->views = viewResult.take_value();
+    // 別の Heap を作らず、Pool に残る最後の Lease まで既存の Heap と Manager を共有する
+    auto resourcePoolResult = DX12GpuResourcePool::create(
+        **deviceResult.try_value(), std::shared_ptr<DX12ViewManager>(descriptors, descriptors->views.get()));
+    if (!resourcePoolResult.has_value())
+    {
+        return BackendResult::failure(*resourcePoolResult.try_error());
     }
     try
     {
@@ -144,14 +147,13 @@ Result<std::unique_ptr<DX12Backend>> DX12Backend::create(AdapterSelection a_sele
         auto backend = std::make_unique<DX12Backend>(CreateToken{});
         backend->m_device = deviceResult.take_value();
         backend->m_descriptors = std::move(descriptors);
-        backend->m_viewManager = viewResult.take_value();
         backend->m_pipelineManager = pipelineResult.take_value();
         backend->m_queuePool = queuePoolResult.take_value();
         backend->m_commandPool = commandPoolResult.take_value();
         backend->m_resourcePool = resourcePoolResult.take_value();
         backend->m_meshPool = meshPoolResult.take_value();
         backend->m_resourceContext.emplace(
-            DX12ResourceContext{*backend->m_device, *backend->m_viewManager, *backend->m_pipelineManager,
+            DX12ResourceContext{*backend->m_device, *backend->m_descriptors->views, *backend->m_pipelineManager,
                                 a_clock ? *a_clock : get_default_clock()});
         backend->m_executionContext.emplace(DX12ExecutionContext{*backend->m_commandPool, *backend->m_queuePool});
         // 初回の Graphics 枠を借りて確認する。記録も提出もせず、通常の描画でこの枠を再利用する
@@ -243,7 +245,6 @@ Result<void> DX12Backend::shutdown()
     }
     // 借用が残る失敗経路では Pool の共有状態が GPU 完了まで Heap を保持する
     m_pipelineManager.reset();
-    m_viewManager.reset();
     m_descriptors.reset();
     m_device.reset();
 

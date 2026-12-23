@@ -26,6 +26,7 @@ namespace cue
 {
 class ISceneRenderer;
 struct EffectAsset;
+struct SceneEffectReferences;
 class EditorScriptController;
 /// @brief 未保存 Scene を含む Build の応答。保存済み File の利用は編集内容を破棄しない
 enum class GameBuildSaveChoice
@@ -257,7 +258,7 @@ class EditorHost final
     [[nodiscard]] Result<void> refresh_editor_assets();
     /// @brief 現在の描画 Snapshot に必要な Project 資源を Owner Thread で解決する
     [[nodiscard]] Result<void> refresh_render_assets(std::span<const RenderObjectData> a_objects,
-                                                    std::span<const std::string_view> a_effectTextures,
+                                                    const SceneEffectReferences &a_effects,
                                                     std::span<const RenderDecalData> a_decals);
     /// @brief 確認済み Script を Project から削除し、選択構成の DLL を再構築する
     [[nodiscard]] Result<void> confirm_script_removal();

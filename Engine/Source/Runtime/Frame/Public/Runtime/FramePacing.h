@@ -34,6 +34,8 @@ struct FramePacingSource final
     std::function<std::optional<std::chrono::steady_clock::time_point>()> nextDisplayTime;
     // 設定変更で表示待機が無効になった場合、Callback を残しても実効方針へ反映する
     std::function<bool()> isPresentationAvailable;
+    // 単一 Thread で未準備を検出したときだけ、表示通知または入力で Pump へ戻る
+    std::function<Result<bool>(std::stop_token)> waitForPresentationOrInput;
 };
 
 /// @brief 要求値とは別に実際の同期方針と待機期限を返す

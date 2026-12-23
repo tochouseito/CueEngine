@@ -57,10 +57,17 @@ int exercise_window_states(HWND a_window, HANDLE a_process, DWORD a_timeout)
 {
     // 別Processへの同期Window操作はそのMessage Threadが止まるとTest自体も止まる
     RECT originalSize{};
-    if (!GetClientRect(a_window, &originalSize) ||
-        !PostMessageW(a_window, WM_SYSCOMMAND, SC_MAXIMIZE, 0) ||
-        !wait_for_window_state(a_window, a_process, a_timeout, true, false))
+    const auto started = GetTickCount64();
+    if (!GetClientRect(a_window, &originalSize) || !PostMessageW(a_window, WM_SYSCOMMAND, SC_MAXIMIZE, 0))
     {
+        std::fprintf(stderr, "Maximize request failed: %lu\n", GetLastError());
+        return 6;
+    }
+    if (!wait_for_window_state(a_window, a_process, a_timeout, true, false))
+    {
+        std::fprintf(stderr, "Maximize state failed after %llu ms: original=%ldx%ld zoom=%d iconic=%d\n",
+                     GetTickCount64() - started, originalSize.right, originalSize.bottom, IsZoomed(a_window),
+                     IsIconic(a_window));
         return 6;
     }
     RECT maximizedSize{};
@@ -68,6 +75,9 @@ int exercise_window_states(HWND a_window, HANDLE a_process, DWORD a_timeout)
         (originalSize.right - originalSize.left == maximizedSize.right - maximizedSize.left &&
          originalSize.bottom - originalSize.top == maximizedSize.bottom - maximizedSize.top))
     {
+        std::fprintf(stderr, "Maximize size failed after %llu ms: original=%ldx%ld current=%ldx%ld zoom=%d\n",
+                     GetTickCount64() - started, originalSize.right, originalSize.bottom, maximizedSize.right,
+                     maximizedSize.bottom, IsZoomed(a_window));
         return 6;
     }
     if (!PostMessageW(a_window, WM_SYSCOMMAND, SC_MINIMIZE, 0) ||
@@ -110,7 +120,26 @@ bool wait_for_window_response(HWND a_window, HANDLE a_process, ULONGLONG a_deadl
         DWORD_PTR response = 0;
         if (SendMessageTimeoutW(a_window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &response))
         {
-            return true;
+            // 同期 Message は初期化中にも返る。独立した再描画要求を Pump で消費するまで起動扱いにする
+            const auto responded = GetTickCount64();
+            if (!InvalidateRect(a_window, nullptr, FALSE))
+            {
+                return false;
+            }
+            while (GetTickCount64() < a_deadline)
+            {
+                if (WaitForSingleObject(a_process, 0) != WAIT_TIMEOUT || !IsWindow(a_window))
+                {
+                    return false;
+                }
+                if (!GetUpdateRect(a_window, nullptr, FALSE))
+                {
+                    std::printf("Editor paint after WM_NULL: %llu ms\n", GetTickCount64() - responded);
+                    return true;
+                }
+                Sleep(20);
+            }
+            return false;
         }
         Sleep(25);
     }
@@ -217,6 +246,8 @@ int wmain(int a_argumentCount, wchar_t* a_arguments[])
     }
     if (result == 0 && isResizeMode)
     {
+        std::printf("Resize start: %llu ms after launch, zoom=%d\n", GetTickCount64() - startupBegin,
+                    IsZoomed(search.handle));
         result = exercise_window_states(search.handle, process.hProcess, isProjectWindow ? 15'000 : 2'000);
     }
     if (result == 0 && !PostMessageW(search.handle, WM_CLOSE, 0, 0))

@@ -224,6 +224,57 @@ void schedule_submissions(std::vector<FrameGraphPassPlan> &a_passes, std::size_t
         }
     }
 }
+
+/// @brief 除外・並び替え・Alias 依存の確定後に、区間外の依存を Producer の提出番号へ変換する
+FrameGraphSubmissionPlan build_submissions(const std::vector<FrameGraphPassPlan> &a_passes,
+                                            std::size_t a_declaredPassCount, bool a_hasInitial)
+{
+    FrameGraphSubmissionPlan plan;
+    std::vector<std::size_t> producerByHandle(a_declaredPassCount);
+    for (std::size_t index = 0; index < a_passes.size(); ++index)
+    {
+        const auto &pass = a_passes[index];
+        if (plan.ranges.empty() || pass.startsSubmission || pass.queue != plan.ranges.back().queue)
+        {
+            plan.ranges.push_back({index, 0, pass.queue, {}});
+        }
+        const auto rangeIndex = plan.ranges.size() - 1;
+        auto &range = plan.ranges.back();
+        ++range.passCount;
+        producerByHandle[pass.handle.index] = rangeIndex;
+        if (pass.queue == QueueType::Compute)
+        {
+            plan.lastCompute = rangeIndex;
+        }
+        else if (pass.queue == QueueType::Copy)
+        {
+            plan.lastCopy = rangeIndex;
+        }
+        // 一つの実行中は同種 Queue の Lease を共有する。先行する同種の提出は Queue 順序で保証する
+        for (const auto before : pass.dependencies)
+        {
+            const auto producer = producerByHandle[before.index];
+            if (plan.ranges[producer].queue == pass.queue)
+            {
+                continue;
+            }
+            auto prior = std::find_if(range.waits.begin(), range.waits.end(), [&](const auto &a_wait)
+                                      { return plan.ranges[a_wait.producer].queue == plan.ranges[producer].queue; });
+            if (prior == range.waits.end())
+            {
+                range.waits.push_back({producer, index, before.index});
+            }
+            else if (prior->producer < producer)
+            {
+                // 同じ Queue の先行区間は最も新しい Fence 一つでまとめて待てる
+                *prior = {producer, index, before.index};
+            }
+        }
+    }
+    plan.usesSingleGraphics = !plan.lastCompute && !plan.lastCopy;
+    plan.hasInitialGraphics = !plan.usesSingleGraphics && a_hasInitial;
+    return plan;
+}
 } // namespace
 
 /// @brief 検証済みの Pass と Resource の Snapshot を受け取る
@@ -232,10 +283,10 @@ FrameGraphPlan::FrameGraphPlan(std::vector<FrameGraphPassPlan> a_passes,
                                std::vector<FrameGraphAliasSlotPlan> a_aliasSlots,
                                std::vector<FrameGraphBarrierPlan> a_finalBarriers,
                                std::vector<FrameGraphBarrierPlan> a_initialBarriers, std::uint64_t a_id,
-                               std::size_t a_declaredPassCount) noexcept
+                               std::size_t a_declaredPassCount, FrameGraphSubmissionPlan a_submissions) noexcept
     : m_id(a_id), m_declaredPassCount(a_declaredPassCount), m_passes(std::move(a_passes)), m_resources(std::move(a_resources)),
       m_aliasSlots(std::move(a_aliasSlots)), m_finalBarriers(std::move(a_finalBarriers)),
-      m_initialBarriers(std::move(a_initialBarriers))
+      m_initialBarriers(std::move(a_initialBarriers)), m_submissions(std::move(a_submissions))
 {
 }
 
@@ -1102,6 +1153,20 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                                                                  use.state == FrameGraphResourceState::NonPixelShaderRead;
                     }
                 }
+                // 明示指定の一時 Texture は無効な使用を物理割り当てより前に拒否する。
+                // 外部 Texture は実行時に借りた Resource の実際の Flag が検証対象となる。
+                if (!resource.isImported && !resource.infersUsage && resource.kind == GpuResourceKind::Texture2D)
+                {
+                    const bool samples = use.state == FrameGraphResourceState::ShaderRead ||
+                                         use.state == FrameGraphResourceState::PixelShaderRead ||
+                                         use.state == FrameGraphResourceState::NonPixelShaderRead;
+                    if ((resource.needsRenderTarget && !resource.textureDesc.isRenderTarget) ||
+                        (samples && !resource.textureDesc.isShaderReadable))
+                    {
+                        return PlanResult::failure(
+                            {ErrorCategory::InvalidArgument, "FrameGraphBuilder.build.texture_flags"});
+                    }
+                }
                 if (!resource.firstUse)
                 {
                     if (!resource.isImported && (use.access != FrameGraphAccess::Write ||
@@ -1421,8 +1486,10 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
             return PlanResult::failure({ErrorCategory::Fatal, "FrameGraphBuilder.plan_id_exhausted"});
         }
         // 実行順・Resource 寿命・配置共有・遷移を一つの不変 Plan として返す
+        auto submissions = build_submissions(ordered, passCount, !initialBarriers.empty());
         return PlanResult::success(FrameGraphPlan(std::move(ordered), std::move(resources), std::move(slots),
-                                                  std::move(finalBarriers), std::move(initialBarriers), planId, passCount));
+                                                  std::move(finalBarriers), std::move(initialBarriers), planId, passCount,
+                                                  std::move(submissions)));
     }
     catch (const std::bad_alloc &)
     {

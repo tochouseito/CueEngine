@@ -34,7 +34,10 @@ class DX12GpuResource final : public IGpuResource
 
 public:
     /// @brief create の内部でのみ未生成状態を構築する
-    explicit DX12GpuResource(CreateToken) noexcept;
+    explicit DX12GpuResource(CreateToken, ID3D12Device &a_device) noexcept;
+
+    /// @brief GPU アドレスを記録する前に作成元の Device と照合する
+    [[nodiscard]] bool belongs_to(const ID3D12Device *a_device) const noexcept;
 
     /// @brief 用途に対応する Heap と初期 State で Buffer を生成する
     ///
@@ -75,6 +78,12 @@ public:
     /// @brief Buffer の容量を返し、Texture では 0 を返す
     [[nodiscard]] std::uint64_t buffer_size() const noexcept;
 
+    /// @brief Native Pointer が再利用されても実体を区別できる生成番号。0 の場合は Cache 対象外
+    [[nodiscard]] std::uint64_t generation() const noexcept
+    {
+        return m_generation;
+    }
+
     /// @brief Native Resource を本体の生存中だけ借用する
     [[nodiscard]] ID3D12Resource* resource() const noexcept;
 
@@ -99,6 +108,11 @@ public:
 
 private:
     friend class DX12PlacedResourceAllocator;
+    friend class DX12SwapChain;
+    friend class DX12RayQueryPipeline;
+
+    /// @brief SwapChain の Back Buffer 群と通常 Resource で重複しない番号を発行する
+    [[nodiscard]] static std::uint64_t allocate_generation() noexcept;
 
     /// @brief 通常 Buffer と DXR 専用 Buffer の所有・命名・失敗処理を共用する
     [[nodiscard]] static Result<std::unique_ptr<DX12GpuResource>> create_committed_buffer(
@@ -118,6 +132,9 @@ private:
     std::shared_ptr<void> m_placementLifetime;
     // Native Resource の所有参照。Placement の予約より先に破棄する
     Microsoft::WRL::ComPtr<ID3D12Resource> m_resource;
+    // Resource の生存中に限り、Device の同一性確認だけに使う
+    const ID3D12Device *m_device = nullptr;
+    const std::uint64_t m_generation = allocate_generation();
     // Placed 資源の場合だけ、配置先 Heap を予約の生存中に借用する
     ID3D12Heap* m_placementHeap = nullptr;
     // 共有 Heap 内での配置開始 Byte 位置

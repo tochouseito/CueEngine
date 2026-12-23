@@ -81,7 +81,9 @@ bool is_valid_skin(const SkinnedMeshData &a_skin, std::size_t a_vertexCount) noe
         }
         for (const auto &track : clip.tracks)
         {
-            if (!valid_animation_keys(track.translations, clip.durationSeconds) ||
+            if (!track.translationCurve.is_valid(track.translations.size()) ||
+                !track.rotationCurve.is_valid(track.rotations.size()) || !track.scaleCurve.is_valid(track.scales.size()) ||
+                !valid_animation_keys(track.translations, clip.durationSeconds) ||
                 !valid_animation_keys(track.rotations, clip.durationSeconds) ||
                 !valid_animation_keys(track.scales, clip.durationSeconds))
             {
@@ -251,6 +253,31 @@ std::span<const math::float2> MeshData::uv0() const noexcept
 {
     return m_descriptor.uv0;
 }
+Result<void> MeshData::replace_animation_clips(std::vector<AnimationClipDesc> a_clips)
+{
+    if (!m_descriptor.skin)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshData.skin_missing"});
+    }
+    try
+    {
+        auto skin = std::make_shared<SkinnedMeshData>();
+        skin->vertices = m_descriptor.skin->vertices;
+        skin->joints = m_descriptor.skin->joints;
+        skin->clips = std::move(a_clips);
+        if (!is_valid_skin(*skin, m_descriptor.positions.size()))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshData.animation_clips"});
+        }
+        m_descriptor.skin = std::move(skin);
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "MeshData.animation_allocation"});
+    }
+}
+
 const std::shared_ptr<const SkinnedMeshData> &MeshData::skin() const noexcept
 {
     return m_descriptor.skin;

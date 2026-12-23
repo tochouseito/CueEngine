@@ -59,7 +59,7 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create(const DX1
 /// @brief 再生成時に CPU 系列を再登録せず、既存の履歴と記録先を引き継ぐ
 Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
     const DX12ResourceContext &a_resources, DX12SwapChain &a_swapChain, DX12MainFrameGraphConfig a_config,
-    Profiler *a_profiler, ProfileMetric a_recordTimings, ProfileMetric a_frameWaitTimings,
+    Profiler *a_profiler, ProfileMetric a_recordTimings, WaitMetric a_frameWaitTimings,
     const frameGraphBuildProgress &a_progress)
 {
     using GraphResult = Result<std::unique_ptr<DX12MainFrameGraph>>;
@@ -110,8 +110,10 @@ Result<std::unique_ptr<DX12MainFrameGraph>> DX12MainFrameGraph::create_internal(
         // Resize は同じ系列の Handle を共有し、初回生成時だけ Registry へ登録する
         result->m_recordTimings =
             a_recordTimings.is_valid() ? std::move(a_recordTimings) : a_profiler->create_metric("Graph.Record");
-        result->m_frameWaitTimings = a_frameWaitTimings.is_valid() ? std::move(a_frameWaitTimings)
-                                                                   : a_profiler->create_metric("Graph.FrameFenceWait");
+        result->m_frameWaitTimings = a_frameWaitTimings.checks.is_valid()
+            ? std::move(a_frameWaitTimings)
+            : WaitMetric{a_profiler->create_metric("Graph.FrameFenceWait"),
+                         a_profiler->create_metric("Graph.FrameFenceBlocked")};
         // Graph が消費する設定とは別に、Resize で再実行する Callback と Factory を保持する
         const bool hasOneShotDisplayPass = a_config.displayPass != nullptr;
         const auto build = [&]()
@@ -282,14 +284,15 @@ Result<void> DX12MainFrameGraph::prepare_frame(std::uint32_t a_frameIndex)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "DX12MainFrameGraph.prepare_frame.resources"});
     }
-    const auto waitStart = m_clock->now();
+    std::optional<std::chrono::nanoseconds> fenceWait;
     TimingTraceScope traceReuse("Graph.FrameReuse");
     // 同じ GPU 枠の以前の提出を完了させて再利用する
-    auto beginResult = m_frames->begin_frame(a_frameIndex);
+    auto beginResult = m_frames->begin_frame(a_frameIndex, &fenceWait);
     traceReuse.finish();
     {
         std::lock_guard lock(m_performanceMutex);
-        m_frameWaitTimings.add(m_clock->now() - waitStart);
+        // Query 読み戻し・統計集計・排他の時間は GPU 完了待ちに含めない
+        m_frameWaitTimings.add(fenceWait);
         if (beginResult.has_value() && m_frames->has_gpu_sample(a_frameIndex))
         {
             try
@@ -325,7 +328,7 @@ Result<void> DX12MainFrameGraph::prepare_frame(std::uint32_t a_frameIndex)
             clear_frame(a_frameIndex);
             return Result<void>::failure(std::move(a_error));
         };
-        external.push_back({m_backBuffer, backBuffer});
+        external.push_back({m_backBuffer, backBuffer, m_swapChain->buffer_generation()});
         for (const auto index : m_poolResourceIndices)
         {
             const auto &plannedResource = m_graph->plan()->resources()[index];
@@ -343,7 +346,7 @@ Result<void> DX12MainFrameGraph::prepare_frame(std::uint32_t a_frameIndex)
             {
                 return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.prepare_frame.pool_resource"});
             }
-            external.push_back({plannedResource.handle, resource->resource()});
+            external.push_back({plannedResource.handle, resource->resource(), resource->generation()});
             leases.push_back(std::move(lease));
         }
         // SwapChain が所有する RTV を借用し、Graph 側で重複生成しない
@@ -439,16 +442,10 @@ Result<void> DX12MainFrameGraph::build_execution_cache()
         m_recordingContexts.resize(m_frameCount, nullptr);
         m_initialRecorded.resize(m_frameCount, false);
         m_frameRecordDurations.resize(m_frameCount);
-        m_queueByPass.resize(m_frameCount);
-        m_fenceByPass.resize(m_frameCount);
-        // GPU 枠ごとの作業配列を実行前に確保する
         for (std::uint32_t frame = 0; frame < m_frameCount; ++frame)
         {
             m_externalBindings[frame].reserve(m_poolResourceIndices.size() + 1);
             m_poolLeases[frame].reserve(m_poolResourceIndices.size());
-            // 除外後の実行順と元の Pass Handle は連番で対応しない場合がある
-            m_queueByPass[frame].resize(m_graph->plan()->declared_pass_count(), nullptr);
-            m_fenceByPass[frame].resize(m_graph->plan()->declared_pass_count(), 0);
             auto &callbacks = m_callbacks[frame];
             callbacks.clear();
             callbacks.reserve(passes.size());
@@ -500,7 +497,10 @@ Result<void> DX12MainFrameGraph::build_execution_cache()
 MainFrameGraphPerformance DX12MainFrameGraph::performance() const
 {
     std::lock_guard lock(m_performanceMutex);
-    return {m_recordTimings.statistics(), m_frameWaitTimings.statistics(), {}, m_gpuPasses, m_completedGpuFrames};
+    MainFrameGraphPerformance result{m_recordTimings.statistics(), m_frameWaitTimings.checks.statistics(), {},
+                                     m_gpuPasses, m_completedGpuFrames};
+    result.frameBlocked = m_frameWaitTimings.waits.statistics();
+    return result;
 }
 
 /// @brief GPU が終わった枠の Pool Lease と Native Binding を返す
@@ -567,8 +567,8 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
         return Result<bool>::failure(*enabledResult.try_error());
     }
     const auto &passes = m_graph->plan()->passes();
-    if (std::all_of(passes.begin(), passes.end(),
-                    [](const auto &a_pass) { return a_pass.queue == QueueType::Graphics; }))
+    const auto &schedule = m_graph->plan()->submissions();
+    if (schedule.usesSingleGraphics)
     {
         return execute_graphics(a_frameIndex, commandPool, std::move(a_shouldCancel));
     }
@@ -578,14 +578,11 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
     }
     std::shared_ptr<SharedCommandCompletion> completion;
     std::vector<commandCompletion> submissions;
-    auto &queueByPass = m_queueByPass[a_frameIndex];
-    auto &fenceByPass = m_fenceByPass[a_frameIndex];
-    std::fill(queueByPass.begin(), queueByPass.end(), nullptr);
-    std::fill(fenceByPass.begin(), fenceByPass.end(), 0);
+    const std::size_t firstRange = schedule.hasInitialGraphics ? 1 : 0;
     try
     {
         completion = std::make_shared<SharedCommandCompletion>();
-        submissions.reserve(passes.size() + 1);
+        submissions.reserve(schedule.ranges.size() + firstRange);
     }
     catch (const std::bad_alloc &)
     {
@@ -613,8 +610,6 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
     };
     queueLease computeQueue;
     queueLease copyQueue;
-    std::uint64_t latestComputeFence = 0;
-    std::uint64_t latestCopyFence = 0;
     auto *graphicsQueue = m_swapChain->graphics_queue();
     auto graphicsFrequency = graphicsQueue->get_timestamp_frequency();
     if (!graphicsFrequency.has_value())
@@ -624,7 +619,7 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
     m_frames->set_timestamp_frequency(a_frameIndex, QueueType::Graphics, *graphicsFrequency.try_value(),
                                       graphicsQueue->identity());
     std::uint64_t initialFence = 0;
-    if (!m_graph->plan()->initial_barriers().empty())
+    if (schedule.hasInitialGraphics)
     {
         // 複数 Queue の Pass より先に必要な初期 Barrier を Graphics へ提出する
         auto initialCommandResult = commandPool.acquire(QueueType::Graphics);
@@ -662,10 +657,18 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.initial_fence"});
         }
     }
-    // 同じ Queue 種類で連続する Pass を一つの提出範囲へまとめる
-    for (std::size_t index = 0; index < passes.size();)
+    // Queue と Fence はこの実行の実体から解決し、計画には保持しない
+    const auto queueFor = [&](QueueType a_type) -> IQueueContext *
     {
-        const auto type = passes[index].queue;
+        if (a_type == QueueType::Compute)
+        {
+            return computeQueue.get();
+        }
+        return a_type == QueueType::Copy ? copyQueue.get() : graphicsQueue;
+    };
+    for (const auto &range : schedule.ranges)
+    {
+        const auto type = range.queue;
         IQueueContext *queue = graphicsQueue;
         if (type == QueueType::Compute)
         {
@@ -693,11 +696,6 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             }
             queue = copyQueue.get();
         }
-        std::size_t end = index + 1;
-        while (end < passes.size() && passes[end].queue == type && !passes[end].startsSubmission)
-        {
-            ++end;
-        }
         if (m_frames->timestamp_supported(type))
         {
             auto frequency = queue->get_timestamp_frequency();
@@ -716,47 +714,39 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
                 return fail(*waitResult.try_error());
             }
         }
-        // 別 Queue の依存 Pass が発行した Fence を範囲ごとに確認する
-        for (std::size_t passIndex = index; passIndex < end; ++passIndex)
-            for (const auto dependency : passes[passIndex].dependencies)
+        // 検証済みの Producer 区間が今回実際に発行した Fence を待つ
+        for (const auto &dependency : range.waits)
+        {
+            const auto producerIndex = firstRange + dependency.producer;
+            if (producerIndex >= submissions.size())
             {
-                const bool isInBatch =
-                    std::any_of(passes.begin() + index, passes.begin() + passIndex,
-                                [dependency](const auto &a_pass) { return a_pass.handle.index == dependency.index; });
-                if (isInBatch)
-                {
-                    continue;
-                }
-                if (dependency.index >= queueByPass.size() || !queueByPass[dependency.index] ||
-                    fenceByPass[dependency.index] == 0)
-                {
-                    return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.execute_queues.dependency"});
-                }
-                auto *producerQueue = queueByPass[dependency.index];
-                if (producerQueue != queue)
-                {
-                    // 依存元の実提出 Fence を待ち、資源の使用順を保つ
-                    auto waitResult = queue->wait_for_queue(*producerQueue, fenceByPass[dependency.index]);
-                    if (!waitResult.has_value())
-                    {
-                        return fail(*waitResult.try_error());
-                    }
+                return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.execute_queues.dependency"});
+            }
+            auto *producerQueue = queueFor(schedule.ranges[dependency.producer].queue);
+            const auto fence = submissions[producerIndex]->fence_value();
+            if (!producerQueue || submissions[producerIndex]->queue_identity() != producerQueue->identity() || !fence)
+            {
+                return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.execute_queues.producer"});
+            }
+            auto waitResult = queue->wait_for_queue(*producerQueue, fence);
+            if (!waitResult.has_value())
+            {
+                return fail(*waitResult.try_error());
+            }
 #if defined(CUE_ENABLE_TRACYX)
-                    // 同一 Queue の順序依存と、実際に別 Queue へ発行した待機を区別する
-                    if (tracy_is_connected() && timing_trace_frame() != k_unknownTimingFrame)
-                    {
-                        char marker[144]{};
-                        const auto length = std::snprintf(marker, sizeof(marker), "CueFG1 %llu W %llu %zu %u %llu",
-                            m_graph->plan()->id(), timing_trace_frame() + 1, passIndex, dependency.index,
-                            fenceByPass[dependency.index]);
-                        if (length > 0 && static_cast<std::size_t>(length) < sizeof(marker))
-                        {
-                            trace_tracy_graph({marker, static_cast<std::size_t>(length)});
-                        }
-                    }
-#endif
+            if (tracy_is_connected() && timing_trace_frame() != k_unknownTimingFrame)
+            {
+                char marker[144]{};
+                const auto length = std::snprintf(marker, sizeof(marker), "CueFG1 %llu W %llu %zu %u %llu",
+                    m_graph->plan()->id(), timing_trace_frame() + 1, dependency.consumerPass,
+                    dependency.producerHandle, fence);
+                if (length > 0 && static_cast<std::size_t>(length) < sizeof(marker))
+                {
+                    trace_tracy_graph({marker, static_cast<std::size_t>(length)});
                 }
             }
+#endif
+        }
         // この範囲の Queue 種類に対応する Command を借りる
         auto commandResult = commandPool.acquire(type);
         if (!commandResult.has_value())
@@ -770,7 +760,7 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.execute_queues.context"});
         }
         // 範囲内の Pass だけを記録し、最終 Barrier は後段へ残す
-        auto recordResult = record_range(a_frameIndex, *context, index, end - index, false);
+        auto recordResult = record_range(a_frameIndex, *context, range.firstPass, range.passCount, false);
         if (!recordResult.has_value())
         {
             return fail(*recordResult.try_error());
@@ -795,35 +785,17 @@ Result<bool> DX12MainFrameGraph::execute(std::uint32_t a_frameIndex, const DX12E
             return fail({ErrorCategory::InvalidState, "DX12MainFrameGraph.submit_fence"});
         }
         submissions.push_back(std::move(token));
-        // 各 Pass が属した Queue と Fence を後続依存のために保持する
-        for (std::size_t passIndex = index; passIndex < end; ++passIndex)
-        {
-            queueByPass[passes[passIndex].handle.index] = queue;
-            fenceByPass[passes[passIndex].handle.index] = fence;
-        }
-        if (type == QueueType::Compute)
-        {
-            latestComputeFence = fence;
-        }
-        else if (type == QueueType::Copy)
-        {
-            latestCopyFence = fence;
-        }
-        index = end;
     }
-    if (latestComputeFence != 0)
+    // 最後の Graphics 提出はすべての Queue の完了を覆う
+    for (const auto producer : {schedule.lastCompute, schedule.lastCopy})
     {
-        // Compute の最後の提出を Graphics の終了処理へ合流させる
-        auto waitResult = graphicsQueue->wait_for_queue(*computeQueue, latestComputeFence);
-        if (!waitResult.has_value())
+        if (!producer)
         {
-            return fail(*waitResult.try_error());
+            continue;
         }
-    }
-    if (latestCopyFence != 0)
-    {
-        // Copy の最後の提出も同じ終了処理へ合流させる
-        auto waitResult = graphicsQueue->wait_for_queue(*copyQueue, latestCopyFence);
+        auto *source = queueFor(schedule.ranges[*producer].queue);
+        const auto fence = submissions[firstRange + *producer]->fence_value();
+        auto waitResult = graphicsQueue->wait_for_queue(*source, fence);
         if (!waitResult.has_value())
         {
             return fail(*waitResult.try_error());
@@ -990,6 +962,7 @@ Result<void> DX12MainFrameGraph::resize(const DX12ResourceContext &a_resources, 
     }
     // SwapChain 自身が同一サイズの完成状態を省略し、途中取得失敗の部分状態は再試行する
     // 旧 Graph の GPU 利用終了後に Back Buffer を再取得する
+    DX12FrameGraphResources::clear_reuse_cache(a_resources.get_render_device());
     auto resized = swapChain->resize(a_width, a_height);
     if (!resized.has_value())
     {
@@ -1056,8 +1029,6 @@ Result<void> DX12MainFrameGraph::shutdown()
     m_recordingContexts.clear();
     m_initialRecorded.clear();
     m_frameRecordDurations.clear();
-    m_queueByPass.clear();
-    m_fenceByPass.clear();
     m_graph.reset();
     m_swapChain = nullptr;
     return Result<void>::success();

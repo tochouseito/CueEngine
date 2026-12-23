@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <DX12/DX12GpuResource.h>
 #include <DX12/DX12QueuePool.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Platform/Diagnostics.h>
@@ -570,6 +571,7 @@ Result<void> DX12SwapChain::resize(std::uint32_t a_width, std::uint32_t a_height
 /// @brief 全 BackBuffer を再取得し、同じ命名と View 生成規則を適用する
 Result<void> DX12SwapChain::acquire_buffers()
 {
+    m_bufferGeneration = DX12GpuResource::allocate_generation();
     // SwapChain が所有する各 Back Buffer を順に借用する
     for (std::uint32_t index = 0; index < m_config.bufferCount; ++index)
     {

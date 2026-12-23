@@ -268,16 +268,26 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
     for (const auto &effect : a_catalog.effects())
     {
         append(9, effect.assetId, effect.source);
-        json += ",\"textureIds\":[";
-        for (const auto textureId : cue::effect_texture_asset_ids(effect))
+        // 子 Effect は参照先の単位で収録する。Texture だけを平坦化すると再生時の定義が失われる
+        const auto references = [&](std::string_view a_key, cue::AssetKind a_kind)
         {
-            if (json.back() != '[')
+            json += ',' + cue::quote_json_string(a_key) + ":[";
+            for (const auto id : cue::effect_reference_asset_ids(effect, a_kind))
             {
-                json += ',';
+                if (json.back() != '[')
+                {
+                    json += ',';
+                }
+                json += cue::quote_json_string(id);
             }
-            json += cue::quote_json_string(textureId);
-        }
-        json += "],\"definition\":" + cue::quote_json_string(cue::serialize_effect_asset(effect)) + '}';
+            json += ']';
+        };
+        references("textureIds", cue::AssetKind::Texture);
+        references("modelIds", cue::AssetKind::Model);
+        references("materialIds", cue::AssetKind::Material);
+        references("audioIds", cue::AssetKind::Audio);
+        references("effectIds", cue::AssetKind::Effect);
+        json += ",\"definition\":" + cue::quote_json_string(cue::serialize_effect_asset(effect)) + '}';
     }
     for (const auto &model : a_catalog.models())
     {

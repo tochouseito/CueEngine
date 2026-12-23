@@ -16,6 +16,10 @@ if(WIN32)
         list(APPEND taskPerformanceTargets ${taskEcsProbe})
     endforeach()
 
+    add_executable(CueGpuWaitProbe GpuWaitProbe.cpp)
+    target_link_libraries(CueGpuWaitProbe PRIVATE Cue.EditorHost user32)
+    list(APPEND taskPerformanceTargets CueGpuWaitProbe)
+
     add_executable(CueM09FramePacingProbe M09FramePacingProbe.cpp)
     target_link_libraries(CueM09FramePacingProbe PRIVATE Cue.EditorHost imgui::imgui)
 

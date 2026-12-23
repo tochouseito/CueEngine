@@ -71,6 +71,12 @@ public:
     /// @brief 指定 Index の Back Buffer を次の Resize または停止まで借用する
     [[nodiscard]] ID3D12Resource* back_buffer(std::uint32_t a_index) const noexcept;
 
+    /// @brief 今回同時に取得した Back Buffer 群の世代。個体は各 Native Pointer で区別する
+    [[nodiscard]] std::uint64_t buffer_generation() const noexcept
+    {
+        return m_bufferGeneration;
+    }
+
     /// @brief 指定 Index の有効な RTV Handle を返す
     [[nodiscard]] Result<D3D12_CPU_DESCRIPTOR_HANDLE> rtv(std::uint32_t a_index) const;
 
@@ -144,6 +150,7 @@ private:
   Microsoft::WRL::ComPtr<IDXGISwapChain3> m_swapChain;
   std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> m_backBuffers;
   std::vector<DX12ViewHandle> m_rtvHandles;
+  std::uint64_t m_bufferGeneration = 0;
   DX12SwapChainConfig m_config;
   bool m_supportsTearing = false;
   bool m_isTearingEnabled = false;

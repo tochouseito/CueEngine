@@ -75,8 +75,9 @@ public:
 
     /// @brief Fence 完了通知を有限時間待つ。Main は Message 到達でも false を返して Pump へ戻れる
     /// Event は Queue が GPU 停止まで保持する。Timeout 後も同じ Fence の登録を再利用する
+    /// a_didWait は完了済みの即時復帰と通知待ちを区別する。呼出中だけ借用する
     [[nodiscard]] Result<bool> wait_for_fence_for(std::uint64_t a_fenceValue, std::chrono::milliseconds a_timeout,
-                                                  bool a_wakesForMessages = false);
+                                                  bool a_wakesForMessages = false, bool *a_didWait = nullptr);
 
     /// @brief 指定 Fence が正常に完了したか返す
     [[nodiscard]] bool is_fence_complete(std::uint64_t a_fenceValue) const noexcept override;

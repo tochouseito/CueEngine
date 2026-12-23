@@ -31,6 +31,7 @@ static const uint k_historySize = k_skyCount + CUE_WEATHER_FOG_WIDTH * CUE_WEATH
 #define effects weather[27]
 #define previousEye weather[28]
 #define temporal weather[29]
+#define localFog weather[30]
 
 uint sky_side()
 {
@@ -256,15 +257,18 @@ float3 sky_color(float3 ray, float4 base)
 float4 medium(float3 pos, float3 ray, bool lighting)
 {
     float density = fog.x * exp(-max(0, pos.y - fog.z) * fog.y);
+    // 高さ霧に球内の媒質だけを加算する。境界では密度を滑らかにゼロにする
+    float r = distance(pos, localFog.xyz) / localFog.w;
+    density += temporal.w * (1 - smoothstep(0.65, 1.0, r));
     float3 color = fogColor.rgb;
     if (lighting && density > 1e-6)
     {
         [loop]
         for (uint i = 0; i < uint(extent.w); ++i)
         {
-            float4 source = weather[30 + 3 * i];
-            float4 energy = weather[31 + 3 * i];
-            float4 cone = weather[32 + 3 * i];
+            float4 source = weather[31 + 3 * i];
+            float4 energy = weather[32 + 3 * i];
+            float4 cone = weather[33 + 3 * i];
             float3 direction = source.xyz;
             float attenuation = energy.w;
             if (source.w > 0)
@@ -332,7 +336,7 @@ void cs_atmosphere(uint3 id : SV_DispatchThreadID)
     }
     const uint2 grid = fog_extent();
     const uint slices = fog_slices();
-    if (any(id.xy >= grid) || fogRange.z != 2 || fog.x == 0)
+    if (any(id.xy >= grid) || fogRange.z != 2 || (fog.x == 0 && temporal.w == 0))
     {
         return;
     }
@@ -358,18 +362,29 @@ void cs_atmosphere(uint3 id : SV_DispatchThreadID)
 
 float4 sample_fog(float3 dir, float dist)
 {
-    float len = min(dist, fogRange.y) - fogRange.x;
+    float start = fogRange.x;
+    float end = min(dist, fogRange.y);
+    // 局所霧だけなら交差区間に積分を限定し、遠い背景でも小さな霧を飛ばさない
+    if (temporal.w > 0 && fog.x == 0)
+    {
+        float3 delta = localFog.xyz - eyeTime.xyz;
+        float t = dot(dir, delta);
+        float h = sqrt(max(0, localFog.w * localFog.w - dot(delta - t * dir, delta - t * dir)));
+        start = max(start, t - h);
+        end = min(end, t + h);
+    }
+    float len = end - start;
     float4 value = float4(0, 0, 0, 1);
-    if (len <= 0 || fog.x <= 0)
+    if (len <= 0 || (fog.x <= 0 && temporal.w == 0))
     {
         return value;
     }
-    int steps = fogRange.z == 0 ? 1 : (8u << uint(extent.z));
+    int steps = fogRange.z == 0 && temporal.w == 0 ? 1 : (8u << uint(extent.z));
     float dt = len / steps;
     [loop]
     for (int i = 0; i < steps; ++i)
     {
-        float3 pos = eyeTime.xyz + dir * (fogRange.x + dt * (i + 0.5));
+        float3 pos = eyeTime.xyz + dir * (start + dt * (i + 0.5));
         value = integrate(value, medium(pos, dir, fogRange.z > 0), dt);
     }
     return value;
@@ -555,7 +570,7 @@ float exposed(float3 pos)
     return roof >= 1.0 || projected.z <= roof + 0.00015 ? 1 : 0;
 }
 
-float3 damp_surface(float3 color, float3 pos, float3 normal, float3 ray)
+float3 damp_surface(float3 color, float3 pos, float3 normal, float3 ray, float roughness)
 {
     float hit = wind.z * saturate(dot(normal, normalize(float3(-wind.x, wind.w, -wind.y))));
     hit *= exposed(pos) * (1 - smoothstep(30, 40, distance(pos, eyeTime.xyz)));
@@ -563,7 +578,10 @@ float3 damp_surface(float3 color, float3 pos, float3 normal, float3 ray)
     {
         return color;
     }
-    float3 reflected = sky_sample(reflect(ray, normal)).rgb;
+    // 薄い水膜が粗さを下げるほど、鏡面方向に反射を集中させる
+    float wetRoughness = lerp(saturate(roughness), 0.045, hit * sea.w);
+    float3 reflection = reflect(ray, normal);
+    float3 reflected = lerp(sky_sample(reflection).rgb, sky_sample(normal).rgb, wetRoughness * wetRoughness);
     float fresnel = 0.1 + 0.9 * pow(1 - saturate(dot(normal, -ray)), 4);
     color = lerp(color, lerp(color * 0.58, reflected, fresnel), hit * sea.w);
     // ワールド上の濡れた面に、落下周期をずらした小さな輪を発生させる
@@ -586,7 +604,27 @@ float3 light_shafts(float2 uv, float3 ray)
     {
         return 0;
     }
-    float visible = step(1, sceneDepth.Load(int3(uint2(target * extent.xy), 0)));
+    // 太陽中心の一点で全光量を切り替えず、遮蔽境界と画面端で連続的に減衰させる
+    float2 edge = min(target, 1 - target);
+    float visible = 0;
+    [unroll]
+    for (int y = -2; y <= 2; ++y)
+    {
+        [unroll]
+        for (int x = -2; x <= 2; ++x)
+        {
+            float2 offset = float2(x, y) * max(1.0, extent.y * 0.003);
+            float2 samplePos = target * extent.xy + offset - 0.5;
+            int2 p = int2(floor(samplePos));
+            float2 f = frac(samplePos);
+            float a = step(1, sceneDepth.Load(int3(p, 0)));
+            float b = step(1, sceneDepth.Load(int3(p + int2(1, 0), 0)));
+            float c = step(1, sceneDepth.Load(int3(p + int2(0, 1), 0)));
+            float d = step(1, sceneDepth.Load(int3(p + 1, 0)));
+            visible += lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+        }
+    }
+    visible *= smoothstep(0, 0.08, min(edge.x, edge.y)) / 25.0;
     float transmission = sky_sample(source).a * visible * (sun.y >= 0 ? sun.w : sky.x);
     float shafts = 0;
     [loop]
@@ -618,10 +656,10 @@ float4 ps_weather(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Tar
         float4 basis = sceneBasis.Load(address);
         if (basis.w > 0)
         {
-            color = damp_surface(color, relative + eyeTime.xyz, decode_gbuffer_normal(basis.xy * 2 - 1), ray);
+            color = damp_surface(color, relative + eyeTime.xyz, decode_gbuffer_normal(basis.xy * 2 - 1), ray, basis.z);
         }
     }
-    if (fog.x > 0 && dist > fogRange.x)
+    if ((fog.x > 0 || temporal.w > 0) && dist > fogRange.x)
     {
         float4 layer = fogRange.z == 2 ? volume_fog(uv, dist) : sample_fog(ray, dist);
         color = color * layer.a + layer.rgb;
@@ -650,6 +688,28 @@ RainVertex vs_rain(uint vertexId : SV_VertexID, uint id : SV_InstanceID)
     float3 initial = float3(random_value(id * 3), random_value(id * 3 + 1), random_value(id * 3 + 2));
     float3 relative = frac(initial + (velocity * eyeTime.w - eyeTime.xyz) / 32 + 0.5) * 32 - 16;
     float2 uv = float2(vertexId == 1 || vertexId == 3 || vertexId == 4, vertexId == 2 || vertexId >= 4);
+    // 雨方向の深度が最初の衝突面。落下線を通過した粒子を短命な放物線のしぶきに変える
+    float opacity = 1;
+    if (rainTile.z > 0 && rainTile.w > 0)
+    {
+        float3 p = project(float4(relative + eyeTime.xyz, 1), 12).xyz;
+        float2 tile = p.xy * float2(0.5, -0.5) + 0.5;
+        if (all(tile >= 0) && all(tile < 1))
+        {
+            float surface = roofMap.Load(int3(int2(rainTile.xy + floor(tile * rainTile.z)), 0));
+            float speed = project(float4(velocity, 0), 12).z;
+            float age = (p.z - surface) / max(1e-6, speed);
+            if (surface < 1 && age >= 0 && age < 0.24)
+            {
+                float angle = random_value(id + 735u) * 2 * k_pi;
+                float3 ejection = float3(cos(angle), 1.2, sin(angle));
+                relative += (ejection - velocity) * age;
+                relative.y -= 4.905 * age * age;
+                velocity = float3(0, 1, 0);
+                opacity = rainTile.w * (1 - age / 0.24);
+            }
+        }
+    }
     float3 tangent = cross(relative, velocity);
     float3 side = tangent * rsqrt(max(1e-8, dot(tangent, tangent)));
     float dist = length(relative);
@@ -659,7 +719,7 @@ RainVertex vs_rain(uint vertexId : SV_VertexID, uint id : SV_InstanceID)
     output.position = project(float4(relative, 1), 4);
     output.world = relative + eyeTime.xyz;
     output.uv = uv;
-    output.opacity = smoothstep(0.35, 1, dist) * (1 - smoothstep(11, 16, dist));
+    output.opacity = opacity * smoothstep(0.35, 1, dist) * (1 - smoothstep(11, 16, dist));
     return output;
 }
 

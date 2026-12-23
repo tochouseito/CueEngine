@@ -25,6 +25,7 @@
 #include <d3d12sdklayers.h>
 
 #include <Assets/BuiltinMesh.h>
+#include <Assets/EffectAsset.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12FrameGraphContext.h>
 #include <DX12/DX12GpuResource.h>
@@ -35,18 +36,23 @@
 #include <DX12/DX12RenderDevice.h>
 #include <DX12/DX12SwapChain.h>
 #include <Foundation/Windows/UtfConversion.h>
+#include <FrameGraph/FrameGraphBuilder.h>
 #include <Jobs/JobSystem.h>
 #include <Math/Projection.h>
 #include <Memory/MemoryAllocator.h>
 #include <Platform/FileSystem.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
+#include <Profiler/TimingTrace.h>
+#include <Profiler/TracyProfiling.h>
 #include <Project/Project.h>
 #include <RenderData/EffectPlayback.h>
 #include <RenderData/SkeletalAnimationData.h>
 #include <Scene/Scene.h>
+#include <SceneRuntime/RenderSceneExtraction.h>
 #include <WindowsHost/SceneAssets.h>
 
+#include "../Support/MeshOrderGeometry.h"
 #include "DX12ClusteredLights.h"
 #include "DX12SceneMaterials.h"
 
@@ -1022,6 +1028,50 @@ bool verify_light_shadows(cue::ISceneRenderer &a_renderer, const Capture &a_prim
     views.diffuseIbl.reset();
     a_receiver = original;
 
+    // 遠い遮蔽物で全体投影の奥行きを広げ、受光面から 20 cm 程度の細い接地影が Bias で消える状況を作る
+    a_receiver.objects.resize(1);
+    a_receiver.objects.push_back({cue::math::scale_matrix(cue::math::float3{0.16f, 0.7f, 0.18f}) *
+        cue::math::translation_matrix(cue::math::float3{-0.22f, 0.0f, -0.78f}), std::string(cue::k_cubeMeshId)});
+    a_receiver.objects.push_back({cue::math::translation_matrix(cue::math::float3{800.0f, 0.0f, -800.0f}),
+                                  std::string(cue::k_cubeMeshId)});
+    a_receiver.directionalLights[0].castsShadow = 1;
+    views.shadows.contactDistance = 0.7f;
+    for (const bool soft : {false, true})
+    {
+        views.shadows.softFilter = soft;
+        views.shadows.contactShadows = false;
+        CHECK(render());
+        const auto before = a_primary.color_pixels();
+        const auto gameBefore = a_secondary.color_pixels();
+        views.shadows.contactShadows = true;
+        CHECK(render());
+        const auto checkContact = [soft, a_mode](const auto &a_before, const Capture &a_view)
+        {
+            auto after = a_view.color_pixels();
+            CHECK(a_before.has_value() && after.has_value());
+            const auto &off = *a_before.try_value();
+            const auto &on = *after.try_value();
+            std::size_t changed = 0;
+            for (std::size_t pixel = 0; pixel < off.size(); pixel += 4)
+            {
+                // 青の平行光だけが遮蔽される。赤の点光源・緑のスポットに影響を与えない
+                CHECK(off[pixel] == on[pixel] && off[pixel + 1] == on[pixel + 1] && on[pixel + 2] <= off[pixel + 2]);
+                changed += on[pixel + 2] < off[pixel + 2] ? 1u : 0u;
+            }
+            std::printf("contact mode=%u soft=%d darker=%zu/%zu\n", static_cast<unsigned>(a_mode), soft,
+                        changed, off.size() / 4);
+            return changed > 0 && changed < off.size() / 8;
+        };
+        CHECK(checkContact(before, a_primary) && checkContact(gameBefore, a_secondary));
+        views.shadows.contactStrength = 0.0f;
+        CHECK(render());
+        const auto restored = a_primary.color_pixels();
+        CHECK(restored.has_value() && *restored.try_value() == *before.try_value());
+        views.shadows.contactStrength = 0.8f;
+    }
+    views.shadows = {};
+    a_receiver = original;
+
     // 構図全体を回し、異なる上方向を持つ Y 面を含めて 6 面すべてのサンプルを読む
     // 行列の先頭 3 行は、それぞれ X / Y / Z 軸の回転先を表す
     constexpr cue::math::float4x4 k_upAndBack{{{{0, 1, 0, 0}, {1, 0, 0, 0}, {0, 0, -1, 0}, {0, 0, 0, 1}}}};
@@ -1254,6 +1304,584 @@ bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a
     return true;
 }
 
+/// @brief 放出後の移動・再生系の分離・容量変更・巻き戻しを実際の描画位置で確かめる
+template <typename Render>
+bool verify_particle_history(cue::SceneRenderSnapshot &a_snapshot, cue::SceneRenderViews &a_views,
+                             const Capture &a_scene, const Capture &a_game, const Capture &a_preview, Render a_render)
+{
+    cue::RenderEffectEmitter emitter;
+    emitter.instanceKey = 7;
+    emitter.preserveHistory = true;
+    emitter.advanced.worldSpace = true;
+    emitter.color = {1, 0, 0, 1};
+    emitter.size = 0.4f;
+    emitter.speed = 0;
+    emitter.count = 4;
+    emitter.lifetimeSeconds = 2;
+    emitter.particles.gravity = 0;
+    emitter.particles.jitter = 0;
+    emitter.particles.spread = 0;
+    emitter.particles.endOpacity = 1;
+    emitter.playback = {0, 1, 2, true};
+    auto preview = emitter;
+    preview.origin.x = 5;
+    a_views.effectPreview.floorMode = 3;
+    const auto atCenter = [&](bool a_visible)
+    {
+        CHECK(a_render());
+        const auto scene = a_scene.center();
+        const auto game = a_game.center();
+        const auto sample = a_preview.center();
+        CHECK(scene.has_value() && game.has_value() && sample.has_value());
+        CHECK(*scene.try_value() == *game.try_value());
+        CHECK(((*game.try_value())[0] > (*game.try_value())[1] + 50) == a_visible);
+        CHECK((*sample.try_value())[0] < (*sample.try_value())[1] + 50);
+        return true;
+    };
+    a_snapshot.effectEmitters = {emitter};
+    a_views.effectPreviewEmitters = {preview};
+    CHECK(atCenter(true));
+
+    // 大きな休止列を挿入して履歴・透過整列領域を増設し、次の放出で先頭の粒子が 1 枠ずれても残る
+    auto expired = emitter;
+    expired.instanceKey = 8;
+    expired.count = 16'385;
+    expired.playback = {};
+    expired.blendMode = cue::EffectBlendMode::Alpha;
+    expired.ageSeconds = 3;
+    expired.elapsedSeconds = 3;
+    emitter.origin.x = 5;
+    emitter.ageSeconds = 0.5f;
+    emitter.elapsedSeconds = 0.5;
+    a_snapshot.effectEmitters = {expired, emitter};
+    CHECK(atCenter(true));
+    emitter.ageSeconds = 0.75f;
+    emitter.elapsedSeconds = 0.75;
+    a_snapshot.effectEmitters = {emitter};
+    CHECK(atCenter(true));
+
+    // 巻き戻し・再生世代の変更・空の Frame をはさんだ再開は別の発生原点で始まる
+    emitter.ageSeconds = 0.25f;
+    emitter.elapsedSeconds = 0.25;
+    a_snapshot.effectEmitters = {emitter};
+    CHECK(atCenter(false));
+    emitter.origin.x = 0;
+    ++emitter.instanceKey;
+    a_snapshot.effectEmitters = {emitter};
+    CHECK(atCenter(true));
+    a_snapshot.effectEmitters.clear();
+    CHECK(atCenter(false));
+    emitter.origin.x = 5;
+    a_snapshot.effectEmitters = {emitter};
+    CHECK(atCenter(false));
+
+    // 貫通する軌道と同じ入力で、Scene の面に当たると手前へ反射して次の Frame も見える
+    a_snapshot.objects.push_back({cue::math::float4x4::identity(), std::string(cue::k_cubeMeshId)});
+    a_snapshot.objects.back().baseColorOverride = std::array{0.0f, 0.0f, 0.0f, 1.0f};
+    emitter.playback = {};
+    emitter.count = 1;
+    emitter.origin = {0, 0, 1.5f};
+    emitter.direction = {0, 0, -1};
+    emitter.speed = 2;
+    emitter.ageSeconds = 0.75f;
+    emitter.elapsedSeconds = 0.75;
+    ++emitter.instanceKey;
+    a_snapshot.effectEmitters = {emitter};
+    CHECK(atCenter(false));
+    emitter.advanced.depthCollision = true;
+    emitter.advanced.restitution = 1;
+    ++emitter.instanceKey;
+    for (const auto time : {0.0f, 0.75f, 0.9f})
+    {
+        emitter.ageSeconds = time;
+        emitter.elapsedSeconds = time;
+        a_snapshot.effectEmitters = {emitter};
+        CHECK(atCenter(true));
+    }
+    a_snapshot.objects.clear();
+
+    // 同じ計算を独立 Preview の平面で検証する。0.25 秒に床へ達し、0.5 秒後には元の高さに戻る
+    emitter.origin = {0, 0.5f, 0};
+    emitter.direction = {0, -1, 0};
+    for (const auto time : {0.0f, 0.25f, 0.5f})
+    {
+        emitter.ageSeconds = time;
+        emitter.elapsedSeconds = time;
+        a_views.effectPreviewEmitters = {emitter};
+        CHECK(a_render());
+        const auto center = a_preview.center();
+        CHECK(center.has_value() && ((*center.try_value())[0] > (*center.try_value())[1] + 50) == (time == 0.25f));
+    }
+    return true;
+}
+
+/// @brief 親を透明にして、発生・消滅・衝突で起動した子の画素だけを調べる
+template <typename Render>
+bool verify_particle_events(cue::SceneRenderSnapshot &a_snapshot, cue::SceneRenderViews &a_views,
+                            const Capture &a_scene, const Capture &a_game, const Capture &a_preview, Render a_render)
+{
+    cue::RenderEffectEmitter parent;
+    parent.instanceKey = 11;
+    parent.preserveHistory = true;
+    parent.color = {0, 0, 0, 0};
+    parent.size = 0.4f;
+    parent.count = 1;
+    parent.speed = 0;
+    parent.lifetimeSeconds = 0.25f;
+    parent.particles.endOpacity = 1;
+    parent.particles.gravity = 0;
+    parent.particles.spread = 0;
+    parent.particles.jitter = 0;
+    auto child = parent;
+    child.origin.x = 5;
+    child.instanceKey = 12;
+    child.eventSourceKey = parent.instanceKey;
+    child.advanced.eventSource = 11;
+    child.advanced.trigger = cue::EffectTrigger::Spawn;
+    child.advanced.childCount = 2;
+    child.count = 2;
+    child.color = {1, 0, 0, 1};
+    child.lifetimeSeconds = 0.375f;
+    parent.playback = {0, 0.75f, 0, true};
+    const auto sample = [&](float a_time, bool a_expected, bool a_isPreviewOnly)
+    {
+        parent.ageSeconds = child.ageSeconds = a_time;
+        parent.elapsedSeconds = a_time;
+        child.elapsedSeconds = double(a_time) - child.playback.startDelay;
+        // 登録順が逆でも親の Dispatch と UAV Barrier の後に子を処理する
+        a_views.effectPreviewEmitters = {child, parent};
+        a_snapshot.effectEmitters = a_views.effectPreviewEmitters;
+        CHECK(a_render());
+        const auto preview = a_preview.center();
+        CHECK(preview.has_value() && ((*preview.try_value())[0] > (*preview.try_value())[1] + 50) == a_expected);
+        if (!a_isPreviewOnly)
+        {
+            const auto scene = a_scene.center();
+            const auto game = a_game.center();
+            CHECK(scene.has_value() && game.has_value() && *scene.try_value() == *game.try_value());
+            CHECK(((*game.try_value())[0] > (*game.try_value())[1] + 50) == a_expected);
+        }
+        return true;
+    };
+    // 親の寿命より長い周期を使っても、次周期に単発放出が復帰する
+    CHECK(sample(0.125f, true, false));
+    CHECK(sample(0.4375f, false, false));
+    CHECK(sample(0.875f, true, false));
+
+    // 親自身が消えてから子の遅延が満たされるまで発生しない
+    child.advanced.trigger = cue::EffectTrigger::Death;
+    child.playback.startDelay = 0.125f;
+    parent.playback = {};
+    CHECK(sample(0.1875f, false, false));
+    CHECK(sample(0.3125f, false, false));
+    CHECK(sample(0.5f, true, false));
+    CHECK(sample(0.8125f, false, false));
+
+    // 一度の衝突を遅延期間中も保持し、子の寿命が尽きるまで原点に残す
+    child.advanced.trigger = cue::EffectTrigger::Collision;
+    parent.lifetimeSeconds = 2;
+    parent.origin = {0, 0.5f, 0};
+    parent.direction = {0, -1, 0};
+    parent.speed = 2;
+    parent.advanced.depthCollision = true;
+    parent.advanced.restitution = 1;
+    CHECK(sample(0.0f, false, true));
+    CHECK(sample(0.25f, false, true));
+    CHECK(sample(0.375f, true, true));
+    CHECK(sample(0.5f, true, true));
+    CHECK(sample(0.8125f, false, true));
+    return true;
+}
+
+/// @brief 手続き形状とは異なる位置の板、Material 乗算と Flipbook、分割 Beam の太さを実画素で照合する
+template <typename Render>
+bool verify_particle_geometry(cue::ISceneRenderer &a_renderer, cue::SceneRenderSnapshot &a_snapshot,
+                              cue::SceneRenderViews &a_views, const Capture &a_scene, const Capture &a_game,
+                              const Capture &a_preview, Render a_render)
+{
+    cue::MeshDescriptor quad;
+    quad.positions = {{0.3f, -0.5f, 0}, {0.3f, 0.5f, 0}, {1.3f, -0.5f, 0}, {1.3f, 0.5f, 0}};
+    quad.normals.assign(4, {0, 0, 1});
+    quad.uv0.assign(4, {0.5f, 0.5f});
+    quad.indices = std::vector<std::uint16_t>{0, 1, 2, 2, 1, 3};
+    auto mesh = cue::MeshData::create(std::move(quad));
+    CHECK(mesh.has_value());
+    const std::array meshes{cue::SceneMeshDesc{"a4639702-ef81-494c-ab9d-a26150ac2585",
+                                              std::make_shared<const cue::MeshData>(mesh.take_value())}};
+    auto atlas = std::make_shared<cue::TextureResource>();
+    atlas->assetId = "d5a0fc88-713e-4b73-9198-9576c83565c7";
+    atlas->data.width = 2;
+    atlas->data.height = 1;
+    // 両コマに共通の青成分は Material の Base Color だけで取り除く
+    const std::array<unsigned char, 8> colors{255, 0, 255, 255, 0, 255, 255, 255};
+    const auto bytes = std::as_bytes(std::span{colors});
+    atlas->data.bytes.assign(bytes.begin(), bytes.end());
+    const std::array surfaces{cue::SceneMaterialDesc{"560c9e8a-56e9-4b55-8cbd-4fd44b7f3822", {1, 1, 0, 1}, atlas}};
+    CHECK(a_renderer.set_assets(meshes, surfaces).has_value());
+
+    cue::RenderEffectEmitter model;
+    model.renderMode = cue::EffectRenderMode::Mesh;
+    model.modelAssetId = meshes.front().assetId;
+    model.materialAssetId = surfaces.front().assetId;
+    model.count = 1;
+    model.speed = 0;
+    model.size = 1;
+    model.color = {1, 1, 1, 1};
+    model.particles.endOpacity = 1;
+    model.particles.gravity = 0;
+    model.particles.jitter = 0;
+    model.advanced.columns = 2;
+    model.advanced.fps = 4;
+    cue::RenderEffectEmitter beam;
+    beam.renderMode = cue::EffectRenderMode::Beam;
+    beam.origin = {-1, -0.9f, 0};
+    beam.direction = {1, 0, 0};
+    beam.color = {1, 0, 0, 1};
+    beam.count = 1;
+    beam.size = 0.6f;
+    beam.particles.beamLength = 2;
+    beam.particles.endOpacity = 1;
+    beam.advanced.segments = 16;
+    a_views.effectPreview.floorMode = 3;
+    const auto draw = [&](float a_age, std::size_t a_channel)
+    {
+        // 6 頂点の Mesh と 96 頂点の Beam を同じ Draw で使い、余剰頂点処理も通す
+        model.ageSeconds = beam.ageSeconds = a_age;
+        a_snapshot.effectEmitters = {model, beam};
+        a_views.effectPreviewEmitters = a_snapshot.effectEmitters;
+        CHECK(a_render());
+        for (const auto *view : {&a_scene, &a_game, &a_preview})
+        {
+            const auto visible = view->pixel(44, 32);
+            const auto center = view->center();
+            CHECK(visible.has_value() && center.has_value());
+            const auto &rgb = *visible.try_value();
+            CHECK(rgb[a_channel] > rgb[1 - a_channel] + 50 && rgb[a_channel] > rgb[2] + 50 &&
+                  rgb[a_channel] > (*center.try_value())[a_channel] + 50);
+        }
+        return true;
+    };
+    CHECK(draw(0.0f, 0));
+    const auto wide = a_preview.pixel(44, 51);
+    beam.advanced.endWidth = 0;
+    CHECK(draw(0.3f, 1));
+    const auto tip = a_preview.pixel(44, 51);
+    const auto root = a_preview.pixel(19, 51);
+    CHECK(wide.has_value() && tip.has_value() && root.has_value());
+    CHECK((*wide.try_value())[0] > (*tip.try_value())[0] + 50 && (*root.try_value())[0] > (*tip.try_value())[0] + 50);
+    // ループ後も二つの Frame 枠で同じ形状を再利用する。揺れはシークで同じ位置に戻る
+    beam.advanced.beamNoise = 0.24f;
+    CHECK(draw(0.55f, 0));
+    const auto noise = a_preview.color_pixels();
+    CHECK(draw(0.65f, 0));
+    const auto moved = a_preview.color_pixels();
+    CHECK(draw(0.55f, 0));
+    const auto rewound = a_preview.color_pixels();
+    CHECK(noise.has_value() && moved.has_value() && rewound.has_value());
+    CHECK(*noise.try_value() != *moved.try_value() && *noise.try_value() == *rewound.try_value());
+    return true;
+}
+
+/// @brief Preview の床・照明と Beam / Ring の寿命補間を実際の 3 View の色で検証する
+template <typename Render>
+bool verify_effect_authoring(cue::SceneRenderSnapshot &a_snapshot, cue::SceneRenderViews &a_views,
+                             const Capture &a_scene, const Capture &a_game, const Capture &a_preview, Render a_render)
+{
+    // Beam の色を 1/3、2/3 の位置で切り替え、逆方向にシークしても全出力が元に戻る
+    cue::RenderEffectEmitter beam;
+    beam.renderMode = cue::EffectRenderMode::Beam;
+    beam.origin = {-1.0f, 0, 0};
+    beam.direction = {1, 0, 0};
+    beam.count = 1;
+    beam.size = 0.24f;
+    beam.color = {1, 1, 1, 1};
+    beam.lifetimeSeconds = 3.0f;
+    beam.particles.endOpacity = 1.0f;
+    beam.particles.beamLength = 2.0f;
+    beam.particleGradient[1] = {1, 0, 0, 1};
+    beam.particleGradient[2] = {0, 1, 0, 1};
+    beam.particleSizeCurve[2] = 0.5f;
+    a_views.effectPreview.floorMode = 3;
+    const auto drawBeam = [&](float a_age)
+    {
+        beam.ageSeconds = a_age;
+        a_snapshot.effectEmitters = {beam};
+        a_views.effectPreviewEmitters = {beam};
+        CHECK(a_render());
+        const auto scene = a_scene.center();
+        const auto game = a_game.center();
+        const auto preview = a_preview.center();
+        CHECK(scene.has_value() && game.has_value() && preview.has_value());
+        CHECK(*scene.try_value() == *game.try_value());
+        const auto channel = a_age == 1.0f ? 0u : 1u;
+        CHECK((*scene.try_value())[channel] > (*scene.try_value())[1 - channel] + 50);
+        CHECK((*preview.try_value())[channel] > (*preview.try_value())[1 - channel] + 50);
+        return true;
+    };
+    CHECK(drawBeam(1.0f));
+    const auto wide = a_preview.pixel(32, 33);
+    CHECK(drawBeam(2.0f));
+    const auto narrow = a_preview.pixel(32, 33);
+    CHECK(wide.has_value() && narrow.has_value() && (*wide.try_value())[0] > (*narrow.try_value())[1] + 50);
+    CHECK(drawBeam(1.0f));
+    const auto rewound = a_preview.pixel(32, 33);
+    CHECK(rewound.has_value() && *rewound.try_value() == *wide.try_value());
+    const auto adjacent = a_preview.pixel(32, 34);
+    a_views.effectPreview.bloom = 2.0f;
+    CHECK(a_render());
+    const auto glow = a_preview.pixel(32, 34);
+    CHECK(adjacent.has_value() && glow.has_value() && (*glow.try_value())[0] > (*adjacent.try_value())[0] + 10);
+    a_views.effectPreview.bloom = 0.0f;
+
+    // 真上のカメラを Preview にだけ設定し、粒子なしでも点・スポットの照明を足し合わせる
+    cue::math::floatTransform above;
+    above.position = {0, 3, 0};
+    auto down = cue::math::rotation_axis_angle(cue::math::float3{1, 0, 0}, -cue::math::k_pi<float> * 0.5f);
+    CHECK(down.has_value());
+    above.rotation = down.take_value();
+    auto top = cue::math::view_from_transform(above);
+    CHECK(top.has_value());
+    a_views.effectPreviewCamera = cue::RenderCameraData{top.take_value()};
+    a_views.effectPreviewEmitters.clear();
+    a_views.effectPreview.floorMode = 1;
+    a_views.effectPreview.ambient = 0.0f;
+    CHECK(a_render());
+    const auto dark = a_preview.center();
+    CHECK(dark.has_value() && (*dark.try_value())[0] < 5);
+    a_views.effectPreviewLights.push_back({{0, 1, 0}, 4, {1, 0, 0}, 4});
+    a_views.effectPreviewSpotLights.push_back({{0, 1, 0}, 4, {0, 1, 0}, 4, {0, -1, 0}});
+    CHECK(a_render());
+    const auto lit = a_preview.center();
+    CHECK(lit.has_value() && (*lit.try_value())[0] > 80 && (*lit.try_value())[1] > 80 && (*lit.try_value())[2] < 5);
+    a_views.effectPreviewLights.clear();
+    a_views.effectPreviewSpotLights.clear();
+    a_views.effectPreview.floorMode = 0;
+    CHECK(a_render());
+    const auto grid = a_preview.center();
+    CHECK(grid.has_value() && *grid.try_value() != *dark.try_value());
+    const auto scene = a_scene.center();
+    CHECK(scene.has_value() && (*scene.try_value())[0] > (*scene.try_value())[1] + 50);
+
+    // 床下の Beam は床ありで隠れ、Grid 単体では見える
+    beam.origin.y = -0.5f;
+    a_views.effectPreviewEmitters = {beam};
+    CHECK(a_render());
+    const auto hidden = a_preview.center();
+    CHECK(hidden.has_value() && *hidden.try_value() == *grid.try_value());
+    a_views.effectPreview.floorMode = 2;
+    CHECK(a_render());
+    const auto visible = a_preview.center();
+    CHECK(visible.has_value() && (*visible.try_value())[0] > (*hidden.try_value())[0] + 50);
+
+    // 外周と中央が分離した水平な輪を確認する
+    auto ring = beam;
+    ring.origin = {0, 0.1f, 0};
+    ring.renderMode = cue::EffectRenderMode::Ring;
+    ring.particles.ringRadius = 0.6f;
+    a_views.effectPreview.floorMode = 1;
+    a_views.effectPreviewEmitters = {ring};
+    CHECK(a_render());
+    const auto rim = a_preview.pixel(43, 32);
+    const auto center = a_preview.center();
+    CHECK(rim.has_value() && center.has_value() && (*rim.try_value())[0] > (*center.try_value())[0] + 90);
+
+    // 落下を積分した Sprite の中心が y=0 に残る機能は Preview の床表示に依存しない
+    cue::RenderEffectEmitter drop;
+    drop.origin = {0.0f, 0.5f, 0.0f};
+    drop.color = {1, 0, 0, 1};
+    drop.ageSeconds = 1.0f;
+    drop.lifetimeSeconds = 2.0f;
+    drop.speed = 0.0f;
+    drop.count = 1;
+    drop.size = 0.2f;
+    drop.particles.gravity = -2.0f;
+    drop.particles.jitter = 0.0f;
+    a_snapshot.effectEmitters = {drop};
+    CHECK(a_render());
+    const auto below = a_game.center();
+    a_snapshot.effectEmitters.front().particles.collidesWithFloor = true;
+    CHECK(a_render());
+    const auto grounded = a_game.center();
+    CHECK(below.has_value() && grounded.has_value() && (*grounded.try_value())[0] > (*below.try_value())[0] + 50);
+    return true;
+}
+
+/// @brief 手動確認時のみ絶対パスで指定する単独の Effect と出力先
+struct EffectPreviewCapture final
+{
+    cue::Path source;
+    cue::Path output;
+};
+
+/// @brief GPU の RGBA8 読み戻しを上から下の順に BGRA8 の BMP として保存する
+bool save_preview_bitmap(cue::IFileSystem &a_files, const cue::Path &a_file, const Capture &a_preview)
+{
+    auto pixels = a_preview.color_pixels();
+    CHECK(pixels.has_value() && a_preview.width == 1280 && a_preview.height == 720);
+    auto &rgba = *pixels.try_value();
+    for (std::size_t i = 0; i < rgba.size(); i += 4)
+    {
+        std::swap(rgba[i], rgba[i + 2]);
+        rgba[i + 3] = std::byte{255};
+    }
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = static_cast<LONG>(a_preview.width);
+    info.biHeight = -static_cast<LONG>(a_preview.height);
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    BITMAPFILEHEADER file{};
+    file.bfType = 0x4d42;
+    file.bfOffBits = sizeof(file) + sizeof(info);
+    file.bfSize = file.bfOffBits + static_cast<DWORD>(rgba.size());
+    std::vector<std::byte> bitmap(file.bfSize);
+    std::memcpy(bitmap.data(), &file, sizeof(file));
+    std::memcpy(bitmap.data() + sizeof(file), &info, sizeof(info));
+    std::memcpy(bitmap.data() + file.bfOffBits, rgba.data(), rgba.size());
+    CHECK(a_files.write_all(a_file, bitmap, true).has_value());
+    return true;
+}
+
+/// @brief Scene と同じ評価器に自己完結した Effect を渡し、固定カメラと時刻で Preview の出力だけを記録する
+template <typename RecordFrame>
+bool capture_effect_preview(const EffectPreviewCapture &a_capture, cue::ISceneRenderer &a_renderer,
+                            const Capture &a_preview, cue::SceneRenderSnapshot a_snapshot, RecordFrame a_record)
+{
+    auto opened = cue::create_windows_file_system();
+    CHECK(opened.has_value());
+    auto files = opened.take_value();
+    auto data = files->read_all(a_capture.source, cue::k_maxEffectAssetBytes);
+    CHECK(data.has_value() && !data.try_value()->empty());
+    auto effect = cue::parse_effect_asset(
+        {reinterpret_cast<const char *>(data.try_value()->data()), data.try_value()->size()}, a_capture.source);
+    CHECK(effect.has_value());
+    cue::SceneRenderSnapshot sample;
+    auto remaining = cue::k_maxViewEffectParticles;
+    cue::EffectSampleInput input;
+    input.age = 0.55;
+    input.seed = 1;
+    CHECK(cue::append_effect_snapshot(sample, remaining, effect.try_value()->emitters, input, {}).has_value());
+    CHECK(!sample.effectEmitters.empty() && sample.skippedEffectEmitters == 0);
+
+    // 床の照明と横向きの Beam を同時に見られる斜め上の視点を使う
+    auto rotation = cue::math::rotation_euler_xyz(cue::math::float3{
+        cue::math::degrees_to_radians(-15.0f), cue::math::degrees_to_radians(-30.0f), 0.0f});
+    CHECK(rotation.has_value());
+    auto offset = cue::math::rotate(*rotation.try_value(), cue::math::float3{0.0f, 0.0f, 4.5f});
+    CHECK(offset.has_value());
+    const cue::math::floatTransform camera{cue::math::float3{0.0f, 0.7f, 0.0f} + *offset.try_value(),
+                                           rotation.take_value()};
+    auto view = cue::math::view_from_transform(camera);
+    CHECK(view.has_value());
+    a_snapshot.objects.clear();
+    cue::SceneRenderViews views{true, true, *a_snapshot.camera};
+    views.meshMode = cue::SceneMeshMode::Classic;
+    views.geometryMode = cue::SceneGeometryMode::VertexShader;
+    views.lightingMode = cue::SceneLightingMode::Forward;
+    views.effectPreviewCamera = cue::RenderCameraData{view.take_value()};
+    views.effectPreview.bloom = 0.6f;
+    views.effectPreviewEmitters = std::move(sample.effectEmitters);
+    views.effectPreviewLights = std::move(sample.pointLights);
+    views.effectPreviewSpotLights = std::move(sample.spotLights);
+    CHECK(a_renderer.publish_frame(0, std::move(a_snapshot), std::move(views)).has_value() && a_record(0));
+    return save_preview_bitmap(*files, a_capture.output, a_preview);
+}
+
+/// @brief 通常の深度遮蔽を維持しながら、粒子ごとの受光、屈折、深度減衰と予算の切替を検証する
+template <typename Render>
+bool verify_particle_surface(cue::SceneRenderSnapshot &a_snapshot, cue::SceneRenderViews &a_views,
+                             const Capture &a_scene, const Capture &a_game, Render a_render)
+{
+    const auto savedViews = a_views;
+    const auto savedScene = a_snapshot;
+    cue::RenderEffectEmitter red;
+    red.count = 1;
+    red.speed = 0;
+    red.size = 0.5f;
+    red.color = {1, 0, 0, 0.8f};
+    auto green = red;
+    green.color = {0, 1, 0, 0.8f};
+    green.advanced.priority = 20;
+    a_views.effectParticleBudget = 1;
+    a_snapshot.effectEmitters = {red, green};
+    CHECK(a_render());
+    auto pixel = a_scene.center();
+    CHECK(pixel.has_value() && (*pixel.try_value())[1] > (*pixel.try_value())[0] + 40);
+    a_snapshot.effectEmitters[1].advanced.maxDistance = 0.1f;
+    CHECK(a_render());
+    pixel = a_game.center();
+    CHECK(pixel.has_value() && (*pixel.try_value())[0] > (*pixel.try_value())[1] + 40);
+    a_views.effectParticleBudget = cue::k_maxViewEffectParticles;
+    // 同位置の弱い発光を重ね、遠距離の最終 LOD で一つ分に減ることを色から確認する
+    red.count = 12;
+    red.color[3] = 0.06f;
+    a_snapshot.effectEmitters = {red};
+    CHECK(a_render());
+    const auto dense = a_scene.center();
+    a_snapshot.effectEmitters[0].advanced.lodStart = 0.01f;
+    a_snapshot.effectEmitters[0].advanced.lodEnd = 0.05f;
+    CHECK(a_render());
+    const auto sparse = a_scene.center();
+    CHECK(dense.has_value() && sparse.has_value() && (*dense.try_value())[0] > (*sparse.try_value())[0] + 40);
+
+    a_snapshot.pointLights.clear();
+    a_snapshot.spotLights.clear();
+    a_snapshot.directionalLights.clear();
+    a_snapshot.ambientLight = cue::RenderAmbientLight{{1, 1, 1}, 0};
+    red.count = 1;
+    red.color[3] = 1;
+    red.advanced.lighting = 1;
+    a_snapshot.effectEmitters = {red};
+    CHECK(a_render());
+    const auto dark = a_scene.center();
+    a_snapshot.pointLights.push_back({{0, 1, 0}, 4, {1, 1, 1}, 2});
+    CHECK(a_render());
+    const auto lit = a_game.center();
+    CHECK(lit.has_value() && dark.has_value() && (*lit.try_value())[0] > (*dark.try_value())[0] + 40);
+
+    a_snapshot.objects.push_back({cue::math::float4x4::identity(), std::string(cue::k_cubeMeshId)});
+    a_snapshot.objects.back().baseColorOverride = std::array{0.0f, 0.0f, 0.0f, 1.0f};
+    red.origin = {0, 0, 0.51f};
+    red.advanced.lighting = 0;
+    a_snapshot.effectEmitters = {red};
+    CHECK(a_render());
+    const auto hard = a_scene.center();
+    a_snapshot.effectEmitters[0].advanced.softDistance = 0.5f;
+    CHECK(a_render());
+    const auto soft = a_scene.center();
+    if (hard.has_value() && soft.has_value())
+    {
+        std::fprintf(stderr, "Particle contact red hard=%u soft=%u\n", unsigned((*hard.try_value())[0]),
+                     unsigned((*soft.try_value())[0]));
+    }
+    CHECK(hard.has_value() && soft.has_value() && (*hard.try_value())[0] > (*soft.try_value())[0] + 60);
+    // 黒い物体と背景の境界に置いた無発光の粒子で、屈折成分だけを比較する
+    red.size = 1.0f;
+    red.color[0] = 0;
+    a_snapshot.effectEmitters = {red};
+    CHECK(a_render());
+    std::vector<unsigned> before;
+    for (std::uint32_t x = 0; x < a_scene.width; ++x)
+    {
+        auto value = a_scene.pixel(x, a_scene.height / 2);
+        CHECK(value.has_value());
+        before.push_back((*value.try_value())[2]);
+    }
+    a_snapshot.effectEmitters[0].advanced.distortion = 1;
+    CHECK(a_render());
+    bool changed = false;
+    for (std::uint32_t x = 0; x < a_game.width; ++x)
+    {
+        auto value = a_game.pixel(x, a_game.height / 2);
+        CHECK(value.has_value());
+        changed |= (*value.try_value())[2] > before[x] + 5;
+    }
+    CHECK(changed);
+    a_snapshot = savedScene;
+    a_views = savedViews;
+    return true;
+}
+
 /// @brief 同一粒子列の二 View 描画と独立 Preview、停止後の消滅を実画素で確認する
 template <typename RecordFrame>
 bool verify_forward_particles(cue::ISceneRenderer &a_renderer, const Capture &a_primary,
@@ -1290,6 +1918,7 @@ bool verify_forward_particles(cue::ISceneRenderer &a_renderer, const Capture &a_
     CHECK((*sceneColor.try_value())[0] > (*sceneColor.try_value())[1] + 25);
     CHECK(*sceneColor.try_value() == *gameColor.try_value());
     CHECK((*previewColor.try_value())[1] > (*previewColor.try_value())[0] + 25);
+    CHECK(verify_particle_surface(a_snapshot, views, a_primary, a_secondary, render));
 
     auto shifted = *views.effectPreviewCamera;
     shifted.view.values[3][0] -= 10.0f;
@@ -1509,7 +2138,10 @@ bool verify_forward_particles(cue::ISceneRenderer &a_renderer, const Capture &a_
         const auto visible = red_pixels(a_primary);
         CHECK(visible > 2 && visible == red_pixels(a_secondary) && red_pixels(a_preview) > 2);
     }
-    return true;
+    CHECK(verify_particle_geometry(a_renderer, a_snapshot, views, a_primary, a_secondary, a_preview, render));
+    CHECK(verify_particle_history(a_snapshot, views, a_primary, a_secondary, a_preview, render));
+    CHECK(verify_particle_events(a_snapshot, views, a_primary, a_secondary, a_preview, render));
+    return verify_effect_authoring(a_snapshot, views, a_primary, a_secondary, a_preview, render);
 }
 
 /// @brief 同じセルに入る二つの Mesh が可視なときと隠れたときの画素を比較する
@@ -1613,6 +2245,55 @@ bool verify_gpu_occlusion_cells(cue::ISceneRenderer &a_renderer, const Capture &
         CHECK(unculledSecondary.has_value() && secondary.has_value() &&
               *unculledSecondary.try_value() == *secondary.try_value());
         std::puts("Two-stage meshlet Hi-Z matches both unculled views.");
+    }
+    return true;
+}
+
+/// @brief 同じ入力から異なる数の Meshlet を通し、GPU 枠を再利用した後も View 別に計測できるか確認する
+template <typename RecordFrame>
+bool verify_meshlet_statistics(cue::ISceneRenderer &a_renderer, const cue::dx12::DX12MainFrameGraph &a_graph,
+                               cue::SceneRenderSnapshot a_snapshot, std::uint64_t a_firstFrame, RecordFrame a_record)
+{
+    cue::SceneRenderViews views{true, true, *a_snapshot.camera};
+    views.geometryMode = cue::SceneGeometryMode::MeshShader;
+    views.indirectBuild = cue::SceneIndirectBuild::Gpu;
+    views.frustumCulling = cue::SceneFrustumCulling::Off;
+
+    // Cube は各 1 Meshlet。1 Group 64 個の境界をまたいで Scene に 90 個、Game に 45 個を映す
+    a_snapshot.objects.clear();
+    for (int repeat = 0; repeat < 45; ++repeat)
+    {
+        for (const auto x : {-0.65f, 0.65f, 5.5f})
+        {
+            a_snapshot.objects.push_back({cue::math::translation_matrix(cue::math::float3{x, 0, 0}),
+                                          std::string(cue::k_cubeMeshId)});
+        }
+    }
+    constexpr std::uint64_t k_latency = 2;
+    for (std::uint64_t index = 0; index < 5 + k_latency; ++index)
+    {
+        // AS なし、通常、三角形カリングあり、全件棄却、元の視点の順で同じ枠を上書きする
+        views.gpuMeshletFrustumCulling = index != 0;
+        views.gpuMeshletTriangleCulling = index == 2;
+        views.primaryCamera->view.values[3][0] = index == 3 ? -40.0f : 0.0f;
+        a_snapshot.camera->view.values[3][0] = index == 3 ? -40.0f : -5.5f;
+        const auto frame = a_firstFrame + index;
+        CHECK(a_renderer.publish_frame(frame, a_snapshot, views).has_value() && a_record(frame));
+        if (index < k_latency)
+        {
+            continue;
+        }
+        const auto sample = index - k_latency;
+        const auto performance = a_graph.performance();
+        for (const std::string_view name : {"MeshPass", "Secondary.MeshPass"})
+        {
+            const auto pass = std::ranges::find(performance.gpuPasses, name, &cue::GpuPassTiming::name);
+            CHECK(pass != performance.gpuPasses.end());
+            const auto &stats = pass->pipeline;
+            const auto visible = name == "MeshPass" ? 90 : 45;
+            const auto expected = sample == 0 ? 135 : (sample == 3 ? 0 : visible);
+            CHECK(stats.submittedMeshlets == 135 && stats.outputMeshlets == expected);
+        }
     }
     return true;
 }
@@ -1919,6 +2600,90 @@ bool verify_skeletal_animation(cue::ISceneRenderer &a_renderer, const Capture &a
     CHECK(sample(10, 0.0, fallback) && fallback == initial);
     a_snapshot.objects.front().animation = cue::AnimationPlaybackFrame{{1}};
     CHECK(sample(11, 0.0, mixedWalk) && mixedWalk == translated);
+
+    // GPU 常駐の静的区画を併用しても、選択輪郭が Scene 側だけで左右に追従する
+    a_snapshot.objects.front().animation.reset();
+    views.outlinedObject = 0;
+    const auto outline = [](const Capture &a_capture, bool a_right)
+    {
+        unsigned count = 0;
+        const auto left = a_right ? 32u : 0u;
+        for (auto x = left; x < left + 32u; ++x)
+        {
+            for (auto y = 18u; y < 46u; ++y)
+            {
+                const auto pixel = a_capture.pixel(x, y);
+                if (pixel.has_value())
+                {
+                    const auto &rgb = *pixel.try_value();
+                    if (rgb[0] > 248 && rgb[1] > 160 && rgb[1] < 172 && rgb[2] > 24 && rgb[2] < 37)
+                    {
+                        ++count;
+                    }
+                }
+            }
+        }
+        return count;
+    };
+    CHECK(sample(12, 0.0, bones));
+    CHECK(outline(a_scene, false) > 0 && outline(a_scene, true) == 0 && outline(a_game, false) == 0);
+    CHECK(sample(13, 0.5, bones));
+    CHECK(outline(a_scene, false) == 0 && outline(a_scene, true) > 0 && outline(a_game, true) == 0);
+    views.outlinedObject.reset();
+
+    // 基準姿勢は画面外だが、移動後の右端は画面内に入る。カリングなしの全画素と比較する
+    a_snapshot.objects.front().world.values[3][0] = -2.1f;
+    views.frustumCulling = cue::SceneFrustumCulling::Off;
+    CHECK(sample(14, 0.5, bones));
+    auto edge = a_scene.color_pixels();
+    auto inside = a_scene.pixel(4, 32);
+    auto outside = a_scene.center();
+    CHECK(edge.has_value() && inside.has_value() && outside.has_value() && *inside.try_value() != *outside.try_value());
+    views.frustumCulling = cue::SceneFrustumCulling::Cpu;
+    CHECK(sample(15, 0.5, bones));
+    auto clipped = a_scene.color_pixels();
+    auto other = a_game.color_pixels();
+    CHECK(clipped.has_value() && other.has_value() && *edge.try_value() == *clipped.try_value() &&
+          *edge.try_value() == *other.try_value());
+
+    // 背後の壁に投影し、同じ姿勢で影の ON / OFF を比較する。移動後は影の重心も右へ動く
+    a_snapshot.objects.front().world = cue::math::float4x4::identity();
+    a_snapshot.objects[1].world = cue::math::scale_matrix(cue::math::float3{5.0f, 3.0f, 0.1f}) *
+                                   cue::math::translation_matrix(cue::math::float3{0, 0, -1.1f});
+    constexpr float k_diagonal = 0.70710678f;
+    a_snapshot.ambientLight = cue::RenderAmbientLight{{1, 1, 1}, 0.08f};
+    a_snapshot.directionalLights = {{{k_diagonal, 0, -k_diagonal}, 0.9f, {1, 1, 1}}};
+    std::array<double, 2> centers{};
+    for (std::size_t i = 0; i < centers.size(); ++i)
+    {
+        a_snapshot.directionalLights[0].castsShadow = 0;
+        CHECK(sample(16 + i * 2, i * 0.5, bones));
+        auto light = a_scene.color_pixels();
+        a_snapshot.directionalLights[0].castsShadow = 1;
+        CHECK(sample(17 + i * 2, i * 0.5, bones));
+        auto shadow = a_scene.color_pixels();
+        auto secondary = a_game.color_pixels();
+        CHECK(light.has_value() && shadow.has_value() && secondary.has_value() &&
+              *shadow.try_value() == *secondary.try_value());
+        unsigned count = 0;
+        for (unsigned y = 28; y < 36; ++y)
+        {
+            for (unsigned x = 31; x < 63; ++x)
+            {
+                const auto offset = 4u * (64u * y + x);
+                if (std::to_integer<int>((*light.try_value())[offset + 2]) >
+                    std::to_integer<int>((*shadow.try_value())[offset + 2]) + 16)
+                {
+                    centers[i] += x;
+                    ++count;
+                }
+            }
+        }
+        CHECK(count > 8);
+        centers[i] /= count;
+    }
+    std::printf("Skinned shadow center x=%.2f -> %.2f\n", centers[0], centers[1]);
+    CHECK(centers[1] > centers[0] + 8.0);
     return true;
 }
 
@@ -2298,6 +3063,135 @@ bool verify_debug_views(cue::ISceneRenderer &a_renderer, const Capture &a_scene,
     return true;
 }
 
+/// @brief 小さな発光面が合焦時には輪郭を保ち、焦点を外すと一つのボケとして広がることを両 View で検査する
+template <class RecordFrame>
+bool verify_depth_of_field(cue::ISceneRenderer &a_renderer, const Capture &a_scene, const Capture &a_game,
+                           cue::SceneRenderSnapshot a_snapshot, RecordFrame a_record, std::uint64_t &a_frame)
+{
+    using cue::math::float3;
+    using cue::math::scale_matrix;
+    using cue::math::translation_matrix;
+    cue::SceneRenderViews views{true, true, *a_snapshot.camera};
+    auto &post = views.postProcess;
+    post.toneMapping = true;
+    const auto emissive = [](const char *a_id, float a_power)
+    {
+        cue::SceneMaterialDesc material{a_id, {0, 0, 0, 1}};
+        material.layers.emissive = {a_power, a_power, a_power};
+        return material;
+    };
+    CHECK(a_renderer.set_materials(std::array{emissive("light", 12.0f), emissive("dim", 0.8f),
+                                               emissive("background", 0.015f)}).has_value());
+    a_snapshot.ambientLight = cue::RenderAmbientLight{{0, 0, 0}, 0};
+    a_snapshot.objects.front().world = scale_matrix(float3{0.25f, 0.25f, 0.1f});
+    a_snapshot.objects.front().materialId = "light";
+    a_snapshot.objects.push_back({scale_matrix(float3{5, 5, 0.05f}) * translation_matrix(float3{0, 0, -0.5f}),
+                                  std::string(cue::k_cubeMeshId), "background"});
+    std::vector<std::byte> pixels;
+    const auto draw = [&]()
+    {
+        const auto frame = a_frame++;
+        CHECK(a_renderer.publish_frame(frame, a_snapshot, views).has_value() && a_record(frame));
+        auto scene = a_scene.color_pixels();
+        const auto game = a_game.color_pixels();
+        CHECK(scene.has_value() && game.has_value() && *scene.try_value() == *game.try_value());
+        pixels = scene.take_value();
+        return true;
+    };
+    const auto red = [&](unsigned a_x, unsigned a_y)
+    {
+        return std::to_integer<unsigned>(pixels[(a_y * a_scene.width + a_x) * 4]);
+    };
+
+    CHECK(draw());
+    const auto sharp = pixels;
+    const auto cx = a_scene.width / 2;
+    const auto cy = a_scene.height / 2;
+    CHECK(red(cx, cy) > 230 && red(cx + 2, cy) < 64);
+    post.aperture = 12;
+    post.focusDistance = 2.95f;
+    CHECK(draw());
+    CHECK(pixels == sharp);
+
+    // 各走査線の明部が中心線を通る連続区間で、縦にも途切れなければ孤立した光点や穴はない
+    unsigned previousArea = 0;
+    constexpr std::array k_cases{std::pair{10.0f, 3.0f}, std::pair{10.0f, 4.0f}, std::pair{5.0f, 12.0f},
+                                 std::pair{10.0f, 12.0f}, std::pair{10.0f, 24.0f}};
+    for (const auto &[distance, aperture] : k_cases)
+    {
+        post.focusDistance = distance;
+        post.aperture = aperture;
+        CHECK(draw());
+        CHECK(red(cx, cy) > 128 && red(0, 0) < 64);
+        unsigned area = 0;
+        unsigned rows = 0;
+        for (unsigned y = 0; y < a_scene.height; ++y)
+        {
+            unsigned count = 0;
+            unsigned first = a_scene.width;
+            for (unsigned x = 0; x < a_scene.width; ++x)
+            {
+                if (red(x, y) > 128)
+                {
+                    first = (std::min)(first, x);
+                    CHECK(x == first + count);
+                    ++count;
+                }
+            }
+            if (count > 0)
+            {
+                CHECK(red(cx, y) > 128 && (rows == 0 || red(cx, y - 1) > 128));
+                ++rows;
+                area += count;
+            }
+        }
+        std::printf("DoF focus=%.2f aperture=%.2f center=%u area=%u rows=%u\n", distance, aperture, red(cx, cy),
+                    area, rows);
+        CHECK(area > previousArea && rows > 4);
+        previousArea = area;
+    }
+    a_snapshot.objects.front().materialId = "dim";
+    CHECK(draw() && red(cx, cy) < 128);
+    a_snapshot.objects.front().materialId = "light";
+    post.aperture = 0;
+    CHECK(draw() && pixels == sharp);
+
+    // 縮小像の区画境界を通る前後で、ボケの重心が元の発光面から半画素以上ずれないことを確認する
+    const auto centerX = [&]()
+    {
+        const auto background = red(0, 0);
+        double moment = 0;
+        double total = 0;
+        for (unsigned y = 0; y < a_scene.height; ++y)
+        {
+            for (unsigned x = 0; x < a_scene.width; ++x)
+            {
+                const auto value = red(x, y);
+                if (value > background)
+                {
+                    moment += double(x) * (value - background);
+                    total += value - background;
+                }
+            }
+        }
+        return total > 0 ? moment / total : -1.0;
+    };
+    for (float offset : {0.09f, 0.12f})
+    {
+        a_snapshot.objects.front().world =
+            scale_matrix(float3{0.25f, 0.25f, 0.1f}) * translation_matrix(float3{offset, 0, 0});
+        post.aperture = 0;
+        CHECK(draw());
+        const auto sourceX = centerX();
+        post.aperture = 12;
+        CHECK(draw());
+        const auto blurredX = centerX();
+        std::printf("DoF center source=%.2f blurred=%.2f\n", sourceX, blurredX);
+        CHECK(sourceX > cx && std::abs(blurredX - sourceX) < 0.5);
+    }
+    return true;
+}
+
 /// @brief 色ごとに光の種類を分け、実際の投影・遮蔽と HDR の拡散を両 View で検査する
 template <class RecordFrame>
 bool verify_screen_effects(cue::ISceneRenderer &a_renderer, const Capture &a_scene, const Capture &a_game,
@@ -2542,6 +3436,14 @@ bool verify_weather(cue::ISceneRenderer &a_renderer, const Capture &a_scene, con
     const auto day = pixels;
     post.sunElevation = -45;
     CHECK(draw() && pixels != day);
+    // 時刻だけを変えて昼夜と光の向きの変化を確認する
+    weather.useSolarClock = true;
+    weather.solarHour = 12;
+    CHECK(draw());
+    const auto noon = pixels;
+    weather.solarHour = 0;
+    CHECK(draw() && pixels != noon);
+    weather.useSolarClock = false;
     post.sunElevation = 35;
     post.cloudCover = 0.85f;
     CHECK(draw() && pixels != day);
@@ -2551,6 +3453,39 @@ bool verify_weather(cue::ISceneRenderer &a_renderer, const Capture &a_scene, con
     post = {};
     CHECK(draw() && pixels == original);
 
+    // 視野中央の Cube を太陽が横切る。遮蔽境界と画面端で光量が段階的に変わることを調べる
+    post.lightShafts = 0.8f;
+    post.sunElevation = 0;
+    const auto shaftEnergy = [&](float a_azimuth)
+    {
+        weather.sunAzimuth = a_azimuth;
+        if (!draw())
+        {
+            return std::int64_t{-1};
+        }
+        std::int64_t energy = 0;
+        for (std::size_t i = 0; i < pixels.size(); ++i)
+        {
+            energy += std::to_integer<int>(pixels[i]) - std::to_integer<int>(original[i]);
+        }
+        return energy;
+    };
+    const auto hidden = shaftEnergy(0);
+    const auto partial = shaftEnergy(11.3f);
+    const auto visible = shaftEnergy(17);
+    const auto edge = shaftEnergy(28.5f);
+    const auto outside = shaftEnergy(32);
+    std::printf("Weather shafts hidden=%lld partial=%lld visible=%lld edge=%lld outside=%lld\n",
+                hidden, partial, visible, edge, outside);
+    CHECK(hidden == 0 && partial > 0 && visible > partial && edge > 0 && edge < visible && outside == 0);
+    post = {};
+    // 局所霧の球を視野外に移すと元の全画素に戻る
+    weather.localFogDensity = 1;
+    weather.localFogRadius = 5;
+    CHECK(draw() && pixels != original);
+    weather.localFogX = 10000;
+    CHECK(draw() && pixels == original);
+    post = {};
     // 背景画素には物体がないため、赤い点光源の変化は霧の散乱による
     post.fogDensity = 0.4f;
     post.fogFalloff = 0;
@@ -2614,8 +3549,14 @@ bool verify_weather(cue::ISceneRenderer &a_renderer, const Capture &a_scene, con
         CHECK(draw() && pixels != dry);
         const auto drops = pixels;
         weather.wetness = 1;
-        weather.splash = 1;
         CHECK(draw() && pixels != drops);
+        const auto wet = pixels;
+        weather.splash = 1;
+        CHECK(draw() && pixels != wet);
+        const auto splashes = pixels;
+        post.rain = 1;
+        CHECK(draw() && pixels != splashes);
+        post.rain = 0;
         a_snapshot.objects.push_back({scale_matrix(float3{40, 0.2f, 40}) * translation_matrix(float3{0, 25, 0}),
                                       std::string(cue::k_cubeMeshId)});
         CHECK(draw() && pixels == dry);
@@ -3024,6 +3965,7 @@ enum class RendererTest
     Particles,
     GpuOcclusionCells,
     Overdraw,
+    TriangleOrder,
     DebugViews,
     ShadingRate,
     RayLighting,
@@ -3134,7 +4076,7 @@ bool verify_optional_pipeline_recovery(cue::ISceneRenderer &a_renderer, cue::IPi
 /// @brief MeshPool の Cube を ExecuteIndirect で描き、位置・空 Frame・Depth・Resize の実画素を確認する
 bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test = RendererTest::Full,
                            cue::dx12::AdapterSelection a_adapter = cue::dx12::AdapterSelection::Warp,
-                           bool a_rayPost = false)
+                           bool a_rayPost = false, const EffectPreviewCapture *a_previewCapture = nullptr)
 {
     // CTest の時間切れでも最後に完了した段階と待機中の Frame を読めるよう、各行をすぐに配送する
     const auto started = std::chrono::steady_clock::now();
@@ -3174,8 +4116,8 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
         }
     }
     // Hi-Z は 4×4 画素と 8×8 スレッドの双方で端が欠けるサイズにする
-    const auto width = a_test == RendererTest::GpuOcclusionCells ? 97u : 64u;
-    const auto height = a_test == RendererTest::GpuOcclusionCells ? 79u : 64u;
+    const auto width = a_previewCapture ? 1280u : (a_test == RendererTest::GpuOcclusionCells ? 97u : 64u);
+    const auto height = a_previewCapture ? 720u : (a_test == RendererTest::GpuOcclusionCells ? 79u : 64u);
     CHECK(backend->create_swap_chain(*handle.try_value(), {width, height, 2, DXGI_FORMAT_R8G8B8A8_UNORM, false, false, false})
               .has_value());
     auto cube = cue::create_cube_mesh();
@@ -3185,7 +4127,10 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     const bool testsDebugViews = a_test == RendererTest::DebugViews;
     const bool testsMeshFilters = a_test == RendererTest::FilterMesh;
     const bool testsModernFilters = a_test == RendererTest::FilterModern;
-    auto rendererResult = a_test == RendererTest::GpuOcclusionCells || testsDebugViews || testsMeshFilters || a_rayPost
+    const bool testsMeshletStats = a_test == RendererTest::Overdraw && a_adapter != cue::dx12::AdapterSelection::Warp;
+    const bool usesEditorRenderer = a_test == RendererTest::GpuOcclusionCells || testsDebugViews ||
+                                    testsMeshFilters || testsMeshletStats || a_rayPost;
+    auto rendererResult = usesEditorRenderer
         ? cue::create_scene_renderer(*backend, cube.try_value())
         : cue::create_scene_renderer(*backend, cube.try_value(), cue::k_textureDataByteLimit);
     CHECK(rendererResult.has_value());
@@ -3214,18 +4159,19 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     }
     const bool usesPost = a_rayPost || testsFilters || a_test == RendererTest::PostProcess ||
                           a_test == RendererTest::Weather;
+    constexpr std::array k_sceneClearColor{0.02f, 0.03f, 0.04f, 1.0f};
     const auto createGraph = [&]
     {
         cue::dx12::DX12MainFrameGraphConfig config;
         // Editor と同じく HDR から主 View へ書き戻す場合の初回 Alias 初期化も検査する
         config.isFinalColorClearEnabled = !usesPost;
-        config.collectPipelineStatistics = a_test == RendererTest::Overdraw;
+        config.collectPipelineStatistics = a_test == RendererTest::Overdraw || a_test == RendererTest::TriangleOrder;
         if (a_test == RendererTest::AlphaMask)
         {
             // 再利用を止めても FrameGraph が同じ画素を生成できることを調べる
             config.reuseBudgetBytes = 0;
         }
-        config.clearColor = {0.02f, 0.03f, 0.04f, 1.0f};
+        config.clearColor = k_sceneClearColor;
         if (a_test == RendererTest::Vignette)
         {
             config.clearColor = {0.4f, 0.5f, 0.6f, 1.0f};
@@ -3240,13 +4186,13 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
                 .enableDeferred = testsDebugViews || usesPost || a_test == RendererTest::PointShadows ||
                                   a_test == RendererTest::RayLighting,
                 .enableModern = (testsDebugViews || testsModernFilters) && renderer->supports_modern(),
-                .enableMeshShader = (testsDebugViews || testsMeshFilters || a_test == RendererTest::GpuOcclusionCells) &&
-                                    renderer->supports_mesh_shader(),
+                .enableMeshShader = (testsDebugViews || testsMeshFilters || testsMeshletStats ||
+                                     a_test == RendererTest::GpuOcclusionCells) && renderer->supports_mesh_shader(),
                 .enableEffectPreview = a_test == RendererTest::Particles,
                 .enablePostProcessing = testsDebugViews || usesPost,
                 .enableRayLighting = a_test == RendererTest::RayLighting,
                 .enablePrimaryPicking = testsDebugViews || a_test == RendererTest::Picking,
-                .enableShadowAtlas = a_test != RendererTest::Particles && a_test != RendererTest::SkeletalAnimation});
+                .enableShadowAtlas = a_test != RendererTest::Particles});
             if (!added.has_value())
             {
                 return cue::Result<void>::failure(*added.try_error());
@@ -3274,9 +4220,34 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     }
     CHECK(graphResult.has_value());
     auto graph = graphResult.take_value();
+    if (a_test == RendererTest::PostProcess)
+    {
+        // 両 View の HDR だけが背景色を引き継ぎ、補助描画先は初回の Clear と同じゼロを登録する
+        const auto &resources = graph->plan().resources();
+        for (const auto *name : {"Scene.Hdr", "Secondary.Hdr", "Scene.Motion", "Secondary.Motion",
+                                 "Scene.PostSurface", "Secondary.PostSurface", "Scene.IndirectShare",
+                                 "Secondary.IndirectShare"})
+        {
+            const auto target = std::ranges::find(resources, name, &cue::FrameGraphResourcePlan::name);
+            CHECK(target != resources.end());
+            const bool isHdr = std::string_view{name}.ends_with(".Hdr");
+            const auto expected = isHdr ? k_sceneClearColor : std::array<float, 4>{};
+            if (target->textureDesc.clearColor != expected)
+            {
+                std::fprintf(stderr, "Unexpected clear color for %s\n", name);
+                return false;
+            }
+        }
+    }
     progress("initial graph ready");
     auto record = [&](std::uint64_t a_frame) -> bool
     {
+        // FrameController を通らない試験でも EffectWork と GPU Pass に同じ論理 Frame を与える
+        cue::TimingTraceFrame traceFrame(a_frame);
+        if (a_test == RendererTest::Particles)
+        {
+            cue::mark_tracy_frame(a_frame);
+        }
         progress("record and submit", a_frame);
         auto result = renderer->render_frame(
             a_frame,
@@ -3329,6 +4300,10 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
         {
             CHECK(verify_forward_alpha_mask(*renderer, capture, secondary, std::move(base), record));
         }
+        else if (a_previewCapture)
+        {
+            CHECK(capture_effect_preview(*a_previewCapture, *renderer, effectPreview, std::move(base), record));
+        }
         else if (a_test == RendererTest::Particles)
         {
             CHECK(verify_forward_particles(*renderer, capture, secondary, effectPreview, std::move(base), record));
@@ -3347,6 +4322,59 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
         {
             CHECK(verify_debug_views(*renderer, capture, secondary, std::move(base), record));
         }
+        else if (a_test == RendererTest::TriangleOrder)
+        {
+            // 同じ一つの Material 区画で、頂点再利用のみと Overdraw 最適化の実画素と GPU 統計を比較する
+            auto baseline = cue::MeshData::create(cue::tests::layered_triangles());
+            auto optimized = cue::MeshData::create(cue::tests::layered_triangles());
+            CHECK(baseline.has_value() && optimized.has_value());
+            const auto count = baseline.try_value()->index_count();
+            CHECK(baseline.try_value()->optimize_triangle_order(0, count, cue::MeshTriangleOrder::VertexCache).has_value());
+            CHECK(optimized.try_value()->optimize_triangle_order(0, count,
+                cue::MeshTriangleOrder::VertexCacheAndOverdraw).has_value());
+            const std::array models{
+                cue::SceneMeshDesc{"fbdf26ca-3407-4a21-b77a-98138e213463",
+                    std::make_shared<const cue::MeshData>(baseline.take_value())},
+                cue::SceneMeshDesc{"fbdf26ca-3407-4a21-b77a-98138e213464",
+                    std::make_shared<const cue::MeshData>(optimized.take_value())}};
+            CHECK(renderer->set_meshes(models).has_value());
+            cue::SceneRenderViews views{true, true, *base.camera};
+            std::vector<std::byte> reference;
+            constexpr std::uint64_t k_latency = 2;
+            for (std::uint64_t frame = 0; frame < 4 + k_latency; ++frame)
+            {
+                base.objects[0].meshId = models[frame % 2].assetId;
+                auto published = renderer->publish_frame(frame, base, views);
+                if (!published.has_value())
+                {
+                    std::fprintf(stderr, "Triangle order publish: %s\n", published.try_error()->operation.c_str());
+                }
+                CHECK(published.has_value() && record(frame));
+                const auto image = capture.color_pixels();
+                const auto game = secondary.color_pixels();
+                CHECK(image.has_value() && game.has_value());
+                if (frame == 0)
+                {
+                    const auto center = capture.center();
+                    const auto corner = capture.pixel(0, 0);
+                    CHECK(center.has_value() && corner.has_value() && *center.try_value() != *corner.try_value());
+                    reference = *image.try_value();
+                }
+                CHECK(reference == *image.try_value() && reference == *game.try_value());
+                if (frame >= k_latency)
+                {
+                    const auto performance = graph->performance();
+                    const auto pass = std::ranges::find(performance.gpuPasses, "MeshPass", &cue::GpuPassTiming::name);
+                    CHECK(pass != performance.gpuPasses.end());
+                    const auto &stats = pass->pipeline;
+                    CHECK(stats.inputPrimitives == count / 3 && stats.inputVertices == count &&
+                          stats.vertexInvocations > 0 && stats.pixelInvocations > 0);
+                    std::printf("Triangle order %s: IA=%lld triangles=%lld VS=%lld PS=%lld\n",
+                                (frame - k_latency) % 2 == 0 ? "cache" : "cache+overdraw", stats.inputVertices,
+                                stats.inputPrimitives, stats.vertexInvocations, stats.pixelInvocations);
+                }
+            }
+        }
         else if (a_test == RendererTest::Overdraw)
         {
             // 同じ投影面積の Cube を奥から並べ、深度分割だけを変えて実画素と GPU 統計を比較する
@@ -3363,7 +4391,8 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
                 base.objects.push_back({world, std::string(cue::k_cubeMeshId)});
             }
             std::vector<std::byte> reference;
-            for (std::uint64_t index = 0; index < 6; ++index)
+            constexpr std::uint64_t k_overdrawFrames = 6;
+            for (std::uint64_t index = 0; index < k_overdrawFrames; ++index)
             {
                 views.useLogDepthBatches = (index & 1) != 0;
                 views.indirectBuild = (index & 2) != 0 ? cue::SceneIndirectBuild::Cpu : cue::SceneIndirectBuild::Gpu;
@@ -3386,11 +4415,15 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
                     CHECK(stats.inputPrimitives == 7 * 12 && stats.inputVertices == 7 * 36 &&
                           stats.vertexInvocations > 0 && stats.pixelInvocations > 0);
                     CHECK(stats.submittedInstances == 7 && stats.candidateInstances == 7 &&
-                          stats.submittedTriangles == 84 && stats.submittedMeshlets == 0);
+                          stats.submittedTriangles == 84 && stats.submittedMeshlets == 0 && stats.outputMeshlets == 0);
                     std::printf("Overdraw %s %s: IA=%lld triangles=%lld VS=%lld PS=%lld\n", index < 4 ? "GPU" : "CPU",
                                 views.useLogDepthBatches ? "log" : "NDC", stats.inputVertices,
                                 stats.inputPrimitives, stats.vertexInvocations, stats.pixelInvocations);
                 }
+            }
+            if (testsMeshletStats && renderer->supports_mesh_shader())
+            {
+                CHECK(verify_meshlet_statistics(*renderer, *graph, std::move(base), k_overdrawFrames, record));
             }
         }
         else if (a_test == RendererTest::ShadingRate)
@@ -3651,6 +4684,7 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
                 texture->data.bytes.assign(bytes.begin(), bytes.end());
                 return texture;
             };
+            CHECK(verify_depth_of_field(*renderer, capture, secondary, base, record, frame));
             CHECK(verify_screen_effects(*renderer, capture, secondary, base, record, frame));
             // 同じ投影材質を両 View に適用し、範囲外・裏面・退化した箱に投影しないことを確認する
             cue::SceneMaterialDesc sticker{"projector", {1, 0, 0, 1}};
@@ -3823,6 +4857,49 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
             CHECK(check_pixel(secondary.pixel(80, 56), *odd.try_value()));
             post.temporalSmoothing = false;
             CHECK(render());
+
+            // 不完全な 4×4 区画を含む一様な発光面で、最大半径でも余白の色を混ぜない
+            post = {};
+            post.renderScale = 0.75f;
+            post.aperture = 24;
+            post.focusDistance = 100;
+            base.directionalLights.clear();
+            base.ambientLight = cue::RenderAmbientLight{{0, 0, 0}, 0};
+            cue::SceneMaterialDesc uniform{"uniform", {0, 0, 0, 1}};
+            uniform.layers.emissive = {1, 0.5f, 0.25f};
+            CHECK(renderer->set_materials(std::array{uniform}).has_value());
+            base.objects.front().materialId = uniform.assetId;
+            base.objects.front().world = cue::math::scale_matrix(cue::math::float3{10, 10, 0.1f});
+            CHECK(render());
+            for (const auto x : {0u, 80u})
+            {
+                for (const auto y : {0u, 56u})
+                {
+                    CHECK(check_pixel(capture.pixel(x, y), {255, 188, 137, 255}));
+                    CHECK(check_pixel(secondary.pixel(x, y), {255, 188, 137, 255}));
+                }
+            }
+
+            // 内部幅 61 の最終列にだけ発光面を置き、端の区画が半径境界で急に現れないことを確認する
+            uniform.layers.emissive = {0.015f, 0.015f, 0.015f};
+            cue::SceneMaterialDesc strip{"strip", {0, 0, 0, 1}};
+            strip.layers.emissive = {12, 12, 12};
+            CHECK(renderer->set_materials(std::array{uniform, strip}).has_value());
+            base.objects.push_back({cue::math::scale_matrix(cue::math::float3{0.045f, 6, 0.01f}) *
+                                        cue::math::translation_matrix(cue::math::float3{1.614f, 0, 1}),
+                                    std::string(cue::k_cubeMeshId), strip.assetId});
+            post.toneMapping = true;
+            unsigned previous = 0;
+            for (float radius : {0.0f, 10.5f, 11.0f, 11.5f})
+            {
+                post.aperture = radius;
+                CHECK(render());
+                const auto edge = capture.pixel(64, 28);
+                CHECK(edge.has_value() && check_pixel(secondary.pixel(64, 28), *edge.try_value()));
+                const auto red = (*edge.try_value())[0];
+                CHECK(red > previous);
+                previous = red;
+            }
         }
         else if (a_test == RendererTest::Vignette)
         {
@@ -5756,6 +6833,25 @@ int wmain(int a_count, wchar_t **a_args)
 {
     if (a_count == 1)
         return verify_scene_renderer(nullptr) ? 0 : 1;
+    if (a_count == 4 && std::wstring_view{a_args[1]} == L"--effect-preview")
+    {
+        auto sourceText = cue::utf16_to_utf8(a_args[2]);
+        auto outputText = cue::utf16_to_utf8(a_args[3]);
+        if (!sourceText.has_value() || !outputText.has_value())
+        {
+            return 2;
+        }
+        auto source = cue::Path::create(*sourceText.try_value());
+        auto output = cue::Path::create(*outputText.try_value());
+        if (!source.has_value() || !output.has_value() || source.try_value()->extension() != ".cuefx" ||
+            output.try_value()->extension() != ".bmp")
+        {
+            return 2;
+        }
+        const EffectPreviewCapture preview{source.take_value(), output.take_value()};
+        return verify_scene_renderer(nullptr, RendererTest::Particles, cue::dx12::AdapterSelection::HardwarePreferred,
+                                     false, &preview) ? 0 : 1;
+    }
     if (a_count != 2)
         return 2;
     if (std::wstring_view{a_args[1]} == L"--filter-modern")
@@ -5780,6 +6876,12 @@ int wmain(int a_count, wchar_t **a_args)
     {
         return verify_scene_renderer(nullptr, RendererTest::Full,
                                      cue::dx12::AdapterSelection::HardwarePreferred) ? 0 : 1;
+    }
+    if (std::wstring_view{a_args[1]} == L"--triangle-order" || std::wstring_view{a_args[1]} == L"--triangle-order-hardware")
+    {
+        const auto adapter = std::wstring_view{a_args[1]} == L"--triangle-order" ? cue::dx12::AdapterSelection::Warp :
+            cue::dx12::AdapterSelection::HardwarePreferred;
+        return verify_scene_renderer(nullptr, RendererTest::TriangleOrder, adapter) ? 0 : 1;
     }
     if (std::wstring_view{a_args[1]} == L"--overdraw" || std::wstring_view{a_args[1]} == L"--overdraw-hardware")
     {

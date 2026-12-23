@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <utility>
 #include <vector>
 
 #if !defined(CUE_SHIPPING)
@@ -210,6 +211,11 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
 {
     using RecordResult = Result<void>;
     a_prepared.planId = 0;
+    // エラーで途中の内容が残っても記録・再利用の双方を拒否する
+    const auto previousPlan = std::exchange(a_prepared.cachedPlanId, 0);
+    a_prepared.reusedBindings = 0;
+    a_prepared.validatedBindings = 0;
+    a_prepared.convertedBarriers = 0;
     if (!a_resources.matches_plan(a_plan) || a_context.state() != CommandState::Recording ||
         !a_context.command_list() || a_plan.passes().size() > (std::numeric_limits<UINT>::max)())
     {
@@ -232,7 +238,28 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
     }
     try
     {
-        a_prepared.resources.assign(a_plan.resources().size(), nullptr);
+        const auto count = a_plan.resources().size();
+        const bool reuse = previousPlan == a_plan.id() && commandDevice.Get() == a_prepared.device &&
+                           a_prepared.resources.size() == count && a_prepared.generations.size() == count;
+        if (!reuse)
+        {
+            a_prepared.resources.assign(count, nullptr);
+            a_prepared.generations.assign(count, 0);
+        }
+        a_prepared.changed.assign(count, false);
+        const auto needsValidation = [&](std::size_t a_index, ID3D12Resource *a_native, std::uint64_t a_generation)
+        {
+            if (reuse && a_generation && a_prepared.generations[a_index] == a_generation &&
+                a_prepared.resources[a_index] == a_native)
+            {
+                ++a_prepared.reusedBindings;
+                return false;
+            }
+            a_prepared.changed[a_index] = true;
+            a_prepared.generations[a_index] = a_generation;
+            ++a_prepared.validatedBindings;
+            return true;
+        };
         a_prepared.hasBinding.assign(a_plan.resources().size(), false);
         // 論理 Resource の順序で Native Pointer の参照表を作る
         for (std::size_t index = 0; index < a_plan.resources().size(); ++index)
@@ -251,9 +278,8 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
                     return RecordResult::failure(
                         {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.transient"});
                 }
-                Microsoft::WRL::ComPtr<ID3D12Device> resourceDevice;
-                if (FAILED(transient->resource()->GetDevice(IID_PPV_ARGS(&resourceDevice))) ||
-                    resourceDevice.Get() != commandDevice.Get())
+                if (needsValidation(index, transient->resource(), transient->generation()) &&
+                    !transient->belongs_to(commandDevice.Get()))
                 {
                     return RecordResult::failure(
                         {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.transient_device"});
@@ -271,18 +297,21 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
                 return RecordResult::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.binding"});
             }
             // 複数の論理 Handle が同じ Native Resource を指すと State 計画が分岐する
-            for (const auto *bound : a_prepared.resources)
+            for (std::size_t index = 0; index < count; ++index)
             {
-                if (bound == binding.resource)
+                // 未確認の外部 Slot に残る前回の Pointer は重複判定から除く
+                if ((!a_plan.resources()[index].isImported || a_prepared.hasBinding[index]) &&
+                    a_prepared.resources[index] == binding.resource)
                 {
                     return RecordResult::failure(
                         {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.duplicate_resource"});
                 }
             }
             Microsoft::WRL::ComPtr<ID3D12Device> resourceDevice;
-            if (FAILED(binding.resource->GetDevice(IID_PPV_ARGS(&resourceDevice))) ||
-                resourceDevice.Get() != commandDevice.Get() ||
-                !matches_resource(a_plan.resources()[binding.handle.index], *binding.resource))
+            if (needsValidation(binding.handle.index, binding.resource, binding.generation) &&
+                (FAILED(binding.resource->GetDevice(IID_PPV_ARGS(&resourceDevice))) ||
+                 resourceDevice.Get() != commandDevice.Get() ||
+                 !matches_resource(a_plan.resources()[binding.handle.index], *binding.resource)))
             {
                 return RecordResult::failure(
                     {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.external_resource"});
@@ -300,74 +329,56 @@ Result<void> DX12FrameGraphExecutor::prepare(const FrameGraphPlan &a_plan, DX12F
             }
         }
 
-        a_prepared.before.resize(a_plan.passes().size());
-        a_prepared.after.resize(a_plan.passes().size());
-        a_prepared.initial.clear();
-        a_prepared.final.clear();
-        // 確保済みの Barrier 配列を再利用し、今回の内容へ置き換える
-        for (auto &barriers : a_prepared.before)
-            barriers.clear();
-        for (auto &barriers : a_prepared.after)
-            barriers.clear();
-        // 各 Pass の前後に必要な遷移を Native Barrier へ変換する
-        for (std::size_t index = 0; index < a_plan.passes().size(); ++index)
+        if (!reuse || a_prepared.validatedBindings != 0)
         {
-            if (a_plan.passes()[index].handle.graphId != graphId ||
-                a_plan.passes()[index].barriersBefore.size() > (std::numeric_limits<UINT>::max)() ||
-                a_plan.passes()[index].barriersAfter.size() > (std::numeric_limits<UINT>::max)() ||
-                a_resources.barriers_before_pass(index).size() > (std::numeric_limits<UINT>::max)())
+            // Plan が同じなら変更された実体を参照する Barrier だけ差し替える
+            const auto convert = [&](const std::vector<FrameGraphBarrierPlan> &a_source,
+                                     std::vector<D3D12_RESOURCE_BARRIER> &a_target)
             {
-                return RecordResult::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.pass"});
-            }
-            for (const auto &barrier : a_plan.passes()[index].barriersBefore)
-            {
-                D3D12_RESOURCE_BARRIER native{};
-                if (!native_barrier(barrier, a_prepared.resources, graphId, native))
+                if (a_source.size() > (std::numeric_limits<UINT>::max)())
                 {
-                    return RecordResult::failure(
-                        {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.barrier"});
+                    return false;
                 }
-                a_prepared.before[index].push_back(native);
-            }
-            for (const auto &barrier : a_plan.passes()[index].barriersAfter)
-            {
-                D3D12_RESOURCE_BARRIER native{};
-                if (!native_barrier(barrier, a_prepared.resources, graphId, native))
+                a_target.resize(a_source.size());
+                for (std::size_t index = 0; index < a_source.size(); ++index)
                 {
-                    return RecordResult::failure(
-                        {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.barrier_after"});
+                    const auto &planned = a_source[index];
+                    if (planned.resource.index >= count)
+                    {
+                        return false;
+                    }
+                    if (!reuse || a_prepared.changed[planned.resource.index])
+                    {
+                        a_target[index] = {};
+                        if (!native_barrier(planned, a_prepared.resources, graphId, a_target[index]))
+                        {
+                            return false;
+                        }
+                        ++a_prepared.convertedBarriers;
+                    }
                 }
-                a_prepared.after[index].push_back(native);
-            }
-        }
-        if (a_plan.final_barriers().size() > (std::numeric_limits<UINT>::max)())
-        {
-            return RecordResult::failure(
-                {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.final_barrier_count"});
-        }
-        // 外部資源の復帰と Present に必要な最終 Barrier を変換する
-        for (const auto &barrier : a_plan.final_barriers())
-        {
-            D3D12_RESOURCE_BARRIER native{};
-            if (!native_barrier(barrier, a_prepared.resources, graphId, native))
+                return true;
+            };
+            a_prepared.before.resize(a_plan.passes().size());
+            a_prepared.after.resize(a_plan.passes().size());
+            for (std::size_t index = 0; index < a_plan.passes().size(); ++index)
             {
-                return RecordResult::failure(
-                    {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.final_barrier"});
+                const auto &pass = a_plan.passes()[index];
+                if (pass.handle.graphId != graphId ||
+                    a_resources.barriers_before_pass(index).size() > (std::numeric_limits<UINT>::max)() ||
+                    !convert(pass.barriersBefore, a_prepared.before[index]) ||
+                    !convert(pass.barriersAfter, a_prepared.after[index]))
+                {
+                    return RecordResult::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.record.pass"});
+                }
             }
-            a_prepared.final.push_back(native);
-        }
-
-        // Graph 開始前に必要な初期遷移も同じ形式へ変換する
-        for (const auto &barrier : a_plan.initial_barriers())
-        {
-            D3D12_RESOURCE_BARRIER native{};
-            if (!native_barrier(barrier, a_prepared.resources, graphId, native))
+            if (!convert(a_plan.final_barriers(), a_prepared.final) ||
+                !convert(a_plan.initial_barriers(), a_prepared.initial))
             {
-                return RecordResult::failure(
-                    {ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.prepare.initial_barrier"});
+                return RecordResult::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphExecutor.prepare.boundary"});
             }
-            a_prepared.initial.push_back(native);
         }
+        a_prepared.cachedPlanId = a_plan.id();
         a_prepared.planId = a_plan.id();
         a_prepared.device = commandDevice.Get();
         return RecordResult::success();

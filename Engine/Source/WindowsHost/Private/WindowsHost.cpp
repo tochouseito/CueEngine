@@ -312,21 +312,26 @@ class WindowsHost::State final
     mutable std::mutex timingMutex;
     ProfileMetric presentTimings = profiler.create_metric("Host.Present");
     std::unique_ptr<GpuFrameQueue> gpuFrames;
-    ProfileMetric gpuQueueWaitTimings = profiler.create_metric("Host.GpuQueueWait");
+    WaitMetric gpuQueueWaitTimings{profiler.create_metric("Host.GpuQueueWait"),
+                                   profiler.create_metric("Host.GpuQueueBlocked")};
     std::uint32_t peakGpuFrames = 0;
     std::uint32_t gpuFrameCount = 2;
     std::uint32_t unfinishedGpuFrames = 0;
     bool isPredictionEnabled = false;
-    ProfileMetric presentationReadyWaitTimings = profiler.create_metric("Host.PresentationReady");
+    WaitMetric presentationReadyWaitTimings{profiler.create_metric("Host.PresentationReady"),
+                                            profiler.create_metric("Host.PresentationReadyBlocked")};
     ProfileMetric presentIntervalTimings = profiler.create_metric("Host.PresentInterval");
     ProfileMetric displayIntervalTimings = profiler.create_metric("Host.DisplayInterval");
     PresentationTiming presentationTiming;
     ProfileMetric presentApiTimings = profiler.create_metric("Host.PresentApi");
     ProfileMetric presentationStatisticsTimings = profiler.create_metric("Host.PresentationStatistics");
     ProfileMetric admissionWaitTimings = profiler.create_metric("Host.AdmissionWait");
-    ProfileMetric mainGpuWaitTimings = profiler.create_metric("Host.MainGpuWait");
-    ProfileMetric mainPresentationWaitTimings = profiler.create_metric("Host.MainPresentationWait");
-    ProfileMetric mainResourceWaitTimings = profiler.create_metric("Host.MainResourceWait");
+    WaitMetric mainGpuWaitTimings{profiler.create_metric("Host.MainGpuWait"),
+                                  profiler.create_metric("Host.MainGpuBlocked")};
+    WaitMetric mainPresentationWaitTimings{profiler.create_metric("Host.MainPresentationWait"),
+                                           profiler.create_metric("Host.MainPresentationBlocked")};
+    WaitMetric mainResourceWaitTimings{profiler.create_metric("Host.MainResourceWait"),
+                                       profiler.create_metric("Host.MainResourceBlocked")};
     InputLatencySamples inputLatency{&profiler};
     struct FrameInput final
     {
@@ -343,7 +348,7 @@ class WindowsHost::State final
     {
         State &state;
         std::chrono::steady_clock::time_point started = state.clock->now();
-        std::chrono::nanoseconds gpu{}, presentation{}, resources{};
+        std::optional<std::chrono::nanoseconds> gpu, presentation, resources;
         /// @brief Pump に戻る早期 return でも未計測の待機を残さない
         ~AdmissionSample()
         {
@@ -357,7 +362,7 @@ class WindowsHost::State final
     };
 
     /// @brief 最古の Frame を覆う Graphics Fence の通知を待つ。Main は Message でも復帰する
-    [[nodiscard]] Result<bool> wait_for_gpu(bool a_isMain)
+    [[nodiscard]] Result<bool> wait_for_gpu(bool a_isMain, std::optional<std::chrono::nanoseconds> &a_elapsed)
     {
         // 再利用を妨げている最古の GPU 提出の完了点を選ぶ
         const auto *completion = gpuFrames->oldest_completion();
@@ -366,7 +371,16 @@ class WindowsHost::State final
         {
             return Result<bool>::failure({ErrorCategory::InvalidState, "WindowsHost.gpu_wait.completion"});
         }
-        return queue->wait_for_fence_for(completion->fence_value(), std::chrono::milliseconds(1), a_isMain);
+        // 空き確認後に完了した Fence は除き、同じ Frame の有限待機の再試行を一件にまとめる
+        bool didWait = false;
+        const auto started = clock->now();
+        auto result = queue->wait_for_fence_for(completion->fence_value(), std::chrono::milliseconds(1), a_isMain,
+                                                &didWait);
+        if (didWait)
+        {
+            a_elapsed = a_elapsed.value_or(std::chrono::nanoseconds::zero()) + (clock->now() - started);
+        }
+        return result;
     }
 
     /// @brief 最新の ClientSize を保持し、旧寸法への追加提出を停止する
@@ -429,13 +443,13 @@ class WindowsHost::State final
             }
             // 論理 Frame ID を GPU 資源の循環枠へ対応付ける
             const auto frameSlot = static_cast<std::uint32_t>(a_frameIndex % a_frameCount);
-            const auto waitStarted = clock->now();
+            std::optional<std::chrono::nanoseconds> gpuWait;
             std::optional<Error> waitFailure;
             // GPU 未完了数の上限まで空きができるのを待つ
             auto available = gpuFrames->wait_for_slot(
                 [&]()
                 {
-                    auto waited = wait_for_gpu(false);
+                    auto waited = wait_for_gpu(false, gpuWait);
                     if (!waited.has_value())
                     {
                         waitFailure = *waited.try_error();
@@ -448,7 +462,7 @@ class WindowsHost::State final
                 });
             {
                 std::lock_guard lock(timingMutex);
-                gpuQueueWaitTimings.add(clock->now() - waitStarted);
+                gpuQueueWaitTimings.add(gpuWait);
                 unfinishedGpuFrames = gpuFrames->pending();
             }
             if (waitFailure)
@@ -464,12 +478,19 @@ class WindowsHost::State final
                 return Result<void>::success();
             }
             // 記録開始前に SwapChain の表示枠を取得する
-            const auto readyStarted = clock->now();
-            auto ready = swapChain->wait_for_frame(
-                a_stopToken, [&]() { return isRenderStopped.load() || isPresentationSuspended.load(); });
+            // Waitable 無効・取得済み・即時通知は待機に含めず、未準備時だけ通知を待つ
+            const auto canceled = [&]() { return isRenderStopped.load() || isPresentationSuspended.load(); };
+            std::optional<std::chrono::nanoseconds> presentationWait;
+            auto ready = swapChain->wait_for_frame(a_stopToken, canceled, true);
+            if (ready.has_value() && !*ready.try_value() && !a_stopToken.stop_requested() && !canceled())
+            {
+                const auto started = clock->now();
+                ready = swapChain->wait_for_frame(a_stopToken, canceled);
+                presentationWait = clock->now() - started;
+            }
             {
                 std::lock_guard lock(timingMutex);
-                presentationReadyWaitTimings.add(clock->now() - readyStarted);
+                presentationReadyWaitTimings.add(presentationWait);
             }
             if (!ready.has_value())
             {
@@ -1324,7 +1345,12 @@ Result<void> WindowsHost::initialize()
              return timing.lastRefresh + timing.refreshInterval * intervals;
          },
          // 再構成後の Waitable 有効状態を待機計画へ通知する
-         [state]() { return state->dx12Backend->get_swap_chain()->is_waitable_enabled(); }},
+         [state]() { return state->dx12Backend->get_swap_chain()->is_waitable_enabled(); },
+         [state](std::stop_token a_token)
+         {
+             // 単一 Thread の Present 後も固定 Sleep にせず、表示通知と Window Message の両方で復帰する
+             return state->dx12Backend->get_swap_chain()->wait_for_frame(a_token, {}, false, true);
+         }},
         // 固定更新 Callback と描画用 Snapshot の生成 Callback を渡す
         m_config.callbacks.simulationUpdate, m_config.callbacks.prepareFrame);
     if (!runtimeResult.has_value())
@@ -1625,8 +1651,7 @@ Result<bool> WindowsHost::step()
             const auto waitStarted = m_state->clock->now();
             if (!*gpuReady.try_value())
             {
-                auto waited = m_state->wait_for_gpu(true);
-                admission.gpu = m_state->clock->now() - waitStarted;
+                auto waited = m_state->wait_for_gpu(true, admission.gpu);
                 if (!waited.has_value())
                 {
                     return Result<bool>::failure(*waited.try_error());
@@ -1643,8 +1668,7 @@ Result<bool> WindowsHost::step()
             }
             else if (m_state->gpuFrames->oldest_completion())
             {
-                auto waited = m_state->wait_for_gpu(true);
-                admission.resources = m_state->clock->now() - waitStarted;
+                auto waited = m_state->wait_for_gpu(true, admission.resources);
                 if (!waited.has_value())
                 {
                     return Result<bool>::failure(*waited.try_error());
@@ -1946,7 +1970,14 @@ Result<void> WindowsHost::apply_pending_settings()
     m_state->request_resize(m_state->requestedSize);
     {
         std::lock_guard lock(m_state->timingMutex);
+        // 表示条件を切り替えた後の最初の標本へ、旧条件の待機分布を持ち込まない
         m_state->presentTimings.reset();
+        m_state->presentApiTimings.reset();
+        m_state->presentationStatisticsTimings.reset();
+        m_state->admissionWaitTimings.reset();
+        m_state->mainGpuWaitTimings.reset();
+        m_state->mainPresentationWaitTimings.reset();
+        m_state->mainResourceWaitTimings.reset();
         m_state->gpuQueueWaitTimings.reset();
         m_state->peakGpuFrames = 0;
         m_state->unfinishedGpuFrames = 0;
@@ -2041,16 +2072,21 @@ Result<MainFrameGraphPerformance> WindowsHost::graph_performance() const
         // Graph Lock は解放済み。Host の値と Profiler の小さな集計結果を一緒に取得する
         std::lock_guard lock(m_state->timingMutex);
         performance.present = m_state->presentTimings.statistics();
-        performance.gpuQueueWait = m_state->gpuQueueWaitTimings.statistics();
-        performance.presentationReadyWait = m_state->presentationReadyWaitTimings.statistics();
+        performance.gpuQueueWait = m_state->gpuQueueWaitTimings.checks.statistics();
+        performance.gpuQueueBlocked = m_state->gpuQueueWaitTimings.waits.statistics();
+        performance.presentationReadyWait = m_state->presentationReadyWaitTimings.checks.statistics();
+        performance.presentationReadyBlocked = m_state->presentationReadyWaitTimings.waits.statistics();
         performance.presentInterval = m_state->presentIntervalTimings.statistics();
         performance.displayInterval = m_state->displayIntervalTimings.statistics();
         performance.presentApi = m_state->presentApiTimings.statistics();
         performance.presentationStatistics = m_state->presentationStatisticsTimings.statistics();
         performance.admissionWait = m_state->admissionWaitTimings.statistics();
-        performance.mainGpuWait = m_state->mainGpuWaitTimings.statistics();
-        performance.mainPresentationWait = m_state->mainPresentationWaitTimings.statistics();
-        performance.mainResourceWait = m_state->mainResourceWaitTimings.statistics();
+        performance.mainGpuWait = m_state->mainGpuWaitTimings.checks.statistics();
+        performance.mainGpuBlocked = m_state->mainGpuWaitTimings.waits.statistics();
+        performance.mainPresentationWait = m_state->mainPresentationWaitTimings.checks.statistics();
+        performance.mainPresentationBlocked = m_state->mainPresentationWaitTimings.waits.statistics();
+        performance.mainResourceWait = m_state->mainResourceWaitTimings.checks.statistics();
+        performance.mainResourceBlocked = m_state->mainResourceWaitTimings.waits.statistics();
         performance.peakUnfinishedGpuFrames = m_state->peakGpuFrames;
         performance.unfinishedGpuFrames = m_state->unfinishedGpuFrames;
         performance.presentation = m_state->presentationTiming;

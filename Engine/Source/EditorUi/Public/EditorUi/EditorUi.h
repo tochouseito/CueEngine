@@ -24,6 +24,7 @@
 #include <Math/Vector2.h>
 #include <ProjectBuild/BuildTarget.h>
 #include <ProjectBuild/GameAppSettings.h>
+#include <RenderData/EffectParticleSettings.h>
 #include <RenderData/SceneDisplay.h>
 #include <RenderData/SkeletalAnimationData.h>
 #include <ScriptData/ScriptData.h>
@@ -116,6 +117,16 @@ enum class EditorActionKind
     SaveEffect,
     ImportPanoramaCubemap,
     SetSceneSkybox,
+    LoadAnimationRetarget,
+    SaveAnimationRetarget,
+};
+
+/// @brief 転送元の Model 本体を保持せず、Inspector の対応編集に必要な骨名だけを公開する
+struct EditorRetargetData final
+{
+    std::string targetId;
+    AnimationRetarget profile;
+    std::vector<std::string> sourceJoints;
 };
 
 /// @brief UI の借用が終わった後に適用できる所有値の操作要求
@@ -167,6 +178,7 @@ struct EditorAction final
     bool deleteSelection = false;
     MaterialSurface materialSurface;
     std::string recoverySlot;
+    std::optional<AnimationRetarget> retarget;
 };
 
 /// @brief Scene View で最後にクリックした三角形のワールド座標と幾何法線
@@ -255,6 +267,18 @@ struct EditorEffectPreview final
     float orbitYawRadians = 0.0f;
     float orbitPitchRadians = 0.0f;
     float orbitDistanceScale = 1.0f;
+    EffectPreviewSettings settings{.bloom = 0.6f};
+    std::uint32_t seed = 0;
+    std::vector<std::uint32_t> hiddenNodes;
+    std::uint32_t soloNode = 0;
+    std::uint64_t playbackKey = 1;
+    // プレビューの試聴だけに使用する。自動再生で音が出ないよう初期状態は無効
+    bool playAudio = false;
+    bool isPlaying = false;
+    double audioLoopStart = 0.0;
+    double audioLoopEnd = 0.0;
+    // スクリプトの上書きと同じ経路を単独再生から検証する。Asset には保存しない
+    std::vector<std::pair<std::string, float>> parameters;
 };
 
 /// @brief Game View 専用の設定。編集中の数値は適用するまで投影や入力に使わない
@@ -269,6 +293,15 @@ struct GameDisplayPreview final
 void draw_display_settings(EditorLanguage a_language, DisplaySettings &a_value);
 /// @brief プレビューへ適用、またはビルド設定へ戻す
 void draw_game_display_preview(EditorLanguage a_language, GameDisplayPreview &a_preview, const DisplaySettings &a_saved);
+
+/// @brief 一つのプロジェクトで共有するモジュール入出力欄。未保存のスタックとは独立させる
+struct EffectModuleLibrary final
+{
+    std::array<char, 72> name{};
+    std::string message;
+    std::function<Result<void>(std::string_view, std::span<const EffectModule>)> save;
+    std::function<Result<std::vector<EffectModule>>(std::string_view)> load;
+};
 
 /// @brief Host が UI の構築中だけ渡す表示値。Texture ID は Native Descriptor ではなく論理参照
 struct EditorUiContext final
@@ -329,10 +362,13 @@ struct EditorUiContext final
     std::span<const EditorMaterialChoice> materials;
     std::span<const ModelAsset> models;
     std::span<const AnimationClipDesc> selectedModelClips;
+    std::span<const SkeletalJointDesc> selectedModelJoints;
+    std::shared_ptr<const EditorRetargetData> retarget;
     std::span<const EditorScriptReferenceChoice> scriptReferences;
     std::span<const DataTableAsset> dataTables;
     std::span<const AudioAsset> audioClips;
     std::span<const EffectAsset> effects;
+    EffectModuleLibrary *effectLibrary = nullptr;
     std::uint64_t effectTextureId = 0;
     // FrameGraph のプレビュー描画先と同じ比率を使う。未指定なら Client Area に合わせる
     float effectTextureAspectRatio = 0.0f;

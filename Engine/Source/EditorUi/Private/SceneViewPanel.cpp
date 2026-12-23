@@ -17,6 +17,7 @@
 #include <ImGuizmo.h>
 
 #include <Math/Quaternion.h>
+#include <Math/Scalar.h>
 
 namespace cue
 {
@@ -160,7 +161,8 @@ bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId
 
 /// @brief 混在 Scale の親子階層でも、操作で使った成分だけを保存用 Local TRS に戻す
 [[nodiscard]] std::optional<math::floatTransform> apply_gizmo_matrix(
-    const EditorSceneViewSelection &a_selection, const EditorUiState &a_state, const std::array<float, 16> &a_matrix)
+    const EditorSceneViewSelection &a_selection, const EditorUiState &a_state, const std::array<float, 16> &a_matrix,
+    float a_scaleStep)
 {
     using Mode = EditorUiState::SceneGizmoMode;
     auto local = a_selection.local;
@@ -202,10 +204,24 @@ bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId
     }
     else
     {
-        // Gizmo の単位 Scale から求めた倍率を Drag 開始時の符号付き Local Scale に掛ける
-        local.scale = {a_state.gizmoStartScale.x * std::hypot(a_matrix[0], a_matrix[1], a_matrix[2]),
-                       a_state.gizmoStartScale.y * std::hypot(a_matrix[4], a_matrix[5], a_matrix[6]),
-                       a_state.gizmoStartScale.z * std::hypot(a_matrix[8], a_matrix[9], a_matrix[10])};
+        // 操作していない軸の倍率は回転行列の丸め誤差を除いて 1。刻みが 1 を割り切れなくても原値を保つ
+        const auto scaleAxis = [&](float a_start, std::size_t a_offset)
+        {
+            const float factor = std::hypot(a_matrix[a_offset], a_matrix[a_offset + 1], a_matrix[a_offset + 2]);
+            if (math::nearly_equal(factor, 1.0f))
+            {
+                return a_start;
+            }
+            // Drag 中の丸めを累積させず、開始時の符号付き Local Scale に倍率を掛ける
+            if (a_scaleStep > 0.0f)
+            {
+                constexpr float k_minFactor = 0.001f;
+                return a_start * (std::max)(k_minFactor, std::round(factor / a_scaleStep) * a_scaleStep);
+            }
+            return a_start * factor;
+        };
+        const auto &start = a_state.gizmoStartScale;
+        local.scale = {scaleAxis(start.x, 0), scaleAxis(start.y, 4), scaleAxis(start.z, 8)};
     }
     return local.to_matrix().has_value() ? std::optional{local} : std::nullopt;
 }
@@ -653,8 +669,10 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     const auto step = a_state.snapIncrements[static_cast<std::size_t>(a_state.sceneGizmoMode)];
     const std::array steps{step, step, step};
     const bool shouldSnap = a_state.snapGizmo || ImGui::GetIO().KeyCtrl;
+    // ImGuizmo の Scale スナップは未操作軸の 1 倍も丸めるため、拡縮だけは生の倍率を受け取る
+    const bool snapScale = shouldSnap && a_state.sceneGizmoMode == Mode::Scale;
     const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data(), nullptr,
-                                             shouldSnap ? steps.data() : nullptr);
+                                             shouldSnap && !snapScale ? steps.data() : nullptr);
     // Widget は別 Window で Mouse Release を処理しない場合があるため、UI 側でも確定を判定する
     const bool isUsing = ImGuizmo::IsUsing() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
     if (!isEditing && (isUsing || changed))
@@ -669,7 +687,7 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     }
     if (changed && !a_state.gizmoObjectId.empty())
     {
-        if (const auto local = apply_gizmo_matrix(selected, a_state, model))
+        if (const auto local = apply_gizmo_matrix(selected, a_state, model, snapScale ? step : 0.0f))
         {
             emit_editor_action(a_actions, EditorActionKind::PreviewTransform, selected.objectId, *local);
         }

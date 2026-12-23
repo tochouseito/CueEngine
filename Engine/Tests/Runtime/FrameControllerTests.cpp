@@ -374,7 +374,9 @@ int test_worker_fps_limit(cue::WindowsThreadServices& a_services)
         }
     }
     const auto progress = controller.progress();
-    if (progress.renderedFrames < 2 || progress.lastFrameInterval < std::chrono::milliseconds(40))
+    const auto presentation = controller.timing_info().presentationWait;
+    if (progress.renderedFrames < 2 || progress.lastFrameInterval < std::chrono::milliseconds(40) ||
+        presentation.totalSampleCount == 0 || presentation.totalDuration != std::chrono::nanoseconds::zero())
     {
         return 3;
     }

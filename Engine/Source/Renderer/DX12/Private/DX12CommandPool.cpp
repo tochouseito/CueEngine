@@ -9,12 +9,14 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <Windows.h>
 
 #include <DX12/DX12GpuResource.h>
+#include <DX12/DX12GpuResourcePool.h>
 #include <DX12/DX12QueuePool.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Platform/Diagnostics.h>
@@ -391,6 +393,109 @@ bool DX12GpuCommandContext::has_enhanced_barriers() const noexcept
     return m_barrierList.Get() != nullptr;
 }
 
+namespace
+{
+/// @brief 個数 0 は末尾まで展開し、範囲外の開始位置や桁あふれを拒否する
+bool resolve_texture_range(const D3D12_RESOURCE_DESC &a_desc, GpuTextureRange &a_range)
+{
+    const auto slices = a_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : a_desc.DepthOrArraySize;
+    if (a_range.firstMip >= a_desc.MipLevels || a_range.mipCount > a_desc.MipLevels - a_range.firstMip ||
+        a_range.firstSlice >= slices || a_range.sliceCount > slices - a_range.firstSlice)
+    {
+        return false;
+    }
+    if (a_range.mipCount == 0)
+    {
+        a_range.mipCount = a_desc.MipLevels - a_range.firstMip;
+    }
+    if (a_range.sliceCount == 0)
+    {
+        a_range.sliceCount = slices - a_range.firstSlice;
+    }
+    return true;
+}
+} // namespace
+
+/// @brief 一つの遷移で同じ Subresource の開始状態を重複して指定しない
+Result<void> DX12GpuCommandContext::transition_texture_ranges(const DX12GpuResource &a_texture,
+                                                             D3D12_RESOURCE_STATES a_before,
+                                                             D3D12_RESOURCE_STATES a_after,
+                                                             std::span<const GpuTextureRange> a_ranges,
+                                                             DX12BarrierMode a_mode)
+{
+    if (a_ranges.empty() || !a_texture.resource() || a_texture.kind() == GpuResourceKind::Buffer)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.ranges"});
+    }
+    const auto desc = a_texture.resource()->GetDesc();
+    for (std::size_t i = 0; i < a_ranges.size(); ++i)
+    {
+        auto current = a_ranges[i];
+        if (!resolve_texture_range(desc, current))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.ranges.bounds"});
+        }
+        for (auto earlier : a_ranges.first(i))
+        {
+            resolve_texture_range(desc, earlier);
+            if (current.firstMip < earlier.firstMip + earlier.mipCount &&
+                earlier.firstMip < current.firstMip + current.mipCount &&
+                current.firstSlice < earlier.firstSlice + earlier.sliceCount &&
+                earlier.firstSlice < current.firstSlice + current.sliceCount)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.ranges.overlap"});
+            }
+        }
+    }
+    for (const auto range : a_ranges)
+    {
+        auto result = transition_texture(a_texture, a_before, a_after, range, a_mode);
+        if (!result.has_value())
+        {
+            return result;
+        }
+    }
+    return Result<void>::success();
+}
+
+/// @brief 1D 配列、2D 配列、3D の奥行きと圧縮形式の行数を Device が返す配置に合わせる
+Result<void> DX12GpuCommandContext::copy_texture_buffer(const DX12GpuResource &a_texture,
+                                                       const DX12GpuResource &a_buffer, std::uint32_t a_mip,
+                                                       std::uint32_t a_slice, std::uint64_t a_offset)
+{
+    auto *list = command_list();
+    if (!list || !a_texture.belongs_to(m_device.Get()) || !a_buffer.belongs_to(m_device.Get()) ||
+        a_texture.kind() == GpuResourceKind::Buffer || a_buffer.kind() != GpuResourceKind::Buffer ||
+        (a_buffer.memory_usage() != GpuMemoryUsage::Upload && a_buffer.memory_usage() != GpuMemoryUsage::Readback) ||
+        a_offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0 || a_offset >= a_buffer.buffer_size())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.texture_copy"});
+    }
+    const auto desc = a_texture.resource()->GetDesc();
+    GpuTextureRange range{a_mip, 1, a_slice, 1};
+    if (!resolve_texture_range(desc, range))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.texture_copy.range"});
+    }
+    D3D12_TEXTURE_COPY_LOCATION image{};
+    image.pResource = a_texture.resource();
+    image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    image.SubresourceIndex = a_mip + a_slice * desc.MipLevels;
+    D3D12_TEXTURE_COPY_LOCATION buffer{};
+    buffer.pResource = a_buffer.resource();
+    buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    UINT64 bytes = 0;
+    m_device->GetCopyableFootprints(&desc, image.SubresourceIndex, 1, 0, &buffer.PlacedFootprint, nullptr, nullptr, &bytes);
+    if (bytes == 0 || bytes > a_buffer.buffer_size() - a_offset)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.texture_copy.capacity"});
+    }
+    buffer.PlacedFootprint.Offset = a_offset;
+    const bool isUpload = a_buffer.memory_usage() == GpuMemoryUsage::Upload;
+    list->CopyTextureRegion(isUpload ? &image : &buffer, 0, 0, 0, isUpload ? &buffer : &image, nullptr);
+    return Result<void>::success();
+}
+
 /// @brief 範囲を検証した後、拡張 API では範囲単位、従来 API では Subresource ごとに記録する
 Result<void> DX12GpuCommandContext::transition_texture(const DX12GpuResource &a_texture,
                                                        D3D12_RESOURCE_STATES a_before, D3D12_RESOURCE_STATES a_after,
@@ -413,21 +518,11 @@ Result<void> DX12GpuCommandContext::transition_texture(const DX12GpuResource &a_
     const auto slices = a_texture.kind() == GpuResourceKind::Texture3D ? 1u : desc.DepthOrArraySize;
     TextureAccess before{};
     TextureAccess after{};
-    if (a_range.firstMip >= desc.MipLevels || a_range.mipCount > desc.MipLevels - a_range.firstMip ||
-        a_range.firstSlice >= slices || a_range.sliceCount > slices - a_range.firstSlice ||
+    if (!resolve_texture_range(desc, a_range) ||
         !resolve_texture_access(desc, a_before, before) || !resolve_texture_access(desc, a_after, after))
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.transition_texture.range"});
     }
-    if (a_range.mipCount == 0)
-    {
-        a_range.mipCount = desc.MipLevels - a_range.firstMip;
-    }
-    if (a_range.sliceCount == 0)
-    {
-        a_range.sliceCount = slices - a_range.firstSlice;
-    }
-
     if (a_mode == DX12BarrierMode::Automatic && has_enhanced_barriers())
     {
         D3D12_TEXTURE_BARRIER barrier{};
@@ -476,6 +571,77 @@ Result<void> DX12GpuCommandContext::transition_texture(const DX12GpuResource &a_
         m_list->ResourceBarrier(count, batch.data());
     }
     return Result<void>::success();
+}
+
+/// @brief 同一の UAV を指す CPU / GPU Descriptor を使い、独立したクリア区間を記録する
+template <class Value>
+Result<void> DX12GpuCommandContext::clear_uav(const DX12GpuResourcePool &a_pool, const IGpuResourceLease &a_lease,
+                                              GpuViewHandle a_view, const std::array<Value, 4> &a_values)
+{
+    auto *list = command_list();
+    if (!list || (m_type != QueueType::Graphics && m_type != QueueType::Compute))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12GpuCommandContext.clear_uav.list"});
+    }
+    if (a_view.type != GpuViewType::UnorderedAccess)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.clear_uav.type"});
+    }
+    auto borrowed = a_pool.borrow_view(a_lease, a_view);
+    if (!borrowed.has_value())
+    {
+        return Result<void>::failure(*borrowed.try_error());
+    }
+    auto binding = borrowed.take_value();
+    auto *native = static_cast<DX12GpuResource *>(a_lease.resource())->resource();
+    Microsoft::WRL::ComPtr<ID3D12Device> owner;
+    if (FAILED(native->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != m_device.Get())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.clear_uav.device"});
+    }
+
+    // Structured は UNKNOWN、Raw は R32_TYPELESS。これらは整数の Clear を使う
+    const auto format = binding.uavFormat;
+    const bool isInteger = format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_R32_TYPELESS ||
+                           format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT ||
+                           format == DXGI_FORMAT_R8_UINT || format == DXGI_FORMAT_R32G32_UINT;
+    if (isInteger != std::is_same_v<Value, std::uint32_t>)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandContext.clear_uav.format"});
+    }
+
+    // 前後の遷移で UAV 書き込みを区切る。クリア対象の Mip・Slice や Byte 範囲は View が決める
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    list->ResourceBarrier(1, &barrier);
+    list->SetDescriptorHeaps(1, &binding.heap);
+    if constexpr (std::is_same_v<Value, float>)
+    {
+        list->ClearUnorderedAccessViewFloat(binding.gpu, binding.cpu, native, a_values.data(), 0, nullptr);
+    }
+    else
+    {
+        list->ClearUnorderedAccessViewUint(binding.gpu, binding.cpu, native, a_values.data(), 0, nullptr);
+    }
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+    return Result<void>::success();
+}
+
+/// @brief 整数のビット列を変更せずに Clear へ渡す
+Result<void> DX12GpuCommandContext::clear_uav_uint(const DX12GpuResourcePool &a_pool, const IGpuResourceLease &a_lease,
+                                                   GpuViewHandle a_view, const std::array<std::uint32_t, 4> &a_values)
+{
+    return clear_uav(a_pool, a_lease, a_view, a_values);
+}
+
+/// @brief Float / 正規化形式の Clear を記録する
+Result<void> DX12GpuCommandContext::clear_uav_float(const DX12GpuResourcePool &a_pool, const IGpuResourceLease &a_lease,
+                                                    GpuViewHandle a_view, const std::array<float, 4> &a_values)
+{
+    return clear_uav(a_pool, a_lease, a_view, a_values);
 }
 
 /// @brief Native Binding 前に寿命を確保し、確保失敗時は List を変更しない

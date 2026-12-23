@@ -1,7 +1,10 @@
 #include <GameRuntime/GameSession.h>
 
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <stop_token>
 #include <stdexcept>
@@ -12,6 +15,7 @@
 
 #include <Assets/EffectAsset.h>
 #include <Assets/ResourceManager.h>
+#include <GameRuntime/EffectAudio.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Scene/Scene.h>
 #include <Script/Module.h>
@@ -331,6 +335,206 @@ int test_effect_session()
     CHECK(!session->shutdown().has_value());
     return 0;
 }
+
+/// @brief 先頭からの再生、部分 Loop、階層の非表示と Solo をデバイスなしで検証する
+int test_effect_audio_preview()
+{
+    using namespace cue;
+    std::array<EffectEmitterDesc, 5> nodes;
+    for (std::uint32_t i = 0; i < nodes.size(); ++i)
+    {
+        auto &entry = nodes[i];
+        entry.node.id = i + 1;
+        entry.node.kind = EffectNodeKind::Audio;
+        entry.node.assetId = std::to_string(i + 1);
+    }
+    nodes[1].node.kind = EffectNodeKind::Group;
+    nodes[1].node.assetId.clear();
+    nodes[1].playback.startDelay = 0.25f;
+    nodes[2].node.parentId = 2;
+    nodes[2].playback.startDelay = 0.25f;
+    nodes[3].playback.startDelay = 0.875f;
+    nodes[4].playback.startDelay = 1.0f;
+    std::string heard;
+    const auto play = [&heard](std::string_view a_id, float) { heard += a_id; };
+    CHECK(emit_effect_audio(nodes, {-1.0, 0.0}, {}, play).has_value() && heard == "1");
+    // カーソルが停止している時や、Seek で戻しただけの時には発音しない
+    heard.clear();
+    CHECK(emit_effect_audio(nodes, {0.5, 0.5}, {}, play).has_value() && heard.empty());
+    CHECK(emit_effect_audio(nodes, {1.0, 0.0}, {}, play).has_value() && heard.empty());
+    // 0.5 秒以上 1 秒未満で折り返す。末尾の 0.875 秒と親遅延込みの 0.5 秒だけを鳴らす
+    EffectAudioStep step{0.75, 0.625, 0.5, 1.0};
+    CHECK(emit_effect_audio(nodes, step, {}, play).has_value() && heard == "34");
+    heard.clear();
+    const std::array hidden{2u};
+    step.hiddenNodes = hidden;
+    CHECK(emit_effect_audio(nodes, step, {}, play).has_value() && heard == "4");
+    heard.clear();
+    step.hiddenNodes = {};
+    step.soloNode = 2;
+    CHECK(emit_effect_audio(nodes, step, {}, play).has_value() && heard == "3");
+    return 0;
+}
+
+/// @brief 実行 Session 内で C ABI を通り、同じ Effect に自身と参照先の両経路から設定する
+class EffectControls final : public cue::Behaviour
+{
+  public:
+    /// @brief 自動再生が無効な Scene でも Script から開始できる
+    void start() override
+    {
+        set_audio_volume(cue::ScriptAudioBus::Bgm, 0.25f);
+        play_effect();
+        set_effect_speed(2.0f);
+        set_effect_seed(0xfffffffdu);
+        set_effect_parameter("radius", 2.0f);
+        game_object_ref().set_effect_parameter("radius", 3.5f);
+        const auto object = game_object();
+        if (object.seek_effect(-1).has_value() || object.set_effect_speed(65.0f).has_value() ||
+            object.set_effect_parameter("", 2).has_value() ||
+            object.set_effect_parameter("radius", std::numeric_limits<float>::quiet_NaN()).has_value())
+        {
+            throw std::runtime_error("invalid effect controls accepted");
+        }
+    }
+
+    /// @brief 前回の表示・音声要求との境界を各 Tick で変える
+    void update() override
+    {
+        switch (++m_tick)
+        {
+        case 2:
+            pause_effect();
+            break;
+        case 3:
+            resume_effect();
+            clear_effect_parameter("radius");
+            break;
+        case 4:
+            seek_effect(0.8125);
+            break;
+        case 5:
+            stop_effect();
+            break;
+        case 6:
+            game_object_ref().play_effect();
+            break;
+        case 8:
+            set_effect_speed(0.0f);
+            break;
+        }
+    }
+
+  private:
+    unsigned m_tick = 0;
+};
+
+/// @brief 先頭・遅延・子 Effect の周期末を通過した時だけ発音し、Seek や Snapshot では重複しない
+int test_effect_controls()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    constexpr auto k_effect = "39eb73d8-0790-4c3a-beb1-57374ca84bb5";
+    constexpr auto k_child = "97b773d8-0790-4c3a-beb1-57374ca84bb5";
+    ResourceLoaders loaders;
+    loaders.readTexture = [](const AssetId &) -> Result<std::shared_ptr<const TextureResource>>
+    { return Result<std::shared_ptr<const TextureResource>>::failure({ErrorCategory::InvalidArgument, "Test.texture"}); };
+    loaders.readMaterial = [](const AssetId &) -> Result<MaterialAsset>
+    { return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "Test.material"}); };
+    loaders.readModel = [](const AssetId &) -> Result<ModelData>
+    { return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "Test.model"}); };
+    unsigned reads = 0;
+    loaders.readEffect = [&](const AssetId &a_id, std::stop_token) -> Result<EffectAsset>
+    {
+        ++reads;
+        EffectAsset asset;
+        asset.assetId = a_id.text();
+        EffectEmitterDesc sound;
+        sound.node.kind = EffectNodeKind::Audio;
+        sound.node.id = 2;
+        sound.node.assetId = k_sfx;
+        sound.node.intensity = 0.75f;
+        if (asset.assetId == k_child)
+        {
+            sound.playback.startDelay = 0.875f;
+            asset.emitters.front() = sound;
+            return Result<EffectAsset>::success(std::move(asset));
+        }
+        auto &emitter = asset.emitters.front();
+        emitter.node.id = 1;
+        emitter.lifetime = 20.0f;
+        auto &radius = emitter.modules.emplace_back();
+        radius.target = EffectTarget::Size;
+        radius.operation = EffectOperation::Set;
+        radius.source = EffectSource::Parameter;
+        radius.parameter = "radius";
+        radius.value = 0.5f;
+        asset.emitters.push_back(sound);
+        auto &group = asset.emitters.emplace_back();
+        group.node.kind = EffectNodeKind::Group;
+        group.node.id = 3;
+        group.playback.startDelay = 0.125f;
+        sound.node.id = 4;
+        sound.node.parentId = 3;
+        sound.lifetime = 0.5f;
+        sound.playback = {0.125f, 0.5f, 0, true};
+        asset.emitters.push_back(sound);
+        sound.node.id = 5;
+        sound.node.isEnabled = false;
+        asset.emitters.push_back(sound);
+        auto &child = asset.emitters.emplace_back();
+        child.node.kind = EffectNodeKind::Effect;
+        child.node.id = 6;
+        child.node.assetId = k_child;
+        child.playback = {0.0f, 1.0f, 0, true};
+        return Result<EffectAsset>::success(std::move(asset));
+    };
+    auto resources = ResourceManager::create(std::move(loaders));
+    CHECK(resources.has_value());
+    auto assets = resources.take_value();
+    auto module = ScriptModule::create({make_script_registration<EffectControls>(
+        {"test.EffectControls", "Effect Controls", 1, {}})});
+    CHECK(module.has_value());
+    g_module = module.take_value();
+    auto definition = scene();
+    CHECK(definition.has_value());
+    auto descriptor = definition.try_value()->descriptor();
+    descriptor.objects.front().effect = SceneEffectDescriptor{k_effect, false};
+    descriptor.objects.front().scripts.front().typeId = "test.EffectControls";
+    definition = Scene::create(std::move(descriptor));
+    CHECK(definition.has_value());
+    auto runtime = RuntimeGameModule::from_static(entry);
+    CHECK(runtime.has_value());
+    AudioCalls audio;
+    auto created = GameSession::create(*definition.try_value(), runtime.take_value(), {}, assets.get(), {}, {},
+                                       std::make_unique<TestAudio>(audio));
+    CHECK(created.has_value());
+    auto session = created.take_value();
+    const auto displayed = [&](float a_age, float a_size)
+    {
+        auto snapshot = session->snapshot();
+        if (!snapshot.has_value() || snapshot.try_value()->effectEmitters.size() != 1)
+        {
+            return false;
+        }
+        const auto &value = snapshot.try_value()->effectEmitters.front();
+        return value.ageSeconds == a_age && value.size == a_size && value.seed == 0xfffffffdu;
+    };
+    CHECK(session->update(125ms).has_value() && displayed(0.25f, 3.5f) && displayed(0.25f, 3.5f));
+    CHECK(audio.sfxPlays == 2 && reads == 2);
+    CHECK(session->update(1s).has_value() && displayed(0.25f, 3.5f) && audio.sfxPlays == 2);
+    CHECK(session->update(125ms).has_value() && displayed(0.5f, 0.5f) && audio.sfxPlays == 2);
+    CHECK(session->update(125ms).has_value() && displayed(1.0625f, 0.5f) && audio.sfxPlays == 3);
+    CHECK(session->update(125ms).has_value());
+    const auto stopped = session->snapshot();
+    CHECK(stopped.has_value() && stopped.try_value()->effectEmitters.empty() && audio.sfxPlays == 3);
+    CHECK(session->update(125ms).has_value() && displayed(0.25f, 0.5f) && audio.sfxPlays == 5);
+    CHECK(session->update(4s).has_value() && displayed(8.25f, 0.5f) && audio.sfxPlays == 7);
+    CHECK(session->update(1s).has_value() && displayed(8.25f, 0.5f) && audio.sfxPlays == 7);
+    CHECK(reads == 2 && session->shutdown().has_value());
+    return 0;
+}
+
 /// @brief 保存データから Session を起動し、Script API から描画の Clip が切り替わることを確認する
 int test_locomotion_session()
 {
@@ -387,6 +591,124 @@ int test_locomotion_session()
     CHECK(session->update(250ms).has_value());
     snapshot = session->snapshot();
     CHECK(snapshot.has_value() && snapshot.try_value()->objects.front().animation->playback.clip == 2);
+    CHECK(session->shutdown().has_value());
+    return 0;
+}
+/// @brief 同じ Kinematic が床、斜面、段差を横切り、ループ中も壁で停止することを実際の Jolt で確認する
+int test_rig_session()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    auto skin = std::make_shared<SkinnedMeshData>();
+    skin->joints.resize(7);
+    skin->joints[0].name = "Hips";
+    skin->joints[0].restPose.position.y = 1.0f;
+    for (std::size_t i = 1; i < 7; ++i)
+    {
+        auto &bone = skin->joints[i];
+        bone.name = "Bone" + std::to_string(i);
+        bone.parent = i == 4 ? 0 : static_cast<std::int32_t>(i - 1);
+        if (i == 1 || i == 4)
+        {
+            bone.restPose.position.z = i == 1 ? -0.15f : 0.15f;
+        }
+        else
+        {
+            bone.restPose.position.y = -0.5f;
+        }
+    }
+    skin->clips.push_back({"Walk", 0.5f, std::vector<AnimationTrackDesc>(7)});
+    skin->clips.front().tracks[0].translations = {{0.0f, {0.0f, 1.0f, 0.0f}}, {0.5f, {0.5f, 1.0f, 0.0f}}};
+    skin->vertices.resize(3);
+    for (auto &vertex : skin->vertices)
+    {
+        vertex.weights[0] = 1.0f;
+    }
+    MeshDescriptor mesh;
+    mesh.positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    mesh.indices = std::vector<std::uint16_t>{0, 1, 2};
+    mesh.skin = skin;
+    auto geometry = MeshData::create(std::move(mesh));
+    CHECK(geometry.has_value());
+    auto model = std::make_shared<ModelResource>();
+    model->asset.assetId = "d2df3714-e31d-4b90-b779-b39c23f550cb";
+    model->asset.isSkinned = true;
+    model->mesh = std::make_shared<MeshData>(geometry.take_value());
+    SceneLoadingConfig config;
+    config.startupModels.push_back(model);
+    ResourceLoaders loaders;
+    loaders.readTexture = [](const AssetId &) -> Result<std::shared_ptr<const TextureResource>>
+    { return Result<std::shared_ptr<const TextureResource>>::failure({ErrorCategory::InvalidArgument, "Test.texture"}); };
+    loaders.readMaterial = [](const AssetId &) -> Result<MaterialAsset>
+    { return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "Test.material"}); };
+    loaders.readModel = [](const AssetId &) -> Result<ModelData>
+    { return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "Test.model"}); };
+    auto resources = ResourceManager::create(std::move(loaders));
+    CHECK(resources.has_value());
+    auto source = scene();
+    CHECK(source.has_value());
+    auto descriptor = source.try_value()->descriptor();
+    auto &actor = descriptor.objects.front();
+    actor.scripts.clear();
+    actor.mesh->assetId = model->asset.assetId;
+    auto rig = std::make_shared<AnimationRig>();
+    rig->rootMotion = 0;
+    rig->ankles = std::array<std::uint16_t, 2>{3, 6};
+    rig->soleHeight = 0.0f;
+    rig->fadeSeconds = 0.1f;
+    actor.mesh->animation.emplace().rig = rig;
+    auto &collider = actor.collider.emplace();
+    collider.halfExtents = {0.1f, 0.3f, 0.1f};
+    collider.offset.y = 0.7f;
+    actor.rigidBody = SceneRigidBodyDescriptor{SceneRigidBodyMotion::Kinematic, 1.0f, false};
+    const auto box = [&](const char *a_id, math::float3 a_center, math::float3 a_extents)
+    {
+        auto &object = descriptor.objects.emplace_back();
+        object.objectId = a_id;
+        object.name = "Test surface";
+        object.transform.emplace().position = a_center;
+        object.collider.emplace().halfExtents = a_extents;
+    };
+    box("91c42ba9-0dd2-41b6-bcca-478b8a3a1901", {0, -0.1f, 0}, {0.35f, 0.1f, 1});
+    box("91c42ba9-0dd2-41b6-bcca-478b8a3a1902", {0.6f, 0.1f, 0}, {0.25f, 0.1f, 1});
+    box("91c42ba9-0dd2-41b6-bcca-478b8a3a1903", {1.15f, 0.04f, 0}, {0.28f, 0.05f, 1});
+    auto tilt = math::rotation_axis_angle(math::float3{0, 0, 1}, 0.2f);
+    CHECK(tilt.has_value());
+    descriptor.objects.back().transform->rotation = tilt.take_value();
+    box("91c42ba9-0dd2-41b6-bcca-478b8a3a1904", {2, 0.7f, 0}, {0.1f, 0.5f, 1});
+    auto definition = Scene::create(std::move(descriptor));
+    CHECK(definition.has_value());
+    auto runtime = RuntimeGameModule::from_static(entry);
+    CHECK(runtime.has_value());
+    auto created = GameSession::create(*definition.try_value(), runtime.take_value(), {}, resources.try_value()->get(),
+                                       std::move(config));
+    CHECK(created.has_value());
+    auto session = created.take_value();
+    bool flat = false;
+    bool step = false;
+    bool slope = false;
+    bool leftGround = false;
+    float previous = 0.0f;
+    for (int frame = 0; frame < 180; ++frame)
+    {
+        CHECK(session->update(16666667ns).has_value());
+        auto snapshot = session->snapshot();
+        CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1);
+        const auto &object = snapshot.try_value()->objects.front();
+        CHECK(object.animation && object.animation->motion.feet);
+        const auto x = object.world.values[3][0];
+        CHECK(x >= previous - 0.001f && x <= previous + 0.04f);
+        const auto &foot = (*object.animation->motion.feet)[0];
+        flat |= x < 0.3f && foot.weight == 1.0f && std::abs(foot.offset[1]) < 0.001f;
+        step |= x < 0.85f && foot.offset[1] > 0.18f;
+        slope |= x > 0.9f && std::abs(foot.normal[0]) > 0.15f;
+        leftGround |= x > 1.6f && foot.weight == 0.0f;
+        previous = x;
+    }
+    std::printf("Rig Jolt: flat=%d step=%d slope=%d offGround=%d wall=%.4f\n",
+                flat, step, slope, leftGround, previous);
+    CHECK(flat && step && slope && leftGround);
+    CHECK(previous > 1.75f && previous <= 1.81f);
     CHECK(session->shutdown().has_value());
     return 0;
 }
@@ -538,5 +860,20 @@ int main()
     CHECK(!session->set_property(k_cube, k_script, {"speed", cue::ScriptPropertyKind::Number, 123, false}).has_value());
     CHECK(!session->is_running() && !session->shutdown().has_value());
     const int effect = test_effect_session();
-    return effect != 0 ? effect : test_locomotion_session();
+    if (effect != 0)
+    {
+        return effect;
+    }
+    const int controls = test_effect_controls();
+    if (controls != 0)
+    {
+        return controls;
+    }
+    const int preview = test_effect_audio_preview();
+    if (preview != 0)
+    {
+        return preview;
+    }
+    const int locomotion = test_locomotion_session();
+    return locomotion != 0 ? locomotion : test_rig_session();
 }

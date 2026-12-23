@@ -11,6 +11,8 @@
 
 #include <Platform/Windows/WindowsPlatform.h>
 
+#include "WindowsDeviceInput.h"
+
 namespace cue
 {
 namespace
@@ -127,9 +129,54 @@ constexpr std::array<WORD, k_gamepadButtonCount - 2> k_gamepadNativeButtons{
 }
 } // namespace
 
+WindowsGameInput::WindowsGameInput() noexcept = default;
+WindowsGameInput::~WindowsGameInput() = default;
+
+Result<void> WindowsGameInput::enable_device_input(void *a_window)
+{
+    if (m_devices)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Input.devices.already_enabled"});
+    }
+    try
+    {
+        auto devices = std::make_unique<detail::WindowsDeviceInput>();
+        auto result = devices->start(a_window);
+        if (!result.has_value())
+        {
+            return result;
+        }
+        devices->set_captured(m_isCaptured);
+        m_devices = std::move(devices);
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Input.devices.allocation"});
+    }
+}
+
+void WindowsGameInput::disable_device_input() noexcept
+{
+    m_devices.reset();
+}
+
+Result<std::vector<InputDeviceFrame>> WindowsGameInput::take_device_frames()
+{
+    if (!m_devices)
+    {
+        return Result<std::vector<InputDeviceFrame>>::failure({ErrorCategory::InvalidState, "Input.devices.disabled"});
+    }
+    return m_devices->take_frames();
+}
+
 void WindowsGameInput::set_captured(bool a_isCaptured) noexcept
 {
     m_state.set_captured(a_isCaptured);
+    if (m_devices)
+    {
+        m_devices->set_captured(a_isCaptured);
+    }
     if (m_isCaptured != a_isCaptured)
     {
         m_lastMouse.reset();
@@ -180,6 +227,11 @@ GameInputFrame WindowsGameInput::take_frame() noexcept
 
 void WindowsGameInput::handle(const WindowsMessage &a_message) noexcept
 {
+    if (m_devices && (a_message.message == WM_INPUT || a_message.message == WM_INPUT_DEVICE_CHANGE))
+    {
+        m_devices->handle(a_message);
+        return;
+    }
     if (a_message.message == WM_KILLFOCUS || (a_message.message == WM_ACTIVATEAPP && a_message.wParam == 0))
     {
         set_captured(false);
@@ -281,4 +333,267 @@ void WindowsGameInput::handle(const WindowsMessage &a_message) noexcept
         break;
     }
 }
+namespace detail
+{
+namespace
+{
+constexpr USHORT k_genericDesktop = 1;
+constexpr USHORT k_mouse = 2;
+constexpr USHORT k_keyboard = 6;
+
+/// @brief Process 共通の受信先を調べ、別の入力処理が登録した機器種別を上書きしない
+[[nodiscard]] bool registered_devices(std::vector<RAWINPUTDEVICE> &a_devices)
+{
+    UINT count = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1))
+    {
+        return false;
+    }
+    if (count == 0)
+    {
+        return true;
+    }
+    a_devices.resize(count);
+    const auto actual = GetRegisteredRawInputDevices(a_devices.data(), &count, sizeof(RAWINPUTDEVICE));
+    if (actual == UINT(-1))
+    {
+        return false;
+    }
+    a_devices.resize(actual);
+    return true;
+}
+
+/// @brief 接続と切断に対応する通常の Mouse／Keyboard だけを選別する
+[[nodiscard]] bool is_pointer_or_keyboard(const RAWINPUTDEVICE &a_device) noexcept
+{
+    return a_device.usUsagePage == k_genericDesktop &&
+           (a_device.usUsage == k_mouse || a_device.usUsage == k_keyboard);
+}
+} // namespace
+
+WindowsDeviceInput::~WindowsDeviceInput()
+{
+    if (!m_window)
+    {
+        return;
+    }
+    try
+    {
+        std::vector<RAWINPUTDEVICE> registered;
+        if (registered_devices(registered))
+        {
+            for (auto &device : registered)
+            {
+                if (device.hwndTarget == m_window && is_pointer_or_keyboard(device))
+                {
+                    device.dwFlags = RIDEV_REMOVE;
+                    device.hwndTarget = nullptr;
+                    RegisterRawInputDevices(&device, 1, sizeof(device));
+                }
+            }
+        }
+    }
+    catch (const std::bad_alloc &)
+    {
+        // 破棄時に確認できなければ他の Window への登録を変更しない
+    }
+}
+
+Result<void> WindowsDeviceInput::start(void *a_window)
+{
+    const auto window = static_cast<HWND>(a_window);
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Input.devices.window"});
+    }
+    std::vector<RAWINPUTDEVICE> registered;
+    if (!registered_devices(registered) || std::ranges::any_of(registered, is_pointer_or_keyboard))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Input.devices.in_use"});
+    }
+    // RIDEV_NOLEGACY と RIDEV_INPUTSINK は使わず、通常入力と前面のみの採取を維持する
+    RAWINPUTDEVICE devices[] = {{k_genericDesktop, k_mouse, RIDEV_DEVNOTIFY, window},
+                                {k_genericDesktop, k_keyboard, RIDEV_DEVNOTIFY, window}};
+    if (!RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE)))
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Input.devices.register", GetLastError()});
+    }
+    m_window = window;
+    UINT count = 0;
+    if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) == UINT(-1))
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Input.devices.count", GetLastError()});
+    }
+    if (count != 0)
+    {
+        std::vector<RAWINPUTDEVICELIST> list(count);
+        const auto actual = GetRawInputDeviceList(list.data(), &count, sizeof(RAWINPUTDEVICELIST));
+        if (actual == UINT(-1))
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "Input.devices.list", GetLastError()});
+        }
+        for (UINT i = 0; i < actual; ++i)
+        {
+            connect(list[i].hDevice, list[i].dwType);
+        }
+    }
+    return Result<void>::success();
+}
+
+WindowsDeviceInput::Device *WindowsDeviceInput::find(void *a_device) noexcept
+{
+    const auto it = std::ranges::find(m_devices, a_device, &Device::handle);
+    return it != m_devices.end() ? &*it : nullptr;
+}
+
+void WindowsDeviceInput::connect(void *a_device, std::uint32_t a_type)
+{
+    if (!a_device || (a_type != RIM_TYPEMOUSE && a_type != RIM_TYPEKEYBOARD) || find(a_device))
+    {
+        return;
+    }
+    const auto kind = a_type == RIM_TYPEMOUSE ? InputDeviceKind::Mouse : InputDeviceKind::Keyboard;
+    m_devices.push_back({a_device, ++m_sequence, kind, true, {}});
+    m_devices.back().state.set_captured(m_isCaptured);
+}
+
+void WindowsDeviceInput::disconnect(void *a_device) noexcept
+{
+    if (auto *device = find(a_device))
+    {
+        device->handle = nullptr;
+        device->state.set_captured(false);
+    }
+}
+
+void WindowsDeviceInput::set_captured(bool a_isCaptured) noexcept
+{
+    m_isCaptured = a_isCaptured;
+    for (auto &device : m_devices)
+    {
+        device.state.set_captured(a_isCaptured && device.handle);
+    }
+}
+
+void WindowsDeviceInput::packet(const RAWINPUT &a_input)
+{
+    if (!m_isCaptured || !a_input.header.hDevice)
+    {
+        return;
+    }
+    auto *device = find(a_input.header.hDevice);
+    if (!device)
+    {
+        return;
+    }
+    if (device->kind == InputDeviceKind::Keyboard && a_input.header.dwType == RIM_TYPEKEYBOARD)
+    {
+        const auto &key = a_input.data.keyboard;
+        const auto details = (static_cast<std::uint32_t>(key.MakeCode) << 16) |
+                             ((key.Flags & RI_KEY_E0) ? 1u << 24 : 0u);
+        device->state.set_key(to_game_key(key.VKey, details), (key.Flags & RI_KEY_BREAK) == 0);
+    }
+    else if (device->kind == InputDeviceKind::Mouse && a_input.header.dwType == RIM_TYPEMOUSE)
+    {
+        const auto &mouse = a_input.data.mouse;
+        if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0)
+        {
+            device->state.add_motion(mouse.lLastX, mouse.lLastY);
+        }
+        else
+        {
+            device->state.set_pointer(mouse.lLastX / 65535.0f, mouse.lLastY / 65535.0f);
+        }
+        // Raw Input は左・右・中央・X1・X2 の順で Down と Up を隣り合うビットに格納する
+        for (unsigned button = 0; button < static_cast<unsigned>(GameMouseButton::Count); ++button)
+        {
+            const auto bit = 1u << (button * 2);
+            if (mouse.usButtonFlags & bit)
+            {
+                device->state.set_button(static_cast<GameMouseButton>(button), true);
+            }
+            if (mouse.usButtonFlags & (bit << 1))
+            {
+                device->state.set_button(static_cast<GameMouseButton>(button), false);
+            }
+        }
+        const auto delta = static_cast<SHORT>(mouse.usButtonData);
+        device->state.add_wheel(mouse.usButtonFlags & RI_MOUSE_HWHEEL ? delta : 0,
+                                mouse.usButtonFlags & RI_MOUSE_WHEEL ? delta : 0);
+    }
+}
+
+void WindowsDeviceInput::handle(const WindowsMessage &a_message) noexcept
+{
+    if (a_message.window != m_window)
+    {
+        return;
+    }
+    try
+    {
+        if (a_message.message == WM_INPUT_DEVICE_CHANGE)
+        {
+            const auto device = reinterpret_cast<HANDLE>(a_message.lParam);
+            if (a_message.wParam == GIDC_REMOVAL)
+            {
+                disconnect(device);
+            }
+            else if (a_message.wParam == GIDC_ARRIVAL)
+            {
+                RID_DEVICE_INFO info{};
+                UINT size = info.cbSize = sizeof(info);
+                if (GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, &info, &size) == UINT(-1))
+                {
+                    m_failed = true;
+                    return;
+                }
+                connect(device, info.dwType);
+            }
+        }
+        else if (a_message.message == WM_INPUT && m_isCaptured && GET_RAWINPUT_CODE_WPARAM(a_message.wParam) == RIM_INPUT)
+        {
+            RAWINPUT input{};
+            UINT size = sizeof(input);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(a_message.lParam), RID_INPUT, &input, &size,
+                                sizeof(RAWINPUTHEADER)) == UINT(-1))
+            {
+                m_failed = true;
+                return;
+            }
+            packet(input);
+        }
+    }
+    catch (const std::bad_alloc &)
+    {
+        m_failed = true;
+    }
+}
+
+Result<std::vector<InputDeviceFrame>> WindowsDeviceInput::take_frames()
+{
+    using framesResult = Result<std::vector<InputDeviceFrame>>;
+    if (m_failed)
+    {
+        m_failed = false;
+        return framesResult::failure({ErrorCategory::PlatformFailure, "Input.devices.message"});
+    }
+    try
+    {
+        std::vector<InputDeviceFrame> result;
+        result.reserve(m_devices.size());
+        for (auto &device : m_devices)
+        {
+            result.push_back({device.id, device.kind, device.didConnect, device.handle != nullptr,
+                              device.state.take_frame()});
+            device.didConnect = false;
+        }
+        std::erase_if(m_devices, [](const Device &a_device) { return !a_device.handle; });
+        return framesResult::success(std::move(result));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return framesResult::failure({ErrorCategory::PlatformFailure, "Input.devices.frames"});
+    }
+}
+} // namespace detail
 } // namespace cue

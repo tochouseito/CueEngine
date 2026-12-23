@@ -21,6 +21,8 @@ struct DX12FrameGraphExternalResource final
 {
     FrameGraphResourceHandle handle;
     ID3D12Resource *resource = nullptr;
+    // 所有者が Native Resource の交換ごとに更新する。0 は所有者不明のため毎回検証する
+    std::uint64_t generation = 0;
 };
 
 /// @brief 記録中の Pass から論理 Handle に対応する Native Resource を借用する
@@ -53,6 +55,14 @@ struct DX12FrameGraphPrepared final
     ID3D12Device *device = nullptr;
     std::vector<ID3D12Resource *> resources;
     std::vector<bool> hasBinding;
+    // planId は今回の記録許可、cachedPlanId は直前の完全な変換結果の再利用可否を表す
+    std::uint64_t cachedPlanId = 0;
+    std::vector<std::uint64_t> generations;
+    std::vector<bool> changed;
+    // 最後に成功した prepare の診断用件数
+    std::size_t reusedBindings = 0;
+    std::size_t validatedBindings = 0;
+    std::size_t convertedBarriers = 0;
     std::vector<std::vector<D3D12_RESOURCE_BARRIER>> before;
     std::vector<std::vector<D3D12_RESOURCE_BARRIER>> after;
     std::vector<D3D12_RESOURCE_BARRIER> initial;

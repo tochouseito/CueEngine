@@ -48,6 +48,13 @@ auto weather_fields(Weather &a_weather)
                     a_weather.foam, a_weather.celestialLighting, a_weather.ocean,
                     a_weather.fogMode, a_weather.quality);
 }
+/// @brief 時刻と局所霧を明示した場合だけ v5 の追加フィールドを保存する
+template <typename Weather>
+auto volume_fields(Weather &a_weather)
+{
+    return std::tie(a_weather.useSolarClock, a_weather.solarHour, a_weather.localFogX, a_weather.localFogY,
+                    a_weather.localFogZ, a_weather.localFogRadius, a_weather.localFogDensity);
+}
 } // namespace detail
 
 /// @brief 検証済みの設定を一行へ変換する。小数点は Locale に依存せず、再読込で同じ値に戻す
@@ -59,7 +66,8 @@ auto weather_fields(Weather &a_weather)
     const bool quality = weather || detail::screen_effect_fields(a_post) != detail::screen_effect_fields(defaults);
     const bool extended = quality || a_post.renderScale != 1 || a_post.minimumRenderScale != 0.5f ||
                           a_post.dynamicResolution || a_post.gpuBudgetMs != ScenePostProcess{}.gpuBudgetMs;
-    std::string text = weather ? "4" : (quality ? "3" : (extended ? "2" : "1"));
+    const bool volume = detail::volume_fields(a_post.weather) != detail::volume_fields(defaults.weather);
+    std::string text = volume ? "5" : weather ? "4" : (quality ? "3" : (extended ? "2" : "1"));
     const auto append = [&](auto a_value)
     {
         text += ',';
@@ -90,13 +98,18 @@ auto weather_fields(Weather &a_weather)
     {
         std::apply([&](auto... a_fields) { (append(a_fields), ...); }, detail::weather_fields(a_post.weather));
     }
+    if (volume)
+    {
+        std::apply([&](auto... a_fields) { (append(a_fields), ...); }, detail::volume_fields(a_post.weather));
+    }
     return text;
 }
 
 /// @brief 版・数・末尾・係数を全て検証してから設定を返す
 [[nodiscard]] inline std::optional<ScenePostProcess> parse_scene_post_process(std::string_view a_text)
 {
-    const bool weather = a_text.starts_with("4,");
+    const bool volume = a_text.starts_with("5,");
+    const bool weather = volume || a_text.starts_with("4,");
     const bool quality = weather || a_text.starts_with("3,");
     const bool extended = quality || a_text.starts_with("2,");
     if (!extended && !a_text.starts_with("1,"))
@@ -134,6 +147,8 @@ auto weather_fields(Weather &a_weather)
                                 detail::screen_effect_fields(post))) ||
         (weather && !std::apply([&](auto &...a_fields) { return (read(a_fields) && ...); },
                                 detail::weather_fields(post.weather))) ||
+        (volume && !std::apply([&](auto &...a_fields) { return (read(a_fields) && ...); },
+                              detail::volume_fields(post.weather))) ||
         !a_text.empty() || !post.is_valid())
     {
         return std::nullopt;

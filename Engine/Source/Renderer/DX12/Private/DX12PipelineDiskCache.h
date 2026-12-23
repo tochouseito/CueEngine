@@ -23,6 +23,9 @@ using PipelineDigest = std::array<std::byte, 32>;
 /// @brief PSO 設定や Bytecode の同一性を比較できる SHA-256 を返す
 [[nodiscard]] std::optional<PipelineDigest> sha256(std::span<const std::byte> a_bytes) noexcept;
 
+/// @brief 実際に読み込んだ Module の File Version を返す
+[[nodiscard]] std::optional<std::uint64_t> compiler_file_version(HMODULE a_module);
+
 struct DX12PipelineDiskCacheStatistics final
 {
     std::uint64_t hits = 0;
@@ -42,6 +45,10 @@ public:
     /// @brief Adapter・Driver・Runtime を識別できる場合に、専用 Directory の Cache を有効にする
     /// 保存先は絶対 Path とする。空の Path は無効を表す。Directory は初回保存まで作らない
     DX12PipelineDiskCache(const DX12RenderDevice& a_device, const Path& a_directory);
+
+    /// @brief 同じ検証・容量・原子的な公開を Shader 専用 Directory に適用する
+    [[nodiscard]] std::vector<std::byte> read_payload(const PipelineDigest& a_digest);
+    void write_payload(const PipelineDigest& a_digest, std::span<const std::byte> a_payload);
 
     /// @brief Graphics PSO を生成し、Cache が利用できない場合は通常生成の結果を返す
     [[nodiscard]] HRESULT create_graphics(ID3D12Device& a_device, std::string_view a_key,
@@ -63,6 +70,10 @@ private:
 
     /// @brief 有効な生成結果を容量上限内の Cache として公開する
     [[nodiscard]] bool save(const Path& a_file, const PipelineDigest& a_digest, ID3D12PipelineState& a_state);
+
+    /// @brief PSO と Shader が共通に使う上限付きの保存処理
+    [[nodiscard]] bool save_payload(const Path& a_file, const PipelineDigest& a_digest,
+                                    std::span<const std::byte> a_payload);
 
     /// @brief Cache 付き生成を試し、対応外・不一致の場合に通常生成へ戻す
     template <class Desc, class Create>

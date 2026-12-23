@@ -13,6 +13,7 @@
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 
+#include "DX12ShaderCache.h"
 #include "DX12ShaderConfig.h"
 
 namespace cue::dx12
@@ -40,7 +41,10 @@ class FileIncludeHandler final
     void clear_error() noexcept
     {
         m_lastError.reset();
+        dependencies.clear();
     }
+    std::vector<ShaderDependency> dependencies;
+    DX12ShaderCache *cache = nullptr;
     /// @brief 同期 Compile の間だけ保持する File 診断を借用する
     const std::optional<Error> &last_error() const noexcept
     {
@@ -76,7 +80,9 @@ class FileIncludeHandler final
                 return E_INVALIDARG;
             }
             // Include の内容も共通 FileSystem から読み込む
+            cache->watch(*m_files, *path.try_value());
             auto bytes = m_files->read_all(*path.try_value());
+            dependencies.push_back({*path.try_value(), bytes.has_value() ? sha256(*bytes.try_value()) : std::nullopt});
             if (!bytes.has_value())
             {
                 m_lastError = *bytes.try_error();
@@ -118,6 +124,7 @@ class FileIncludeHandler final
 
 struct DX12ShaderCompiler::State final
 {
+    DX12ShaderCache cache;
     HMODULE module = nullptr;
     bool isWarp = false;
     std::unique_ptr<IFileSystem> ownedFiles;
@@ -221,6 +228,8 @@ Result<std::unique_ptr<DX12ShaderCompiler>> DX12ShaderCompiler::create(IFileSyst
         {
             return compilerResult::failure(compiler_error("DXC.IncludeHandler", E_OUTOFMEMORY));
         }
+        state.cache.version = compiler_file_version(state.module);
+        state.includes->cache = &state.cache;
         state.includes->initialize(*state.files, *state.utils.Get());
         // 配布された Shader Directory を優先して参照する
         auto shaderDirectory = directory.try_value()->join("EngineResources/Shader");
@@ -272,6 +281,8 @@ std::string_view default_shader_profile(ShaderStage a_stage) noexcept
         return "ms_6_5";
     case ShaderStage::Amplification:
         return "as_6_5";
+    case ShaderStage::Library:
+        return "lib_6_3";
     }
     return {};
 }
@@ -312,6 +323,8 @@ Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const Shade
             return blobResult::failure(*path.try_error());
         }
         // HLSL の内容を FileSystem から読み込んでコンパイル入力にする
+        auto &cache = m_state->cache;
+        cache.watch(*m_state->files, *path.try_value());
         auto source = m_state->files->read_all(*path.try_value());
         if (!source.has_value())
         {
@@ -326,9 +339,14 @@ Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const Shade
                                        : !parentPath.has_value() ? *parentPath.try_error()
                                                                  : *shaderPath.try_error());
         }
-        std::vector<std::wstring> arguments{fullPath.take_value(),      L"-E",  entryResult.take_value(), L"-T",
-                                            profileResult.take_value(), L"-I",  parentPath.take_value(),  L"-I",
-                                            shaderPath.take_value(),    L"-Ges"};
+        std::vector<std::wstring> arguments{fullPath.take_value(), L"-T", profileResult.take_value(),
+                                            L"-I", parentPath.take_value(), L"-I", shaderPath.take_value(), L"-Ges"};
+        // DXR Library は複数の Shader を一括登録する。単一の Entry Point を DXC に指定しない
+        if (a_desc.stage != ShaderStage::Library)
+        {
+            arguments.emplace_back(L"-E");
+            arguments.push_back(entryResult.take_value());
+        }
         // 呼出側の Define をコンパイル引数へ追加する
         for (const auto &define : a_desc.defines)
         {
@@ -360,13 +378,25 @@ Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const Shade
             pointers.push_back(argument.c_str());
         }
         const auto &data = *source.try_value();
+        const auto key = cache.key(arguments, data);
+        if (key)
+        {
+            if (auto hit = cache.find(*key, *m_state->files, *m_state->utils.Get()))
+            {
+                return blobResult::success(std::move(hit));
+            }
+        }
         const char emptySource = '\0';
         DxcBuffer buffer{data.empty() ? static_cast<const void *>(&emptySource) : data.data(), data.size(),
                          DXC_CP_UTF8};
         m_state->includes->clear_error();
         Microsoft::WRL::ComPtr<IDxcResult> compiled;
+        const auto start = std::chrono::steady_clock::now();
+        ++cache.compilations;
         HRESULT hr = m_state->compiler->Compile(&buffer, pointers.data(), static_cast<UINT32>(pointers.size()),
                                                 m_state->includes.Get(), IID_PPV_ARGS(&compiled));
+        cache.compileNanoseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
         if (FAILED(hr))
         {
             return blobResult::failure(compiler_error("DXC.Compile", hr));
@@ -399,11 +429,31 @@ Result<Microsoft::WRL::ComPtr<IDxcBlob>> DX12ShaderCompiler::compile(const Shade
         {
             return blobResult::failure(compiler_error("DXC.GetOutput", FAILED(hr) ? hr : E_FAIL));
         }
+        if (key)
+        {
+            try
+            {
+                cache.save(*key, m_state->includes->dependencies, *blob.Get());
+            }
+            catch (const std::bad_alloc &)
+            {
+                // 任意のキャッシュ保存ができなくても、今回のコンパイル結果は利用可能
+            }
+        }
         return blobResult::success(std::move(blob));
     }
     catch (const std::bad_alloc &)
     {
         return blobResult::failure({ErrorCategory::PlatformFailure, "DXC.compile.allocation"});
     }
+}
+DX12ShaderCache &DX12ShaderCompiler::cache() noexcept
+{
+    return m_state->cache;
+}
+
+bool DX12ShaderCompiler::sources_changed()
+{
+    return m_state->cache.changed(*m_state->files);
 }
 } // namespace cue::dx12

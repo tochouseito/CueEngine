@@ -17,6 +17,22 @@
 
 namespace cue
 {
+class IGpuResource;
+struct MeshDrawRange;
+
+/// @brief 同じ Page に属する間接描画列。各 Command は Root 0 の定数と描画引数で構成する
+struct FrameGraphMeshCommands final
+{
+    FrameGraphResourceHandle arguments;
+    FrameGraphResourceHandle counts;
+    std::uint64_t argumentOffset = 0;
+    std::uint64_t countOffset = 0;
+    std::uint32_t maxCommands = 0;
+    std::uint32_t stride = 0;
+    MeshIndirectKind kind = MeshIndirectKind::DrawIndexed;
+    std::uint32_t constantCount = 1;
+};
+
 /// @brief Build 中に完了 Pass 数と総数を受け取り、継続する場合は true を返す
 ///
 /// Build の呼出 Thread で直列に呼ぶ。Graph への再入と例外の送出は禁止
@@ -45,6 +61,15 @@ class FrameGraphContext
 
     /// @brief 記録中の Command Lease を非所有で返す
     [[nodiscard]] ICommandContext &command_context() const noexcept;
+
+    /// @brief 全 Attachment と開始・終了操作をまとめて記録できる場合だけ描画を開始する
+    [[nodiscard]] virtual bool begin_native_render_pass()
+    {
+        return false;
+    }
+
+    /// @brief 開始できた場合は失敗時にも描画区間を閉じる
+    virtual void end_native_render_pass() noexcept {}
 
     /// @brief 宣言済み RenderTarget の Clear を Backend に記録する
     ///
@@ -98,12 +123,30 @@ class FrameGraphContext
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.output_viewport.unsupported"});
     }
+    /// @brief 所有者が提出完了まで保持する読み取り可能な Buffer の指定位置を参照する
+    [[nodiscard]] virtual Result<void> bind_external_buffer_srv(const IGpuResource &a_buffer,
+                                                               std::uint32_t a_rootParameter,
+                                                               std::uint64_t a_byteOffset = 0);
+    /// @brief 借用中の Mesh Page を設定する。Index は常に Page 先頭を基準とする
+    [[nodiscard]] virtual Result<void> bind_mesh(const MeshDrawRange &a_range, MeshVertexOrigin a_origin);
+    /// @brief 設定済みの Index Buffer から指定範囲を描画する
+    [[nodiscard]] virtual Result<void> draw_indexed_instanced(std::uint32_t a_indexCount, std::uint32_t a_instanceCount,
+                                                             std::uint32_t a_firstIndex, std::int32_t a_baseVertex,
+                                                             std::uint32_t a_firstInstance);
+    /// @brief Pass で IndirectArgument と宣言した引数と件数から Command を実行する
+    [[nodiscard]] virtual Result<void> execute_indirect(const FrameGraphMeshCommands &a_commands);
     /// @brief 現在の Graphics Pipeline、描画先と Binding を使って Draw を記録する
     [[nodiscard]] virtual Result<void> draw_instanced(std::uint32_t a_vertexCount, std::uint32_t a_instanceCount,
                                                       std::uint32_t a_firstVertex = 0,
                                                       std::uint32_t a_firstInstance = 0);
     /// @brief 現在の Compute Pipeline を指定 Group 数で実行する
     [[nodiscard]] virtual Result<void> dispatch(std::uint32_t a_x, std::uint32_t a_y, std::uint32_t a_z);
+
+    /// @brief 提出完了まで保持する Upload Buffer から、宣言済みの転送先へ範囲指定でコピーする
+    [[nodiscard]] virtual Result<void> copy_upload_buffer(const IGpuResource &a_source,
+                                                         FrameGraphResourceHandle a_destination, std::uint64_t a_byteSize,
+                                                         std::uint64_t a_sourceOffset = 0,
+                                                         std::uint64_t a_destinationOffset = 0);
 
     /// @brief 同一形状の宣言済み Texture 間の Copy を Backend に記録する
     ///
@@ -143,6 +186,12 @@ class FrameGraphPass
 
     /// @brief Build 時点で Pass が有効か返す。有効状態は実行前にも再検証する
     [[nodiscard]] virtual bool is_enabled() const noexcept;
+
+    /// @brief 宣言した描画先を固定し、区間内で Clear・Copy・Barrier・Dispatch を発行しない場合のみ許可する
+    [[nodiscard]] virtual bool allows_native_render_pass() const noexcept
+    {
+        return false;
+    }
 
     /// @brief Resource と Pipeline の構築時宣言を行う
     [[nodiscard]] virtual Result<void> setup(FrameGraphBuilder &a_builder) = 0;

@@ -8,6 +8,7 @@ Texture2D<float4> sceneMotion : register(t3);
 Texture2D<float4> bloomImage : register(t4);
 Texture2D<float4> sceneBasis : register(t5);
 Texture2D<float4> indirectShare : register(t6);
+Texture2D<float4> bokehImage : register(t7);
 cbuffer ExposureArea : register(b1)
 {
     uint2 exposureSize;
@@ -354,20 +355,99 @@ float4 screen_reflection(float3 a_world, float3 a_direction, float3 a_normal, fl
     return 0;
 }
 
-// ボケの半径に応じて標本を円盤に散らし、高輝度の寄与を残す
-float3 focus_blur(float2 uv, float2 pixel, float coc)
+// ぼかし元と合成先で同じ錯乱円の半径を使う
+float focus_radius(float a_distance)
 {
-    float3 sum = 0;
-    float weights = 0;
-    for (int i = 0; i < 16; ++i)
+    return aperture * saturate(abs(a_distance - focus) / max(0.01, a_distance));
+}
+
+// 近傍の合焦面をぼけた背景に混ぜない。透過面には本合成と同じ線形深度を使う
+float4 focus_sample(int2 a_pixel)
+{
+    const int3 address = int3(a_pixel, 0);
+    const float basisDepth = sceneBasis.Load(address).z;
+    const float depth = basisDepth < 0 ? (rcp(-basisDepth) - relativeFromClip[3].w) / relativeFromClip[2].w
+                                       : sceneDepth.Load(address);
+    const float3 world = reconstruct((a_pixel + 0.5) / renderSize, depth);
+    const float coverage = smoothstep(0.5, 1.5, focus_radius(length(world)));
+    const float3 color = min(decode_color(sceneColor.Load(address).rgb), 65504.0);
+    // 重みの最大値を 1 にして、強い発光でも加重平均が FP16 の範囲を超えないようにする
+    const float weight = coverage * (1.0 + min(luminance(color), 8.0)) / 9.0;
+    return float4(color * weight, weight);
+}
+
+// 縮小像の画素間隔は 4。区画境界をまたぐ発光面の重心が跳ばないよう、両隣まで線形に重みを配る
+float4 ps_bokeh_prefilter(float4 a_position : SV_Position) : SV_Target0
+{
+    const int2 origin = int2(a_position.xy) * 4;
+    float4 sum = 0;
+    [loop]
+    for (int y = -2; y < 6; ++y)
     {
-        float2 offset = float2(sin(i * 2.4), cos(i * 2.4)) * sqrt((i + 0.5) / 16.0);
-        float3 sampleValue = tex(uv + offset * pixel * coc);
-        float weight = 1.0 + min(luminance(sampleValue), 8.0);
-        sum += weight * sampleValue;
-        weights += weight;
+        [loop]
+        for (int x = -2; x < 6; ++x)
+        {
+            const int2 p = origin + int2(x, y);
+            if (all(p >= 0) && all(p < int2(renderSize)))
+            {
+                const float2 w = 1.0 - abs(float2(x, y) - 1.5) * 0.25;
+                sum += focus_sample(p) * (w.x * w.y);
+            }
+        }
     }
-    return sum / weights;
+    // 各軸の重みの和は 4。画面外は RGB と重みの両方を 0 とし、合成時に正規化する
+    return sum / 16.0;
+}
+
+// 中心を含む円盤内を連続して積分し、円周の画素は半径に合わせて滑らかに増減させる
+float3 focus_blur(float2 a_uv, float a_coc, float3 a_original)
+{
+    const float2 center = a_uv * renderSize;
+    const float coarse = smoothstep(4.0, 7.0, a_coc);
+    float3 blurred = a_original;
+    if (a_coc < 7.0)
+    {
+        float4 sum = 0;
+        const int2 first = max(int2(floor(center - a_coc)), 0);
+        const int2 last = min(int2(floor(center + a_coc)), int2(renderSize) - 1);
+        [loop]
+        for (int y = first.y; y <= last.y; ++y)
+        {
+            [loop]
+            for (int x = first.x; x <= last.x; ++x)
+            {
+                const float edge = saturate(a_coc + 0.5 - length(float2(x, y) + 0.5 - center));
+                if (edge > 0)
+                {
+                    sum += edge * focus_sample(int2(x, y));
+                }
+            }
+        }
+        blurred = sum.a > 0.00001 ? sum.rgb / sum.a : a_original;
+    }
+    // 半径 4 以下では縮小 Pass を省略する。元画像と縮小画像は重みを正規化してから補間する
+    if (a_coc > 4.0)
+    {
+        float4 sum = 0;
+        const int2 first = max(int2(floor((center - a_coc) * 0.25)), 0);
+        // 右端・下端が 1 画素のとき、区画中心は通常の位置から最大 1.5 画素内側に寄る
+        const int2 last = min(int2(floor((center + a_coc + 1.5) * 0.25)), int2((renderSize - 1) / 4));
+        [loop]
+        for (int y = first.y; y <= last.y; ++y)
+        {
+            [loop]
+            for (int x = first.x; x <= last.x; ++x)
+            {
+                const float2 origin = float2(x, y) * 4.0;
+                const float2 tileCenter = origin + 0.5 * min(4.0, float2(renderSize) - origin);
+                const float edge = smoothstep(-2.0, 2.0, a_coc - length(tileCenter - center));
+                sum += bokehImage.Load(int3(x, y, 0)) * edge;
+            }
+        }
+        const float3 wide = sum.a > 0.00001 ? sum.rgb / sum.a : a_original;
+        blurred = lerp(blurred, wide, coarse);
+    }
+    return lerp(a_original, blurred, smoothstep(0.5, 1.5, a_coc));
 }
 
 // RGB と正の View 奥行きを 2 個の uint に保持する。半精度範囲を超える面と背景は再利用しない
@@ -568,10 +648,10 @@ float4 ps_main(float4 position : SV_Position, float2 original : TEXCOORD0, out f
             distanceToEye = length(world);
             direction = unit(world);
         }
-        float coc = aperture * saturate(abs(distanceToEye - focus) / max(0.01, distanceToEye));
+        float coc = focus_radius(distanceToEye);
         if (coc > 0.5)
         {
-            color = focus_blur(uv, pixel, coc);
+            color = focus_blur(uv, coc, color);
         }
         if (motionBlur > 0 && length(motion * outputSize) > 0.5)
         {

@@ -21,6 +21,7 @@
 #include <FrameGraph/FrameGraph.h>
 #include <Math/Vector3.h>
 #include <Math/Vector4.h>
+#include <RenderData/EffectParticleSettings.h>
 #include <RenderData/RenderScene.h>
 #include <RenderData/SceneDisplay.h>
 #include <RenderData/SceneLightingMode.h>
@@ -173,12 +174,17 @@ struct SceneShadowSettings final
     unsigned spotReduction = 0;
     unsigned pointReduction = 0;
     bool softFilter = false;
+    // 平行光の影のうち受光面に近い遮蔽だけ、通常の PCF より狭い Bias で再評価する
+    bool contactShadows = false;
+    float contactDistance = 0.25f;
+    float contactStrength = 0.8f;
 
     /// @brief Tile が 0 になる前に公開を止める
     [[nodiscard]] bool is_valid() const noexcept
     {
         return cascadeDistance >= 1.0f && cascadeDistance <= 10000.0f &&
-               directionalReduction <= 2 && spotReduction <= 2 && pointReduction <= 2;
+               directionalReduction <= 2 && spotReduction <= 2 && pointReduction <= 2 &&
+               contactDistance >= 0.001f && contactDistance <= 2.0f && contactStrength >= 0.0f && contactStrength <= 1.0f;
     }
 };
 
@@ -230,6 +236,9 @@ struct SceneRenderViews final
     SceneDiffuseModel diffuseModel = SceneDiffuseModel::Lambert;
     std::optional<RenderCameraData> effectPreviewCamera;
     std::vector<RenderEffectEmitter> effectPreviewEmitters;
+    EffectPreviewSettings effectPreview;
+    std::vector<RenderPointLight> effectPreviewLights;
+    std::vector<RenderSpotLight> effectPreviewSpotLights;
     // 表示中の Scene と Game に、UI より前に同じ Frame の設定で適用する
     bool isVignetteEnabled = false;
     // Scene View と Game View が同じ Frame の姿勢を参照する
@@ -272,6 +281,8 @@ struct SceneRenderViews final
     float dynamicScale = 1.0f;
     bool resetHistory = false;
     SceneHiZBudget hiZBudget{};
+    // Scene と Game で共通の一枠。独立した Effect Editor のプレビューは消費しない
+    std::uint32_t effectParticleBudget = k_maxViewEffectParticles;
 };
 
 /// @brief Main Graph の既定 Clear を使う構成と、ビュー内で Clear する構成を指定する

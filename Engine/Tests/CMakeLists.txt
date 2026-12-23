@@ -25,6 +25,33 @@ add_test(NAME Cue.Runtime.Camera COMMAND CueCameraTests)
 add_executable(CueSceneRenderComponentsTests Scene/SceneRenderComponentsTests.cpp)
 target_link_libraries(CueSceneRenderComponentsTests PRIVATE Cue.SceneRuntime)
 add_test(NAME Cue.Scene.RenderComponents COMMAND CueSceneRenderComponentsTests)
+add_executable(CueEffectEditorTests Scene/EffectEditorTests.cpp)
+add_executable(CueEffectModuleTests Scene/EffectModuleTests.cpp)
+target_link_libraries(CueEffectModuleTests PRIVATE Cue.SceneRuntime)
+get_property(taskEffectDxcDirectory GLOBAL PROPERTY CUE_DXC_RUNTIME_DIR)
+if(WIN32 AND EXISTS "${taskEffectDxcDirectory}/dxc.exe")
+    # 本体と同じ DXC へグラフから生成した式とテスト用の入口を渡す
+    add_test(NAME Cue.Effect.Modules COMMAND CueEffectModuleTests "EffectGraph-$<CONFIG>.hlsl" "EffectGraph-$<CONFIG>.lut")
+    add_test(NAME Cue.Effect.Modules.Dxc COMMAND "${taskEffectDxcDirectory}/dxc.exe"
+        -T cs_6_0 -E main -WX -Ges -Fo "EffectGraph-$<CONFIG>.dxil" "EffectGraph-$<CONFIG>.hlsl")
+    set_tests_properties(Cue.Effect.Modules PROPERTIES FIXTURES_SETUP CueEffectGraphSource)
+    set_tests_properties(Cue.Effect.Modules.Dxc PROPERTIES FIXTURES_REQUIRED CueEffectGraphSource
+        FIXTURES_SETUP CueEffectGraphBytecode)
+    add_executable(CueDX12EffectGraphTests Renderer/DX12EffectGraphTests.cpp)
+    target_link_libraries(CueDX12EffectGraphTests PRIVATE Cue.Renderer.DX12 Cue.Assets)
+    add_test(NAME Cue.Effect.Modules.Warp COMMAND CueDX12EffectGraphTests
+        "EffectGraph-$<CONFIG>.dxil" "EffectGraph-$<CONFIG>.lut")
+    set_tests_properties(Cue.Effect.Modules.Warp PROPERTIES FIXTURES_REQUIRED CueEffectGraphBytecode TIMEOUT 60)
+else()
+    add_test(NAME Cue.Effect.Modules COMMAND CueEffectModuleTests)
+endif()
+add_executable(CueEffectAdvancedTests Scene/EffectAdvancedTests.cpp)
+target_link_libraries(CueEffectAdvancedTests PRIVATE Cue.SceneRuntime)
+add_test(NAME Cue.Effect.Advanced COMMAND CueEffectAdvancedTests
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../Samples/RotateCube/Content/Effects/SparkArc.cuefx")
+target_link_libraries(CueEffectEditorTests PRIVATE Cue.SceneRuntime)
+add_test(NAME Cue.Effect.Editor COMMAND CueEffectEditorTests
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../Samples/RotateCube/Content/Effects/ArcBeam.cuefx")
 
 add_executable(CuePanoramaCubemapTests Assets/PanoramaCubemapTests.cpp)
 target_link_libraries(CuePanoramaCubemapTests PRIVATE Cue.Assets)
@@ -42,6 +69,13 @@ endforeach()
 add_executable(CueMeshDataTests Assets/MeshDataTests.cpp)
 target_link_libraries(CueMeshDataTests PRIVATE Cue.Assets)
 add_test(NAME Cue.Assets.MeshData COMMAND CueMeshDataTests)
+
+# 既存の meshoptimizer で Cache と Overdraw の参考値を出し、実機試験の GPU 実測と区別する
+find_package(meshoptimizer CONFIG REQUIRED)
+set_property(TARGET meshoptimizer::meshoptimizer PROPERTY MAP_IMPORTED_CONFIG_DEVELOPMENT Release)
+add_executable(CueMeshOrderTests Assets/MeshOrderTests.cpp)
+target_link_libraries(CueMeshOrderTests PRIVATE Cue.Assets meshoptimizer::meshoptimizer)
+add_test(NAME Cue.Assets.MeshOrder COMMAND CueMeshOrderTests)
 add_executable(CueMeshHeaderCompile Assets/PublicHeaderCompile.cpp)
 target_link_libraries(CueMeshHeaderCompile PRIVATE Cue.Assets)
 add_test(NAME Cue.Assets.PublicHeaders COMMAND CueMeshHeaderCompile)
@@ -97,7 +131,7 @@ target_link_libraries(CuePrefabTests PRIVATE Cue.SceneRuntime)
 add_test(NAME Cue.Scene.Prefab COMMAND CuePrefabTests)
 if(WIN32)
     # 製品用 Cooker と Runtime の位置指定読込を同じ Pack で確認する
-    target_link_libraries(CuePrefabTests PRIVATE Cue.WindowsHost Cue.Memory Cue.Platform.Windows Cue.Foundation.Windows)
+    target_link_libraries(CuePrefabTests PRIVATE Cue.WindowsHost Cue.Physics Cue.Memory Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Scene.PrefabPack COMMAND "${CMAKE_COMMAND}"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
         "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/PrefabPack/$<CONFIG>"
@@ -131,7 +165,11 @@ add_executable(CueMathHeaderCompile Math/PublicHeaderCompile.cpp)
 target_link_libraries(CueMathHeaderCompile PRIVATE Cue.Math)
 add_test(NAME Cue.Math.PublicHeaders COMMAND CueMathHeaderCompile)
 # 各公開 Header を別の翻訳単位にし、Include 順の偶然による不足を検出する
-foreach(taskMathHeader Scalar VectorOperations Vector2 Vector3 Vector4 Quaternion Matrix4x4 Transform Projection Math)
+add_executable(CueCurveTests Math/CurveTests.cpp)
+target_link_libraries(CueCurveTests PRIVATE Cue.Math)
+add_test(NAME Cue.Math.Curves COMMAND CueCurveTests)
+
+foreach(taskMathHeader Curves Scalar VectorOperations Vector2 Vector3 Vector4 Quaternion Matrix4x4 Transform Projection Math)
     set(taskMathHeaderSource "${CMAKE_CURRENT_BINARY_DIR}/MathHeaders/${taskMathHeader}.cpp")
     file(GENERATE OUTPUT "${taskMathHeaderSource}" CONTENT "#include <Math/${taskMathHeader}.h>\n")
     target_sources(CueMathHeaderCompile PRIVATE "${taskMathHeaderSource}")
@@ -161,6 +199,14 @@ add_test(NAME Cue.Performance.SpikeTrigger COMMAND CueSpikeTriggerTests)
 add_executable(CueFoundationResultTests Foundation/ResultTests.cpp)
 target_link_libraries(CueFoundationResultTests PRIVATE Cue.Foundation)
 add_test(NAME Cue.Foundation.Result COMMAND CueFoundationResultTests)
+
+add_executable(CueStringIdTests Foundation/StringIdTests.cpp)
+target_link_libraries(CueStringIdTests PRIVATE Cue.Foundation)
+add_test(NAME Cue.Foundation.StringId COMMAND CueStringIdTests)
+
+add_executable(CueRandomTests Foundation/RandomTests.cpp)
+target_link_libraries(CueRandomTests PRIVATE Cue.Foundation)
+add_test(NAME Cue.Foundation.Random COMMAND CueRandomTests)
 
 add_executable(CueFoundationPathTests Foundation/PathTests.cpp)
 target_link_libraries(CueFoundationPathTests PRIVATE Cue.Foundation)
@@ -201,12 +247,13 @@ if(WIN32)
     add_executable(CueDX12SceneRendererTests Renderer/DX12SceneRendererTests.cpp)
     target_include_directories(CueDX12SceneRendererTests PRIVATE ../Source/Renderer/DX12/Private)
     target_link_libraries(CueDX12SceneRendererTests PRIVATE Cue.Renderer.DX12 Cue.Jobs Cue.Memory Cue.Platform.Windows
-                                                               Cue.Foundation.Windows Cue.WindowsHost Cue.Project Cue.Scene)
+                                                               Cue.Foundation.Windows Cue.WindowsHost Cue.Project Cue.SceneRuntime)
     add_test(NAME Cue.Renderer.DX12.SceneRenderer COMMAND CueDX12SceneRendererTests)
     add_test(NAME Cue.Renderer.DX12.SpotLight COMMAND CueDX12SceneRendererTests --spotlight)
     add_test(NAME Cue.Renderer.DX12.PointLightShadow COMMAND CueDX12SceneRendererTests --point-shadow)
     add_test(NAME Cue.Renderer.DX12.DiffuseModels COMMAND CueDX12SceneRendererTests --diffuse-models)
     add_test(NAME Cue.Renderer.DX12.AlphaMask COMMAND CueDX12SceneRendererTests --alpha-mask)
+    add_test(NAME Cue.Renderer.DX12.TriangleOrder COMMAND CueDX12SceneRendererTests --triangle-order)
     add_test(NAME Cue.Renderer.DX12.GpuOcclusionCells COMMAND CueDX12SceneRendererTests --gpu-cells)
     add_test(NAME Cue.Renderer.DX12.EffectParticles COMMAND CueDX12SceneRendererTests --particles)
     add_test(NAME Cue.Renderer.DX12.PostProcess COMMAND CueDX12SceneRendererTests --post)
@@ -225,6 +272,7 @@ if(WIN32)
     set_tests_properties(Cue.Renderer.DX12.DebugViews Cue.Renderer.DX12.FilterViews Cue.Renderer.DX12.ShadingRate
         Cue.Renderer.DX12.SceneRenderer Cue.Renderer.DX12.SpotLight
         Cue.Renderer.DX12.PointLightShadow Cue.Renderer.DX12.DiffuseModels Cue.Renderer.DX12.AlphaMask
+        Cue.Renderer.DX12.TriangleOrder
         Cue.Renderer.DX12.GpuOcclusionCells Cue.Renderer.DX12.EffectParticles Cue.Renderer.DX12.Vignette Cue.Renderer.DX12.PostProcess
         Cue.Renderer.DX12.SkeletalAnimation Cue.Renderer.DX12.Skybox Cue.Renderer.DX12.Picking PROPERTIES TIMEOUT 240)
     add_executable(CueDX12SceneHiZTests Renderer/DX12SceneHiZTests.cpp)
@@ -254,7 +302,7 @@ if(WIN32)
     add_test(NAME Cue.Logging.Logger COMMAND CueLoggerTests)
     set_tests_properties(Cue.Logging.Logger PROPERTIES TIMEOUT 15)
     add_executable(CueDiagnosticRoutingTests Logging/DiagnosticRoutingTests.cpp)
-    target_link_libraries(CueDiagnosticRoutingTests PRIVATE Cue.Logging Cue.Platform.Windows)
+    target_link_libraries(CueDiagnosticRoutingTests PRIVATE Cue.Logging Cue.Diagnostics)
     add_test(NAME Cue.Logging.DiagnosticRouting COMMAND CueDiagnosticRoutingTests)
     set_tests_properties(Cue.Logging.DiagnosticRouting PROPERTIES TIMEOUT 15)
     add_executable(CueHostLoggingTests Logging/HostLoggingTests.cpp)
@@ -360,6 +408,9 @@ if(WIN32)
     add_executable(CueDX12QueuePoolTests Renderer/DX12QueuePoolTests.cpp)
     target_link_libraries(CueDX12QueuePoolTests PRIVATE Cue.Renderer.DX12)
     add_test(NAME Cue.Renderer.DX12.QueuePool COMMAND CueDX12QueuePoolTests)
+    # Device 喪失は他の試験と Device を共有しない別 Process で再現する
+    add_test(NAME Cue.Renderer.DX12.DeviceLostWait COMMAND CueDX12QueuePoolTests --device-lost)
+    set_tests_properties(Cue.Renderer.DX12.DeviceLostWait PROPERTIES TIMEOUT 10)
     set_tests_properties(Cue.Renderer.DX12.QueuePool PROPERTIES TIMEOUT 15)
 
     # Command Context の提出と Fence 完了後再利用を WARP の実コピーで確認する
@@ -422,6 +473,12 @@ if(WIN32)
     add_executable(CueSessionAudioTests Platform/SessionAudioTests.cpp)
     target_link_libraries(CueSessionAudioTests PRIVATE Cue.WindowsHost)
     add_test(NAME Cue.WindowsHost.SessionAudio COMMAND CueSessionAudioTests)
+
+    # 物理出力のない CI と実デバイスでの切替成功を区別する
+    add_executable(CueAudioEndpointTests Platform/AudioEndpointTests.cpp)
+    target_link_libraries(CueAudioEndpointTests PRIVATE Cue.Audio.Windows Cue.Foundation.Windows ole32)
+    add_test(NAME Cue.Audio.Endpoints COMMAND CueAudioEndpointTests)
+    set_tests_properties(Cue.Audio.Endpoints PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_executable(CueHardwareTests Platform/HardwareTests.cpp)
     target_link_libraries(CueHardwareTests PRIVATE Cue.WindowsHost)
     add_test(NAME Cue.WindowsHost.Hardware COMMAND CueHardwareTests)
@@ -445,10 +502,14 @@ if(WIN32)
     add_test(NAME Cue.GameRuntime.SceneStreaming COMMAND CueSceneStreamingTests)
     set_tests_properties(Cue.GameRuntime.SceneStreaming PROPERTIES TIMEOUT 10)
     target_link_libraries(CueWindowsHostTests PRIVATE Cue.WindowsHost Cue.Platform.Windows Cue.Renderer.DX12)
-    add_test(NAME Cue.WindowsHost.Lifecycle COMMAND CueWindowsHostTests)
+    add_test(NAME Cue.WindowsHost.Lifecycle COMMAND CueWindowsHostTests --lifecycle)
+    add_test(NAME Cue.WindowsHost.InputPacing COMMAND CueWindowsHostTests --pacing)
+    add_test(NAME Cue.WindowsHost.ResizeLifecycle COMMAND CueWindowsHostTests --resize)
+    add_test(NAME Cue.WindowsHost.WaitStop COMMAND CueWindowsHostTests --wait-stop)
     add_test(NAME Cue.WindowsHost.Display COMMAND CueWindowsHostTests --display)
     set_tests_properties(Cue.WindowsHost.Display PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
-    set_tests_properties(Cue.WindowsHost.Lifecycle PROPERTIES TIMEOUT 10)
+    set_tests_properties(Cue.WindowsHost.Lifecycle Cue.WindowsHost.InputPacing Cue.WindowsHost.ResizeLifecycle
+        Cue.WindowsHost.WaitStop PROPERTIES TIMEOUT 10)
     add_test(NAME Cue.WindowsHost.StartupGraph COMMAND CueWindowsHostTests --startup-graph)
     set_tests_properties(Cue.WindowsHost.StartupGraph PROPERTIES TIMEOUT 15)
     add_test(NAME Cue.WindowsHost.StartupContent COMMAND CueWindowsHostTests --startup-content)
@@ -505,6 +566,7 @@ if(WIN32)
     add_test(NAME Cue.Platform.Windows.Lifecycle COMMAND CueWindowsWindowLifecycleTests)
     add_executable(CueWindowsGameInputTests Platform/WindowsGameInputTests.cpp)
     target_link_libraries(CueWindowsGameInputTests PRIVATE Cue.Platform.Windows)
+    target_include_directories(CueWindowsGameInputTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../Source/Platform/Windows/Private")
     add_test(NAME Cue.Platform.Windows.GameInput COMMAND CueWindowsGameInputTests)
 
     # 製品 Window の表示、状態変更、Close を別 Process から確認する
@@ -763,6 +825,16 @@ if(WIN32)
     add_executable(CueGameStartupTests GameRuntime/GameStartupTests.cpp)
     target_link_libraries(CueGameStartupTests PRIVATE Cue.GameRuntime Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Runtime.GameStartup COMMAND CueGameStartupTests)
+
+    # 3 形式の共通構文エラーが同じ入力位置を指すことを確認する
+    add_executable(CueTextParserTests GameRuntime/TextParserTests.cpp)
+    target_link_libraries(CueTextParserTests PRIVATE Cue.GameRuntime Cue.Project Cue.Scene Cue.Platform.Windows Cue.Foundation.Windows)
+    add_test(NAME Cue.Foundation.TextParser COMMAND CueTextParserTests)
+
+    add_executable(CueSaveSlotsTests GameRuntime/SaveSlotsTests.cpp)
+    target_link_libraries(CueSaveSlotsTests PRIVATE Cue.GameRuntime Cue.Platform.Windows Cue.Foundation.Windows)
+    add_test(NAME Cue.Runtime.SaveSlots COMMAND CueSaveSlotsTests)
+    set_tests_properties(Cue.Runtime.SaveSlots PROPERTIES TIMEOUT 30)
     add_executable(CueGameSessionTests Runtime/GameSessionTests.cpp)
     target_link_libraries(CueGameSessionTests PRIVATE Cue.GameRuntime Threads::Threads)
     add_test(NAME Cue.Runtime.GameSession COMMAND CueGameSessionTests)
@@ -869,6 +941,9 @@ if(WIN32)
     # 投影の受け渡しは WARP の描画テストと独立して検証できるようにする
     add_test(NAME Cue.Editor.DecalPlay COMMAND CueEditorEmbeddedPlayTests
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> --decal-play)
+    add_test(NAME Cue.Editor.EffectPlay COMMAND CueEditorEmbeddedPlayTests
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> --effect-play
+        "${PROJECT_SOURCE_DIR}/Samples/RotateCube/Content")
     add_test(NAME Cue.Editor.EmbeddedPlay COMMAND CueEditorEmbeddedPlayTests
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> $<TARGET_FILE:CuePlayProtocolFixture>)
     # WARP で初回描画を含む複数の Editor Host を起動し、Play の正常・異常経路を検証する
@@ -994,14 +1069,14 @@ if(WIN32)
         CueEditorHostTests CueEditorSceneTests CueImGuiDX12BackendTests CuePerformanceSettingsIntegrationTests CueInputLatencyTests
     )
     if(CUE_BUILD_PERFORMANCE_TOOLS)
-        list(APPEND taskShaderTests CueM09FramePacingProbe CueSpikeTimingProbe)
+        list(APPEND taskShaderTests CueM09FramePacingProbe CueSpikeTimingProbe CueGpuWaitProbe)
     endif()
     cue_copy_shader_runtime(${taskShaderTests})
     # Manager 単独利用も Host 経由も、実行 File 隣の同じ Font 資源を利用する
     set(taskFontTests CueImGuiManagerTests CueImGuiDX12BackendTests CueInputLatencyTests
         CueEditorHostTests CueEditorSceneTests CuePerformanceSettingsIntegrationTests CueHostLoggingTests)
     foreach(taskTarget IN ITEMS CueEditorGameBuildTests CueEditorProjectSwitchTests CueEditorPlayServicesTests
-        CueM09FramePacingProbe CueSpikeTimingProbe)
+        CueM09FramePacingProbe CueSpikeTimingProbe CueGpuWaitProbe)
         if(TARGET ${taskTarget})
             list(APPEND taskFontTests ${taskTarget})
         endif()

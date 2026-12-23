@@ -5,6 +5,8 @@
 #include <string>
 #include <utility>
 
+#include <RenderData/EffectParticleSettings.h>
+
 namespace cue
 {
 namespace
@@ -207,6 +209,8 @@ bool draw_app_settings(const EditorUiContext &a_context, EditorUiState &a_state,
                            ImGuiDataType_U32, &resources.uploadMiB);
         ImGui::InputScalar(a_context.text("Buffer cache MiB", "バッファ再利用 MiB###ReuseMiB"),
                            ImGuiDataType_U32, &resources.reuseMiB);
+        ImGui::InputScalar(a_context.text("Particle limit###AppEffectBudget", "粒子数上限###AppEffectBudget"),
+                           ImGuiDataType_U32, &resources.effectParticleBudget);
         ImGui::TextWrapped("%s", a_context.text("Applied when the packaged app starts. Insufficient upload space can prevent loading.",
             "製品App起動時に適用します。転送予算が少ないと読み込めない場合があります。"));
         ImGui::TreePop();
@@ -219,9 +223,9 @@ bool draw_app_settings(const EditorUiContext &a_context, EditorUiState &a_state,
                                input.gpuTextureBudgetMiB <= static_cast<int>(k_maxGameAppGpuTextureMiB);
     if (!isBudgetValid)
     {
-        ImGui::TextWrapped(a_context.text("CPU/GPU budgets: 0 to %u MiB. Pending requests: 1 to %u.",
-                                          "CPU・GPU予算は0～%u MiB、保留件数は1～%uで入力してください。"),
-                           k_maxGameAppGpuTextureMiB, k_maxGameAppStreamingQueue);
+        ImGui::TextWrapped(a_context.text("CPU/GPU budgets: 0 to %u MiB. Pending requests: 1 to %u. Particles: 1 to %u.",
+                                          "CPU・GPU予算は0～%u MiB、保留件数は1～%u、粒子数は1～%uで入力してください。"),
+                           k_maxGameAppGpuTextureMiB, k_maxGameAppStreamingQueue, k_maxViewEffectParticles);
     }
     const bool isModified = input.sceneResources != saved.sceneResources ||
                             input.display != saved.display || saved.windowTitle != input.windowTitle.data() ||

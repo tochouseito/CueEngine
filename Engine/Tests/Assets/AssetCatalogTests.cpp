@@ -287,6 +287,22 @@ int test_audio_clips()
     CHECK(pcm.has_value() && std::ranges::equal(*pcm.try_value(), std::span(wav).last(4)));
     CHECK(!loose.try_value()->read(44, 5, {}).has_value());
 
+    // Audio Node の参照は音源の ID に限る。型違いの編集で直前の設定を失わない
+    const auto fxPath = fixture.root.join("Chime.cuefx");
+    CHECK(fxPath.has_value());
+    auto chime = cue::create_effect_asset(files, fixture.root, *fxPath.try_value(), k_otherId);
+    CHECK(chime.has_value());
+    auto &speaker = chime.try_value()->emitters.front().node;
+    speaker.id = 1;
+    speaker.kind = cue::EffectNodeKind::Audio;
+    speaker.assetId = k_audioId;
+    CHECK(cue::save_effect_asset(files, fixture.root, *chime.try_value()).has_value());
+    speaker.assetId = k_otherId;
+    CHECK(!cue::save_effect_asset(files, fixture.root, *chime.try_value()).has_value());
+    const auto storedAudio = cue::AssetCatalog::load(files, fixture.root);
+    CHECK(storedAudio.has_value() &&
+          storedAudio.try_value()->effects().front().emitters.front().node.assetId == k_audioId);
+
     constexpr std::size_t payloadOffset = 16 + 72;
     constexpr std::size_t audioHeaderSize = 24;
     constexpr std::size_t mediaSize = 4096;
@@ -837,8 +853,25 @@ int test_model_asset()
     auto missing = cue::AssetCatalog::load(files, fixture.root);
     CHECK(!missing.has_value() && missing.try_error()->operation.starts_with("AssetCatalog.missing_material:"));
     CHECK(write(files, fixture.root, "Fixture.cuemat", materialText));
+    // Inspector からの粒子用の割当を保存し、型の取り違えは既存の保存内容を壊さずに拒否する
+    const auto effectPath = fixture.root.join("Mesh.cuefx");
+    CHECK(effectPath.has_value());
+    auto effect = cue::create_effect_asset(files, fixture.root, *effectPath.try_value(), k_otherId);
+    CHECK(effect.has_value());
+    auto &particle = effect.try_value()->emitters.front();
+    particle.renderMode = cue::EffectRenderMode::Mesh;
+    particle.modelAssetId = k_modelId;
+    particle.materialAssetId = k_materialId;
+    CHECK(cue::save_effect_asset(files, fixture.root, *effect.try_value()).has_value());
+    auto wrong = *effect.try_value();
+    std::swap(wrong.emitters.front().modelAssetId, wrong.emitters.front().materialAssetId);
+    CHECK(!cue::save_effect_asset(files, fixture.root, wrong).has_value());
+    wrong.emitters.front().modelAssetId.reset();
+    CHECK(!cue::save_effect_asset(files, fixture.root, wrong).has_value());
     auto catalog = cue::AssetCatalog::load(files, fixture.root);
     CHECK(catalog.has_value() && catalog.try_value()->models().size() == 1);
+    CHECK(catalog.try_value()->effects().size() == 1 &&
+          catalog.try_value()->effects().front().emitters == effect.try_value()->emitters);
     auto found = catalog.try_value()->model(k_modelId);
     CHECK(found.has_value() && (*found.try_value())->source.utf8() == path.try_value()->utf8() &&
           (*found.try_value())->materialAssetId == k_materialId);
@@ -969,6 +1002,57 @@ int test_skinned_mesh_asset()
     const auto packed = assetPack.try_value()->read_model(k_modelId, {});
     CHECK(packed.has_value() && packed.try_value()->mesh.skin() &&
           packed.try_value()->mesh.skin()->clips.front().name == "Wave");
+    const auto modelKey = cue::AssetId::parse(k_modelId, cue::AssetKind::Model);
+    const auto fontKey = cue::AssetId::parse(k_textureId, cue::AssetKind::Font);
+    CHECK(modelKey.has_value() && fontKey.has_value());
+    CHECK(!assetPack.try_value()->read_skeleton(*fontKey.try_value()).has_value());
+    CHECK(!assetPack.try_value()->read_clip(*modelKey.try_value(), "Missing").has_value());
+    std::weak_ptr<const cue::AnimationClipDesc> clipLease;
+    {
+        const auto clip = assetPack.try_value()->read_clip(*modelKey.try_value(), "Wave");
+        CHECK(clip.has_value() && (*clip.try_value())->name == "Wave");
+        clipLease = *clip.try_value();
+    }
+    CHECK(clipLease.expired());
+
+    // 2 字分の A8。旧 Pack の型、未対応バージョン、欠損字形を区別して検証する
+    std::vector<std::byte> font;
+    append(font, "CUEPACK8");
+    append(font, 1, 4);
+    append(font, 0, 4);
+    append(font, k_textureId);
+    append(font, 10, 4);
+    append(font, 88, 8);
+    append(font, 20, 8);
+    append(font, 1, 4);
+    append(font, 0, 8);
+    append(font, 0, 4);
+    append(font, 65, 4);
+    append(font, 2, 4);
+    append(font, 1, 4);
+    append(font, 2, 4);
+    append(font, 0x00ff00ff, 4);
+    const auto fontPath = fixture.root.join("Glyphs.cuepak");
+    CHECK(fontPath.has_value() && files.write_all(*fontPath.try_value(), font).has_value());
+    std::weak_ptr<const cue::BitmapFont> fontLease;
+    {
+        const auto media = cue::AssetPack::open(files, *fontPath.try_value());
+        CHECK(media.has_value() && !media.try_value()->read_font(*modelKey.try_value()).has_value());
+        const auto loadedFont = media.try_value()->read_font(*fontKey.try_value());
+        CHECK(loadedFont.has_value());
+        fontLease = *loadedFont.try_value();
+        const auto glyph = (*loadedFont.try_value())->glyph(U'B');
+        CHECK(glyph.size() == 2 && glyph[0] == std::byte{255} && glyph[1] == std::byte{0});
+        CHECK((*loadedFont.try_value())->glyph(U'C').empty());
+    }
+    CHECK(fontLease.expired());
+    font[72] = std::byte{2};
+    CHECK(files.write_all(*fontPath.try_value(), font).has_value());
+    CHECK(!cue::AssetPack::open(files, *fontPath.try_value()).has_value());
+    font[72] = std::byte{1};
+    font[7] = std::byte{0x37};
+    CHECK(files.write_all(*fontPath.try_value(), font).has_value());
+    CHECK(!cue::AssetPack::open(files, *fontPath.try_value()).has_value());
     return 0;
 }
 
@@ -1580,8 +1664,127 @@ int test_effect_asset()
     CHECK(singleAlphaText.starts_with("formatVersion=4\n") && parsedAlpha.has_value() &&
           parsedAlpha.try_value()->emitters == singleAlpha.emitters);
 
+    // v6 は親が後ろに並んでも ID で接続でき、モジュール順と全キーを維持する
+    cue::EffectEmitterDesc group;
+    group.name = "Root Group";
+    group.node.id = 17;
+    group.node.kind = cue::EffectNodeKind::Group;
+    group.node.position = {0.5f, -0.2f, 2.0f};
+    group.node.rotation = {0, 30.0f, 180.0f};
+    group.node.scale = {0.7f, 1.2f, 0.9f};
+    auto beam = flash;
+    beam.node.id = 19;
+    beam.node.parentId = group.node.id;
+    beam.node.inheritRotation = false;
+    beam.renderMode = cue::EffectRenderMode::Beam;
+    beam.particles.beamLength = 5.25f;
+    beam.particles.endTint = {0.5f, 1.0f, 0.1f};
+    beam.particles.emissive = 2.0f;
+    beam.particles.collidesWithFloor = true;
+    cue::EffectModule curve;
+    curve.source = cue::EffectSource::Curve;
+    curve.keys = {{0, 0}, {0.35f, 1.4f}, {1, 0}};
+    cue::EffectModule expression;
+    expression.source = cue::EffectSource::Graph;
+    expression.target = cue::EffectTarget::Emissive;
+    expression.parameter = "強度,閾値";
+    expression.graph = {{cue::EffectMath::Time}, {cue::EffectMath::Sine, 0}};
+    beam.modules = {curve, expression};
+    const auto library = root.join("Beam.cuefxmodule");
+    CHECK(library.has_value());
+    CHECK(!cue::save_effect_module_library(files, *library.try_value(), {}).has_value());
+    CHECK(cue::save_effect_module_library(files, *library.try_value(), beam.modules).has_value());
+    CHECK(!cue::save_effect_module_library(files, *library.try_value(), std::span(&curve, 1)).has_value());
+    const auto storedModules = files.read_all(*library.try_value());
+    const auto expectedModules = "cuefxmodule=1\n" + cue::serialize_effect_modules(beam.modules) + '\n';
+    CHECK(storedModules.has_value() &&
+          std::ranges::equal(*storedModules.try_value(), std::as_bytes(std::span(expectedModules))));
+    cue::EffectEmitterDesc light;
+    light.node.id = 20;
+    light.node.parentId = group.node.id;
+    light.node.kind = cue::EffectNodeKind::SpotLight;
+    light.node.castsShadow = true;
+    light.node.coneAngle = 14.5f;
+    light.node.range = 3.4f;
+    light.node.intensity = 123.5f;
+    cue::EffectAsset tree{std::string(k_effectId), *path.try_value(), {beam, group, light, sparks}};
+    std::array<cue::EffectEmitterDesc, 4> mixedIds{};
+    mixedIds[1].node.id = 1;
+    mixedIds[3].node.id = 3;
+    CHECK(cue::effect_node_id(mixedIds, 0) == 2 && cue::effect_node_id(mixedIds, 1) == 1);
+    CHECK(cue::effect_node_id(mixedIds, 2) == 4 && cue::effect_node_id(mixedIds, 3) == 3);
+    CHECK(cue::effect_node_id(mixedIds, mixedIds.size()) == 0);
+    const auto treeText = cue::serialize_effect_asset(tree);
+    CHECK(treeText.starts_with("formatVersion=6\n"));
+    CHECK(cue::save_effect_asset(files, root, tree).has_value());
+    const auto restoredTree = cue::AssetCatalog::load(files, root);
+    CHECK(restoredTree.has_value() && restoredTree.try_value()->effects().front().emitters == tree.emitters);
+    auto wrongVersion = treeText;
+    wrongVersion.replace(0, 15, "formatVersion=5");
+    CHECK(!cue::parse_effect_asset(wrongVersion).has_value());
+    CHECK(!cue::parse_effect_asset(treeText + "emitter.2.modules=-\n").has_value());
+    auto wrongFields = treeText;
+    const auto lightPart = wrongFields.find("emitter.2.light=");
+    CHECK(lightPart != std::string::npos);
+    wrongFields.insert(wrongFields.find('\n', lightPart), ",0");
+    CHECK(!cue::parse_effect_asset(wrongFields).has_value());
+    auto broken = tree;
+    broken.emitters.front().node.parentId = 777;
+    CHECK(!cue::validate_effect_asset(broken).has_value());
+    broken = tree;
+    broken.emitters[1].node.parentId = beam.node.id;
+    CHECK(!cue::validate_effect_asset(broken).has_value());
+    broken = tree;
+    broken.emitters.front().node.id = light.node.id;
+    CHECK(!cue::validate_effect_asset(broken).has_value());
+    broken = tree;
+    broken.emitters.front().modules[1].graph.back().left = 1;
+    CHECK(!cue::validate_effect_asset(broken).has_value());
+    broken = tree;
+    broken.emitters.front().particles.beamLength = 0.0f;
+    CHECK(!cue::validate_effect_asset(broken).has_value());
+    auto maxed = tree;
+    maxed.emitters.assign(4, flash);
+    for (auto &entry : maxed.emitters)
+    {
+        entry.count = cue::k_maxEffectParticleCount;
+    }
+    maxed.emitters.push_back(group);
+    maxed.emitters.push_back(light);
+    CHECK(cue::validate_effect_asset(maxed).has_value());
+
+    // 同じ子定義を複数回参照できる。逆向きの参照による循環が起きる変更は保存前に拒否する
+    auto child = cue::create_effect_asset(files, root, *anotherPath.try_value(), k_materialId);
+    CHECK(child.has_value());
+    cue::EffectEmitterDesc nested;
+    nested.node.kind = cue::EffectNodeKind::Effect;
+    nested.node.id = 21;
+    nested.node.assetId = k_materialId;
+    auto parent = tree;
+    parent.emitters.push_back(nested);
+    nested.node.id = 22;
+    parent.emitters.push_back(nested);
+    CHECK(cue::save_effect_asset(files, root, parent).has_value());
+    nested.node.assetId = k_effectId;
+    child.try_value()->emitters = {nested};
+    CHECK(!cue::save_effect_asset(files, root, *child.try_value()).has_value());
+    const auto afterCycle = cue::AssetCatalog::load(files, root);
+    CHECK(afterCycle.has_value() && afterCycle.try_value()->effects().size() == 2);
+
     // 索引が示す Texture は遅延読込できるため、Effect 本文の確認では DDS を展開しない
     constexpr std::array<std::byte, 152> texture{};
+    const auto appendEntry = [](std::vector<std::byte> &a_bytes, std::string_view a_id, std::uint32_t a_kind,
+                                std::uint64_t a_offset, std::size_t a_size, std::uint32_t a_start, std::uint32_t a_count)
+    {
+        append(a_bytes, a_id);
+        append(a_bytes, a_kind, 4);
+        append(a_bytes, a_offset, 8);
+        append(a_bytes, a_size, 8);
+        append(a_bytes, 1, 4);
+        append(a_bytes, a_start, 4);
+        append(a_bytes, a_count, 4);
+        append(a_bytes, 0, 4);
+    };
     const auto pack = [&](std::string_view a_text, std::span<const std::uint32_t> a_dependencies)
     {
         const auto dependencyCount = static_cast<std::uint32_t>(a_dependencies.size());
@@ -1590,21 +1793,9 @@ int test_effect_asset()
         append(bytes, "CUEPACK7");
         append(bytes, 3, 4);
         append(bytes, dependencyCount, 4);
-        const auto add = [&](std::string_view a_id, std::uint32_t a_kind, std::uint64_t a_offset,
-                             std::size_t a_size, std::uint32_t a_count)
-        {
-            append(bytes, a_id);
-            append(bytes, a_kind, 4);
-            append(bytes, a_offset, 8);
-            append(bytes, a_size, 8);
-            append(bytes, 1, 4);
-            append(bytes, 0, 4);
-            append(bytes, a_count, 4);
-            append(bytes, 0, 4);
-        };
-        add(k_textureId, 1, firstPayload, texture.size(), 0);
-        add(k_otherId, 1, firstPayload + texture.size(), texture.size(), 0);
-        add(k_effectId, 9, firstPayload + 2 * texture.size(), a_text.size(), dependencyCount);
+        appendEntry(bytes, k_textureId, 1, firstPayload, texture.size(), 0, 0);
+        appendEntry(bytes, k_otherId, 1, firstPayload + texture.size(), texture.size(), 0, 0);
+        appendEntry(bytes, k_effectId, 9, firstPayload + 2 * texture.size(), a_text.size(), 0, dependencyCount);
         for (const auto dependency : a_dependencies)
         {
             append(bytes, dependency, 4);
@@ -1633,6 +1824,102 @@ int test_effect_asset()
     CHECK(openedLegacy.has_value());
     const auto packedLegacy = openedLegacy.try_value()->read_effect(*selected.try_value());
     CHECK(packedLegacy.has_value() && packedLegacy.try_value()->emitters == updated.emitters);
+    const auto treePack = root.join("Tree.cuepak");
+    CHECK(treePack.has_value() && files.write_all(*treePack.try_value(), pack(treeText, dependencies)).has_value());
+    const auto openedTree = cue::AssetPack::open(files, *treePack.try_value());
+    CHECK(openedTree.has_value());
+    const auto packedTree = openedTree.try_value()->read_effect(*selected.try_value());
+    CHECK(packedTree.has_value() && packedTree.try_value()->emitters == tree.emitters);
+    const auto circularPack = root.join("Circular.cuepak");
+    constexpr std::array<std::uint32_t, 1> self{2};
+    CHECK(circularPack.has_value() && files.write_all(*circularPack.try_value(), pack(treeText, self)).has_value());
+    CHECK(!cue::AssetPack::open(files, *circularPack.try_value()).has_value());
+
+    // 同じ子 Effect を 2 回配置しても依存は 1 件とし、子だけが持つ音声とモジュールを復元する
+    cue::EffectEmitterDesc sound;
+    sound.node.id = 23;
+    sound.node.parentId = group.node.id;
+    sound.node.kind = cue::EffectNodeKind::Audio;
+    sound.node.assetId = k_audioId;
+    beam.textureAssetId.reset();
+    child.try_value()->emitters = {group, beam, sound};
+    nested.node.assetId = k_materialId;
+    parent.emitters = {nested};
+    nested.node.id = 24;
+    parent.emitters.push_back(nested);
+    const auto childText = cue::serialize_effect_asset(*child.try_value());
+    const auto parentText = cue::serialize_effect_asset(parent);
+    std::vector<std::byte> nestedBytes;
+    append(nestedBytes, "CUEPACK7");
+    append(nestedBytes, 3, 4);
+    append(nestedBytes, 2, 4);
+    constexpr std::uint64_t audioOffset = 16 + 3 * 72 + 2 * 4;
+    constexpr std::uint64_t audioSize = 24 + 27;
+    appendEntry(nestedBytes, k_audioId, 8, audioOffset, audioSize, 0, 0);
+    appendEntry(nestedBytes, k_materialId, 9, audioOffset + audioSize, childText.size(), 0, 1);
+    appendEntry(nestedBytes, k_effectId, 9, audioOffset + audioSize + childText.size(), parentText.size(), 1, 1);
+    append(nestedBytes, 0, 4);
+    append(nestedBytes, 1, 4);
+    append(nestedBytes, 2, 4);
+    append(nestedBytes, 0, 4);
+    append(nestedBytes, 0, 8);
+    append(nestedBytes, 0, 8);
+    append(nestedBytes, "OggS");
+    nestedBytes.resize(audioOffset + audioSize);
+    append(nestedBytes, childText);
+    append(nestedBytes, parentText);
+    const auto nestedPath = root.join("Nested.cuepak");
+    CHECK(nestedPath.has_value() && files.write_all(*nestedPath.try_value(), nestedBytes).has_value());
+    const auto nestedPack = cue::AssetPack::open(files, *nestedPath.try_value());
+    const auto childId = cue::AssetId::parse(k_materialId, cue::AssetKind::Effect);
+    const auto audioId = cue::AssetId::parse(k_audioId, cue::AssetKind::Audio);
+    CHECK(nestedPack.has_value() && childId.has_value() && audioId.has_value());
+    const auto packedParent = nestedPack.try_value()->read_effect(*selected.try_value());
+    const auto packedChild = nestedPack.try_value()->read_effect(*childId.try_value());
+    const auto packedAudio = nestedPack.try_value()->read_audio(*audioId.try_value());
+    CHECK(packedParent.has_value() && packedParent.try_value()->emitters == parent.emitters);
+    CHECK(packedChild.has_value() && packedChild.try_value()->emitters == child.try_value()->emitters);
+    CHECK(packedAudio.has_value() && packedAudio.try_value()->encoding == cue::AudioEncoding::OggVorbis);
+
+    // Effect だけが使う Model と上書き Material の間で同じ Texture を共有する
+    auto meshEffect = updated;
+    auto &modelEmitter = meshEffect.emitters.front();
+    modelEmitter.renderMode = cue::EffectRenderMode::Mesh;
+    modelEmitter.modelAssetId = k_modelId;
+    modelEmitter.materialAssetId = k_materialId;
+    const auto meshText = cue::serialize_effect_asset(meshEffect);
+    CHECK(meshText.starts_with("formatVersion=7\n"));
+    const auto cubeMesh = cue::create_cube_mesh();
+    CHECK(cubeMesh.has_value());
+    const auto modelBytes = cue::encode_model_asset(k_modelId, k_materialId, *cubeMesh.try_value());
+    CHECK(modelBytes.has_value());
+    const auto surfaceText = material(k_textureId);
+    const auto meshPackPath = root.join("MeshEffect.cuepak");
+    CHECK(meshPackPath.has_value());
+    std::vector<std::byte> meshBytes;
+    append(meshBytes, "CUEPACK7");
+    append(meshBytes, 4, 4);
+    append(meshBytes, 5, 4);
+    constexpr auto imageOffset = 16 + 4 * 72 + 5 * 4;
+    constexpr auto surfaceOffset = imageOffset + texture.size();
+    const auto modelOffset = surfaceOffset + surfaceText.size();
+    appendEntry(meshBytes, k_textureId, 1, imageOffset, texture.size(), 0, 0);
+    appendEntry(meshBytes, k_materialId, 2, surfaceOffset, surfaceText.size(), 0, 1);
+    appendEntry(meshBytes, k_modelId, 3, modelOffset, modelBytes.try_value()->size(), 1, 1);
+    appendEntry(meshBytes, k_effectId, 9, modelOffset + modelBytes.try_value()->size(), meshText.size(), 2, 3);
+    for (const auto dependency : {0u, 1u, 0u, 1u, 2u})
+    {
+        append(meshBytes, dependency, 4);
+    }
+    meshBytes.insert(meshBytes.end(), texture.begin(), texture.end());
+    append(meshBytes, surfaceText);
+    meshBytes.insert(meshBytes.end(), modelBytes.try_value()->begin(), modelBytes.try_value()->end());
+    append(meshBytes, meshText);
+    CHECK(files.write_all(*meshPackPath.try_value(), meshBytes).has_value());
+    const auto meshPack = cue::AssetPack::open(files, *meshPackPath.try_value());
+    CHECK(meshPack.has_value());
+    const auto packedMesh = meshPack.try_value()->read_effect(*selected.try_value());
+    CHECK(packedMesh.has_value() && packedMesh.try_value()->emitters == meshEffect.emitters);
     return 0;
 }
 } // namespace

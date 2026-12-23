@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -11,6 +12,7 @@
 #include <Assets/MaterialProperties.h>
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
+#include <RenderData/SkeletalAnimationData.h>
 
 struct aiScene;
 
@@ -34,6 +36,8 @@ struct GlbSkinSource final
     std::vector<std::uint32_t> joints;
     std::vector<std::uint32_t> roots;
     std::vector<GlbSkinNode> nodes;
+    // Assimp が保持しない補間と接線だけを元 Node 番号で上書きする
+    std::vector<std::map<std::uint32_t, AnimationTrackDesc>> curves;
 };
 
 /// @brief GLB の表面設定と埋め込み画像を色空間の異なる用途ごとに区別して渡す

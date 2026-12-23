@@ -7,6 +7,7 @@
 #include <utility>
 
 #include <Foundation/EngineVersionValidation.h>
+#include <Foundation/TextParser.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
@@ -20,14 +21,6 @@ constexpr std::array<std::string_view, 10> k_keys{"formatVersion",   "projectId"
                                                  "applicationName", "sourceRoot", "contentRoot",
                                                  "startupScene",    "gameTarget", "engineVersion", "scriptMode"};
 constexpr std::size_t k_requiredKeys = 6;
-
-/// @brief 設定の区切りに使う Space / Tab と CRLF の CR だけを取り除く
-std::string_view trim(std::string_view a_text)
-{
-    const auto first = a_text.find_first_not_of(" \t\r");
-    return first == std::string_view::npos ? std::string_view{}
-                                           : a_text.substr(first, a_text.find_last_not_of(" \t\r") - first + 1);
-}
 
 /// @brief 固定長の UUID 表記を検証し、未指定を表す全零 ID は拒否する
 bool is_project_id(std::string_view a_text)
@@ -91,28 +84,21 @@ Result<ProjectDescriptor> parse_descriptor(std::string_view a_text)
         return Result<ProjectDescriptor>::failure({ErrorCategory::InvalidArgument, "Project.utf8"});
     }
     // UTF-8 BOM は先頭だけで許可する。値の引用符や Escape は v1 では解釈しない
-    if (a_text.starts_with("\xef\xbb\xbf"))
-    {
-        a_text.remove_prefix(3);
-    }
     std::array<std::string_view, k_keys.size()> values{};
-    for (std::size_t offset = 0; offset < a_text.size();)
+    text::Lines lines(a_text);
+    while (const auto row = lines.next())
     {
-        const auto newline = a_text.find('\n', offset);
-        const auto end = newline == std::string_view::npos ? a_text.size() : newline;
-        auto line = trim(a_text.substr(offset, end - offset));
-        offset = end == a_text.size() ? end : end + 1;
+        const auto line = row->text;
         if (line.empty() || line.starts_with('#'))
         {
             continue;
         }
-        const auto separator = line.find('=');
-        if (separator == std::string_view::npos)
+        const auto pair = row->key_value();
+        if (!pair)
         {
-            return Result<ProjectDescriptor>::failure({ErrorCategory::InvalidArgument, "Project.syntax"});
+            return Result<ProjectDescriptor>::failure(row->invalid("Project.syntax"));
         }
-        const auto key = trim(line.substr(0, separator));
-        const auto value = trim(line.substr(separator + 1));
+        const auto &[key, value] = *pair;
         std::size_t index = 0;
         while (index < k_keys.size() && key != k_keys[index])
         {
@@ -121,7 +107,7 @@ Result<ProjectDescriptor> parse_descriptor(std::string_view a_text)
         if (index == k_keys.size() || value.empty() || !values[index].empty())
         {
             return Result<ProjectDescriptor>::failure(
-                {ErrorCategory::InvalidArgument, "Project.key:" + std::string(key)});
+                row->invalid("Project.key:" + std::string(key)));
         }
         values[index] = value;
     }

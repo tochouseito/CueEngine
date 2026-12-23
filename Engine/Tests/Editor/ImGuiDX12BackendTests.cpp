@@ -739,6 +739,8 @@ int run_transfer_case(cue::dx12::AdapterSelection a_selection)
     auto timing = manager->timing_info();
     if (!concurrentBuilt.has_value() || !timing.has_value() || !timing.try_value()->uiBuild.sampleCount ||
         timing.try_value()->snapshotCopy.sampleCount != 2 || !timing.try_value()->contextWait.sampleCount ||
+        timing.try_value()->ringWait.totalSampleCount != 2 || timing.try_value()->ringBlocked.totalSampleCount != 0 ||
+        timing.try_value()->ringWait.totalDuration != std::chrono::nanoseconds::zero() ||
         !firstTransfer.has_value() || !renderer.has_value() || firstTransfer.try_value()->publishedFrames != 2 ||
         firstTransfer.try_value()->consumedFrames != 2 || firstTransfer.try_value()->discardedFrames != 0 ||
         firstTransfer.try_value()->pendingFrames != 0 || firstTransfer.try_value()->renderThreadId != renderThreadId ||

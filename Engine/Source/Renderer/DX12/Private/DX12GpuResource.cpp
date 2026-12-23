@@ -1,9 +1,11 @@
 #include <DX12/DX12GpuResource.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -92,9 +94,30 @@ void set_resource_name(ID3D12Resource &a_resource, std::wstring_view a_name, con
 }
 } // namespace
 
-/// @brief create の内部でのみ未生成状態を構築する
-DX12GpuResource::DX12GpuResource(CreateToken) noexcept
+/// @brief 同じ COM アドレスを再取得しても以前の検証結果を使わない。枯渇後は常に再検証する
+std::uint64_t DX12GpuResource::allocate_generation() noexcept
 {
+    static std::atomic<std::uint64_t> nextGeneration{1};
+    auto generation = nextGeneration.load(std::memory_order_relaxed);
+    while (generation != (std::numeric_limits<std::uint64_t>::max)())
+    {
+        if (nextGeneration.compare_exchange_weak(generation, generation + 1, std::memory_order_relaxed))
+        {
+            return generation;
+        }
+    }
+    return 0;
+}
+
+/// @brief create の内部でのみ未生成状態を構築する
+DX12GpuResource::DX12GpuResource(CreateToken, ID3D12Device &a_device) noexcept : m_device(&a_device)
+{
+}
+
+/// @brief 記録ごとに GetDevice を呼ばず、生成時と同じ Device か確認する
+bool DX12GpuResource::belongs_to(const ID3D12Device *a_device) const noexcept
+{
+    return m_device == a_device;
 }
 
 /// @brief Buffer の容量と Heap 用途を検証して Native 定義を返す
@@ -137,7 +160,7 @@ Result<D3D12_RESOURCE_DESC> texture_desc(GpuResourceKind a_kind, const GpuTextur
         (is_sample_only_format(a_desc.format) && (a_desc.isRenderTarget || a_desc.isUnorderedAccess)) ||
         (a_desc.isDepthStencil != (a_desc.format == GpuTextureFormat::D32Float)) ||
         (a_desc.isDepthStencil &&
-         (a_desc.isRenderTarget || a_desc.isUnorderedAccess || isVolume || isLine || a_desc.mipLevels != 1 ||
+         (a_desc.isRenderTarget || a_desc.isUnorderedAccess || isVolume || isLine ||
           !std::isfinite(a_desc.clearDepth) || a_desc.clearDepth < 0 || a_desc.clearDepth > 1)) ||
         !is_valid_texture_format(a_desc.format))
     {
@@ -220,7 +243,7 @@ Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_committed_buffe
     }
 
     // Native Resource を先に所有先へ収め、途中失敗時にも回収する
-    auto resource = std::make_unique<DX12GpuResource>(CreateToken{});
+    auto resource = std::make_unique<DX12GpuResource>(CreateToken{}, a_device);
     // 専用 Heap と GPU Resource をまとめて生成する
     const HRESULT result = a_device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, descResult.try_value(),
                                                             initialState, nullptr, IID_PPV_ARGS(&resource->m_resource));
@@ -280,7 +303,7 @@ Result<std::unique_ptr<DX12GpuResource>> DX12GpuResource::create_texture(
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    auto resource = std::make_unique<DX12GpuResource>(CreateToken{});
+    auto resource = std::make_unique<DX12GpuResource>(CreateToken{}, a_device);
     D3D12_CLEAR_VALUE clearValue{};
     clearValue.Format = a_desc.isDepthStencil ? DXGI_FORMAT_D32_FLOAT : descResult.try_value()->Format;
     // RenderTarget の最適化 Clear 値を生成時の定義へ揃える

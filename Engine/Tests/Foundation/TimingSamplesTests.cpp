@@ -1,4 +1,5 @@
 #include <Foundation/ScopedFlag.h>
+#include <Profiler/Profiler.h>
 #include <Profiler/TimingSamples.h>
 
 #include <algorithm>
@@ -64,7 +65,8 @@ int run_tests()
     }
     samples.add(std::chrono::nanoseconds(121));
     stats = samples.statistics();
-    if (stats.sampleCount != 120 || stats.averageDuration.count() != 61 || stats.p95Duration.count() != 115)
+    if (stats.sampleCount != 120 || stats.averageDuration.count() != 61 || stats.p95Duration.count() != 115 ||
+        stats.totalSampleCount != 121 || stats.totalDuration != std::chrono::nanoseconds(7381))
     {
         return 3;
     }
@@ -79,9 +81,33 @@ int run_tests()
     {
         extremes.add(std::chrono::nanoseconds::max());
     }
-    if (extremes.statistics().averageDuration != std::chrono::nanoseconds::max())
+    if (extremes.statistics().averageDuration != std::chrono::nanoseconds::max() ||
+        extremes.statistics().totalDuration || extremes.statistics().totalSampleCount != 121)
     {
         return 5;
+    }
+    // 即時成功は待機分布に混ぜず、時計の分解能未満で完了した待機は発生回数に含める
+    cue::Profiler profiler;
+    cue::WaitMetric metric{profiler.create_metric("checks"), profiler.create_metric("waits")};
+    for (int i = 0; i < 200; ++i)
+    {
+        metric.add(std::nullopt);
+    }
+    metric.add(std::chrono::nanoseconds::zero());
+    metric.add(std::chrono::nanoseconds(100));
+    const auto checks = metric.checks.statistics();
+    const auto waits = metric.waits.statistics();
+    if (checks.totalSampleCount != 202 || checks.sampleCount != 120 || waits.totalSampleCount != 2 ||
+        waits.averageDuration.count() != 50 || waits.p95Duration.count() != 100 ||
+        checks.totalDuration != waits.totalDuration || waits.totalDuration != std::chrono::nanoseconds(100))
+    {
+        return 21;
+    }
+    metric.reset();
+    if (metric.checks.statistics().totalSampleCount != 0 || metric.waits.statistics().totalSampleCount != 0 ||
+        metric.waits.statistics().totalDuration != std::chrono::nanoseconds::zero())
+    {
+        return 22;
     }
     // 入れ子で使っても外側の状態を復元し、元が true の場合も保持する
     bool isActive = false;

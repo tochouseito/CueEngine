@@ -190,6 +190,34 @@ struct FrameGraphAliasSlotPlan final
     std::vector<FrameGraphResourceHandle> resources;
 };
 
+/// @brief Queue 間依存に対応する提出元の区間と診断用 Pass 位置
+struct FrameGraphSubmissionWait final
+{
+    std::size_t producer = 0;
+    std::size_t consumerPass = 0;
+    std::uint32_t producerHandle = 0;
+};
+
+/// @brief 同じ Queue に一括提出する Pass 範囲。実 Queue と Fence は実行ごとに解決する
+struct FrameGraphSubmission final
+{
+    std::size_t firstPass = 0;
+    std::size_t passCount = 0;
+    QueueType queue = QueueType::Graphics;
+    std::vector<FrameGraphSubmissionWait> waits;
+};
+
+/// @brief 初期 Graphics、Pass 区間、最終 Graphics の順に実行する不変の提出計画
+struct FrameGraphSubmissionPlan final
+{
+    std::vector<FrameGraphSubmission> ranges;
+    bool usesSingleGraphics = true;
+    bool hasInitialGraphics = false;
+    // 最終 Graphics の前に各 Queue の最後の提出を待つ
+    std::optional<std::size_t> lastCompute;
+    std::optional<std::size_t> lastCopy;
+};
+
 /// @brief Builder の宣言を検証した時点の実行順と Resource 寿命を所有する
 ///
 /// Builder を変更・破棄しても Plan の値は有効。使用区間は Pass Index の両端を含む
@@ -205,6 +233,12 @@ class FrameGraphPlan final
 
     /// @brief 実行順に並んだ Pass を返す
     [[nodiscard]] const std::vector<FrameGraphPassPlan> &passes() const noexcept;
+
+    /// @brief この Build に含まれる Pass から確定した Queue 提出範囲と依存を借用する
+    [[nodiscard]] const FrameGraphSubmissionPlan &submissions() const noexcept
+    {
+        return m_submissions;
+    }
 
     /// @brief Handle の Index 順に並んだ Resource と寿命を返す
     [[nodiscard]] const std::vector<FrameGraphResourcePlan> &resources() const noexcept;
@@ -226,7 +260,7 @@ class FrameGraphPlan final
                    std::vector<FrameGraphAliasSlotPlan> a_aliasSlots,
                    std::vector<FrameGraphBarrierPlan> a_finalBarriers,
                    std::vector<FrameGraphBarrierPlan> a_initialBarriers, std::uint64_t a_id,
-                   std::size_t a_declaredPassCount) noexcept;
+                   std::size_t a_declaredPassCount, FrameGraphSubmissionPlan a_submissions) noexcept;
 
     std::uint64_t m_id = 0;
     std::size_t m_declaredPassCount = 0;
@@ -235,6 +269,7 @@ class FrameGraphPlan final
     std::vector<FrameGraphAliasSlotPlan> m_aliasSlots;
     std::vector<FrameGraphBarrierPlan> m_finalBarriers;
     std::vector<FrameGraphBarrierPlan> m_initialBarriers;
+    FrameGraphSubmissionPlan m_submissions;
 };
 
 /// @brief Graph Build 中の生成依頼先を型付きで非所有参照する

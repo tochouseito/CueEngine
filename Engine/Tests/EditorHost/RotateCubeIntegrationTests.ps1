@@ -7,16 +7,18 @@ param(
     [Parameter(Mandatory)][string]$EngineVersion,
     [Parameter(Mandatory)][string]$EditorTest,
     [Parameter(Mandatory)][string]$ProjectTool,
-    [Parameter(Mandatory)][string]$AppTest
+    [Parameter(Mandatory)][string]$AppTest,
+    [string]$FixtureParent
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 # MSBuild が深い Fixture Path で失敗しないよう、短い専用 Root を作る
-$taskParent = [IO.Directory]::CreateDirectory((Join-Path $EngineRoot 'out')).FullName
+if (!$FixtureParent) { $FixtureParent = Join-Path $EngineRoot 'out' }
+$taskParent = [IO.Directory]::CreateDirectory($FixtureParent).FullName
 $taskRoot = Join-Path $taskParent ('r' + [Guid]::NewGuid().ToString('N').Substring(0, 7))
-New-Item -ItemType Directory -Path $taskRoot | Out-Null
+New-Item -ItemType Directory -Path $taskRoot -ErrorAction Stop | Out-Null
 $taskProject = Join-Path $taskRoot 'Game'
 $taskTestTables = $Mode -eq 'NativeCppTables'
 
@@ -83,6 +85,19 @@ class RotateCubeBehaviour final : public cue::Behaviour
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "RotateCube.test_table_values"};
         }
+        // 同じ Cook 済みテーブルの言語を変更し、欠損時も表示文字列が得られることを確認する
+        cue::GameLocalization labels(names);
+        const auto japanese = labels.text(sword.nameKey);
+        labels.set_language(cue::GameLanguage::English);
+        const auto english = labels.text(sword.nameKey);
+        const auto enemyEnglish = labels.text(enemy.nameKey);
+        labels.set_language(cue::GameLanguage::Japanese);
+        if (japanese != "鉄の剣" || english != "Iron Sword" || enemyEnglish != "Slime" ||
+            labels.text(enemy.nameKey) != "スライム" || labels.text("no.translation") != "no.translation" ||
+            labels.text("no.translation", "名前未設定") != "名前未設定")
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "RotateCube.localization"};
+        }
         transform.position.x = static_cast<float>(sword.attack) / 100.0f;
         auto camera = find_by_name("Camera");
         if (!camera.has_value())
@@ -142,14 +157,14 @@ CUE_DEFINE_SCRIPT(RotateCubeBehaviour, RotateCubeBehaviour::registration())
 
     # 成果物を別 CWD から実行し、製品での姿勢と CSV 再取り込み後の攻撃力を確認する
     $taskExpectedX = if ($taskTestTables) { '0.15' } else { '0.25' }
-    & $AppTest (Join-Path $taskProject 'Build/Windows/x64/Release/App') --rotation-only $taskExpectedX
-    if ($LASTEXITCODE -ne 0) { throw "Release App rotation failed: $LASTEXITCODE" }
+    & $AppTest (Join-Path $taskProject 'Build/Windows/x64/Release/App') --check-cooked $taskExpectedX
+    if ($LASTEXITCODE -ne 0) { throw "Release App rotation or Cook validation failed: $LASTEXITCODE" }
     if ((Get-FileHash -LiteralPath $taskProjectFile).Hash -ne $taskHash)
     {
         throw 'The existing project descriptor was rewritten'
     }
     Write-Output "$Mode Release App rendered and rotated the edited Cube"
-    if ($taskTestTables) { Write-Output 'Release App tables passed: item attack 15, enemy HP 35, Japanese and English names' }
+    if ($taskTestTables) { Write-Output 'Release App tables passed: item attack 15, enemy HP 35, Japanese and English names, language switch and missing-key fallback' }
 }
 catch
 {

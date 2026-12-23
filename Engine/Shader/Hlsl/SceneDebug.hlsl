@@ -1,3 +1,4 @@
+#include "SkinDeform.hlsli"
 #include "MaterialSampling.hlsli"
 
 cbuffer DebugTransform : register(b0)
@@ -68,6 +69,12 @@ MaskPixelInput vs_mask(float3 position : POSITION, float2 uv : TEXCOORD0)
     output.position = mul(float4(position, 1.0), transform);
     output.uv = uv;
     return output;
+}
+
+// 輪郭の Depth 判定と Masked 判定は通常の Mask と共有する
+MaskPixelInput vs_skin_mask(float3 a_position : POSITION, float2 a_uv : TEXCOORD0, uint a_vertex : SV_VertexID)
+{
+    return vs_mask(deform_skin_position(a_position, a_vertex), a_uv);
 }
 
 float ps_mask(MaskPixelInput input) : SV_Target0

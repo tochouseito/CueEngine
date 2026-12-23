@@ -37,7 +37,9 @@ int main()
             return 3;
         }
     }
-    if (audio->has_output() || !rejects_argument(audio->play({}, AudioBus::Bgm)) ||
+    if (audio->select_output({}).has_value() ||
+        !rejects_argument(audio->select_output(std::string_view("A\0B", 3))) ||
+        audio->has_output() || !rejects_argument(audio->play({}, AudioBus::Bgm)) ||
         !rejects_argument(audio->play(k_clip, AudioBus::Master)) ||
         !rejects_argument(audio->play(k_clip, AudioBus::Sfx, false, -1.0f)) ||
         !rejects_argument(audio->set_volume(static_cast<AudioBus>(99), 0.5f)) ||

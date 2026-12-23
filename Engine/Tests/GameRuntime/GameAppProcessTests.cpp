@@ -486,9 +486,10 @@ int test_missing_shader(cue::IFileSystem &a_files, const cue::Path &a_package, c
 int wmain(int a_count, wchar_t **a_arguments)
 {
     const bool isRotationOnly = a_count == 4 && std::wstring_view(a_arguments[2]) == L"--rotation-only";
-    CHECK(a_count == 2 || isRotationOnly);
+    const bool checkCook = a_count == 4 && std::wstring_view(a_arguments[2]) == L"--check-cooked";
+    CHECK(a_count == 2 || isRotationOnly || checkCook);
     std::optional<float> expectedX;
-    if (isRotationOnly)
+    if (isRotationOnly || checkCook)
     {
         auto value = cue::utf16_to_utf8(a_arguments[3]);
         CHECK(value.has_value());
@@ -511,15 +512,12 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(files.create_directories(cwd).has_value() && copy_tree(files, *package.try_value(), moved, packageFiles));
     auto config = cue::load_game_startup(files, moved);
     CHECK(config.has_value());
-    bool usesCookedShaders = false;
-    if (!config.try_value()->startupSceneAssetId.empty())
+    // 製品は Pack と DXIL のみで起動する。旧配布形式のままでも成功する試験にしない
+    CHECK(!config.try_value()->startupSceneAssetId.empty() && !packageFiles.hasLooseScene &&
+          !packageFiles.hasShaderInputs);
     {
-        CHECK(!packageFiles.hasLooseScene);
         auto pack = cue::AssetPack::open(files, path(moved.join(cue::k_gameAssetPack)));
-        CHECK(pack.has_value());
-        usesCookedShaders = pack.try_value()->uses_cooked_shaders();
-        if (usesCookedShaders)
-            CHECK(!packageFiles.hasShaderInputs);
+        CHECK(pack.has_value() && pack.try_value()->uses_cooked_shaders());
     }
     for (const auto &name :
          {config.try_value()->gameTarget + ".dll", std::string("CueEditorHost.exe"), std::string("CuePlayHost.exe")})
@@ -528,20 +526,32 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(present.has_value() && !*present.try_value());
     }
     auto result = test_run(files, moved, cwd, path(fixture.root.join("validation.txt")), *config.try_value(),
-                           usesCookedShaders, expectedX);
+                           true, expectedX);
     if (isRotationOnly)
     {
         return result;
     }
-    if (!result && usesCookedShaders)
+    if (!result && !checkCook)
+    {
         result = test_pipeline_cache(files, moved, cwd, fixture.root, *config.try_value());
+    }
     if (!result)
+    {
         result = test_incomplete(files, moved, cwd, *config.try_value());
-    if (!result && !config.try_value()->startupSceneAssetId.empty())
+    }
+    if (!result)
+    {
         result = test_missing_scene(files, moved, cwd, path(fixture.root.join("scene-diagnostics.txt")),
                                     *config.try_value());
-    if (!result && usesCookedShaders)
+    }
+    if (!result)
+    {
         result = test_missing_shader(files, moved, cwd, path(fixture.root.join("shader-diagnostics.txt")),
                                      *config.try_value());
+    }
+    if (!result)
+    {
+        std::puts("Product Cook: no loose Scene or Shader inputs, missing Scene and Shader diagnostics passed");
+    }
     return result;
 }

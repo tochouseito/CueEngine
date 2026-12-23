@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
+#include <string_view>
 
 #include <Script/AsyncRequests.h>
 #include <Script/GameObject.h>
+#include <Script/Require.h>
 #include <Script/ScriptTransform.h>
 
 namespace cue
@@ -39,6 +42,51 @@ class GameObjectRef final
     [[nodiscard]] math::floatTransform world_transform() const;
     /// @brief 対象を World の唯一のメインカメラとして設定する
     void set_main_camera() const;
+    /// @brief Effect を先頭から再生する。Seed と外部パラメーターは維持する
+    void play_effect() const
+    {
+        script::require(script::require(try_object()).play_effect());
+    }
+    /// @brief Effect の時刻を一時停止し、現在の粒子と照明を維持する
+    void pause_effect() const
+    {
+        script::require(script::require(try_object()).pause_effect());
+    }
+    /// @brief Effect の一時停止を解除する。停止済みの再生には play_effect を使う
+    void resume_effect() const
+    {
+        script::require(script::require(try_object()).resume_effect());
+    }
+    /// @brief Effect の表示を停止して時刻を先頭に戻す
+    void stop_effect() const
+    {
+        script::require(script::require(try_object()).stop_effect());
+    }
+    /// @brief Effect の再生位置を秒で設定する。途中で飛ばした音声は再生しない
+    void seek_effect(double a_seconds) const
+    {
+        script::require(script::require(try_object()).seek_effect(a_seconds));
+    }
+    /// @brief Effect に 0 から 64 倍までの再生速度を設定する
+    void set_effect_speed(float a_speed) const
+    {
+        script::require(script::require(try_object()).set_effect_speed(a_speed));
+    }
+    /// @brief 次の描画から使用する Effect の乱数 Seed を設定する
+    void set_effect_seed(std::uint32_t a_seed) const
+    {
+        script::require(script::require(try_object()).set_effect_seed(a_seed));
+    }
+    /// @brief この Effect の名前付きパラメーターを上書きする。名前は呼出中だけ借用する
+    void set_effect_parameter(std::string_view a_name, float a_value) const
+    {
+        script::require(script::require(try_object()).set_effect_parameter(a_name, a_value));
+    }
+    /// @brief この Effect の上書きだけを解除し、Asset の既定値に戻す
+    void clear_effect_parameter(std::string_view a_name) const
+    {
+        script::require(script::require(try_object()).clear_effect_parameter(a_name));
+    }
     /// @brief オブジェクト固有の線形 RGBA を適用する
     void set_base_color(math::float4 a_color) const;
     /// @brief オブジェクト固有の色を解除し、Material の値を使う

@@ -36,6 +36,14 @@ class IAudioSystem
     /// 次回の音声処理で再生中の音源にも反映する。値が無効な場合は従来のゲインを保持する
     [[nodiscard]] virtual Result<void> set_volume(AudioBus a_bus, float a_gain) = 0;
 
+    /// @brief UTF-8 の出力先 ID に切り替える。空文字はシステムの既定出力
+    /// 成功時は再生中の音を停止して音量を引き継ぐ。失敗時は従来の出力を保つ
+    /// 切替完了まで待機するため、音声の Loader や診断 Callback からは呼ばない
+    [[nodiscard]] virtual Result<void> select_output(std::string_view)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Audio.output.unavailable"});
+    }
+
     /// @brief 現在の出力可否を返す。出力を失った場合も有効な要求は無音で受け付ける
     /// 出力の切り替わりがない実装は、生成に成功した時点で利用できる
     [[nodiscard]] virtual bool has_output() const noexcept

@@ -185,6 +185,101 @@ function Read-CueAssetFields([IO.FileInfo]$File, [string[]]$Required, [string[]]
     return ,$fields
 }
 
+# Scene と共有 Prefab で形状・剛体単位の値を同じ条件で検証し、不正な Pack の公開を防ぐ
+function Assert-CuePhysicsField([IO.FileInfo]$File, [string]$Key, [string]$Value)
+{
+    $valid = switch -CaseSensitive ($Key)
+    {
+        'collider.shape' { $Value -cin @('box', 'sphere', 'capsule', 'mesh', 'box2d') }
+        'rigidBody.motion' { $Value -cin @('static', 'kinematic', 'dynamic') }
+        'collider.isTrigger' { $Value -cin @('true', 'false') }
+        'rigidBody.useGravity' { $Value -cin @('true', 'false') }
+        'collider.layer' { $Value -cmatch '^[0-9]+$' -and [uint32]$Value -le 31 }
+        default
+        {
+            $values = $Value.Split(',')
+            $components = if ($Key -cin @('collider.halfExtents', 'collider.offset')) { 3 } else { 1 }
+            $ok = $values.Length -eq $components
+            foreach ($component in $values)
+            {
+                [single]$number = 0
+                if (![single]::TryParse($component, [Globalization.NumberStyles]::Float, $culture, [ref]$number) -or
+                    ![single]::IsFinite($number) -or ($Key -cne 'collider.offset' -and $number -le 0))
+                {
+                    $ok = $false
+                    break
+                }
+            }
+            $ok
+        }
+    }
+    if (!$valid) { throw "Invalid physics field $Key in $($File.FullName)" }
+}
+
+# 短尺動画は非圧縮映像と音声を別々に受け取る。フレーム数と PCM の長さを照合する
+function Read-CueVideo([IO.FileInfo]$File)
+{
+    $keys = @('formatVersion', 'assetId', 'picture', 'audio', 'width', 'height', 'fps', 'frameCount', 'sampleRate', 'channels')
+    $fields = Read-CueAssetFields $File $keys @() 'formatVersion'
+    if ($fields['picture'] -notmatch '^[^./\\:][^/\\:]*\.bgr$' -or $fields['audio'] -notmatch '^[^./\\:][^/\\:]*\.pcm$')
+    {
+        throw "Invalid video source: $($File.FullName)"
+    }
+    $picture = [IO.FileInfo]::new((Join-Path $File.DirectoryName $fields['picture']))
+    $audio = [IO.FileInfo]::new((Join-Path $File.DirectoryName $fields['audio']))
+    [uint32]$width = $fields['width']
+    [uint32]$height = $fields['height']
+    [uint32]$fps = $fields['fps']
+    [uint32]$frames = $fields['frameCount']
+    [uint32]$rate = $fields['sampleRate']
+    [uint32]$channels = $fields['channels']
+    if (!$width -or $width -gt 8192 -or !$height -or $height -gt 8192 -or
+        !$fps -or $fps -gt 240 -or !$frames -or $rate -lt 8000 -or $rate -gt 192000 -or
+        $rate % $fps -ne 0 -or $channels -notin @(1, 2) -or !$picture.Exists -or !$audio.Exists -or
+        $picture.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+        $audio.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+        $picture.Length + $audio.Length -gt 256MB -or $picture.Length -ne 3L * $width * $height * $frames -or
+        $audio.Length -ne 2L * $channels * ($rate / $fps) * $frames)
+    {
+        throw "Invalid video format or duration: $($File.FullName)"
+    }
+    return @{
+        AssetId = $fields['assetId']
+        Kind = [uint32]11
+        Sources = @($picture, $audio)
+        Header = [uint32[]]@($width, $height, $fps, $frames, $rate, $channels)
+        Size = [uint64](24 + $picture.Length + $audio.Length)
+    }
+}
+
+# 固定幅 Font の正本。字形は同じディレクトリの A8 データを Unicode 順に収める
+function Read-CueFont([IO.FileInfo]$File)
+{
+    $fields = Read-CueAssetFields $File @('formatVersion', 'assetId', 'source', 'first', 'count', 'width', 'height') @() 'formatVersion'
+    $name = $fields['source']
+    if ($name -notmatch '^[^./\\:][^/\\:]*\.a8$') { throw "Invalid glyph source: $name" }
+    $source = [IO.FileInfo]::new((Join-Path $File.DirectoryName $name))
+    [uint32]$first = $fields['first']
+    [uint32]$count = $fields['count']
+    [uint32]$width = $fields['width']
+    [uint32]$height = $fields['height']
+    if ($first -gt 0x10ffff -or !$count -or $count -gt 0x110000 - $first -or
+        ($first -lt 0xe000 -and $first + $count -gt 0xd800) -or !$width -or !$height -or
+        $width -gt 4096 -or $height -gt 4096 -or !$source.Exists -or
+        $source.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or $source.Length -gt 64MB -or
+        $source.Length -ne [uint64]$count * $width * $height)
+    {
+        throw "Invalid glyph range or payload: $($File.FullName)"
+    }
+    return @{
+        AssetId = $fields['assetId']
+        Kind = [uint32]10
+        Sources = @($source)
+        Header = [uint32[]]@($first, $count, $width, $height)
+        Size = [uint64](16 + $source.Length)
+    }
+}
+
 # WAV/Ogg の先頭とサイズだけを調べ、音源を展開せずに Pack Writer に渡す
 function Read-CueAudio([IO.FileInfo]$File)
 {
@@ -274,7 +369,7 @@ function Get-CueModelPayload([IO.FileInfo]$File, $Record)
     try
     {
         $header = [Convert]::FromHexString($Record.header)
-        if ($Record.formatVersion -notin @(1, 2, 3, 4, 5) -or
+        if ($Record.formatVersion -notin @(1, 2, 3, 4, 5, 6) -or
             $Record.materialIds -isnot [Array] -or $header.Length -lt 96)
         {
             throw "Invalid Cooked Model catalog entry: $($Record.id)"
@@ -370,8 +465,19 @@ function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
                 }
                 [string[]]$textureIds = @(if ($manifest.schemaVersion -eq 3) { $record.textureIds }
                                          else { $record.textureId | Where-Object { $_ } })
+                # 旧版の Tool には子 Effect と Audio の項目がない。索引順は型で分けず Asset ID に揃える
+                $typed = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
+                foreach ($textureId in $textureIds) { $typed.Add($textureId, 1) }
+                $kinds = @{ materialIds = 2; modelIds = 3; audioIds = 8; effectIds = 9 }
+                foreach ($name in $kinds.Keys)
+                {
+                    if (-not $record.Contains($name)) { continue }
+                    if ($record[$name] -isnot [Array]) { throw "Invalid $name for Effect: $($record.id)" }
+                    $kind = $kinds[$name]
+                    foreach ($reference in $record[$name]) { $typed.Add($reference, $kind) }
+                }
                 $asset = @{ Kind = [uint32]9; Effect = $definition; Size = [uint64]$definition.Length
-                            TextureIds = $textureIds }
+                            TypedReferences = $typed }
             }
             default { throw "Unknown render asset kind: $($record.kind)" }
         }
@@ -561,6 +667,10 @@ function Read-CuePrefab([IO.FileInfo]$File)
             }
             $parents[$objectId] = $value
             continue
+        }
+        if ($key -clike 'collider.*' -or $key -clike 'rigidBody.*')
+        {
+            Assert-CuePhysicsField $File $key $value
         }
         if ($key -cin @('collider.shape', 'collider.halfExtents', 'collider.offset', 'collider.radius',
                         'collider.halfHeight', 'collider.isTrigger', 'rigidBody.motion', 'rigidBody.mass',
@@ -887,6 +997,10 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         {
             throw "Scene animation and lines require formatVersion=21 or later: $($File.FullName)"
         }
+        if ($key -clike 'collider.*' -or $key -clike 'rigidBody.*')
+        {
+            Assert-CuePhysicsField $File $key $value
+        }
         if ($RequiresIdentity -and $key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and
             $version -cnotin @('21', '22', '23'))
         {
@@ -1018,6 +1132,16 @@ while ($directories.Count -ne 0)
             $hasDataTables = $true
             continue
         }
+        elseif ($entry.Extension -ieq '.cuevideo')
+        {
+            $asset = Read-CueVideo $entry
+            $id = $asset.AssetId
+        }
+        elseif ($entry.Extension -ieq '.cuefont')
+        {
+            $asset = Read-CueFont $entry
+            $id = $asset.AssetId
+        }
         elseif ($entry.Extension -ieq '.cuesound')
         {
             $asset = Read-CueAudio $entry
@@ -1062,7 +1186,7 @@ if ($hasDataTables)
 $selected = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
 foreach ($entry in $assets.GetEnumerator())
 {
-    if ($entry.Value.Kind -eq 7 -or ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage))
+    if ($entry.Value.Kind -in @(7, 10, 11) -or ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage))
     {
         [void]$selected.Add($entry.Key)
     }
@@ -1088,13 +1212,29 @@ foreach ($definition in $definitions)
         $isNew = $selected.Add($id)
         if ($reference.Value -eq 9 -and $isNew)
         {
-            foreach ($textureId in $assets[$id].TextureIds)
+            # 同じ Effect を複数の枝から参照しても、Pack には各定義とその直接依存を一度だけ格納する
+            $pendingEffects = [Collections.Generic.Stack[string]]::new()
+            $pendingEffects.Push($id)
+            while ($pendingEffects.Count -gt 0)
             {
-                if (-not $assets.ContainsKey($textureId) -or $assets[$textureId].Kind -ne 1)
+                $effectId = $pendingEffects.Pop()
+                foreach ($child in $assets[$effectId].TypedReferences.GetEnumerator())
                 {
-                    throw "Effect texture is missing or has the wrong type: $id -> $textureId"
+                    if (-not $assets.ContainsKey($child.Key) -or $assets[$child.Key].Kind -ne $child.Value)
+                    {
+                        throw "Effect dependency is missing or has the wrong type: $effectId -> $($child.Key)"
+                    }
+                    if ($selected.Add($child.Key) -and $child.Value -eq 9) { $pendingEffects.Push($child.Key) }
+                    # Effect 専用の Model も、既定 Material とその各 Texture を Scene と同じ規則で収録する
+                    if ($child.Value -eq 2) { [void]$referencedMaterials.TryAdd($child.Key, $effectId) }
+                    if ($child.Value -eq 3)
+                    {
+                        foreach ($materialId in $assets[$child.Key].MaterialIds)
+                        {
+                            [void]$referencedMaterials.TryAdd($materialId, $effectId)
+                        }
+                    }
                 }
-                [void]$selected.Add($textureId)
             }
         }
         $materialIds = if ($reference.Value -eq 2) { $id } else { $assets[$id].MaterialIds }
@@ -1214,12 +1354,17 @@ if ($hasDataTables)
 }
 foreach ($id in $selected)
 {
+    if ($assets[$id].Kind -in @(10, 11))
+    {
+        $packMagic = 'CUEPACK8'
+        break
+    }
     if ($assets[$id].Kind -eq 9)
     {
         $packMagic = 'CUEPACK7'
-        break
+        continue
     }
-    if ($assets[$id].Kind -eq 8)
+    if ($assets[$id].Kind -eq 8 -and $packMagic -cne 'CUEPACK7')
     {
         $packMagic = 'CUEPACK6'
     }
@@ -1380,7 +1525,8 @@ try
         $asset.DependencyStart = [uint32]$dependencies.Count
         $references = if ($asset.Kind -in @(4, 6)) { $asset.References }
                       elseif ($asset.Kind -eq 3) { $asset.MaterialIds }
-                      elseif ($asset.Kind -in @(2, 9)) { $asset.TextureIds }
+                      elseif ($asset.Kind -eq 2) { $asset.TextureIds }
+                      elseif ($asset.Kind -eq 9) { $asset.TypedReferences.Keys }
         foreach ($reference in $references)
         {
             if (-not $reference) { continue }
@@ -1433,6 +1579,24 @@ try
                 if ($asset.Kind -eq 4) { $writer.Write($asset.Scene); continue }
                 if ($asset.Kind -eq 6) { $writer.Write($asset.Prefab); continue }
                 if ($asset.Kind -eq 7) { $writer.Write($asset.Table); continue }
+                if ($asset.Kind -in @(10, 11))
+                {
+                    foreach ($number in $asset.Header) { $writer.Write([uint32]$number) }
+                    foreach ($file in $asset.Sources)
+                    {
+                        $source = $file.OpenRead()
+                        try
+                        {
+                            if ($source.Length -ne $file.Length)
+                            {
+                                throw "Media source changed during Cook: $($file.FullName)"
+                            }
+                            $source.CopyTo($stream)
+                        }
+                        finally { $source.Dispose() }
+                    }
+                    continue
+                }
                 if ($asset.Kind -eq 9) { $writer.Write($asset.Effect); continue }
                 if ($asset.Kind -eq 8)
                 {

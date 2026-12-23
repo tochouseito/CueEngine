@@ -31,6 +31,7 @@
 #include <Assets/ModelAsset.h>
 #include <Assets/TextureData.h>
 #include <Foundation/Utf8.h>
+#include <ModelImport/AnimationRetarget.h>
 #include <ModelImport/GlbImporter.h>
 #include <ModelImport/SceneImporter.h>
 #include <Platform/FileSystem.h>
@@ -512,8 +513,7 @@ Result<ModelSubMesh> append_geometry(const aiMesh &a_source, SourceMaterial &a_m
             a_indices.push_back(base + triangle.mIndices[sourceCorner]);
         }
     }
-    // Material Slot 内の Triangle だけを並べ替え、別 Slot の Index 範囲は維持する
-    optimize_mesh_vertex_cache(std::span(a_indices).subspan(firstIndex));
+    // 半透明の手動 Override が解決されるまでは描画順を維持する
     return SubMeshResult::success({firstIndex, static_cast<std::uint32_t>(a_indices.size()) - firstIndex,
                                    a_material.id});
 }
@@ -1227,7 +1227,27 @@ struct ImportPlan final
     std::vector<std::string> reservedIds;
     std::vector<TextureWrite> textures;
     std::vector<MaterialWrite> materials;
+    std::set<std::string, std::less<>> translucentSlots;
 };
+
+/// @brief 透過面を除き、Material と描画区画をまたがない範囲で Cache と Overdraw を最適化する
+Result<void> optimize_model_sections(MeshData &a_mesh, const ModelAsset &a_model, const ImportPlan &a_plan)
+{
+    for (const auto &mesh : a_model.meshes)
+    {
+        for (const auto &section : mesh.submeshes)
+        {
+            const auto order = a_plan.translucentSlots.contains(section.materialSlotId)
+                ? MeshTriangleOrder::Preserve : MeshTriangleOrder::VertexCacheAndOverdraw;
+            auto ordered = a_mesh.optimize_triangle_order(section.firstIndex, section.indexCount, order);
+            if (!ordered.has_value())
+            {
+                return ordered;
+            }
+        }
+    }
+    return Result<void>::success();
+}
 
 /// @brief 同じ画像を色空間ごとに共有し、差替え時も既存の参照先が変わらない名前を作る
 Result<Path> embedded_texture_path(const Path &a_source, std::span<const std::byte> a_png,
@@ -1422,6 +1442,13 @@ Result<ModelMaterialSlot> plan_material(
         registered = *found.try_value();
     }
     const bool retainExisting = (a_existing || a_legacy) && a_import == ObjMaterialImport::KeepExisting;
+    // 既存材質をそのまま再利用する場合も手動設定を優先し、半透明の面順を保つ
+    const auto alpha = a_source.alpha.value_or(registered ? registered->alpha : MaterialAlpha{});
+    const auto alphaOverride = registered ? registered->alphaOverride : std::optional<MaterialAlpha>{};
+    if (alphaOverride.value_or(alpha).mode == MaterialAlphaMode::Translucent)
+    {
+        a_plan.translucentSlots.emplace(slot.id);
+    }
     // 元ファイルに定義されない Editor の追加表面設定は再取込で失わない
     auto surface = registered ? registered->surface : MaterialSurface{};
     if (!retainExisting && a_source.surface)
@@ -1519,8 +1546,6 @@ Result<ModelMaterialSlot> plan_material(
             "ObjImporter.retained_material_requires_uv: " + a_obj.utf8() + " / " + a_source.name});
     }
     const auto color = retainExisting ? registered->baseColor : a_source.baseColor;
-    const auto alpha = a_source.alpha.value_or(registered ? registered->alpha : MaterialAlpha{});
-    const auto alphaOverride = registered ? registered->alphaOverride : std::optional<MaterialAlpha>{};
     auto text = serialize_material_asset({*slot.materialAssetId, *path.try_value(), color, texture.take_value(),
                                           properties, map.take_value(), alpha, alphaOverride, surface});
     const auto planned = std::ranges::find_if(a_plan.materials, [&](const MaterialWrite &a_write)
@@ -1889,6 +1914,19 @@ Result<ImportedModel> import_model(IFileSystem &a_files, const Path &a_contentRo
         {
             model.materialSlots.push_back({"default", "Default", legacyDefault});
         }
+        auto ordered = optimize_model_sections(source.mesh, model, plan);
+        if (!ordered.has_value())
+        {
+            return ImportResult::failure(*ordered.try_error());
+        }
+        if (previous && a_isGlb)
+        {
+            auto retargeted = restore_retargeted_animation(a_files, catalog, model, source.mesh);
+            if (!retargeted.has_value())
+            {
+                return ImportResult::failure(*retargeted.try_error());
+            }
+        }
         auto bytes = encode_model_asset(model, source.mesh);
         if (!bytes.has_value())
         {
@@ -1928,7 +1966,10 @@ Result<ImportedModelScene> import_skinned_scene(IFileSystem &a_files, const Path
         for (const auto &track : clip.tracks)
         {
             bytes += (track.translations.size() + track.scales.size()) * sizeof(AnimationKey<math::float3>) +
-                     track.rotations.size() * sizeof(AnimationKey<math::floatQuaternion>);
+                     track.rotations.size() * sizeof(AnimationKey<math::floatQuaternion>) +
+                     (track.translationCurve.tangents.size() + track.scaleCurve.tangents.size()) *
+                         sizeof(AnimationTangents<math::float3>) +
+                     track.rotationCurve.tangents.size() * sizeof(AnimationTangents<math::floatQuaternion>);
         }
     }
     if (bytes > a_budget.maxDecodedBytes)
@@ -2299,17 +2340,15 @@ Result<ImportedModelScene> save_scene_geometry(IFileSystem &a_files, const Path 
             }
         }
         write.asset.meshes = std::move(part.meshes);
-        for (const auto &mesh : write.asset.meshes)
-        {
-            for (const auto &submesh : mesh.submeshes)
-            {
-                optimize_mesh_vertex_cache(std::span(part.indices).subspan(submesh.firstIndex, submesh.indexCount));
-            }
-        }
         auto mesh = build_mesh(std::move(part.descriptor), std::move(part.indices));
         if (!mesh.has_value())
         {
             return sceneResult::failure(*mesh.try_error());
+        }
+        auto ordered = optimize_model_sections(*mesh.try_value(), write.asset, plan);
+        if (!ordered.has_value())
+        {
+            return sceneResult::failure(*ordered.try_error());
         }
         auto encoded = encode_model_asset(write.asset, *mesh.try_value());
         if (!encoded.has_value())

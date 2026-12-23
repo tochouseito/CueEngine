@@ -237,14 +237,14 @@ struct DX12FrameGraphFrames::TracyGraph final
             {
                 continue;
             }
-            char record[320]{};
+            char record[384]{};
             const auto length = std::snprintf(record, sizeof(record),
-                "CueFG1 %llu S %llu %zu %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld",
+                "CueFG1 %llu S %llu %zu %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld",
                 planId, a_logicalFrame + 1, index,
                 stats.inputVertices, stats.inputPrimitives, stats.vertexInvocations, stats.pixelInvocations,
                 stats.computeInvocations, stats.amplificationInvocations, stats.meshInvocations, stats.meshPrimitives,
                 stats.candidateInstances, stats.submittedInstances, stats.submittedMeshlets, stats.submittedTriangles,
-                a_draws[index].commands);
+                a_draws[index].commands, stats.outputMeshlets);
             if (length > 0 && static_cast<std::size_t>(length) < sizeof(record))
             {
                 trace_tracy_graph({record, static_cast<std::size_t>(length)});
@@ -352,6 +352,10 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
         frames->m_graphId = a_plan.resources().empty() ? 0 : a_plan.resources().front().handle.graphId;
         frames->m_frames.resize(frameCount);
         frames->m_collectPipelineStatistics = a_config.collectPipelineStatistics;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
+        // Tier 0 でも D3D12 Runtime が同じ API を実装する。WARP は従来の個別記録を維持する
+        frames->m_supportsNativePass = !device.is_warp() &&
+            SUCCEEDED(device.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)));
         D3D12_FEATURE_DATA_D3D12_OPTIONS9 options9{};
         frames->m_supportsMeshStatistics =
             SUCCEEDED(device.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &options9, sizeof(options9))) &&
@@ -473,16 +477,14 @@ Result<std::unique_ptr<DX12FrameGraphFrames>> DX12FrameGraphFrames::create(const
                 }
             }
             // 確定した Alias Slot の配置から、この枠の一時資源を実体化する
-            auto graphResult = DX12FrameGraphResources::create(device, a_plan);
+            auto graphResult = a_config.reuseBudgetBytes
+                                   ? DX12FrameGraphResources::create(device, a_plan, *a_config.reuseBudgetBytes)
+                                   : DX12FrameGraphResources::create(device, a_plan);
             if (!graphResult.has_value())
             {
                 return FramesResult::failure(*graphResult.try_error());
             }
             frame.graph = graphResult.take_value();
-            if (a_config.reuseBudgetBytes)
-            {
-                frame.graph->set_reuse_budget(*a_config.reuseBudgetBytes);
-            }
             // 論理 Resource の Index と各枠の Native View を対応付ける
             for (const auto &planned : a_plan.resources())
             {
@@ -594,8 +596,13 @@ Result<bool> DX12FrameGraphFrames::is_frame_ready(std::uint32_t a_frameIndex) co
 }
 
 /// @brief 前回提出を待って Timestamp と物理枠を再利用する
-Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
+Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex,
+                                                std::optional<std::chrono::nanoseconds> *a_fenceWait)
 {
+    if (a_fenceWait)
+    {
+        a_fenceWait->reset();
+    }
     if (m_isClosed || a_frameIndex >= m_frames.size())
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.begin_frame"});
@@ -605,10 +612,24 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
     if (frame.completion)
     {
         // 前回の提出完了後にだけ、この枠の計測値と View を再利用する
-        auto waitResult = frame.completion->wait();
-        if (!waitResult.has_value())
+        auto completed = frame.completion->completion_status();
+        if (!completed.has_value())
         {
-            return waitResult;
+            return Result<void>::failure(*completed.try_error());
+        }
+        if (!*completed.try_value())
+        {
+            // 未完了の枠だけで境界を計測し、完了通知の失敗時は資源を回収しない
+            const auto started = std::chrono::steady_clock::now();
+            auto waitResult = frame.completion->wait();
+            if (a_fenceWait)
+            {
+                *a_fenceWait = std::chrono::steady_clock::now() - started;
+            }
+            if (!waitResult.has_value())
+            {
+                return waitResult;
+            }
         }
 #if defined(CUE_ENABLE_TIMING_TRACE)
         // 詳細 Trace の記録先は GPU Pass ごとに引き直さず、この枠の回収に使う
@@ -744,7 +765,8 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
                 if (draws.pages != 0)
                 {
                     // 各 Page の 4 項目を 64 bit で加算する。32 bit を超えた入力は無効値にする
-                    const D3D12_RANGE bytesToRead{0, sizeof(std::uint32_t) * 4 * draws.pages};
+                    const auto pageBytes = sizeof(std::uint32_t) * 4 * draws.pages;
+                    const D3D12_RANGE bytesToRead{0, pageBytes + (draws.hasMeshletOutput ? sizeof(std::uint64_t) : 0)};
                     void *records = nullptr;
                     if (SUCCEEDED(draws.buffer->resource()->Map(0, &bytesToRead, &records)))
                     {
@@ -777,6 +799,13 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
                                 stats.submittedTriangles += triangles;
                             }
                         }
+                        // AS なしでは入力をそのまま処理する。AS 使用時は全 Page 合計の下位・上位 DWORD を読む
+                        stats.outputMeshlets = stats.submittedMeshlets;
+                        if (draws.hasMeshletOutput)
+                        {
+                            const auto *output = items + 4 * draws.pages;
+                            stats.outputMeshlets = (std::int64_t{output[1]} << 32u) | output[0];
+                        }
                         const D3D12_RANGE none{0, 0};
                         draws.buffer->resource()->Unmap(0, &none);
                     }
@@ -800,6 +829,8 @@ Result<void> DX12FrameGraphFrames::begin_frame(std::uint32_t a_frameIndex)
         draws.pages = 0;
         draws.commands = -1;
         draws.counts = nullptr;
+        draws.meshletOutput = nullptr;
+        draws.hasMeshletOutput = false;
     }
     frame.captureStatistics = m_collectPipelineStatistics;
 #if defined(CUE_ENABLE_TRACYX)
@@ -850,11 +881,14 @@ bool DX12FrameGraphFrames::captures_statistics(std::uint32_t a_frameIndex) const
 /// @brief Page 数に応じた転送先を Fence 回収済みの枠に用意する
 Result<void> DX12FrameGraphFrames::capture_draws(std::uint32_t a_frameIndex, std::uint32_t a_passIndex,
                                                  ID3D12Resource &a_counts, std::uint32_t a_pages,
-                                                 std::uint32_t a_candidates)
+                                                 std::uint32_t a_candidates, ID3D12Resource *a_meshletOutput)
 {
-    const auto size = sizeof(std::uint32_t) * 4 * a_pages;
+    const auto pageBytes = sizeof(std::uint32_t) * 4 * a_pages;
+    const auto size = pageBytes + (a_meshletOutput ? sizeof(std::uint64_t) : 0);
     if (!captures_statistics(a_frameIndex) || a_passIndex >= m_frames[a_frameIndex].drawReadbacks.size() ||
-        a_pages == 0 || a_counts.GetDesc().Width < size + sizeof(std::uint32_t) * a_pages)
+        a_pages == 0 || a_counts.GetDesc().Width < pageBytes + sizeof(std::uint32_t) * a_pages ||
+        (a_meshletOutput && (a_meshletOutput->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                             a_meshletOutput->GetDesc().Width < sizeof(std::uint64_t))))
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.capture_draws"});
     }
@@ -871,6 +905,8 @@ Result<void> DX12FrameGraphFrames::capture_draws(std::uint32_t a_frameIndex, std
     }
     draws.pages = a_pages;
     draws.counts = &a_counts;
+    draws.meshletOutput = a_meshletOutput;
+    draws.hasMeshletOutput = a_meshletOutput != nullptr;
     draws.candidates = a_candidates;
     return Result<void>::success();
 }
@@ -925,17 +961,33 @@ void DX12FrameGraphFrames::end_pass(std::uint32_t a_frameIndex, std::size_t a_pa
         auto &draws = frame.drawReadbacks[a_passIndex];
         if (draws.counts)
         {
-            // 既存の IndirectArgument 状態を復元してから Graph の後続 Barrier に制御を返す
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition = {draws.counts, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            a_list.ResourceBarrier(1, &barrier);
+            // AS の書き込み完了も遷移で保証し、コピー後は Graph に宣言した状態へ戻す
+            D3D12_RESOURCE_BARRIER barriers[2]{};
+            barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[0].Transition = {draws.counts, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            const UINT count = draws.hasMeshletOutput ? 2u : 1u;
+            if (draws.hasMeshletOutput)
+            {
+                barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barriers[1].Transition = {draws.meshletOutput, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            }
+            a_list.ResourceBarrier(count, barriers);
             const auto offset = sizeof(std::uint32_t) * draws.pages;
             a_list.CopyBufferRegion(draws.buffer->resource(), 0, draws.counts, offset, offset * 4);
-            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-            a_list.ResourceBarrier(1, &barrier);
+            if (draws.hasMeshletOutput)
+            {
+                a_list.CopyBufferRegion(draws.buffer->resource(), offset * 4, draws.meshletOutput, 0,
+                                        sizeof(std::uint64_t));
+            }
+            for (UINT index = 0; index < count; ++index)
+            {
+                std::swap(barriers[index].Transition.StateBefore, barriers[index].Transition.StateAfter);
+            }
+            a_list.ResourceBarrier(count, barriers);
             draws.counts = nullptr;
+            draws.meshletOutput = nullptr;
         }
     }
     // 計測済み Query を CPU 読取り用 Buffer へ書き出す
@@ -963,7 +1015,8 @@ Result<void> DX12FrameGraphFrames::prepare_imported_views(std::uint32_t a_frameI
                                                           D3D12_CPU_DESCRIPTOR_HANDLE a_borrowedRtv)
 {
     if (m_isClosed || !m_device || !m_device->device() || a_frameIndex >= m_frames.size() ||
-        a_plan.resources().size() != m_frames[a_frameIndex].views.size())
+        a_plan.resources().size() != m_frames[a_frameIndex].views.size() ||
+        !m_frames[a_frameIndex].graph || !m_frames[a_frameIndex].graph->matches_plan(a_plan))
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.prepare_imported_views"});
     }
@@ -975,24 +1028,52 @@ Result<void> DX12FrameGraphFrames::prepare_imported_views(std::uint32_t a_frameI
         return Result<void>::failure(
             {ErrorCategory::InvalidState, "DX12FrameGraphFrames.prepare_imported_views.active_frame"});
     }
-    // Descriptor の一部だけを書き換えてから検証失敗しないよう、先に全実体を調べる
-    // 外部 Binding の不足や形状の不一致を View 更新前に検証する
+    DX12ImportedViewStats stats;
+    for (auto &views : frame.views)
+    {
+        views.bindingIndex.reset();
+    }
+    for (std::size_t index = 0; index < a_external.size(); ++index)
+    {
+        const auto &binding = a_external[index];
+        if (!owns(a_frameIndex, binding.handle) || !binding.resource ||
+            !a_plan.resources()[binding.handle.index].isImported || frame.views[binding.handle.index].bindingIndex)
+        {
+            return Result<void>::failure(
+                {ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.prepare_imported_views.binding"});
+        }
+        frame.views[binding.handle.index].bindingIndex = index;
+    }
+    // 全外部 Texture の検証を先に完了し、不正な Binding を受けたときは既存の内容を維持する
     for (const auto &planned : a_plan.resources())
     {
-        const auto &views = frame.views[planned.handle.index];
+        auto &views = frame.views[planned.handle.index];
         if (!planned.isImported || planned.kind != GpuResourceKind::Texture2D || !planned.firstUse ||
             (!views.needsRtv && !views.needsSrv && !views.needsDsv))
         {
             continue;
         }
-        const auto binding = std::find_if(a_external.begin(), a_external.end(),
-                                          [&planned](const DX12FrameGraphExternalResource &a_candidate)
-                                          {
-                                              return a_candidate.handle.graphId == planned.handle.graphId &&
-                                                     a_candidate.handle.index == planned.handle.index;
-                                          });
-        if (binding == a_external.end() || !binding->resource ||
-            !matches_imported_texture(planned, *binding->resource, views.needsRtv, views.needsSrv, views.needsDsv))
+        if (!views.bindingIndex)
+        {
+            return Result<void>::failure(
+                {ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.prepare_imported_views.missing"});
+        }
+        if (planned.handle.graphId == m_borrowedRtvResource.graphId &&
+            planned.handle.index == m_borrowedRtvResource.index && views.needsRtv && a_borrowedRtv.ptr == 0)
+        {
+            return Result<void>::failure(
+                {ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.prepare_imported_views.borrowed_rtv"});
+        }
+        const auto &binding = a_external[*views.bindingIndex];
+        views.canReuse = binding.generation != 0 && views.cachedGeneration == binding.generation &&
+                         views.cachedResource == binding.resource;
+        if (views.canReuse)
+        {
+            ++stats.reused;
+            continue;
+        }
+        ++stats.validated;
+        if (!matches_imported_texture(planned, *binding.resource, views.needsRtv, views.needsSrv, views.needsDsv))
         {
             return Result<void>::failure(
                 {ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.prepare_imported_views.resource"});
@@ -1005,70 +1086,58 @@ Result<void> DX12FrameGraphFrames::prepare_imported_views(std::uint32_t a_frameI
             {
                 continue;
             }
-            // 必要な View を作れる Texture か Native 条件を確認する
-            auto validation = m_viewManager->validate_texture2d(*binding->resource, type);
+            auto validation = m_viewManager->validate_texture2d(*binding.resource, type);
             if (!validation.has_value())
             {
                 return validation;
             }
         }
-        if (planned.handle.graphId == m_borrowedRtvResource.graphId &&
-            planned.handle.index == m_borrowedRtvResource.index && views.needsRtv && a_borrowedRtv.ptr == 0)
-        {
-            return Result<void>::failure(
-                {ErrorCategory::InvalidArgument, "DX12FrameGraphFrames.prepare_imported_views.borrowed_rtv"});
-        }
     }
-    // 検証済みの外部 Texture へ、今回の枠の Descriptor を書き直す
     for (const auto &planned : a_plan.resources())
     {
         auto &views = frame.views[planned.handle.index];
-        if (!planned.isImported || planned.kind != GpuResourceKind::Texture2D || !planned.firstUse ||
-            (!views.needsRtv && !views.needsSrv && !views.needsDsv))
+        if (!views.isImported || !views.bindingIndex || (!views.needsRtv && !views.needsSrv && !views.needsDsv))
         {
             continue;
         }
-        const auto binding = std::find_if(a_external.begin(), a_external.end(),
-                                          [&planned](const DX12FrameGraphExternalResource &a_candidate)
-                                          {
-                                              return a_candidate.handle.graphId == planned.handle.graphId &&
-                                                     a_candidate.handle.index == planned.handle.index;
-                                          });
-        auto *native = binding->resource;
-        if (views.needsRtv)
+        if (planned.handle.graphId == m_borrowedRtvResource.graphId &&
+            planned.handle.index == m_borrowedRtvResource.index && views.needsRtv)
         {
-            if (planned.handle.graphId == m_borrowedRtvResource.graphId &&
-                planned.handle.index == m_borrowedRtvResource.index)
-            {
-                views.borrowedRtv = a_borrowedRtv;
-            }
-            else
-            {
-                auto writeResult = m_viewManager->write_texture2d(views.rtv, *native);
-                if (!writeResult.has_value())
-                {
-                    return writeResult;
-                }
-            }
+            // SwapChain が所有する RTV は描画枠と独立した今回の Back Buffer から必ず借り直す
+            views.borrowedRtv = a_borrowedRtv;
         }
-        if (views.needsDsv)
+        if (views.canReuse)
         {
-            auto result = m_viewManager->write_texture2d(views.dsv, *native);
-            if (!result.has_value())
-            {
-                return result;
-            }
+            continue;
         }
-        if (views.needsSrv)
+        const auto &binding = a_external[*views.bindingIndex];
+        // 書き込みの途中で失敗した Slot は次回すべて上書きする
+        views.cachedGeneration = 0;
+        for (const auto handle : {views.rtv, views.dsv, views.srv})
         {
-            auto writeResult = m_viewManager->write_texture2d(views.srv, *native);
-            if (!writeResult.has_value())
+            if (!handle.is_valid())
             {
-                return writeResult;
+                continue;
             }
+            auto write = m_viewManager->write_texture2d(handle, *binding.resource);
+            if (!write.has_value())
+            {
+                return write;
+            }
+            ++stats.writes;
         }
-        views.isPrepared = true;
+        views.cachedResource = binding.resource;
+        views.cachedGeneration = binding.generation;
     }
+    // 一部の View だけが記録可能になる状態を作らない
+    for (auto &views : frame.views)
+    {
+        if (views.isImported && views.bindingIndex && (views.needsRtv || views.needsSrv || views.needsDsv))
+        {
+            views.isPrepared = true;
+        }
+    }
+    frame.importStats = stats;
     return Result<void>::success();
 }
 

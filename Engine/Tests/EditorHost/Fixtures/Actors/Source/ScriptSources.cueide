@@ -1,0 +1,3 @@
+formatVersion=2
+script.test.Locomotion=Locomotion.cpp
+registration.test.Locomotion=LocomotionTest

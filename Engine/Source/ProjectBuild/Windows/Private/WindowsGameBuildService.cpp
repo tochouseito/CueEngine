@@ -46,29 +46,6 @@ Result<void> require_type(IFileSystem &a_files, const Path &a_path, FileType a_t
     return Result<void>::success();
 }
 
-/// @brief 旧 Pack の Runtime Compile に必要な配置を検証し、途中の Link も拒否する
-Result<void> validate_legacy_shader_resources(IFileSystem &a_files, const Path &a_directory)
-{
-    for (const auto *name : {"dxcompiler.dll", "dxil.dll", "EngineResources/Shader/Hlsl/StaticMesh.hlsl",
-                             "EngineResources/Shader/Hlsl/IndirectStaticMesh.hlsl",
-                             "EngineResources/Shader/Hlsl/FullscreenTriangle.hlsl"})
-    {
-        auto required = a_directory.join(name);
-        if (!required.has_value())
-            return Result<void>::failure(*required.try_error());
-        auto checked = require_type(a_files, *required.try_value(), FileType::Regular);
-        if (!checked.has_value())
-            return checked;
-        for (auto parent = required.try_value()->parent(); parent.utf8() != a_directory.utf8(); parent = parent.parent())
-        {
-            auto directory = require_type(a_files, parent, FileType::Directory);
-            if (!directory.has_value())
-                return directory;
-        }
-    }
-    return Result<void>::success();
-}
-
 /// @brief 生成先の全要素を順に検証・作成し、既存の Junction の先へ出力しない
 Result<void> prepare_directory(IFileSystem &a_files, const Path &a_path)
 {
@@ -557,51 +534,50 @@ Result<void> WindowsGameBuildService::validate_app()
     auto executable = require_type(*m_files, m_status.executable, FileType::Regular);
     if (!executable.has_value())
         return executable;
-    if (!value.startupSceneAssetId.empty())
+    // 制作 Project の旧形式は引き続き読み込むが、製品実行時には Scene と Shader を Pack から取得する
+    if (value.startupSceneAssetId.empty())
     {
-        // Package の起動設定を現在の制作 Scene と照合し、再指定前の成果物を起動しない
-        auto source = Scene::load(*m_files, *projectScene);
-        if (!source.has_value())
-            return Result<void>::failure(*source.try_error());
-        if (source.try_value()->descriptor().sceneId != value.startupSceneAssetId)
-            return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_scene_identity"});
-
-        auto id = AssetId::parse(value.startupSceneAssetId, AssetKind::Scene);
-        if (!id.has_value())
-            return Result<void>::failure(*id.try_error());
-        auto packFile = m_status.outputDirectory.join(k_gameAssetPack);
-        if (!packFile.has_value())
-            return Result<void>::failure(*packFile.try_error());
-        auto pack = AssetPack::open(*m_files, *packFile.try_value());
-        if (!pack.has_value())
-            return Result<void>::failure(*pack.try_error());
-        auto scene = Scene::load(*pack.try_value(), *id.try_value());
-        if (!scene.has_value())
-            return Result<void>::failure(*scene.try_error());
-        if (!pack.try_value()->uses_cooked_shaders())
-            return validate_legacy_shader_resources(*m_files, m_status.outputDirectory);
-
-        // Cook 済み Pack は配布 File に頼らず、Variant の索引と DXIL の格納状態を検証する
-        auto shaders = pack.try_value()->read_shaders();
-        if (!shaders.has_value())
-            return Result<void>::failure(*shaders.try_error());
-        if (shaders.try_value()->empty())
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.cooked_shaders_missing"});
-        return Result<void>::success();
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.legacy_package_rebuild_required"});
     }
-
-    // 既存 App の設定では Content 内の相対 Path を制作 Project の起動指定と照合する
-    auto expectedScene = Path::create("Content/" + project.startupScene->utf8());
-    if (!expectedScene.has_value() || value.startupScene.utf8() != expectedScene.try_value()->utf8())
-        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_identity"});
-    auto resources = validate_legacy_shader_resources(*m_files, m_status.outputDirectory);
-    if (!resources.has_value())
-        return resources;
-    auto scenePath = m_status.outputDirectory.join(value.startupScene);
-    if (!scenePath.has_value())
-        return Result<void>::failure(*scenePath.try_error());
-    auto scene = Scene::load(*m_files, *scenePath.try_value());
-    return scene.has_value() ? Result<void>::success() : Result<void>::failure(*scene.try_error());
+    auto source = Scene::load(*m_files, *projectScene);
+    if (!source.has_value())
+    {
+        return Result<void>::failure(*source.try_error());
+    }
+    if (source.try_value()->descriptor().sceneId != value.startupSceneAssetId)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.package_scene_identity"});
+    }
+    auto id = AssetId::parse(value.startupSceneAssetId, AssetKind::Scene);
+    if (!id.has_value())
+    {
+        return Result<void>::failure(*id.try_error());
+    }
+    auto packFile = m_status.outputDirectory.join(k_gameAssetPack);
+    if (!packFile.has_value())
+    {
+        return Result<void>::failure(*packFile.try_error());
+    }
+    auto pack = AssetPack::open(*m_files, *packFile.try_value());
+    if (!pack.has_value())
+    {
+        return Result<void>::failure(*pack.try_error());
+    }
+    auto scene = Scene::load(*pack.try_value(), *id.try_value());
+    if (!scene.has_value())
+    {
+        return Result<void>::failure(*scene.try_error());
+    }
+    auto shaders = pack.try_value()->read_shaders();
+    if (!shaders.has_value())
+    {
+        return Result<void>::failure(*shaders.try_error());
+    }
+    if (!pack.try_value()->uses_cooked_shaders() || shaders.try_value()->empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.cooked_shaders_missing"});
+    }
+    return Result<void>::success();
 }
 
 Result<void> WindowsGameBuildService::poll_application()

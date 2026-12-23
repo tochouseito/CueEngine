@@ -1,4 +1,4 @@
-#include "EditorUiPanels.h"
+#include "EffectPanels.h"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +9,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
+
+#include <imgui.h>
+#include <imgui_internal.h>
 
 namespace cue
 {
@@ -30,258 +34,19 @@ const EffectAsset *find_effect(const EditorUiContext &a_context, std::string_vie
 /// @brief 新しい Asset を下書きに移し、前の Asset とは独立した時刻からプレビューする
 void replace_effect_draft(EditorUiState::EffectEditorInput &a_input, const EffectAsset &a_effect)
 {
+    const auto settings = a_input.preview.settings;
+    const auto resetLayout = a_input.needsLayout;
+    const auto nextPlayback = a_input.preview.playbackKey + 1;
     a_input = {};
+    a_input.preview.playbackKey = nextPlayback;
+    a_input.preview.settings = settings;
+    a_input.needsLayout = resetLayout;
     a_input.assetId = a_effect.assetId;
     a_input.source = a_effect.source;
     a_input.preview.emitters = a_effect.emitters;
     a_input.savedEmitters = a_effect.emitters;
     a_input.isOpen = true;
-}
-
-/// @brief Panel の描画が例外で中断されても Child Window を対応させる
-class EffectChild final
-{
-  public:
-    /// @brief 固定の区画を取り、Clip された区画の内容を省けるようにする
-    EffectChild(const char *a_id, ImVec2 a_size) : m_isVisible(ImGui::BeginChild(a_id, a_size, ImGuiChildFlags_Borders))
-    {
-    }
-
-    /// @brief BeginChild の結果によらず Window Stack を戻す
-    ~EffectChild()
-    {
-        ImGui::EndChild();
-    }
-
-    /// @brief 親 Panel 内で区画を描けるか返す
-    [[nodiscard]] bool is_visible() const noexcept { return m_isVisible; }
-
-  private:
-    bool m_isVisible;
-};
-
-/// @brief すべての Emitter を同じ時刻から評価する範囲を保持する
-struct EffectTimeline final
-{
-    float end = 0.0f;
-    bool hasLoop = false;
-};
-
-/// @brief 最長の放出または残存区間までを初期表示範囲にする
-[[nodiscard]] EffectTimeline effect_timeline(std::span<const EffectEmitterDesc> a_emitters) noexcept
-{
-    EffectTimeline timeline;
-    for (const auto &emitter : a_emitters)
-    {
-        timeline.end = (std::max)(timeline.end, effect_playback_end(emitter.playback, emitter.lifetime));
-        timeline.hasLoop |= emitter.playback.isLooping;
-    }
-    return timeline;
-}
-
-/// @brief 共通時刻を操作する。Loop 中は表示範囲だけを広げ、単発の Emitter が再発火するのを避ける
-[[nodiscard]] float draw_preview_controls(const EditorUiContext &a_context, EditorUiState::EffectEditorInput &a_input,
-                                          const EffectTimeline &a_timeline)
-{
-    auto &elapsed = a_input.preview.ageSeconds;
-    if (a_input.isPlaying)
-    {
-        const auto delta = ImGui::GetIO().DeltaTime;
-        if (std::isfinite(delta) && delta > 0.0f)
-        {
-            elapsed += delta;
-        }
-    }
-    if (!a_timeline.hasLoop && elapsed >= a_timeline.end)
-    {
-        elapsed = a_timeline.end;
-        a_input.isPlaying = false;
-    }
-    const auto *playLabel = a_input.isPlaying ? a_context.text("Pause###EffectPlay", "一時停止###EffectPlay")
-                                            : a_context.text("Play###EffectPlay", "再生###EffectPlay");
-    if (ImGui::Button(playLabel))
-    {
-        a_input.isPlaying = !a_input.isPlaying;
-        if (a_input.isPlaying && !a_timeline.hasLoop && elapsed >= a_timeline.end)
-        {
-            elapsed = 0.0;
-        }
-        a_input.hasStarted = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(a_context.text("Stop###EffectStop", "停止###EffectStop")))
-    {
-        a_input.isPlaying = false;
-        a_input.hasStarted = false;
-        elapsed = 0.0;
-        a_input.timelineRange = 0.0f;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(a_context.text("Restart###EffectRestart", "先頭から再生###EffectRestart")))
-    {
-        elapsed = 0.0;
-        a_input.isPlaying = true;
-        a_input.hasStarted = true;
-        a_input.timelineRange = 0.0f;
-    }
-    // Seek 自体ではスケールを縮めず、Drag 中に Playhead の対応位置がずれないようにする
-    double range = a_timeline.hasLoop ? (std::max)(a_timeline.end, a_input.timelineRange) : a_timeline.end;
-    if (elapsed > range)
-    {
-        range *= std::exp2(std::ceil(std::log2(elapsed / range)));
-    }
-    const auto rangeEnd = static_cast<float>(range);
-    a_input.timelineRange = rangeEnd;
-    ImGui::SetNextItemWidth(-1.0f);
-    auto cursor = static_cast<float>(elapsed);
-    const bool changed = ImGui::SliderFloat("##EffectTime", &cursor, 0.0f, rangeEnd, "%.3f s",
-                                           ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat);
-    if (changed || ImGui::IsItemActivated())
-    {
-        a_input.isPlaying = false;
-        a_input.hasStarted = true;
-        if (changed)
-        {
-            elapsed = cursor;
-        }
-    }
-    return rangeEnd;
-}
-
-/// @brief 画像の下に並べる行の高さを、表示中の Font に合わせる
-[[nodiscard]] float effect_track_height() noexcept
-{
-    return ImGui::GetTextLineHeight() + 4.0f;
-}
-
-/// @brief Emitter 名の文字を ImGui の識別子として解釈せず、ノードと Timeline のどちらからも選択できる
-[[nodiscard]] bool draw_emitter_row(std::string_view a_name, bool a_isSelected, float a_height)
-{
-    const auto position = ImGui::GetCursorScreenPos();
-    const auto padding = ImGui::GetStyle().FramePadding.x;
-    const bool selected = ImGui::Selectable("##EffectEmitter", a_isSelected, 0, {0.0f, a_height});
-    const auto right = ImGui::GetItemRectMax().x - padding;
-    if (ImGui::IsItemVisible() && right > position.x + padding)
-    {
-        auto *draw = ImGui::GetWindowDrawList();
-        draw->PushClipRect(position, {right, position.y + a_height}, true);
-        draw->AddText({position.x + padding, position.y}, ImGui::GetColorU32(ImGuiCol_Text),
-                      a_name.data(), a_name.data() + a_name.size());
-        draw->PopClipRect();
-    }
-    return selected;
-}
-
-/// @brief 各 Emitter の放出区間と粒子が残る区間を、共通の Playhead の下に並べる
-void draw_timeline_tracks(const EditorUiContext &a_context, EditorUiState::EffectEditorInput &a_input,
-                          float a_rangeEnd)
-{
-    for (std::size_t index = 0; index < a_input.preview.emitters.size(); ++index)
-    {
-        const auto &emitter = a_input.preview.emitters[index];
-        const auto id = std::to_string(index);
-        const EditorIdScope row(id.c_str());
-        if (draw_emitter_row(emitter.name, a_input.selectedEmitter == index, effect_track_height()))
-        {
-            a_input.selectedEmitter = index;
-        }
-        if (!ImGui::IsItemVisible())
-        {
-            continue;
-        }
-        const auto &playback = emitter.playback;
-        const auto low = ImGui::GetItemRectMin();
-        const auto high = ImGui::GetItemRectMax();
-        const auto x_at = [&](double a_time)
-        {
-            return low.x + (high.x - low.x) * static_cast<float>(std::clamp(a_time / a_rangeEnd, 0.0, 1.0));
-        };
-        const float start = x_at(playback.startDelay);
-        const float end = playback.isLooping ? high.x : x_at(effect_playback_end(playback, emitter.lifetime));
-        const float emissionEnd = playback.isLooping && playback.emissionRate != 0
-            ? high.x : x_at(playback.startDelay + playback.emissionDuration);
-        auto *draw = ImGui::GetWindowDrawList();
-        const float barTop = high.y - 3.0f;
-        draw->AddRectFilled({start, barTop}, {end, high.y}, ImGui::GetColorU32(ImGuiCol_FrameBgActive));
-        draw->AddRectFilled({start, barTop}, {(std::min)(high.x, (std::max)(start + 2.0f, emissionEnd)), high.y},
-                            ImGui::GetColorU32(ImGuiCol_SliderGrabActive));
-        const auto cursor = x_at(a_input.preview.ageSeconds);
-        draw->AddLine({cursor, low.y}, {cursor, high.y}, ImGui::GetColorU32(ImGuiCol_Text, 0.65f));
-        if (ImGui::BeginItemTooltip())
-        {
-            ImGui::TextUnformatted(emitter.name.c_str());
-            ImGui::Text(a_context.text("Starts at %.3f s", "開始 %.3f 秒"), playback.startDelay);
-            if (playback.isLooping)
-            {
-                ImGui::TextUnformatted(a_context.text("Loop", "ループ"));
-            }
-            else
-            {
-                ImGui::Text(a_context.text("Ends at %.3f s", "終了 %.3f 秒"),
-                            effect_playback_end(playback, emitter.lifetime));
-            }
-            ImGui::EndTooltip();
-        }
-    }
-}
-
-/// @brief 編集後の Asset が共有の Preview Buffer に収まるよう、全 Emitter の予約数を数える
-[[nodiscard]] std::uint32_t effect_particle_count(std::span<const EffectEmitterDesc> a_emitters) noexcept
-{
-    std::uint32_t count = 0;
-    for (const auto &emitter : a_emitters)
-    {
-        count += emitter.count;
-    }
-    return count;
-}
-
-/// @brief 追加・複製・削除後も、設定欄には有効な Emitter の選択を残す
-void draw_emitter_nodes(const EditorUiContext &a_context, EditorUiState::EffectEditorInput &a_input)
-{
-    auto &emitters = a_input.preview.emitters;
-    const bool canAdd = a_context.canManageAssets && emitters.size() < k_maxEffectEmittersPerAsset;
-    auto available = k_maxEffectParticlesPerAsset - effect_particle_count(emitters);
-    {
-        const EditorDisabledScope disabled(!canAdd || available == 0);
-        if (ImGui::Button(a_context.text("Add###EffectAddEmitter", "追加###EffectAddEmitter")))
-        {
-            EffectEmitterDesc emitter;
-            emitter.count = (std::min)(emitter.count, available);
-            available -= emitter.count;
-            emitters.push_back(std::move(emitter));
-            a_input.selectedEmitter = emitters.size() - 1;
-        }
-    }
-    ImGui::SameLine();
-    {
-        const EditorDisabledScope disabled(!canAdd || emitters.empty() ||
-            emitters.size() >= k_maxEffectEmittersPerAsset || available < emitters[a_input.selectedEmitter].count);
-        if (ImGui::Button(a_context.text("Duplicate###EffectDuplicateEmitter", "複製###EffectDuplicateEmitter")))
-        {
-            auto copy = emitters[a_input.selectedEmitter];
-            emitters.push_back(std::move(copy));
-            a_input.selectedEmitter = emitters.size() - 1;
-        }
-    }
-    ImGui::SameLine();
-    {
-        const EditorDisabledScope disabled(!a_context.canManageAssets || emitters.size() <= 1);
-        if (ImGui::Button(a_context.text("Delete###EffectDeleteEmitter", "削除###EffectDeleteEmitter")))
-        {
-            emitters.erase(emitters.begin() + static_cast<std::ptrdiff_t>(a_input.selectedEmitter));
-            a_input.selectedEmitter = (std::min)(a_input.selectedEmitter, emitters.size() - 1);
-        }
-    }
-    for (std::size_t index = 0; index < emitters.size(); ++index)
-    {
-        const auto id = std::to_string(index);
-        const EditorIdScope row(id.c_str());
-        if (draw_emitter_row(emitters[index].name, a_input.selectedEmitter == index, ImGui::GetTextLineHeight()))
-        {
-            a_input.selectedEmitter = index;
-        }
-    }
+    a_input.history.push_back({a_effect.emitters, 0});
 }
 
 /// @brief 放出方式ごとに有効な値を編集し、放出数と粒子寿命を独立させる
@@ -373,6 +138,94 @@ void draw_preview_orbit(const EditorUiContext &a_context, EditorUiState::EffectE
     }
 }
 
+/// @brief 子の相対姿勢と継承設定を一緒に編集する
+void draw_node_transform(const EditorUiContext &a_context, EffectNodeSettings &a_node)
+{
+    if (!ImGui::CollapsingHeader(a_context.text("Transform###EffectTransform", "トランスフォーム###EffectTransform")))
+    {
+        return;
+    }
+    const auto axis = [](const char *a_label, const char *a_id, std::array<float, 3> &a_value, float a_step,
+                         float a_minimum, float a_maximum)
+    {
+        draw_inspector_field_label(a_label);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::DragFloat3(a_id, a_value.data(), a_step, a_minimum, a_maximum, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    };
+    axis(a_context.text("Position", "位置"), "##Position", a_node.position, 0.01f, -1e6f, 1e6f);
+    axis(a_context.text("Rotation (deg)", "回転 (度)"), "##Rotation", a_node.rotation, 0.5f, -1e6f, 1e6f);
+    axis(a_context.text("Scale", "拡縮"), "##Scale", a_node.scale, 0.01f, 0.001f, 1000.0f);
+    ImGui::Checkbox(a_context.text("Inherit position", "位置を継承"), &a_node.inheritPosition);
+    ImGui::Checkbox(a_context.text("Inherit rotation", "回転を継承"), &a_node.inheritRotation);
+    ImGui::Checkbox(a_context.text("Inherit scale", "拡縮を継承"), &a_node.inheritScale);
+}
+
+/// @brief 粒子がないノードは発生数を持たず、親基準の開始時刻と固有の出力を持つ
+void draw_auxiliary_node(const EditorUiContext &a_context, EditorUiState &a_state, EffectEmitterDesc &a_item)
+{
+    auto &node = a_item.node;
+    auto &playback = a_item.playback;
+    const auto field = [](const char *a_label, const char *a_id, float &a_value, float a_min, float a_max)
+    {
+        draw_inspector_field_label(a_label);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::DragFloat(a_id, &a_value, 0.01f, a_min, a_max, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    };
+    field(a_context.text("Start delay", "開始遅延"), "##Start", playback.startDelay, 0.0f, k_maxEffectPlaybackTime);
+    if (node.kind == EffectNodeKind::Group)
+    {
+        return;
+    }
+    field(a_context.text("Lifetime", "寿命"), "##Lifetime", a_item.lifetime, 0.01f, k_maxEffectLifetime);
+    if (ImGui::Checkbox(a_context.text("Loop", "ループ"), &playback.isLooping))
+    {
+        playback.emissionDuration = playback.isLooping ? a_item.lifetime : 0.0f;
+    }
+    if (node.kind == EffectNodeKind::Effect)
+    {
+        draw_inspector_field_label(a_context.text("Effect", "エフェクト"));
+        if (draw_effect_reference(a_context, a_state, node.assetId, a_context.canManageAssets) &&
+            node.assetId == a_state.effectEditor.assetId)
+        {
+            node.assetId.clear();
+        }
+        if (node.assetId.empty())
+        {
+            ImGui::TextWrapped("%s", a_context.text("Select another effect.", "別のエフェクトを指定してください"));
+        }
+        return;
+    }
+    if (node.kind == EffectNodeKind::Audio)
+    {
+        draw_inspector_field_label(a_context.text("Audio clip", "音声クリップ"));
+        ScriptPropertyValue clip{"effectAudio", ScriptPropertyKind::Asset, 0, false, node.assetId};
+        if (draw_inspector_reference("##EffectAudio", a_context.text("None", "なし"), clip, ScriptAssetKind::Audio,
+                                     {}, a_context, a_state, a_context.canManageAssets))
+        {
+            node.assetId = std::move(clip.text);
+        }
+        field(a_context.text("Volume", "音量"), "##Volume", node.intensity, 0.0f, 1.0f);
+        if (node.assetId.empty())
+        {
+            ImGui::TextWrapped("%s", a_context.text("Select an audio clip.", "音声クリップを指定してください"));
+        }
+        return;
+    }
+    const bool spot = node.kind == EffectNodeKind::SpotLight;
+    ImGui::SeparatorText(spot ? a_context.text("Spot light", "スポットライト") : a_context.text("Point light", "点光源"));
+    draw_inspector_field_label(a_context.text("Light color", "光の色"));
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::ColorEdit3("##LightColor", a_item.color.data(), ImGuiColorEditFlags_Float);
+    field(a_context.text("Intensity", "強度"), "##Intensity", node.intensity, 0.0f, 100000.0f);
+    field(a_context.text("Range (m)", "範囲 (m)"), "##Range", node.range, 0.001f, 100000.0f);
+    if (spot)
+    {
+        field(a_context.text("Half angle", "半角 (度)"), "##Angle", node.coneAngle, 1.0f, 89.0f);
+    }
+    ImGui::Checkbox(a_context.text("Cast shadows", "影を落とす"), &node.castsShadow);
+    draw_effect_modules(a_context, a_item);
+}
+
 /// @brief Node の変更を保存前から同じ GPU Preview へ渡せる形に保持する
 void draw_emitter_settings(const EditorUiContext &a_context, EditorUiState &a_state)
 {
@@ -383,12 +236,19 @@ void draw_emitter_settings(const EditorUiContext &a_context, EditorUiState &a_st
     const EditorIdScope selected(id.c_str());
     const EditorDisabledScope disabled(!a_context.canManageAssets);
     std::array<char, k_maxEffectEmitterNameBytes + 1> name{};
-    std::ranges::copy(emitter.name, name.begin());
+    emitter.name.copy(name.data(), name.size() - 1);
     draw_inspector_field_label(a_context.text("Name", "名前"));
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::InputText("##EffectEmitterName", name.data(), name.size()))
     {
         emitter.name.assign(name.data());
+    }
+    ImGui::Checkbox(a_context.text("Enabled###EffectEnabled", "有効###EffectEnabled"), &emitter.node.isEnabled);
+    draw_node_transform(a_context, emitter.node);
+    if (emitter.node.kind != EffectNodeKind::Emitter)
+    {
+        draw_auxiliary_node(a_context, a_state, emitter);
+        return;
     }
     if (ImGui::CollapsingHeader(a_context.text("Spawn###EffectSpawn", "生成###EffectSpawn"),
                                 ImGuiTreeNodeFlags_DefaultOpen))
@@ -413,8 +273,7 @@ void draw_emitter_settings(const EditorUiContext &a_context, EditorUiState &a_st
     {
         draw_emitter_playback(a_context, emitter);
     }
-    if (ImGui::CollapsingHeader(a_context.text("Motion###EffectMotion", "動き###EffectMotion"),
-                                ImGuiTreeNodeFlags_DefaultOpen))
+    if (ImGui::CollapsingHeader(a_context.text("Motion###EffectMotion", "動き###EffectMotion")))
     {
         draw_inspector_field_label(a_context.text("Initial Speed", "初速"));
         ImGui::SetNextItemWidth(-1.0f);
@@ -438,9 +297,10 @@ void draw_emitter_settings(const EditorUiContext &a_context, EditorUiState &a_st
     {
         draw_inspector_field_label(a_context.text("Shape", "形状"));
         constexpr std::array modes{EffectRenderMode::Sprite, EffectRenderMode::Mesh, EffectRenderMode::Trail,
-                                   EffectRenderMode::Ribbon};
-        const std::array labels{a_context.text("Sprite", "スプライト"), a_context.text("Tetrahedron", "四面体"),
-                                a_context.text("Trail", "トレイル"), a_context.text("Ribbon", "リボン")};
+                                   EffectRenderMode::Ribbon, EffectRenderMode::Beam, EffectRenderMode::Ring};
+        const std::array labels{a_context.text("Sprite", "スプライト"), a_context.text("Mesh", "メッシュ"),
+                                a_context.text("Trail", "トレイル"), a_context.text("Ribbon", "リボン"),
+                                a_context.text("Beam", "ビーム"), a_context.text("Ring", "リング")};
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo("##EffectRenderMode", labels[static_cast<std::size_t>(emitter.renderMode)]))
         {
@@ -453,22 +313,34 @@ void draw_emitter_settings(const EditorUiContext &a_context, EditorUiState &a_st
             }
             ImGui::EndCombo();
         }
-        draw_inspector_field_label(a_context.text("Size", "サイズ"));
+        draw_inspector_field_label(emitter.renderMode == EffectRenderMode::Beam ?
+                                   a_context.text("Width", "幅") : a_context.text("Size", "サイズ"));
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::DragFloat("##EffectSize", &emitter.size, 0.01f, 0.01f, k_maxEffectSize, "%.2f m",
                          ImGuiSliderFlags_AlwaysClamp);
         draw_inspector_field_label(a_context.text("Color", "色"));
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::ColorEdit4("##EffectColor", emitter.color.data(), ImGuiColorEditFlags_Float);
-        draw_inspector_field_label(a_context.text("Texture", "テクスチャ"));
-        ScriptPropertyValue texture{"effectTexture", ScriptPropertyKind::Asset, 0, false,
-                                    emitter.textureAssetId.value_or(std::string{})};
-        if (draw_inspector_reference("##EffectSpriteTexture", a_context.text("None", "なし"), texture,
-                                     ScriptAssetKind::Texture, {}, a_context, a_state, a_context.canManageAssets))
+        // 他の Inspector と同じ参照選択・解除・ドラッグ操作を使い、未指定時の描画も欄に示す
+        const auto reference = [&](const char *a_label, const char *a_id, const char *a_empty,
+                                   ScriptAssetKind a_kind, std::optional<std::string> &a_assetId)
         {
-            emitter.textureAssetId = texture.text.empty() ? std::nullopt
-                : std::optional<std::string>{std::move(texture.text)};
+            draw_inspector_field_label(a_label);
+            ScriptPropertyValue value{a_id, ScriptPropertyKind::Asset, 0, false, a_assetId.value_or(std::string{})};
+            if (draw_inspector_reference(a_id, a_empty, value, a_kind, {}, a_context, a_state, a_context.canManageAssets))
+            {
+                a_assetId = value.text.empty() ? std::nullopt : std::optional<std::string>{std::move(value.text)};
+            }
+        };
+        if (emitter.renderMode == EffectRenderMode::Mesh)
+        {
+            reference(a_context.text("Model", "モデル"), "##EffectModel", a_context.text("Tetrahedron", "四面体"),
+                      ScriptAssetKind::Model, emitter.modelAssetId);
         }
+        reference(a_context.text("Material", "マテリアル"), "##EffectMaterial", a_context.text("Default", "既定"),
+                  ScriptAssetKind::Material, emitter.materialAssetId);
+        reference(a_context.text("Texture override", "テクスチャ上書き"), "##EffectSpriteTexture",
+                  a_context.text("Default", "既定"), ScriptAssetKind::Texture, emitter.textureAssetId);
         draw_inspector_field_label(a_context.text("Blend", "ブレンド"));
         const auto *additive = a_context.text("Additive", "加算");
         const auto *alpha = a_context.text("Alpha", "アルファ合成");
@@ -485,6 +357,328 @@ void draw_emitter_settings(const EditorUiContext &a_context, EditorUiState &a_st
                 emitter.blendMode = EffectBlendMode::Alpha;
             }
             ImGui::EndCombo();
+        }
+    }
+    draw_effect_modules(a_context, emitter);
+    draw_effect_advanced(a_context, input);
+}
+
+using effectInput = EditorUiState::EffectEditorInput;
+
+/// @brief 同名入力を一つの操作にまとめ、上書きの解除時は各モジュール固有の既定値に戻す
+void draw_parameter_preview(const EditorUiContext &a_context, EditorEffectPreview &a_preview)
+{
+    auto &overrides = a_preview.parameters;
+    std::vector<std::string_view> displayed;
+    for (const auto &emitter : a_preview.emitters)
+    {
+        for (const auto &module : emitter.modules)
+        {
+            const bool readsParameter = module.source == EffectSource::Parameter ||
+                (module.source == EffectSource::Graph && std::ranges::any_of(module.graph, [](const auto &a_op)
+                { return a_op.op == EffectMath::Parameter; }));
+            if (!readsParameter || module.parameter.empty() ||
+                std::ranges::find(displayed, module.parameter) != displayed.end())
+            {
+                continue;
+            }
+            displayed.push_back(module.parameter);
+            EditorIdScope id(module.parameter.c_str());
+            const auto found = std::ranges::find(overrides, module.parameter, &std::pair<std::string, float>::first);
+            const bool active = found != overrides.end();
+            float value = active ? found->second : module.value;
+            ImGui::TextUnformatted(module.parameter.c_str());
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+            if (ImGui::DragFloat("##Value", &value, 0.01f, -1.0e6f, 1.0e6f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+            {
+                if (active)
+                {
+                    found->second = value;
+                }
+                else
+                {
+                    overrides.emplace_back(module.parameter, value);
+                }
+            }
+            if (active)
+            {
+                ImGui::SameLine();
+                if (ImGui::SmallButton(a_context.text("Reset", "解除")))
+                {
+                    overrides.erase(found);
+                }
+            }
+        }
+    }
+    if (displayed.empty())
+    {
+        ImGui::TextDisabled("%s", a_context.text("No named input", "名前付きの入力がありません"));
+    }
+}
+
+/// @brief 表示設定は個々の Effect に保存せず、同じ作業中は次の Asset でも引き継ぐ
+void draw_environment(const EditorUiContext &a_context, effectInput &a_input)
+{
+    auto &preview = a_input.preview;
+    auto &settings = preview.settings;
+    const std::array modes{a_context.text("Grid floor", "グリッド床"), a_context.text("Floor", "床"),
+                           a_context.text("Grid", "グリッド"), a_context.text("None", "なし")};
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+    if (ImGui::BeginCombo("##FloorMode", modes[settings.floorMode]))
+    {
+        for (std::uint32_t index = 0; index < modes.size(); ++index)
+        {
+            if (ImGui::Selectable(modes[index], settings.floorMode == index))
+            {
+                settings.floorMode = index;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(a_context.text("Environment###EffectEnvironment", "環境###EffectEnvironment")))
+    {
+        ImGui::OpenPopup("PreviewOptions");
+    }
+    if (ImGui::BeginPopup("PreviewOptions"))
+    {
+        EditorPopupScope popup;
+        ImGui::ColorEdit3(a_context.text("Background", "背景"), settings.background.data());
+        ImGui::ColorEdit3(a_context.text("Floor color", "床の色"), settings.floorColor.data());
+        ImGui::DragFloat(a_context.text("Grid spacing", "グリッド間隔"), &settings.gridSpacing, 0.01f, 0.01f, 100.0f,
+                         "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat(a_context.text("Ambient", "環境光"), &settings.ambient, 0.0f, 4.0f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Bloom", &settings.bloom, 0.0f, 5.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::InputScalar(a_context.text("Random seed", "乱数シード"), ImGuiDataType_U32, &preview.seed);
+        ImGui::Checkbox(a_context.text("Preview sound", "音声を試聴"), &preview.playAudio);
+        if (ImGui::TreeNode(a_context.text("Script parameters", "スクリプト入力")))
+        {
+            draw_parameter_preview(a_context, preview);
+            ImGui::TreePop();
+        }
+        if (ImGui::Button(a_context.text("Reset environment", "環境を初期化")))
+        {
+            settings = {.bloom = 0.6f};
+            preview.seed = 0;
+            preview.playAudio = false;
+            preview.parameters.clear();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(a_context.text("Frame", "カメラを戻す")))
+    {
+        preview.orbitPitchRadians = preview.orbitYawRadians = 0.0f;
+        preview.orbitDistanceScale = 1.0f;
+    }
+    const auto count = std::ranges::count_if(preview.emitters, [](const auto &a_item)
+    {
+        return a_item.node.kind == EffectNodeKind::Emitter;
+    });
+    ImGui::SameLine();
+    ImGui::TextDisabled(a_context.text("%d emitters  |  %u particle slots", "発生器 %d  |  粒子枠 %u"),
+                        static_cast<int>(count), effect_particle_count(preview.emitters));
+    if (a_context.effectTextureId)
+    {
+        const float aspect = a_context.effectTextureAspectRatio > 0.0f ? a_context.effectTextureAspectRatio :
+                             (std::max)(a_context.displayWidth, 1.0f) / (std::max)(a_context.displayHeight, 1.0f);
+        a_input.isVisible = draw_editor_view_image(a_context.effectTextureId, aspect);
+        if (a_input.isVisible)
+        {
+            draw_preview_orbit(a_context, a_input);
+        }
+    }
+    else
+    {
+        a_input.isVisible = true;
+        ImGui::TextUnformatted(a_context.text("Preparing preview", "プレビューを準備中"));
+    }
+}
+
+/// @brief Draft の変化だけを履歴に残し、Drag 操作中は最新の状態で一件を更新する
+void record_edit(effectInput &a_input)
+{
+    auto &history = a_input.history;
+    const auto active = ImGui::GetActiveID();
+    if (history[a_input.revision].nodes != a_input.preview.emitters)
+    {
+        // 古い設定で生まれた粒子や衝突履歴を編集後の状態に引き継がない
+        ++a_input.preview.playbackKey;
+        const bool merge = active != 0 && a_input.activeEdit == active;
+        if (merge)
+        {
+            history[a_input.revision].nodes = a_input.preview.emitters;
+        }
+        else
+        {
+            constexpr std::size_t k_maxRevisions = 64;
+            history.resize(a_input.revision + 1);
+            history.push_back({a_input.preview.emitters, a_input.selectedEmitter});
+            if (history.size() > k_maxRevisions)
+            {
+                history.erase(history.begin());
+            }
+            a_input.revision = history.size() - 1;
+        }
+        a_input.activeEdit = active;
+    }
+    if (active != a_input.activeEdit)
+    {
+        a_input.activeEdit = 0;
+    }
+    history[a_input.revision].selected = a_input.selectedEmitter;
+}
+
+/// @brief 復元した木にないノードへの Solo 指定が残り、全体が消えるのを防ぐ
+void restore_revision(effectInput &a_input, std::size_t a_index)
+{
+    const auto &revision = a_input.history[a_index];
+    a_input.preview.emitters = revision.nodes;
+    ++a_input.preview.playbackKey;
+    a_input.selectedEmitter = revision.selected;
+    a_input.revision = a_index;
+    a_input.activeEdit = 0;
+    a_input.preview.hiddenNodes.clear();
+    a_input.preview.soloNode = 0;
+}
+
+/// @brief 保存対象は編集中の値だけに限定し、Preview と Scene の履歴を分ける
+void draw_effect_toolbar(const EditorUiContext &a_context, effectInput &a_input, const EffectAsset &a_effect,
+                         std::vector<EditorAction> &a_actions)
+{
+    const auto &io = ImGui::GetIO();
+    const bool shortcut = a_input.hasEditorFocus && io.KeyCtrl && !io.KeyShift && !io.WantTextInput &&
+                          !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+    const auto &draft = a_input.preview.emitters;
+    const bool pending = draft != a_effect.emitters;
+    const auto valid = validate_effect_emitters(draft);
+    {
+        const bool canSave = a_context.canManageAssets && pending && valid.has_value();
+        const EditorDisabledScope disabled(!canSave);
+        if (ImGui::Button(a_context.text("Save###EffectSave", "保存###EffectSave")) ||
+            (canSave && shortcut && ImGui::IsKeyPressed(ImGuiKey_S, false)))
+        {
+            emit_editor_action(a_actions, EditorActionKind::SaveEffect);
+            a_actions.back().assetPath = a_effect.source;
+            a_actions.back().effectAsset = EffectAsset{a_effect.assetId, a_effect.source, draft};
+        }
+    }
+    ImGui::SameLine();
+    {
+        const bool canUndo = a_context.canManageAssets && a_input.revision > 0;
+        const EditorDisabledScope disabled(!canUndo);
+        if (ImGui::Button(a_context.text("Undo###EffectUndo", "元に戻す###EffectUndo")) ||
+            (canUndo && shortcut && ImGui::IsKeyPressed(ImGuiKey_Z, false)))
+        {
+            restore_revision(a_input, a_input.revision - 1);
+        }
+    }
+    ImGui::SameLine();
+    {
+        const bool canRedo = a_context.canManageAssets && a_input.revision + 1 < a_input.history.size();
+        const EditorDisabledScope disabled(!canRedo);
+        if (ImGui::Button(a_context.text("Redo###EffectRedo", "やり直す###EffectRedo")) ||
+            (canRedo && shortcut && ImGui::IsKeyPressed(ImGuiKey_Y, false)))
+        {
+            restore_revision(a_input, a_input.revision + 1);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(a_context.text("Reset layout", "配置をリセット")))
+    {
+        a_input.needsLayout = true;
+    }
+    ImGui::SameLine();
+    ImGui::Text("%s%s", a_effect.source.filename().c_str(), pending ? " *" : "");
+    if (pending)
+    {
+        ImGui::SetItemTooltip("%s", a_context.text("Save before switching branches. Drafts are not auto-recovered.",
+                                                   "自動復旧の対象外です。ブランチ切替前に保存してください"));
+    }
+    if (!valid.has_value())
+    {
+        ImGui::SameLine();
+        ImGui::TextColored({1, 0.65f, 0.22f, 1}, "%s  %s", a_context.text("Cannot save", "保存不可"),
+                           valid.try_error()->operation.c_str());
+    }
+}
+
+/// @brief Scene の Dock と干渉しない専用 Dock に Preview、Timeline、設定、階層を初期配置する
+void draw_workspace(const EditorUiContext &a_context, EditorUiState &a_state)
+{
+    auto &input = a_state.effectEditor;
+    const std::array titles{
+        a_context.text("Preview###EffectPreview", "プレビュー###EffectPreview"),
+        a_context.text("Timeline###EffectTimeline", "タイムライン###EffectTimeline"),
+        a_context.text("Inspector###EffectSettings", "インスペクター###EffectSettings"),
+        a_context.text("Hierarchy###EffectNodes", "ヒエラルキー###EffectNodes")};
+    const auto id = ImGui::GetID("EffectWorkspace");
+    const bool docking = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_DockingEnable) != 0;
+    const auto area = ImGui::GetContentRegionAvail();
+    if (area.x <= 0.0f || area.y <= 0.0f)
+    {
+        return;
+    }
+    ImGuiWindowClass windowClass;
+    windowClass.ClassId = id;
+    windowClass.DockingAllowUnclassed = false;
+    if (docking)
+    {
+        const auto *node = ImGui::DockBuilderGetNode(id);
+        if (input.needsLayout || !node)
+        {
+            ImGui::DockBuilderRemoveNode(id);
+            ImGui::DockBuilderAddNode(id, ImGuiDockNodeFlags_DockSpace);
+            ImGui::DockBuilderSetNodeSize(id, area);
+            ImGuiID preview = id;
+            ImGuiID settings = ImGui::DockBuilderSplitNode(preview, ImGuiDir_Right, 0.35f, nullptr, &preview);
+            const auto timeline = ImGui::DockBuilderSplitNode(preview, ImGuiDir_Down, 0.30f, nullptr, &preview);
+            const auto nodes = ImGui::DockBuilderSplitNode(settings, ImGuiDir_Down, 0.35f, nullptr, &settings);
+            ImGui::DockBuilderDockWindow(titles[0], preview);
+            ImGui::DockBuilderDockWindow(titles[1], timeline);
+            ImGui::DockBuilderDockWindow(titles[2], settings);
+            ImGui::DockBuilderDockWindow(titles[3], nodes);
+            ImGui::DockBuilderFinish(id);
+            input.needsLayout = false;
+        }
+        ImGui::DockSpace(id, {}, ImGuiDockNodeFlags_None, &windowClass);
+    }
+    for (std::size_t index = 0; index < titles.size(); ++index)
+    {
+        if (docking)
+        {
+            ImGui::SetNextWindowClass(&windowClass);
+        }
+        else
+        {
+            const auto origin = ImGui::GetCursorScreenPos();
+            set_initial_panel(origin.x + (index >= 2 ? 0.62f * area.x : 0),
+                              origin.y + (index % 2 == 1 ? 0.64f * area.y : 0),
+                              area.x * (index >= 2 ? 0.38f : 0.62f), area.y * (index % 2 == 1 ? 0.36f : 0.64f));
+        }
+        PanelScope panel(titles[index], ImGuiWindowFlags_NoCollapse);
+        input.hasEditorFocus |= ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
+        if (!panel.is_visible())
+        {
+            continue;
+        }
+        switch (index)
+        {
+        case 0:
+            draw_environment(a_context, input);
+            break;
+        case 1:
+            draw_effect_timeline(a_context, input);
+            break;
+        case 2:
+            if (!input.preview.emitters.empty())
+            {
+                draw_emitter_settings(a_context, a_state);
+            }
+            break;
+        case 3:
+            draw_effect_hierarchy(a_context, input);
+            break;
         }
     }
 }
@@ -567,6 +761,7 @@ void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state
     auto &input = a_state.effectEditor;
     if (!input.isOpen)
     {
+        input.hasEditorFocus = false;
         return;
     }
     const auto *effect = find_effect(a_context, input.assetId);
@@ -590,6 +785,11 @@ void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state
     {
         draft = effect->emitters;
         input.savedEmitters = effect->emitters;
+        input.history = {{draft, 0}};
+        input.revision = 0;
+        input.activeEdit = 0;
+        input.preview.soloNode = 0;
+        input.preview.hiddenNodes.clear();
         input.selectedEmitter = draft.empty() ? 0 : (std::min)(input.selectedEmitter, draft.size() - 1);
     }
     const auto *viewport = ImGui::GetMainViewport();
@@ -599,106 +799,22 @@ void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state
                      &input.isOpen);
     if (!panel.is_visible() || !input.isOpen)
     {
+        input.hasEditorFocus = false;
         return;
     }
-    ImGui::TextUnformatted(effect->source.filename().c_str());
-    ImGui::SameLine();
-    const bool pendingSave = draft != effect->emitters;
-    const bool hasValidDraft = validate_effect_emitters(draft).has_value();
-    {
-        const EditorDisabledScope disabled(!a_context.canManageAssets || !pendingSave || !hasValidDraft);
-        if (ImGui::Button(a_context.text("Save###EffectSave", "保存###EffectSave")))
-        {
-            emit_editor_action(a_actions, EditorActionKind::SaveEffect);
-            a_actions.back().assetPath = effect->source;
-            a_actions.back().effectAsset = EffectAsset{effect->assetId, effect->source, draft};
-        }
-    }
-    if (pendingSave)
-    {
-        ImGui::SameLine();
-        ImGui::TextWrapped("%s", a_context.text("Warning: effect drafts are not auto-recovered. Save before switching branches.",
-                                                "警告　エフェクトは自動復旧の対象外です。ブランチ切り替え前に保存してください。"));
-    }
-    if (pendingSave && !hasValidDraft)
-    {
-        ImGui::TextUnformatted(a_context.text("Invalid emitter values", "エミッターの設定値が無効です"));
-    }
-
-    const auto height = ImGui::GetContentRegionAvail().y;
-    if (ImGui::BeginTable("EffectWorkspace", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
-                          {0.0f, height}))
-    {
-        struct TableScope final
-        {
-            /// @brief 例外が起きても区画の Table を閉じる
-            ~TableScope() { ImGui::EndTable(); }
-        } table;
-        ImGui::TableSetupColumn("Preview", ImGuiTableColumnFlags_WidthStretch, 0.68f);
-        ImGui::TableSetupColumn("Details", ImGuiTableColumnFlags_WidthStretch, 0.32f);
-        ImGui::TableNextRow();
-        if (ImGui::TableNextColumn())
-        {
-            const auto &style = ImGui::GetStyle();
-            const auto tracksHeight = static_cast<float>((std::min)(draft.size(), std::size_t{4})) *
-                (effect_track_height() + style.ItemSpacing.y) + style.WindowPadding.y * 2.0f;
-            const auto reserved = ImGui::GetFrameHeightWithSpacing() * 2.0f + tracksHeight + style.ItemSpacing.y;
-            const auto imageHeight = (std::max)(1.0f, height - reserved);
-            {
-                const EffectChild previewView("EffectPreview", {0.0f, imageHeight});
-                if (previewView.is_visible())
-                {
-                    if (a_context.effectTextureId)
-                    {
-                        const float aspect = a_context.effectTextureAspectRatio > 0.0f
-                            ? a_context.effectTextureAspectRatio
-                            : (std::max)(a_context.displayWidth, 1.0f) / (std::max)(a_context.displayHeight, 1.0f);
-                        input.isVisible = draw_editor_view_image(a_context.effectTextureId, aspect);
-                        if (input.isVisible)
-                        {
-                            draw_preview_orbit(a_context, input);
-                        }
-                    }
-                    else
-                    {
-                        input.isVisible = true;
-                        ImGui::TextUnformatted(a_context.text("Preparing preview", "プレビューを準備中"));
-                    }
-                }
-            }
-            if (hasValidDraft)
-            {
-                const auto range = draw_preview_controls(a_context, input, effect_timeline(draft));
-                const EffectChild tracks("EffectTimelineTracks", {0.0f, tracksHeight});
-                if (tracks.is_visible())
-                {
-                    draw_timeline_tracks(a_context, input, range);
-                }
-            }
-        }
-        if (ImGui::TableNextColumn())
-        {
-            const auto settingsHeight = (std::max)(1.0f, height * 0.65f - ImGui::GetStyle().ItemSpacing.y);
-            {
-                const EffectChild settings("EffectSettings", {0.0f, settingsHeight});
-                if (settings.is_visible() && !draft.empty())
-                {
-                    draw_emitter_settings(a_context, a_state);
-                }
-            }
-            const EffectChild nodes("EffectNodes", {0.0f, (std::max)(1.0f, height * 0.35f)});
-            if (nodes.is_visible())
-            {
-                draw_emitter_nodes(a_context, input);
-            }
-        }
-    }
+    // 同じ Frame の Focus を使い、切り離した Dock Panel でも Scene と履歴操作を共有しない
+    const auto *focused = ImGui::GetCurrentContext()->NavWindow;
+    input.hasEditorFocus = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows | ImGuiFocusedFlags_DockHierarchy) ||
+        (focused && focused->RootWindow->WindowClass.ClassId == ImGui::GetID("EffectWorkspace"));
+    draw_effect_toolbar(a_context, input, *effect, a_actions);
+    advance_effect_preview(input);
+    draw_workspace(a_context, a_state);
+    record_edit(input);
+    // 再生ボタンや停止、Seek を受けた当フレームにも同じ時刻の値を渡す
+    input.preview.isPlaying = input.isPlaying;
     input.preview.hasParticles = input.hasStarted && validate_effect_emitters(draft).has_value() &&
-        std::ranges::any_of(draft, [&](const EffectEmitterDesc &a_emitter)
-        {
-            return a_emitter.playback.isLooping ||
-                   input.preview.ageSeconds < effect_playback_end(a_emitter.playback, a_emitter.lifetime);
-        });
+        (input.isPlaying || input.preview.ageSeconds < input.timelineRange || std::ranges::any_of(draft,
+            [](const auto &a_item) { return a_item.node.kind != EffectNodeKind::Group && a_item.playback.isLooping; }));
     draw_effect_switch(a_context, input);
 }
 

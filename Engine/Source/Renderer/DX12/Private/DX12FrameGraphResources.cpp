@@ -6,18 +6,129 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <utility>
 #include <vector>
 
 #include <DX12/DX12GpuResource.h>
-#include <DX12/DX12GpuResourcePool.h>
+#include <DX12/DX12PlacedResourceAllocator.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Diagnostics.h>
 
 namespace cue::dx12
 {
+/// @brief 同じ配置を共有する全実体を一単位にし、論理 Handle や記録用の View は保持しない
+struct DX12FrameGraphSlot final
+{
+    std::vector<GpuBufferDesc> buffers;
+    std::vector<GpuTexture2DDesc> textures;
+    std::vector<std::unique_ptr<DX12GpuResource>> resources;
+
+    /// @brief 生成時の全パラメーターを比較する。Aliasing のため Slot 内の順序も一致が必要
+    [[nodiscard]] bool matches(const DX12FrameGraphSlot &a_requested) const
+    {
+        const auto sameBuffer = [](const auto &a_lhs, const auto &a_rhs)
+        {
+            return a_lhs.byteSize == a_rhs.byteSize && a_lhs.memory == a_rhs.memory &&
+                   a_lhs.isUnorderedAccess == a_rhs.isUnorderedAccess;
+        };
+        const auto sameTexture = [](const auto &a_lhs, const auto &a_rhs)
+        {
+            return a_lhs.width == a_rhs.width && a_lhs.height == a_rhs.height &&
+                   a_lhs.mipLevels == a_rhs.mipLevels && a_lhs.format == a_rhs.format &&
+                   a_lhs.isRenderTarget == a_rhs.isRenderTarget && a_lhs.isShaderReadable == a_rhs.isShaderReadable &&
+                   a_lhs.clearColor == a_rhs.clearColor && a_lhs.isDepthStencil == a_rhs.isDepthStencil &&
+                   a_lhs.clearDepth == a_rhs.clearDepth && a_lhs.arraySize == a_rhs.arraySize &&
+                   a_lhs.isUnorderedAccess == a_rhs.isUnorderedAccess;
+        };
+        return std::ranges::equal(buffers, a_requested.buffers, sameBuffer) &&
+               std::ranges::equal(textures, a_requested.textures, sameTexture);
+    }
+
+    /// @brief Alias Slot 全体で共有する Heap を借用する
+    [[nodiscard]] ID3D12Heap *heap() const noexcept
+    {
+        return resources.front()->placement_heap();
+    }
+};
+
+/// @brief GPU が参照し終えた Slot だけを Device ごとに共有する。呼び出し側で Device の Lock を保持する
+class DX12FrameGraphCache final
+{
+  public:
+    /// @brief 同じ Heap を共有する Slot が複数あっても保持容量は一度だけ数える
+    void trim(std::uint64_t a_budget)
+    {
+        while (m_bytes > a_budget)
+        {
+            erase(m_slots.begin());
+        }
+    }
+
+    /// @brief 一致する Slot の所有権を一つの描画枠へ移動する
+    void acquire(DX12FrameGraphSlot &a_slot)
+    {
+        const auto match = std::ranges::find_if(m_slots, [&](const auto &a_entry) { return a_entry->matches(a_slot); });
+        if (match != m_slots.end())
+        {
+            auto entry = erase(match);
+            a_slot.resources = std::move(entry->resources);
+        }
+    }
+
+    /// @brief 余剰分を古い順に破棄する。キャッシュ用メモリが不足しても通常の解放は可能
+    void recycle(std::unique_ptr<DX12FrameGraphSlot> a_slot, std::uint64_t a_budget)
+    {
+        auto *heap = a_slot->heap();
+        if (!heap || heap->GetDesc().SizeInBytes > a_budget)
+        {
+            return;
+        }
+        const auto bytes = contains(heap) ? 0 : heap->GetDesc().SizeInBytes;
+        try
+        {
+            m_slots.push_back(std::move(a_slot));
+        }
+        catch (const std::bad_alloc &)
+        {
+            return;
+        }
+        m_bytes += bytes;
+        trim(a_budget);
+    }
+
+  private:
+    /// @brief 同じ Heap 上に他の回収済み Slot が残っているかを調べる
+    [[nodiscard]] bool contains(ID3D12Heap *a_heap) const
+    {
+        return std::ranges::any_of(m_slots, [&](const auto &a_slot) { return a_slot->heap() == a_heap; });
+    }
+
+    /// @brief 最後の Slot のみが Heap の保持量を減らす
+    std::unique_ptr<DX12FrameGraphSlot> erase(std::vector<std::unique_ptr<DX12FrameGraphSlot>>::iterator a_slot)
+    {
+        auto entry = std::move(*a_slot);
+        m_slots.erase(a_slot);
+        if (!contains(entry->heap()))
+        {
+            m_bytes -= entry->heap()->GetDesc().SizeInBytes;
+        }
+        return entry;
+    }
+
+    std::vector<std::unique_ptr<DX12FrameGraphSlot>> m_slots;
+    std::uint64_t m_bytes = 0;
+};
+
+/// @brief リサイズ前の回収済み Heap を即時解放する
+void DX12FrameGraphResources::clear_reuse_cache(DX12RenderDevice &a_device)
+{
+    std::lock_guard lock(a_device.m_graphCacheMutex);
+    a_device.m_graphCache.reset();
+}
+
 /// @brief create の内部でのみ空の Resource 所有者を構築する
 DX12FrameGraphResources::DX12FrameGraphResources(CreateToken) noexcept
 {
@@ -25,7 +136,8 @@ DX12FrameGraphResources::DX12FrameGraphResources(CreateToken) noexcept
 
 /// @brief Plan の Alias Slot を実体化し、全 Placed Resource の Activation を計画する
 Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create(DX12RenderDevice &a_device,
-                                                                                 const FrameGraphPlan &a_plan)
+                                                                                 const FrameGraphPlan &a_plan,
+                                                                                 std::uint64_t a_reuseBudgetBytes)
 {
     using GraphResult = Result<std::unique_ptr<DX12FrameGraphResources>>;
     // Transient の各用途は Native Resource の生成時に許可されている必要がある
@@ -51,19 +163,13 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
             }
         }
     }
-    // Graph の一時資源を所有する専用の ResourcePool を用意する
-    auto poolResult = DX12GpuResourcePool::create(a_device);
-    if (!poolResult.has_value())
-    {
-        return GraphResult::failure(*poolResult.try_error());
-    }
     try
     {
         auto graph = std::make_unique<DX12FrameGraphResources>(CreateToken{});
-        graph->m_pool = poolResult.take_value();
+        graph->m_reuseBudget = a_reuseBudgetBytes;
         graph->m_device = &a_device;
         graph->m_poolResources.resize(a_plan.resources().size(), nullptr);
-        graph->m_poolLeases.reserve(a_plan.resources().size());
+        graph->m_slots.reserve(a_plan.alias_slots().size());
         graph->m_barriers.resize(a_plan.passes().size());
         graph->m_planId = a_plan.id();
         if (!a_plan.resources().empty())
@@ -79,55 +185,70 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
         }
         graph->m_growingBuffers.resize(graph->m_growingIndices.size());
 
-        // Plan の Alias Slot ごとに同じ配置領域の実体群を生成する
+        // 未使用の Slot だけを取得する。Graph 自身が所有する間は他の Graph から見えない
+        std::unique_ptr<DX12PlacedResourceAllocator> allocator;
+        {
+            std::lock_guard lock(a_device.m_graphCacheMutex);
+            if (a_device.m_graphCache)
+            {
+                a_device.m_graphCache->trim(a_reuseBudgetBytes);
+            }
+        }
         for (const auto &slot : a_plan.alias_slots())
         {
-            Result<std::vector<GpuResourceHandle>> createdResult = Result<std::vector<GpuResourceHandle>>::failure(
-                {ErrorCategory::InvalidState, "DX12FrameGraphResources.create.slot"});
-            if (slot.kind == GpuResourceKind::Buffer)
+            auto entry = std::make_unique<DX12FrameGraphSlot>();
+            for (const auto handle : slot.resources)
             {
-                std::vector<GpuBufferDesc> descs;
-                descs.reserve(slot.resources.size());
-                // 論理 Buffer の生成仕様を Slot 内の順序で集める
-                for (const auto handle : slot.resources)
+                const auto &resource = a_plan.resources()[handle.index];
+                if (slot.kind == GpuResourceKind::Buffer)
                 {
-                    descs.push_back(a_plan.resources()[handle.index].bufferDesc);
+                    entry->buffers.push_back(resource.bufferDesc);
                 }
-                createdResult = graph->m_pool->create_alias_buffers(descs);
-            }
-            else
-            {
-                std::vector<GpuTexture2DDesc> descs;
-                descs.reserve(slot.resources.size());
-                // Texture の生成仕様も Slot の使用順に揃える
-                for (const auto handle : slot.resources)
+                else
                 {
-                    descs.push_back(a_plan.resources()[handle.index].textureDesc);
+                    entry->textures.push_back(resource.textureDesc);
                 }
-                createdResult = graph->m_pool->create_alias_texture2ds(descs);
             }
-            if (!createdResult.has_value() || createdResult.try_value()->size() != slot.resources.size())
+            if (a_reuseBudgetBytes)
             {
-                return GraphResult::failure(
-                    createdResult.has_value()
-                        ? Error{ErrorCategory::InvalidState, "DX12FrameGraphResources.create.group_size"}
-                        : *createdResult.try_error());
+                std::lock_guard lock(a_device.m_graphCacheMutex);
+                if (a_device.m_graphCache)
+                {
+                    a_device.m_graphCache->acquire(*entry);
+                }
             }
-            auto created = createdResult.take_value();
-
+            if (entry->resources.empty())
+            {
+                // 物理配置は従来と同じ Allocator を利用する。Graph 内の一時資源は Slot が専有する
+                if (!allocator)
+                {
+                    auto created = DX12PlacedResourceAllocator::create(a_device);
+                    if (!created.has_value())
+                    {
+                        return GraphResult::failure(*created.try_error());
+                    }
+                    allocator = created.take_value();
+                }
+                auto created = slot.kind == GpuResourceKind::Buffer
+                                   ? allocator->create_alias_buffers(entry->buffers)
+                                   : allocator->create_alias_texture2ds(entry->textures);
+                if (!created.has_value())
+                {
+                    return GraphResult::failure(*created.try_error());
+                }
+                entry->resources = created.take_value();
+            }
+            if (entry->resources.size() != slot.resources.size())
+            {
+                return GraphResult::failure({ErrorCategory::InvalidState, "DX12FrameGraphResources.create.group_size"});
+            }
+            // 新 Plan の Handle と Activation は再利用せず、新しい実行順に従って毎回再構成する
             ID3D12Resource *previous = nullptr;
             for (std::size_t index = 0; index < slot.resources.size(); ++index)
             {
                 const auto handle = slot.resources[index];
                 const auto &planned = a_plan.resources()[handle.index];
-                // Graph の生存中に Native 実体を参照する Lease を保持する
-                auto leaseResult = graph->m_pool->acquire(created[index], GpuResourceAccess::Write);
-                if (!leaseResult.has_value())
-                {
-                    return GraphResult::failure(*leaseResult.try_error());
-                }
-                auto lease = leaseResult.take_value();
-                auto *resource = dynamic_cast<DX12GpuResource *>(lease->resource());
+                auto *resource = entry->resources[index].get();
                 if (!resource || !resource->resource())
                 {
                     return GraphResult::failure(
@@ -143,7 +264,6 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
                     }
                 }
                 graph->m_poolResources[handle.index] = resource;
-                graph->m_poolLeases.push_back(std::move(lease));
                 D3D12_RESOURCE_BARRIER activation{};
                 activation.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
                 activation.Aliasing.pResourceBefore = previous;
@@ -151,6 +271,7 @@ Result<std::unique_ptr<DX12FrameGraphResources>> DX12FrameGraphResources::create
                 graph->m_barriers[*planned.firstUse].push_back(activation);
                 previous = activation.Aliasing.pResourceAfter;
             }
+            graph->m_slots.push_back(std::move(entry));
         }
         return GraphResult::success(std::move(graph));
     }
@@ -186,7 +307,21 @@ DX12GpuResource *DX12FrameGraphResources::resource(FrameGraphResourceHandle a_ha
 void DX12FrameGraphResources::set_reuse_budget(std::uint64_t a_bytes) noexcept
 {
     m_reuseBudget = a_bytes;
-    while (m_cachedBytes > m_reuseBudget)
+    trim_buffers(a_bytes);
+    if (m_device && !m_isClosed)
+    {
+        std::lock_guard lock(m_device->m_graphCacheMutex);
+        if (m_device->m_graphCache)
+        {
+            m_device->m_graphCache->trim(a_bytes);
+        }
+    }
+}
+
+/// @brief 一時的な空き容量の確保で他の Graph の回収済み Slot を破棄しない
+void DX12FrameGraphResources::trim_buffers(std::uint64_t a_bytes) noexcept
+{
+    while (m_cachedBytes > a_bytes)
     {
         m_cachedBytes -= m_cachedBuffers.front().allocationBytes;
         m_cachedBuffers.erase(m_cachedBuffers.begin());
@@ -290,8 +425,7 @@ Result<void> DX12FrameGraphResources::prepare_buffers(const FrameGraphPlan &a_pl
                 if (bytes > 0 && bytes <= m_reuseBudget)
                 {
                     const auto limit = m_reuseBudget;
-                    set_reuse_budget(limit - bytes);
-                    m_reuseBudget = limit;
+                    trim_buffers(limit - bytes);
                     m_cachedBuffers.push_back({std::move(old), bytes});
                     m_cachedBytes += bytes;
                 }
@@ -354,19 +488,30 @@ Result<void> DX12FrameGraphResources::shutdown()
     }
     m_barriers.clear();
     m_poolResources.clear();
-    m_poolLeases.clear();
     m_growingBuffers.clear();
-    set_reuse_budget(0);
-    if (m_pool)
+    trim_buffers(0);
+    if (m_reuseBudget && m_device && !m_slots.empty())
     {
-        // Lease の返却後に Pool の資源をまとめて停止する
-        auto result = m_pool->shutdown();
-        if (!result.has_value())
+        // 待機に失敗した場合はここに到達せず、元の Graph が所有し続ける
+        std::lock_guard lock(m_device->m_graphCacheMutex);
+        auto &cache = m_device->m_graphCache;
+        try
         {
-            return result;
+            if (!cache)
+            {
+                cache = std::make_shared<DX12FrameGraphCache>();
+            }
+            for (auto &slot : m_slots)
+            {
+                cache->recycle(std::move(slot), m_reuseBudget);
+            }
         }
-        m_pool.reset();
+        catch (const std::bad_alloc &)
+        {
+            // キャッシュは任意のため、そのまま解放して終了する
+        }
     }
+    m_slots.clear();
     m_completion.reset();
     m_isClosed = true;
     return Result<void>::success();

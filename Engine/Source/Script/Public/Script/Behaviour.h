@@ -63,6 +63,10 @@ class Behaviour
     {
         throw Error{ErrorCategory::InvalidState, "Behaviour.update_missing"};
     }
+    /// @brief 同じ Object の再生中の Clip がイベントを通過した順に受け取る
+    virtual void on_animation_event(std::uint32_t /*a_clip*/, std::uint32_t /*a_eventId*/)
+    {
+    }
     /// @brief 形状の組が接触・重複を開始した Tick の物理更新後に受け取る
     virtual void OnCollisionEnter(const ScriptCollision &)
     {
@@ -178,6 +182,52 @@ class Behaviour
     void set_animation_speed(float a_speed) const
     {
         script::require(game_object().set_animation_speed(a_speed));
+    }
+
+    /// @brief Effect を先頭から再生する。Seed と外部パラメーターは維持する
+    void play_effect() const
+    {
+        script::require(game_object().play_effect());
+    }
+    /// @brief Effect の時刻を一時停止し、現在の粒子と照明を維持する
+    void pause_effect() const
+    {
+        script::require(game_object().pause_effect());
+    }
+    /// @brief Effect の一時停止を解除する。停止済みの再生には play_effect を使う
+    void resume_effect() const
+    {
+        script::require(game_object().resume_effect());
+    }
+    /// @brief Effect の表示を停止して時刻を先頭に戻す
+    void stop_effect() const
+    {
+        script::require(game_object().stop_effect());
+    }
+    /// @brief Effect の再生位置を秒で設定する。途中で飛ばした音声は再生しない
+    void seek_effect(double a_seconds) const
+    {
+        script::require(game_object().seek_effect(a_seconds));
+    }
+    /// @brief Effect に 0 から 64 倍までの再生速度を設定する
+    void set_effect_speed(float a_speed) const
+    {
+        script::require(game_object().set_effect_speed(a_speed));
+    }
+    /// @brief 次の描画から使用する Effect の乱数 Seed を設定する
+    void set_effect_seed(std::uint32_t a_seed) const
+    {
+        script::require(game_object().set_effect_seed(a_seed));
+    }
+    /// @brief この Effect の名前付きパラメーターを上書きする。名前は呼出中だけ借用する
+    void set_effect_parameter(std::string_view a_name, float a_value) const
+    {
+        script::require(game_object().set_effect_parameter(a_name, a_value));
+    }
+    /// @brief この Effect の上書きだけを解除し、Asset の既定値に戻す
+    void clear_effect_parameter(std::string_view a_name) const
+    {
+        script::require(game_object().clear_effect_parameter(a_name));
     }
 
     /// @brief 自身の Dynamic Body に World 空間の力を加える

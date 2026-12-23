@@ -4,6 +4,7 @@
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12DescriptorAllocator.h>
 #include <DX12/DX12GpuResource.h>
+#include <DX12/DX12GpuResourcePool.h>
 #include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
 #include <RHI/BackendFactory.h>
@@ -213,19 +214,31 @@ int main()
     {
         return 27;
     }
-    auto resourceLeaseResult = resourceBackend->get_resource_pool()->acquire(resourceHandleResult.take_value(),
-                                                                             cue::GpuResourceAccess::Read);
-    if (!resourceLeaseResult.has_value())
+    auto *resourcesPool = dynamic_cast<cue::dx12::DX12GpuResourcePool *>(resourceBackend->get_resource_pool());
+    const auto owner = resourceHandleResult.take_value();
+    auto srv = resourceBackend->get_resource_pool()->create_buffer_view(
+        owner, {cue::GpuViewType::ShaderResource, cue::GpuBufferViewFormat::Raw, 0, 64});
+    auto resourceLeaseResult = resourceBackend->get_resource_pool()->acquire(owner, cue::GpuResourceAccess::Read);
+    if (!resourcesPool || !srv.has_value() || !resourceLeaseResult.has_value())
     {
         return 28;
     }
     auto resourceLease = resourceLeaseResult.take_value();
-    if (resourceBackend->shutdown().has_value() || resourceBackend->get_resource_pool() != nullptr)
+    auto binding = resourcesPool->borrow_view(*resourceLease, srv.take_value());
+    if (!binding.has_value() || resourceBackend->shutdown().has_value() ||
+        resourceBackend->get_resource_pool() != nullptr)
     {
         return 29;
     }
     resourceBackend.reset();
-    auto* survivingResource = dynamic_cast<cue::dx12::DX12GpuResource*>(resourceLease->resource());
+    // Queue や Command を借りていない場合も Resource Lease 単体で Heap の寿命を維持する
+    auto *heap = binding.try_value()->heap;
+    if (!heap || heap->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+        heap->GetGPUDescriptorHandleForHeapStart().ptr != binding.try_value()->gpu.ptr)
+    {
+        return __LINE__;
+    }
+    auto *survivingResource = dynamic_cast<cue::dx12::DX12GpuResource *>(resourceLease->resource());
     if (!survivingResource || !survivingResource->resource() || survivingResource->buffer_size() != 64)
     {
         return 30;

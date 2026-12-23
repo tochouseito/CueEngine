@@ -1,0 +1,8 @@
+formatVersion=1
+projectId=281fb53d-a8b6-4e19-9c15-d7fc3ce91343
+name=Locomotion Validation
+applicationName=LocomotionCheck
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Locomotion.cuescene
+gameTarget=LocomotionCheckGame

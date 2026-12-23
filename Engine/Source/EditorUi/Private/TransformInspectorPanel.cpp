@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -445,10 +446,411 @@ bool drag_animation_value(EditorUiState &a_state, const char *a_label, float *a_
     return true;
 }
 
+/// @brief 親より後に子が並ぶ Mesh の順番を保ち、選択した骨から下の部分木をまとめて選ぶ
+bool edit_animation_mask(const EditorUiContext &a_context, EditorUiState &a_state, AnimationLayer &a_layer)
+{
+    const auto joints = a_context.selectedModelJoints;
+    if (joints.empty())
+    {
+        return false;
+    }
+    bool changed = false;
+    const auto jointLabel = [&joints](std::size_t a_joint)
+    {
+        return std::to_string(a_joint) + " " + joints[a_joint].name;
+    };
+    draw_inspector_field_label(a_context.text("Mask", "マスク"));
+    const auto *whole = a_context.text("Full body", "全身");
+    if (ImGui::BeginCombo("##Mask", a_layer.mask.empty() ? whole : a_context.text("Custom", "部分指定")))
+    {
+        if (ImGui::Selectable(whole, a_layer.mask.empty()))
+        {
+            a_layer.mask.clear();
+            changed = true;
+        }
+        for (std::size_t index = 0; index < joints.size(); ++index)
+        {
+            if (ImGui::Selectable(jointLabel(index).c_str()))
+            {
+                a_layer.mask.assign(joints.size(), 0.0f);
+                a_layer.mask[index] = 1.0f;
+                for (auto child = index + 1; child < joints.size(); ++child)
+                {
+                    const auto parent = joints[child].parent;
+                    if (parent >= 0 && static_cast<std::size_t>(parent) < child)
+                    {
+                        a_layer.mask[child] = a_layer.mask[static_cast<std::size_t>(parent)];
+                    }
+                }
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (!a_layer.mask.empty() && a_layer.mask.size() != joints.size())
+    {
+        ImGui::TextUnformatted(a_context.text("Reselect mask for this skeleton", "骨格が異なります。マスクを再選択してください"));
+    }
+    else if (ImGui::TreeNode(a_context.text("Joint weights", "骨ごとの影響度")))
+    {
+        for (std::size_t index = 0; index < joints.size(); ++index)
+        {
+            const auto label = jointLabel(index);
+            EditorIdScope jointId(label.c_str());
+            float weight = a_layer.mask.empty() ? 1.0f : a_layer.mask[index];
+            draw_inspector_field_label(label);
+            if (drag_animation_value(a_state, "##Joint", &weight, 0.01f, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+            {
+                if (a_layer.mask.empty())
+                {
+                    a_layer.mask.assign(joints.size(), 1.0f);
+                }
+                a_layer.mask[index] = weight;
+                changed = true;
+            }
+        }
+        ImGui::TreePop();
+    }
+    return changed;
+}
+
+/// @brief 後ろの Layer を優先する順に表示し、確定した変更だけを Scene の Undo 対象にする
+bool draw_animation_layers(const EditorUiContext &a_context, EditorUiState &a_state, AnimationPlayback &a_animation)
+{
+    if (!ImGui::TreeNode(a_context.text("Animation layers", "アニメーションレイヤー")))
+    {
+        return false;
+    }
+    auto layers = a_animation.layers ? *a_animation.layers : AnimationLayers{};
+    bool changed = false;
+    for (std::size_t index = 0; index < layers.size(); ++index)
+    {
+        auto &layer = layers[index];
+        const auto label = a_context.text("Layer ", "レイヤー ") + std::to_string(index + 1);
+        if (!ImGui::TreeNode(label.c_str()))
+        {
+            continue;
+        }
+        std::optional clip = layer.clip;
+        draw_inspector_field_label(a_context.text("Clip", "クリップ"));
+        if (select_animation_clip(a_context, "##Clip", clip, false))
+        {
+            layer.clip = *clip;
+            changed = true;
+        }
+        const auto field = [&](const char *a_label, const char *a_id, float &a_value, float a_max)
+        {
+            draw_inspector_field_label(a_label);
+            changed = drag_animation_value(a_state, a_id, &a_value, 0.01f, 0.0f, a_max, "%.3f",
+                                           ImGuiSliderFlags_AlwaysClamp) || changed;
+        };
+        const auto clips = a_context.selectedModelClips;
+        field(a_context.text("Start (s)", "開始位置（秒）"), "##Start", layer.startSeconds,
+              clips[(std::min)(static_cast<std::size_t>(layer.clip), clips.size() - 1)].durationSeconds);
+        field(a_context.text("Speed", "速度"), "##Speed", layer.speed, 16.0f);
+        field(a_context.text("Weight", "影響度"), "##Weight", layer.weight, 1.0f);
+        changed = ImGui::Checkbox(a_context.text("Additive", "加算"), &layer.isAdditive) || changed;
+        ImGui::SameLine();
+        if (ImGui::Checkbox(a_context.text("Loop", "ループ"), &layer.isLooping))
+        {
+            changed = true;
+            if (layer.isLooping)
+            {
+                layer.isTriggered = false;
+            }
+        }
+        if (!layer.isLooping)
+        {
+            field(a_context.text("Fade (s)", "出入り（秒）"), "##Fade", layer.fadeSeconds, 60.0f);
+            changed = ImGui::Checkbox(a_context.text("Trigger from script", "スクリプトから開始"),
+                                       &layer.isTriggered) || changed;
+            if (layer.isTriggered)
+            {
+                float priority = static_cast<float>(layer.priority);
+                field(a_context.text("Priority", "優先度"), "##Priority", priority, 65535.0f);
+                layer.priority = static_cast<std::uint16_t>(priority);
+                changed = ImGui::Checkbox(a_context.text("Allow interruption", "割り込み可"), &layer.canInterrupt) || changed;
+            }
+        }
+        changed = edit_animation_mask(a_context, a_state, layer) || changed;
+        if (index > 0 && ImGui::Button(a_context.text("Move up", "上へ")))
+        {
+            std::swap(layers[index - 1], layers[index]);
+            changed = true;
+        }
+        if (ImGui::Button(a_context.text("Remove layer", "レイヤーを削除")))
+        {
+            layers.erase(layers.begin() + static_cast<std::ptrdiff_t>(index));
+            changed = true;
+            ImGui::TreePop();
+            break;
+        }
+        ImGui::TreePop();
+    }
+    if (layers.size() < k_maxAnimationLayers && ImGui::Button(a_context.text("Add layer", "レイヤーを追加")))
+    {
+        layers.emplace_back();
+        changed = true;
+    }
+    if (changed)
+    {
+        a_animation.layers = layers.empty() ? nullptr : std::make_shared<const AnimationLayers>(std::move(layers));
+    }
+    ImGui::TreePop();
+    return changed;
+}
+
+/// @brief Clip の秒位置と Script に渡す ID を編集する。通過時の並び替えは再生側で行う
+bool draw_animation_markers(const EditorUiContext &a_context, EditorUiState &a_state, SceneMeshDescriptor &a_mesh)
+{
+    if (!ImGui::TreeNode(a_context.text("Animation events", "アニメーションイベント")))
+    {
+        return false;
+    }
+    auto &markers = a_mesh.animationMarkers;
+    bool changed = false;
+    for (std::size_t index = 0; index < markers.size(); ++index)
+    {
+        EditorIdScope id(std::to_string(index).c_str());
+        auto &marker = markers[index];
+        std::optional clip = marker.clip;
+        draw_inspector_field_label(a_context.text("Clip", "クリップ"));
+        if (select_animation_clip(a_context, "##Clip", clip, false))
+        {
+            marker.clip = *clip;
+            marker.seconds = (std::min)(marker.seconds, a_context.selectedModelClips[*clip].durationSeconds);
+            changed = true;
+        }
+        if (marker.clip < a_context.selectedModelClips.size())
+        {
+            draw_inspector_field_label(a_context.text("Time (s)", "時刻（秒）"));
+            changed = drag_animation_value(a_state, "##Time", &marker.seconds, 0.01f, 0.0f,
+                a_context.selectedModelClips[marker.clip].durationSeconds, "%.3f", ImGuiSliderFlags_AlwaysClamp) || changed;
+        }
+        float eventId = static_cast<float>(marker.eventId);
+        draw_inspector_field_label(a_context.text("Event ID", "イベント ID"));
+        if (drag_animation_value(a_state, "##EventId", &eventId, 1.0f, 1.0f, 65535.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp))
+        {
+            marker.eventId = static_cast<std::uint16_t>(eventId);
+            changed = true;
+        }
+        if (ImGui::Button(a_context.text("Remove event", "イベントを削除")))
+        {
+            markers.erase(markers.begin() + static_cast<std::ptrdiff_t>(index));
+            changed = true;
+            break;
+        }
+    }
+    if (markers.size() < k_maxAnimationMarkers && ImGui::Button(a_context.text("Add event", "イベントを追加")))
+    {
+        markers.emplace_back();
+        changed = true;
+    }
+    ImGui::TreePop();
+    return changed;
+}
+
+/// @brief 実際の骨格から移動用 Joint と両足首を割り当てる。未設定時は従来のゲーム側移動を維持する
+bool draw_animation_rig(const EditorUiContext &a_context, EditorUiState &a_state, AnimationPlayback &a_playback)
+{
+    const auto joints = a_context.selectedModelJoints;
+    if (joints.empty() || !ImGui::TreeNode(a_context.text("Root motion & foot IK", "ルート移動・足の接地")))
+    {
+        return false;
+    }
+    AnimationRig rig = a_playback.rig ? *a_playback.rig : AnimationRig{};
+    bool changed = false;
+    const auto isAnkle = [&](std::size_t a_index)
+    {
+        const auto parent = joints[a_index].parent;
+        return parent >= 0 && static_cast<std::size_t>(parent) < a_index && joints[parent].parent >= 0;
+    };
+    const auto select = [&](const char *a_label, std::optional<std::uint16_t> a_joint, bool a_ankle,
+                            std::optional<std::uint16_t> a_excluded)
+    {
+        EditorIdScope id(a_label);
+        draw_inspector_field_label(a_label);
+        const auto *none = a_context.text("Off", "無効");
+        const auto *current = a_joint && *a_joint < joints.size() ? joints[*a_joint].name.c_str() : none;
+        if (ImGui::BeginCombo("##RigJoint", current))
+        {
+            if (!a_ankle && ImGui::Selectable(none, !a_joint))
+            {
+                a_joint.reset();
+                changed = true;
+            }
+            for (std::size_t index = 0; index < joints.size(); ++index)
+            {
+                if (index == a_excluded || (a_ankle && !isAnkle(index)))
+                {
+                    continue;
+                }
+                const auto label = std::to_string(index) + " " + joints[index].name;
+                if (ImGui::Selectable(label.c_str(), a_joint == index))
+                {
+                    a_joint = static_cast<std::uint16_t>(index);
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        return a_joint;
+    };
+    rig.rootMotion = select(a_context.text("Root motion", "移動用の骨"), rig.rootMotion, false, {});
+    bool enabled = rig.ankles.has_value();
+    if (ImGui::Checkbox(a_context.text("Foot IK", "足の接地"), &enabled))
+    {
+        if (enabled)
+        {
+            std::optional<std::uint16_t> first;
+            for (std::size_t index = 0; index < joints.size(); ++index)
+            {
+                if (!isAnkle(index))
+                {
+                    continue;
+                }
+                if (first)
+                {
+                    rig.ankles = std::array{*first, static_cast<std::uint16_t>(index)};
+                    break;
+                }
+                first = static_cast<std::uint16_t>(index);
+            }
+        }
+        else
+        {
+            rig.ankles.reset();
+        }
+        changed = true;
+    }
+    if (rig.ankles)
+    {
+        auto &[left, right] = *rig.ankles;
+        left = *select(a_context.text("Left ankle", "左足首"), left, true, right);
+        right = *select(a_context.text("Right ankle", "右足首"), right, true, left);
+        const auto field = [&](const char *a_label, float &a_value, float a_min, float a_max)
+        {
+            EditorIdScope id(a_label);
+            draw_inspector_field_label(a_label);
+            changed = drag_animation_value(a_state, "##RigValue", &a_value, 0.01f, a_min, a_max, "%.3f",
+                                           ImGuiSliderFlags_AlwaysClamp) || changed;
+        };
+        field(a_context.text("Max step (m)", "最大段差（m）"), rig.stepHeight, 0.01f, 10.0f);
+        field(a_context.text("Sole (m)", "足裏高さ（m）"), rig.soleHeight, 0.0f, 10.0f);
+        field(a_context.text("Fade (s)", "接地遷移（秒）"), rig.fadeSeconds, 0.0f, 60.0f);
+        field(a_context.text("Max slope", "最大傾斜（度）"), rig.maxSlopeDegrees, 0.0f, 89.0f);
+    }
+    if (changed)
+    {
+        a_playback.rig = rig.rootMotion || rig.ankles ? std::make_shared<const AnimationRig>(rig) : nullptr;
+    }
+    ImGui::TreePop();
+    return changed;
+}
+
+/// @brief 転送元の動作を選択中の骨格へ移し、既存の Clip 選択と Scene View で確認可能にする
+void draw_animation_retarget(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                             EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+{
+    const auto *target = material_model(a_object, a_context);
+    if (!target || a_context.selectedModelJoints.empty() ||
+        !ImGui::TreeNode(a_context.text("Retarget", "動作の転送")))
+    {
+        return;
+    }
+    const auto &data = a_context.retarget;
+    const bool loaded = data && data->targetId == target->assetId;
+    auto &profile = a_state.retarget;
+    // 初回だけ完全一致する名前を候補にし、明示的に未割り当てにした編集を勝手に戻さない
+    if (loaded && a_state.lastRetarget != data)
+    {
+        a_state.lastRetarget = data;
+        profile = data->profile;
+        if (profile.joints.empty())
+        {
+            for (const auto &joint : a_context.selectedModelJoints)
+            {
+                if (!joint.name.empty() && std::ranges::find(data->sourceJoints, joint.name) != data->sourceJoints.end())
+                {
+                    profile.joints.push_back({joint.name, joint.name});
+                }
+            }
+        }
+    }
+    const auto source = std::ranges::find(a_context.models, profile.sourceModel, &ModelAsset::assetId);
+    const std::string preview = loaded && source != a_context.models.end()
+        ? std::string(source->source.utf8()) : std::string(a_context.text("None", "なし"));
+    draw_inspector_field_label(a_context.text("Source", "転送元"));
+    if (ImGui::BeginCombo("##RetargetSource", preview.c_str()))
+    {
+        for (const auto &model : a_context.models)
+        {
+            if (model.assetId != target->assetId && model.isSkinned &&
+                ImGui::Selectable(std::string(model.source.utf8()).c_str(), loaded && model.assetId == profile.sourceModel))
+            {
+                emit_editor_action(a_actions, EditorActionKind::LoadAnimationRetarget, a_object.objectId);
+                a_actions.back().assetPath = target->source;
+                a_actions.back().retarget.emplace().sourceModel = model.assetId;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (loaded)
+    {
+        draw_inspector_field_label(a_context.text("Move scale", "移動倍率"));
+        (void)drag_animation_value(a_state, "##MoveScale", &profile.translationScale,
+                             0.01f, 0.001f, 1000.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        constexpr std::array axes{"X (deg)", "Y (deg)", "Z (deg)"};
+        for (std::size_t i = 0; i < axes.size(); ++i)
+        {
+            EditorIdScope axisId(axes[i]);
+            draw_inspector_field_label(axes[i]);
+            (void)drag_animation_value(a_state, "##Axis", &profile.axisDegrees[i],
+                                 0.5f, -180.0f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        }
+        for (const auto &joint : a_context.selectedModelJoints)
+        {
+            EditorIdScope jointId(joint.name.c_str());
+            const auto binding = std::ranges::find(profile.joints, joint.name, &AnimationJointBinding::target);
+            const bool assigned = binding != profile.joints.end();
+            const auto *none = a_context.text("Rest pose", "基準姿勢");
+            const std::string selected = assigned ? binding->source : "";
+            draw_inspector_field_label(joint.name.c_str());
+            if (ImGui::BeginCombo("##Binding", assigned ? selected.c_str() : none))
+            {
+                if (ImGui::Selectable(none, !assigned) && assigned)
+                {
+                    profile.joints.erase(binding);
+                }
+                for (const auto &name : data->sourceJoints)
+                {
+                    if (ImGui::Selectable(name.c_str(), name == selected))
+                    {
+                        std::erase_if(profile.joints, [&](const AnimationJointBinding &a_pair)
+                        {
+                            return a_pair.target == joint.name;
+                        });
+                        profile.joints.push_back({name, joint.name});
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        if (ImGui::Button(a_context.text("Save retargeted clips", "転送したクリップを保存")))
+        {
+            emit_editor_action(a_actions, EditorActionKind::SaveAnimationRetarget, a_object.objectId);
+            a_actions.back().assetPath = target->source;
+            a_actions.back().retarget = profile;
+        }
+    }
+    ImGui::TreePop();
+}
+
 /// @brief Scene View の姿勢を見ながら、Play 開始時の Object 固有の再生条件を設定する
 void draw_animation_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
                               EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
+    draw_animation_retarget(a_object, a_context, a_state, a_actions);
     if (a_context.selectedModelClips.empty())
     {
         return;
@@ -493,6 +895,8 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
         draw_inspector_field_label(a_context.text("Blend Time (s)", "遷移時間（秒）"));
         locomotionChanged = drag_animation_value(a_state, "##LocomotionBlend", &locomotion.blendSeconds, 0.01f, 0.0f, 60.0f,
                             "%.3f", ImGuiSliderFlags_AlwaysClamp) || locomotionChanged;
+        locomotionChanged = ImGui::Checkbox(a_context.text("Sync walk/run phase", "歩行・走行の位相を同期"),
+                                             &locomotion.synchronizeStride) || locomotionChanged;
         mesh.locomotion = locomotion;
     }
     else
@@ -506,6 +910,14 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
     }
     if (useLocomotion)
     {
+        const bool layersChanged = draw_animation_layers(a_context, a_state, animation);
+        const bool rigChanged = draw_animation_rig(a_context, a_state, animation);
+        if (draw_animation_markers(a_context, a_state, mesh) || layersChanged || rigChanged)
+        {
+            mesh.animation = animation;
+            emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+            a_actions.back().componentValues = std::move(mesh);
+        }
         return;
     }
 
@@ -551,10 +963,17 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
                 animation.transitionSeconds = 0.0f;
             }
         }
+        changed = draw_animation_layers(a_context, a_state, animation) || changed;
+        changed = draw_animation_rig(a_context, a_state, animation) || changed;
+        changed = draw_animation_markers(a_context, a_state, mesh) || changed;
     }
     if (changed)
     {
         mesh.animation = useCustom ? std::optional{animation} : std::nullopt;
+        if (!useCustom)
+        {
+            mesh.animationMarkers.clear();
+        }
         emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
         a_actions.back().componentValues = std::move(mesh);
     }

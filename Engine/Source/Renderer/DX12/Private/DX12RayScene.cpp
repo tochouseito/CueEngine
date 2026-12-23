@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <new>
 #include <utility>
 
@@ -9,6 +10,7 @@
 
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12PipelineManager.h>
+#include <DX12/DX12RenderDevice.h>
 
 namespace cue::dx12
 {
@@ -101,20 +103,20 @@ Result<std::shared_ptr<const DX12RayScene>> DX12RayScene::build_internal(
         }
     }
 
-    // 構築先と同じ Device で DXR 1.1 と Inline RayQuery を確認する
+    // 加速構造の構築は DXR 1.0 でも共通。Inline の追加要件は経路選択時に確認する
     ComPtr<ID3D12Device> owner;
     ComPtr<ID3D12Device5> device;
     ComPtr<ID3D12GraphicsCommandList4> list;
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
-    D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{D3D_SHADER_MODEL_6_5};
+    D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{D3D_SHADER_MODEL_6_3};
     if (FAILED(a_command.command_list()->GetDevice(IID_PPV_ARGS(&owner))) || FAILED(owner.As(&device)) ||
         FAILED(a_command.command_list()->QueryInterface(IID_PPV_ARGS(&list))) ||
         FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) ||
-        options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 ||
+        options.RaytracingTier < D3D12_RAYTRACING_TIER_1_0 ||
         FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
-        shaderModel.HighestShaderModel < D3D_SHADER_MODEL_6_5)
+        shaderModel.HighestShaderModel < D3D_SHADER_MODEL_6_3)
     {
-        return BuildResult::failure({ErrorCategory::InvalidState, "DX12RayScene.inline_unsupported"});
+        return BuildResult::failure({ErrorCategory::InvalidState, "DX12RayScene.unsupported"});
     }
     try
     {
@@ -295,6 +297,211 @@ Result<void> DX12RayScene::bind_compute(DX12GpuCommandContext &a_command, DX12Pi
         return retained;
     }
     a_command.command_list()->SetComputeRootShaderResourceView(a_parameter, top->GetGPUVirtualAddress());
+    return Result<void>::success();
+}
+/// @brief 機能が未照会のときは保守的に無効とする。DXR の利用は実 GPU に限定する
+DX12RayQueryPath DX12RayQueryPipeline::select_path(const RenderDeviceInfo &a_info, bool a_software,
+                                                   DX12RayQueryPath a_request) noexcept
+{
+    using Path = DX12RayQueryPath;
+    if (a_software || !a_info.hasRayTracing.value_or(false) || !a_info.shaderModel ||
+        a_info.shaderModel->major < 6 || (a_info.shaderModel->major == 6 && a_info.shaderModel->minor < 3))
+    {
+        return Path::Disabled;
+    }
+    if ((a_request == Path::Auto || a_request == Path::Inline) && a_info.hasInlineRayTracing.value_or(false) &&
+        (a_info.shaderModel->major > 6 || a_info.shaderModel->minor >= 5))
+    {
+        return Path::Inline;
+    }
+    return a_request == Path::Auto || a_request == Path::DispatchRays ? Path::DispatchRays : Path::Disabled;
+}
+
+/// @brief 交差検索の Root と Shader は Manager の生成・Cook 済み検索に委ねる
+Result<std::shared_ptr<DX12RayQueryPipeline>> DX12RayQueryPipeline::create(
+    DX12RenderDevice &a_device, DX12PipelineManager &a_manager, DX12RayQueryPath a_request)
+{
+    using PipelineResult = Result<std::shared_ptr<DX12RayQueryPipeline>>;
+    if (a_manager.device() != a_device.device())
+    {
+        return PipelineResult::failure({ErrorCategory::InvalidArgument, "DX12RayQueryPipeline.device"});
+    }
+    auto details = a_device.query_info();
+    if (!details.has_value())
+    {
+        return PipelineResult::failure(*details.try_error());
+    }
+    try
+    {
+        auto pipeline = std::make_shared<DX12RayQueryPipeline>(CreateToken{});
+        pipeline->m_path = select_path(*details.try_value(), a_device.is_warp(), a_request);
+        if (pipeline->m_path == DX12RayQueryPath::Disabled)
+        {
+            return PipelineResult::success(std::move(pipeline));
+        }
+        const bool useInline = pipeline->m_path == DX12RayQueryPath::Inline;
+        ShaderCompileDesc desc = useInline
+            ? ShaderCompileDesc{"Ray Search", "Hlsl/SceneRayQuery.hlsl", "cs_main", ShaderStage::Compute, "cs_6_5"}
+            : ShaderCompileDesc{"Ray Search", "Hlsl/SceneRayDispatch.hlsl", "RayGen", ShaderStage::Library, "lib_6_3"};
+        auto root = a_manager.create_root_signature(
+            {"Ray Search", {{RootParameterType::ShaderResource},
+                            {RootParameterType::ShaderResource, ShaderVisibility::All, 1},
+                            {RootParameterType::UnorderedAccess}, {RootParameterType::Constants}}});
+        if (!root.has_value())
+        {
+            return PipelineResult::failure(*root.try_error());
+        }
+        auto shader = a_manager.create_shader_blob(std::move(desc));
+        if (!shader.has_value())
+        {
+            static_cast<void>(a_manager.retire(root.take_value()));
+            return PipelineResult::failure(*shader.try_error());
+        }
+        auto ready = a_manager.initialize_ray_query(*root.try_value(), *shader.try_value(), *pipeline);
+        auto retiredShader = a_manager.retire(shader.take_value());
+        auto retiredRoot = a_manager.retire(root.take_value());
+        if (!ready.has_value() || !retiredShader.has_value() || !retiredRoot.has_value())
+        {
+            return PipelineResult::failure(!ready.has_value() ? *ready.try_error()
+                : !retiredShader.has_value() ? *retiredShader.try_error() : *retiredRoot.try_error());
+        }
+        return PipelineResult::success(std::move(pipeline));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return PipelineResult::failure({ErrorCategory::PlatformFailure, "DX12RayQueryPipeline.allocation"});
+    }
+}
+
+/// @brief ローカル Root を使わないため、各レコードには Shader Identifier だけを格納する
+Result<void> DX12RayQueryPipeline::build_dispatch(ID3D12Device &a_device, D3D12_SHADER_BYTECODE a_shader)
+{
+    ComPtr<ID3D12Device5> device;
+    HRESULT hr = a_device.QueryInterface(IID_PPV_ARGS(&device));
+    if (FAILED(hr))
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "DX12RayQueryPipeline.device5", hr});
+    }
+    D3D12_DXIL_LIBRARY_DESC library{a_shader, 0, nullptr};
+    D3D12_HIT_GROUP_DESC hit{};
+    hit.HitGroupExport = L"RayHit";
+    hit.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+    hit.ClosestHitShaderImport = L"ClosestHit";
+    D3D12_RAYTRACING_SHADER_CONFIG config{sizeof(UINT), 2 * sizeof(float)};
+    D3D12_RAYTRACING_PIPELINE_CONFIG recursion{1};
+    D3D12_GLOBAL_ROOT_SIGNATURE root{m_root.Get()};
+    const D3D12_STATE_SUBOBJECT objects[] = {
+        {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library},
+        {D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hit},
+        {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &config},
+        {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &recursion},
+        {D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &root}};
+    D3D12_STATE_OBJECT_DESC desc{D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
+                                  static_cast<UINT>(std::size(objects)), objects};
+    hr = device->CreateStateObject(&desc, IID_PPV_ARGS(&m_state));
+    ComPtr<ID3D12StateObjectProperties> properties;
+    if (FAILED(hr) || FAILED(hr = m_state.As(&properties)))
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "DX12RayQueryPipeline.state_object", hr});
+    }
+    m_state->SetName(L"CueEngine SceneRayDispatch");
+    constexpr UINT k_stride = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+    constexpr std::array names = {L"RayGen", L"Miss", L"RayHit"};
+    std::array<std::byte, names.size() * k_stride> records{};
+    for (std::size_t index = 0; index < names.size(); ++index)
+    {
+        const auto *id = properties->GetShaderIdentifier(names[index]);
+        if (!id)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "DX12RayQueryPipeline.identifier"});
+        }
+        std::memcpy(records.data() + index * k_stride, id, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+    }
+    auto table = DX12GpuResource::create_buffer(a_device, {records.size(), GpuMemoryUsage::Upload},
+                                                 L"CueEngine SceneRayDispatch Shader Table");
+    if (!table.has_value())
+    {
+        return Result<void>::failure(*table.try_error());
+    }
+    m_table = table.take_value();
+    return m_table->write(0, records);
+}
+
+/// @brief 判定済みの経路に応じて同じ SceneRay 配列から一件につき一つの ID を得る
+Result<void> DX12RayQueryPipeline::dispatch(DX12GpuCommandContext &a_command, const DX12RayScene &a_scene,
+                                            DX12GpuResource &a_input, DX12GpuResource &a_output,
+                                            std::uint32_t a_count) const
+{
+    constexpr UINT k_threads = 64;
+    constexpr UINT k_stride = 36;
+    auto *list = a_command.command_list();
+    auto *top = a_scene.top_level().resource();
+    auto *input = a_input.resource();
+    auto *output = a_output.resource();
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Device> owner;
+    ComPtr<ID3D12GraphicsCommandList4> dxr;
+    if (!list || !m_root || a_command.type() == QueueType::Copy || a_command.state() != CommandState::Recording ||
+        FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || FAILED(top->GetDevice(IID_PPV_ARGS(&owner))) ||
+        owner.Get() != device.Get() || FAILED(m_root->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device.Get() ||
+        (m_state && FAILED(list->QueryInterface(IID_PPV_ARGS(&dxr)))) ||
+        !valid_range(*device.Get(), input, 0, k_stride, k_stride, a_count) ||
+        !valid_range(*device.Get(), output, 0, sizeof(UINT), sizeof(UINT), a_count) || input == output ||
+        !(output->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+        a_input.memory_usage() == GpuMemoryUsage::Readback ||
+        a_count > k_threads * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12RayQueryPipeline.dispatch"});
+    }
+    // 呼出側が提出直後に破棄しても、Scene・入出力・PSO・Shader Table は Fence 完了まで保持する
+    struct DispatchResources final
+    {
+        std::shared_ptr<const DX12RayQueryPipeline> pipeline;
+        std::shared_ptr<const DX12RayScene> scene;
+        // Placed の再割り当てを、Native Buffer の参照が外れるまで阻止する
+        std::shared_ptr<void> rayPlacement;
+        std::shared_ptr<void> idPlacement;
+        ComPtr<ID3D12Resource> rays;
+        ComPtr<ID3D12Resource> ids;
+    };
+    try
+    {
+        auto retained = a_command.retain(std::make_shared<DispatchResources>(
+            DispatchResources{shared_from_this(), a_scene.shared_from_this(), a_input.m_placementLifetime,
+                              a_output.m_placementLifetime, input, output}));
+        if (!retained.has_value())
+        {
+            return retained;
+        }
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "DX12RayQueryPipeline.retain"});
+    }
+    list->SetComputeRootSignature(m_root.Get());
+    list->SetComputeRootShaderResourceView(0, top->GetGPUVirtualAddress());
+    list->SetComputeRootShaderResourceView(1, input->GetGPUVirtualAddress());
+    list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
+    list->SetComputeRoot32BitConstant(3, a_count, 0);
+    if (dxr)
+    {
+        const auto start = m_table->resource()->GetGPUVirtualAddress();
+        constexpr UINT k_record = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
+        D3D12_DISPATCH_RAYS_DESC dispatch{};
+        dispatch.RayGenerationShaderRecord = {start, k_record};
+        dispatch.MissShaderTable = {start + k_record, k_record, k_record};
+        dispatch.HitGroupTable = {start + 2 * k_record, k_record, k_record};
+        dispatch.Width = a_count;
+        dispatch.Height = 1;
+        dispatch.Depth = 1;
+        dxr->SetPipelineState1(m_state.Get());
+        dxr->DispatchRays(&dispatch);
+    }
+    else
+    {
+        list->SetPipelineState(m_compute.Get());
+        list->Dispatch((a_count + k_threads - 1) / k_threads, 1, 1);
+    }
     return Result<void>::success();
 }
 } // namespace cue::dx12

@@ -107,6 +107,8 @@ struct EditorUiState
     Path previewTable;
     Path editingMaterial;
     Path editingModelLod;
+    std::shared_ptr<const EditorRetargetData> lastRetarget;
+    AnimationRetarget retarget;
     std::vector<ModelLodLevel> modelLodLevels;
     std::array<float, 4> materialBaseColor{};
     MetallicRoughness materialMetallicRoughness;
@@ -120,12 +122,33 @@ struct EditorUiState
     /// @brief 保存済み Asset と試し再生を分け、Play World の入力を消費しない
     struct EffectEditorInput final
     {
+        /// @brief 確定した編集単位で値を保持し、再生位置や Preview の設定は巻き戻さない
+        struct Revision final
+        {
+            std::vector<EffectEmitterDesc> nodes;
+            std::size_t selected = 0;
+        };
         std::string assetId;
         Path source;
         EditorEffectPreview preview;
         std::vector<EffectEmitterDesc> savedEmitters;
+        std::vector<Revision> history;
+        std::size_t revision = 0;
+        ImGuiID activeEdit = 0;
+        std::vector<EffectEmitterDesc> clipboard;
         std::size_t selectedEmitter = 0;
         float timelineRange = 0.0f;
+        float playbackSpeed = 1.0f;
+        float loopStart = 0.0f;
+        float loopEnd = 0.0f;
+        float dragTime = 0.0f;
+        float dragRange = 0.0f;
+        bool isDraggingEnd = false;
+        bool isScrubbing = false;
+        bool isLoopingPreview = false;
+        bool showFrames = false;
+        bool hasEditorFocus = false;
+        bool needsLayout = true;
         bool isOpen = false;
         bool isVisible = false;
         bool isPlaying = false;
@@ -389,6 +412,8 @@ void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state
 void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material);
 /// @brief Effect アセットの下書きと独立したプレビューを開く
 void begin_effect_edit(const EditorUiContext &a_context, EditorUiState &a_state, const EffectAsset &a_effect);
+/// @brief 選択ノードの Module Stack と Graph を編集中の値へ反映する
+void draw_effect_modules(const EditorUiContext &a_context, EffectEmitterDesc &a_emitter);
 /// @brief Scene の編集状態と分離した Effect 専用 Window の入力を描く
 void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state,
                         std::vector<EditorAction> &a_actions);

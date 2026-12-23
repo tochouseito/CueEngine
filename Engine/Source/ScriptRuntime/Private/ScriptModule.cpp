@@ -79,9 +79,14 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         const bool supportsCollision = version > CUE_SCRIPT_ABI_VERSION_14;
         // 追加入口の有無に応じて当時の Table 長を検証する
         std::size_t apiSize = offsetof(CueScriptModuleApi, set_extended_property);
-        if (supportsCollision)
+        const bool supportsAnimationEvent = version > CUE_SCRIPT_ABI_VERSION_22;
+        if (supportsAnimationEvent)
         {
             apiSize = sizeof(CueScriptModuleApi);
+        }
+        else if (supportsCollision)
+        {
+            apiSize = offsetof(CueScriptModuleApi, animation_event);
         }
         else if (supportsLifecycle)
         {
@@ -96,7 +101,8 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
             !api.context || !api.type_count || !api.type_info || !api.property_info || !api.create ||
             !api.set_property || !api.start || !api.update || !api.stop || !api.destroy || !api.set_active ||
             (supportsExtendedProperties && (!api.set_extended_property || !api.property_option)) ||
-            (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision))
+            (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision) ||
+            (supportsAnimationEvent && !api.animation_event))
             return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.abi_mismatch"});
         const auto count = api.type_count(api.context);
         if (count > k_maxScriptTypes)

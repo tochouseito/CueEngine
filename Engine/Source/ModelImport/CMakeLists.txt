@@ -2,6 +2,8 @@
 find_package(assimp 6.0.4 EXACT CONFIG REQUIRED)
 
 add_library(Cue.ModelImport STATIC
+    Private/AnimationRetarget.cpp
+    Public/ModelImport/AnimationRetarget.h
     Private/ObjImporter.cpp
     Private/GlbSkin.cpp
     Private/GlbSkin.h

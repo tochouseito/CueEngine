@@ -364,7 +364,7 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_cont
 Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog,
                                        std::shared_ptr<const ProjectTextureCache> *a_textureCache, std::stop_token a_stop,
                                        std::optional<std::span<const RenderObjectData>> a_objects,
-                                       std::span<const std::string_view> a_effectTextures,
+                                       const SceneEffectReferences &a_effects,
                                        std::span<const RenderDecalData> a_decals)
 {
     using AssetResult = Result<SceneAssets>;
@@ -408,8 +408,8 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
         if (a_objects)
         {
             // Scene をまたいで同じ ID を持つ参照を一件にまとめ、別 Scene の描画資源は GPU に送らない
-            std::set<std::string_view> modelIds;
-            std::set<std::string_view> materialIds;
+            std::set<std::string_view> modelIds(a_effects.models.begin(), a_effects.models.end());
+            std::set<std::string_view> materialIds(a_effects.materials.begin(), a_effects.materials.end());
             for (const auto &decal : a_decals)
             {
                 materialIds.insert(decal.materialId);
@@ -481,7 +481,17 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             return assets;
         }
         std::set<std::string_view> added;
-        for (const auto text : a_effectTextures)
+        // 単独 Play は全 Model と Material を登録する。Material 経由でない画像もすべての Effect から収集する
+        std::set<std::string_view> textureIds(a_effects.textures.begin(), a_effects.textures.end());
+        if (!a_objects)
+        {
+            for (const auto &effect : a_catalog.effects())
+            {
+                const auto ids = effect_texture_asset_ids(effect);
+                textureIds.insert(ids.begin(), ids.end());
+            }
+        }
+        for (const auto text : textureIds)
         {
             if (!added.insert(text).second)
             {

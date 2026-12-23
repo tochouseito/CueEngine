@@ -1,6 +1,10 @@
 #include <FrameGraph/FrameGraphBuilder.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace
 {
@@ -175,11 +179,98 @@ bool check_async_schedule()
         return false;
     }
     const auto plan = built.take_value();
-    return plan.resources()[args.index].bufferDesc.isUnorderedAccess &&
+    const auto &schedule = plan.submissions();
+    return schedule.ranges.size() == 3 && schedule.ranges[0].queue == QueueType::Compute &&
+           schedule.lastCompute == 0 && !schedule.lastCopy && !schedule.usesSingleGraphics &&
+           schedule.ranges[1].waits.empty() && schedule.ranges[2].passCount == 2 &&
+           schedule.ranges[2].waits.size() == 1 && schedule.ranges[2].waits.front().producer == 0 &&
+           plan.resources()[args.index].bufferDesc.isUnorderedAccess &&
            plan.resources()[uploaded.try_value()->index].initialState == FrameGraphResourceState::GenericRead &&
            plan.resources()[readback.try_value()->index].initialState == FrameGraphResourceState::CopyDestination &&
            plan.alias_slots().size() == 3 && plan.passes().size() == 4 && plan.passes()[1].dependencies.empty() &&
            plan.passes()[2].startsSubmission && !plan.passes()[3].startsSubmission;
+}
+/// @brief 128 Pass の同じ依存鎖で、従来の区間探索と確定済み区間の参照結果を比較する
+bool check_submission_ranges()
+{
+    using namespace cue;
+    auto created = FrameGraphBuilder::create();
+    if (!created.has_value())
+    {
+        return false;
+    }
+    auto builder = created.take_value();
+    FrameGraphPassHandle previous{};
+    for (int index = 0; index < 128; ++index)
+    {
+        auto pass = builder->add_pass("Pass" + std::to_string(index),
+                                      index % 16 < 8 ? QueueType::Graphics : QueueType::Compute);
+        if (!pass.has_value() || (index && !builder->depends_on(*pass.try_value(), previous).has_value()))
+        {
+            return false;
+        }
+        previous = pass.take_value();
+    }
+    auto built = builder->build();
+    if (!built.has_value())
+    {
+        return false;
+    }
+    const auto plan = built.take_value();
+    const auto &passes = plan.passes();
+    if (passes.size() != 128 || plan.submissions().ranges.size() != 16 || plan.submissions().lastCompute != 15)
+    {
+        return false;
+    }
+    for (const bool reuse : {false, true})
+    {
+        std::size_t waits = 0;
+        std::size_t searches = 0;
+        std::size_t ranges = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int iteration = 0; iteration < 1000; ++iteration)
+        {
+            if (reuse)
+            {
+                for (const auto &range : plan.submissions().ranges)
+                {
+                    ++ranges;
+                    waits += range.waits.size();
+                }
+                continue;
+            }
+            for (std::size_t first = 0; first < passes.size();)
+            {
+                auto end = first + 1;
+                while (end < passes.size() && passes[end].queue == passes[first].queue && !passes[end].startsSubmission)
+                {
+                    ++end;
+                }
+                ++ranges;
+                for (auto index = first; index < end; ++index)
+                {
+                    for (const auto producer : passes[index].dependencies)
+                    {
+                        ++searches;
+                        if (std::none_of(passes.begin() + first, passes.begin() + index,
+                                         [&](const auto &a_pass) { return a_pass.handle.index == producer.index; }))
+                        {
+                            ++waits;
+                        }
+                    }
+                }
+                first = end;
+            }
+        }
+        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+        std::printf("schedule x1000 reuse=%d ranges=%zu waits=%zu searches=%zu us=%.2f\n",
+                    reuse, ranges, waits, searches, elapsed.count());
+        if (ranges != 16000 || waits != 15000 || searches != (reuse ? 0U : 127000U))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -193,6 +284,10 @@ int main()
     if (!check_attachments())
     {
         return 48;
+    }
+    if (!check_submission_ranges())
+    {
+        return 50;
     }
     if (!check_async_schedule())
     {
@@ -511,7 +606,7 @@ int main()
     if (!handoffResult.has_value())
         return 35;
     auto handoff = handoffResult.take_value();
-    auto handoffTextureResult = handoff->create_transient_texture2d({4, 4});
+    auto handoffTextureResult = handoff->create_inferred_texture2d("Handoff", {4, 4});
     auto renderResult = handoff->add_pass("Render");
     auto computeResult = handoff->add_pass("Compute", cue::QueueType::Compute);
     if (!handoffTextureResult.has_value() || !renderResult.has_value() || !computeResult.has_value())

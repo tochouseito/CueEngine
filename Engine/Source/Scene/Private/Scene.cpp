@@ -15,6 +15,7 @@
 #include <Assets/AssetPack.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/ResourceManager.h>
+#include <Foundation/TextParser.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Math/Projection.h>
@@ -115,7 +116,9 @@ constexpr auto k_transformKeys = []
 /// @brief 移動アニメーション・Layer が必要な場合にだけ保存形式を進める
 [[nodiscard]] bool uses_animation_physics_fields(const SceneObjectDescriptor &a_object) noexcept
 {
-    return (a_object.mesh && a_object.mesh->locomotion) || (a_object.collider && a_object.collider->layer != 0);
+    return (a_object.mesh && (a_object.mesh->locomotion ||
+            (a_object.mesh->animation && a_object.mesh->animation->rig))) ||
+           (a_object.collider && a_object.collider->layer != 0);
 }
 
 /// @brief 一つの Script の必須項目を追跡し、不完全・重複項目を既定値で補完しない
@@ -147,9 +150,7 @@ bool read_script_property(ScriptPropertyValue &a_property, std::string_view a_va
     a_value.remove_prefix(separator + 1);
     if (a_property.kind == ScriptPropertyKind::Number)
     {
-        const auto parsed = std::from_chars(a_value.data(), a_value.data() + a_value.size(), a_property.number,
-                                            std::chars_format::general);
-        return parsed.ec == std::errc{} && parsed.ptr == a_value.data() + a_value.size();
+        return text::parse_number(a_value, a_property.number);
     }
     if (a_property.kind == ScriptPropertyKind::Boolean)
     {
@@ -162,9 +163,7 @@ bool read_script_property(ScriptPropertyValue &a_property, std::string_view a_va
         {
             const auto comma = a_value.find(',');
             const auto axis = a_value.substr(0, comma);
-            const auto parsed = std::from_chars(axis.data(), axis.data() + axis.size(), a_property.vector[index],
-                                                std::chars_format::general);
-            if (parsed.ec != std::errc{} || parsed.ptr != axis.data() + axis.size() ||
+            if (!text::parse_number(axis, a_property.vector[index]) ||
                 ((comma == std::string_view::npos) != (index + 1 == count)))
             {
                 return false;
@@ -226,9 +225,10 @@ Result<void> store_script(std::vector<ParsedScript> &a_scripts, std::string_view
     else if (a_key == "schemaVersion")
     {
         field = 2;
-        const auto parsed = std::from_chars(a_value.data(), a_value.data() + a_value.size(), script.schemaVersion);
-        if (parsed.ec != std::errc{} || parsed.ptr != a_value.data() + a_value.size())
+        if (!text::parse_number(a_value, script.schemaVersion))
+        {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.script_schema"});
+        }
     }
     else if (a_key == "enabled")
     {
@@ -260,18 +260,10 @@ Result<void> store_script(std::vector<ParsedScript> &a_scripts, std::string_view
     return Result<void>::success();
 }
 
-/// @brief 区切りの Space / Tab / CR を除く。表示名自身の前後空白は Schema でも拒否する
-std::string_view trim(std::string_view a_value) noexcept
-{
-    const auto first = a_value.find_first_not_of(" \t\r");
-    return first == std::string_view::npos ? std::string_view{}
-                                           : a_value.substr(first, a_value.find_last_not_of(" \t\r") - first + 1);
-}
-
 /// @brief File と所有 Descriptor で同じ表示名の制約を使う
 bool valid_name(std::string_view a_name) noexcept
 {
-    return !a_name.empty() && a_name.size() <= 256 && trim(a_name) == a_name && is_valid_utf8_text(a_name) &&
+    return !a_name.empty() && a_name.size() <= 256 && text::trim(a_name) == a_name && is_valid_utf8_text(a_name) &&
            std::none_of(a_name.begin(), a_name.end(),
                         [](unsigned char a_value) { return a_value < 0x20 || a_value == 0x7f; });
 }
@@ -302,17 +294,97 @@ template <std::size_t Count> Result<std::array<float, Count>> parse_numbers(std:
         if ((index + 1 < Count && comma == std::string_view::npos) ||
             (index + 1 == Count && comma != std::string_view::npos))
             return Result<std::array<float, Count>>::failure({ErrorCategory::InvalidArgument, "Scene.numeric_count"});
-        const auto part = trim(a_text.substr(0, comma));
-        if (part.empty())
+        const auto part = text::trim(a_text.substr(0, comma));
+        if (!text::parse_number(part, values[index]) || !std::isfinite(values[index]))
+        {
             return Result<std::array<float, Count>>::failure({ErrorCategory::InvalidArgument, "Scene.numeric_value"});
-        const auto parsed =
-            std::from_chars(part.data(), part.data() + part.size(), values[index], std::chars_format::general);
-        if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() || !std::isfinite(values[index]))
-            return Result<std::array<float, Count>>::failure({ErrorCategory::InvalidArgument, "Scene.numeric_value"});
+        }
         if (comma != std::string_view::npos)
             a_text.remove_prefix(comma + 1);
     }
     return Result<std::array<float, Count>>::success(values);
+}
+
+/// @brief 既存の再生 7 項目の後ろに、Layer ごとの設定と元の Joint 順の Mask を任意で付ける
+[[nodiscard]] bool parse_animation_layers(std::string_view a_tail, AnimationPlayback &a_playback)
+{
+    auto layers = std::make_shared<AnimationLayers>();
+    while (!a_tail.empty())
+    {
+        a_tail.remove_prefix(1);
+        const auto separator = a_tail.find(';');
+        const auto entry = a_tail.substr(0, separator);
+        const auto colon = entry.find(':');
+        const auto config = entry.substr(0, colon);
+        const auto trigger = config.find('/');
+        const auto fields = parse_numbers<7>(config.substr(0, trigger));
+        if (!fields.has_value() || layers->size() >= k_maxAnimationLayers)
+        {
+            return false;
+        }
+        const auto &[clip, start, speed, weight, looping, additive, fade] = *fields.try_value();
+        if (clip < 0.0f || clip > (std::numeric_limits<std::uint16_t>::max)() || std::trunc(clip) != clip ||
+            (looping != 0.0f && looping != 1.0f) || (additive != 0.0f && additive != 1.0f))
+        {
+            return false;
+        }
+        auto &layer = layers->emplace_back();
+        layer.clip = static_cast<std::uint16_t>(clip);
+        layer.startSeconds = start;
+        layer.speed = speed;
+        layer.weight = weight;
+        layer.isLooping = looping != 0.0f;
+        layer.isAdditive = additive != 0.0f;
+        layer.fadeSeconds = fade;
+        if (trigger != std::string_view::npos)
+        {
+            const auto settings = parse_numbers<2>(config.substr(trigger + 1));
+            if (!settings.has_value())
+            {
+                return false;
+            }
+            const auto &[priority, canInterrupt] = *settings.try_value();
+            if (priority < 0.0f || priority > (std::numeric_limits<std::uint16_t>::max)() ||
+                std::trunc(priority) != priority || (canInterrupt != 0.0f && canInterrupt != 1.0f))
+            {
+                return false;
+            }
+            layer.priority = static_cast<std::uint16_t>(priority);
+            layer.canInterrupt = canInterrupt != 0.0f;
+            layer.isTriggered = true;
+        }
+        if (colon != std::string_view::npos)
+        {
+            auto mask = entry.substr(colon + 1);
+            while (true)
+            {
+                float value = 0.0f;
+                const auto comma = mask.find(',');
+                if (layer.mask.size() >= k_maxAnimationMaskJoints ||
+                    !text::parse_number(mask.substr(0, comma), value))
+                {
+                    return false;
+                }
+                layer.mask.push_back(value);
+                if (comma == std::string_view::npos)
+                {
+                    break;
+                }
+                mask.remove_prefix(comma + 1);
+            }
+        }
+        if (!is_valid_animation_layer(layer))
+        {
+            return false;
+        }
+        if (separator == std::string_view::npos)
+        {
+            break;
+        }
+        a_tail.remove_prefix(separator);
+    }
+    a_playback.layers = std::move(layers);
+    return true;
 }
 
 /// @brief 一部だけの Collider 設定は破損とみなし、形状によらず全保存項目を読み込む
@@ -586,17 +658,20 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
     if (const auto value = a_values[k_modelMeshIndexField]; !value.empty())
     {
         std::uint32_t meshIndex = 0;
-        const auto *last = value.data() + value.size();
-        const auto parsed = std::from_chars(value.data(), last, meshIndex);
-        if (!object.mesh || is_builtin_mesh_id(object.mesh->assetId) || parsed.ec != std::errc{} || parsed.ptr != last)
+        if (!object.mesh || is_builtin_mesh_id(object.mesh->assetId) || !text::parse_number(value, meshIndex))
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.model_mesh_index"});
         }
         object.mesh->modelMeshIndex = meshIndex;
     }
-    if (const auto value = a_values[k_meshAnimationField]; !value.empty())
+    if (const auto field = a_values[k_meshAnimationField]; !field.empty())
     {
-        const auto fields = parse_numbers<7>(value);
+        const auto rigAt = field.find('@');
+        const auto playback = field.substr(0, rigAt);
+        const auto events = playback.find('|');
+        const auto value = playback.substr(0, events);
+        const auto separator = value.find(';');
+        const auto fields = parse_numbers<7>(value.substr(0, separator));
         if (!object.mesh || !fields.has_value())
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_animation"});
@@ -611,10 +686,72 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         }
         object.mesh->animation = AnimationPlayback{static_cast<std::uint16_t>(clip), start, speed, playing != 0.0f,
             looping != 0.0f, from < 0.0f ? std::nullopt : std::optional{static_cast<std::uint16_t>(from)}, transition};
+        if (separator != std::string_view::npos && !parse_animation_layers(value.substr(separator), *object.mesh->animation))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_animation_layer"});
+        }
+        // 通知は描画に使わないため Layer と分け、同時刻の記述順を維持する
+        if (rigAt != std::string_view::npos)
+        {
+            const auto rigValues = parse_numbers<7>(field.substr(rigAt + 1));
+            if (!rigValues.has_value())
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.animation_rig"});
+            }
+            const auto &[root, left, right, step, sole, fade, slope] = *rigValues.try_value();
+            const auto validJoint = [](float a_joint)
+            {
+                return a_joint >= -1.0f && a_joint < static_cast<float>(k_maxAnimationMaskJoints) &&
+                       std::trunc(a_joint) == a_joint;
+            };
+            if (!validJoint(root) || !validJoint(left) || !validJoint(right) || (left < 0.0f) != (right < 0.0f))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.animation_rig_joint"});
+            }
+            auto rig = std::make_shared<AnimationRig>();
+            if (root >= 0.0f)
+            {
+                rig->rootMotion = static_cast<std::uint16_t>(root);
+            }
+            if (left >= 0.0f)
+            {
+                rig->ankles = std::array{static_cast<std::uint16_t>(left), static_cast<std::uint16_t>(right)};
+            }
+            rig->stepHeight = step;
+            rig->soleHeight = sole;
+            rig->fadeSeconds = fade;
+            rig->maxSlopeDegrees = slope;
+            object.mesh->animation->rig = std::move(rig);
+        }
+        auto tail = events == std::string_view::npos ? std::string_view{} : playback.substr(events);
+        while (!tail.empty())
+        {
+            tail.remove_prefix(1);
+            const auto end = tail.find('|');
+            const auto marker = parse_numbers<3>(tail.substr(0, end));
+            if (!marker.has_value() || object.mesh->animationMarkers.size() >= k_maxAnimationMarkers)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_animation_marker"});
+            }
+            const auto &[index, seconds, eventId] = *marker.try_value();
+            if (index < 0.0f || index > k_maxClip || std::trunc(index) != index ||
+                eventId < 1.0f || eventId > k_maxClip || std::trunc(eventId) != eventId)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_animation_marker_id"});
+            }
+            object.mesh->animationMarkers.push_back(
+                {static_cast<std::uint16_t>(index), seconds, static_cast<std::uint16_t>(eventId)});
+            if (end == std::string_view::npos)
+            {
+                break;
+            }
+            tail.remove_prefix(end);
+        }
     }
     if (const auto value = a_values[k_locomotionField]; !value.empty())
     {
-        const auto fields = parse_numbers<6>(value);
+        const bool synchronized = value.ends_with("/sync");
+        const auto fields = parse_numbers<6>(synchronized ? value.substr(0, value.size() - 5) : value);
         if (!object.mesh || !fields.has_value())
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_locomotion"});
@@ -631,7 +768,7 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         }
         object.mesh->locomotion = AnimationLocomotion{
             {static_cast<std::uint16_t>(idle), static_cast<std::uint16_t>(walk), static_cast<std::uint16_t>(run)},
-            minWalk, minRun, blend};
+            minWalk, minRun, blend, synchronized};
     }
     if (const auto value = a_values[k_lineRendererField]; !value.empty())
     {
@@ -662,9 +799,7 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
     if (const auto value = a_values[k_colliderLayerField]; !value.empty())
     {
         unsigned layer = 0;
-        const auto *end = value.data() + value.size();
-        const auto parsed = std::from_chars(value.data(), end, layer);
-        if (!object.collider || parsed.ec != std::errc{} || parsed.ptr != end || layer > k_maxColliderLayer)
+        if (!object.collider || !text::parse_number(value, layer) || layer > k_maxColliderLayer)
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.collider_layer"});
         }
@@ -1010,6 +1145,11 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             }
             if (object.mesh && !is_valid_mesh_asset_id(object.mesh->assetId))
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_asset"});
+            if (object.mesh && !object.mesh->animationMarkers.empty() &&
+                (!object.mesh->animation || !is_valid_animation_markers(object.mesh->animationMarkers)))
+            {
+                return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_animation_markers"});
+            }
             if (object.mesh && object.mesh->animation)
             {
                 if (is_builtin_mesh_id(object.mesh->assetId) ||
@@ -1177,8 +1317,6 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
     {
         if (a_text.size() > Scene::k_maxFileBytes || !is_valid_utf8_text(a_text))
             return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.text"});
-        if (a_text.starts_with("\xef\xbb\xbf"))
-            a_text.remove_prefix(3);
         SceneDescriptor descriptor;
         const auto &headerKeys = a_isPrefab ? k_prefabKeys : k_sceneKeys;
         std::array<std::string_view, k_sceneKeys.size()> header{};
@@ -1221,14 +1359,14 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             }
             return finished;
         };
-        for (std::size_t offset = 0; offset < a_text.size();)
+        text::Lines lines(a_text);
+        while (const auto row = lines.next())
         {
-            const auto newline = a_text.find('\n', offset);
-            const auto end = newline == std::string_view::npos ? a_text.size() : newline;
-            const auto line = trim(a_text.substr(offset, end - offset));
-            offset = end == a_text.size() ? end : end + 1;
+            const auto line = row->text;
             if (line.empty() || line.starts_with('#'))
+            {
                 continue;
+            }
             if (line.starts_with('['))
             {
                 if (!line.starts_with("[object ") || !line.ends_with(']'))
@@ -1236,7 +1374,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 auto finished = finish();
                 if (!finished.has_value())
                     return parseResult::failure(*finished.try_error());
-                objectId = trim(line.substr(8, line.size() - 9));
+                objectId = text::trim(line.substr(8, line.size() - 9));
                 if (!is_valid_uuid_text(objectId))
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.object_id"});
                 object = {};
@@ -1244,11 +1382,12 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 scripts.clear();
                 continue;
             }
-            const auto separator = line.find('=');
-            if (separator == std::string_view::npos)
-                return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.syntax"});
-            const auto key = trim(line.substr(0, separator));
-            const auto value = trim(line.substr(separator + 1));
+            const auto pair = row->key_value();
+            if (!pair)
+            {
+                return parseResult::failure(row->invalid("Scene.syntax"));
+            }
+            const auto &[key, value] = *pair;
             if (!objectId.empty())
             {
                 const auto field = std::ranges::find(k_transformKeys, key);
@@ -1433,9 +1572,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 return std::ranges::any_of(a_object.scripts, has_extended_properties);
             });
             std::uint32_t version = 0;
-            const auto *last = header[0].data() + header[0].size();
-            const auto parsed = std::from_chars(header[0].data(), last, version);
-            if (parsed.ec != std::errc{} || parsed.ptr != last || header[0].front() == '0' ||
+            if (!text::parse_number(header[0], version) || header[0].front() == '0' ||
                 version < 1 || version > k_decalSceneVersion)
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
@@ -1899,6 +2036,55 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                                   animation->isLooping ? 1.0f : 0.0f,
                                   animation->fromClip ? static_cast<float>(*animation->fromClip) : -1.0f,
                                   animation->transitionSeconds);
+                    text.pop_back();
+                    if (animation->layers)
+                    {
+                        for (const auto &layer : *animation->layers)
+                        {
+                            text += ';';
+                            append_number(text, static_cast<float>(layer.clip));
+                            for (const auto value : {layer.startSeconds, layer.speed, layer.weight,
+                                                     layer.isLooping ? 1.0f : 0.0f, layer.isAdditive ? 1.0f : 0.0f,
+                                                     layer.fadeSeconds})
+                            {
+                                text += ',';
+                                append_number(text, value);
+                            }
+                            if (layer.isTriggered)
+                            {
+                                text += '/';
+                                append_number(text, static_cast<float>(layer.priority));
+                                text += layer.canInterrupt ? ",1" : ",0";
+                            }
+                            for (std::size_t joint = 0; joint < layer.mask.size(); ++joint)
+                            {
+                                text += joint == 0 ? ':' : ',';
+                                append_number(text, layer.mask[joint]);
+                            }
+                        }
+                    }
+                    for (const auto &marker : object.mesh->animationMarkers)
+                    {
+                        text += '|';
+                        append_number(text, static_cast<float>(marker.clip));
+                        text += ',';
+                        append_number(text, marker.seconds);
+                        text += ',';
+                        append_number(text, static_cast<float>(marker.eventId));
+                    }
+                    if (const auto &rig = animation->rig)
+                    {
+                        text += '@';
+                        append_number(text, rig->rootMotion ? static_cast<float>(*rig->rootMotion) : -1.0f);
+                        for (const auto value : {rig->ankles ? static_cast<float>((*rig->ankles)[0]) : -1.0f,
+                                                 rig->ankles ? static_cast<float>((*rig->ankles)[1]) : -1.0f,
+                                                 rig->stepHeight, rig->soleHeight, rig->fadeSeconds, rig->maxSlopeDegrees})
+                        {
+                            text += ',';
+                            append_number(text, value);
+                        }
+                    }
+                    text += '\n';
                 }
                 if (const auto &locomotion = object.mesh->locomotion)
                 {
@@ -1906,6 +2092,11 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                     append_values(text, "mesh.locomotion", static_cast<float>(clips[0]), static_cast<float>(clips[1]),
                                   static_cast<float>(clips[2]), locomotion->walkSpeed, locomotion->runSpeed,
                                   locomotion->blendSeconds);
+                    if (locomotion->synchronizeStride)
+                    {
+                        text.pop_back();
+                        text += "/sync\n";
+                    }
                 }
             }
             if (object.material)

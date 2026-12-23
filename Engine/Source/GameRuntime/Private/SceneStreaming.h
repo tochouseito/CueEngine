@@ -30,6 +30,8 @@ class SceneStreaming final
     [[nodiscard]] bool has_startup() const noexcept { return m_startup.has_value(); }
     /// @brief 起動 Scene の解放後、要求順で最初に残った Scene の環境光を返す
     [[nodiscard]] std::optional<RenderAmbientLight> fallback_ambient() const noexcept;
+    /// @brief 公開済みの骨格を共有し、移動と接地の評価中だけ所有権を保持する
+    [[nodiscard]] std::shared_ptr<const SkinnedMeshData> skin(std::string_view a_id) const noexcept;
     /// @brief 公開中の Model だけから再生時間を参照し、更新スレッドではロードしない
     [[nodiscard]] std::optional<float> clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept;
     /// @brief 起動世代と追加 Scene が所有する定義を次の advance まで借用する

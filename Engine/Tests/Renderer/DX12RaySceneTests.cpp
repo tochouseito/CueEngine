@@ -56,10 +56,35 @@ int main(int a_count, char **a_args)
     }
     std::fprintf(stderr, "Adapter: %s, software=%d, inline=%d\n", details.try_value()->adapterName.c_str(),
                  device->is_warp(), details.try_value()->hasInlineRayTracing.value_or(false));
-    if (!details.try_value()->hasInlineRayTracing.value_or(false))
+    // DXR 1.0 のみの環境、既知の Software Adapter、未対応機の分岐も実機の Tier と独立に検証する
+    RenderDeviceInfo simulated{};
+    if (DX12RayQueryPipeline::select_path(simulated, false) != DX12RayQueryPath::Disabled)
     {
-        std::fprintf(stderr, "RayScene requires a hardware adapter with DXR 1.1 and Shader Model 6.5.\n");
-        return 77;
+        return failure(__LINE__);
+    }
+    simulated.hasRayTracing = true;
+    simulated.shaderModel = GraphicsVersion{6, 3};
+    if (DX12RayQueryPipeline::select_path(simulated, false) != DX12RayQueryPath::DispatchRays ||
+        DX12RayQueryPipeline::select_path(simulated, false, DX12RayQueryPath::Inline) != DX12RayQueryPath::Disabled ||
+        DX12RayQueryPipeline::select_path(simulated, true) != DX12RayQueryPath::Disabled)
+    {
+        return failure(__LINE__);
+    }
+    const auto preferred = DX12RayQueryPipeline::select_path(*details.try_value(), device->is_warp());
+    if (preferred == DX12RayQueryPath::Disabled)
+    {
+        auto fallback = DX12PipelineManager::create(*device);
+        if (!fallback.has_value())
+        {
+            return failure(__LINE__);
+        }
+        auto disabled = DX12RayQueryPipeline::create(*device, **fallback.try_value());
+        if (!disabled.has_value() || (*disabled.try_value())->path() != DX12RayQueryPath::Disabled)
+        {
+            return failure(__LINE__);
+        }
+        std::fprintf(stderr, "RayScene: disabled, standard raster path retained.\n");
+        return useWarp ? 0 : 77;
     }
     auto &native = *device->device();
     auto queues = DX12QueuePool::create(*device);
@@ -149,45 +174,51 @@ int main(int a_count, char **a_args)
     constexpr std::array<std::uint32_t, 5> expected{7u, 12u, UINT32_MAX, 23u, UINT32_MAX};
     auto input = DX12GpuResource::create_buffer(native, {sizeof(rays), GpuMemoryUsage::Upload});
     auto output = DX12GpuResource::create_buffer(native, {sizeof(expected), GpuMemoryUsage::Default, true});
-    auto readback = DX12GpuResource::create_buffer(native, {sizeof(expected), GpuMemoryUsage::Readback});
+    auto readback = DX12GpuResource::create_buffer(native, {2 * sizeof(expected), GpuMemoryUsage::Readback});
     if (!input.has_value() || !output.has_value() || !readback.has_value() ||
         !(*input.try_value())->write(0, std::as_bytes(std::span{rays})).has_value())
     {
         return failure(__LINE__);
     }
     auto pipelines = manager.take_value();
-    auto root = pipelines->create_root_signature(
-        {"Ray Search", {{RootParameterType::ShaderResource}, {RootParameterType::ShaderResource, ShaderVisibility::All, 1},
-                        {RootParameterType::UnorderedAccess}, {RootParameterType::Constants}}});
-    std::fprintf(stderr, "RayScene: compiling query shader\n");
-    auto shader = pipelines->create_shader_blob(
-        {"Ray Search", "Hlsl/SceneRayQuery.hlsl", "cs_main", ShaderStage::Compute, "cs_6_5"});
-    if (!root.has_value() || !shader.has_value())
-    {
-        std::printf("%s\n", root.has_value() ? shader.try_error()->operation.c_str() : root.try_error()->operation.c_str());
-        return failure(__LINE__);
-    }
-    auto pipeline = pipelines->create_compute_pipeline({"Ray Search", *root.try_value(), *shader.try_value()});
-    if (!pipeline.has_value() || !pipelines->bind_compute(*context, *pipeline.try_value()).has_value() ||
-        scene->bind_compute(*context, *pipelines, *pipeline.try_value(), 2).has_value() ||
-        !scene->bind_compute(*context, *pipelines, *pipeline.try_value(), 0).has_value())
-    {
-        return failure(__LINE__);
-    }
-    scene.reset();
     auto *list = context->command_list();
     auto *result = (*output.try_value())->resource();
     D3D12_RESOURCE_BARRIER transition{};
     transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     transition.Transition = {result, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-    list->ResourceBarrier(1, &transition);
-    list->SetComputeRootShaderResourceView(1, (*input.try_value())->resource()->GetGPUVirtualAddress());
-    list->SetComputeRootUnorderedAccessView(2, result->GetGPUVirtualAddress());
-    list->SetComputeRoot32BitConstant(3, static_cast<UINT>(rays.size()), 0);
-    list->Dispatch(1, 1, 1);
-    transition.Transition = {result, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    list->ResourceBarrier(1, &transition);
-    list->CopyResource((*readback.try_value())->resource(), result);
+    // 同じ TLAS、入力、出力を用い、同一 Command List で自動選択と明示指定の両方を照合する
+    std::size_t offset = 0;
+    for (const auto path : {DX12RayQueryPath::Auto, DX12RayQueryPath::DispatchRays})
+    {
+        auto created = DX12RayQueryPipeline::create(*device, *pipelines, path);
+        if (!created.has_value())
+        {
+            std::fprintf(stderr, "%s error=%lld\n", created.try_error()->operation.c_str(),
+                         static_cast<long long>(created.try_error()->nativeCode));
+            return failure(__LINE__);
+        }
+        auto pipeline = created.take_value();
+        if (pipeline->path() != (path == DX12RayQueryPath::Auto ? preferred : DX12RayQueryPath::DispatchRays) ||
+            pipeline->dispatch(*context, *scene, **input.try_value(), **output.try_value(), 0).has_value() ||
+            pipeline->dispatch(*context, *scene, **input.try_value(), **output.try_value(), 6).has_value())
+        {
+            return failure(__LINE__);
+        }
+        list->ResourceBarrier(1, &transition);
+        if (!pipeline->dispatch(*context, *scene, **input.try_value(), **output.try_value(),
+                                static_cast<UINT>(rays.size())).has_value())
+        {
+            return failure(__LINE__);
+        }
+        transition.Transition = {result, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &transition);
+        list->CopyBufferRegion((*readback.try_value())->resource(), offset, result, 0, sizeof(expected));
+        offset += sizeof(expected);
+        transition.Transition = {result, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    }
+    scene.reset();
+    input.try_value()->reset();
+    output.try_value()->reset();
     if (!context->close().has_value())
     {
         return failure(__LINE__);
@@ -195,12 +226,18 @@ int main(int a_count, char **a_args)
     std::fprintf(stderr, "RayScene: submitting queries\n");
     auto fence = (*commands.try_value())->submit(**queue.try_value(), *context);
     std::fprintf(stderr, "RayScene: reading back results\n");
-    std::array<std::uint32_t, 5> actual{};
+    std::array<std::array<std::uint32_t, 5>, 2> actual{};
     if (!fence.has_value() || !(*fence.try_value())->wait().has_value() ||
         !(*readback.try_value())->read(0, std::as_writable_bytes(std::span{actual})).has_value())
     {
         return failure(__LINE__);
     }
-    std::printf("DXR instance IDs: %u %u %u %u %u\n", actual[0], actual[1], actual[2], actual[3], actual[4]);
-    return actual == expected ? 0 : __LINE__;
+    for (std::size_t index = 0; index < actual.size(); ++index)
+    {
+        const auto &ids = actual[index];
+        std::printf("DXR %s IDs: %u %u %u %u %u\n",
+                    index == 0 && preferred == DX12RayQueryPath::Inline ? "Inline" : "DispatchRays",
+                    ids[0], ids[1], ids[2], ids[3], ids[4]);
+    }
+    return actual[0] == expected && actual[1] == expected ? 0 : failure(__LINE__);
 }

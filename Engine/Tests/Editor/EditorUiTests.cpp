@@ -809,20 +809,19 @@ int test_effect_editor()
     CUE_EDITOR_UI_CHECK(editorWindow && editorWindow->Active && editor.effect_preview() &&
                         !editor.effect_preview()->hasParticles);
 
-    const auto workspaceId = editorWindow->GetID("EffectWorkspace");
+    auto *timeline = ImGui::FindWindowByName("Timeline###EffectTimeline");
+    auto *settingsWindow = ImGui::FindWindowByName("Inspector###EffectSettings");
+    auto *previewWindow = ImGui::FindWindowByName("Preview###EffectPreview");
+    auto *nodesWindow = ImGui::FindWindowByName("Hierarchy###EffectNodes");
+    CUE_EDITOR_UI_CHECK(timeline && settingsWindow && previewWindow && nodesWindow && timeline->DockId &&
+                        settingsWindow->DockId && previewWindow->DockId && nodesWindow->DockId);
+    const auto workspaceId = timeline->ID;
     ImGui::ActivateItemByID(ImHashStr("###EffectPlay", 0, workspaceId));
     CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->hasParticles);
     CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->ageSeconds > 0.0f);
     ImGui::ActivateItemByID(ImHashStr("###EffectStop", 0, workspaceId));
     CUE_EDITOR_UI_CHECK(noAction() && !editor.effect_preview()->hasParticles && editor.effect_preview()->ageSeconds == 0);
 
-    const auto settings = std::ranges::find_if(context->Windows, [&](const ImGuiWindow *a_window)
-    {
-        return a_window->ParentWindow == editorWindow &&
-               std::string_view(a_window->Name).find("/EffectSettings_") != std::string_view::npos;
-    });
-    CUE_EDITOR_UI_CHECK(settings != context->Windows.end());
-    auto *settingsWindow = *settings;
     const auto firstEmitter = settingsWindow->GetID("0");
     ImGui::ActivateItemByID(ImHashStr("###EffectPlayback", 0, firstEmitter));
     CUE_EDITOR_UI_CHECK(noAction());
@@ -846,17 +845,9 @@ int test_effect_editor()
     const auto pausedTime = editor.effect_preview()->ageSeconds;
     CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->ageSeconds == pausedTime);
 
-    const auto preview = std::ranges::find_if(context->Windows, [&](const ImGuiWindow *a_window)
-    {
-        return a_window->ParentWindow == editorWindow &&
-               std::string_view(a_window->Name).find("/EffectPreview_") != std::string_view::npos;
-    });
-    CUE_EDITOR_UI_CHECK(preview != context->Windows.end());
-    const auto *previewWindow = *preview;
-    const auto imageRect = previewWindow->Rect();
-    const auto seekY = imageRect.Max.y + ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeightWithSpacing() +
-                      ImGui::GetFrameHeight() * 0.5f;
-    io.AddMousePosEvent(imageRect.GetCenter().x, seekY);
+    const auto seekY = timeline->WorkRect.Min.y + ImGui::GetFrameHeightWithSpacing() +
+                       ImGui::GetFrameHeight() * 0.5f;
+    io.AddMousePosEvent(timeline->WorkRect.GetCenter().x, seekY);
     CUE_EDITOR_UI_CHECK(noAction());
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
     CUE_EDITOR_UI_CHECK(noAction());
@@ -900,33 +891,125 @@ int test_effect_editor()
     CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.front().blendMode == cue::EffectBlendMode::Alpha &&
                         effects.front().emitters.front().blendMode == cue::EffectBlendMode::Additive);
 
-    const auto nodes = std::ranges::find_if(context->Windows, [&](const ImGuiWindow *a_window)
+    // Inspector で追加した Graph と Curve の順序を、複製・Undo・保存まで保つ
+    ImGui::ActivateItemByID(ImHashStr("###EffectSpriteSettings", 0, firstEmitter));
+    CUE_EDITOR_UI_CHECK(noAction());
+    const auto addModule = [&](const char *a_name)
     {
-        return a_window->ParentWindow == editorWindow &&
-               std::string_view(a_window->Name).find("/EffectNodes_") != std::string_view::npos;
-    });
-    CUE_EDITOR_UI_CHECK(nodes != context->Windows.end());
-    auto *nodesWindow = *nodes;
-    const auto original = editor.effect_preview()->emitters.front();
+        ImGui::ActivateItemByID(ImHashStr("+ Add Module", 0, firstEmitter));
+        if (!noAction() || context->OpenPopupStack.Size != 1 || !context->OpenPopupStack.back().Window)
+        {
+            return false;
+        }
+        ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID(a_name));
+        return noAction();
+    };
+    CUE_EDITOR_UI_CHECK(addModule("Pulse graph") && addModule("Strength over time"));
+    // 先頭モジュールの演算ノードを広い画面で編集し、スタックと同じ式に反映されることを確認する
+    const int moduleIndex = 0;
+    const auto moduleId = ImHashData(&moduleIndex, sizeof(moduleIndex), firstEmitter);
+    const auto detailsId = ImHashStr("##Details", 0, moduleId);
+    settingsWindow->StateStorage.SetInt(detailsId, 1);
+    CUE_EDITOR_UI_CHECK(noAction());
+    const auto graphId = ImHashStr("GraphOpen", 0, detailsId);
+    settingsWindow->StateStorage.SetBool(graphId, true);
+    CUE_EDITOR_UI_CHECK(noAction() && noAction());
+    char graphTitle[64];
+    ImFormatString(graphTitle, sizeof(graphTitle), "###Graph%08x", graphId);
+    auto *graphWindow = ImGui::FindWindowByName(graphTitle);
+    CUE_EDITOR_UI_CHECK(graphWindow && graphWindow->Active);
+    const auto before = editor.effect_preview()->emitters.front().modules.front().graph;
+    ImGui::ActivateItemByID(graphWindow->GetID("+ Node"));
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.front().modules.front().graph.size() ==
+                                         before.size() + 1);
+    ImGui::ActivateItemByID(graphWindow->GetID("Remove last"));
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.front().modules.front().graph == before);
+    // フローティング表示のグラフにも Effect の保存と履歴だけを適用する
+    ImGui::FocusWindow(graphWindow);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.front().modules.front().graph.size() ==
+                                         before.size() + 1);
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddKeyEvent(ImGuiKey_Y, true);
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.front().modules.front().graph == before);
+    io.AddKeyEvent(ImGuiKey_Y, false);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddKeyEvent(ImGuiKey_S, true);
+    const auto savedGraph = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(savedGraph.has_value() && savedGraph.try_value()->size() == 1 &&
+                        savedGraph.try_value()->front().kind == cue::EditorActionKind::SaveEffect);
+    io.AddKeyEvent(ImGuiKey_S, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    settingsWindow->StateStorage.SetBool(graphId, false);
+    settingsWindow->StateStorage.SetInt(detailsId, 0);
+    CUE_EDITOR_UI_CHECK(noAction());
+    auto original = editor.effect_preview()->emitters.front();
+    CUE_EDITOR_UI_CHECK(original.modules.size() == 2 && original.modules.front().source == cue::EffectSource::Graph &&
+                        !original.modules.front().graph.empty() && original.modules.back().source == cue::EffectSource::Curve &&
+                        !original.modules.back().keys.empty() && cue::is_valid_effect_modules(original.modules));
+    original.node.id = 1;
+    auto duplicate = original;
+    duplicate.node.id = 2;
     ImGui::ActivateItemByID(nodesWindow->GetID("###EffectDuplicateEmitter"));
     CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 2 &&
-                        editor.effect_preview()->emitters.back() == original);
+                        editor.effect_preview()->emitters.front() == original &&
+                        editor.effect_preview()->emitters.back() == duplicate);
     ImGui::ActivateItemByID(nodesWindow->GetID("###EffectDeleteEmitter"));
     CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 1 &&
                         editor.effect_preview()->emitters.front() == original);
-    ImGui::ActivateItemByID(nodesWindow->GetID("###EffectAddEmitter"));
-    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 2 &&
+    const auto addNode = [&](const char *a_id)
+    {
+        ImGui::ActivateItemByID(nodesWindow->GetID("###EffectAdd"));
+        if (!noAction() || context->OpenPopupStack.Size != 1 || !context->OpenPopupStack.back().Window)
+        {
+            return false;
+        }
+        ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID(a_id));
+        return noAction();
+    };
+    // Group 直下に Beam を追加し、履歴を進退させても親子の ID を保つ
+    CUE_EDITOR_UI_CHECK(addNode("###EffectAddGroup") && editor.effect_preview()->emitters.size() == 2);
+    CUE_EDITOR_UI_CHECK(addNode("###EffectAddBeam") && editor.effect_preview()->emitters.size() == 3 &&
+                        editor.effect_preview()->emitters.back().node.parentId == 2 &&
+                        editor.effect_preview()->emitters.back().renderMode == cue::EffectRenderMode::Beam);
+    ImGui::ActivateItemByID(editorWindow->GetID("###EffectUndo"));
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 2);
+    ImGui::ActivateItemByID(editorWindow->GetID("###EffectRedo"));
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 3 &&
+                        editor.effect_preview()->emitters.back().node.parentId == 2);
+    // Timeline 側で Group を選択し、枝の複製で子が元の親を参照し続けないことを確認する
+    ImGui::ActivateItemByID(ImHashStr("##Track", 0, timeline->GetID("1")));
+    CUE_EDITOR_UI_CHECK(noAction());
+    ImGui::ActivateItemByID(nodesWindow->GetID("###EffectDuplicateEmitter"));
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 5 &&
+                        editor.effect_preview()->emitters[3].node.id == 4 &&
+                        editor.effect_preview()->emitters[4].node.parentId == 4);
+    ImGui::ActivateItemByID(nodesWindow->GetID("###EffectDeleteEmitter"));
+    CUE_EDITOR_UI_CHECK(noAction() && editor.effect_preview()->emitters.size() == 3 &&
+                        editor.effect_preview()->emitters.back().node.parentId == 2);
+    // 未割り当ての Audio は下書きのままにし、無効な保存要求を送らない
+    CUE_EDITOR_UI_CHECK(addNode("Audio") && editor.effect_preview()->emitters.size() == 4 &&
+                        !cue::validate_effect_emitters(editor.effect_preview()->emitters).has_value());
+    ImGui::ActivateItemByID(editorWindow->GetID("###EffectSave"));
+    CUE_EDITOR_UI_CHECK(noAction());
+    for (int step = 0; step < 5; ++step)
+    {
+        ImGui::ActivateItemByID(editorWindow->GetID("###EffectUndo"));
+        CUE_EDITOR_UI_CHECK(noAction());
+    }
+    cue::EffectEmitterDesc fresh;
+    fresh.node.id = 2;
+    CUE_EDITOR_UI_CHECK(addNode("###EffectAddEmitter") && editor.effect_preview()->emitters.size() == 2 &&
                         editor.effect_preview()->emitters.front() == original &&
-                        editor.effect_preview()->emitters.back() == cue::EffectEmitterDesc{} &&
+                        editor.effect_preview()->emitters.back() == fresh &&
                         editor.effect_preview()->ageSeconds > editor.effect_preview()->emitters.back().lifetime);
 
-    // ループ中に追加した単発の Emitter も同じ Playhead で評価し、先頭への Seek だけで再び有効にする
-    // ノード追加の次の Frame で左の Track 数と Slider の位置が更新される
+    // 発生器が増えても同じ Timeline の先頭へ Seek して再表示できる
     CUE_EDITOR_UI_CHECK(noAction());
-    const auto mixedImageRect = previewWindow->Rect();
-    const auto mixedSeekY = mixedImageRect.Max.y + ImGui::GetStyle().ItemSpacing.y +
-                            ImGui::GetFrameHeightWithSpacing() + ImGui::GetFrameHeight() * 0.5f;
-    io.AddMousePosEvent(mixedImageRect.Min.x + 12.0f, mixedSeekY);
+    io.AddMousePosEvent(timeline->WorkRect.Min.x + ImGui::GetFontSize() * 10.0f + 14.0f, seekY);
     CUE_EDITOR_UI_CHECK(noAction());
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
     CUE_EDITOR_UI_CHECK(noAction());
@@ -1112,6 +1195,79 @@ int test_scene_gizmos()
     CUE_EDITOR_UI_CHECK(snapped > 0 && cue::math::nearly_equal(snapped / 0.25f, std::round(snapped / 0.25f)));
     CUE_EDITOR_UI_CHECK(begins == 2 && commits == 2 && app->undo().has_value());
     display.sceneViewSelection = cue::EditorSceneViewSelection{objectId};
+
+    // 1 倍が刻みの倍数にならない値を実際のツールバーへ入力する
+    ImGui::ActivateItemByID(toolbar->GetID("###GizmoScale"));
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0 && applyDrag() == 0);
+    io.AddMousePosEvent(toolbar->DC.CursorMaxPos.x - 12.0f,
+                        toolbar->DC.CursorMaxPos.y - ImGui::GetFrameHeight() * 0.5f);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0 && io.WantTextInput);
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddKeyEvent(ImGuiKey_A, true);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddKeyEvent(ImGuiKey_A, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddInputCharactersUTF8("0.4");
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0 && std::strcmp(context->InputTextState.GetText(), "0.4") == 0);
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+
+    // 単軸の Drag は他軸を厳密に保持し、中心の Drag は全軸に同じ倍率を適用する
+    const auto center = texture_bounds(*sceneView, display.sceneTextureId).GetCenter();
+    const float handle = (axisBounds.Max.x - center.x) * 0.77f;
+    const auto scale = [&] { return app->document().scene().descriptor().objects.back().transform->scale; };
+    /// @brief 押下時の不変性、確定値、Undo / Redo の単位を同じ Drag で確認する
+    const auto dragScale = [&](ImVec2 a_start, ImVec2 a_delta, cue::math::float3 a_expected)
+    {
+        const auto before = scale();
+        const auto serial = commits;
+        io.AddMousePosEvent(a_start.x, a_start.y);
+        CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        CUE_EDITOR_UI_CHECK(applyDrag() == 0 && begins == serial + 1 && scale() == before);
+        io.AddMousePosEvent(a_start.x + a_delta.x, a_start.y + a_delta.y);
+        CUE_EDITOR_UI_CHECK(applyDrag() == 0);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        CUE_EDITOR_UI_CHECK(applyDrag() == 0 && commits == serial + 1);
+        const auto after = scale();
+        CUE_EDITOR_UI_CHECK(after == a_expected);
+        CUE_EDITOR_UI_CHECK(app->undo().has_value() && scale() == before);
+        CUE_EDITOR_UI_CHECK(app->redo().has_value() && scale() == after);
+        CUE_EDITOR_UI_CHECK(app->undo().has_value());
+        display.sceneViewSelection->local.scale = before;
+        display.sceneViewSelection->world = cue::tests::editor_value(display.sceneViewSelection->local.to_matrix());
+        return 0;
+    };
+    const ImVec2 horizontal{center.x + handle, center.y};
+    CUE_EDITOR_UI_CHECK(dragScale(horizontal, {27, 0}, {2.4f, 1, 1}) == 0);
+    // Y 軸はツールバーを避けて内側を掴み、中心へ向けて縮小する
+    CUE_EDITOR_UI_CHECK(dragScale({center.x, center.y - handle * 0.8f}, {0, 6}, {1, 0.4f, 1}) == 0);
+    CUE_EDITOR_UI_CHECK(dragScale(center, {27, 0}, {1.2f, 1.2f, 1.2f}) == 0);
+
+    // Local Z 軸を画面の右に向け、元の符号と非均等な Scale が保持されることも確認する
+    auto &selection = *display.sceneViewSelection;
+    selection.local.rotation = cue::tests::editor_value(
+        cue::math::rotation_axis_angle(cue::math::float3{0, 1, 0}, cue::math::degrees_to_radians(90.0f)));
+    selection.worldRotation = selection.local.rotation;
+    selection.local.scale = {-1.75f, 0.65f, -2.0f};
+    selection.world = cue::tests::editor_value(selection.local.to_matrix());
+    CUE_EDITOR_UI_CHECK(app->set_transform(objectId, selection.local).has_value());
+    CUE_EDITOR_UI_CHECK(dragScale(horizontal, {27, 0}, {-1.75f, 0.65f, -4.8f}) == 0);
+    CUE_EDITOR_UI_CHECK(app->undo().has_value());
+    display.sceneViewSelection = cue::EditorSceneViewSelection{objectId};
+    ImGui::ActivateItemByID(toolbar->GetID("###GizmoMove"));
+    CUE_EDITOR_UI_CHECK(applyDrag() == 0);
     ImGui::ActivateItemByID(toolbar->GetID("###GizmoSnap"));
     CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
 

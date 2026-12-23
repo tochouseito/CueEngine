@@ -15,6 +15,14 @@
 
 namespace cue
 {
+/// @brief Import 時の区画内の描画順。半透明は必ず元の順序を指定する
+enum class MeshTriangleOrder
+{
+    Preserve,
+    VertexCache,
+    VertexCacheAndOverdraw
+};
+
 /// @brief TriangleList の CPU 正本。属性は分離し、存在する属性は全頂点分を持つ
 struct MeshDescriptor final
 {
@@ -33,6 +41,10 @@ class MeshData final
   public:
     /// @brief 属性数・有限値・TriangleList・Index 範囲を検証し、Normal を正規化して所有する
     [[nodiscard]] static Result<MeshData> create(MeshDescriptor a_descriptor);
+    /// @brief 公開前の単一 Material 区画だけを並べ替える。頂点番号・面の巻き順・格納幅は不変
+    /// Mesh の排他所有中に呼ぶ。範囲不正・メモリ不足では元の Index 列を保持する
+    [[nodiscard]] Result<void> optimize_triangle_order(std::uint32_t a_firstIndex, std::uint32_t a_indexCount,
+                                                      MeshTriangleOrder a_order);
     /// @brief 検証済みの属性を指定順でコピーし、再採番した TriangleList を所有する
     /// 入力は呼出中だけ借用する。Normal の値を保持し、失敗時は元 Mesh を変更しない
     [[nodiscard]] Result<MeshData> remap_vertices(std::span<const std::uint32_t> a_sourceVertices,
@@ -63,6 +75,8 @@ class MeshData final
     [[nodiscard]] std::span<const math::float2> uv0() const noexcept;
     /// @brief Skinned Mesh の共有所有値を借りる。通常 Mesh では空を返す
     [[nodiscard]] const std::shared_ptr<const SkinnedMeshData> &skin() const noexcept;
+    /// @brief Import 中の排他所有者が検証後の Clip 群だけを差し替える。共有中の旧骨格は変更しない
+    [[nodiscard]] Result<void> replace_animation_clips(std::vector<AnimationClipDesc> a_clips);
     /// @brief Mesh 内で共通の Index 幅を返す
     [[nodiscard]] MeshIndexFormat index_format() const noexcept;
     /// @brief TriangleList の Index 数を返す

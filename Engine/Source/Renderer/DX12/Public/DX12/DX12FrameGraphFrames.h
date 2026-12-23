@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -35,6 +36,14 @@ struct DX12FrameGraphFramesConfig final
     std::optional<std::uint64_t> reuseBudgetBytes;
 };
 
+/// @brief 最後に成功した一枠の外部 Texture 検証と実際の Descriptor 書き込み件数
+struct DX12ImportedViewStats final
+{
+    std::size_t reused = 0;
+    std::size_t validated = 0;
+    std::size_t writes = 0;
+};
+
 /// @brief Graph の一時 Texture と View を描画枠ごとに所有する
 ///
 /// Context の参照先は shutdown より長く生存させる。操作は一つの制御 Thread で直列化する
@@ -65,7 +74,9 @@ class DX12FrameGraphFrames final
     DX12FrameGraphFrames &operator=(const DX12FrameGraphFrames &) = delete;
 
     /// @brief 次の記録前に同じ枠の前回 GPU 作業を待つ
-    [[nodiscard]] Result<void> begin_frame(std::uint32_t a_frameIndex);
+    /// a_fenceWait は呼出中だけ借用し、未完了を検出した場合の待機区間だけを返す
+    [[nodiscard]] Result<void> begin_frame(std::uint32_t a_frameIndex,
+                                            std::optional<std::chrono::nanoseconds> *a_fenceWait = nullptr);
 
     /// @brief 再利用する枠の完了だけを非待機で確認する。begin_frame と同じ Thread で直列化する
     [[nodiscard]] Result<bool> is_frame_ready(std::uint32_t a_frameIndex) const;
@@ -85,13 +96,19 @@ class DX12FrameGraphFrames final
     /// @brief begin_frame で GPU 完了後に取得できた計測があるか返す
     [[nodiscard]] bool has_gpu_sample(std::uint32_t a_frameIndex) const noexcept;
 
+    /// @brief D3D12 の描画区間を使用するかを Graph 作成時の照会結果から返す
+    [[nodiscard]] bool supports_native_render_pass() const noexcept
+    {
+        return m_supportsNativePass;
+    }
+
     /// @brief 記録開始時の接続状態を使って枠内の計測有無を統一する
     [[nodiscard]] bool captures_statistics(std::uint32_t a_frameIndex) const noexcept;
 
-    /// @brief 間接引数の末尾に続く Page ごとの件数を同じ Pass の終了時に転送する
+    /// @brief Page ごとの件数と任意の Meshlet 出力数を同じ Pass の終了時に転送する
     [[nodiscard]] Result<void> capture_draws(std::uint32_t a_frameIndex, std::uint32_t a_passIndex,
                                             ID3D12Resource &a_counts, std::uint32_t a_pages,
-                                            std::uint32_t a_candidates);
+                                            std::uint32_t a_candidates, ID3D12Resource *a_meshletOutput);
     /// @brief GPU 完了済みの計測結果を Owner Thread で複写する
     [[nodiscard]] std::span<const GpuPassTiming> gpu_timings(std::uint32_t a_frameIndex) const noexcept;
 
@@ -101,6 +118,12 @@ class DX12FrameGraphFrames final
     [[nodiscard]] Result<void> prepare_imported_views(std::uint32_t a_frameIndex, const FrameGraphPlan &a_plan,
                                                       std::span<const DX12FrameGraphExternalResource> a_external,
                                                       D3D12_CPU_DESCRIPTOR_HANDLE a_borrowedRtv = {});
+
+    /// @brief Owner Thread で指定枠の直近の記録結果を取得する。範囲外は空の統計を返す
+    [[nodiscard]] DX12ImportedViewStats imported_view_stats(std::uint32_t a_frameIndex) const noexcept
+    {
+        return a_frameIndex < m_frames.size() ? m_frames[a_frameIndex].importStats : DX12ImportedViewStats{};
+    }
 
     /// @brief 提出済み Graph の GPU 完了点を枠へ登録する
     [[nodiscard]] Result<void> mark_submitted(std::uint32_t a_frameIndex,
@@ -148,12 +171,19 @@ class DX12FrameGraphFrames final
         bool needsSrv = false;
         bool needsDsv = false;
         bool isPrepared = false;
+        // Plan、View 設定、Descriptor 世代は枠の生成時から破棄まで不変。Pointer 単独では再利用しない
+        ID3D12Resource *cachedResource = nullptr;
+        std::uint64_t cachedGeneration = 0;
+        std::optional<std::size_t> bindingIndex;
+        bool canReuse = false;
     };
 
     struct DrawReadback final
     {
         std::unique_ptr<DX12GpuResource> buffer;
         ID3D12Resource *counts = nullptr;
+        ID3D12Resource *meshletOutput = nullptr;
+        bool hasMeshletOutput = false;
         std::uint32_t pages = 0;
         std::uint32_t candidates = 0;
         std::int64_t commands = -1;
@@ -163,6 +193,7 @@ class DX12FrameGraphFrames final
     {
         std::unique_ptr<DX12FrameGraphResources> graph;
         std::vector<Views> views;
+        DX12ImportedViewStats importStats;
         std::shared_ptr<ICommandCompletion> completion;
         std::array<Microsoft::WRL::ComPtr<ID3D12QueryHeap>, 3> queries;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> timestampReadbacks;
@@ -200,6 +231,7 @@ class DX12FrameGraphFrames final
     std::vector<ProfileMetric> m_passTimings;
     std::array<bool, 3> m_timestampSupported{true, true, false};
     bool m_collectPipelineStatistics = false;
+    bool m_supportsNativePass = false;
     bool m_supportsMeshStatistics = false;
 };
 } // namespace cue::dx12

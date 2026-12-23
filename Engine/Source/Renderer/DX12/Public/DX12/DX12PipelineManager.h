@@ -23,6 +23,14 @@ namespace cue::dx12
 {
 class DX12RenderDevice;
 class DX12GpuCommandContext;
+class DX12RayQueryPipeline;
+
+/// @brief Graph が描画先と VB を照合するための情報。形式の配列は Command が保持する PSO から借用する
+struct DX12GraphicsBindings final
+{
+    std::span<const GpuTextureFormat> formats;
+    std::uint32_t inputSlots;
+};
 
 /// @brief 直接 Indexing 用の SRV Heap と同時に設定する Sampler。呼出元が GPU 完了まで保持する
 struct DX12SamplerBinding final
@@ -35,6 +43,10 @@ struct DX12SamplerBinding final
 /// @brief Manager 作成後の実体共有と永続 Cache の累積結果
 struct PipelineCacheStats final
 {
+    std::uint64_t shaderMemoryHits = 0;
+    std::uint64_t shaderDiskHits = 0;
+    std::uint64_t shaderCompilations = 0;
+    std::uint64_t shaderCompileNanoseconds = 0;
     std::uint64_t rootHits = 0;
     std::uint64_t rootMisses = 0;
     std::uint64_t pipelineHits = 0;
@@ -82,10 +94,21 @@ class DX12PipelineManager final : public IPipelineManager
     /// @brief 開発用 Shader と生存中の全 PSO を再生成し、成功したときだけ既存 Handle の参照先を切り替える
     /// Render Thread の Frame 記録前に同じ Device と FileSystem を渡す。記録済み Command は旧世代を保持する
     [[nodiscard]] Result<std::size_t> reload_shaders(DX12RenderDevice &a_device, IFileSystem *a_files = nullptr);
+    /// @brief 開発用のコンパイル結果を PSO とは別の専用保存先で再利用する
+    void enable_shader_cache(DX12RenderDevice &a_device, const Path &a_directory);
+    /// @brief 依存ファイルの変更を一度だけ通知する。Cook 済みの製品では常に false
+    [[nodiscard]] bool shader_sources_changed();
     /// @brief Root と Shader の所属と Stage を検証して Graphics PSO を生成する
     [[nodiscard]] Result<PipelineStateHandle> create_graphics_pipeline(GraphicsPipelineStateDesc a_desc) override;
     /// @brief Root と CS の所属と Stage を検証して Compute PSO を生成する
     [[nodiscard]] Result<PipelineStateHandle> create_compute_pipeline(ComputePipelineStateDesc a_desc) override;
+  private:
+    friend class DX12RayQueryPipeline;
+    /// @brief 既存の Registry 内で Root と Shader の世代を検証し、DXR 専用の実体を組み立てる
+    [[nodiscard]] Result<void> initialize_ray_query(RootSignatureHandle a_root, ShaderBlobHandle a_shader,
+                                                    DX12RayQueryPipeline &a_pipeline);
+
+  public:
     /// @brief Root Handle を失効させ、依存 PSO が借用する実体は残す
     [[nodiscard]] Result<void> retire(RootSignatureHandle a_handle) override;
     /// @brief Shader Handle を失効させて CPU Blob を解放する
@@ -95,10 +118,10 @@ class DX12PipelineManager final : public IPipelineManager
     /// @brief Graphics Pipeline を記録し、Shader の出力順に描画先 Format を借用する
     /// 返り値は Command が保持する Pipeline の記録を参照する
     /// 直接 Indexing を使う場合、呼出側は指定 Heap とその Descriptor を GPU 完了まで保持する
-    [[nodiscard]] Result<std::span<const GpuTextureFormat>> bind_graphics(DX12GpuCommandContext &a_command,
-                                                                         PipelineStateHandle a_handle,
-                                                                         ID3D12DescriptorHeap *a_resourceHeap = nullptr,
-                                                                         const DX12SamplerBinding *a_sampler = nullptr);
+    [[nodiscard]] Result<DX12GraphicsBindings> bind_graphics(DX12GpuCommandContext &a_command,
+                                                             PipelineStateHandle a_handle,
+                                                             ID3D12DescriptorHeap *a_resourceHeap = nullptr,
+                                                             const DX12SamplerBinding *a_sampler = nullptr);
     /// @brief Compute Pipeline を記録して Native 実体の寿命を Command へ保持する
     [[nodiscard]] Result<void> bind_compute(DX12GpuCommandContext &a_command, PipelineStateHandle a_handle);
     /// @brief 単一 Texture の Binding 先が SRV Table か検証する

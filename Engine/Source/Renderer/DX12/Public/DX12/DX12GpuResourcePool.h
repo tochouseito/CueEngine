@@ -2,8 +2,12 @@
 
 #include <memory>
 #include <span>
+#include <string_view>
 #include <vector>
 
+#include <d3d12.h>
+
+#include <DX12/DX12ViewManager.h>
 #include <Foundation/Result.h>
 #include <RHI/GpuResourcePool.h>
 
@@ -29,8 +33,9 @@ public:
     /// @brief create の内部でのみ未生成状態を構築する
     explicit DX12GpuResourcePool(CreateToken) noexcept;
 
-    /// @brief Device を保持する空の Pool を作る
-    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResourcePool>> create(DX12RenderDevice& a_device);
+    /// @brief Backend は Heap ごと共有する Manager を渡す。View を独自に管理する内部 Pool は省略できる
+    [[nodiscard]] static Result<std::unique_ptr<DX12GpuResourcePool>> create(
+        DX12RenderDevice& a_device, std::shared_ptr<DX12ViewManager> a_views = {});
 
     /// @brief 未停止の Pool を停止し、残る Lease に Resource の寿命を引き継ぐ
     ~DX12GpuResourcePool() override;
@@ -38,8 +43,38 @@ public:
     DX12GpuResourcePool(const DX12GpuResourcePool&) = delete;
     DX12GpuResourcePool& operator=(const DX12GpuResourcePool&) = delete;
 
+    /// @brief Resource を名前と Frame 枠で登録する。単体は枠 0、同じ Handle や同じ名前と枠の重複は禁止する
+    [[nodiscard]] Result<void> register_resource_name(GpuResourceHandle a_handle, std::string_view a_name,
+                                                       std::uint32_t a_frameIndex = 0) override;
+
+    /// @brief 未退役の Handle を取得する。利用時は acquire で改めて世代と GPU 完了を確認する
+    [[nodiscard]] Result<GpuResourceHandle> find_resource(std::string_view a_name,
+                                                           std::uint32_t a_frameIndex = 0) const override;
+
+    /// @brief View を Resource とは独立した名前と Frame 枠で登録し、返却成功時に登録を外す
+    [[nodiscard]] Result<void> register_view_name(GpuViewHandle a_handle, std::string_view a_name,
+                                                   std::uint32_t a_frameIndex = 0) override;
+
+    /// @brief 指定した枠の View だけを返す。別の枠には代替しない
+    [[nodiscard]] Result<GpuViewHandle> find_view(std::string_view a_name,
+                                                   std::uint32_t a_frameIndex = 0) const override;
+
     /// @brief Buffer を生成し、失敗時は Slot 状態を変更しない
     [[nodiscard]] Result<GpuResourceHandle> create_buffer(GpuBufferDesc a_desc) override;
+
+    /// @brief 同じ Pool の Buffer に属する View を作り、成功時だけ Handle を返す
+    [[nodiscard]] Result<GpuViewHandle> create_buffer_view(GpuResourceHandle a_resource,
+                                                          GpuBufferViewDesc a_desc) override;
+
+    /// @brief 同じ Pool の Texture に属する View を作り、成功時だけ Handle を返す
+    [[nodiscard]] Result<GpuViewHandle> create_texture_view(GpuResourceHandle a_resource, GpuViewType a_type,
+                                                           GpuTextureRange a_range = {}) override;
+
+    /// @brief 借用と GPU 利用が完了した Resource の View だけを返却する
+    [[nodiscard]] Result<void> release_view(GpuViewHandle a_view) override;
+
+    /// @brief 所有 Resource の未提出 Lease で Descriptor を借りる。書き込み用 View は排他借用が必要
+    [[nodiscard]] Result<DX12ViewBinding> borrow_view(const IGpuResourceLease& a_lease, GpuViewHandle a_view) const;
 
     /// @brief 一次元 Texture を生成し、失敗時は Slot 状態を変更しない
     [[nodiscard]] Result<GpuResourceHandle> create_texture1d(GpuTexture1DDesc a_desc) override;
@@ -84,15 +119,21 @@ public:
     [[nodiscard]] Result<void> shutdown() override;
 
 private:
+    /// @brief 所有確認と管理領域の確保を済ませてから View を生成する
+    template <class Factory>
+    [[nodiscard]] Result<GpuViewHandle> create_view(GpuResourceHandle a_resource, Factory a_factory);
+
     /// @brief 次元に依存しない生成前の停止確認と生成後の登録を行う
-    template <class Factory> [[nodiscard]] Result<GpuResourceHandle> create_texture(Factory a_factory);
+    template <class Factory>
+    [[nodiscard]] Result<GpuResourceHandle> create_texture(Factory a_factory, bool a_isShaderReadable = true);
 
     /// @brief 生成済み Resource を空き Slot に収めて Handle を作る
-    [[nodiscard]] Result<GpuResourceHandle> insert_resource(std::unique_ptr<DX12GpuResource> a_resource);
+    [[nodiscard]] Result<GpuResourceHandle> insert_resource(std::unique_ptr<DX12GpuResource> a_resource,
+                                                           bool a_isShaderReadable = true);
 
     /// @brief Group の登録途中で失敗した場合は挿入済み Handle を退役させる
     [[nodiscard]] Result<std::vector<GpuResourceHandle>> insert_resources(
-        std::vector<std::unique_ptr<DX12GpuResource>> a_resources);
+        std::vector<std::unique_ptr<DX12GpuResource>> a_resources, std::span<const GpuTexture2DDesc> a_textures = {});
 
     std::shared_ptr<State> m_state;
     std::unique_ptr<DX12PlacedResourceAllocator> m_placedAllocator;

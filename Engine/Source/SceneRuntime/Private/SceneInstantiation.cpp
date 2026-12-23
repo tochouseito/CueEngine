@@ -167,9 +167,19 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 auto assigned = (*component.try_value())->set_mesh_id(object.mesh->assetId, object.mesh->modelMeshIndex);
                 if (!assigned.has_value())
                     return Result<SceneInstanceHandle>::failure(*assigned.try_error());
+                if (!object.mesh->animationMarkers.empty())
+                {
+                    auto assignedMarkers = (*component.try_value())->set_animation_markers(object.mesh->animationMarkers);
+                    if (!assignedMarkers.has_value())
+                    {
+                        return Result<SceneInstanceHandle>::failure(*assignedMarkers.try_error());
+                    }
+                }
                 if (object.mesh->locomotion)
                 {
-                    auto configured = (*component.try_value())->configure_locomotion(*object.mesh->locomotion);
+                    auto configured = (*component.try_value())->configure_locomotion(
+                        *object.mesh->locomotion, object.mesh->animation ? object.mesh->animation->layers : nullptr,
+                        object.mesh->animation ? object.mesh->animation->rig : nullptr);
                     if (!configured.has_value())
                     {
                         return Result<SceneInstanceHandle>::failure(*configured.try_error());

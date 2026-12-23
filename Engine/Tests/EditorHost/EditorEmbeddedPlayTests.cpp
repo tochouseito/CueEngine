@@ -233,6 +233,56 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     return 0;
 }
 
+/// @brief 実際のアセットを子で評価し、追加した GPU 用の値が Editor に到着するまで確認する
+int test_effect_play(const cue::Path &a_executable, const cue::Path &a_module, const cue::Path &a_root)
+{
+    cue::SceneDescriptor descriptor;
+    descriptor.sceneId = "8d94c2b1-9b6a-435c-ade7-c01f473c3951";
+    descriptor.name = "Arc Beam";
+    auto &object = descriptor.objects.emplace_back();
+    object.objectId = k_cubeId;
+    object.name = "Beam";
+    object.effect = cue::SceneEffectDescriptor{"b5fc83f1-7415-40d0-82bc-20a53daa4b24", true};
+    auto &spark = descriptor.objects.emplace_back();
+    spark.objectId = "c555ea21-e18b-4bd3-9cc3-b8768ac3d776";
+    spark.name = "SparkArc";
+    spark.effect = cue::SceneEffectDescriptor{"178765ad-ae17-4438-945b-1bf0dcd2cf6f", true};
+    auto scene = cue::Scene::create(std::move(descriptor));
+    auto created = cue::PlayClient::create({a_executable, a_module, true, 0, true, {}, a_root});
+    CUE_EMBEDDED_CHECK(scene.has_value() && created.has_value());
+    auto client = created.take_value();
+    CUE_EMBEDDED_CHECK(client->start(*scene.try_value()).has_value());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (!client->view_snapshot() && std::chrono::steady_clock::now() < deadline)
+    {
+        CUE_EMBEDDED_CHECK(client->poll().has_value() && client->state() != cue::PlayState::Failed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto *snapshot = client->view_snapshot();
+    CUE_EMBEDDED_CHECK(snapshot && snapshot->render.effectEmitters.size() == 14 &&
+                       snapshot->render.pointLights.size() == 4);
+    const auto &core = snapshot->render.effectEmitters[1];
+    CUE_EMBEDDED_CHECK(core.renderMode == cue::EffectRenderMode::Beam && core.particles.beamLength == 4.0f &&
+                       core.particles.emissive == 2.0f && core.direction.x > 0.99f &&
+                       core.particleGradient[3][3] == 1 && core.particleSizeCurve.back() == 1);
+    // 旧形式と新形式を同時に再生し、子の参照が別作品の同じノード番号に向かないことも確認する
+    const auto &items = snapshot->render.effectEmitters;
+    const auto &trail = items[11];
+    const auto &child = items[12];
+    CUE_EMBEDDED_CHECK(items[5].advanced.segments == 24 && trail.advanced.depthCollision &&
+                       trail.instanceKey != 0 && trail.preserveHistory &&
+                       child.advanced.trigger == cue::EffectTrigger::Collision &&
+                       child.eventSourceKey == trail.instanceKey && child.lifetimeTable.size() == cue::k_effectLutSize);
+    CUE_EMBEDDED_CHECK(client->stop().has_value());
+    while (client->state() != cue::PlayState::Stopped && std::chrono::steady_clock::now() < deadline)
+    {
+        CUE_EMBEDDED_CHECK(client->poll().has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CUE_EMBEDDED_CHECK(client->state() == cue::PlayState::Stopped);
+    return 0;
+}
+
 /// @brief GPU の初期化から独立して、実 PlayHost が投影箱と参照を返すことを検証する
 int test_decal_play(const cue::Path &a_executable, const cue::Path &a_module)
 {
@@ -318,9 +368,16 @@ int test_protocol(const cue::Path &a_fixture)
 int main(int a_count, char **a_arguments)
 {
     const bool useHardware = a_count == 5 && std::string_view{a_arguments[4]} == "--hardware";
-    CUE_EMBEDDED_CHECK(a_count == 4 || useHardware);
+    const bool testEffect = a_count == 5 && std::string_view{a_arguments[3]} == "--effect-play";
+    CUE_EMBEDDED_CHECK(a_count == 4 || useHardware || testEffect);
     auto executable = cue::Path::create(a_arguments[1]);
     auto module = cue::Path::create(a_arguments[2]);
+    if (testEffect)
+    {
+        const auto root = cue::Path::create(a_arguments[4]);
+        CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value() && root.has_value());
+        return test_effect_play(*executable.try_value(), *module.try_value(), *root.try_value());
+    }
     if (!useHardware && std::string_view{a_arguments[3]} == "--decal-play")
     {
         CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value());

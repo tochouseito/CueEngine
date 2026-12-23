@@ -23,6 +23,7 @@
 #include <Assets/ResourceManager.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Memory/MemoryAllocator.h>
+#include <Physics/PhysicsSystem.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
 #include <WindowsHost/SceneAssets.h>
@@ -284,6 +285,77 @@ bool verify_rollback(const Prefab &a_prefab)
 }
 
 #ifdef _WIN32
+/// @brief Cook 済みの共有 Prefab から 2 体を生成し、Collider の寸法・剛体設定と個別解放を照会する
+bool verify_packed_physics(const Prefab &a_prefab)
+{
+    auto created = World::create();
+    auto physics = create_physics_system({});
+    CHECK(created.has_value() && physics.has_value());
+    auto &world = **created.try_value();
+    auto *simulation = physics.try_value()->get();
+    CHECK(world.add_system(physics.take_value()).has_value());
+    math::floatTransform transform;
+    transform.position.x = 30;
+    const std::array overrides{PrefabTransformOverride{k_parent, transform}};
+    const auto first = instantiate_prefab(a_prefab, world);
+    const auto second = instantiate_prefab(a_prefab, world, overrides);
+    CHECK(first.has_value() && second.has_value() && world.initialize().has_value());
+    const auto entity = world.find_by_id(*second.try_value(), k_parent);
+    CHECK(entity.has_value());
+    const auto body = world.get_component<const RigidBodyComponent>(*entity.try_value());
+    CHECK(body.has_value() && (*body.try_value())->mass == 2.5f);
+    const PhysicsRay firstRay{{2, 4, 0}, {0, -1, 0}, 10};
+    const auto hit = simulation->raycast(world, firstRay);
+    CHECK(hit.has_value() && hit.try_value()->has_value() &&
+          (**hit.try_value()).distance > 2.49f && (**hit.try_value()).distance < 2.51f);
+    CHECK(world.destroy_scene_instance(*first.try_value()).has_value() && world.update(17ms).has_value());
+    const auto miss = simulation->raycast(world, firstRay);
+    const auto secondHit = simulation->raycast(world, PhysicsRay{{31, 4, 0}, {0, -1, 0}, 10});
+    CHECK(miss.has_value() && !miss.try_value()->has_value() && secondHit.has_value() &&
+          secondHit.try_value()->has_value() && (**secondHit.try_value()).entity == *entity.try_value());
+    return world.shutdown().has_value();
+}
+
+/// @brief 先読みと再生位置を分け、最終音声の完了と明示停止の両方で Clip の解放を確認する
+bool verify_packed_video(const AssetPack &a_pack)
+{
+    const auto id = AssetId::parse("2e6e88c2-1900-4ad9-be5e-000000000006", AssetKind::Video);
+    CHECK(id.has_value());
+    VideoPlayback player;
+    CHECK(!player.start({}).has_value());
+    std::array<std::int16_t, 160> samples{};
+    std::array<std::byte, 4> picture{};
+    for (const auto stop : {true, false})
+    {
+        auto clip = a_pack.read_video(*id.try_value());
+        CHECK(clip.has_value() && (*clip.try_value())->format().fps == 100);
+        std::weak_ptr<const VideoClip> lease = *clip.try_value();
+        CHECK(player.start(clip.take_value()).has_value() && player.status() == VideoStatus::Playing);
+        CHECK(!player.present(1, picture).has_value());
+        const auto audio = player.read_audio(samples);
+        CHECK(audio.has_value() && *audio.try_value() == 160 && samples.front() == 0x4241);
+        const auto first = player.present(0, picture);
+        CHECK(first.has_value() && *first.try_value() == 0 && picture[0] == std::byte{67} &&
+              picture[2] == std::byte{65} && picture[3] == std::byte{255});
+        if (stop)
+        {
+            player.stop();
+            CHECK(player.status() == VideoStatus::Stopped);
+        }
+        else
+        {
+            const auto same = player.present(79, picture);
+            CHECK(same.has_value() && !same.try_value()->has_value());
+            const auto second = player.present(80, picture);
+            CHECK(second.has_value() && *second.try_value() == 1 && picture[0] == std::byte{70});
+            CHECK(!player.present(79, picture).has_value());
+            CHECK(player.present(160, picture).has_value() && player.status() == VideoStatus::Ended);
+        }
+        CHECK(lease.expired() && !player.read_audio(samples).has_value());
+    }
+    return true;
+}
+
 /// @brief 実 Cooker の Pack から非同期 ResourceManager を経由して Asset ID で生成する
 bool verify_product(std::wstring_view a_productDirectory)
 {
@@ -293,10 +365,10 @@ bool verify_product(std::wstring_view a_productDirectory)
     auto files = create_windows_file_system();
     auto allocator = MemoryAllocator::create();
     CHECK(root.has_value() && files.has_value() && allocator.has_value());
-    auto pack = open_product_asset_pack(**files.try_value(), *root.try_value(), true, **allocator.try_value());
-    CHECK(pack.has_value());
+    auto pack = open_product_asset_pack(**files.try_value(), *root.try_value(), **allocator.try_value());
+    CHECK(pack.has_value() && verify_packed_video(**pack.try_value()));
     JobSystem *jobs = nullptr;
-    auto manager = create_product_resource_manager(pack.try_value()->get(), jobs);
+    auto manager = create_product_resource_manager(**pack.try_value(), jobs);
     auto threads = create_windows_thread_services();
     CHECK(manager.has_value() && threads.has_value() &&
           (*manager.try_value())->start_async(*threads.try_value()->threadFactory).has_value());
@@ -317,7 +389,7 @@ bool verify_product(std::wstring_view a_productDirectory)
     CHECK(startupObjects.front().spotLight ==
           (SceneSpotLightDescriptor{{0.5f, 0.75f, 1.0f}, 1.25f, 8.0f, 10.0f, 30.0f, true}));
     auto prefab = Prefab::load(**manager.try_value(), *prefabId.try_value());
-    CHECK(prefab.has_value() && verify_instances(*prefab.try_value()));
+    CHECK(prefab.has_value() && verify_instances(*prefab.try_value()) && verify_packed_physics(*prefab.try_value()));
     CHECK(prefab.try_value()->objects().descriptor().objects.back().pointLight ==
           (ScenePointLightDescriptor{{1.0f, 0.5f, 0.25f}, 2.0f, 3.5f, true}));
     CHECK(prefab.try_value()->objects().descriptor().objects.back().directionalLight ==

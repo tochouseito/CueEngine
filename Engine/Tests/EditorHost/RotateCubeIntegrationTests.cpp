@@ -1,12 +1,15 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -79,10 +82,18 @@ class NativeDebugIde final : public cue::IEditorIdeService
         {
             return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "RotateCube.debug_workspace"});
         }
-        if (!m_debugger.attach(a_processId))
+        // Win32 は接続したスレッドで Debug Event を処理する。前回の接続を完全に閉じてから開始する
+        stop_debugger();
+        m_isAttached = false;
+        m_errorOperation = nullptr;
+        try
+        {
+            m_worker = std::jthread([this, a_processId](std::stop_token a_stop) { debug_process(a_stop, a_processId); });
+        }
+        catch (const std::system_error &error)
         {
             return cue::Result<void>::failure(
-                {cue::ErrorCategory::PlatformFailure, "RotateCube.debug_attach", GetLastError()});
+                {cue::ErrorCategory::PlatformFailure, "RotateCube.debug_thread", error.code().value()});
         }
         m_status.operation = cue::IdeOperation::AttachDebugger;
         m_status.state = cue::IdeState::Running;
@@ -90,32 +101,25 @@ class NativeDebugIde final : public cue::IEditorIdeService
         return cue::Result<void>::success();
     }
 
-    /// @brief Debug Event を解放し、子の Script 開始と正常終了を妨げない
+    /// @brief Editor の Frame からは接続結果だけを読み、IDE の進行状態を更新する
     cue::Result<void> poll() override
     {
         if (m_status.operation != cue::IdeOperation::AttachDebugger)
         {
             return cue::Result<void>::success();
         }
-        const bool isAttaching = m_status.state == cue::IdeState::Running;
-        if (!m_debugger.pump(isAttaching))
+        if (const auto *operation = m_errorOperation.load())
         {
-            return cue::Result<void>::failure(
-                {cue::ErrorCategory::PlatformFailure, "RotateCube.debug_event", GetLastError()});
+            return cue::Result<void>::failure({cue::ErrorCategory::PlatformFailure, operation, m_errorCode});
         }
-        if (isAttaching && m_debugger.is_held())
+        if (m_status.state == cue::IdeState::Running && m_isAttached.load())
         {
-            if (!m_debugger.release())
-            {
-                return cue::Result<void>::failure(
-                    {cue::ErrorCategory::PlatformFailure, "RotateCube.debug_continue", GetLastError()});
-            }
             m_status.state = cue::IdeState::Succeeded;
         }
         return cue::Result<void>::success();
     }
 
-    /// @brief 保留中の Debug Event だけを解放し、Editor の子 Process 回収へ戻す
+    /// @brief 子の停止が終わるまで Event を解放し続け、Editor の子 Process 回収へ戻す
     cue::Result<void> cancel() override
     {
         return poll();
@@ -124,6 +128,7 @@ class NativeDebugIde final : public cue::IEditorIdeService
     /// @brief 子を直接終了させず、Debugger が所有する Event だけを回収する
     cue::Result<void> shutdown() override
     {
+        stop_debugger();
         return poll();
     }
 
@@ -134,9 +139,61 @@ class NativeDebugIde final : public cue::IEditorIdeService
     }
 
   private:
+    /// @brief 実際の IDE と同様に描画を待たず、子の各スレッドの開始・終了通知を順次解放する
+    void debug_process(std::stop_token a_stop, std::uint32_t a_processId) noexcept
+    {
+        cue::tests::DebugConnection debugger;
+        if (!debugger.attach(a_processId))
+        {
+            report_error("RotateCube.debug_attach");
+            return;
+        }
+        bool isAttaching = true;
+        while (!a_stop.stop_requested())
+        {
+            if (!debugger.pump(isAttaching))
+            {
+                report_error("RotateCube.debug_event");
+                return;
+            }
+            if (isAttaching && debugger.is_held())
+            {
+                if (!debugger.release())
+                {
+                    report_error("RotateCube.debug_continue");
+                    return;
+                }
+                isAttaching = false;
+                m_isAttached = true;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+
+    /// @brief 失敗は接続ごとに一度だけ記録し、操作名と同時に直前の Win32 エラーを公開する
+    void report_error(const char *a_operation) noexcept
+    {
+        m_errorCode = GetLastError();
+        m_errorOperation = a_operation;
+    }
+
+    /// @brief DebugConnection の解放も接続元スレッドで完了させる
+    void stop_debugger()
+    {
+        if (m_worker.joinable())
+        {
+            m_worker.request_stop();
+            m_worker.join();
+        }
+    }
+
     cue::Path m_workspace;
-    cue::tests::DebugConnection m_debugger;
     cue::IdeStatus m_status;
+    std::atomic<bool> m_isAttached{false};
+    DWORD m_errorCode = 0;
+    std::atomic<const char *> m_errorOperation{nullptr};
+    // 異常終了時も共有状態より先にスレッドを回収する
+    std::jthread m_worker;
 };
 
 /// @brief Win32 の Path 引数を Cue の所有値へ変換する
@@ -152,13 +209,25 @@ cue::Path argument_path(const wchar_t *a_value)
 bool wait_editor(cue::EditorHost &a_host, const std::function<bool()> &a_ready,
                  std::chrono::seconds a_timeout = 20s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + a_timeout;
+    // タイムアウト時に DLL 検査、子プロセス起動、応答待ちのどこで止まったかを区別する
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + a_timeout;
+    auto previous = a_host.play_state();
+    std::fprintf(stderr, "Play state %d at start of wait\n", static_cast<int>(previous));
     do
     {
         const auto step = a_host.step();
         if (!succeeded(step) || !*step.try_value())
         {
             return false;
+        }
+        if (previous != a_host.play_state())
+        {
+            previous = a_host.play_state();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            std::fprintf(stderr, "Play state %d after %lld ms\n", static_cast<int>(previous),
+                         static_cast<long long>(elapsed.count()));
         }
         if (a_ready())
         {
@@ -297,8 +366,13 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, 
 /// @brief Project の実 DLL・Debug Play・製品 Package まで Editor の公開入口から実行する
 int wmain(int a_count, wchar_t **a_arguments)
 {
-    const bool testTables = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--tables";
-    CHECK(a_count == 6 || testTables);
+    const bool tablesPlayOnly = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--tables-play-only";
+    const bool testTables = tablesPlayOnly || (a_count == 7 && std::wstring_view(a_arguments[6]) == L"--tables");
+    const bool noIk = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--rig-no-ik";
+    const bool rig = noIk || (a_count == 7 && std::wstring_view(a_arguments[6]) == L"--rig");
+    const bool skin = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--skinned-shadow";
+    const bool animation = rig || skin || (a_count == 7 && std::wstring_view(a_arguments[6]) == L"--animation");
+    CHECK(a_count == 6 || testTables || animation);
     const auto projectFile = argument_path(a_arguments[1]);
     CHECK(projectFile.is_absolute());
     auto files = cue::create_windows_file_system();
@@ -318,7 +392,8 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *itemsCsv.try_value(), k_itemsId, k_namesId)));
         CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *enemiesCsv.try_value(), k_enemiesId, k_namesId)));
     }
-    const auto id = edit_cube(fileSystem, *project.try_value(), testTables);
+    // 骨格検証では入力済みの 2 体を保ち、Cube 用の編集を加えない
+    const auto id = animation ? std::string("Animation") : edit_cube(fileSystem, *project.try_value(), testTables);
     CHECK(!id.empty());
 
     auto builder = cue::create_windows_game_build_service(
@@ -339,28 +414,189 @@ int wmain(int a_count, wchar_t **a_arguments)
     config.storage.dataRootOverride = data.take_value();
     config.gameBuildService = builder.take_value();
     config.ideService = std::make_unique<NativeDebugIde>(project.try_value()->ide_workspace());
-    config.createBackend = [](cue::IFileSystem *a_files, cue::Clock &a_clock)
+    config.createBackend = [animation](cue::IFileSystem *a_files, cue::Clock &a_clock)
     {
-        auto backend = cue::dx12::DX12Backend::create(cue::dx12::AdapterSelection::Warp, {}, a_files, &a_clock);
+        auto backend = cue::dx12::DX12Backend::create(animation ? cue::dx12::AdapterSelection::HardwareOnly
+                                                            : cue::dx12::AdapterSelection::Warp, {}, a_files, &a_clock);
         return backend.has_value() ? cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value())
                                    : cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
     };
     cue::EditorHost host(std::move(config));
     CHECK(succeeded(host.initialize()));
     CHECK(succeeded(host.request_open_project(projectFile)));
-    CHECK(wait_editor(host, [&] { return host.project() && host.project()->file().utf8() == projectFile.utf8(); }));
+    // ビルド済みのプロジェクトを再び開くと、DLL のメタデータ照会が非同期で始まる
+    const auto readyForBuild = [&]
+    {
+        return host.project() && host.project()->file().utf8() == projectFile.utf8() &&
+               host.play_state() != cue::PlayState::Describing && host.play_state() != cue::PlayState::Stopping &&
+               (!host.script_status() || !host.script_status()->isBusy);
+    };
+    CHECK(wait_editor(host, readyForBuild, 120s));
     const auto saved = host.read_preview_transform(id);
-    CHECK(succeeded(saved) && saved.try_value()->position.x == k_editedX);
-    std::puts("Editor Transform edit and reload passed");
+    if (!animation)
+    {
+        CHECK(succeeded(saved) && saved.try_value()->position.x == k_editedX);
+        std::puts("Editor Transform edit and reload passed");
+    }
 
     CHECK(succeeded(host.request_game_configuration(cue::GameBuildConfiguration::Debug)));
+    CHECK(wait_editor(host, readyForBuild, 120s));
     CHECK(succeeded(host.build_scripts()));
     CHECK(wait_editor(host, [&]
                       {
                           const auto *status = host.script_status();
-                          return status && status->state == cue::EditorScriptState::Succeeded;
+                          return status && status->state == cue::EditorScriptState::Succeeded && readyForBuild();
                       }, 240s));
     const auto waitStopped = [&] { return wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }); };
+    if (animation)
+    {
+        CHECK(succeeded(host.start_play()));
+        if (skin)
+        {
+            // 外部モデルの検証では対象と影の受け面を描画する。時刻は Play の確定値から読む
+            std::optional<double> start;
+            std::uint64_t firstRender = 0;
+            const auto observed = wait_editor(host, [&]
+            {
+                const auto *view = host.play_view_snapshot();
+                const auto progress = host.frame_progress();
+                if (!view || !progress.has_value() || !view->render.camera || view->render.objects.size() < 2 ||
+                    view->render.directionalLights.empty() || !view->render.directionalLights.front().castsShadow)
+                {
+                    return false;
+                }
+                const auto elapsed = view->render.animationTimeSeconds;
+                if (!start)
+                {
+                    start = elapsed;
+                    firstRender = progress.try_value()->renderedFrames;
+                }
+                const auto rendered = progress.try_value()->renderedFrames - firstRender;
+                if (elapsed - *start < 3.0 || rendered < 20)
+                {
+                    return false;
+                }
+                std::printf("Skinned shadow ticks=%llu animation=%.3f..%.3f rendered=%llu objects=%zu\n",
+                            view->tick, *start, elapsed, rendered, view->render.objects.size());
+                return true;
+            }, 120s);
+            CHECK(succeeded(host.stop_play()) && waitStopped());
+            CHECK(succeeded(host.shutdown()));
+            CHECK(observed);
+            return 0;
+        }
+        if (rig)
+        {
+            // 移動と接地は別々の時刻で起きるため、各条件の成立をフレームをまたいで保持する
+            bool walk = false;
+            bool attack = false;
+            bool recovered = false;
+            bool step = false;
+            bool slope = false;
+            bool grounded = false;
+            bool blocked = true;
+            bool sawRoot = false;
+            bool sawFootTarget = false;
+            std::uint64_t tick = 0;
+            const auto observed = wait_editor(host, [&]
+            {
+                const auto *view = host.play_view_snapshot();
+                if (!view || !view->render.camera || view->render.objects.size() < 2 || tick == view->tick)
+                {
+                    return false;
+                }
+                tick = view->tick;
+                const auto &walker = view->render.objects[0];
+                const auto &shorter = view->render.objects[1];
+                if (!walker.animation || !shorter.animation)
+                {
+                    return false;
+                }
+                const auto &a = *walker.animation;
+                const auto &b = *shorter.animation;
+                const auto walking = a.playback.clip == 0 && b.playback.clip == 2;
+                walk |= tick < 85 && walking;
+                attack |= tick >= 85 && tick < 155 && a.playback.clip == 1 && b.playback.clip == 3;
+                recovered |= tick >= 155 && walking;
+                const bool hasRoot = a.motion.extractedRoot == 1 && b.motion.extractedRoot == 1;
+                sawRoot |= hasRoot;
+                sawFootTarget |= a.motion.feet || b.motion.feet;
+                if (hasRoot && a.motion.feet && b.motion.feet)
+                {
+                    const auto &first = (*a.motion.feet)[0];
+                    const auto &second = (*b.motion.feet)[0];
+                    grounded |= first.weight > 0.9f && second.weight > 0.9f;
+                    step |= first.offset[1] > 0.1f;
+                    slope |= std::abs(second.normal[0]) > 0.1f;
+                }
+                // 壁への到着後も複数の更新を通し、押し込みがないことを確認する
+                const auto x = walker.world.values[3][0];
+                const auto otherX = shorter.world.values[3][0];
+                if (tick >= 400)
+                {
+                    blocked &= x > 1.05f && x < 1.13f && otherX > 1.05f && otherX < 1.13f;
+                }
+                if (tick % 30 == 0)
+                {
+                    std::printf("Rig tick=%llu x=%.4f/%.4f clip=%u/%u\n", tick, x, otherX,
+                                static_cast<unsigned>(a.playback.clip), static_cast<unsigned>(b.playback.clip));
+                }
+                return tick >= 450;
+            }, 120s);
+            std::printf("Rig tick=%llu walk=%d attack=%d return=%d step=%d slope=%d ground=%d wall=%d\n",
+                        tick, walk, attack, recovered, step, slope, grounded, blocked);
+            CHECK(succeeded(host.stop_play()) && waitStopped());
+            CHECK(succeeded(host.shutdown()));
+            CHECK(observed && walk && attack && recovered && sawRoot && blocked);
+            if (noIk)
+            {
+                CHECK(!sawFootTarget);
+            }
+            else
+            {
+                CHECK(step && slope && grounded);
+            }
+            return 0;
+        }
+        // 実際に Play IPC を通った描画用 Snapshot で確認する。フレーム落ちで Tick が飛んでもよい
+        bool independent = false, paused = false, resumed = false, blend = false, action = false, returned = false;
+        std::uint64_t last = 0;
+        const bool finished = wait_editor(host, [&]
+        {
+            const auto *view = host.play_view_snapshot();
+            if (!view || !view->render.camera || view->render.objects.size() < 2 || last == view->tick)
+            {
+                return false;
+            }
+            last = view->tick;
+            const auto &objects = view->render.objects;
+            if (objects[0].animation && objects[1].animation)
+            {
+                const auto &first = *objects[0].animation;
+                const auto &second = *objects[1].animation;
+                independent |= first.playback.clip != second.playback.clip &&
+                               first.playback.speed != second.playback.speed;
+                paused |= !second.playback.isPlaying;
+                resumed |= paused && second.playback.isPlaying;
+                blend |= first.playback.fromClip.has_value() || first.motion.runWeight > 0.0f;
+                action |= first.motion.actionLayer.has_value();
+                returned |= action && !first.motion.actionLayer.has_value();
+                if (last % 10 == 0)
+                {
+                    std::printf("Animation tick=%llu clip=%u run=%.3f action=%d second=%u playing=%d\n", last,
+                                first.playback.clip, first.motion.runWeight, first.motion.actionLayer.has_value(),
+                                second.playback.clip, second.playback.isPlaying);
+                }
+            }
+            return last >= 275;
+        }, 120s);
+        std::printf("Animation end=%llu independent=%d paused=%d resumed=%d blend=%d action=%d returned=%d\n",
+                    last, independent, paused, resumed, blend, action, returned);
+        CHECK(succeeded(host.stop_play()) && waitStopped());
+        CHECK(succeeded(host.shutdown()));
+        CHECK(finished && independent && paused && resumed && blend && action && returned);
+        return 0;
+    }
     CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, testTables ? 0.12f : k_editedX));
     CHECK(succeeded(host.stop_play()) && waitStopped());
     std::puts("Editor Play rotation passed");
@@ -388,6 +624,12 @@ int wmain(int a_count, wchar_t **a_arguments)
           afterPlay.try_value()->scale == saved.try_value()->scale);
     std::puts("Editor Debug Play rotation and edit isolation passed");
 
+    // 別に製品ビルドを検証する場合も、通常 Play、Debug Play と編集値の隔離を全て通す
+    if (tablesPlayOnly)
+    {
+        CHECK(succeeded(host.shutdown()));
+        return 0;
+    }
     CHECK(succeeded(host.request_game_build({"Windows", "x64", cue::GameBuildConfiguration::Release})));
     CHECK(!host.has_pending_game_build_confirmation());
     CHECK(wait_editor(host, [&]

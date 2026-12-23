@@ -25,6 +25,7 @@
 
 namespace cue
 {
+class GameAnimation;
 class JobSystem;
 class ResourceManager;
 class SceneStreaming;
@@ -131,6 +132,10 @@ class GameSession final
   private:
     /// @brief Thread・再入・停止・終端失敗を検証する
     [[nodiscard]] Result<void> check_running() const;
+    /// @brief Scene の保持中は読込済み定義を優先し、Play の未解決分は子孫も Session に固定する
+    [[nodiscard]] Result<std::span<const EffectEmitterDesc>> effect_nodes(std::string_view a_assetId);
+    /// @brief 前回の時刻を含めずに今回到達した発音点を処理する。先頭再生は負の開始時刻を渡す
+    [[nodiscard]] Result<void> trigger_effect_audio(std::string_view a_assetId, double a_before, double a_after);
     std::thread::id m_owner;
     // Script の停止 Callback が終わった後に Audio Worker を停止する
     std::unique_ptr<IAudioSystem> m_audio;
@@ -147,9 +152,10 @@ class GameSession final
     std::optional<Error> m_failure;
     std::optional<EntityHandle> m_gameUiCapture;
     bool m_hasStartupAudio = false;
-    bool m_warnedMissingDuration = false;
+    GameAnimation *m_animation = nullptr;
     bool m_warnedUiCapacity = false;
     bool m_warnedEffectCapacity = false;
+    bool m_warnedEffectAudio = false;
     std::uint64_t m_completedTicks = 0;
     double m_animationTimeSeconds = 0.0;
     bool m_isBusy = false;

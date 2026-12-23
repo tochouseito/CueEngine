@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Math/Curves.h>
 #include <Math/Matrix4x4.h>
 #include <Math/Projection.h>
 #include <Math/Quaternion.h>

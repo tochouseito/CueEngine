@@ -71,7 +71,7 @@ int test_untrusted_continue()
         for (const unsigned kind : {1u, 4u})
         {
             append(bytes, 0x4355504c, 4);
-            append(bytes, 25, 4);
+            append(bytes, 27, 4);
             append(bytes, kind, 4);
             append(bytes, kind == 1 ? 12 + display.size() + hardware.features.size() * 8 : 0, 4);
             append(bytes, wrongSession && kind == 4 ? 732 : 731, 8);

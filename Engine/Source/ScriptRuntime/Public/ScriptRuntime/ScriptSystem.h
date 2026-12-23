@@ -114,6 +114,9 @@ class ScriptSystem final : public WorldSystem
     [[nodiscard]] Result<void> validate_scene(const Scene &a_scene) const;
     /// @brief 追加・削除を照合し、有効な Script を登録順で更新する
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
+    /// @brief 1 回の通過を同じ Entity の有効な Script だけへ登録順に届ける
+    [[nodiscard]] Result<void> dispatch_animation_event(World &a_world, EntityHandle a_receiver,
+                                                       std::uint32_t a_clip, std::uint32_t a_eventId);
     /// @brief 更新後の接触を有効な双方の Script に通知する。World Owner 上の同じ固定 Tick から呼ぶ
     /// 借用する Event は呼出中だけ参照し、失敗は World の回収に委ねる
     [[nodiscard]] Result<void> dispatch_collision_events(World &a_world, std::span<const CollisionEvent> a_events);

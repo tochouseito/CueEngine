@@ -992,6 +992,26 @@ class TableProbe final : public cue::Behaviour
         {
             throw cue::Error{cue::ErrorCategory::InvalidArgument, "Fixture.table_row"};
         }
+        // 英語列のない従来形式でも翻訳を失わない。行自体がない場合は表示可能な代替文を返す
+        cue::GameLocalization labels(open_table(m_itemNames));
+        labels.set_language(cue::GameLanguage::English);
+        if (labels.text(ironSword.nameKey) != k_nameJa || labels.text("missing") != "missing" ||
+            labels.text("missing", "未設定") != "未設定")
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Fixture.localization_fallback"};
+        }
+        try
+        {
+            labels.set_language(static_cast<cue::GameLanguage>(-1));
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Fixture.invalid_language_accepted"};
+        }
+        catch (const cue::Error &error)
+        {
+            if (error.operation != "Script.game_language" || labels.language() != cue::GameLanguage::English)
+            {
+                throw;
+            }
+        }
         report(0, "Fixture.table_start");
     }
 

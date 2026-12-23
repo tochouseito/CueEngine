@@ -304,6 +304,27 @@ void trace_tracy_scene_triangles(const char *a_view, std::uint64_t a_frame, std:
     }
 }
 
+void trace_tracy_effect_work(std::uint64_t a_frame, bool a_preview, const TracyEffectWork &a_work) noexcept
+{
+    if (!TracyCIsConnected || a_frame == k_unknownTimingFrame)
+    {
+        return;
+    }
+    const auto slots = a_work.sprites + a_work.meshes + a_work.trails + a_work.ribbons + a_work.beams + a_work.rings;
+    char message[300]{};
+    const auto length = std::snprintf(message, sizeof(message),
+        "EffectWork %s frame %llu emitters %u skipped %llu slots %u sprite %u mesh %u trail %u ribbon %u "
+        "beam %u ring %u preview_points %u preview_spots %u",
+        a_preview ? "EffectPreview" : "Scene.Particles", static_cast<unsigned long long>(a_frame + 1),
+        a_work.emitters, static_cast<unsigned long long>(a_work.skippedEmitters), slots, a_work.sprites,
+        a_work.meshes, a_work.trails,
+        a_work.ribbons, a_work.beams, a_work.rings, a_work.previewPoints, a_work.previewSpots);
+    if (length > 0)
+    {
+        TracyCMessageC(message, (std::min)(static_cast<std::size_t>(length), sizeof(message) - 1), 0x71C7A6);
+    }
+}
+
 void trace_tracy_scene_work(std::uint64_t a_frame, const char *a_culling, const char *a_indirectBuild,
                            std::chrono::nanoseconds a_prepareTime, std::chrono::nanoseconds a_indirectTime,
                            std::uint64_t a_uploadBytes) noexcept

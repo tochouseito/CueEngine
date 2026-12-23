@@ -7,6 +7,7 @@
 #include <span>
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <DX12/DX12FrameGraphExecutor.h>
 #include <FrameGraph/FrameGraph.h>
@@ -18,6 +19,14 @@ class DX12GpuResource;
 class DX12GpuDiagnostics;
 class DX12PipelineManager;
 struct DX12SamplerBinding;
+
+/// @brief 描画用 SRV Heap 内の連続領域。呼出元の Frame が GPU 完了まで Heap を保持する
+struct DX12GraphicsTable final
+{
+    std::uint32_t rootParameter;
+    std::uint32_t first;
+    std::uint32_t count;
+};
 
 /// @brief Pass 記録中だけ使う Frame 情報と非所有の依存参照
 ///
@@ -46,12 +55,23 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief 記録中の List、Pass 宣言、枠ごとの Resource と View を借用する
     explicit DX12FrameGraphContext(const DX12FrameGraphRecordContext &a_record) noexcept;
 
+    /// @brief 対応する描画先だけを Native Render Pass としてまとめて記録する
+    [[nodiscard]] bool begin_native_render_pass() override;
+    /// @brief 記録完了または記録失敗時に描画区間を閉じる
+    void end_native_render_pass() noexcept override;
+    /// @brief 計測・検証時に現在の記録方式を返す
+    [[nodiscard]] bool native_render_pass_active() const noexcept
+    {
+        return m_renderPass.Get() != nullptr;
+    }
+
     /// @brief GPU 計測が有効な枠だけ間接引数の統計を書き込む
     [[nodiscard]] bool captures_statistics() const noexcept;
 
-    /// @brief Draw の入力数を現在の Pass と同じ枠に記録する
+    /// @brief Draw の入力数と、AS 使用時の出力カウンターを同じ Pass の枠に記録する
     [[nodiscard]] Result<void> capture_draws(FrameGraphResourceHandle a_counts, std::uint32_t a_pages,
-                                            std::uint32_t a_candidates);
+                                            std::uint32_t a_candidates,
+                                            const FrameGraphResourceHandle *a_meshletOutput = nullptr);
 
     /// @brief Pass が RenderTarget と宣言した任意の Texture を Clear する
     [[nodiscard]] Result<void> clear_render_target(FrameGraphResourceHandle a_target,
@@ -90,9 +110,22 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// 呼出側が Shader 読み取り可能な State と提出完了までの寿命を保証する
     [[nodiscard]] Result<void> bind_external_graphics_srv(const DX12GpuResource &a_buffer,
                                                          std::uint32_t a_rootParameter);
-    /// @brief Graph 外の読み取り専用 Default Buffer を現在の Pipeline へ渡す。寿命と状態は所有者が保証する
-    [[nodiscard]] Result<void> bind_external_buffer_srv(const DX12GpuResource &a_buffer,
-                                                       std::uint32_t a_rootParameter);
+    /// @brief 所有者が提出完了まで保持する読み取り可能な Buffer の指定位置を参照する
+    [[nodiscard]] Result<void> bind_external_buffer_srv(const IGpuResource &a_buffer,
+                                                       std::uint32_t a_rootParameter,
+                                                       std::uint64_t a_byteOffset = 0) override;
+    /// @brief 借用中の Mesh Page を設定する。Index は常に Page 先頭を基準とする
+    [[nodiscard]] Result<void> bind_mesh(const MeshDrawRange &a_range, MeshVertexOrigin a_origin) override;
+    /// @brief 設定済みの Index Buffer から指定範囲を描画する
+    [[nodiscard]] Result<void> draw_indexed_instanced(std::uint32_t a_indexCount, std::uint32_t a_instanceCount,
+                                                     std::uint32_t a_firstIndex, std::int32_t a_baseVertex,
+                                                     std::uint32_t a_firstInstance) override;
+    /// @brief Pass で IndirectArgument と宣言した引数と件数から Command を実行する
+    [[nodiscard]] Result<void> execute_indirect(const FrameGraphMeshCommands &a_commands) override;
+    /// @brief 同一の可視 Heap 上の SRV Table と任意の Sampler をまとめて設定する
+    [[nodiscard]] Result<void> bind_graphics_tables(ID3D12DescriptorHeap &a_heap,
+                                                     std::span<const DX12GraphicsTable> a_tables,
+                                                     const DX12SamplerBinding *a_sampler);
 
     /// @brief Pass の Read 宣言と Root 定義を検証し、Buffer SRV を設定する
     [[nodiscard]] Result<void> bind_buffer_srv(FrameGraphResourceHandle a_source,
@@ -134,10 +167,10 @@ class DX12FrameGraphContext final : public FrameGraphContext
 
     /// @brief CPU が同期済みの Upload Buffer から宣言済み CopyDestination の指定範囲へ転送する
     /// 呼出側は GPU 完了まで転送元を保持する。転送元は固定の GenericRead 状態で使用する
-    [[nodiscard]] Result<void> copy_upload_buffer(const DX12GpuResource &a_source,
+    [[nodiscard]] Result<void> copy_upload_buffer(const IGpuResource &a_source,
                                                   FrameGraphResourceHandle a_destination, std::uint64_t a_byteSize,
                                                   std::uint64_t a_sourceOffset = 0,
-                                                  std::uint64_t a_destinationOffset = 0);
+                                                  std::uint64_t a_destinationOffset = 0) override;
 
     /// @brief Backend 固有 Pass が必要な場合だけ Native List を借用する
     [[nodiscard]] ID3D12GraphicsCommandList &command_list() const noexcept;
@@ -147,6 +180,9 @@ class DX12FrameGraphContext final : public FrameGraphContext
     {
         ID3D12DescriptorHeap *heaps[] = {&a_heap};
         command_list().SetDescriptorHeaps(1, heaps);
+        // 旧 Heap の Table は再設定するまで Dispatch に使えない
+        m_boundParameters &= ~m_tableParameters;
+        m_tableParameters = 0;
         m_isSrvHeapBound = false;
     }
 
@@ -169,10 +205,10 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief Backend 固有 Pass が必要な場合だけ Native Resource を借用する
     [[nodiscard]] ID3D12Resource *resource(FrameGraphResourceHandle a_handle) const noexcept;
 
+  private:
     /// @brief Pass が IndirectArgument の Read と宣言した Buffer を記録中だけ借用する
     [[nodiscard]] ID3D12Resource *indirect_buffer(FrameGraphResourceHandle a_handle) const noexcept;
 
-  private:
     /// @brief Native の設定に成功した場合にだけ Graphics Binding の追跡を更新する
     [[nodiscard]] Result<void> bind_graphics_pipeline(PipelineStateHandle a_pipeline,
                                                      ID3D12DescriptorHeap *a_resourceHeap,
@@ -188,6 +224,15 @@ class DX12FrameGraphContext final : public FrameGraphContext
     /// @brief 追跡中の Pipeline と記録中の Native List を Binding に使えるか確認する
     [[nodiscard]] bool can_bind() const noexcept;
 
+    /// @brief 直接描画と間接描画の共通の前提条件を検証する
+    [[nodiscard]] Result<void> validate_draw(ShaderStage a_stage, std::uint64_t a_commandParameters) const;
+
+    std::uint32_t m_inputSlots = 0;
+    std::uint32_t m_indexCapacity = 0;
+    std::uint32_t m_vertexCapacity = 0;
+    MeshVertexOrigin m_vertexOrigin = MeshVertexOrigin::Page;
+    std::uint64_t m_tableParameters = 0;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> m_renderPass;
     DX12GpuCommandContext *m_command = nullptr;
     const DX12FrameGraphPassContext *m_resources = nullptr;
     const FrameGraphPlan *m_plan = nullptr;

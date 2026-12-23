@@ -1,0 +1,2 @@
+# Script の対応表から接続入口を自動生成する
+cue_add_game_scripts(CueGame_RotateCubeTest)

@@ -6,7 +6,7 @@
 namespace cue
 {
 inline constexpr float k_maxEffectPlaybackTime = 60.0f;
-inline constexpr std::uint32_t k_maxEffectEmissionRate = 4096;
+inline constexpr std::uint32_t k_maxEffectEmissionRate = 65'536;
 inline constexpr float k_minEffectLoopPeriod = 1.0f / k_maxEffectEmissionRate;
 
 /// @brief Asset と描画 Snapshot が共有する Emitter の再生時刻。時間の単位は秒

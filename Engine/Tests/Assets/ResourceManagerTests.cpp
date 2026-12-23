@@ -490,7 +490,7 @@ bool verify_startup_handoff()
     return true;
 }
 
-/// @brief 同じ Worker で Effect と依存 Texture を読んでも待ち合わせが循環しない
+/// @brief 同じ Worker で子 Effect・Model・Material・Texture を読んでも待ち合わせが循環しない
 bool verify_async_effect()
 {
     using namespace cue;
@@ -501,11 +501,31 @@ bool verify_async_effect()
         ++textureReads;
         return load_test_texture(a_id);
     });
-    readers.readEffect = [](const AssetId &a_id, std::stop_token)
+    std::atomic<unsigned> childReads{0};
+    constexpr std::string_view k_childId = "8ded24fe-1b0b-4d77-bfa2-b01b55ac1177";
+    readers.readEffect = [&](const AssetId &a_id, std::stop_token)
     {
         EffectAsset asset;
         asset.assetId = a_id.text();
         asset.emitters.front().textureAssetId = k_textureId;
+        if (a_id.text() == k_childId)
+        {
+            ++childReads;
+            asset.emitters.front().renderMode = EffectRenderMode::Mesh;
+            asset.emitters.front().modelAssetId = k_modelId;
+            asset.emitters.front().materialAssetId = k_materialId;
+        }
+        else
+        {
+            // 共有される子定義と同じ Texture を一回の要求で一度だけ読み込む
+            EffectEmitterDesc nested;
+            nested.node.kind = EffectNodeKind::Effect;
+            nested.node.assetId = k_childId;
+            nested.node.id = 2;
+            asset.emitters.push_back(nested);
+            nested.node.id = 3;
+            asset.emitters.push_back(nested);
+        }
         return Result<EffectAsset>::success(std::move(asset));
     };
     auto created = ResourceManager::create_async(std::move(readers), factory);
@@ -516,6 +536,11 @@ bool verify_async_effect()
     CHECK(request.has_value() && wait_for_status(*request.try_value(), ResourceRequestStatus::Ready));
     const auto effect = poll_resource<EffectResource>(*request.try_value());
     CHECK(effect && effect->textures.size() == 1 && effect->textures.front() && textureReads == 1);
+    CHECK(effect->childEffects.size() == 1 && effect->childEffects.front().asset.assetId == k_childId && childReads == 1);
+    CHECK(effect->models.size() == 1 && effect->materials.size() == 1);
+    CHECK(effect->models.front()->mesh && effect->models.front()->mesh->index_count() == 36 &&
+          effect->models.front()->material == effect->materials.front() &&
+          effect->materials.front()->texture == effect->textures.front());
     return manager->shutdown().has_value();
 }
 

@@ -10,7 +10,9 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 21u
+#define CUE_SCRIPT_ABI_VERSION 23u
+#define CUE_SCRIPT_ABI_VERSION_22 22u
+#define CUE_SCRIPT_ABI_VERSION_21 21u
 #define CUE_SCRIPT_ABI_VERSION_20 20u
 #define CUE_SCRIPT_ABI_VERSION_19 19u
 #define CUE_SCRIPT_ABI_VERSION_18 18u
@@ -45,6 +47,20 @@ extern "C"
         const char *data;
         uint32_t size;
     } CueScriptString;
+
+    // 時刻とパラメーター値は double で渡し、32 bit の Seed も丸めずに受け渡す
+    enum
+    {
+        CUE_SCRIPT_EFFECT_PLAY = 0,
+        CUE_SCRIPT_EFFECT_PAUSE = 1,
+        CUE_SCRIPT_EFFECT_RESUME = 2,
+        CUE_SCRIPT_EFFECT_STOP = 3,
+        CUE_SCRIPT_EFFECT_SEEK = 4,
+        CUE_SCRIPT_EFFECT_SPEED = 5,
+        CUE_SCRIPT_EFFECT_SEED = 6,
+        CUE_SCRIPT_EFFECT_SET = 7,
+        CUE_SCRIPT_EFFECT_CLEAR = 8
+    };
 
     enum
     {
@@ -415,6 +431,7 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *get_display_settings)(void *, CueScriptDisplaySettings *);
         CueScriptStatus(CUE_SCRIPT_CALL *set_display_settings)(void *, const CueScriptDisplaySettings *);
         CueScriptStatus(CUE_SCRIPT_CALL *get_hardware_status)(void *, uint32_t, CueScriptHardwareStatus *);
+        CueScriptStatus(CUE_SCRIPT_CALL *control_effect)(void *, CueScriptEntity, uint32_t, double, CueScriptString);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -447,6 +464,9 @@ extern "C"
         // ABI 15 の入口。Jolt の型やポインタを使用せず固定 Tick の実行文脈を渡す
         CueScriptStatus(CUE_SCRIPT_CALL *collision)(void *, CueScriptInstance, const CueScriptEngineApi *,
                                                     CueScriptEntity, CueScriptUpdateContext, CueScriptCollisionEvent);
+        // ABI 23 では所有側の Tick で通過した Clip 番号とイベント番号を順番に渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *animation_event)(void *, CueScriptInstance, const CueScriptEngineApi *,
+                                                         CueScriptEntity, CueScriptUpdateContext, uint32_t, uint32_t);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

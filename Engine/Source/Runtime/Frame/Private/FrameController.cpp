@@ -63,7 +63,9 @@ FrameController::FrameController(FrameControllerDesc a_desc, Clock &a_clock, Wai
       m_cycleTimings(m_profiler.create_metric("Frame.CycleInterval")),
       m_inputToRenderStartTimings(m_profiler.create_metric("Frame.AdoptedToRenderStart")),
       m_inputToRenderCompleteTimings(m_profiler.create_metric("Frame.AdoptedToRenderComplete")),
-      m_presentationWaitTimings(m_profiler.create_metric("Frame.PresentationWait")), m_simulationConfig(a_simulation),
+      m_presentationWaitTimings(m_profiler.create_metric("Frame.PresentationWait")),
+      m_permitTimings{m_profiler.create_metric("Frame.PermitWait"), m_profiler.create_metric("Frame.PermitBlocked")},
+      m_simulationConfig(a_simulation),
       m_simulation(a_simulation)
 {
 }
@@ -516,7 +518,9 @@ FrameTimingInfo FrameController::timing_info() const
             m_cycleTimings.statistics(),
             m_inputToRenderStartTimings.statistics(),
             m_inputToRenderCompleteTimings.statistics(),
-            m_presentationWaitTimings.statistics()};
+            m_presentationWaitTimings.statistics(),
+            m_permitTimings.checks.statistics(),
+            m_permitTimings.waits.statistics()};
 }
 
 /// @brief Frame 投入を増やさず、非同期 Callback の完了または最初の失敗を返す
@@ -767,6 +771,7 @@ Result<void> FrameController::resume(FrameControllerDesc a_desc, std::optional<S
         m_inputToRenderStartTimings.reset();
         m_inputToRenderCompleteTimings.reset();
         m_presentationWaitTimings.reset();
+        m_permitTimings.reset();
     }
     return start();
 }
@@ -777,16 +782,43 @@ Result<bool> FrameController::wait_for_frame()
     // 開始可能かを調べる前に通知世代を保存する
     const auto generation = m_waiter.generation();
     auto ready = frame_ready();
-    if (!ready.has_value() || *ready.try_value())
+    if (!ready.has_value())
     {
         return ready;
     }
+    if (*ready.try_value())
+    {
+        std::lock_guard lock(m_mutex);
+        m_permitTimings.add(std::nullopt);
+        return ready;
+    }
+    const auto started = m_clock.now();
     const auto token = m_mainStopSource.get_token();
     if (!m_desc.useWorkerThreads)
     {
         if (m_limitWaitStarted && m_clock.now() < m_nextFrameTime)
         {
             wait_for_deadline(m_nextFrameTime, token, true);
+        }
+        else if (m_singleFpsCompletion && m_singlePlan.waitsForPresentation &&
+                 m_pacingSource.waitForPresentationOrInput)
+        {
+            // Window の通知で戻った場合も、既存の非待機判定で許可の有無を再確認する
+            try
+            {
+                auto waited = m_pacingSource.waitForPresentationOrInput(token);
+                if (!waited.has_value())
+                {
+                    record_failure(*waited.try_error());
+                    return waited;
+                }
+            }
+            catch (...)
+            {
+                const Error error{ErrorCategory::PlatformFailure, "FrameController.presentation.exception"};
+                record_failure(error);
+                return Result<bool>::failure(error);
+            }
         }
         else
         {
@@ -797,6 +829,11 @@ Result<bool> FrameController::wait_for_frame()
     else
     {
         [[maybe_unused]] const auto status = m_waiter.wait_for_change(generation, std::chrono::milliseconds(1), token);
+    }
+    const auto elapsed = m_clock.now() - started;
+    {
+        std::lock_guard lock(m_mutex);
+        m_permitTimings.add(elapsed);
     }
     return frame_ready();
 }
@@ -880,11 +917,15 @@ void FrameController::finish_cycle(std::chrono::steady_clock::time_point a_rende
     {
         std::lock_guard lock(m_mutex);
         if (m_stopRequested || a_stopToken.stop_requested())
+        {
             return;
+        }
         const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(fpsCompletion - started);
         m_progress.lastLimitWaitDuration = waited;
         m_limitTimings.add(waited);
-        m_presentationWaitTimings.add(completion - fpsCompletion);
+        // 表示同期を要求しない周期は、時刻を二度読んだ差を待機として数えない
+        m_presentationWaitTimings.add(plan.waitsForPresentation ? completion - fpsCompletion
+                                                              : std::chrono::steady_clock::duration::zero());
         m_progress.lastCycleInterval = std::chrono::duration_cast<std::chrono::nanoseconds>(completion - m_cycleStarted);
         m_cycleTimings.add(m_progress.lastCycleInterval);
         ++m_progress.completedCycles;

@@ -108,6 +108,9 @@ struct FrameTimingInfo final
     TimingStatistics inputToRenderStart;
     TimingStatistics inputToRenderComplete;
     TimingStatistics presentationWait;
+    // Worker の空き待ちと単一 Thread の周期待ちを、投入許可の確認単位で数える
+    TimingStatistics permitWait;
+    TimingStatistics permitBlocked;
 };
 
 using FrameCallback = std::function<Result<void>(std::uint64_t, std::stop_token)>;
@@ -247,6 +250,7 @@ private:
   ProfileMetric m_inputToRenderStartTimings;
   ProfileMetric m_inputToRenderCompleteTimings;
   ProfileMetric m_presentationWaitTimings;
+  WaitMetric m_permitTimings;
   std::array<std::chrono::steady_clock::time_point, 8> m_frameInputTimes{};
   FramePacingSource m_pacingSource;
   SimulationConfig m_simulationConfig;

@@ -18,12 +18,26 @@
 #include <Assets/PrefabData.h>
 #include <Assets/ShaderData.h>
 #include <Assets/TextureData.h>
+#include <Assets/VideoClip.h>
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
 #include <Memory/MemoryAllocator.h>
+#include <RenderData/SkeletalAnimationData.h>
 
 namespace cue
 {
+/// @brief 連続する Unicode 符号位置に対応する固定幅の A8 字形。行は上から下の順に並ぶ
+struct BitmapFont final
+{
+    std::uint32_t first = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::byte> coverage;
+
+    /// @brief Font を所有している間だけ有効な字形を返す。範囲外の字形は空
+    [[nodiscard]] std::span<const std::byte> glyph(char32_t a_character) const noexcept;
+};
+
 class IAsyncFile;
 class IFileSystem;
 class JobSystem;
@@ -92,6 +106,18 @@ class AssetPack final
     /// JobSystem 指定時は CPU Decode だけを委譲して完了を回収する。呼出 Thread は I/O 待機を許容すること
     [[nodiscard]] Result<ModelData> read_model(std::string_view a_assetId, std::stop_token a_stop,
                                                JobSystem *a_cpuJobs = nullptr) const;
+    /// @brief Model と同じ ID で骨格と全 Clip を所有し、描画用の頂点バッファは保持しない
+    [[nodiscard]] Result<std::shared_ptr<const SkinnedMeshData>> read_skeleton(
+        const AssetId &a_id, std::stop_token a_stop = {}) const;
+    /// @brief Clip 参照の有効期間中は参照先の骨格も所有する
+    [[nodiscard]] Result<std::shared_ptr<const AnimationClipDesc>> read_clip(
+        const AssetId &a_id, std::string_view a_name, std::stop_token a_stop = {}) const;
+    /// @brief 映像・音声の長さを照合してから、Pack 破棄後も保持できる Clip を返す
+    [[nodiscard]] Result<std::shared_ptr<const VideoClip>> read_video(
+        const AssetId &a_id, std::stop_token a_stop = {}) const;
+    /// @brief 固定幅 Font の字形データを Pack と独立して保持する
+    [[nodiscard]] Result<std::shared_ptr<const BitmapFont>> read_font(
+        const AssetId &a_id, std::stop_token a_stop = {}) const;
     /// @brief 指定 Material だけを読み、本文の Texture 参照を Pack 内の型と索引で検証する
     [[nodiscard]] Result<MaterialAsset> read_material(std::string_view a_assetId, std::stop_token a_stop) const;
     /// @brief Scene を従来の連続配列で返す。同期時は呼出側に渡す配列へ直接読み込む

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <Foundation/Result.h>
@@ -26,6 +27,20 @@ struct GpuResourceHandle final
     [[nodiscard]] bool is_valid() const noexcept
     {
         return generation != 0 && poolId != 0;
+    }
+};
+
+/// @brief 所有 Resource の世代と Pool 内で再利用しない View ID を組にした非所有 Handle
+struct GpuViewHandle final
+{
+    GpuResourceHandle resource;
+    GpuViewType type = GpuViewType::ShaderResource;
+    std::uint64_t viewId = 0;
+
+    /// @brief 初期値を除外する。現在も有効かは Pool が検証する
+    [[nodiscard]] bool is_valid() const noexcept
+    {
+        return resource.is_valid() && viewId != 0;
     }
 };
 
@@ -77,8 +92,36 @@ public:
     IGpuResourcePool(const IGpuResourcePool&) = delete;
     IGpuResourcePool& operator=(const IGpuResourcePool&) = delete;
 
+    /// @brief Resource を名前と Frame 枠で登録する。単体は枠 0、同じ Handle や同じ名前と枠の重複は禁止する
+    [[nodiscard]] virtual Result<void> register_resource_name(GpuResourceHandle a_handle, std::string_view a_name,
+                                                              std::uint32_t a_frameIndex = 0) = 0;
+
+    /// @brief 未退役の Handle を取得する。利用時は acquire で改めて世代と GPU 完了を確認する
+    [[nodiscard]] virtual Result<GpuResourceHandle> find_resource(std::string_view a_name,
+                                                                  std::uint32_t a_frameIndex = 0) const = 0;
+
+    /// @brief View を Resource とは独立した名前と Frame 枠で登録し、返却成功時に登録を外す
+    [[nodiscard]] virtual Result<void> register_view_name(GpuViewHandle a_handle, std::string_view a_name,
+                                                          std::uint32_t a_frameIndex = 0) = 0;
+
+    /// @brief 指定した枠の View だけを返す。別の枠には代替しない
+    [[nodiscard]] virtual Result<GpuViewHandle> find_view(std::string_view a_name,
+                                                          std::uint32_t a_frameIndex = 0) const = 0;
+
     /// @brief Buffer を一意所有し、その世代付き Handle を返す
     [[nodiscard]] virtual Result<GpuResourceHandle> create_buffer(GpuBufferDesc a_desc) = 0;
+
+    /// @brief 所有 Buffer の範囲と用途を検証し、成功時だけ CBV / SRV / UAV を公開する
+    [[nodiscard]] virtual Result<GpuViewHandle> create_buffer_view(GpuResourceHandle a_resource,
+                                                                  GpuBufferViewDesc a_desc) = 0;
+
+    /// @brief Texture の形式を引き継いで View を作る。書き込み用の省略 Mip 数は 1 とする
+    [[nodiscard]] virtual Result<GpuViewHandle> create_texture_view(GpuResourceHandle a_resource, GpuViewType a_type,
+                                                                   GpuTextureRange a_range = {}) = 0;
+
+    /// @brief 所有 Resource の借用中、GPU 利用中、完了確認失敗時は View を維持して返却を拒否する
+    /// 利用者は記録中に所有 Resource を借り、提出後に同じ Lease へ完了点を登録する
+    [[nodiscard]] virtual Result<void> release_view(GpuViewHandle a_view) = 0;
 
     /// @brief 一次元 Texture とその配列を転送完了後も世代付き Handle で管理する
     [[nodiscard]] virtual Result<GpuResourceHandle> create_texture1d(GpuTexture1DDesc a_desc) = 0;
@@ -135,7 +178,7 @@ public:
     }
 
     /// @brief 成功時に Handle を無効化し、全 Lease と GPU 利用の完了後に実体を破棄する
-    /// 完了確認に失敗した場合は Handle を維持し、確認できなかった GPU 参照を保持する
+    /// View が残る場合や完了確認に失敗した場合は Handle を維持し、GPU 参照を保持する
     [[nodiscard]] virtual Result<void> retire(GpuResourceHandle a_handle) = 0;
 
     /// @brief 完了済み GPU 作業と破棄予約を非待機で回収し、解放した Resource 数を返す

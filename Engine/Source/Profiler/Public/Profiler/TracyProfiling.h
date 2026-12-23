@@ -8,6 +8,21 @@
 
 namespace cue
 {
+/// @brief Compute が書き直す粒子 Slot の内訳。生存数の取得に必要な GPU 読み戻しは行わない
+struct TracyEffectWork final
+{
+    std::uint32_t emitters = 0;
+    std::uint64_t skippedEmitters = 0;
+    std::uint32_t sprites = 0;
+    std::uint32_t meshes = 0;
+    std::uint32_t trails = 0;
+    std::uint32_t ribbons = 0;
+    std::uint32_t beams = 0;
+    std::uint32_t rings = 0;
+    std::uint32_t previewPoints = 0;
+    std::uint32_t previewSpots = 0;
+};
+
 namespace tracy_profiling_detail
 {
 #if defined(CUE_ENABLE_TRACYX)
@@ -60,6 +75,9 @@ void trace_tracy_draw_candidates(const char *a_view, std::uint64_t a_frame, cons
 /// @brief 実際に選択した Index 範囲から得た三角形数を View と論理 Frame に対応づける
 void trace_tracy_scene_triangles(const char *a_view, std::uint64_t a_frame, std::uint64_t a_triangles) noexcept;
 
+/// @brief Scene と Game の共有粒子と、Effect Preview の独立した粒子を区別する
+void trace_tracy_effect_work(std::uint64_t a_frame, bool a_preview, const TracyEffectWork &a_work) noexcept;
+
 /// @brief CPU 候補準備・間接引数生成の時間と実際の転送量を論理 Frame に関連付ける
 void trace_tracy_scene_work(std::uint64_t a_frame, const char *a_culling, const char *a_indirectBuild,
                            std::chrono::nanoseconds a_prepareTime, std::chrono::nanoseconds a_indirectTime,
@@ -79,6 +97,9 @@ inline void trace_tracy_draw_candidates(const char *, std::uint64_t, const char 
 
 /// @brief 計測なしの Build で三角形数を出力しない
 inline void trace_tracy_scene_triangles(const char *, std::uint64_t, std::uint64_t) noexcept {}
+
+/// @brief 計測なしの Build で粒子の統計を出力しない
+inline void trace_tracy_effect_work(std::uint64_t, bool, const TracyEffectWork &) noexcept {}
 
 /// @brief 計測なしの Build で Scene の内訳を出力しない
 inline void trace_tracy_scene_work(std::uint64_t, const char *, const char *, std::chrono::nanoseconds,

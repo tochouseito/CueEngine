@@ -157,14 +157,15 @@ Result<void> DX12ScenePicking::bind(FrameGraphContext &a_context, ID3D12Device &
     return result;
 }
 
-void DX12ScenePicking::set_viewport(ID3D12GraphicsCommandList &a_list, const FrameGraphContext &a_context) const
+void DX12ScenePicking::set_viewport(DX12FrameGraphContext &a_context) const
 {
+    auto &list = a_context.command_list();
     const auto &frame = m_frames[a_context.frame_index()];
     const D3D12_VIEWPORT viewport{-static_cast<float>(frame.x), -static_cast<float>(frame.y),
                                   static_cast<float>(frame.width), static_cast<float>(frame.height), 0, 1};
     constexpr D3D12_RECT k_scissor{0, 0, 1, 1};
-    a_list.RSSetViewports(1, &viewport);
-    a_list.RSSetScissorRects(1, &k_scissor);
+    list.RSSetViewports(1, &viewport);
+    list.RSSetScissorRects(1, &k_scissor);
 }
 
 const char *DX12ScenePicking::name() const noexcept

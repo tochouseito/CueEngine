@@ -12,6 +12,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <DX12/DX12FrameGraphContext.h>
 #include <DX12/DX12GpuResource.h>
 #include <SceneRender/SceneRenderer.h>
 
@@ -56,7 +57,7 @@ class SceneRateScope final
     }
 
     /// @brief 1 回だけ呼び出す。Fence 完了済みの枠を借用し、資源の所有は呼出側に残す
-    [[nodiscard]] Result<void> apply(ID3D12Device &a_device, ID3D12GraphicsCommandList &a_list,
+    [[nodiscard]] Result<void> apply(ID3D12Device &a_device, DX12FrameGraphContext &a_context,
                                      const SceneShadingRateSettings &a_settings, std::uint32_t a_tier,
                                      std::uint32_t a_tile, std::uint32_t a_width, std::uint32_t a_height,
                                      SceneRateImage &a_cache)
@@ -68,7 +69,7 @@ class SceneRateScope final
         const auto rate = a_settings.rate == SceneShadingRate::Horizontal2 ? D3D12_SHADING_RATE_2X1
                         : a_settings.rate == SceneShadingRate::Vertical2 ? D3D12_SHADING_RATE_1X2
                                                                          : D3D12_SHADING_RATE_2X2;
-        if (FAILED(a_list.QueryInterface(IID_PPV_ARGS(&m_list))))
+        if (FAILED(a_context.command_list().QueryInterface(IID_PPV_ARGS(&m_list))))
         {
             return Result<void>::success();
         }

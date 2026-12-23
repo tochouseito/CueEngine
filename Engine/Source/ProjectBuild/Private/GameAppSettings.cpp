@@ -11,6 +11,7 @@
 #include <Foundation/Utf8.h>
 #include <Platform/FileSystem.h>
 #include <Project/Project.h>
+#include <RenderData/EffectParticleSettings.h>
 #include <RenderData/ScenePostProcessFormat.h>
 
 namespace cue
@@ -160,7 +161,7 @@ Result<GameAppSettings> load_game_app_settings(IFileSystem &a_files, const Proje
     const auto title = read_line(text, k_titleKey);
     const auto name = read_line(text, k_executableKey);
     if (!version || !title || !name ||
-        version->size() != 1 || *version < "1" || *version > "8")
+        version->size() != 1 || *version < "1" || *version > "9")
     {
         return SettingsResult::failure({ErrorCategory::InvalidArgument, "GameAppSettings.format"});
     }
@@ -219,16 +220,17 @@ Result<GameAppSettings> load_game_app_settings(IFileSystem &a_files, const Proje
         }
         settings.display = *value;
     }
-    if (*version == "8" &&
+    if (*version >= "8" &&
         (!read_budget(text, "streamingMaxQueued=", settings.streamingMaxQueued) ||
          !read_budget(text, "streamingCpuCacheMiB=", settings.cpuCacheMiB)))
     {
         return SettingsResult::failure({ErrorCategory::InvalidArgument, "GameAppSettings.streaming_budget"});
     }
-    if (*version == "8")
+    if (*version >= "8")
     {
-        const auto resources = parse_scene_resources(read_line(text, "sceneResources=").value_or(""));
-        if (!resources)
+        const auto fields = read_line(text, "sceneResources=").value_or("");
+        const auto resources = parse_scene_resources(fields);
+        if (!resources || std::ranges::count(fields, ',') != (*version == "9" ? 3 : 2))
         {
             return SettingsResult::failure({ErrorCategory::InvalidArgument, "GameAppSettings.scene_resources"});
         }
@@ -287,7 +289,8 @@ Result<void> save_game_app_settings(IFileSystem &a_files, const Project &a_proje
     {
         version = "5";
     }
-    text.append(writesStreaming ? "8" : writesDisplay ? "7" : writesPost ? "6" : version);
+    const bool writesParticles = a_settings.sceneResources.effectParticleBudget != k_maxViewEffectParticles;
+    text.append(writesParticles ? "9" : writesStreaming ? "8" : writesDisplay ? "7" : writesPost ? "6" : version);
     text.append("\n").append(k_titleKey).append(a_settings.windowTitle);
     text.append("\n").append(k_executableKey).append(a_settings.executableName).append("\n");
     if (hasCustomBudget || hasCustomLighting || writesLodOptions)

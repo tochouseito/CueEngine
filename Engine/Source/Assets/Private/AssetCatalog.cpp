@@ -5,11 +5,13 @@
 #include <functional>
 #include <mutex>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 #include <Foundation/Utf8.h>
 #include <Platform/FileSystem.h>
 
+#include "EffectDependencies.h"
 #include "ModelAssetFormat.h"
 
 namespace cue
@@ -35,11 +37,14 @@ constexpr std::array<std::string_view, 6> k_materialVersions{"1", "2", "3", "4",
 constexpr std::array<std::string_view, 5> k_audioKeys{"formatVersion", "assetId", "source",
                                                     "loopStartFrame", "loopEndFrame"};
 constexpr std::array<std::string_view, 4> k_effectKeys{"formatVersion", "assetId", "type", "emitterCount"};
-constexpr std::array<std::string_view, 16> k_effectEmitterKeys{
+constexpr std::array<std::string_view, 30> k_effectEmitterKeys{
     "name", "count", "lifetime", "speed", "size", "color", "textureAssetId",
-    "startDelay", "emissionDuration", "emissionRate", "loop", "blend", "renderMode", "drag", "noise", "attractor"};
+    "startDelay", "emissionDuration", "emissionRate", "loop", "blend", "renderMode", "drag", "noise", "attractor",
+    "node", "transform", "light", "assetId", "particles", "modules",
+    "simulation", "atlas", "events", "shape", "surface", "budget", "modelAssetId", "materialAssetId"};
 using effectEmitterFields = std::array<std::string_view, k_effectEmitterKeys.size()>;
-constexpr std::array<std::string_view, 4> k_effectRenderModes{"sprite", "mesh", "trail", "ribbon"};
+constexpr std::array<std::string_view, 6> k_effectRenderModes{"sprite", "mesh", "trail", "ribbon", "beam", "ring"};
+constexpr std::array<std::string_view, 6> k_effectNodeKinds{"group", "emitter", "pointLight", "spotLight", "audio", "effect"};
 
 /// @brief UTF-8 の内容を保ったまま設定値の周囲にある ASCII 空白を除く
 std::string_view trim(std::string_view a_value) noexcept
@@ -780,8 +785,66 @@ Result<void> publish_metadata(IFileSystem &a_files, const Path &a_meta, std::str
 }
 } // namespace
 
+std::uint32_t effect_node_id(std::span<const EffectEmitterDesc> a_emitters, std::size_t a_index) noexcept
+{
+    if (a_index >= a_emitters.size() || a_emitters.size() > k_maxEffectEmittersPerAsset)
+    {
+        return 0;
+    }
+    if (const auto id = a_emitters[a_index].node.id; id != 0)
+    {
+        return id;
+    }
+    // 先頭から何番目の未採番ノードかを数え、後ろの行が既に使っている ID も飛ばす
+    std::array<bool, k_maxEffectEmittersPerAsset + 1> used{};
+    std::size_t ordinal = 0;
+    for (std::size_t index = 0; index < a_emitters.size(); ++index)
+    {
+        const auto id = a_emitters[index].node.id;
+        if (id == 0 && index <= a_index)
+        {
+            ++ordinal;
+        }
+        else if (id < used.size())
+        {
+            used[id] = true;
+        }
+    }
+    for (std::uint32_t candidate = 1; candidate < used.size(); ++candidate)
+    {
+        if (!used[candidate] && --ordinal == 0)
+        {
+            return candidate;
+        }
+    }
+    return 0;
+}
+
 Result<void> validate_effect_emitter(const EffectEmitterDesc &a_emitter)
 {
+    const auto &node = a_emitter.node;
+    const auto inRange = [](float a_value) { return -1.0e6f <= a_value && a_value <= 1.0e6f; };
+    const bool needsAsset = node.kind == EffectNodeKind::Audio || node.kind == EffectNodeKind::Effect;
+    if (static_cast<std::size_t>(node.kind) >= k_effectNodeKinds.size() ||
+        (node.id == 0 && node.parentId != 0) || (needsAsset ? !is_valid_asset_id(node.assetId) : !node.assetId.empty()) ||
+        (node.kind != EffectNodeKind::Emitter &&
+         (a_emitter.textureAssetId || a_emitter.modelAssetId || a_emitter.materialAssetId)) ||
+        !std::ranges::all_of(node.position, inRange) || !std::ranges::all_of(node.rotation, inRange) ||
+        !std::ranges::all_of(node.scale, [](float a_v) { return 0.001f <= a_v && a_v <= 1000.0f; }) ||
+        !(node.intensity >= 0.0f && node.intensity <= 100'000.0f && node.range > 0.0f && node.range <= 100'000.0f &&
+          node.coneAngle >= 1.0f && node.coneAngle <= 89.0f))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.node"});
+    }
+    if (!is_valid_effect_advanced_settings(a_emitter.advanced) ||
+        (node.kind != EffectNodeKind::Emitter && a_emitter.advanced != EffectAdvancedSettings{}))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.advanced"});
+    }
+    if (!is_valid_effect_particle_settings(a_emitter.particles) || !is_valid_effect_modules(a_emitter.modules))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.module"});
+    }
     if (a_emitter.count == 0 || a_emitter.count > k_maxEffectParticleCount ||
         !(0.0f < a_emitter.lifetime && a_emitter.lifetime <= k_maxEffectLifetime) ||
         !(0.0f <= a_emitter.speed && a_emitter.speed <= k_maxEffectSpeed) ||
@@ -790,6 +853,8 @@ Result<void> validate_effect_emitter(const EffectEmitterDesc &a_emitter)
         !is_valid_effect_motion(a_emitter.motion) || !is_valid_effect_render_mode(a_emitter.renderMode) ||
         !std::ranges::all_of(a_emitter.color, [](float a_value) { return 0.0f <= a_value && a_value <= 1.0f; }) ||
         (a_emitter.textureAssetId && !is_valid_asset_id(*a_emitter.textureAssetId)) ||
+        (a_emitter.modelAssetId && !is_valid_asset_id(*a_emitter.modelAssetId)) ||
+        (a_emitter.materialAssetId && !is_valid_asset_id(*a_emitter.materialAssetId)) ||
         a_emitter.name.empty() || a_emitter.name.size() > k_maxEffectEmitterNameBytes ||
         a_emitter.name != trim(a_emitter.name) || !is_valid_utf8_text(a_emitter.name) ||
         std::ranges::any_of(a_emitter.name, [](unsigned char a_byte) { return a_byte < 0x20 || a_byte == 0x7f; }))
@@ -813,7 +878,44 @@ Result<void> validate_effect_emitters(std::span<const EffectEmitterDesc> a_emitt
         {
             return valid;
         }
-        particles += emitter.count;
+        if (emitter.node.kind == EffectNodeKind::Emitter)
+        {
+            particles += emitter.count;
+        }
+        if (emitter.node.id != 0 &&
+            std::ranges::count_if(a_emitters, [&](const auto &a_item) { return a_item.node.id == emitter.node.id; }) > 1)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.duplicate_node"});
+        }
+        // 表示順に依存せず ID で親を辿る。Root へ到達できない経路は公開しない
+        auto parent = emitter.node.parentId;
+        for (std::size_t depth = 0; parent != 0; ++depth)
+        {
+            const auto found = std::ranges::find_if(a_emitters, [parent](const auto &a_item)
+            {
+                return a_item.node.id == parent;
+            });
+            if (found == a_emitters.end() || depth >= a_emitters.size() || parent == emitter.node.id)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.parent"});
+            }
+            parent = found->node.parentId;
+        }
+        // 発生元は Transform の親とは別に選べるため、イベントの循環も独立して検査する
+        auto source = emitter.advanced.eventSource;
+        for (std::size_t depth = 0; source != 0; ++depth)
+        {
+            const auto found = std::ranges::find_if(a_emitters, [source](const auto &a_item)
+            {
+                return a_item.node.id == source;
+            });
+            if (found == a_emitters.end() || found->node.kind != EffectNodeKind::Emitter ||
+                source == emitter.node.id || depth >= a_emitters.size())
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.event_source"});
+            }
+            source = found->advanced.eventSource;
+        }
     }
     return particles <= k_maxEffectParticlesPerAsset ? Result<void>::success()
         : Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.particle_limit"});
@@ -821,18 +923,62 @@ Result<void> validate_effect_emitters(std::span<const EffectEmitterDesc> a_emitt
 
 Result<void> validate_effect_asset(const EffectAsset &a_effect)
 {
+    for (const auto &entry : a_effect.emitters)
+    {
+        if (entry.node.kind == EffectNodeKind::Effect && entry.node.assetId == a_effect.assetId)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.circular_reference"});
+        }
+    }
     return is_valid_asset_id(a_effect.assetId) ? validate_effect_emitters(a_effect.emitters)
         : Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.asset_id"});
 }
 
 std::vector<std::string_view> effect_texture_asset_ids(const EffectAsset &a_effect)
 {
+    return effect_reference_asset_ids(a_effect, EffectNodeKind::Emitter);
+}
+
+std::vector<std::string_view> effect_reference_asset_ids(const EffectAsset &a_effect, EffectNodeKind a_kind)
+{
+    switch (a_kind)
+    {
+    case EffectNodeKind::Emitter:
+        return effect_reference_asset_ids(a_effect, AssetKind::Texture);
+    case EffectNodeKind::Effect:
+        return effect_reference_asset_ids(a_effect, AssetKind::Effect);
+    case EffectNodeKind::Audio:
+        return effect_reference_asset_ids(a_effect, AssetKind::Audio);
+    default:
+        return {};
+    }
+}
+
+std::vector<std::string_view> effect_reference_asset_ids(const EffectAsset &a_effect, AssetKind a_kind)
+{
     std::vector<std::string_view> ids;
     for (const auto &emitter : a_effect.emitters)
     {
-        if (emitter.textureAssetId)
+        if ((a_kind == AssetKind::Effect && emitter.node.kind == EffectNodeKind::Effect) ||
+            (a_kind == AssetKind::Audio && emitter.node.kind == EffectNodeKind::Audio))
+        {
+            ids.push_back(emitter.node.assetId);
+        }
+        if (emitter.node.kind != EffectNodeKind::Emitter)
+        {
+            continue;
+        }
+        if (a_kind == AssetKind::Texture && emitter.textureAssetId)
         {
             ids.push_back(*emitter.textureAssetId);
+        }
+        if (a_kind == AssetKind::Model && emitter.modelAssetId)
+        {
+            ids.push_back(*emitter.modelAssetId);
+        }
+        if (a_kind == AssetKind::Material && emitter.materialAssetId)
+        {
+            ids.push_back(*emitter.materialAssetId);
         }
     }
     std::ranges::sort(ids);
@@ -856,20 +1002,87 @@ bool read_definition_number(std::string_view a_value, T &a_target)
     return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
+/// @brief 数値列の各要素を出力先の型で復元し、余分な列と空列を拒否する
+template <typename... Values>
+bool read_effect_values(std::string_view a_text, Values &...a_values)
+{
+    std::size_t remaining = sizeof...(Values);
+    const auto read = [&](auto &a_value)
+    {
+        const auto separator = a_text.find(',');
+        if ((--remaining == 0) != (separator == std::string_view::npos))
+        {
+            return false;
+        }
+        const auto field = a_text.substr(0, separator);
+        if (remaining)
+        {
+            a_text.remove_prefix(separator + 1);
+        }
+        using valueType = std::remove_reference_t<decltype(a_value)>;
+        if constexpr (std::is_same_v<valueType, bool>)
+        {
+            a_value = field == "1";
+            return a_value || field == "0";
+        }
+        else if constexpr (std::is_same_v<valueType, EffectNodeKind>)
+        {
+            const auto found = std::ranges::find(k_effectNodeKinds, field);
+            a_value = static_cast<EffectNodeKind>(found - k_effectNodeKinds.begin());
+            return found != k_effectNodeKinds.end();
+        }
+        else
+        {
+            return read_definition_number(field, a_value);
+        }
+    };
+    return (read(a_values) && ...);
+}
+
+/// @brief 数値列を読み取り側と同じ型ごとの表現で出力する
+template <typename... Values>
+void append_effect_values(std::string &a_text, Values... a_values)
+{
+    const auto append = [&]<typename T>(T a_value)
+    {
+        if constexpr (std::is_same_v<T, float>)
+        {
+            append_float(a_text, a_value);
+        }
+        else if constexpr (std::is_same_v<T, EffectNodeKind>)
+        {
+            a_text += k_effectNodeKinds[static_cast<std::size_t>(a_value)];
+        }
+        else
+        {
+            a_text += std::to_string(a_value);
+        }
+        a_text += ',';
+    };
+    (append(a_values), ...);
+    a_text.back() = '\n';
+}
+
 /// @brief 各版で有効な設定だけを読み取り、必須項目の欠落を拒否する
-Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmitterDesc &a_emitter,
-                                 bool a_hasPlayback, bool a_hasName, bool a_hasBlend, bool a_hasMotion)
+Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmitterDesc &a_emitter, int a_version)
 {
     const auto &[name, count, lifetime, speed, size, color, textureId, startDelay,
-                 emissionDuration, emissionRate, loop, blend, renderMode, drag, noise, attractor] = a_fields;
+                 emissionDuration, emissionRate, loop, blend, renderMode, drag, noise, attractor,
+                 node, transform, light, assetId, particles, modules,
+                 simulation, atlas, events, shape, surface, budget, modelId, materialId] = a_fields;
+    if (a_version < 7 && (!simulation.empty() || !atlas.empty() || !events.empty() || !shape.empty() ||
+                          !surface.empty() || !budget.empty() || !modelId.empty() || !materialId.empty()))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.advanced_version"});
+    }
     const bool hasName = !name.empty();
-    if (hasName != a_hasName || !read_definition_number(count, a_emitter.count) ||
+    if (hasName != (a_version >= 3) || !read_definition_number(count, a_emitter.count) ||
         !read_definition_number(lifetime, a_emitter.lifetime) || !read_definition_number(speed, a_emitter.speed) ||
         !read_definition_number(size, a_emitter.size) || !read_base_color(color, a_emitter.color))
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.fields"});
     }
-    if (a_hasName)
+    if (hasName)
     {
         a_emitter.name = name;
     }
@@ -877,7 +1090,7 @@ Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmit
     {
         a_emitter.textureAssetId.emplace(textureId);
     }
-    if (a_hasPlayback)
+    if (a_version >= 2)
     {
         auto &playback = a_emitter.playback;
         if (!read_definition_number(startDelay, playback.startDelay) ||
@@ -892,12 +1105,12 @@ Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmit
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.playback_version"});
     }
-    if (a_hasBlend ? blend != "additive" && blend != "alpha" : !blend.empty())
+    if (a_version >= 4 ? blend != "additive" && blend != "alpha" : !blend.empty())
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.blend_mode"});
     }
     a_emitter.blendMode = blend == "alpha" ? EffectBlendMode::Alpha : EffectBlendMode::Additive;
-    if (a_hasMotion)
+    if (a_version >= 5)
     {
         const auto mode = std::ranges::find(k_effectRenderModes, renderMode);
         if (mode == k_effectRenderModes.end() ||
@@ -912,12 +1125,67 @@ Result<void> read_effect_emitter(const effectEmitterFields &a_fields, EffectEmit
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.motion_version"});
     }
+    if (a_version < 6)
+    {
+        if (!node.empty() || !transform.empty() || !light.empty() || !assetId.empty() || !particles.empty() ||
+            !modules.empty() || a_emitter.renderMode == EffectRenderMode::Beam ||
+            a_emitter.renderMode == EffectRenderMode::Ring)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.node_version"});
+        }
+        return Result<void>::success();
+    }
+    auto &n = a_emitter.node;
+    auto &p = a_emitter.particles;
+    if (!read_effect_values(node, n.id, n.parentId, n.kind, n.isEnabled, n.inheritPosition, n.inheritRotation,
+                            n.inheritScale, n.castsShadow) ||
+        !read_effect_values(transform, n.position[0], n.position[1], n.position[2], n.rotation[0], n.rotation[1],
+                            n.rotation[2], n.scale[0], n.scale[1], n.scale[2]) ||
+        !read_effect_values(light, n.intensity, n.range, n.coneAngle) ||
+        !read_effect_values(particles, p.gravity, p.spread, p.endSize, p.endOpacity, p.emissive, p.beamLength,
+                            p.ringRadius, p.spin, p.softness, p.jitter, p.collidesWithFloor, p.endTint[0],
+                            p.endTint[1], p.endTint[2]) || modules.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.node_fields"});
+    }
+    n.assetId = assetId;
+    auto stack = parse_effect_modules(modules);
+    if (!stack.has_value())
+    {
+        return Result<void>::failure(*stack.try_error());
+    }
+    a_emitter.modules = stack.take_value();
+    if (a_version >= 7)
+    {
+        auto &settings = a_emitter.advanced;
+        std::uint32_t trigger = 0;
+        if (!read_effect_values(simulation, settings.worldSpace, settings.depthCollision, settings.restitution) ||
+            !read_effect_values(atlas, settings.columns, settings.rows, settings.fps, settings.loopAtlas) ||
+            !read_effect_values(events, settings.eventSource, trigger, settings.childCount) ||
+            !read_effect_values(shape, settings.trailSeconds, settings.segments, settings.beamNoise,
+                                settings.beamFrequency, settings.endWidth) ||
+            !read_effect_values(surface, settings.softDistance, settings.distortion, settings.lighting) ||
+            !read_effect_values(budget, settings.lodStart, settings.lodEnd, settings.maxDistance,
+                                settings.boundsRadius, settings.priority))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.advanced_fields"});
+        }
+        settings.trigger = static_cast<EffectTrigger>(trigger);
+        if (!modelId.empty())
+        {
+            a_emitter.modelAssetId.emplace(modelId);
+        }
+        if (!materialId.empty())
+        {
+            a_emitter.materialAssetId.emplace(materialId);
+        }
+    }
     return Result<void>::success();
 }
 
 /// @brief 旧形式では空の Prefix を使い、複数 Emitter では同じ設定値を Index 付きで保存する
 void append_effect_emitter(std::string &a_text, const EffectEmitterDesc &a_emitter, std::string_view a_prefix,
-                           bool a_hasPlayback, bool a_hasBlend, bool a_hasMotion)
+                           int a_version)
 {
     const auto field = [&](std::string_view a_key)
     {
@@ -952,7 +1220,7 @@ void append_effect_emitter(std::string &a_text, const EffectEmitterDesc &a_emitt
         field("textureAssetId");
         a_text += *a_emitter.textureAssetId + '\n';
     }
-    if (a_hasPlayback)
+    if (a_version >= 2)
     {
         const auto &playback = a_emitter.playback;
         field("startDelay");
@@ -966,12 +1234,12 @@ void append_effect_emitter(std::string &a_text, const EffectEmitterDesc &a_emitt
         field("loop");
         a_text += playback.isLooping ? "true\n" : "false\n";
     }
-    if (a_hasBlend)
+    if (a_version >= 4)
     {
         field("blend");
         a_text += a_emitter.blendMode == EffectBlendMode::Alpha ? "alpha\n" : "additive\n";
     }
-    if (a_hasMotion)
+    if (a_version >= 5)
     {
         field("renderMode");
         a_text += k_effectRenderModes[static_cast<std::size_t>(a_emitter.renderMode)];
@@ -985,6 +1253,59 @@ void append_effect_emitter(std::string &a_text, const EffectEmitterDesc &a_emitt
         field("attractor");
         append_float(a_text, a_emitter.motion.attractor);
         a_text += '\n';
+    }
+    if (a_version >= 6)
+    {
+        const auto &n = a_emitter.node;
+        const auto &p = a_emitter.particles;
+        field("node");
+        append_effect_values(a_text, n.id, n.parentId, n.kind, n.isEnabled, n.inheritPosition, n.inheritRotation,
+                             n.inheritScale, n.castsShadow);
+        field("transform");
+        append_effect_values(a_text, n.position[0], n.position[1], n.position[2], n.rotation[0], n.rotation[1],
+                             n.rotation[2], n.scale[0], n.scale[1], n.scale[2]);
+        field("light");
+        append_effect_values(a_text, n.intensity, n.range, n.coneAngle);
+        if (!n.assetId.empty())
+        {
+            field("assetId");
+            a_text += n.assetId + '\n';
+        }
+        field("particles");
+        append_effect_values(a_text, p.gravity, p.spread, p.endSize, p.endOpacity, p.emissive, p.beamLength,
+                             p.ringRadius, p.spin, p.softness, p.jitter, p.collidesWithFloor, p.endTint[0],
+                             p.endTint[1], p.endTint[2]);
+        field("modules");
+        a_text += serialize_effect_modules(a_emitter.modules) + '\n';
+    }
+    if (a_version >= 7)
+    {
+        const auto &settings = a_emitter.advanced;
+        field("simulation");
+        append_effect_values(a_text, settings.worldSpace, settings.depthCollision, settings.restitution);
+        field("atlas");
+        append_effect_values(a_text, settings.columns, settings.rows, settings.fps, settings.loopAtlas);
+        field("events");
+        append_effect_values(a_text, settings.eventSource, static_cast<std::uint32_t>(settings.trigger),
+                             settings.childCount);
+        field("shape");
+        append_effect_values(a_text, settings.trailSeconds, settings.segments, settings.beamNoise,
+                             settings.beamFrequency, settings.endWidth);
+        field("surface");
+        append_effect_values(a_text, settings.softDistance, settings.distortion, settings.lighting);
+        field("budget");
+        append_effect_values(a_text, settings.lodStart, settings.lodEnd, settings.maxDistance,
+                             settings.boundsRadius, settings.priority);
+        if (a_emitter.modelAssetId)
+        {
+            field("modelAssetId");
+            a_text += *a_emitter.modelAssetId + '\n';
+        }
+        if (a_emitter.materialAssetId)
+        {
+            field("materialAssetId");
+            a_text += *a_emitter.materialAssetId + '\n';
+        }
     }
 }
 } // namespace
@@ -1026,17 +1347,15 @@ Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
         {
             return effectResult::failure(*read.try_error());
         }
-        const auto &[version, id, type, count] = fields;
-        const bool hasMotion = version == "5";
-        const bool hasBlend = hasMotion || version == "4";
-        const bool hasIndexedEmitters = hasBlend || version == "3";
-        if ((!hasIndexedEmitters && version != "1" && version != "2") || !is_valid_asset_id(id) ||
-            type != "Effect")
+        const auto &[format, id, type, count] = fields;
+        int version = 0;
+        if (format.size() != 1 || !read_definition_number(format, version) || version < 1 || version > 7 ||
+            !is_valid_asset_id(id) || type != "Effect")
         {
             return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.header"});
         }
         EffectAsset effect{std::string(id), std::move(a_source)};
-        if (hasIndexedEmitters)
+        if (version >= 3)
         {
             std::size_t emitterCount = 0;
             if (!read_definition_number(count, emitterCount) || emitterCount == 0 || emitterCount != indexedCount ||
@@ -1047,8 +1366,7 @@ Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
             effect.emitters.resize(emitterCount);
             for (std::size_t index = 0; index < emitterCount; ++index)
             {
-                const auto parsed = read_effect_emitter(indexed[index], effect.emitters[index], true, true,
-                                                         hasBlend, hasMotion);
+                const auto parsed = read_effect_emitter(indexed[index], effect.emitters[index], version);
                 if (!parsed.has_value())
                 {
                     return effectResult::failure(*parsed.try_error());
@@ -1061,7 +1379,7 @@ Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
             {
                 return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.emitter_version"});
             }
-            const auto parsed = read_effect_emitter(legacy, effect.emitters.front(), version == "2", false, false, false);
+            const auto parsed = read_effect_emitter(legacy, effect.emitters.front(), version);
             if (!parsed.has_value())
             {
                 return effectResult::failure(*parsed.try_error());
@@ -1079,7 +1397,17 @@ Result<EffectAsset> parse_effect_asset(std::string_view a_text, Path a_source)
 std::string serialize_effect_asset(const EffectAsset &a_effect)
 {
     // 従来形式で表現できる定義は保存しても旧版との互換性を維持する
-    const bool hasMotion = std::ranges::any_of(a_effect.emitters, [](const EffectEmitterDesc &a_emitter)
+    const bool hasAdvanced = std::ranges::any_of(a_effect.emitters, [](const EffectEmitterDesc &a_emitter)
+    {
+        return a_emitter.advanced != EffectAdvancedSettings{} || a_emitter.modelAssetId || a_emitter.materialAssetId;
+    });
+    const bool hasNodes = hasAdvanced || std::ranges::any_of(a_effect.emitters, [](const EffectEmitterDesc &a_emitter)
+    {
+        return a_emitter.node != EffectNodeSettings{} || a_emitter.particles != EffectParticleSettings{} ||
+               !a_emitter.modules.empty() || a_emitter.renderMode == EffectRenderMode::Beam ||
+               a_emitter.renderMode == EffectRenderMode::Ring;
+    });
+    const bool hasMotion = hasNodes || std::ranges::any_of(a_effect.emitters, [](const EffectEmitterDesc &a_emitter)
     {
         return a_emitter.motion != EffectMotion{} || a_emitter.renderMode != EffectRenderMode::Sprite;
     });
@@ -1090,19 +1418,19 @@ std::string serialize_effect_asset(const EffectAsset &a_effect)
     const bool hasIndexedEmitters =
         hasBlend || a_effect.emitters.size() != 1 || a_effect.emitters.front().name != k_defaultEffectEmitterName;
     const bool hasPlayback = hasIndexedEmitters || a_effect.emitters.front().playback != EffectPlayback{};
-    std::string text = "formatVersion=";
-    text += hasMotion ? "5\n" : hasBlend ? "4\n" : hasIndexedEmitters ? "3\n" : hasPlayback ? "2\n" : "1\n";
+    const int version = hasAdvanced ? 7 : hasNodes ? 6 : hasMotion ? 5 : hasBlend ? 4 : hasIndexedEmitters ? 3 :
+                        hasPlayback ? 2 : 1;
+    std::string text = "formatVersion=" + std::to_string(version) + '\n';
     text += "assetId=" + a_effect.assetId + "\ntype=Effect\n";
     if (!hasIndexedEmitters)
     {
-        append_effect_emitter(text, a_effect.emitters.front(), {}, hasPlayback, false, false);
+        append_effect_emitter(text, a_effect.emitters.front(), {}, version);
         return text;
     }
     text += "emitterCount=" + std::to_string(a_effect.emitters.size()) + '\n';
     for (std::size_t index = 0; index < a_effect.emitters.size(); ++index)
     {
-        append_effect_emitter(text, a_effect.emitters[index], "emitter." + std::to_string(index) + '.', true,
-                              hasBlend, hasMotion);
+        append_effect_emitter(text, a_effect.emitters[index], "emitter." + std::to_string(index) + '.', version);
     }
     return text;
 }
@@ -1378,6 +1706,73 @@ Result<void> verify_material_surface(const AssetCatalog &a_catalog, const Materi
     }
     return Result<void>::success();
 }
+/// @brief 保存候補で差し替えた後の全経路を確認し、参照元で初めて上限を超える場合も保存前に拒否する
+Result<void> validate_effect_links(const AssetCatalog &a_catalog, const EffectAsset *a_replacement = nullptr)
+{
+    const auto resolve = [&](const std::string &a_id)
+    {
+        return a_replacement && a_id == a_replacement->assetId
+                   ? Result<const EffectAsset *>::success(a_replacement)
+                   : a_catalog.effect(a_id);
+    };
+    for (const auto &entry : a_catalog.effects())
+    {
+        const auto &effect = a_replacement && entry.assetId == a_replacement->assetId ? *a_replacement : entry;
+        for (const auto id : effect_texture_asset_ids(effect))
+        {
+            const auto texture = a_catalog.texture(id);
+            if (!texture.has_value())
+            {
+                auto error = *texture.try_error();
+                error.operation += ": " + effect.source.utf8() + " [textureAssetId] -> " + std::string(id);
+                return Result<void>::failure(std::move(error));
+            }
+            if ((*texture.try_value())->isCube)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument,
+                    "AssetCatalog.effect_texture.requires_2d: " + effect.source.utf8() + " -> " + std::string(id)});
+            }
+        }
+        for (const auto id : effect_reference_asset_ids(effect, AssetKind::Model))
+        {
+            const auto model = a_catalog.model(id);
+            if (!model.has_value())
+            {
+                auto error = *model.try_error();
+                error.operation += ": " + effect.source.utf8() + " [modelAssetId] -> " + std::string(id);
+                return Result<void>::failure(std::move(error));
+            }
+        }
+        for (const auto id : effect_reference_asset_ids(effect, AssetKind::Material))
+        {
+            const auto material = a_catalog.material(id);
+            if (!material.has_value())
+            {
+                auto error = *material.try_error();
+                error.operation += ": " + effect.source.utf8() + " [materialAssetId] -> " + std::string(id);
+                return Result<void>::failure(std::move(error));
+            }
+        }
+        for (const auto id : effect_reference_asset_ids(effect, EffectNodeKind::Audio))
+        {
+            const auto audio = a_catalog.audio(id);
+            if (!audio.has_value())
+            {
+                auto error = *audio.try_error();
+                error.operation += ": " + effect.source.utf8() + " [audio] -> " + std::string(id);
+                return Result<void>::failure(std::move(error));
+            }
+        }
+        auto valid = detail::validate_effect_tree(effect, resolve);
+        if (!valid.has_value())
+        {
+            auto error = *valid.try_error();
+            error.operation += ": " + effect.source.utf8();
+            return Result<void>::failure(std::move(error));
+        }
+    }
+    return Result<void>::success();
+}
 } // namespace
 
 /// @brief 定義と依存を検証し、完成した索引だけを呼出元へ渡す
@@ -1421,18 +1816,10 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
                 return Result<AssetCatalog>::failure(*map.try_error());
             }
         }
-        for (const auto &effect : catalog.m_effects)
+        auto effectsValid = validate_effect_links(catalog);
+        if (!effectsValid.has_value())
         {
-            for (const auto textureId : effect_texture_asset_ids(effect))
-            {
-                const auto texture = catalog.texture(textureId);
-                if (!texture.has_value())
-                {
-                    auto error = *texture.try_error();
-                    error.operation += ": " + effect.source.utf8() + " [textureAssetId] -> " + std::string(textureId);
-                    return Result<AssetCatalog>::failure(std::move(error));
-                }
-            }
+            return Result<AssetCatalog>::failure(*effectsValid.try_error());
         }
         for (const auto &model : catalog.m_models)
         {
@@ -1493,6 +1880,10 @@ Result<void> AssetCatalog::lookup(const AssetId &a_id) const
         const auto found = audio(a_id.text());
         return found.has_value() ? Result<void>::success() : Result<void>::failure(*found.try_error());
     }
+    case AssetKind::Video:
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.video_requires_pack"});
+    case AssetKind::Font:
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.font_requires_pack"});
     case AssetKind::Effect:
     {
         const auto found = effect(a_id.text());
@@ -2159,6 +2550,26 @@ Result<EffectAsset> create_effect_asset(IFileSystem &a_files, const Path &a_cont
     }
 }
 
+Result<void> save_effect_module_library(IFileSystem &a_files, const Path &a_path,
+                                        std::span<const EffectModule> a_modules)
+{
+    try
+    {
+        if (!a_path.is_absolute() || !has_extension(a_path, ".cuefxmodule") || a_modules.empty() ||
+            !is_valid_effect_modules(a_modules))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectModule.library_arguments"});
+        }
+        // 既存のライブラリを上書きせず、全モジュールを書き終えたファイルだけを公開する
+        const auto text = "cuefxmodule=1\n" + serialize_effect_modules(a_modules) + '\n';
+        return publish_metadata(a_files, a_path, "modules", text);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "EffectModule.library_allocation"});
+    }
+}
+
 Result<void> save_effect_asset(IFileSystem &a_files, const Path &a_contentRoot, const EffectAsset &a_effect)
 {
     try
@@ -2182,15 +2593,16 @@ Result<void> save_effect_asset(IFileSystem &a_files, const Path &a_contentRoot, 
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "EffectAsset.definition_changed"});
         }
-        for (const auto textureId : effect_texture_asset_ids(a_effect))
+        auto links = validate_effect_links(*catalog.try_value(), &a_effect);
+        if (!links.has_value())
         {
-            const auto texture = catalog.try_value()->texture(textureId);
-            if (!texture.has_value())
-            {
-                return Result<void>::failure(*texture.try_error());
-            }
+            return links;
         }
         const auto text = serialize_effect_asset(a_effect);
+        if (text.size() > k_maxEffectAssetBytes)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "EffectAsset.size_limit"});
+        }
         const auto saved = a_files.replace_file(a_effect.source, std::as_bytes(std::span(text)));
         return saved.has_value() ? Result<void>::success() : Result<void>::failure(*saved.try_error());
     }

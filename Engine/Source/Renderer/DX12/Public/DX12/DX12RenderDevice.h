@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -11,6 +12,8 @@
 
 namespace cue::dx12
 {
+class DX12FrameGraphCache;
+
 /// @brief Device 作成時に優先する Adapter の種類
 enum class AdapterSelection
 {
@@ -84,5 +87,10 @@ private:
     bool m_isWarp = false;
     D3D_FEATURE_LEVEL m_featureLevel = {};
     GraphicsVersion m_shaderModel;
+
+    // Device をまたぐ配置再利用を禁止し、本体より先に未使用の Heap を解放する
+    friend class DX12FrameGraphResources;
+    std::mutex m_graphCacheMutex;
+    std::shared_ptr<DX12FrameGraphCache> m_graphCache;
 };
 } // namespace cue::dx12

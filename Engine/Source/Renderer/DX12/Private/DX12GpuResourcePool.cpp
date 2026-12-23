@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,7 @@
 #include <DX12/DX12GpuResource.h>
 #include <DX12/DX12PlacedResourceAllocator.h>
 #include <DX12/DX12RenderDevice.h>
+#include <DX12/DX12ViewManager.h>
 #include <Platform/Diagnostics.h>
 
 namespace cue::dx12
@@ -41,6 +45,76 @@ Result<std::uint64_t> next_pool_id()
     }
     return Result<std::uint64_t>::success(id);
 }
+
+/// @brief 名前は登録時だけ所有し、検索時は一時文字列を確保しない
+struct FrameNameLess final
+{
+    using is_transparent = void;
+    using lookupKey = std::pair<std::uint32_t, std::string_view>;
+
+    /// @brief 名前の一致は同じ Frame 枠の中だけで判定する
+    [[nodiscard]] bool operator()(lookupKey a_left, lookupKey a_right) const noexcept
+    {
+        return a_left < a_right;
+    }
+};
+
+/// @brief Pool の Mutex 内で非所有 Handle と Slot からの逆引きを一緒に管理する
+template <class Handle>
+class FrameNames final
+{
+    using nameIndex = std::map<std::pair<std::uint32_t, std::string>, Handle, FrameNameLess>;
+
+  public:
+    using registration = std::optional<typename nameIndex::iterator>;
+
+    /// @brief 重複や確保失敗では既存の登録を変更しない
+    [[nodiscard]] Result<void> add(registration &a_registration, Handle a_handle, std::string_view a_name,
+                                   std::uint32_t a_frameIndex)
+    {
+        if (a_name.empty() || a_name.find('\0') != std::string_view::npos)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.name.invalid"});
+        }
+        if (a_registration || m_index.contains(FrameNameLess::lookupKey{a_frameIndex, a_name}))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "DX12GpuResourcePool.name.duplicate"});
+        }
+        try
+        {
+            a_registration = m_index.emplace(std::make_pair(a_frameIndex, std::string(a_name)), a_handle).first;
+            return Result<void>::success();
+        }
+        catch (const std::bad_alloc &)
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "DX12GpuResourcePool.name.allocation"});
+        }
+    }
+
+    /// @brief 枠を循環させず、指定された組だけを取得する
+    [[nodiscard]] Result<Handle> find(std::string_view a_name, std::uint32_t a_frameIndex) const
+    {
+        const auto entry = m_index.find(FrameNameLess::lookupKey{a_frameIndex, a_name});
+        if (entry == m_index.end())
+        {
+            return Result<Handle>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.name.missing"});
+        }
+        return Result<Handle>::success(entry->second);
+    }
+
+    /// @brief View の返却または Resource の退役が確定した時点で名前を再利用可能にする
+    void remove(registration &a_registration)
+    {
+        if (a_registration)
+        {
+            m_index.erase(*a_registration);
+            a_registration.reset();
+        }
+    }
+
+  private:
+    nameIndex m_index;
+};
 } // namespace
 
 /// @brief Pool 破棄後も Lease と GPU Completion の寿命を維持する
@@ -52,14 +126,32 @@ struct DX12GpuResourcePool::State final
         std::shared_ptr<ICommandCompletion> completion;
     };
 
+    struct View final
+    {
+        std::uint64_t id;
+        DX12ViewHandle native;
+        FrameNames<GpuViewHandle>::registration name;
+    };
+
     struct Slot final
     {
         std::unique_ptr<DX12GpuResource> resource;
         std::vector<PendingUse> pending;
+        std::vector<View> views;
         std::uint64_t generation = 1;
         std::size_t activeReaders = 0;
         bool hasActiveWriter = false;
         bool isRetired = false;
+        // Color の Texture2D は Native 形式だけでは RHI の SRV 許可を復元できない
+        bool isShaderReadable = true;
+        FrameNames<GpuResourceHandle>::registration name;
+
+        /// @brief 所有 Resource の検証後も Slot の再利用や同一 Heap 内での種別の取り違えを拒否する
+        [[nodiscard]] auto find_view(GpuViewHandle a_view)
+        {
+            return std::find_if(views.begin(), views.end(), [&](const View &a_entry)
+                                { return a_entry.id == a_view.viewId && a_entry.native.type == a_view.type; });
+        }
     };
 
     /// @brief 未確認の GPU 作業を待ち、失敗時は未完了 Resource の解放を防ぐ
@@ -78,6 +170,30 @@ struct DX12GpuResourcePool::State final
                 }
             }
         }
+        auto released = release_all_views_locked();
+        if (!released.has_value())
+        {
+            report_log_error("DX12GpuResourcePool", *released.try_error(), LogLevel::Error);
+        }
+    }
+
+    /// @brief 通常停止と最後の Lease の破棄で、全 GPU 完了後に Resource より先に View を返す
+    [[nodiscard]] Result<void> release_all_views_locked()
+    {
+        for (auto &slot : slots)
+        {
+            while (!slot.views.empty())
+            {
+                auto result = manager->release(slot.views.back().native);
+                if (!result.has_value())
+                {
+                    return result;
+                }
+                viewNames.remove(slot.views.back().name);
+                slot.views.pop_back();
+            }
+        }
+        return Result<void>::success();
     }
 
     /// @brief Handle の Pool、世代、貸出状態を Mutex 保持中に確認する
@@ -143,6 +259,10 @@ struct DX12GpuResourcePool::State final
 
     std::mutex mutex;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
+    std::shared_ptr<DX12ViewManager> manager;
+    std::uint64_t nextViewId = 1;
+    FrameNames<GpuResourceHandle> resourceNames;
+    FrameNames<GpuViewHandle> viewNames;
     std::vector<Slot> slots;
     std::vector<std::uint32_t> freeSlots;
     std::uint64_t poolId = 0;
@@ -152,6 +272,8 @@ struct DX12GpuResourcePool::State final
 /// @brief 借用期間に Resource を保持し、提出済み Completion を Slot へ登録する
 class DX12GpuResourcePool::Lease final : public IGpuResourceLease
 {
+    friend class DX12GpuResourcePool;
+
 public:
     /// @brief Pool の共有状態と借用中 Resource を保持する
     Lease(std::shared_ptr<State> a_state, std::uint32_t a_index, DX12GpuResource* a_resource,
@@ -222,10 +344,11 @@ DX12GpuResourcePool::DX12GpuResourcePool(CreateToken) noexcept
 }
 
 /// @brief Device の参照と Pool 固有 ID を持つ共有状態を作る
-Result<std::unique_ptr<DX12GpuResourcePool>> DX12GpuResourcePool::create(DX12RenderDevice& a_device)
+Result<std::unique_ptr<DX12GpuResourcePool>> DX12GpuResourcePool::create(
+    DX12RenderDevice& a_device, std::shared_ptr<DX12ViewManager> a_views)
 {
     using PoolResult = Result<std::unique_ptr<DX12GpuResourcePool>>;
-    if (!a_device.device())
+    if (!a_device.device() || (a_views && a_views->device() != a_device.device()))
     {
         return PoolResult::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.create.device"});
     }
@@ -239,6 +362,7 @@ Result<std::unique_ptr<DX12GpuResourcePool>> DX12GpuResourcePool::create(DX12Ren
         auto pool = std::make_unique<DX12GpuResourcePool>(CreateToken{});
         pool->m_state = std::make_shared<State>();
         pool->m_state->device = a_device.device();
+        pool->m_state->manager = std::move(a_views);
         pool->m_state->poolId = idResult.take_value();
         // 一時資源と Alias 用の Placed Heap 管理を Pool に接続する
         auto allocatorResult = DX12PlacedResourceAllocator::create(a_device);
@@ -293,6 +417,171 @@ Result<GpuResourceHandle> DX12GpuResourcePool::create_buffer(GpuBufferDesc a_des
     }
 }
 
+/// @brief 検証済みの世代だけを名前から参照可能にする
+Result<void> DX12GpuResourcePool::register_resource_name(GpuResourceHandle a_handle, std::string_view a_name,
+                                                         std::uint32_t a_frameIndex)
+{
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->isClosed || !m_state->is_current_locked(a_handle))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.name.resource"});
+    }
+    return m_state->resourceNames.add(m_state->slots[a_handle.index].name, a_handle, a_name, a_frameIndex);
+}
+
+/// @brief 名前による検索では Lease を取得せず、退役時に登録を外す
+Result<GpuResourceHandle> DX12GpuResourcePool::find_resource(std::string_view a_name, std::uint32_t a_frameIndex) const
+{
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->isClosed)
+    {
+        return Result<GpuResourceHandle>::failure({ErrorCategory::InvalidState, "DX12GpuResourcePool.name.closed"});
+    }
+    return m_state->resourceNames.find(a_name, a_frameIndex);
+}
+
+/// @brief Resource の世代、View の種別と ID をすべて確認して登録する
+Result<void> DX12GpuResourcePool::register_view_name(GpuViewHandle a_handle, std::string_view a_name,
+                                                     std::uint32_t a_frameIndex)
+{
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->isClosed || !m_state->is_current_locked(a_handle.resource))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.name.owner"});
+    }
+    auto &slot = m_state->slots[a_handle.resource.index];
+    const auto entry = slot.find_view(a_handle);
+    if (entry == slot.views.end())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.name.view"});
+    }
+    return m_state->viewNames.add(entry->name, a_handle, a_name, a_frameIndex);
+}
+
+/// @brief Resource と同名でも View の索引から独立して検索する
+Result<GpuViewHandle> DX12GpuResourcePool::find_view(std::string_view a_name, std::uint32_t a_frameIndex) const
+{
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->isClosed)
+    {
+        return Result<GpuViewHandle>::failure({ErrorCategory::InvalidState, "DX12GpuResourcePool.name.closed"});
+    }
+    return m_state->viewNames.find(a_name, a_frameIndex);
+}
+
+/// @brief 検証と登録の間に世代が変わらないよう、Resource の Mutex 内で View を生成する
+template <class Factory>
+Result<GpuViewHandle> DX12GpuResourcePool::create_view(GpuResourceHandle a_resource, Factory a_factory)
+{
+    using viewResult = Result<GpuViewHandle>;
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->isClosed || !m_state->manager || m_state->nextViewId == 0)
+    {
+        return viewResult::failure({ErrorCategory::InvalidState, "DX12GpuResourcePool.create_view.unavailable"});
+    }
+    if (!m_state->is_current_locked(a_resource))
+    {
+        return viewResult::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.create_view.owner"});
+    }
+    auto &slot = m_state->slots[a_resource.index];
+    try
+    {
+        // Native View の生成後には登録用の確保を行わず、失敗しても Slot を漏らさない
+        slot.views.reserve(slot.views.size() + 1);
+        auto created = a_factory(*m_state->manager, slot);
+        if (!created.has_value())
+        {
+            return viewResult::failure(*created.try_error());
+        }
+        const auto native = created.take_value();
+        const auto id = m_state->nextViewId++;
+        slot.views.push_back({id, native, {}});
+        return viewResult::success({a_resource, native.type, id});
+    }
+    catch (const std::bad_alloc &)
+    {
+        return viewResult::failure({ErrorCategory::PlatformFailure, "DX12GpuResourcePool.create_view.allocation"});
+    }
+}
+
+/// @brief Buffer の範囲検証と Native Descriptor の生成を Manager に委ねる
+Result<GpuViewHandle> DX12GpuResourcePool::create_buffer_view(GpuResourceHandle a_resource, GpuBufferViewDesc a_desc)
+{
+    return create_view(a_resource, [&](DX12ViewManager &a_manager, const State::Slot &a_owner)
+                       { return a_manager.create_buffer_view(*a_owner.resource, a_desc); });
+}
+
+/// @brief FrameGraph と同じ Texture の範囲検証と Descriptor 生成を使う
+Result<GpuViewHandle> DX12GpuResourcePool::create_texture_view(GpuResourceHandle a_resource, GpuViewType a_type,
+                                                               GpuTextureRange a_range)
+{
+    return create_view(a_resource,
+                       [&](DX12ViewManager &a_manager, const State::Slot &a_owner)
+                       {
+                           if (a_type == GpuViewType::ShaderResource && !a_owner.isShaderReadable)
+                           {
+                               return Result<DX12ViewHandle>::failure(
+                                   {ErrorCategory::InvalidArgument, "DX12GpuResourcePool.texture.srv"});
+                           }
+                           return a_manager.create_view(*a_owner.resource->resource(), a_type,
+                                                        {DXGI_FORMAT_UNKNOWN, a_range.firstMip, a_range.mipCount,
+                                                         a_range.firstSlice, a_range.sliceCount});
+                       });
+}
+
+/// @brief 提出前の Lease と所有者を照合し、同じ Lease の完了点で View も保護する
+Result<DX12ViewBinding> DX12GpuResourcePool::borrow_view(const IGpuResourceLease &a_lease, GpuViewHandle a_view) const
+{
+    using bindingResult = Result<DX12ViewBinding>;
+    const auto *lease = dynamic_cast<const Lease *>(&a_lease);
+    std::lock_guard lock(m_state->mutex);
+    if (!lease || lease->m_state != m_state || lease->m_index != a_view.resource.index || lease->m_isSubmitted ||
+        m_state->isClosed || !m_state->is_current_locked(a_view.resource))
+    {
+        return bindingResult::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.borrow_view.lease"});
+    }
+    auto &slot = m_state->slots[a_view.resource.index];
+    const auto entry = slot.find_view(a_view);
+    const bool isReadOnly = a_view.type == GpuViewType::ShaderResource || a_view.type == GpuViewType::ConstantBuffer;
+    if (entry == slot.views.end() || (!isReadOnly && lease->m_access != GpuResourceAccess::Write))
+    {
+        return bindingResult::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.borrow_view.access"});
+    }
+    return m_state->manager->borrow_binding(entry->native);
+}
+
+/// @brief 未提出の借用と提出済みの全 Queue の完了を確認するまで Descriptor を再利用しない
+Result<void> DX12GpuResourcePool::release_view(GpuViewHandle a_view)
+{
+    std::lock_guard lock(m_state->mutex);
+    if (m_state->isClosed || !m_state->is_current_locked(a_view.resource))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.release_view.owner"});
+    }
+    auto &slot = m_state->slots[a_view.resource.index];
+    const auto entry = slot.find_view(a_view);
+    if (entry == slot.views.end())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.release_view.handle"});
+    }
+    auto collected = State::collect_completed_uses_locked(slot);
+    if (!collected.has_value())
+    {
+        return collected;
+    }
+    if (slot.activeReaders != 0 || slot.hasActiveWriter || !slot.pending.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12GpuResourcePool.release_view.busy"});
+    }
+    auto released = m_state->manager->release(entry->native);
+    if (released.has_value())
+    {
+        m_state->viewNames.remove(entry->name);
+        slot.views.erase(entry);
+    }
+    return released;
+}
+
 /// @brief 一次元 Texture を作成して Pool の Slot に収める
 Result<GpuResourceHandle> DX12GpuResourcePool::create_texture1d(GpuTexture1DDesc a_desc)
 {
@@ -308,11 +597,13 @@ Result<GpuResourceHandle> DX12GpuResourcePool::create_texture3d(GpuTexture3DDesc
 /// @brief 二次元 Texture を作成して Pool の Slot に収める
 Result<GpuResourceHandle> DX12GpuResourcePool::create_texture2d(GpuTexture2DDesc a_desc)
 {
-    return create_texture([&](ID3D12Device &a_device) { return DX12GpuResource::create_texture2d(a_device, a_desc); });
+    return create_texture([&](ID3D12Device &a_device) { return DX12GpuResource::create_texture2d(a_device, a_desc); },
+                          a_desc.isShaderReadable);
 }
 
 /// @brief Native 生成中は Lock を放し、登録時に停止状態を再検証する
-template <class Factory> Result<GpuResourceHandle> DX12GpuResourcePool::create_texture(Factory a_factory)
+template <class Factory>
+Result<GpuResourceHandle> DX12GpuResourcePool::create_texture(Factory a_factory, bool a_isShaderReadable)
 {
     {
         std::lock_guard lock(m_state->mutex);
@@ -330,7 +621,7 @@ template <class Factory> Result<GpuResourceHandle> DX12GpuResourcePool::create_t
         {
             return Result<GpuResourceHandle>::failure(*resourceResult.try_error());
         }
-        return insert_resource(resourceResult.take_value());
+        return insert_resource(resourceResult.take_value(), a_isShaderReadable);
     }
     catch (const std::bad_alloc&)
     {
@@ -375,7 +666,7 @@ Result<GpuResourceHandle> DX12GpuResourcePool::create_transient_texture2d(GpuTex
     {
         return Result<GpuResourceHandle>::failure(*resourceResult.try_error());
     }
-    return insert_resource(resourceResult.take_value());
+    return insert_resource(resourceResult.take_value(), a_desc.isShaderReadable);
 }
 
 /// @brief 同じ Placed 領域の Buffer 群を失敗時にまとめて Rollback する
@@ -417,7 +708,7 @@ Result<std::vector<GpuResourceHandle>> DX12GpuResourcePool::create_alias_texture
     {
         return Result<std::vector<GpuResourceHandle>>::failure(*result.try_error());
     }
-    return insert_resources(result.take_value());
+    return insert_resources(result.take_value(), a_descs);
 }
 
 /// @brief 世代を検証し、GPU 利用と CPU 記録の競合を防ぐ Lease を貸す
@@ -576,12 +867,17 @@ Result<void> DX12GpuResourcePool::retire(GpuResourceHandle a_handle)
         return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.retire.handle"});
     }
     State::Slot& slot = m_state->slots[a_handle.index];
+    if (!slot.views.empty())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12GpuResourcePool.retire.live_views"});
+    }
     // 完了確認が失敗したときに、退役を拒否した Handle の世代を進めない
     auto collected = State::collect_completed_uses_locked(slot);
     if (!collected.has_value())
     {
         return collected;
     }
+    m_state->resourceNames.remove(slot.name);
     slot.isRetired = true;
     if (slot.generation < (std::numeric_limits<std::uint64_t>::max)())
     {
@@ -646,13 +942,23 @@ Result<void> DX12GpuResourcePool::shutdown()
             }
         }
     }
+    auto released = m_state->release_all_views_locked();
+    if (!released.has_value())
+    {
+        return released;
+    }
+    for (auto &slot : m_state->slots)
+    {
+        m_state->resourceNames.remove(slot.name);
+    }
     m_state->slots.clear();
     m_state->freeSlots.clear();
     return Result<void>::success();
 }
 
 /// @brief 生成した Resource を再利用可能な Slot または新規 Slot に収める
-Result<GpuResourceHandle> DX12GpuResourcePool::insert_resource(std::unique_ptr<DX12GpuResource> a_resource)
+Result<GpuResourceHandle> DX12GpuResourcePool::insert_resource(std::unique_ptr<DX12GpuResource> a_resource,
+                                                              bool a_isShaderReadable)
 {
     std::lock_guard lock(m_state->mutex);
     if (m_state->isClosed)
@@ -696,14 +1002,19 @@ Result<GpuResourceHandle> DX12GpuResourcePool::insert_resource(std::unique_ptr<D
     State::Slot& slot = m_state->slots[index];
     slot.resource = std::move(a_resource);
     slot.isRetired = false;
+    slot.isShaderReadable = a_isShaderReadable;
     return Result<GpuResourceHandle>::success({index, slot.generation, m_state->poolId});
 }
 
 /// @brief Group 内の一部だけが Pool に残らないよう Handle をまとめて登録する
 Result<std::vector<GpuResourceHandle>> DX12GpuResourcePool::insert_resources(
-    std::vector<std::unique_ptr<DX12GpuResource>> a_resources)
+    std::vector<std::unique_ptr<DX12GpuResource>> a_resources, std::span<const GpuTexture2DDesc> a_textures)
 {
     using HandlesResult = Result<std::vector<GpuResourceHandle>>;
+    if (!a_textures.empty() && a_textures.size() != a_resources.size())
+    {
+        return HandlesResult::failure({ErrorCategory::InvalidArgument, "DX12GpuResourcePool.insert_resources.count"});
+    }
     std::vector<GpuResourceHandle> handles;
     try
     {
@@ -717,7 +1028,8 @@ Result<std::vector<GpuResourceHandle>> DX12GpuResourcePool::insert_resources(
     for (auto& resource : a_resources)
     {
         // 一括生成した実体を順に Handle へ変換する
-        auto result = insert_resource(std::move(resource));
+        const bool isShaderReadable = a_textures.empty() || a_textures[handles.size()].isShaderReadable;
+        auto result = insert_resource(std::move(resource), isShaderReadable);
         if (!result.has_value())
         {
             const auto error = *result.try_error();

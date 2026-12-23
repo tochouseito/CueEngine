@@ -39,6 +39,7 @@ struct SceneMeshDescriptor final
     std::optional<std::uint32_t> modelMeshIndex;
     std::optional<AnimationPlayback> animation;
     std::optional<AnimationLocomotion> locomotion;
+    std::vector<AnimationMarker> animationMarkers;
 };
 
 /// @brief 保存用 Material の永続参照。描画テーブルの一時番号は含めない

@@ -145,4 +145,57 @@ template <detail::scriptTableRow Row> class ScriptTable final
     std::string m_id;
     std::uint64_t m_world;
 };
+
+/// @brief 現在 Cook 可能な翻訳表の列。ゲームは Editor の言語とは独立して選択する
+enum class GameLanguage
+{
+    Japanese,
+    English,
+};
+
+/// @brief 読み込み済み翻訳表の ID とゲーム用言語を所有する。World の Callback 内だけで照会する
+/// World や描画先ごとに別の値を持てる。言語変更は再読込せず、次回の照会から適用する
+class GameLocalization final
+{
+  public:
+    /// @brief open_table で型を検証済みの翻訳表を受け取り、日本語を既定にする
+    explicit GameLocalization(ScriptTable<ItemNameRow> a_names) : m_names(std::move(a_names))
+    {
+    }
+
+    /// @brief 未対応の言語なら設定を変更せずに Script エラーを返す
+    void set_language(GameLanguage a_language)
+    {
+        if (a_language != GameLanguage::Japanese && a_language != GameLanguage::English)
+        {
+            throw Error{ErrorCategory::InvalidArgument, "Script.game_language"};
+        }
+        m_language = a_language;
+    }
+
+    /// @brief 翻訳の欠損で代替言語が使われた場合も選択中の言語を返す
+    [[nodiscard]] GameLanguage language() const noexcept
+    {
+        return m_language;
+    }
+
+    /// @brief 英語がなければ日本語、キーがなければ指定文またはキーを返す。表の失効や不正 ID は伝播する
+    [[nodiscard]] std::string text(std::string_view a_key, std::string_view a_fallback = {}) const
+    {
+        auto row = m_names.find(a_key);
+        if (!row)
+        {
+            return std::string(a_fallback.empty() ? a_key : a_fallback);
+        }
+        if (m_language == GameLanguage::English && row->en && !row->en->empty())
+        {
+            return std::move(*row->en);
+        }
+        return std::move(row->ja);
+    }
+
+  private:
+    ScriptTable<ItemNameRow> m_names;
+    GameLanguage m_language = GameLanguage::Japanese;
+};
 } // namespace cue

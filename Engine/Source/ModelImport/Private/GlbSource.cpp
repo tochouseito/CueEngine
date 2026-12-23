@@ -1,6 +1,7 @@
 #include "GlbSource.h"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #include <assimp/GltfMaterial.h>
@@ -343,6 +345,188 @@ bool read_skin_node(std::string_view a_node, GlbSkinNode &a_output)
     return true;
 }
 
+/// @brief GLB の BIN Chunk 内だけから、補間用の密な FLOAT Accessor を読む
+struct GlbAnimationData final
+{
+    std::span<const std::byte> binary;
+    std::vector<std::string_view> accessors;
+    std::vector<std::string_view> views;
+
+    /// @brief JSON Token は import の間だけ借りる
+    bool initialize(std::string_view a_json, std::span<const std::byte> a_binary)
+    {
+        binary = a_binary;
+        return visit_json_array(json_member(a_json, "bufferViews"), [&](std::string_view a_view)
+        {
+            views.push_back(a_view);
+            return true;
+        }) && visit_json_array(json_member(a_json, "accessors"), [&](std::string_view a_accessor)
+        {
+            accessors.push_back(a_accessor);
+            return true;
+        });
+    }
+
+    /// @brief 各要素の幅と Offset を検証し、参照範囲だけを返す
+    [[nodiscard]] std::span<const std::byte> read(std::optional<std::uint32_t> a_index,
+                                                  std::string_view a_type, std::size_t a_width) const
+    {
+        if (!a_index || *a_index >= accessors.size())
+        {
+            return {};
+        }
+        const auto accessor = accessors[*a_index];
+        const auto viewId = json_index(json_member(accessor, "bufferView"));
+        const auto count = json_index(json_member(accessor, "count"));
+        if (!viewId || *viewId >= views.size() || !count || !*count ||
+            !json_equals(json_member(accessor, "type"), a_type) ||
+            json_index(json_member(accessor, "componentType")) != 5126 ||
+            !json_member(accessor, "sparse").empty())
+        {
+            return {};
+        }
+        const auto view = views[*viewId];
+        const auto length = json_index(json_member(view, "byteLength"));
+        const auto offset = [](std::string_view a_item)
+        {
+            const auto token = json_member(a_item, "byteOffset");
+            return token.empty() ? std::optional<std::uint32_t>(0) : json_index(token);
+        };
+        const auto start = offset(view);
+        const auto position = offset(accessor);
+        if (!start || !position || !length || *start % 4 != 0 || *position % 4 != 0 ||
+            json_index(json_member(view, "buffer")) != 0 || !json_member(view, "byteStride").empty() ||
+            *start > binary.size() || *length > binary.size() - *start || *position > *length ||
+            *count > (*length - *position) / a_width)
+        {
+            return {};
+        }
+        return binary.subspan(std::size_t{*start} + *position, std::size_t{*count} * a_width);
+    }
+};
+
+/// @brief 接線は微分値をそのまま保持し、Quaternion の中心値だけを正規化する
+template <typename T>
+bool read_custom_keys(const GlbAnimationData &a_data, std::string_view a_sampler, AnimationInterpolation a_method,
+                      std::vector<AnimationKey<T>> &a_keys, AnimationCurve<T> &a_curve)
+{
+    constexpr bool k_rotation = std::is_same_v<T, math::floatQuaternion>;
+    constexpr auto k_width = (k_rotation ? 4u : 3u) * sizeof(float);
+    auto input = a_data.read(json_index(json_member(a_sampler, "input")), "SCALAR", sizeof(float));
+    auto output = a_data.read(json_index(json_member(a_sampler, "output")), k_rotation ? "VEC4" : "VEC3", k_width);
+    const auto count = input.size() / sizeof(float);
+    const bool isCubic = a_method == AnimationInterpolation::CubicSpline;
+    if (count == 0 || (isCubic && count < 2) || output.size() / k_width != count * (isCubic ? 3 : 1) || !a_keys.empty())
+    {
+        return false;
+    }
+    const auto scalar = [](std::span<const std::byte> &a_bytes)
+    {
+        const auto value = std::bit_cast<float>(read_little_u32(a_bytes));
+        a_bytes = a_bytes.subspan(sizeof(float));
+        return value;
+    };
+    const auto readValue = [&]()
+    {
+        T value{};
+        value.x = scalar(output);
+        value.y = scalar(output);
+        value.z = scalar(output);
+        if constexpr (k_rotation)
+        {
+            value.w = scalar(output);
+        }
+        return value;
+    };
+    a_curve.interpolation = a_method;
+    a_keys.reserve(count);
+    if (isCubic)
+    {
+        a_curve.tangents.reserve(count);
+    }
+    while (!input.empty())
+    {
+        const auto time = scalar(input);
+        const auto incoming = isCubic ? readValue() : T{};
+        auto value = readValue();
+        if (!std::isfinite(time) || time < 0.0f || (!a_keys.empty() && time <= a_keys.back().timeSeconds) ||
+            !math::is_finite(value))
+        {
+            return false;
+        }
+        if constexpr (k_rotation)
+        {
+            auto unit = math::normalize(value);
+            if (!unit.has_value())
+            {
+                return false;
+            }
+            value = unit.take_value();
+        }
+        a_keys.push_back({time, value});
+        if (isCubic)
+        {
+            a_curve.tangents.push_back({incoming, readValue()});
+        }
+    }
+    return a_curve.is_valid(a_keys.size());
+}
+
+/// @brief Assimp の線形補間経路を保ち、STEP / CUBICSPLINE の元 Key を Node と属性で対応付ける
+bool read_animation_curves(std::string_view a_json, std::string_view a_animation,
+                           std::span<const std::byte> a_binary, GlbAnimationData &a_data, GlbSkinSource &a_skin)
+{
+    std::vector<std::string_view> samplers;
+    if (!visit_json_array(json_member(a_animation, "samplers"), [&](std::string_view a_sampler)
+    {
+        samplers.push_back(a_sampler);
+        const auto method = json_member(a_sampler, "interpolation");
+        return method.empty() || json_equals(method, "LINEAR") || json_equals(method, "STEP") ||
+               json_equals(method, "CUBICSPLINE");
+    }) || samplers.empty())
+    {
+        return false;
+    }
+    auto &curves = a_skin.curves.emplace_back();
+    return visit_json_array(json_member(a_animation, "channels"), [&](std::string_view a_channel)
+    {
+        const auto id = json_index(json_member(a_channel, "sampler"));
+        if (!id || *id >= samplers.size())
+        {
+            return false;
+        }
+        const auto sampler = samplers[*id];
+        const auto method = json_member(sampler, "interpolation");
+        if (method.empty() || json_equals(method, "LINEAR"))
+        {
+            return true;
+        }
+        if (a_data.accessors.empty() && !a_data.initialize(a_json, a_binary))
+        {
+            return false;
+        }
+        const auto mode = json_equals(method, "STEP") ? AnimationInterpolation::Step
+                                                       : AnimationInterpolation::CubicSpline;
+        const auto target = json_member(a_channel, "target");
+        const auto node = json_index(json_member(target, "node"));
+        if (!node || *node >= a_skin.nodes.size())
+        {
+            return false;
+        }
+        const auto path = json_member(target, "path");
+        auto &track = curves[*node];
+        if (json_equals(path, "translation"))
+        {
+            return read_custom_keys(a_data, sampler, mode, track.translations, track.translationCurve);
+        }
+        if (json_equals(path, "rotation"))
+        {
+            return read_custom_keys(a_data, sampler, mode, track.rotations, track.rotationCurve);
+        }
+        return json_equals(path, "scale") && read_custom_keys(a_data, sampler, mode, track.scales, track.scaleCurve);
+    });
+}
+
 /// @brief Assimp が Joint 数の行列を読む前に、逆バインド Accessor の型と件数を確認する
 bool has_inverse_bind_accessor(std::string_view a_json, std::uint32_t a_accessor, std::size_t a_jointCount)
 {
@@ -362,7 +546,7 @@ bool has_inverse_bind_accessor(std::string_view a_json, std::uint32_t a_accessor
 }
 
 /// @brief 1 Skin の関節番号と Scene の順序を保存し、Assimp が表現を失う補間方式を先に検出する
-Result<GlbSkinSource> read_skin_source(std::string_view a_json)
+Result<GlbSkinSource> read_skin_source(std::string_view a_json, std::span<const std::byte> a_binary)
 {
     using SkinResult = Result<GlbSkinSource>;
     const auto fail = [](const char *a_operation)
@@ -393,20 +577,6 @@ Result<GlbSkinSource> read_skin_source(std::string_view a_json)
     {
         return fail("GlbSource.skin_inverse_bind_accessor");
     }
-    std::size_t animationCount = 0;
-    if (!visit_json_array(json_member(a_json, "animations"), [&](std::string_view a_animation)
-    {
-        ++animationCount;
-        return visit_json_array(json_member(a_animation, "samplers"), [](std::string_view a_sampler)
-        {
-            const auto interpolation = json_member(a_sampler, "interpolation");
-            return interpolation.empty() || json_equals(interpolation, "LINEAR");
-        });
-    }) || animationCount == 0)
-    {
-        return fail("GlbSource.skin_linear_animation_required");
-    }
-
     const auto scene = json_member(a_json, "scene");
     const auto active = scene.empty() ? std::optional<std::uint32_t>(0) : json_index(scene);
     std::size_t sceneIndex = 0;
@@ -423,6 +593,14 @@ Result<GlbSkinSource> read_skin_source(std::string_view a_json)
     }))
     {
         return fail("GlbSource.skin_nodes");
+    }
+    GlbAnimationData data;
+    if (!visit_json_array(json_member(a_json, "animations"), [&](std::string_view a_animation)
+    {
+        return read_animation_curves(a_json, a_animation, a_binary, data, source);
+    }) || source.curves.empty())
+    {
+        return fail("GlbSource.skin_animation_keys");
     }
     return SkinResult::success(std::move(source));
 }
@@ -551,7 +729,20 @@ Result<const aiScene *> open_glb(Assimp::Importer &a_importer, std::span<const s
     const auto jsonLength = read_little_u32(a_bytes.subspan(k_headerBytes));
     const std::string_view json(reinterpret_cast<const char *>(a_bytes.data() + k_headerBytes + k_chunkHeaderBytes),
                                 jsonLength);
-    auto skin = read_skin_source(json);
+    // has_valid_glb_layout で境界検証済みの Chunk だけを参照する
+    std::span<const std::byte> binary;
+    auto remaining = a_bytes.subspan(k_headerBytes + k_chunkHeaderBytes + jsonLength);
+    while (!remaining.empty())
+    {
+        const auto length = read_little_u32(remaining);
+        if (read_little_u32(remaining.subspan(4)) == k_binaryChunk)
+        {
+            binary = remaining.subspan(k_chunkHeaderBytes, length);
+            break;
+        }
+        remaining = remaining.subspan(k_chunkHeaderBytes + length);
+    }
+    auto skin = read_skin_source(json, binary);
     if (!skin.has_value())
     {
         return sceneResult::failure(*skin.try_error());

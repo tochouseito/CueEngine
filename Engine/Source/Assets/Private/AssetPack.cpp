@@ -29,6 +29,11 @@ constexpr std::string_view k_shaderMagic = "CUEPACK4";
 constexpr std::string_view k_tableMagic = "CUEPACK5";
 constexpr std::string_view k_audioMagic = "CUEPACK6";
 constexpr std::string_view k_effectMagic = "CUEPACK7";
+constexpr std::string_view k_mediaMagic = "CUEPACK8";
+constexpr std::size_t k_videoHeaderSize = 24;
+constexpr std::size_t k_maxVideoBytes = 256 * 1024 * 1024;
+constexpr std::size_t k_fontHeaderSize = 16;
+constexpr std::size_t k_maxFontBytes = 64 * 1024 * 1024;
 constexpr std::size_t k_headerSize = 16;
 constexpr std::size_t k_assetIdSize = 36;
 constexpr std::size_t k_legacyEntrySize = 56;
@@ -49,7 +54,8 @@ constexpr std::size_t k_audioHeaderSize = 24;
 
 /// @brief Pack Writer の型番号を読み、型ごとの読み込み容量を検証する
 std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_size, bool a_hasScene,
-                                        bool a_hasShaders, bool a_hasTables, bool a_hasAudio, bool a_hasEffects) noexcept
+                                        bool a_hasShaders, bool a_hasTables, bool a_hasAudio, bool a_hasEffects,
+                                        bool a_hasMedia) noexcept
 {
     switch (a_kind)
     {
@@ -104,6 +110,18 @@ std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_s
         if (a_hasEffects && a_size != 0 && a_size <= k_maxEffectAssetBytes)
         {
             return AssetKind::Effect;
+        }
+        break;
+    case 10:
+        if (a_hasMedia && a_size > k_fontHeaderSize && a_size <= k_fontHeaderSize + k_maxFontBytes)
+        {
+            return AssetKind::Font;
+        }
+        break;
+    case 11:
+        if (a_hasMedia && a_size > k_videoHeaderSize && a_size <= k_videoHeaderSize + k_maxVideoBytes)
+        {
+            return AssetKind::Video;
         }
         break;
     }
@@ -529,7 +547,8 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
     const bool isLegacy = magic == k_legacyMagic;
     m_hasIndexedDependencies = !isLegacy;
     m_usesCookedShaders = magic == k_shaderMagic;
-    const bool hasEffects = magic == k_effectMagic;
+    const bool hasMedia = magic == k_mediaMagic;
+    const bool hasEffects = magic == k_effectMagic || hasMedia;
     const bool hasAudio = magic == k_audioMagic || hasEffects;
     const bool hasTables = magic == k_tableMagic || hasAudio;
     const bool acceptsShaders = m_usesCookedShaders || hasTables;
@@ -570,7 +589,7 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         const auto offset = read_number<std::uint64_t>(record, 40);
         const auto size = read_number<std::uint64_t>(record, 48);
         const auto kind = read_asset_kind(read_number<std::uint32_t>(record, 36), size, hasScene, acceptsShaders,
-                                          hasTables, hasAudio, hasEffects);
+                                          hasTables, hasAudio, hasEffects, hasMedia);
         // Pack Writer は ID 順に格納する。重複・範囲の重なり・未知の型・不正な容量を拒否する
         if (!is_valid_asset_id(assetId) || (!m_index.empty() && m_index.back().id.text() >= assetId) ||
             !kind || offset != nextOffset || size > a_fileSize - nextOffset)
@@ -579,7 +598,7 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         const bool hasVersion2 = *kind == AssetKind::Material ||
                                  (*kind == AssetKind::Model && size > detail::k_modelV2HeaderSize);
         const bool hasExtendedVersion = !isLegacy && hasVersion2;
-        const auto maxVersion = *kind == AssetKind::Material ? 6u : *kind == AssetKind::Model ? 5u : 4u;
+        const auto maxVersion = (*kind == AssetKind::Material || *kind == AssetKind::Model) ? 6u : 4u;
         if (version == 0 || version > maxVersion || (version == 2 && !hasVersion2) ||
             (version >= 3 && !hasExtendedVersion))
         {
@@ -609,7 +628,8 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
             const auto number = read_number<std::uint32_t>(record, 64);
             const bool hasObjects = *kind == AssetKind::Scene || *kind == AssetKind::Prefab;
             const bool cannotHaveDependencies = *kind == AssetKind::Shader || *kind == AssetKind::Table ||
-                                                *kind == AssetKind::Audio;
+                                                *kind == AssetKind::Audio || *kind == AssetKind::Font ||
+                                                *kind == AssetKind::Video;
             auto maxForEntry = hasObjects ? count : (cannotHaveDependencies ? 0u : 1u);
             if (*kind == AssetKind::Model && version >= 2)
             {
@@ -621,7 +641,8 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
             }
             if (*kind == AssetKind::Effect)
             {
-                maxForEntry = (std::min)(count, static_cast<std::uint32_t>(k_maxEffectEmittersPerAsset));
+                // 1 Emitter がそれぞれ Model・Material・Texture を個別に参照できる
+                maxForEntry = (std::min)(count, static_cast<std::uint32_t>(3 * k_maxEffectEmittersPerAsset));
             }
             if (dependency != nextDependency || number > maxForEntry || number > dependencyCount - nextDependency ||
                 read_number<std::uint32_t>(record, 68) != 0)
@@ -671,7 +692,9 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
                 if (kind == AssetKind::Model && entry.formatVersion >= 2 && id.kind() != AssetKind::Material)
                     return indexResult::failure(
                         {ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + entry.id.text()});
-                if (kind == AssetKind::Effect && id.kind() != AssetKind::Texture)
+                if (kind == AssetKind::Effect && id.kind() != AssetKind::Texture &&
+                    id.kind() != AssetKind::Material && id.kind() != AssetKind::Model &&
+                    id.kind() != AssetKind::Audio && id.kind() != AssetKind::Effect)
                 {
                     return indexResult::failure(
                         {ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + entry.id.text()});
@@ -687,6 +710,52 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
                 }
                 entry.dependencies.push_back(id);
                 lastTarget = target;
+            }
+        }
+    }
+    if (hasEffects)
+    {
+        // 本文を読まない索引経路でも循環と過剰な深さを拒否する。共有される枝の高さは再計算しない
+        constexpr auto visiting = (std::numeric_limits<std::size_t>::max)();
+        std::vector<std::size_t> heights(count);
+        const auto measure = [&](const auto &a_measure, std::uint32_t a_index, std::size_t a_depth) -> bool
+        {
+            auto &height = heights[a_index];
+            if (a_depth >= k_maxEffectNesting || height == visiting)
+            {
+                return false;
+            }
+            if (height != 0)
+            {
+                return a_depth + height <= k_maxEffectNesting;
+            }
+            height = visiting;
+            std::size_t maximum = 1;
+            const auto row = rows.subspan(a_index * entrySize, entrySize);
+            const auto start = read_number<std::uint32_t>(row, 60);
+            const auto number = read_number<std::uint32_t>(row, 64);
+            for (std::uint32_t offset = 0; offset < number; ++offset)
+            {
+                const auto next = read_number<std::uint32_t>(rows, entriesSize + (start + offset) * k_dependencySize);
+                if (m_index[next].id.kind() != AssetKind::Effect)
+                {
+                    continue;
+                }
+                if (!a_measure(a_measure, next, a_depth + 1))
+                {
+                    return false;
+                }
+                maximum = (std::max)(maximum, heights[next] + 1);
+            }
+            height = maximum;
+            return true;
+        };
+        for (std::uint32_t row = 0; row < count; ++row)
+        {
+            if (m_index[row].id.kind() == AssetKind::Effect && !measure(measure, row, 0))
+            {
+                return indexResult::failure(
+                    {ErrorCategory::InvalidArgument, "AssetPack.effect_tree:" + m_index[row].id.text()});
             }
         }
     }
@@ -707,8 +776,11 @@ Result<void> AssetPack::load_metadata()
         // Scene 本文と依存の照合は、Scene の Schema が分かる Loader に委ねる
         if (entry.id.kind() == AssetKind::Scene || entry.id.kind() == AssetKind::Shader ||
             entry.id.kind() == AssetKind::Prefab || entry.id.kind() == AssetKind::Table ||
-            entry.id.kind() == AssetKind::Audio || entry.id.kind() == AssetKind::Effect)
+            entry.id.kind() == AssetKind::Audio || entry.id.kind() == AssetKind::Effect ||
+            entry.id.kind() == AssetKind::Font || entry.id.kind() == AssetKind::Video)
+        {
             continue;
+        }
         if (entry.id.kind() == AssetKind::Model)
         {
             const auto prefixSize = entry.formatVersion >= 2 ? detail::k_modelV2HeaderSize : detail::k_modelHeaderSize;
@@ -1179,6 +1251,155 @@ Result<PrefabResource> AssetPack::read_prefab(const AssetId &a_id, std::stop_tok
     }
 }
 
+Result<std::shared_ptr<const VideoClip>> AssetPack::read_video(const AssetId &a_id, std::stop_token a_stop) const
+{
+    using clipResult = Result<std::shared_ptr<const VideoClip>>;
+    if (a_id.kind() != AssetKind::Video)
+    {
+        return clipResult::failure({ErrorCategory::InvalidArgument, "AssetPack.video_kind"});
+    }
+    const auto entry = lookup(a_id);
+    if (!entry.has_value())
+    {
+        return clipResult::failure(*entry.try_error());
+    }
+    const auto &value = **entry.try_value();
+    const auto header = read_range(value.offset, k_videoHeaderSize, a_stop);
+    if (!header.has_value())
+    {
+        return clipResult::failure(*header.try_error());
+    }
+    const auto bytes = header.try_value()->bytes();
+    const VideoFormat format{read_number<std::uint32_t>(bytes, 0), read_number<std::uint32_t>(bytes, 4),
+                             read_number<std::uint32_t>(bytes, 8), read_number<std::uint32_t>(bytes, 12),
+                             read_number<std::uint32_t>(bytes, 16), read_number<std::uint32_t>(bytes, 20)};
+    if (format.width == 0 || format.width > 8192 || format.height == 0 || format.height > 8192 ||
+        format.frameCount == 0 || format.frameCount > k_maxVideoBytes ||
+        format.fps == 0 || format.fps > 240 || format.sampleRate < 8000 || format.sampleRate > 192000 ||
+        format.sampleRate % format.fps != 0 || (format.channels != 1 && format.channels != 2))
+    {
+        return clipResult::failure({ErrorCategory::InvalidArgument, "AssetPack.video_format"});
+    }
+    // 映像と音声をそれぞれ連続配置し、どちらかが欠けたデータは読み込む前に拒否する
+    const std::uint64_t picture = format.width * format.height * 3;
+    const std::uint64_t pcm = (format.sampleRate / format.fps) * format.channels * 2;
+    const auto size = value.size - k_videoHeaderSize;
+    if (format.frameCount * (picture + pcm) != size)
+    {
+        return clipResult::failure({ErrorCategory::InvalidArgument, "AssetPack.video_length"});
+    }
+    try
+    {
+        auto data = read_range_vector(value.offset + k_videoHeaderSize, static_cast<std::size_t>(size), a_stop);
+        if (!data.has_value())
+        {
+            return clipResult::failure(*data.try_error());
+        }
+        return clipResult::success(
+            std::make_shared<const VideoClip>(VideoClip(format, data.take_value())));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return clipResult::failure({ErrorCategory::PlatformFailure, "AssetPack.video_allocation"});
+    }
+}
+
+std::span<const std::byte> BitmapFont::glyph(char32_t a_character) const noexcept
+{
+    const auto size = static_cast<std::uint64_t>(width) * height;
+    if (a_character < first || size == 0 || a_character - first >= coverage.size() / size)
+    {
+        return {};
+    }
+    return std::span<const std::byte>(coverage).subspan((a_character - first) * size, size);
+}
+
+Result<std::shared_ptr<const BitmapFont>> AssetPack::read_font(const AssetId &a_id, std::stop_token a_stop) const
+{
+    using fontResult = Result<std::shared_ptr<const BitmapFont>>;
+    if (a_id.kind() != AssetKind::Font)
+    {
+        return fontResult::failure({ErrorCategory::InvalidArgument, "AssetPack.font_kind"});
+    }
+    const auto entry = lookup(a_id);
+    if (!entry.has_value())
+    {
+        return fontResult::failure(*entry.try_error());
+    }
+    const auto &value = **entry.try_value();
+    const auto read = read_range(value.offset, static_cast<std::size_t>(value.size), a_stop);
+    if (!read.has_value())
+    {
+        return fontResult::failure(*read.try_error());
+    }
+    const auto bytes = read.try_value()->bytes();
+    const auto first = read_number<std::uint32_t>(bytes, 0);
+    const auto count = read_number<std::uint32_t>(bytes, 4);
+    const auto width = read_number<std::uint32_t>(bytes, 8);
+    const auto height = read_number<std::uint32_t>(bytes, 12);
+    // サロゲートを含む範囲、過大な字形、本文の不足や余分なデータは受け付けない
+    if (first > 0x10ffff || count == 0 || count > 0x110000 - first ||
+        (first < 0xe000 && first + count > 0xd800) || width == 0 || height == 0 ||
+        width > 4096 || height > 4096 || static_cast<std::uint64_t>(count) * width * height != bytes.size() - k_fontHeaderSize)
+    {
+        return fontResult::failure({ErrorCategory::InvalidArgument, "AssetPack.font_header"});
+    }
+    try
+    {
+        auto font = std::make_shared<BitmapFont>();
+        font->first = first;
+        font->width = width;
+        font->height = height;
+        font->coverage.assign(bytes.begin() + k_fontHeaderSize, bytes.end());
+        return fontResult::success(std::move(font));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return fontResult::failure({ErrorCategory::PlatformFailure, "AssetPack.font_allocation"});
+    }
+}
+
+Result<std::shared_ptr<const SkinnedMeshData>> AssetPack::read_skeleton(const AssetId &a_id,
+                                                                       std::stop_token a_stop) const
+{
+    using skeletonResult = Result<std::shared_ptr<const SkinnedMeshData>>;
+    if (a_id.kind() != AssetKind::Model)
+    {
+        return skeletonResult::failure({ErrorCategory::InvalidArgument, "AssetPack.skeleton_kind"});
+    }
+    const auto model = read_model(a_id.text(), a_stop);
+    if (!model.has_value())
+    {
+        return skeletonResult::failure(*model.try_error());
+    }
+    const auto &skin = model.try_value()->mesh.skin();
+    if (!skin)
+    {
+        return skeletonResult::failure({ErrorCategory::InvalidArgument, "AssetPack.skeleton_missing"});
+    }
+    return skeletonResult::success(skin);
+}
+
+Result<std::shared_ptr<const AnimationClipDesc>> AssetPack::read_clip(
+    const AssetId &a_id, std::string_view a_name, std::stop_token a_stop) const
+{
+    using clipResult = Result<std::shared_ptr<const AnimationClipDesc>>;
+    const auto skeleton = read_skeleton(a_id, a_stop);
+    if (!skeleton.has_value())
+    {
+        return clipResult::failure(*skeleton.try_error());
+    }
+    const auto &owner = *skeleton.try_value();
+    for (const auto &clip : owner->clips)
+    {
+        if (clip.name == a_name)
+        {
+            return clipResult::success(std::shared_ptr<const AnimationClipDesc>(owner, &clip));
+        }
+    }
+    return clipResult::failure({ErrorCategory::InvalidArgument, "AssetPack.clip_missing"});
+}
+
 Result<EffectAsset> AssetPack::read_effect(const AssetId &a_id, std::stop_token a_stop) const
 {
     using effectResult = Result<EffectAsset>;
@@ -1209,9 +1430,22 @@ Result<EffectAsset> AssetPack::read_effect(const AssetId &a_id, std::stop_token 
         {
             return effectResult::failure({ErrorCategory::InvalidArgument, "AssetPack.effect_id"});
         }
-        const auto textures = effect_texture_asset_ids(*effect.try_value());
-        if (!std::ranges::equal(value.dependencies, textures, {},
-                                [](const AssetId &a_dependency) { return std::string_view(a_dependency.text()); }))
+        // 索引と本文の ID が同じでも Audio を子 Effect として読み替えることは許可しない
+        const auto matches = [&](AssetKind a_type)
+        {
+            const auto ids = effect_reference_asset_ids(*effect.try_value(), a_type);
+            std::size_t index = 0;
+            for (const auto &dependency : value.dependencies)
+            {
+                if (dependency.kind() == a_type && (index == ids.size() || dependency.text() != ids[index++]))
+                {
+                    return false;
+                }
+            }
+            return index == ids.size();
+        };
+        if (!matches(AssetKind::Texture) || !matches(AssetKind::Material) || !matches(AssetKind::Model) ||
+            !matches(AssetKind::Audio) || !matches(AssetKind::Effect))
         {
             return effectResult::failure(
                 {ErrorCategory::InvalidArgument, "AssetPack.dependency_mismatch:" + a_id.text()});

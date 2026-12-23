@@ -1,6 +1,8 @@
 #include <DX12/DX12PipelineManager.h>
 
+#include <array>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -10,8 +12,10 @@
 #include <utility>
 #include <vector>
 
+#include <DX12/DX12Backend.h>
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12GpuResource.h>
+#include <DX12/DX12GpuResourcePool.h>
 #include <DX12/DX12QueuePool.h>
 #include <DX12/DX12RenderDevice.h>
 
@@ -77,6 +81,12 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
         return __LINE__;
     }
     auto manager = created.take_value();
+    auto directory = fixture.root.join("cache");
+    if (!directory.has_value())
+    {
+        return __LINE__;
+    }
+    manager->enable_shader_cache(a_device, *directory.try_value());
     cue::ShaderCompileDesc desc{"Include test", mainPath.try_value()->utf8(), "cs_main", cue::ShaderStage::Compute};
     auto shader = manager->create_shader_blob(desc);
     if (!shader.has_value() || mainReads == 0 || firstReads == 0 || secondReads == 0)
@@ -85,6 +95,61 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
         {
             std::fprintf(stderr, "%s\n", shader.try_error()->operation.c_str());
         }
+        return __LINE__;
+    }
+    // 同一 Compiler・再生成した Compiler・破損時のフォールバックを別々に記録する
+    const auto begin = std::chrono::steady_clock::now();
+    auto same = manager->create_shader_blob(desc);
+    const auto memoryTime = std::chrono::steady_clock::now() - begin;
+    if (!same.has_value() || manager->cache_stats().shaderMemoryHits != 1 ||
+        manager->cache_stats().shaderCompilations != 1 || manager->shader_sources_changed() ||
+        !manager->retire(*same.try_value()).has_value())
+    {
+        return __LINE__;
+    }
+    const auto checkNewManager = [&](bool a_hit, const cue::Path &a_cache)
+    {
+        auto other = cue::dx12::DX12PipelineManager::create(a_device, &probe);
+        if (!other.has_value())
+        {
+            return false;
+        }
+        auto local = other.take_value();
+        local->enable_shader_cache(a_device, a_cache);
+        const auto started = std::chrono::steady_clock::now();
+        const auto result = local->create_shader_blob(desc);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        const auto stats = local->cache_stats();
+        std::printf("DXC shader hit=%llu compile=%llu time_us=%lld memory_us=%lld initial_compile_ns=%llu\n",
+                    stats.shaderDiskHits, stats.shaderCompilations,
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(memoryTime).count()),
+                    manager->cache_stats().shaderCompileNanoseconds);
+        return result.has_value() && stats.shaderDiskHits == (a_hit ? 1u : 0u) &&
+               stats.shaderCompilations == (a_hit ? 0u : 1u);
+    };
+    auto files = fixture.files->list_directory(*directory.try_value());
+    if (!files.has_value() || !checkNewManager(true, *directory.try_value()))
+    {
+        return __LINE__;
+    }
+    bool corrupted = false;
+    for (const auto &file : *files.try_value())
+    {
+        if (file.filename().ends_with(".pso"))
+        {
+            corrupted = fixture.files->write_all(file, std::as_bytes(std::span(main)), true).has_value();
+        }
+    }
+    if (!corrupted || !checkNewManager(false, *directory.try_value()) ||
+        !checkNewManager(true, *directory.try_value()) || !checkNewManager(false, *mainPath.try_value()))
+    {
+        return __LINE__;
+    }
+    auto variant = desc;
+    variant.defines = {"VARIANT=2"};
+    if (!manager->create_shader_blob(variant).has_value() || manager->cache_stats().shaderCompilations != 2)
+    {
         return __LINE__;
     }
     // 元の Root・Blob Handle の寿命が尽きた後も PSO の生成条件は残る
@@ -124,6 +189,11 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
     {
         return __LINE__;
     }
+    if (!manager->shader_sources_changed() || manager->shader_sources_changed() ||
+        !checkNewManager(false, *directory.try_value()))
+    {
+        return __LINE__;
+    }
     auto reloaded = manager->reload_shaders(a_device, &probe);
     if (!reloaded.has_value() || *reloaded.try_value() != 1 ||
         !manager->validate_bindings(*pipeline.try_value(), 0, cue::ShaderStage::Compute).has_value())
@@ -131,6 +201,16 @@ int test_file_system(cue::dx12::DX12RenderDevice &a_device)
         return __LINE__;
     }
     if (!manager->create_shader_blob(desc).has_value())
+    {
+        return __LINE__;
+    }
+    const auto invalid = main + "\n#error InvalidEdit\n";
+    if (!fixture.files->write_all(*mainPath.try_value(), std::as_bytes(std::span(invalid)), true).has_value() ||
+        !manager->shader_sources_changed() || manager->reload_shaders(a_device, &probe).has_value() ||
+        manager->shader_sources_changed() ||
+        !manager->validate_bindings(*pipeline.try_value(), 0, cue::ShaderStage::Compute).has_value() ||
+        !fixture.files->write_all(*mainPath.try_value(), std::as_bytes(std::span(main)), true).has_value() ||
+        !manager->shader_sources_changed() || !manager->reload_shaders(a_device, &probe).has_value())
     {
         return __LINE__;
     }
@@ -179,12 +259,149 @@ int test_cooked_shader_source(cue::dx12::DX12RenderDevice &a_device)
     return 0;
 }
 
-/// @brief 無効な Handle と Shader 失敗を検証し、Manager 破棄後に提出済み PSO で GPU 書込みを行う
-int run_tests()
+/// @brief 共通 Heap に置いた CBV / Structured SRV / Raw UAV の範囲と実 Fence による寿命を検証する
+int test_buffer_tables()
 {
     using namespace cue;
     using namespace cue::dx12;
-    auto deviceResult = DX12RenderDevice::create(AdapterSelection::Warp);
+    DX12DescriptorHeapConfig config;
+    config.shaderViewCapacity = 3;
+    auto created = DX12Backend::create(AdapterSelection::Warp, config);
+    if (!created.has_value())
+    {
+        return __LINE__;
+    }
+    auto backend = created.take_value();
+    auto *pool = dynamic_cast<DX12GpuResourcePool *>(backend->get_resource_pool());
+    auto &pipelines = backend->get_resource_context()->get_pipeline_manager();
+    auto *device = backend->get_resource_context()->get_render_device().device();
+    RootSignatureDesc desc;
+    desc.parameters = {{RootParameterType::CbvTable}, {RootParameterType::SrvTable}, {RootParameterType::UavTable}};
+    auto root = pipelines.create_root_signature(desc);
+    auto shader = pipelines.create_shader_blob({"View CS", CUE_TEST_SHADER_PATH, "cs_views", ShaderStage::Compute});
+    if (!pool || !root.has_value() || !shader.has_value())
+    {
+        return __LINE__;
+    }
+    auto pso = pipelines.create_compute_pipeline({"Buffer tables", *root.try_value(), *shader.try_value()});
+    auto upload = pool->create_buffer({512, GpuMemoryUsage::Upload});
+    auto output = pool->create_transient_buffer({64, GpuMemoryUsage::Default, true});
+    auto readback = DX12GpuResource::create_buffer(*device, {4, GpuMemoryUsage::Readback});
+    if (!pso.has_value() || !upload.has_value() || !output.has_value() || !readback.has_value())
+    {
+        return __LINE__;
+    }
+    const auto inputId = upload.take_value();
+    const auto outputId = output.take_value();
+    auto cbv =
+        pool->create_buffer_view(inputId, {GpuViewType::ConstantBuffer, GpuBufferViewFormat::Constant, 256, 256});
+    auto srv =
+        pool->create_buffer_view(inputId, {GpuViewType::ShaderResource, GpuBufferViewFormat::Structured, 16, 8, 8});
+    const GpuBufferViewDesc raw{GpuViewType::UnorderedAccess, GpuBufferViewFormat::Raw, 16, 16};
+    auto uav = pool->create_buffer_view(outputId, raw);
+    auto write = pool->acquire(inputId, GpuResourceAccess::Write);
+    if (!cbv.has_value() || !srv.has_value() || !uav.has_value() || !write.has_value())
+    {
+        return __LINE__;
+    }
+    {
+        auto writer = write.take_value();
+        auto *buffer = static_cast<DX12GpuResource *>(writer->resource());
+        const std::array<std::uint32_t, 2> values{11, 37};
+        const std::uint32_t addend = 5;
+        if (!buffer->write(16, std::as_bytes(std::span{values})).has_value() ||
+            !buffer->write(256, std::as_bytes(std::span{&addend, 1})).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    auto inputResult = pool->acquire(inputId, GpuResourceAccess::Read);
+    auto targetResult = pool->acquire(outputId, GpuResourceAccess::Write);
+    auto commandResult = backend->get_command_pool()->acquire(QueueType::Compute);
+    auto queueResult = backend->get_queue_pool()->acquire(QueueType::Compute);
+    if (!inputResult.has_value() || !targetResult.has_value() || !commandResult.has_value() || !queueResult.has_value())
+    {
+        return __LINE__;
+    }
+    auto input = inputResult.take_value();
+    auto target = targetResult.take_value();
+    auto command = commandResult.take_value();
+    auto queue = queueResult.take_value();
+    auto *context = dynamic_cast<DX12GpuCommandContext *>(command.get());
+    auto *nativeQueue = dynamic_cast<DX12GpuCommandQueue *>(queue.get());
+    auto b = pool->borrow_view(*input, *cbv.try_value());
+    auto t = pool->borrow_view(*input, *srv.try_value());
+    auto u = pool->borrow_view(*target, *uav.try_value());
+    if (!context || !nativeQueue || !b.has_value() || !t.has_value() || !u.has_value() ||
+        !pipelines.bind_compute(*context, *pso.try_value()).has_value())
+    {
+        return __LINE__;
+    }
+    auto *heap = b.try_value()->heap;
+    if (!heap || heap != t.try_value()->heap || heap != u.try_value()->heap)
+    {
+        return __LINE__;
+    }
+    auto *list = context->command_list();
+    auto *destination = static_cast<DX12GpuResource *>(target->resource())->resource();
+    list->SetDescriptorHeaps(1, &heap);
+    list->SetComputeRootDescriptorTable(0, b.try_value()->gpu);
+    list->SetComputeRootDescriptorTable(1, t.try_value()->gpu);
+    list->SetComputeRootDescriptorTable(2, u.try_value()->gpu);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {destination, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    list->ResourceBarrier(1, &barrier);
+    list->Dispatch(1, 1, 1);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion((*readback.try_value())->resource(), 0, destination, raw.byteOffset, sizeof(std::uint32_t));
+
+    // Queue を止めてから提出し、高速な GPU でも再利用拒否を確実に検証する
+    GateRelease gate;
+    if (!command->close().has_value() ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence))) ||
+        FAILED(nativeQueue->command_queue()->Wait(gate.fence.Get(), 1)))
+    {
+        return __LINE__;
+    }
+    auto submitted = backend->get_command_pool()->submit(*queue, *command);
+    if (!submitted.has_value())
+    {
+        return __LINE__;
+    }
+    std::shared_ptr<ICommandCompletion> completion = submitted.take_value();
+    const bool registered =
+        input->mark_submitted(completion).has_value() && target->mark_submitted(completion).has_value();
+    const bool refusesReuse = !pool->borrow_view(*target, *uav.try_value()).has_value();
+    input.reset();
+    target.reset();
+    const bool busy =
+        !pool->release_view(*cbv.try_value()).has_value() && !pool->release_view(*srv.try_value()).has_value() &&
+        !pool->release_view(*uav.try_value()).has_value() && !pool->create_buffer_view(outputId, raw).has_value();
+    if (FAILED(gate.fence->Signal(1)) || !completion->wait().has_value() || !registered || !refusesReuse || !busy)
+    {
+        return __LINE__;
+    }
+    std::uint32_t value = 0;
+    if (!(*readback.try_value())->read(0, std::as_writable_bytes(std::span{&value, 1})).has_value() || value != 42 ||
+        !pool->release_view(*cbv.try_value()).has_value() || !pool->release_view(*srv.try_value()).has_value() ||
+        !pool->release_view(*uav.try_value()).has_value() || !pool->retire(inputId).has_value() ||
+        !pool->retire(outputId).has_value())
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief 無効な Handle と Shader 失敗を検証し、Manager 破棄後に提出済み PSO で GPU 書込みを行う
+int run_tests(bool a_hardware)
+{
+    using namespace cue;
+    using namespace cue::dx12;
+    auto deviceResult = DX12RenderDevice::create(a_hardware ? AdapterSelection::HardwareOnly : AdapterSelection::Warp);
     if (!deviceResult.has_value())
     {
         return __LINE__;
@@ -530,6 +747,12 @@ int run_tests()
     {
         return __LINE__;
     }
+    // 旧 PSO を記録した Command が GPU 上で停止した状態でも、新世代を公開できる
+    auto replaced = manager->reload_shaders(*device);
+    if (!replaced.has_value() || *replaced.try_value() == 0 || !manager->validate_bindings(pipeline, 1, ShaderStage::Compute).has_value())
+    {
+        return __LINE__;
+    }
     // Queue がまだ実行できない時点で Manager と Handle を破棄し、Command の保持だけで実行する
     if (!manager->retire(pipeline).has_value() || !manager->retire(csRoot).has_value() ||
         !manager->retire(cs).has_value())
@@ -557,9 +780,46 @@ int run_tests()
 } // namespace
 
 /// @brief WARP と実 DXC で Pipeline の世代、Stage と GPU 完了までの寿命を検証する
-int main()
+int main(int a_count, char **a_args)
 {
-    const int result = run_tests();
+    // 同じ保存先を指定した独立 Process で実行して再起動後の DXC 呼び出し回数を確認する
+    if (a_count == 3 && std::string_view(a_args[1]) == "--shader-cache")
+    {
+        auto path = cue::Path::create(a_args[2]);
+        auto device = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+        if (!path.has_value() || !path.try_value()->is_absolute() || !device.has_value())
+        {
+            return 1;
+        }
+        auto manager = cue::dx12::DX12PipelineManager::create(**device.try_value());
+        if (!manager.has_value())
+        {
+            return 1;
+        }
+        auto &pipelines = **manager.try_value();
+        pipelines.enable_shader_cache(**device.try_value(), *path.try_value());
+        const auto started = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2; ++i)
+        {
+            auto shader = pipelines.create_shader_blob({"Triangle", "Hlsl/FullscreenTriangle.hlsl",
+                                                         "vs_main", cue::ShaderStage::Vertex});
+            if (!shader.has_value() || !pipelines.retire(*shader.try_value()).has_value())
+            {
+                return 1;
+            }
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        const auto stats = pipelines.cache_stats();
+        std::printf("DXC disk=%llu memory=%llu compiles=%llu total_us=%lld\n", stats.shaderDiskHits,
+                    stats.shaderMemoryHits, stats.shaderCompilations,
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
+        return stats.shaderMemoryHits == 1 && stats.shaderCompilations + stats.shaderDiskHits == 1 ? 0 : 1;
+    }
+    int result = run_tests(a_count == 2 && std::string_view(a_args[1]) == "--hardware");
+    if (result == 0)
+    {
+        result = test_buffer_tables();
+    }
     if (result)
     {
         std::fprintf(stderr, "DX12PipelineManager test failed at line %d\n", result);

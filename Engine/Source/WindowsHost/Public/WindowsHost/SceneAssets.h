@@ -36,6 +36,14 @@ struct SceneAssets final
     std::vector<SceneMaterialDesc> materials;
 };
 
+/// @brief Scene・Preview の粒子と UI が使う直接参照。読込中は呼出側が Snapshot を保持する
+struct SceneEffectReferences final
+{
+    std::vector<std::string_view> textures;
+    std::vector<std::string_view> models;
+    std::vector<std::string_view> materials;
+};
+
 /// @brief 製品 Scene の描画入力と、Runtime でも同じ読み込み結果を使うための CPU 所有参照
 struct ProductSceneAssets final
 {
@@ -62,25 +70,25 @@ struct ProductSceneAssets final
 /// @param a_textureCache 同じ Project の再読込で再利用する Snapshot。読込が成功した時だけ置き換える
 /// @param a_stop 同期 I/O の完了後に準備を取り消せる。取消時は従来の Snapshot を維持する
 /// @param a_objects 指定時は Object とその Model に紐付く描画 Asset だけを読み込む。呼出中だけ借用する
-/// @param a_effectTextures 表示中の Effect が使う Texture の ID。Scene Material と同じ登録世代へ追加する
+/// @param a_effects 表示中の Effect や UI の参照 ID。Scene と同じ登録世代へ追加する
 [[nodiscard]] Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog &a_catalog,
                                                      std::shared_ptr<const ProjectTextureCache> *a_textureCache = nullptr,
                                                      std::stop_token a_stop = {},
                                                      std::optional<std::span<const RenderObjectData>> a_objects = {},
-                                                     std::span<const std::string_view> a_effectTextures = {},
+                                                     const SceneEffectReferences &a_effects = {},
                                                      std::span<const RenderDecalData> a_decals = {});
 
-/// @brief 同じ Pack を実行中も利用できるよう安定した所有権を返す。旧 App の任意 Pack が欠損なら空の成功
+/// @brief 製品用 Pack の所有権を返す。未配置の場合は共通 Loader の構築前に失敗する
 /// 開く処理の間は呼出 Thread が待機する。FileSystem と Allocator は Pack より長く維持する
 [[nodiscard]] Result<std::unique_ptr<AssetPack>> open_product_asset_pack(
-    IFileSystem &a_files, const Path &a_appDirectory, bool a_requiresPack, const MemoryAllocator &a_allocator,
+    IFileSystem &a_files, const Path &a_appDirectory, const MemoryAllocator &a_allocator,
     std::stop_token a_stop = {});
 
-/// @brief Pack と同じ世代の起動・実行時の型別 Loader を構築する。Pack が空なら組み込みだけを解決する
+/// @brief 同じ Pack を起動と実行時の型別 Loader で共有する。組み込みも同じ Manager から解決する
 /// Pack と JobSystem の Pointer を置く変数は Manager の破棄まで維持する
 /// 起動 Worker での使用を終えてから、Owner Thread がその変数を設定して start_async を呼ぶ
 [[nodiscard]] Result<std::unique_ptr<ResourceManager>> create_product_resource_manager(
-    const AssetPack *a_pack, JobSystem *&a_cpuJobs);
+    const AssetPack &a_source, JobSystem *&a_cpuJobs);
 
 /// @brief Play Process から、Project の Scene・Prefab と描画 Asset を非同期で読む
 /// FileSystem は Manager の停止完了まで、ThreadFactory は作成中だけ借用する

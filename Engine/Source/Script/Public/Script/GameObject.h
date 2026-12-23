@@ -182,6 +182,51 @@ class GameObject final
     [[nodiscard]] Result<void> play_animation(std::uint16_t a_clip, ScriptAnimationOptions a_options = {}) const;
     /// @brief Inspector で設定した移動アニメーションへ World 空間の速さを渡す
     [[nodiscard]] Result<void> set_animation_speed(float a_speed) const;
+    /// @brief Effect を先頭から再生する。Seed と外部パラメーターは維持する
+    [[nodiscard]] Result<void> play_effect() const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_PLAY);
+    }
+    /// @brief Effect の時刻を一時停止し、現在の粒子と照明を維持する
+    [[nodiscard]] Result<void> pause_effect() const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_PAUSE);
+    }
+    /// @brief Effect の一時停止を解除する。停止済みの再生には play_effect を使う
+    [[nodiscard]] Result<void> resume_effect() const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_RESUME);
+    }
+    /// @brief Effect の表示を停止して時刻を先頭に戻す
+    [[nodiscard]] Result<void> stop_effect() const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_STOP);
+    }
+    /// @brief Effect の再生位置を秒で設定する。途中で飛ばした音声は再生しない
+    [[nodiscard]] Result<void> seek_effect(double a_seconds) const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_SEEK, a_seconds);
+    }
+    /// @brief Effect に 0 から 64 倍までの再生速度を設定する
+    [[nodiscard]] Result<void> set_effect_speed(float a_speed) const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_SPEED, a_speed);
+    }
+    /// @brief 次の描画から使用する Effect の乱数 Seed を設定する
+    [[nodiscard]] Result<void> set_effect_seed(std::uint32_t a_seed) const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_SEED, a_seed);
+    }
+    /// @brief この Effect の名前付きパラメーターを上書きする。名前は呼出中だけ借用する
+    [[nodiscard]] Result<void> set_effect_parameter(std::string_view a_name, float a_value) const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_SET, a_value, a_name);
+    }
+    /// @brief この Effect の上書きだけを解除し、Asset の既定値に戻す
+    [[nodiscard]] Result<void> clear_effect_parameter(std::string_view a_name) const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_CLEAR, 0.0, a_name);
+    }
     /// @brief Callback 中に現在の表示要求を所有値で取得する
     [[nodiscard]] Result<DisplaySettings> display_settings() const;
     /// @brief Host が次の安全な境界で適用する表示変更を予約する
@@ -271,6 +316,9 @@ class GameObject final
     friend class ScriptModule;
     friend class ScriptTransform;
     friend class detail::ScriptTableAccess;
+    /// @brief Callback の有効範囲で Effect 操作を追加 ABI へ変換する
+    [[nodiscard]] Result<void> control_effect(std::uint32_t a_action, double a_value = 0.0,
+                                              std::string_view a_name = {}) const;
     static constexpr std::size_t k_maxCallDepth = 32;
 
     /// @brief World の時間と更新番号を同期呼出に引き継ぐ。開始・停止はゼロ

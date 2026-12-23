@@ -1,0 +1,3 @@
+formatVersion=2
+script.game.DirectionalLightsCamera=DirectionalLightsCamera.cpp
+registration.game.DirectionalLightsCamera=DirectionalLightsCamera

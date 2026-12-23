@@ -9,6 +9,20 @@
 
 namespace cue
 {
+/// @brief Page 基準の間接描画と、頂点 ID を Mesh 内の番号に揃える直接描画を区別する
+enum class MeshVertexOrigin
+{
+    Page,
+    Mesh,
+};
+
+/// @brief Root 0 の定数に続けて記録する間接 Command の種類
+enum class MeshIndirectKind
+{
+    DrawIndexed,
+    DispatchMesh,
+};
+
 /// @brief GPU Command の記録状態を表す
 enum class CommandState
 {

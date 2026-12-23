@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,6 +59,31 @@ class ProfileMetric final
     /// @brief Profiler が登録した記録領域を借用者と共有する
     explicit ProfileMetric(std::shared_ptr<profiler_detail::MetricState> a_state) noexcept;
     std::shared_ptr<profiler_detail::MetricState> m_state;
+};
+
+/// @brief 全確認と、未準備のため実際に待機処理へ入った確認の分布を分ける
+/// 登録後は所有者の同じ排他下で更新・参照・初期化する。繰り返し待機は呼出側で一件にまとめる
+struct WaitMetric final
+{
+    ProfileMetric checks;
+    ProfileMetric waits;
+
+    /// @brief 即時成功は全確認側だけに含め、分解能未満の待機は両方に記録する
+    void add(std::optional<std::chrono::nanoseconds> a_wait) const noexcept
+    {
+        checks.add(a_wait.value_or(std::chrono::nanoseconds::zero()));
+        if (a_wait)
+        {
+            waits.add(*a_wait);
+        }
+    }
+
+    /// @brief 設定変更を跨いで古い条件の標本を混ぜない
+    void reset() const noexcept
+    {
+        checks.reset();
+        waits.reset();
+    }
 };
 
 /// @brief 表示・保存側へ渡す系列名と同時点の統計を所有する

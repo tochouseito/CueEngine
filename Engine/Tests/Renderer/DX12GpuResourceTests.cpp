@@ -1,9 +1,14 @@
 #include <DX12/DX12GpuResource.h>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <span>
+#include <string_view>
+#include <vector>
 
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12QueuePool.h>
@@ -93,17 +98,180 @@ bool verify_texture_range(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12
     return (*readback.try_value())->read(offset, std::as_writable_bytes(std::span{pixel})).has_value() &&
            pixel[0] == 0xffff00ff && (*manager.try_value())->release(*target.try_value()).has_value();
 }
+
+/// @brief 全面を初期化後、特定の Mip だけを更新して隣接 Mip と Slice の全行を比較する
+bool verify_transfer(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12GpuResource &a_texture,
+                     cue::dx12::DX12BarrierMode a_mode)
+{
+    using namespace cue;
+    using namespace cue::dx12;
+    auto queues = DX12QueuePool::create(a_device);
+    auto commands = DX12CommandPool::create(a_device);
+    if (!queues.has_value() || !commands.has_value())
+    {
+        return false;
+    }
+    auto queue = (*queues.try_value())->acquire(QueueType::Graphics);
+    auto command = (*commands.try_value())->acquire(QueueType::Graphics);
+    if (!queue.has_value() || !command.has_value())
+    {
+        return false;
+    }
+    auto &context = static_cast<DX12GpuCommandContext &>(**command.try_value());
+    const auto desc = a_texture.resource()->GetDesc();
+    const UINT slices = a_texture.kind() == GpuResourceKind::Texture3D ? 1u : desc.DepthOrArraySize;
+    const UINT count = desc.MipLevels * slices;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
+    std::vector<UINT> rows(count);
+    std::vector<UINT64> sizes(count);
+    UINT64 total = 0;
+    a_device.device()->GetCopyableFootprints(&desc, 0, count, 0, footprints.data(), rows.data(), sizes.data(), &total);
+    if (total == 0 || total > 1024 * 1024)
+    {
+        return false;
+    }
+    auto source = DX12GpuResource::create_buffer(*a_device.device(), {total, GpuMemoryUsage::Upload});
+    auto result = DX12GpuResource::create_buffer(*a_device.device(), {total, GpuMemoryUsage::Readback});
+    if (!source.has_value() || !result.has_value())
+    {
+        return false;
+    }
+    auto upload = source.take_value();
+    auto readback = result.take_value();
+    std::vector<std::byte> bytes(total, std::byte{0x37});
+    if (!upload->write(0, bytes).has_value())
+    {
+        return false;
+    }
+    constexpr auto k_common = D3D12_RESOURCE_STATE_COMMON;
+    constexpr auto k_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto k_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const std::array conflicts{GpuTextureRange{0, 0, 0, 0}, GpuTextureRange{1, 1, slices - 1, 1}};
+    const std::array ranges{GpuTextureRange{0, 1, 0, 0}, GpuTextureRange{1, 0, 0, 0}};
+    if (context.transition_texture_ranges(a_texture, k_common, k_dst, conflicts, a_mode).has_value() ||
+        context.copy_texture_buffer(a_texture, *upload, desc.MipLevels, 0).has_value() ||
+        context.copy_texture_buffer(a_texture, *upload, 0, slices).has_value() ||
+        context.copy_texture_buffer(a_texture, *upload, 0, 0, 1).has_value() ||
+        context.copy_texture_buffer(a_texture, *upload, 0, 0, total).has_value() ||
+        !context.transition_texture_ranges(a_texture, k_common, k_dst, ranges, a_mode).has_value())
+    {
+        return false;
+    }
+    for (UINT i = 0; i < count; ++i)
+    {
+        if (!context.copy_texture_buffer(a_texture, *upload, i % desc.MipLevels, i / desc.MipLevels,
+                                         footprints[i].Offset).has_value())
+        {
+            return false;
+        }
+    }
+    const GpuTextureRange changed{1, 1, slices - 1, 1};
+    const auto selected = changed.firstMip + changed.firstSlice * desc.MipLevels;
+    auto replacement = DX12GpuResource::create_buffer(*a_device.device(), {total, GpuMemoryUsage::Upload});
+    std::fill(bytes.begin(), bytes.end(), std::byte{0x52});
+    if (!replacement.has_value() || !(*replacement.try_value())->write(0, bytes).has_value() ||
+        !context.transition_texture(a_texture, k_dst, k_src, {}, a_mode).has_value() ||
+        !context.transition_texture(a_texture, k_src, k_dst, changed, a_mode).has_value() ||
+        !context.copy_texture_buffer(a_texture, **replacement.try_value(), 1, slices - 1).has_value() ||
+        !context.transition_texture(a_texture, k_dst, k_src, changed, a_mode).has_value())
+    {
+        return false;
+    }
+    for (UINT i = 0; i < count; ++i)
+    {
+        if (!context.copy_texture_buffer(a_texture, *readback, i % desc.MipLevels, i / desc.MipLevels,
+                                         footprints[i].Offset).has_value())
+        {
+            return false;
+        }
+    }
+    if (!context.transition_texture(a_texture, k_src, k_common, {}, a_mode).has_value() || !context.close().has_value())
+    {
+        return false;
+    }
+    auto completion = (*commands.try_value())->submit(**queue.try_value(), context);
+    if (!completion.has_value() || !(*completion.try_value())->wait().has_value() ||
+        !readback->read(0, bytes).has_value())
+    {
+        return false;
+    }
+    // 行末の Padding と Subresource 間の隙間には値を要求しない
+    for (UINT i = 0; i < count; ++i)
+    {
+        const auto &layout = footprints[i];
+        const auto expected = i == selected ? std::byte{0x52} : std::byte{0x37};
+        for (UINT row = 0; row < rows[i] * layout.Footprint.Depth; ++row)
+        {
+            const auto first = bytes.begin() + layout.Offset + row * layout.Footprint.RowPitch;
+            if (!std::all_of(first, first + sizes[i], [&](std::byte a_byte) { return a_byte == expected; }))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// @brief HDR と圧縮形式を含め、超過した寸法や不正な奥行きを拒否する
+bool verify_formats(cue::dx12::DX12RenderDevice &a_device)
+{
+    using namespace cue;
+    using namespace cue::dx12;
+    auto &device = *a_device.device();
+    if (DX12GpuResource::create_texture1d(device, {0}).has_value() ||
+        DX12GpuResource::create_texture1d(device, {8, 5}).has_value() ||
+        DX12GpuResource::create_texture3d(device, {4, 4, 0}).has_value() ||
+        DX12GpuResource::create_texture3d(device, {4, 4, 4, 1, GpuTextureFormat::Bc6hUnsignedFloat}).has_value())
+    {
+        return false;
+    }
+    auto line = DX12GpuResource::create_texture1d(device, {8, 3, GpuTextureFormat::Rgba16Float, 2});
+    auto volume = DX12GpuResource::create_texture3d(device, {8, 4, 4, 3, GpuTextureFormat::Rgba32Float});
+    if (!line.has_value() || !volume.has_value())
+    {
+        return false;
+    }
+    for (auto mode : {DX12BarrierMode::Legacy, DX12BarrierMode::Automatic})
+    {
+        if (!verify_transfer(a_device, **line.try_value(), mode) || !verify_transfer(a_device, **volume.try_value(), mode))
+        {
+            return false;
+        }
+    }
+    for (int value = 0; value <= static_cast<int>(GpuTextureFormat::Bc7Unorm); ++value)
+    {
+        GpuTexture2DDesc desc{8, 8, 3, static_cast<GpuTextureFormat>(value)};
+        desc.arraySize = 2;
+        desc.isDepthStencil = desc.format == GpuTextureFormat::D32Float;
+        desc.isShaderReadable = true;
+        auto image = DX12GpuResource::create_texture2d(device, desc);
+        if (!image.has_value() || !verify_transfer(a_device, **image.try_value(), DX12BarrierMode::Automatic))
+        {
+            std::fprintf(stderr, "Texture transfer failed: format %d\n", value);
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
-/// @brief WARP で Upload、Default、Readback 間の GPU コピーと Texture 生成を検証する
-int main()
+/// @brief WARP または明示した実 GPU で各次元の転送と隣接する範囲の保持を検証する
+int main(int a_count, char **a_args)
 {
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    const bool hardware = a_count == 2 && std::string_view{a_args[1]} == "--hardware";
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(hardware ? cue::dx12::AdapterSelection::HardwareOnly
+                                                                     : cue::dx12::AdapterSelection::Warp);
     if (!deviceResult.has_value())
     {
         return 1;
     }
     auto device = deviceResult.take_value();
+    if (!verify_formats(*device))
+    {
+        return 15;
+    }
+    std::printf("%s: HDR, depth, 1D/2D arrays and 3D, disjoint mip and slice readback OK\n",
+                hardware ? "Hardware" : "WARP");
     cue::GpuTexture2DDesc layers{4, 4, 2};
     layers.arraySize = 3;
     layers.isRenderTarget = true;

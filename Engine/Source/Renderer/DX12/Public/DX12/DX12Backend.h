@@ -159,7 +159,6 @@ private:
     std::unique_ptr<DX12RenderDevice> m_device;
     // Queue / Command の Lease が生存する間も Descriptor Heap を保持する
     std::shared_ptr<DX12DescriptorHeapState> m_descriptors;
-    std::unique_ptr<DX12ViewManager> m_viewManager;
     std::unique_ptr<DX12PipelineManager> m_pipelineManager;
     std::unique_ptr<DX12QueuePool> m_queuePool;
     std::unique_ptr<DX12CommandPool> m_commandPool;

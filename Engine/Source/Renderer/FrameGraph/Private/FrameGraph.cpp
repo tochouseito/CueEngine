@@ -180,6 +180,38 @@ Result<void> FrameGraphContext::set_viewport_scissor(std::uint32_t, std::uint32_
 }
 
 /// @brief 非対応の Backend では Command を変更せず失敗する
+Result<void> FrameGraphContext::copy_upload_buffer(const IGpuResource &, FrameGraphResourceHandle, std::uint64_t,
+                                                   std::uint64_t, std::uint64_t)
+{
+    return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.copy_upload_buffer.unsupported"});
+}
+
+/// @brief 非対応の Backend では Command を変更せず失敗する
+Result<void> FrameGraphContext::bind_external_buffer_srv(const IGpuResource &, std::uint32_t, std::uint64_t)
+{
+    return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.bind_external_buffer_srv.unsupported"});
+}
+
+/// @brief 非対応の Backend では Command を変更せず失敗する
+Result<void> FrameGraphContext::bind_mesh(const MeshDrawRange &, MeshVertexOrigin)
+{
+    return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.bind_mesh.unsupported"});
+}
+
+/// @brief 非対応の Backend では Command を変更せず失敗する
+Result<void> FrameGraphContext::draw_indexed_instanced(std::uint32_t, std::uint32_t, std::uint32_t,
+                                                       std::int32_t, std::uint32_t)
+{
+    return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.draw_indexed_instanced.unsupported"});
+}
+
+/// @brief 非対応の Backend では Command を変更せず失敗する
+Result<void> FrameGraphContext::execute_indirect(const FrameGraphMeshCommands &)
+{
+    return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.execute_indirect.unsupported"});
+}
+
+/// @brief 非対応の Backend では Command を変更せず失敗する
 Result<void> FrameGraphContext::draw_instanced(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t)
 {
     return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraphContext.draw_instanced.unsupported"});
@@ -380,6 +412,19 @@ Result<void> FrameGraph::execute_pass(std::size_t a_order, FrameGraphContext &a_
     if (!pass.is_enabled() || planned.queue != a_context.command_context().type())
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.execute_pass.context"});
+    }
+    // 対応する Backend と Pass だけが開始・終了操作をまとめて記録する
+    if (pass.allows_native_render_pass() && a_context.begin_native_render_pass())
+    {
+        struct RenderPassScope final
+        {
+            FrameGraphContext &context;
+            ~RenderPassScope()
+            {
+                context.end_native_render_pass();
+            }
+        } scope{a_context};
+        return pass.execute(a_context);
     }
     for (const auto &use : planned.uses)
     {

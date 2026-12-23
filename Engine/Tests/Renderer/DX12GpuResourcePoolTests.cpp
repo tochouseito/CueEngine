@@ -2,12 +2,22 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include <d3d12sdklayers.h>
 #include <dxgi.h>
+#include <wrl/client.h>
 
+#include <DX12/DX12Backend.h>
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12GpuResource.h>
 #include <DX12/DX12QueuePool.h>
@@ -270,11 +280,605 @@ bool verify_failed_completion(cue::dx12::DX12RenderDevice& a_device)
     healthy->complete();
     return isVerified;
 }
+
+/// @brief Device Lost を未完了や完了として扱わず、最後の読み取りが終わるまで Slot を保持する
+bool test_view_completions(cue::dx12::DX12GpuResourcePool &a_pool, cue::GpuViewHandle a_view)
+{
+    const auto first = std::make_shared<ManualCompletion>();
+    const auto last = std::make_shared<ManualCompletion>();
+    const auto verified = [&]
+    {
+        {
+            auto a = a_pool.acquire(a_view.resource, cue::GpuResourceAccess::Read);
+            auto b = a_pool.acquire(a_view.resource, cue::GpuResourceAccess::Read);
+            if (!a.has_value() || !b.has_value() || !a_pool.borrow_view(**a.try_value(), a_view).has_value() ||
+                !a_pool.borrow_view(**b.try_value(), a_view).has_value() ||
+                !(*a.try_value())->mark_submitted(first).has_value() ||
+                !(*b.try_value())->mark_submitted(last).has_value())
+            {
+                return false;
+            }
+        }
+        first->complete();
+        auto busy = a_pool.release_view(a_view);
+        last->set_status(ManualCompletion::Status::DeviceLost);
+        auto lost = a_pool.release_view(a_view);
+        return !busy.has_value() && busy.try_error()->category == cue::ErrorCategory::InvalidState &&
+               is_device_lost(lost.try_error()) && !a_pool.retire(a_view.resource).has_value();
+    }();
+    first->complete();
+    last->complete();
+    return verified && a_pool.release_view(a_view).has_value();
+}
+
+/// @brief 同名の複数枠が独立し、返却拒否時だけ登録が残ることを検証する
+int test_frame_names(cue::IGpuResourcePool &a_pool)
+{
+    using namespace cue;
+    auto a = a_pool.create_buffer({256, GpuMemoryUsage::Upload});
+    auto b = a_pool.create_buffer({256, GpuMemoryUsage::Upload});
+    if (!a.has_value() || !b.has_value())
+    {
+        return __LINE__;
+    }
+    const auto first = a.take_value();
+    const auto second = b.take_value();
+    const GpuBufferViewDesc desc{GpuViewType::ConstantBuffer, GpuBufferViewFormat::Constant, 0, 256};
+    auto cbv0 = a_pool.create_buffer_view(first, desc);
+    auto cbv1 = a_pool.create_buffer_view(second, desc);
+    if (!cbv0.has_value() || !cbv1.has_value())
+    {
+        return __LINE__;
+    }
+    const auto view0 = cbv0.take_value();
+    const auto view1 = cbv1.take_value();
+    auto foreign = first;
+    ++foreign.poolId;
+    auto wrong = view0;
+    wrong.type = GpuViewType::ShaderResource;
+    std::string name = "Camera";
+    if (a_pool.register_resource_name(foreign, name).has_value() ||
+        a_pool.register_resource_name(first, "").has_value() ||
+        a_pool.register_view_name(view0, std::string_view{"A\0B", 3}).has_value() ||
+        a_pool.register_view_name(wrong, name).has_value() ||
+        !a_pool.register_resource_name(first, name).has_value() ||
+        !a_pool.register_view_name(view0, name).has_value() ||
+        a_pool.register_resource_name(first, "Duplicate").has_value() ||
+        a_pool.register_resource_name(second, name).has_value() || a_pool.register_view_name(view1, name).has_value() ||
+        !a_pool.register_resource_name(second, name, 1).has_value() ||
+        !a_pool.register_view_name(view1, name, 1).has_value())
+    {
+        return __LINE__;
+    }
+    // 登録元の文字列を変更しても検索結果は変わらない
+    name[0] = 'X';
+    auto found = a_pool.find_resource("Camera");
+    auto foundView = a_pool.find_view("Camera");
+    if (!found.has_value() || found.try_value()->index != first.index ||
+        !foundView.has_value() || foundView.try_value()->viewId != view0.viewId ||
+        a_pool.find_resource("Camera", 2).has_value() || a_pool.find_view("Camera", 2).has_value())
+    {
+        return __LINE__;
+    }
+
+    const auto fence = std::make_shared<ManualCompletion>();
+    {
+        auto reader = a_pool.acquire(found.take_value(), GpuResourceAccess::Read);
+        if (!reader.has_value() || !(*reader.try_value())->mark_submitted(fence).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    // 一方の枠が未完了でも別枠は書き込み可能。失敗した返却で名前を除去しない
+    auto next = a_pool.find_resource("Camera", 1);
+    auto nextView = a_pool.find_view("Camera", 1);
+    const bool independent = next.has_value() && next.try_value()->index == second.index &&
+                             nextView.has_value() && nextView.try_value()->viewId == view1.viewId &&
+                             a_pool.acquire(next.take_value(), GpuResourceAccess::Write).has_value() &&
+                             !a_pool.release_view(view0).has_value() && !a_pool.retire(first).has_value() &&
+                             a_pool.find_view("Camera").has_value() && a_pool.find_resource("Camera").has_value();
+    fence->set_status(ManualCompletion::Status::DeviceLost);
+    auto lost = a_pool.release_view(view0);
+    const bool retained = is_device_lost(lost.try_error()) && a_pool.find_view("Camera").has_value();
+    fence->complete();
+    if (!independent || !retained || !a_pool.release_view(view0).has_value() ||
+        a_pool.find_view("Camera").has_value() || a_pool.register_view_name(view0, "Camera").has_value() ||
+        !a_pool.retire(first).has_value() || a_pool.find_resource("Camera").has_value() ||
+        a_pool.register_resource_name(first, "Camera").has_value())
+    {
+        return __LINE__;
+    }
+
+    // 同じ名前と枠を Texture に使い直しても古い Buffer の世代は復活しない
+    GpuTexture2DDesc desc2d{4, 4};
+    desc2d.isShaderReadable = true;
+    auto texture = a_pool.create_texture2d(desc2d);
+    if (!texture.has_value() || texture.try_value()->index != first.index ||
+        texture.try_value()->generation == first.generation ||
+        a_pool.acquire(first, GpuResourceAccess::Read).has_value())
+    {
+        return __LINE__;
+    }
+    const auto image = texture.take_value();
+    auto srv = a_pool.create_texture_view(image, GpuViewType::ShaderResource);
+    if (!srv.has_value() || !a_pool.register_resource_name(image, "Camera").has_value() ||
+        !a_pool.register_view_name(*srv.try_value(), "Camera").has_value() ||
+        !a_pool.find_view("Camera", 1).has_value() || !a_pool.release_view(srv.take_value()).has_value() ||
+        !a_pool.retire(image).has_value() || !a_pool.release_view(view1).has_value())
+    {
+        return __LINE__;
+    }
+    // 退役済みの枠は GPU 完了前に再登録できる。旧世代の実体だけは完了まで保持する
+    const auto pending = std::make_shared<ManualCompletion>();
+    {
+        auto lease = a_pool.acquire(second, GpuResourceAccess::Read);
+        if (!lease.has_value() || !(*lease.try_value())->mark_submitted(pending).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    auto replacement = a_pool.create_buffer({256});
+    const bool replaced = replacement.has_value() && a_pool.retire(second).has_value() &&
+                          !a_pool.find_resource("Camera", 1).has_value() &&
+                          a_pool.register_resource_name(*replacement.try_value(), "Camera", 1).has_value();
+    auto before = a_pool.collect();
+    pending->complete();
+    auto after = a_pool.collect();
+    auto current = a_pool.find_resource("Camera", 1);
+    if (!replaced || !before.has_value() || before.take_value() != 0 || !after.has_value() || after.take_value() != 1 ||
+        !current.has_value() || current.try_value()->index != replacement.try_value()->index ||
+        !a_pool.retire(current.take_value()).has_value())
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief Write Lease で取得した対を使い、Buffer と Texture の Clear 結果を全要素読み戻す
+int test_uav_clear(cue::dx12::DX12Backend &a_backend, cue::dx12::DX12GpuResourcePool &a_pool, bool a_isTexture)
+{
+    using namespace cue;
+    using namespace cue::dx12;
+    constexpr std::uint32_t k_width = 4;
+    constexpr std::uint32_t k_height = 4;
+    constexpr auto k_rowBytes = k_width * sizeof(std::uint32_t);
+    constexpr auto k_pitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    constexpr auto k_uint = 0x1234abcdu;
+    constexpr float k_float = 0.625f;
+    constexpr GpuBufferViewDesc k_uav{GpuViewType::UnorderedAccess, GpuBufferViewFormat::R32Uint, 0,
+                                      k_rowBytes * k_height};
+    // Texture は先頭以外の Mip を選び、CPU と GPU の両 Descriptor が同じ範囲を指すことも確認する
+    GpuTexture2DDesc desc{2 * k_width, 2 * k_height, 2, GpuTextureFormat::R32Float};
+    desc.isUnorderedAccess = true;
+    auto resource = a_isTexture ? a_pool.create_texture2d(desc)
+                                : a_pool.create_buffer({k_uav.byteSize, GpuMemoryUsage::Default, true});
+    auto readback = a_pool.create_buffer({k_pitch * k_height, GpuMemoryUsage::Readback});
+    if (!resource.has_value() || !readback.has_value())
+    {
+        return __LINE__;
+    }
+    const auto handle = resource.take_value();
+    const auto destination = readback.take_value();
+    auto created = a_isTexture ? a_pool.create_texture_view(handle, GpuViewType::UnorderedAccess, {1, 1})
+                               : a_pool.create_buffer_view(handle, k_uav);
+    if (!created.has_value())
+    {
+        return __LINE__;
+    }
+    const auto view = created.take_value();
+    if (!a_isTexture)
+    {
+        // 提出済みの UAV は完了まで CPU 側も返却しない
+        const auto fence = std::make_shared<ManualCompletion>();
+        {
+            auto lease = a_pool.acquire(handle, GpuResourceAccess::Write);
+            if (!lease.has_value() || !(*lease.try_value())->mark_submitted(fence).has_value())
+            {
+                return __LINE__;
+            }
+        }
+        const bool retained = !a_pool.release_view(view).has_value() &&
+                              !a_pool.create_buffer_view(handle, k_uav).has_value();
+        fence->complete();
+        if (!retained)
+        {
+            return __LINE__;
+        }
+        // 非可視 Heap が満杯になっても可視 Heap のもう一枠を消費しない
+        if (a_pool.create_buffer_view(handle, k_uav).has_value())
+        {
+            return __LINE__;
+        }
+        auto srv = a_pool.create_buffer_view(handle, {GpuViewType::ShaderResource, GpuBufferViewFormat::R32Uint,
+                                                      0, k_uav.byteSize});
+        if (!srv.has_value() || !a_pool.release_view(srv.take_value()).has_value())
+        {
+            return __LINE__;
+        }
+    }
+
+    const auto type = a_isTexture ? QueueType::Compute : QueueType::Graphics;
+    auto queue = a_backend.get_queue_pool()->acquire(type);
+    auto command = a_backend.get_command_pool()->acquire(type);
+    auto copy = a_backend.get_command_pool()->acquire(QueueType::Copy);
+    auto source = a_pool.acquire(handle, GpuResourceAccess::Write);
+    auto target = a_pool.acquire(destination, GpuResourceAccess::Write);
+    if (!queue.has_value() || !command.has_value() || !copy.has_value() || !source.has_value() || !target.has_value())
+    {
+        return __LINE__;
+    }
+    auto writer = source.take_value();
+    auto receiver = target.take_value();
+    auto *context = dynamic_cast<DX12GpuCommandContext *>(command.try_value()->get());
+    auto *copyContext = dynamic_cast<DX12GpuCommandContext *>(copy.try_value()->get());
+    auto *output = static_cast<DX12GpuResource *>(receiver->resource());
+    auto *input = static_cast<DX12GpuResource *>(writer->resource())->resource();
+    auto pair = a_pool.borrow_view(*writer, view);
+    auto *cpu = a_backend.get_descriptor_allocator(DX12DescriptorHeapRole::CpuView);
+    auto *shader = a_backend.get_descriptor_allocator(DX12DescriptorHeapRole::ShaderView);
+    if (!context || !copyContext || !pair.has_value() || !cpu || !shader ||
+        pair.try_value()->cpu.ptr != cpu->heap()->GetCPUDescriptorHandleForHeapStart().ptr ||
+        pair.try_value()->heap != shader->heap() || !pair.try_value()->gpu.ptr ||
+        copyContext->clear_uav_uint(a_pool, *writer, view, {}).has_value() ||
+        copyContext->clear_uav_float(a_pool, *writer, view, {}).has_value() ||
+        context->clear_uav_uint(a_pool, *receiver, view, {}).has_value())
+    {
+        return __LINE__;
+    }
+    if (a_isTexture)
+    {
+        if (context->clear_uav_uint(a_pool, *writer, view, {}).has_value() ||
+            !context->clear_uav_float(a_pool, *writer, view, {k_float}).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    else if (context->clear_uav_float(a_pool, *writer, view, {}).has_value() ||
+             !context->clear_uav_uint(a_pool, *writer, view, {k_uint}).has_value())
+    {
+        return __LINE__;
+    }
+    // Clear から COMMON に戻ったことを前提に Copy を記録する
+    auto *list = context->command_list();
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {input, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &barrier);
+    if (a_isTexture)
+    {
+        D3D12_TEXTURE_COPY_LOCATION from{};
+        from.pResource = input;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.SubresourceIndex = 1;
+        D3D12_TEXTURE_COPY_LOCATION to{};
+        to.pResource = output->resource();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, k_width, k_height, 1, k_pitch};
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    else
+    {
+        list->CopyBufferRegion(output->resource(), 0, input, 0, k_uav.byteSize);
+    }
+    if (!context->close().has_value() || context->clear_uav_float(a_pool, *writer, view, {}).has_value() ||
+        context->clear_uav_uint(a_pool, *writer, view, {}).has_value())
+    {
+        return __LINE__;
+    }
+    auto submitted = a_backend.get_command_pool()->submit(**queue.try_value(), *context);
+    if (!submitted.has_value())
+    {
+        return __LINE__;
+    }
+    std::shared_ptr<ICommandCompletion> completion(submitted.take_value());
+    const bool isTracked = writer->mark_submitted(completion).has_value() &&
+                           receiver->mark_submitted(completion).has_value();
+    if (!completion->wait().has_value() || !isTracked || a_pool.borrow_view(*writer, view).has_value())
+    {
+        return __LINE__;
+    }
+    writer.reset();
+    receiver.reset();
+    auto result = a_pool.acquire(destination, GpuResourceAccess::Read);
+    if (!result.has_value() || !a_pool.release_view(view).has_value())
+    {
+        return __LINE__;
+    }
+    auto reader = result.take_value();
+    auto *data = static_cast<DX12GpuResource *>(reader->resource());
+    for (std::uint32_t y = 0; y < k_height; ++y)
+    {
+        std::array<std::uint32_t, k_width> row{};
+        if (!data->read(y * (a_isTexture ? k_pitch : k_rowBytes), std::as_writable_bytes(std::span{row})).has_value())
+        {
+            return __LINE__;
+        }
+        for (const auto value : row)
+        {
+            if (value != (a_isTexture ? std::bit_cast<std::uint32_t>(k_float) : k_uint))
+            {
+                return __LINE__;
+            }
+        }
+    }
+    reader.reset();
+    return a_pool.retire(handle).has_value() && a_pool.retire(destination).has_value() ? 0 : __LINE__;
+}
+
+/// @brief 可視 Heap と非可視 Heap の容量を分けて名前登録と UAV の再利用を検証する
+int test_named_views_and_clear(cue::dx12::AdapterSelection a_selection)
+{
+    using namespace cue::dx12;
+    DX12DescriptorHeapConfig config;
+    config.shaderViewCapacity = 2;
+    config.cpuViewCapacity = 1;
+    auto created = DX12Backend::create(a_selection, config);
+    if (!created.has_value())
+    {
+        return __LINE__;
+    }
+    auto backend = created.take_value();
+    auto *pool = dynamic_cast<DX12GpuResourcePool *>(backend->get_resource_pool());
+    if (!pool)
+    {
+        return __LINE__;
+    }
+    auto *device = static_cast<DX12RenderDevice *>(backend->get_render_device());
+    Microsoft::WRL::ComPtr<ID3D12InfoQueue> diagnostics;
+    if (SUCCEEDED(device->device()->QueryInterface(IID_PPV_ARGS(&diagnostics))))
+    {
+        diagnostics->ClearStoredMessages();
+    }
+    if (const int result = test_frame_names(*pool))
+    {
+        return result;
+    }
+    if (const int result = test_uav_clear(*backend, *pool, false))
+    {
+        return result;
+    }
+    if (const int result = test_uav_clear(*backend, *pool, true))
+    {
+        return result;
+    }
+    // Readback が成功しても Descriptor や State の違反は見逃さない
+    if (diagnostics)
+    {
+        const auto count = diagnostics->GetNumStoredMessages();
+        for (UINT64 index = 0; index < count; ++index)
+        {
+            SIZE_T size = 0;
+            if (FAILED(diagnostics->GetMessage(index, nullptr, &size)))
+            {
+                return __LINE__;
+            }
+            std::vector<std::max_align_t> storage((size + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+            auto *message = reinterpret_cast<D3D12_MESSAGE *>(storage.data());
+            if (FAILED(diagnostics->GetMessage(index, message, &size)))
+            {
+                return __LINE__;
+            }
+            if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
+                message->Severity == D3D12_MESSAGE_SEVERITY_ERROR)
+            {
+                std::fprintf(stderr, "UAV validation: %s\n", message->pDescription);
+                return __LINE__;
+            }
+        }
+        std::printf("D3D12 InfoQueue: no error or corruption (%llu messages)\n", count);
+        diagnostics.Reset();
+    }
+    return backend->shutdown().has_value() ? 0 : __LINE__;
+}
+
+/// @brief 容量 1 の Heap で世代、所有者、種別、破棄順と失敗時の Slot 非消費を検証する
+int test_pooled_views()
+{
+    using namespace cue;
+    using namespace cue::dx12;
+    DX12DescriptorHeapConfig config;
+    config.shaderViewCapacity = 1;
+    config.rtvCapacity = 1;
+    config.dsvCapacity = 1;
+    auto created = DX12Backend::create(AdapterSelection::Warp, config);
+    if (!created.has_value())
+    {
+        return __LINE__;
+    }
+    auto backend = created.take_value();
+    auto *pool = dynamic_cast<DX12GpuResourcePool *>(backend->get_resource_pool());
+    if (!pool)
+    {
+        return __LINE__;
+    }
+    IGpuResourcePool &resources = *pool;
+    auto buffer = resources.create_buffer({131072, GpuMemoryUsage::Default, true});
+    auto plain = resources.create_buffer({512});
+    auto readback = resources.create_buffer({512, GpuMemoryUsage::Readback});
+    GpuTexture2DDesc color{16, 16, 2, GpuTextureFormat::Rgba8Unorm, true, true};
+    color.isUnorderedAccess = true;
+    auto texture = resources.create_texture2d(color);
+    GpuTexture2DDesc depth{16, 16, 1, GpuTextureFormat::D32Float};
+    depth.isDepthStencil = true;
+    auto depthTexture = resources.create_texture2d(depth);
+    if (!buffer.has_value() || !plain.has_value() || !readback.has_value() || !texture.has_value() ||
+        !depthTexture.has_value())
+    {
+        return __LINE__;
+    }
+    const auto owner = buffer.take_value();
+    const auto other = plain.take_value();
+    const auto image = texture.take_value();
+    using type = GpuViewType;
+    using format = GpuBufferViewFormat;
+    // 物理配置に依存せず、同じ領域を共有する Texture でも各 Resource の読み取り許可を守る
+    GpuTexture2DDesc denied{8, 8};
+    auto allowed = denied;
+    allowed.isShaderReadable = true;
+    auto committed = resources.create_texture2d(denied);
+    auto placed = resources.create_transient_texture2d(denied);
+    const std::array aliases{denied, allowed};
+    auto shared = resources.create_alias_texture2ds(aliases);
+    if (!committed.has_value() || !placed.has_value() || !shared.has_value() || shared.try_value()->size() != 2 ||
+        resources.create_texture_view(*committed.try_value(), type::ShaderResource).has_value() ||
+        resources.create_texture_view(*placed.try_value(), type::ShaderResource).has_value() ||
+        resources.create_texture_view(shared.try_value()->front(), type::ShaderResource).has_value())
+    {
+        return __LINE__;
+    }
+    auto allowedView = resources.create_texture_view(shared.try_value()->back(), type::ShaderResource);
+    if (!allowedView.has_value() || !resources.release_view(allowedView.take_value()).has_value())
+    {
+        return __LINE__;
+    }
+    constexpr GpuBufferViewDesc cbv{type::ConstantBuffer, format::Constant, 256, 65536};
+    constexpr GpuBufferViewDesc uav{type::UnorderedAccess, format::R32Uint, 0, 4};
+    constexpr GpuBufferViewDesc invalid[] = {
+        {type::ConstantBuffer, format::Constant, 4, 256},
+        {type::ConstantBuffer, format::Constant, 0, 255},
+        {type::ConstantBuffer, format::Constant, 0, 65536 + 256},
+        {type::ConstantBuffer, format::R32Float, 0, 256},
+        {type::ShaderResource, format::Constant, 0, 256},
+        {type::ShaderResource, format::Raw, 4, 16},
+        {type::ShaderResource, format::Raw, 0, 0},
+        {type::ShaderResource, format::R32Float, 0, 7},
+        {type::ShaderResource, format::R32Float, 0, 4, 4},
+        {type::ShaderResource, format::Structured, 0, 16, 0},
+        {type::UnorderedAccess, format::Structured, 0, 18, 6},
+        {type::UnorderedAccess, format::Structured, 0, 4096, 4096},
+        {type::UnorderedAccess, format::Structured, 4, 16, 8},
+        {type::UnorderedAccess, format::R32Uint, 131072, 4},
+        {type::UnorderedAccess, format::Raw, (std::numeric_limits<std::uint64_t>::max)() - 15, 32},
+        {type::RenderTarget, format::Raw, 0, 16},
+        {type::ShaderResource, static_cast<format>(255), 0, 16},
+    };
+    for (const auto &desc : invalid)
+    {
+        if (resources.create_buffer_view(owner, desc).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    auto foreign = owner;
+    ++foreign.poolId;
+    if (resources.create_buffer_view(foreign, cbv).has_value() ||
+        resources.create_buffer_view(other, uav).has_value() ||
+        resources.create_buffer_view(*readback.try_value(), {type::ShaderResource, format::Raw, 0, 16}).has_value() ||
+        resources.create_buffer_view(image, cbv).has_value() ||
+        resources.create_texture_view(owner, type::ShaderResource).has_value() ||
+        resources.create_texture_view(image, type::ConstantBuffer).has_value() ||
+        resources.create_texture_view(image, type::ShaderResource, {2, 1}).has_value() ||
+        resources.release_view({}).has_value())
+    {
+        return __LINE__;
+    }
+    auto constant = resources.create_buffer_view(owner, cbv);
+    if (!constant.has_value() || resources.create_buffer_view(owner, uav).has_value() ||
+        resources.create_texture_view(image, type::ShaderResource).has_value() || resources.retire(owner).has_value())
+    {
+        return __LINE__;
+    }
+    const auto old = constant.take_value();
+    auto wrongOwner = old;
+    wrongOwner.resource = other;
+    auto wrongKind = old;
+    wrongKind.type = type::UnorderedAccess;
+    if (resources.release_view(wrongOwner).has_value() || resources.release_view(wrongKind).has_value() ||
+        !test_view_completions(*pool, old))
+    {
+        return __LINE__;
+    }
+    // 同じ Slot と同じ用途で再生成しても前の Handle は復活しない
+    auto replacement = resources.create_buffer_view(owner, cbv);
+    if (!replacement.has_value() || resources.release_view(old).has_value() ||
+        !resources.release_view(replacement.take_value()).has_value())
+    {
+        return __LINE__;
+    }
+    auto output = resources.create_buffer_view(owner, uav);
+    if (!output.has_value())
+    {
+        return __LINE__;
+    }
+    {
+        auto reader = resources.acquire(owner, GpuResourceAccess::Read);
+        auto unrelated = resources.acquire(other, GpuResourceAccess::Write);
+        if (!reader.has_value() || !unrelated.has_value() ||
+            pool->borrow_view(**reader.try_value(), *output.try_value()).has_value() ||
+            pool->borrow_view(**unrelated.try_value(), *output.try_value()).has_value() ||
+            resources.release_view(*output.try_value()).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    if (!resources.release_view(output.take_value()).has_value() || !resources.retire(owner).has_value())
+    {
+        return __LINE__;
+    }
+    auto reused = resources.create_buffer({131072});
+    if (!reused.has_value() || reused.try_value()->index != owner.index ||
+        resources.create_buffer_view(owner, cbv).has_value())
+    {
+        return __LINE__;
+    }
+    // RTV / DSV は別 Heap、SRV / UAV は直前の Buffer と同じ Heap を使う
+    for (const auto kind : {type::RenderTarget, type::DepthStencil, type::ShaderResource, type::UnorderedAccess})
+    {
+        const auto resource = kind == type::DepthStencil ? *depthTexture.try_value() : image;
+        auto view = resources.create_texture_view(resource, kind);
+        if (!view.has_value() || resources.retire(resource).has_value())
+        {
+            return __LINE__;
+        }
+        {
+            auto writer = resources.acquire(resource, GpuResourceAccess::Write);
+            if (!writer.has_value())
+            {
+                return __LINE__;
+            }
+            auto binding = pool->borrow_view(**writer.try_value(), *view.try_value());
+            const bool visible = kind == type::ShaderResource || kind == type::UnorderedAccess;
+            if (!binding.has_value() || !binding.try_value()->cpu.ptr ||
+                (binding.try_value()->gpu.ptr != 0) != visible || (binding.try_value()->heap != nullptr) != visible ||
+                resources.release_view(*view.try_value()).has_value())
+            {
+                return __LINE__;
+            }
+        }
+        if (!resources.release_view(view.take_value()).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    // 通常停止でも明示返却していない View を Resource より先に解放する
+    return resources.create_buffer_view(*reused.try_value(), cbv).has_value() && backend->shutdown().has_value()
+               ? 0
+               : __LINE__;
+}
 } // namespace
 
 /// @brief 世代付き借用、Device Lost 時の保持、遅延破棄と WARP での実コピーを検証する
-int main()
+int main(int a_count, char **a_args)
 {
+    const bool hardware = a_count == 2 && std::string_view{a_args[1]} == "--hardware";
+    const auto selection = hardware ? cue::dx12::AdapterSelection::HardwareOnly : cue::dx12::AdapterSelection::Warp;
+    if (const int result = test_named_views_and_clear(selection))
+    {
+        std::fprintf(stderr, "Named view or UAV clear test failed at line %d\n", result);
+        return result;
+    }
+    std::printf("%s: named frame slots, Graphics R32_UINT and Compute R32_FLOAT mip 1 readback passed\n",
+                hardware ? "Hardware" : "WARP");
+    if (hardware)
+    {
+        return 0;
+    }
+    if (const int result = test_pooled_views())
+    {
+        std::fprintf(stderr, "Pooled view test failed at line %d\n", result);
+        return result;
+    }
     auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
     if (!deviceResult.has_value())
     {

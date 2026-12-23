@@ -7,14 +7,15 @@
 
 #include <wrl/client.h>
 
+#include <DX12/DX12GpuResource.h>
 #include <DX12/DX12RenderDevice.h>
 
 namespace cue::dx12
 {
-/// @brief Native Device と Heap は Owner の管理下で借用する
+/// @brief Backend 停止後も未返却の Lease が利用する Native Device を保持する
 DX12ViewManager::DX12ViewManager(CreateToken, DX12RenderDevice &a_device, DX12DescriptorAllocator &a_rtv,
                                  DX12DescriptorAllocator &a_srv, DX12DescriptorAllocator *a_dsv) noexcept
-    : m_device(a_device), m_rtv(a_rtv), m_srv(a_srv), m_dsv(a_dsv)
+    : m_device(a_device.device()), m_rtv(a_rtv), m_srv(a_srv), m_dsv(a_dsv)
 {
 }
 
@@ -22,17 +23,23 @@ DX12ViewManager::DX12ViewManager(CreateToken, DX12RenderDevice &a_device, DX12De
 Result<std::unique_ptr<DX12ViewManager>> DX12ViewManager::create(DX12RenderDevice &a_device,
                                                                  DX12DescriptorAllocator &a_rtv,
                                                                  DX12DescriptorAllocator &a_srv,
-                                                                 DX12DescriptorAllocator *a_dsv)
+                                                                 DX12DescriptorAllocator *a_dsv,
+                                                                 DX12DescriptorAllocator *a_cpuViews)
 {
     using ManagerResult = Result<std::unique_ptr<DX12ViewManager>>;
     Microsoft::WRL::ComPtr<ID3D12Device> rtvDevice;
     Microsoft::WRL::ComPtr<ID3D12Device> srvDevice;
     Microsoft::WRL::ComPtr<ID3D12Device> dsvDevice;
+    Microsoft::WRL::ComPtr<ID3D12Device> cpuDevice;
     if (!a_device.device() || !a_rtv.heap() || !a_srv.heap() || a_rtv.type() != D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
         a_srv.type() != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !a_srv.is_shader_visible() ||
         FAILED(a_rtv.heap()->GetDevice(IID_PPV_ARGS(&rtvDevice))) ||
         FAILED(a_srv.heap()->GetDevice(IID_PPV_ARGS(&srvDevice))) || rtvDevice.Get() != a_device.device() ||
         srvDevice.Get() != a_device.device() ||
+        (a_cpuViews && (!a_cpuViews->heap() || a_cpuViews->type() != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+                        a_cpuViews->is_shader_visible() ||
+                        FAILED(a_cpuViews->heap()->GetDevice(IID_PPV_ARGS(&cpuDevice))) ||
+                        cpuDevice.Get() != a_device.device())) ||
         (a_dsv && (!a_dsv->heap() || a_dsv->type() != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || a_dsv->is_shader_visible() ||
                    FAILED(a_dsv->heap()->GetDevice(IID_PPV_ARGS(&dsvDevice))) || dsvDevice.Get() != a_device.device())))
     {
@@ -40,7 +47,22 @@ Result<std::unique_ptr<DX12ViewManager>> DX12ViewManager::create(DX12RenderDevic
     }
     try
     {
-        return ManagerResult::success(std::make_unique<DX12ViewManager>(CreateToken{}, a_device, a_rtv, a_srv, a_dsv));
+        auto manager = std::make_unique<DX12ViewManager>(CreateToken{}, a_device, a_rtv, a_srv, a_dsv);
+        const auto capacity = a_srv.heap()->GetDesc().NumDescriptors;
+        manager->m_shaderSlots.resize(capacity);
+        if (!a_cpuViews)
+        {
+            auto cpu = DX12DescriptorAllocator::create(*a_device.device(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                                       capacity);
+            if (!cpu.has_value())
+            {
+                return ManagerResult::failure(*cpu.try_error());
+            }
+            manager->m_ownedCpuViews = cpu.take_value();
+            a_cpuViews = manager->m_ownedCpuViews.get();
+        }
+        manager->m_cpuViews = a_cpuViews;
+        return ManagerResult::success(std::move(manager));
     }
     catch (const std::bad_alloc &)
     {
@@ -55,6 +77,7 @@ DX12DescriptorAllocator *DX12ViewManager::allocator(DX12ViewType a_type) const n
     {
     case DX12ViewType::RenderTarget:
         return &m_rtv;
+    case DX12ViewType::ConstantBuffer:
     case DX12ViewType::ShaderResource:
     case DX12ViewType::UnorderedAccess:
         return &m_srv;
@@ -73,7 +96,7 @@ Result<DX12TextureViewDesc> DX12ViewManager::resolve_desc(ID3D12Resource &a_reso
     const auto native = a_resource.GetDesc();
     Microsoft::WRL::ComPtr<ID3D12Device> resourceDevice;
     const bool isVolume = native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    if (!allocator(a_type) || !device() ||
+    if (!allocator(a_type) || a_type == DX12ViewType::ConstantBuffer || !device() ||
         (!isVolume && native.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
          native.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
         native.SampleDesc.Count != 1 || native.MipLevels == 0 ||
@@ -177,7 +200,174 @@ Result<DX12ViewHandle> DX12ViewManager::reserve(DX12ViewType a_type)
     {
         return Result<DX12ViewHandle>::failure(*result.try_error());
     }
-    return Result<DX12ViewHandle>::success({result.take_value(), a_type});
+    const DX12ViewHandle handle{result.take_value(), a_type};
+    if (target == &m_srv)
+    {
+        // 両方の確保が成功してから公開する。CPU 側の枯渇時に可視 Slot を消費しない
+        DX12DescriptorHandle cpuUav{};
+        if (a_type == DX12ViewType::UnorderedAccess)
+        {
+            auto cpu = m_cpuViews->allocate();
+            if (!cpu.has_value())
+            {
+                auto rollback = m_srv.release(handle.descriptor);
+                return Result<DX12ViewHandle>::failure(rollback.has_value() ? *cpu.try_error() : *rollback.try_error());
+            }
+            cpuUav = cpu.take_value();
+        }
+        std::lock_guard lock(m_shaderMutex);
+        m_shaderSlots[handle.descriptor.index] = {handle, cpuUav};
+    }
+    return Result<DX12ViewHandle>::success(handle);
+}
+
+/// @brief 同一の View を Clear と Shader の両方で使う。可視 Heap からの読み戻しは行わない
+Result<void> DX12ViewManager::write_uav(DX12ViewHandle a_handle, ID3D12Resource &a_resource,
+                                        const D3D12_UNORDERED_ACCESS_VIEW_DESC &a_desc,
+                                        D3D12_CPU_DESCRIPTOR_HANDLE a_cpu)
+{
+    auto visible = m_srv.cpu_handle(a_handle.descriptor);
+    if (!visible.has_value())
+    {
+        return Result<void>::failure(*visible.try_error());
+    }
+    // 同じ Slot の更新と返却は呼出側で直列化されている
+    device()->CreateUnorderedAccessView(&a_resource, nullptr, &a_desc, a_cpu);
+    device()->CopyDescriptorsSimple(1, *visible.try_value(), a_cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    std::lock_guard lock(m_shaderMutex);
+    m_shaderSlots[a_handle.descriptor.index].uavFormat = a_desc.Format;
+    return Result<void>::success();
+}
+
+/// @brief Byte 範囲から Shader が参照する要素範囲を求め、検証完了後に View を確保する
+Result<DX12ViewHandle> DX12ViewManager::create_buffer_view(DX12GpuResource &a_resource, GpuBufferViewDesc a_desc)
+{
+    using viewResult = Result<DX12ViewHandle>;
+    const bool isCbv = a_desc.type == GpuViewType::ConstantBuffer;
+    const bool isSrv = a_desc.type == GpuViewType::ShaderResource;
+    const bool isUav = a_desc.type == GpuViewType::UnorderedAccess;
+    auto *buffer = a_resource.resource();
+    if ((!isCbv && !isSrv && !isUav) || !buffer || a_resource.kind() != GpuResourceKind::Buffer ||
+        a_resource.memory_usage() == GpuMemoryUsage::Readback)
+    {
+        return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.resource"});
+    }
+    // 加算が桁あふれする範囲を許さず、末尾の暗黙の Padding も参照しない
+    const auto native = buffer->GetDesc();
+    if (a_desc.byteSize == 0 || a_desc.byteOffset > native.Width ||
+        a_desc.byteSize > native.Width - a_desc.byteOffset ||
+        (isSrv && (native.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) ||
+        (isUav && (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0))
+    {
+        return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.range_or_access"});
+    }
+
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    if (isCbv)
+    {
+        constexpr auto k_alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+        constexpr auto k_maxBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 4 * sizeof(float);
+        if (a_desc.format != GpuBufferViewFormat::Constant || a_desc.structureStride != 0 ||
+            a_desc.byteOffset % k_alignment != 0 || a_desc.byteSize % k_alignment != 0 || a_desc.byteSize > k_maxBytes)
+        {
+            return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.cbv"});
+        }
+        cbv.BufferLocation = buffer->GetGPUVirtualAddress() + a_desc.byteOffset;
+        cbv.SizeInBytes = static_cast<UINT>(a_desc.byteSize);
+    }
+    else
+    {
+        // Raw は 32 bit 単位、Structured は明示した Stride、型付きは Format の要素単位で指定する
+        const bool isRaw = a_desc.format == GpuBufferViewFormat::Raw;
+        const bool isStructured = a_desc.format == GpuBufferViewFormat::Structured;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        switch (a_desc.format)
+        {
+        case GpuBufferViewFormat::Raw:
+            format = DXGI_FORMAT_R32_TYPELESS;
+            break;
+        case GpuBufferViewFormat::Structured:
+            break;
+        case GpuBufferViewFormat::R32Uint:
+            format = DXGI_FORMAT_R32_UINT;
+            break;
+        case GpuBufferViewFormat::R32Sint:
+            format = DXGI_FORMAT_R32_SINT;
+            break;
+        case GpuBufferViewFormat::R32Float:
+            format = DXGI_FORMAT_R32_FLOAT;
+            break;
+        default:
+            return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.format"});
+        }
+        if (isStructured != (a_desc.structureStride != 0) || a_desc.structureStride % 4 != 0 ||
+            a_desc.structureStride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES ||
+            (isRaw && a_desc.byteOffset % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT != 0))
+        {
+            return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.stride"});
+        }
+        const auto stride = isStructured ? a_desc.structureStride : sizeof(std::uint32_t);
+        const auto first = a_desc.byteOffset / stride;
+        const auto count = a_desc.byteSize / stride;
+        if (a_desc.byteOffset % stride != 0 || a_desc.byteSize % stride != 0 ||
+            count > (1ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP))
+        {
+            return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.elements"});
+        }
+        if (!isRaw && !isStructured)
+        {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+            if (FAILED(device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0 ||
+                (isSrv && (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) == 0) ||
+                (isUav && ((support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0 ||
+                           (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0)))
+            {
+                return viewResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.buffer.typed_format"});
+            }
+        }
+        srv.Format = format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer = {first, static_cast<UINT>(count), a_desc.structureStride,
+                      isRaw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE};
+        uav.Format = format;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer = {first, static_cast<UINT>(count), a_desc.structureStride, 0,
+                      isRaw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE};
+    }
+
+    auto slot = reserve(a_desc.type);
+    if (!slot.has_value())
+    {
+        return slot;
+    }
+    auto cpu = cpu_handle(*slot.try_value());
+    if (!cpu.has_value())
+    {
+        auto rollback = release(*slot.try_value());
+        return viewResult::failure(rollback.has_value() ? *cpu.try_error() : *rollback.try_error());
+    }
+    if (isCbv)
+    {
+        device()->CreateConstantBufferView(&cbv, *cpu.try_value());
+    }
+    else if (isSrv)
+    {
+        device()->CreateShaderResourceView(buffer, &srv, *cpu.try_value());
+    }
+    else
+    {
+        auto written = write_uav(*slot.try_value(), *buffer, uav, *cpu.try_value());
+        if (!written.has_value())
+        {
+            auto rollback = release(*slot.try_value());
+            return viewResult::failure(rollback.has_value() ? *written.try_error() : *rollback.try_error());
+        }
+    }
+    return slot;
 }
 
 /// @brief RenderTarget 用 Slot を生成する
@@ -360,7 +550,7 @@ Result<void> DX12ViewManager::write_texture(DX12ViewHandle a_handle, ID3D12Resou
             native.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             native.Texture2D.MipSlice = desc.firstMip;
         }
-        device()->CreateUnorderedAccessView(&a_resource, nullptr, &native, *cpu.try_value());
+        return write_uav(a_handle, a_resource, native, *cpu.try_value());
     }
     else
     {
@@ -397,27 +587,102 @@ Result<void> DX12ViewManager::write_texture(DX12ViewHandle a_handle, ID3D12Resou
     return Result<void>::success();
 }
 
-/// @brief GPU 完了の確認は呼出側が行い、Slot の所属と世代を検証して返す
+/// @brief Slot が現在の Manager から発行された同一用途の Handle か照合する
+bool DX12ViewManager::matches_locked(DX12ViewHandle a_handle) const noexcept
+{
+    const auto &descriptor = a_handle.descriptor;
+    if (!descriptor.is_valid() || descriptor.index >= m_shaderSlots.size())
+    {
+        return false;
+    }
+    const auto &current = m_shaderSlots[descriptor.index].view;
+    return current.type == a_handle.type && current.descriptor.allocatorId == descriptor.allocatorId &&
+           current.descriptor.generation == descriptor.generation;
+}
+
+/// @brief 同一の Shader Slot から記録用の Handle と UAV の型をまとめて取得する
+Result<DX12ViewBinding> DX12ViewManager::borrow_binding(DX12ViewHandle a_handle) const
+{
+    using bindingResult = Result<DX12ViewBinding>;
+    if (allocator(a_handle.type) != &m_srv)
+    {
+        auto cpu = cpu_handle(a_handle);
+        return cpu.has_value() ? bindingResult::success({cpu.take_value()}) : bindingResult::failure(*cpu.try_error());
+    }
+    std::lock_guard lock(m_shaderMutex);
+    if (!matches_locked(a_handle))
+    {
+        return bindingResult::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.borrow_binding.handle"});
+    }
+    const auto &slot = m_shaderSlots[a_handle.descriptor.index];
+    auto cpu = slot.cpuUav.is_valid() ? m_cpuViews->cpu_handle(slot.cpuUav) : m_srv.cpu_handle(a_handle.descriptor);
+    auto gpu = m_srv.gpu_handle(a_handle.descriptor);
+    if (!cpu.has_value() || !gpu.has_value())
+    {
+        return bindingResult::failure(cpu.has_value() ? *gpu.try_error() : *cpu.try_error());
+    }
+    return bindingResult::success({cpu.take_value(), gpu.take_value(), srv_heap(), slot.uavFormat});
+}
+
+/// @brief GPU が使い終えた可視 Slot と対になる非可視 Slot をまとめて返す
 Result<void> DX12ViewManager::release(DX12ViewHandle a_handle)
 {
     auto *target = allocator(a_handle.type);
-    return target ? target->release(a_handle.descriptor)
-                  : Result<void>::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.release.type"});
+    if (target != &m_srv)
+    {
+        return target ? target->release(a_handle.descriptor)
+                      : Result<void>::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.release.type"});
+    }
+    std::lock_guard lock(m_shaderMutex);
+    if (!matches_locked(a_handle))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "DX12ViewManager.release.handle"});
+    }
+    auto &slot = m_shaderSlots[a_handle.descriptor.index];
+    if (slot.cpuUav.is_valid())
+    {
+        auto released = m_cpuViews->release(slot.cpuUav);
+        if (!released.has_value())
+        {
+            return released;
+        }
+    }
+    auto released = m_srv.release(a_handle.descriptor);
+    if (released.has_value())
+    {
+        slot = {};
+    }
+    return released;
 }
 
-/// @brief View の用途に対応する CPU Handle を検証して返す
+/// @brief UAV だけは Clear 用の非可視 Descriptor を返す
 Result<D3D12_CPU_DESCRIPTOR_HANDLE> DX12ViewManager::cpu_handle(DX12ViewHandle a_handle) const
 {
     auto *target = allocator(a_handle.type);
+    if (target == &m_srv)
+    {
+        std::lock_guard lock(m_shaderMutex);
+        if (!matches_locked(a_handle))
+        {
+            return Result<D3D12_CPU_DESCRIPTOR_HANDLE>::failure(
+                {ErrorCategory::InvalidArgument, "DX12ViewManager.cpu.handle"});
+        }
+        if (a_handle.type == DX12ViewType::UnorderedAccess)
+        {
+            return m_cpuViews->cpu_handle(m_shaderSlots[a_handle.descriptor.index].cpuUav);
+        }
+        return m_srv.cpu_handle(a_handle.descriptor);
+    }
     return target ? target->cpu_handle(a_handle.descriptor)
                   : Result<D3D12_CPU_DESCRIPTOR_HANDLE>::failure(
                         {ErrorCategory::InvalidArgument, "DX12ViewManager.cpu.type"});
 }
 
-/// @brief RTV には GPU Handle を公開しない
+/// @brief 場所と世代が一致する Shader 用 View だけに GPU Handle を返す
 Result<D3D12_GPU_DESCRIPTOR_HANDLE> DX12ViewManager::gpu_handle(DX12ViewHandle a_handle) const
 {
-    return a_handle.type == DX12ViewType::ShaderResource || a_handle.type == DX12ViewType::UnorderedAccess
+    std::lock_guard lock(m_shaderMutex);
+    return matches_locked(a_handle)
                ? m_srv.gpu_handle(a_handle.descriptor)
                : Result<D3D12_GPU_DESCRIPTOR_HANDLE>::failure(
                      {ErrorCategory::InvalidArgument, "DX12ViewManager.gpu.type"});
@@ -432,6 +697,6 @@ ID3D12DescriptorHeap *DX12ViewManager::srv_heap() const noexcept
 /// @brief Manager の生成基盤を Context の検証に使う
 ID3D12Device *DX12ViewManager::device() const noexcept
 {
-    return m_device.device();
+    return m_device.Get();
 }
 } // namespace cue::dx12

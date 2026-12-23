@@ -362,9 +362,13 @@ Result<void> DX12GpuCommandQueue::wait_for_fence(std::uint64_t a_fenceValue)
 
 /// @brief GPU 完了で即時起床し、Timeout / Message は未完了として呼出側の取消判定へ戻す
 Result<bool> DX12GpuCommandQueue::wait_for_fence_for(std::uint64_t a_fenceValue, std::chrono::milliseconds a_timeout,
-                                                     bool a_wakesForMessages)
+                                                     bool a_wakesForMessages, bool *a_didWait)
 {
     TimingTraceScope traceScope("Fence.Wait");
+    if (a_didWait)
+    {
+        *a_didWait = false;
+    }
     if (a_timeout.count() < 0 || a_timeout.count() >= INFINITE)
     {
         return Result<bool>::failure({ErrorCategory::InvalidArgument, "DX12GpuCommandQueue.wait_for_fence.timeout"});
@@ -400,6 +404,10 @@ Result<bool> DX12GpuCommandQueue::wait_for_fence_for(std::uint64_t a_fenceValue,
             return Result<bool>::failure(queue_error("ID3D12Fence.SetEventOnCompletion", result));
         }
         m_registeredFence = a_fenceValue;
+    }
+    if (a_didWait)
+    {
+        *a_didWait = a_timeout.count() != 0;
     }
     TimingTraceScope traceEvent(a_timeout.count() == 1 ? "Fence.Event1ms" : "Fence.Event", a_fenceValue);
     const HANDLE event = m_fenceEvent;

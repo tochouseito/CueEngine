@@ -15,6 +15,7 @@
 #include <RenderData/AnimationPlayback.h>
 #include <RenderData/EffectBlendMode.h>
 #include <RenderData/EffectMotion.h>
+#include <RenderData/EffectParticleSettings.h>
 #include <RenderData/EffectPlayback.h>
 #include <RenderData/EffectRenderMode.h>
 #include <RenderData/GameUi.h>
@@ -101,7 +102,7 @@ struct RenderSpotLight final
 
 // 単体 Asset の上限とは区別し、抽出・Play 通信・GPU の View 単位の許容量を共有する
 inline constexpr std::size_t k_maxViewEffectEmitters = 128;
-inline constexpr std::uint32_t k_maxViewEffectParticles = 16'384;
+inline constexpr std::uint32_t k_effectLutSize = 256;
 
 // 点光源とスポットライトは同じクラスタ一覧に入るため、局所光源の合計に同じ上限を適用する
 inline constexpr std::size_t k_maxRenderPointLights = 16'384;
@@ -125,7 +126,46 @@ struct RenderEffectEmitter final
     EffectBlendMode blendMode = EffectBlendMode::Additive;
     EffectRenderMode renderMode = EffectRenderMode::Sprite;
     EffectMotion motion;
+    EffectParticleSettings particles;
+    // 旧 Snapshot と手動生成用の 4 制御点。高密度テーブルがあればそちらを優先する
+    std::array<std::array<float, 4>, 4> particleGradient{{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}}};
+    std::array<float, 4> particleSizeCurve{1, 1, 1, 1};
+    EffectAdvancedSettings advanced;
+    // Play の境界を越えるのは ID のみ。描画時にその Frame が保持する登録世代へ解決する
+    std::optional<std::string> modelAssetId;
+    std::optional<std::string> materialAssetId;
+    // 再生世代とノード経路で履歴を区別する。0 は単発の手動 Snapshot
+    std::uint64_t instanceKey = 0;
+    double elapsedSeconds = 0.0;
+    bool preserveHistory = false;
+    std::uint64_t eventSourceKey = 0;
+    // 寿命を均等に分割した RGBA と大きさ。曲線なしでは追加メモリを持たない
+    std::vector<std::array<float, 5>> lifetimeTable;
 };
+
+/// @brief 非有限の寿命倍率を補間や GPU アドレスの計算へ持ち込まない
+[[nodiscard]] inline bool is_valid_effect_table(const RenderEffectEmitter &a_emitter) noexcept
+{
+    if (a_emitter.lifetimeTable.empty())
+    {
+        return true;
+    }
+    if (a_emitter.lifetimeTable.size() != k_effectLutSize)
+    {
+        return false;
+    }
+    for (const auto &row : a_emitter.lifetimeTable)
+    {
+        for (std::size_t i = 0; i < row.size(); ++i)
+        {
+            if (!(row[i] >= 0 && row[i] <= (i == 4 ? 100 : 1)))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 /// @brief World・Play IPC・Renderer で照射範囲と影の Flag を同じ条件で検証する
 [[nodiscard]] inline bool is_valid_render_point_light(const RenderPointLight &a_light) noexcept

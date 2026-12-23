@@ -33,7 +33,7 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_magic = 0x4355504c;
-constexpr std::uint32_t k_version = 25;
+constexpr std::uint32_t k_version = 28;
 constexpr std::uint32_t k_inputSchema = 1;
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
@@ -46,7 +46,7 @@ constexpr std::size_t k_minViewObjectBytes = 22 * sizeof(std::uint32_t);
 constexpr std::size_t k_minViewTransformBytes = 11 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewPointLightBytes = 9 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewSpotLightBytes = 14 * sizeof(std::uint32_t);
-constexpr std::size_t k_viewEffectBytes = 22 * sizeof(std::uint32_t);
+constexpr std::size_t k_viewEffectBytes = (26 + 14 + 20 + 8 + 23) * sizeof(std::uint32_t);
 constexpr std::uint64_t k_startTimeoutMs = 15000;
 // 独立 Window は Ready の前に初回 Shader と表示用 Graph も準備する
 constexpr std::uint64_t k_windowStartTimeoutMs = 90000;
@@ -753,7 +753,18 @@ bool is_valid_light_color(const math::float3 &a_color, float a_intensity) noexce
 bool is_valid_effect(const RenderEffectEmitter &a_emitter) noexcept
 {
     const auto directionLength = math::dot(a_emitter.direction, a_emitter.direction);
-    return math::is_finite(a_emitter.origin) && math::is_finite(a_emitter.direction) &&
+    for (const auto &sample : a_emitter.particleGradient)
+    {
+        if (!std::ranges::all_of(sample, [](float a_v) { return a_v >= 0 && a_v <= 1; }))
+        {
+            return false;
+        }
+    }
+    return is_valid_effect_particle_settings(a_emitter.particles) &&
+           is_valid_effect_advanced_settings(a_emitter.advanced) && is_valid_effect_table(a_emitter) &&
+           std::isfinite(a_emitter.elapsedSeconds) &&
+           std::ranges::all_of(a_emitter.particleSizeCurve, [](float a_v) { return a_v >= 0 && a_v <= 100; }) &&
+           math::is_finite(a_emitter.origin) && math::is_finite(a_emitter.direction) &&
            std::isfinite(directionLength) && directionLength > 1.0e-8f &&
            std::isfinite(a_emitter.ageSeconds) && a_emitter.ageSeconds >= 0.0f &&
            std::isfinite(a_emitter.lifetimeSeconds) && a_emitter.lifetimeSeconds > 0.0f &&
@@ -765,7 +776,10 @@ bool is_valid_effect(const RenderEffectEmitter &a_emitter) noexcept
            is_valid_effect_render_mode(a_emitter.renderMode) && is_valid_effect_motion(a_emitter.motion) &&
            std::ranges::all_of(a_emitter.color, [](float a_value)
            { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }) &&
-           (!a_emitter.textureAssetId || is_valid_asset_id(*a_emitter.textureAssetId));
+           (!a_emitter.textureAssetId || is_valid_asset_id(*a_emitter.textureAssetId)) &&
+           (!a_emitter.modelAssetId || (a_emitter.renderMode == EffectRenderMode::Mesh &&
+                                         is_valid_asset_id(*a_emitter.modelAssetId))) &&
+           (!a_emitter.materialAssetId || is_valid_asset_id(*a_emitter.materialAssetId));
 }
 
 /// @brief 更新値の数・Identity・数学的前提を確かめ、壊れた子の値を描画側へ公開しない
@@ -973,6 +987,118 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
             object.animation = AnimationPlaybackFrame{
                 {static_cast<std::uint16_t>(clip), start, speed, (flags & 1u) != 0, (flags & 2u) != 0, fromClip, transition},
                 elapsed, fromStart, fromSpeed, (flags & 4u) != 0, (flags & 8u) != 0};
+            object.animation->layerOffsetSeconds = std::bit_cast<double>(a_reader.u64());
+            auto &motion = object.animation->motion;
+            const auto walkClip = a_reader.u32();
+            const auto runClip = a_reader.u32();
+            motion.runWeight = a_reader.real();
+            const auto actionLayer = a_reader.u32();
+            motion.actionSeconds = std::bit_cast<double>(a_reader.u64());
+            const auto rootMotion = a_reader.u32();
+            const auto feetPresent = a_reader.u32();
+            if (rootMotion > k_maxAnimationMaskJoints || feetPresent > 1)
+            {
+                a_reader.valid = false;
+            }
+            if (rootMotion != 0)
+            {
+                motion.extractedRoot = static_cast<std::uint16_t>(rootMotion - 1);
+            }
+            if (feetPresent == 1)
+            {
+                auto feet = std::make_shared<AnimationFeet>();
+                for (auto &target : *feet)
+                {
+                    const auto joint = a_reader.u32();
+                    if (joint >= k_maxAnimationMaskJoints)
+                    {
+                        a_reader.valid = false;
+                    }
+                    target.ankle = static_cast<std::uint16_t>(joint);
+                    target.weight = a_reader.real();
+                    for (auto &value : target.offset)
+                    {
+                        value = a_reader.real();
+                    }
+                    for (auto &value : target.normal)
+                    {
+                        value = a_reader.real();
+                    }
+                }
+                motion.feet = std::move(feet);
+            }
+            if (walkClip > k_clipMax || runClip > k_clipMax || actionLayer > k_maxAnimationLayers)
+            {
+                a_reader.valid = false;
+            }
+            motion.walkClip = static_cast<std::uint16_t>(walkClip);
+            motion.runClip = static_cast<std::uint16_t>(runClip);
+            if (actionLayer != 0)
+            {
+                motion.actionLayer = static_cast<std::uint16_t>(actionLayer - 1);
+            }
+            const auto stepCount = a_reader.u32();
+            if (stepCount > k_maxAnimationPoseSteps)
+            {
+                a_reader.valid = false;
+            }
+            if (a_reader.valid && stepCount != 0)
+            {
+                auto steps = std::make_shared<AnimationPoseSequence>(stepCount);
+                for (auto &step : *steps)
+                {
+                    const auto stepClip = a_reader.u32();
+                    const auto looping = a_reader.u32();
+                    if (stepClip > k_clipMax || looping > 1u)
+                    {
+                        a_reader.valid = false;
+                        break;
+                    }
+                    step.clip = static_cast<std::uint16_t>(stepClip);
+                    step.isLooping = looping != 0;
+                    step.seconds = std::bit_cast<double>(a_reader.u64());
+                    step.weight = a_reader.real();
+                }
+                object.animation->interruptedPose = std::move(steps);
+            }
+            const auto layerCount = a_reader.u32();
+            if (layerCount > k_maxAnimationLayers)
+            {
+                a_reader.valid = false;
+            }
+            if (a_reader.valid && layerCount != 0)
+            {
+                auto layers = std::make_shared<AnimationLayers>(layerCount);
+                for (auto &layer : *layers)
+                {
+                    const auto layerClip = a_reader.u32();
+                    const auto layerFlags = a_reader.u32();
+                    layer.startSeconds = a_reader.real();
+                    layer.speed = a_reader.real();
+                    layer.weight = a_reader.real();
+                    layer.fadeSeconds = a_reader.real();
+                    const auto maskCount = a_reader.u32();
+                    const auto priority = a_reader.u32();
+                    if (layerClip > k_clipMax || layerFlags > 15u || maskCount > k_maxAnimationMaskJoints ||
+                        priority > k_clipMax)
+                    {
+                        a_reader.valid = false;
+                        break;
+                    }
+                    layer.clip = static_cast<std::uint16_t>(layerClip);
+                    layer.isLooping = (layerFlags & 1u) != 0;
+                    layer.isAdditive = (layerFlags & 2u) != 0;
+                    layer.isTriggered = (layerFlags & 4u) != 0;
+                    layer.canInterrupt = (layerFlags & 8u) != 0;
+                    layer.priority = static_cast<std::uint16_t>(priority);
+                    layer.mask.resize(maskCount);
+                    for (auto &weight : layer.mask)
+                    {
+                        weight = a_reader.real();
+                    }
+                }
+                object.animation->playback.layers = std::move(layers);
+            }
         }
         snapshot.render.objects.push_back(std::move(object));
     }
@@ -1106,10 +1232,95 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         emitter.blendMode = static_cast<EffectBlendMode>(a_reader.u32());
         emitter.renderMode = static_cast<EffectRenderMode>(a_reader.u32());
         emitter.motion = {a_reader.real(), a_reader.real(), a_reader.real()};
-        auto textureId = a_reader.text(36);
-        if (!textureId.empty())
+        // 構造体のパディングに依存せず、確定した描画値だけを受け取る
+        auto &particle = emitter.particles;
+        particle.gravity = a_reader.real();
+        particle.spread = a_reader.real();
+        particle.endSize = a_reader.real();
+        particle.endOpacity = a_reader.real();
+        particle.emissive = a_reader.real();
+        particle.beamLength = a_reader.real();
+        particle.ringRadius = a_reader.real();
+        particle.spin = a_reader.real();
+        particle.softness = a_reader.real();
+        particle.jitter = a_reader.real();
+        const auto collision = a_reader.u32();
+        a_reader.valid = a_reader.valid && collision <= 1;
+        particle.collidesWithFloor = collision != 0;
+        for (auto &value : particle.endTint)
         {
-            emitter.textureAssetId = std::move(textureId);
+            value = a_reader.real();
+        }
+        for (auto &sample : emitter.particleGradient)
+        {
+            for (auto &value : sample)
+            {
+                value = a_reader.real();
+            }
+        }
+        for (auto &value : emitter.particleSizeCurve)
+        {
+            value = a_reader.real();
+        }
+        emitter.instanceKey = a_reader.u64();
+        emitter.elapsedSeconds = std::bit_cast<double>(a_reader.u64());
+        emitter.eventSourceKey = a_reader.u64();
+        const auto history = a_reader.u32();
+        a_reader.valid = a_reader.valid && history <= 1;
+        emitter.preserveHistory = history != 0;
+        auto &advanced = emitter.advanced;
+        const auto worldSpace = a_reader.u32();
+        a_reader.valid = a_reader.valid && worldSpace <= 1;
+        advanced.worldSpace = worldSpace != 0;
+        advanced.columns = a_reader.u32();
+        advanced.rows = a_reader.u32();
+        advanced.fps = a_reader.real();
+        const auto loopAtlas = a_reader.u32();
+        a_reader.valid = a_reader.valid && loopAtlas <= 1;
+        advanced.loopAtlas = loopAtlas != 0;
+        const auto depthCollision = a_reader.u32();
+        a_reader.valid = a_reader.valid && depthCollision <= 1;
+        advanced.depthCollision = depthCollision != 0;
+        advanced.restitution = a_reader.real();
+        advanced.eventSource = a_reader.u32();
+        advanced.trigger = static_cast<EffectTrigger>(a_reader.u32());
+        advanced.childCount = a_reader.u32();
+        advanced.trailSeconds = a_reader.real();
+        advanced.segments = a_reader.u32();
+        advanced.beamNoise = a_reader.real();
+        advanced.beamFrequency = a_reader.real();
+        advanced.endWidth = a_reader.real();
+        advanced.softDistance = a_reader.real();
+        advanced.distortion = a_reader.real();
+        advanced.lighting = a_reader.real();
+        advanced.lodStart = a_reader.real();
+        advanced.lodEnd = a_reader.real();
+        advanced.maxDistance = a_reader.real();
+        advanced.boundsRadius = a_reader.real();
+        advanced.priority = a_reader.u32();
+        // 可変長のテーブルは確保前にサイズとパケット残量を検証する
+        const auto rows = a_reader.u32();
+        if ((rows != 0 && rows != k_effectLutSize) || !a_reader.valid ||
+            rows > (a_reader.size - a_reader.offset) / (5 * sizeof(float)))
+        {
+            a_reader.valid = false;
+            break;
+        }
+        emitter.lifetimeTable.resize(rows);
+        for (auto &row : emitter.lifetimeTable)
+        {
+            for (auto &value : row)
+            {
+                value = a_reader.real();
+            }
+        }
+        for (auto *reference : {&emitter.textureAssetId, &emitter.modelAssetId, &emitter.materialAssetId})
+        {
+            auto id = a_reader.text(36);
+            if (!id.empty())
+            {
+                *reference = std::move(id);
+            }
         }
         snapshot.render.effectEmitters.push_back(std::move(emitter));
     }
@@ -2353,6 +2564,63 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                 payload.u64(std::bit_cast<std::uint64_t>(animation->elapsedSeconds));
                 payload.u64(std::bit_cast<std::uint64_t>(animation->fromStartSeconds));
                 payload.real(animation->fromSpeed);
+                payload.u64(std::bit_cast<std::uint64_t>(animation->layerOffsetSeconds));
+                const auto &motion = animation->motion;
+                payload.u32(motion.walkClip);
+                payload.u32(motion.runClip);
+                payload.real(motion.runWeight);
+                payload.u32(motion.actionLayer ? *motion.actionLayer + 1u : 0u);
+                payload.u64(std::bit_cast<std::uint64_t>(motion.actionSeconds));
+                payload.u32(motion.extractedRoot ? *motion.extractedRoot + 1u : 0u);
+                payload.u32(motion.feet ? 1u : 0u);
+                if (motion.feet)
+                {
+                    for (const auto &target : *motion.feet)
+                    {
+                        payload.u32(target.ankle);
+                        payload.real(target.weight);
+                        for (const auto value : target.offset)
+                        {
+                            payload.real(value);
+                        }
+                        for (const auto value : target.normal)
+                        {
+                            payload.real(value);
+                        }
+                    }
+                }
+                const auto &steps = animation->interruptedPose;
+                payload.u32(steps ? static_cast<std::uint32_t>(steps->size()) : 0u);
+                if (steps)
+                {
+                    for (const auto &step : *steps)
+                    {
+                        payload.u32(step.clip);
+                        payload.u32(step.isLooping ? 1u : 0u);
+                        payload.u64(std::bit_cast<std::uint64_t>(step.seconds));
+                        payload.real(step.weight);
+                    }
+                }
+                payload.u32(playback.layers ? static_cast<std::uint32_t>(playback.layers->size()) : 0u);
+                if (playback.layers)
+                {
+                    for (const auto &layer : *playback.layers)
+                    {
+                        payload.u32(layer.clip);
+                        payload.u32((layer.isLooping ? 1u : 0u) | (layer.isAdditive ? 2u : 0u) |
+                                    (layer.isTriggered ? 4u : 0u) | (layer.canInterrupt ? 8u : 0u));
+                        payload.real(layer.startSeconds);
+                        payload.real(layer.speed);
+                        payload.real(layer.weight);
+                        payload.real(layer.fadeSeconds);
+                        payload.u32(static_cast<std::uint32_t>(layer.mask.size()));
+                        payload.u32(layer.priority);
+                        for (const auto weight : layer.mask)
+                        {
+                            payload.real(weight);
+                        }
+                    }
+                }
             }
             if (payload.bytes.size() > k_maxMessageBytes)
             {
@@ -2454,7 +2722,73 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.real(emitter.motion.drag);
             payload.real(emitter.motion.noise);
             payload.real(emitter.motion.attractor);
-            payload.text(emitter.textureAssetId.value_or(std::string{}));
+            const auto &particle = emitter.particles;
+            payload.real(particle.gravity);
+            payload.real(particle.spread);
+            payload.real(particle.endSize);
+            payload.real(particle.endOpacity);
+            payload.real(particle.emissive);
+            payload.real(particle.beamLength);
+            payload.real(particle.ringRadius);
+            payload.real(particle.spin);
+            payload.real(particle.softness);
+            payload.real(particle.jitter);
+            payload.u32(particle.collidesWithFloor ? 1u : 0u);
+            for (const auto value : particle.endTint)
+            {
+                payload.real(value);
+            }
+            for (const auto &sample : emitter.particleGradient)
+            {
+                for (const auto value : sample)
+                {
+                    payload.real(value);
+                }
+            }
+            for (const auto value : emitter.particleSizeCurve)
+            {
+                payload.real(value);
+            }
+            payload.u64(emitter.instanceKey);
+            payload.u64(std::bit_cast<std::uint64_t>(emitter.elapsedSeconds));
+            payload.u64(emitter.eventSourceKey);
+            payload.u32(emitter.preserveHistory ? 1u : 0u);
+            const auto &advanced = emitter.advanced;
+            payload.u32(advanced.worldSpace ? 1u : 0u);
+            payload.u32(advanced.columns);
+            payload.u32(advanced.rows);
+            payload.real(advanced.fps);
+            payload.u32(advanced.loopAtlas ? 1u : 0u);
+            payload.u32(advanced.depthCollision ? 1u : 0u);
+            payload.real(advanced.restitution);
+            payload.u32(advanced.eventSource);
+            payload.u32(static_cast<std::uint32_t>(advanced.trigger));
+            payload.u32(advanced.childCount);
+            payload.real(advanced.trailSeconds);
+            payload.u32(advanced.segments);
+            payload.real(advanced.beamNoise);
+            payload.real(advanced.beamFrequency);
+            payload.real(advanced.endWidth);
+            payload.real(advanced.softDistance);
+            payload.real(advanced.distortion);
+            payload.real(advanced.lighting);
+            payload.real(advanced.lodStart);
+            payload.real(advanced.lodEnd);
+            payload.real(advanced.maxDistance);
+            payload.real(advanced.boundsRadius);
+            payload.u32(advanced.priority);
+            payload.u32(static_cast<std::uint32_t>(emitter.lifetimeTable.size()));
+            for (const auto &row : emitter.lifetimeTable)
+            {
+                for (const auto value : row)
+                {
+                    payload.real(value);
+                }
+            }
+            for (const auto *reference : {&emitter.textureAssetId, &emitter.modelAssetId, &emitter.materialAssetId})
+            {
+                payload.text(reference->value_or(std::string{}));
+            }
         }
         payload.u32(static_cast<std::uint32_t>(a_snapshot.render.lines.size()));
         for (const auto &line : a_snapshot.render.lines)

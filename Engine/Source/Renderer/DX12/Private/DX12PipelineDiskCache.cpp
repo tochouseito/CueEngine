@@ -307,6 +307,51 @@ bool DX12PipelineDiskCache::save(const Path& a_file, const PipelineDigest& a_dig
         return false;
     }
     const std::span payload(static_cast<const std::byte*>(blob->GetBufferPointer()), blob->GetBufferSize());
+    return save_payload(a_file, a_digest, payload);
+}
+
+std::optional<std::uint64_t> compiler_file_version(HMODULE a_module)
+{
+    return file_version(a_module);
+}
+
+std::vector<std::byte> DX12PipelineDiskCache::read_payload(const PipelineDigest& a_digest)
+{
+    if (m_files)
+    {
+        auto file = m_directory.join(cache_filename(a_digest));
+        if (file.has_value())
+        {
+            auto bytes = load(*file.try_value(), a_digest);
+            if (!bytes.empty())
+            {
+                bytes.erase(bytes.begin(), bytes.begin() + k_headerSize);
+                return bytes;
+            }
+        }
+    }
+    return {};
+}
+
+void DX12PipelineDiskCache::write_payload(const PipelineDigest& a_digest, std::span<const std::byte> a_payload)
+{
+    if (m_files)
+    {
+        auto file = m_directory.join(cache_filename(a_digest));
+        if (!file.has_value() || !save_payload(*file.try_value(), a_digest, a_payload))
+        {
+            ++m_statistics.saveFailures;
+        }
+    }
+}
+
+bool DX12PipelineDiskCache::save_payload(const Path& a_file, const PipelineDigest& a_digest,
+                                         std::span<const std::byte> payload)
+{
+    if (payload.empty() || payload.size() > k_maxBlobSize)
+    {
+        return false;
+    }
     const auto digest = sha256(payload);
     if (!digest || !m_files->create_directories(m_directory).has_value())
     {

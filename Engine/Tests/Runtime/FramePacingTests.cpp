@@ -161,6 +161,7 @@ int test_single_notification()
     auto services = servicesResult.take_value();
     ManualClock clock;
     bool isPresentationReady = false;
+    unsigned eventWaits = 0;
     cue::FrameControllerDesc config{1, false, 0};
     config.syncMode = cue::FrameSyncMode::DisplayPrediction;
     config.predictionSlack = 1ms;
@@ -184,7 +185,13 @@ int test_single_notification()
                                                      : cue::Result<bool>::failure(
                                                            {cue::ErrorCategory::InvalidState, "Test.blocking_main"});
                                       },
-                                      [&]() { return std::optional{std::chrono::steady_clock::time_point(20ms)}; }})
+                                      [&]() { return std::optional{std::chrono::steady_clock::time_point(20ms)}; },
+                                      {},
+                                      [&](std::stop_token)
+                                      {
+                                          ++eventWaits;
+                                          return cue::Result<bool>::success(false);
+                                      }})
              .has_value() ||
         !controller.start().has_value() || !controller.advance().has_value())
     {
@@ -204,6 +211,7 @@ int test_single_notification()
         progress.effectiveSyncMode != cue::FrameSyncMode::DisplayPrediction ||
         timing.inputToRenderStart.averageDuration != 2ms || timing.inputToRenderComplete.averageDuration != 5ms ||
         timing.limitWait.lastDuration != 14ms || timing.presentationWait.lastDuration != 10ms ||
+        eventWaits != 1 || timing.permitWait.totalSampleCount != 3 || timing.permitBlocked.totalSampleCount != 2 ||
         !controller.stop().has_value())
     {
         return 3;

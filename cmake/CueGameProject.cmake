@@ -380,12 +380,20 @@ function(cue_load_game_app_settings a_root a_defaultTitle a_defaultExe a_title a
         cue_validate_project_utf8("${taskHex}")
         file(READ "${taskSettings}" taskText)
         string(REPLACE "\r\n" "\n" taskText "${taskText}")
-        # v8 の末尾だけを先に読み、表示設定と旧版の検証はそのまま共有する
-        if(taskText MATCHES "^formatVersion=8\n")
-            if(NOT taskText MATCHES "\nsceneResources=([01]),(0|[1-9][0-9]*),(0|[1-9][0-9]*)\n$")
+        # v9 の粒子上限以外は v8 と同じ。旧設定は従来の 3 項目のまま転送する
+        if(taskText MATCHES "^formatVersion=([89])\n")
+            set(taskResourceVersion "${CMAKE_MATCH_1}")
+            if(NOT taskText MATCHES "\nsceneResources=([01]),(0|[1-9][0-9]*),(0|[1-9][0-9]*)(,([1-9][0-9]*))?\n$")
                 message(FATAL_ERROR "Missing or invalid Cue App scene resource settings")
             endif()
-            set(taskSceneResources "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3}")
+            set(taskSceneResources "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3}${CMAKE_MATCH_4}")
+            set(taskParticleBudget "${CMAKE_MATCH_5}")
+            string(LENGTH "${taskParticleBudget}" taskParticleDigits)
+            if((taskResourceVersion EQUAL 8 AND taskParticleDigits) OR
+               (taskResourceVersion EQUAL 9 AND NOT taskParticleDigits) OR
+               taskParticleDigits GREATER 6 OR taskParticleBudget GREATER 262144)
+                message(FATAL_ERROR "Invalid Cue App effect particle budget")
+            endif()
             foreach(taskBudget IN ITEMS "${CMAKE_MATCH_2}" "${CMAKE_MATCH_3}")
                 string(LENGTH "${taskBudget}" taskBudgetLength)
                 if(taskBudgetLength GREATER 5 OR taskBudget GREATER 65536)
@@ -408,7 +416,7 @@ function(cue_load_game_app_settings a_root a_defaultTitle a_defaultExe a_title a
                                  taskText "${taskText}")
         endif()
         # 表示設定の行を分離し、旧形式と同じ 9 個の正規表現キャプチャで他の項目を検証する
-        if(taskText MATCHES "^formatVersion=[78]\n")
+        if(taskText MATCHES "^formatVersion=[789]\n")
             if(NOT taskText MATCHES "\ndisplay=([0-9,]+)\n$")
                 message(FATAL_ERROR "Missing Cue App display settings")
             endif()
@@ -434,7 +442,7 @@ function(cue_load_game_app_settings a_root a_defaultTitle a_defaultExe a_title a
             endif()
             string(REGEX REPLACE "\ndisplay=[0-9,]+\n$" "\n" taskText "${taskText}")
         endif()
-        set(taskAppSettingsPattern "^formatVersion=([12345678])\nwindowTitle=([^\n]*)\nexecutableName=([^\n]*)\n")
+        set(taskAppSettingsPattern "^formatVersion=([123456789])\nwindowTitle=([^\n]*)\nexecutableName=([^\n]*)\n")
         string(APPEND taskAppSettingsPattern "(streamingGpuTextureMiB=[^\n]*\n)?(lightingMode=[^\n]*\n)?")
         string(APPEND taskAppSettingsPattern "(useScreenEdgeLod=[^\n]*\n)?(useBillboardLod=[^\n]*\n)?(vignette=[^\n]*\n)?")
         string(APPEND taskAppSettingsPattern "(postProcess=[^\n]*\n)?$")

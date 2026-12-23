@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <thread>
 
 #include <wrl/client.h>
@@ -13,9 +15,79 @@
 #include <DX12/DX12RenderDevice.h>
 #include <RHI/Queue.h>
 
-/// @brief 実 Device の Queue 貸出、Fence、GPU Queue 間待機を検証する
-int main()
+namespace
 {
+/// @brief 独立した WARP Device のみを喪失させ、待機の起床を GPU 完了と誤認しないことを確認する
+int test_device_lost()
+{
+    using namespace std::chrono_literals;
+    auto created = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    if (!created.has_value())
+    {
+        return 1;
+    }
+    auto device = created.take_value();
+    Microsoft::WRL::ComPtr<ID3D12Device5> control;
+    Microsoft::WRL::ComPtr<ID3D12Fence> gate;
+    auto made = cue::dx12::DX12GpuCommandQueue::create(*device->device(), cue::QueueType::Graphics, 0);
+    if (!made.has_value() || FAILED(device->device()->QueryInterface(IID_PPV_ARGS(&control))) ||
+        FAILED(device->device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))))
+    {
+        return 2;
+    }
+    auto queue = made.take_value();
+    auto first = queue->signal();
+    if (!first.has_value() || !queue->wait_for_fence(*first.try_value()).has_value())
+    {
+        return 3;
+    }
+    bool waited = true;
+    auto completed = queue->wait_for_fence_for(*first.try_value(), 1s, false, &waited);
+    if (!completed.has_value() || !*completed.try_value() || waited || FAILED(queue->command_queue()->Wait(gate.Get(), 1)))
+    {
+        return 4;
+    }
+    // 直前の完了通知を次の Fence 値の完了として扱わない
+    auto pending = queue->signal();
+    if (!pending.has_value())
+    {
+        static_cast<void>(gate->Signal(1));
+        return 5;
+    }
+    const auto value = *pending.try_value();
+    auto checked = queue->wait_for_fence_for(value, 0ms, false, &waited);
+    if (!checked.has_value() || *checked.try_value() || waited)
+    {
+        static_cast<void>(gate->Signal(1));
+        return 6;
+    }
+
+    std::jthread remove([&]
+    {
+        std::this_thread::sleep_for(50ms);
+        control->RemoveDevice();
+    });
+    const auto start = std::chrono::steady_clock::now();
+    auto lost = queue->wait_for_fence_for(value, 2s, false, &waited);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    remove.join();
+    if (!waited || lost.has_value() || lost.try_error()->operation != "ID3D12Device.GetDeviceRemovedReason" ||
+        elapsed >= 2s || queue->is_fence_complete(value))
+    {
+        return 7;
+    }
+    auto again = queue->wait_for_fence_for(value, 2s, false, &waited);
+    return !again.has_value() && !waited && again.try_error()->operation == lost.try_error()->operation ? 0 : 8;
+}
+} // namespace
+
+/// @brief 実 Device の Queue 貸出、Fence、GPU Queue 間待機を検証する
+int main(int a_count, char **a_arguments)
+{
+    if (a_count == 2 && std::string_view(a_arguments[1]) == "--device-lost")
+    {
+        return test_device_lost();
+    }
     auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
     if (!deviceResult.has_value())
     {

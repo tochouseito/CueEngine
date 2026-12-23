@@ -33,7 +33,7 @@ using JointNames = std::map<std::string_view, std::size_t, std::less<>>;
 
 /// @brief Assimp Scene の Node を GLB の元番号と対にして、親を先に登録する
 Result<void> read_joints(const aiNode &a_root, const GlbSkinSource &a_source, GlbSkin &a_skin,
-                         JointNames &a_names)
+                         JointNames &a_names, std::vector<std::uint16_t> &a_nodes)
 {
     struct SourceNode final
     {
@@ -59,7 +59,8 @@ Result<void> read_joints(const aiNode &a_root, const GlbSkinSource &a_source, Gl
         }
     }
     auto &joints = a_skin.mesh->joints;
-    std::vector<std::uint16_t> nodes(a_source.nodes.size(), k_missingJoint);
+    auto &nodes = a_nodes;
+    nodes.assign(a_source.nodes.size(), k_missingJoint);
     bool hasMesh = false;
     while (!pending.empty())
     {
@@ -137,8 +138,13 @@ Result<AnimationTrackDesc> read_track(const aiNodeAnim &a_track, double a_rate)
 }
 
 /// @brief Ozz 用に全 Joint の Track を親子順で並べ、未指定の成分は空のまま残す
-Result<void> read_clips(const aiScene &a_scene, const JointNames &a_names, SkinnedMeshData &a_skin)
+Result<void> read_clips(const aiScene &a_scene, const JointNames &a_names, SkinnedMeshData &a_skin,
+                        const GlbSkinSource &a_source, std::span<const std::uint16_t> a_nodes)
 {
+    if (a_scene.mNumAnimations != a_source.curves.size())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GlbSkin.animation_count"});
+    }
     for (const auto *animation : std::span(a_scene.mAnimations, a_scene.mNumAnimations))
     {
         if (!animation || !std::isfinite(animation->mTicksPerSecond) || animation->mTicksPerSecond <= 0.0 ||
@@ -171,6 +177,27 @@ Result<void> read_clips(const aiScene &a_scene, const JointNames &a_names, Skinn
             visited[joint->second] = true;
             clip.tracks[joint->second] = track.take_value();
         }
+        // 元 Node 番号を通して該当成分だけ復元し、別成分の LINEAR や基準姿勢は変更しない
+        for (const auto &[node, curves] : a_source.curves[a_skin.clips.size()])
+        {
+            if (node >= a_nodes.size() || a_nodes[node] == k_missingJoint || !visited[a_nodes[node]])
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "GlbSkin.curve_target"});
+            }
+            auto &track = clip.tracks[a_nodes[node]];
+            const auto replace = [&](const auto &a_keys, const auto &a_curve, auto &a_target, auto &a_targetCurve)
+            {
+                if (!a_keys.empty())
+                {
+                    a_target = a_keys;
+                    a_targetCurve = a_curve;
+                    clip.durationSeconds = (std::max)(clip.durationSeconds, a_keys.back().timeSeconds);
+                }
+            };
+            replace(curves.translations, curves.translationCurve, track.translations, track.translationCurve);
+            replace(curves.rotations, curves.rotationCurve, track.rotations, track.rotationCurve);
+            replace(curves.scales, curves.scaleCurve, track.scales, track.scaleCurve);
+        }
         a_skin.clips.push_back(std::move(clip));
     }
     return Result<void>::success();
@@ -181,7 +208,8 @@ Result<GlbSkin> read_glb_skin(const aiScene &a_scene, const GlbSkinSource &a_sou
 {
     GlbSkin skin{std::make_shared<SkinnedMeshData>(), {}};
     JointNames names;
-    const auto joints = read_joints(*a_scene.mRootNode, a_source, skin, names);
+    std::vector<std::uint16_t> nodes;
+    const auto joints = read_joints(*a_scene.mRootNode, a_source, skin, names, nodes);
     if (!joints.has_value())
     {
         return Result<GlbSkin>::failure(*joints.try_error());
@@ -195,7 +223,7 @@ Result<GlbSkin> read_glb_skin(const aiScene &a_scene, const GlbSkinSource &a_sou
     {
         skin.mesh->joints[skin.jointIndices[index]].inverseBind = to_cue_matrix(first.mBones[index]->mOffsetMatrix);
     }
-    const auto clips = read_clips(a_scene, names, *skin.mesh);
+    const auto clips = read_clips(a_scene, names, *skin.mesh, a_source, nodes);
     return clips.has_value() ? Result<GlbSkin>::success(std::move(skin)) : Result<GlbSkin>::failure(*clips.try_error());
 }
 

@@ -11,6 +11,11 @@ add_library(Cue.Editor.Ui STATIC
     Private/BuildPanel.cpp
     Private/AssetBrowser.cpp
     Private/EffectEditor.cpp
+    Private/EffectHierarchy.cpp
+    Private/EffectModules.cpp
+    Private/EffectAdvanced.cpp
+    Private/EffectGraph.cpp
+    Private/EffectTimeline.cpp
 )
 target_include_directories(Cue.Editor.Ui PUBLIC Public)
 target_link_libraries(Cue.Editor.Ui PUBLIC Cue.Editor Cue.ProjectBuild PRIVATE imgui::imgui imguizmo::imguizmo)

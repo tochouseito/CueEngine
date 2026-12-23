@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -10,6 +9,7 @@
 
 #include <Assets/AssetPack.h>
 #include <Foundation/DisplaySettingsFormat.h>
+#include <Foundation/TextParser.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
 #include <Platform/FileSystem.h>
@@ -35,13 +35,6 @@ Error invalid(const char *a_operation)
 {
     return {ErrorCategory::InvalidArgument, a_operation};
 }
-/// @brief 行末と区切りの空白だけを除去する。値内部の引用符や Escape は解釈しない
-std::string_view trim(std::string_view a_value) noexcept
-{
-    const auto first = a_value.find_first_not_of(" \t\r");
-    return first == std::string_view::npos ? std::string_view{}
-                                           : a_value.substr(first, a_value.find_last_not_of(" \t\r") - first + 1);
-}
 /// @brief Runtime の識別子を Path / Command として扱わず、移植可能な単一 token として保持する
 bool valid_identifier(std::string_view a_value) noexcept
 {
@@ -64,35 +57,30 @@ Result<std::array<std::string, Count>> parse_values(std::string_view a_text,
     {
         return ParseResult::failure(invalid("GameStartup.text"));
     }
-    if (a_text.starts_with("\xef\xbb\xbf"))
-        a_text.remove_prefix(3);
     std::array<std::string, Count> values{};
-    for (std::size_t offset = 0; offset < a_text.size();)
+    text::Lines lines(a_text);
+    while (const auto row = lines.next())
     {
-        const auto newline = a_text.find('\n', offset);
-        const auto end = newline == std::string_view::npos ? a_text.size() : newline;
-        const auto line = trim(a_text.substr(offset, end - offset));
-        offset = end == a_text.size() ? end : end + 1;
+        const auto line = row->text;
         if (line.empty() || line.starts_with('#'))
         {
             continue;
         }
-        const auto separator = line.find('=');
-        if (separator == std::string_view::npos)
+        const auto pair = row->key_value();
+        if (!pair)
         {
-            return ParseResult::failure(invalid("GameStartup.syntax"));
+            return ParseResult::failure(row->invalid("GameStartup.syntax"));
         }
-        const auto key = trim(line.substr(0, separator));
-        const auto value = trim(line.substr(separator + 1));
+        const auto &[key, value] = *pair;
         const auto found = std::find(a_keys.begin(), a_keys.end(), key);
         if (found == a_keys.end() || value.empty())
         {
-            return ParseResult::failure(invalid("GameStartup.unknown_or_empty_key"));
+            return ParseResult::failure(row->invalid("GameStartup.unknown_or_empty_key"));
         }
         const auto index = static_cast<std::size_t>(found - a_keys.begin());
         if (!values[index].empty())
         {
-            return ParseResult::failure(invalid("GameStartup.duplicate_key"));
+            return ParseResult::failure(row->invalid("GameStartup.duplicate_key"));
         }
         values[index] = value;
     }
@@ -105,10 +93,10 @@ Result<std::array<std::string, Count>> parse_values(std::string_view a_text,
 Result<std::uint32_t> parse_number(std::string_view a_text, std::uint32_t a_limit, bool a_allowZero)
 {
     std::uint32_t value = 0;
-    const auto parsed = std::from_chars(a_text.data(), a_text.data() + a_text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != a_text.data() + a_text.size() || value > a_limit ||
-        (!a_allowZero && value == 0))
+    if (!text::parse_number(a_text, value) || value > a_limit || (!a_allowZero && value == 0))
+    {
         return Result<std::uint32_t>::failure(invalid("GameStartup.number"));
+    }
     return Result<std::uint32_t>::success(value);
 }
 /// @brief 完成 Marker・設定・収録データの親も含め、Package 内の Link 参照を拒否する

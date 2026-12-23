@@ -28,6 +28,7 @@ struct PostInputs final
     // 半分・1/4・1/8 の縮小と 1/4・半分への復元。出力を入力と兼用しない
     std::array<FrameGraphResourceHandle, 5> glow{};
     PipelineStateHandle bloomPipeline;
+    FrameGraphResourceHandle bokeh;
     FrameGraphResourceHandle outputDepth;
     FrameGraphResourceHandle exposure;
     FrameGraphResourceHandle output;
@@ -340,9 +341,184 @@ struct PostConstants final
     float vignetteStart;
     float historyWeight;
 };
-// 定数 47、Texture Table 6、Root SRV と UAV 各 2 で 57 DWORD を使用する
+// 定数 47、Texture Table 7、Root SRV と UAV 各 2 で 58 DWORD を使用する
 constexpr std::uint32_t k_postWords = 47;
 static_assert(sizeof(PostConstants) == k_postWords * sizeof(std::uint32_t));
+
+/// @brief ぼかし元と出力先の焦点判定に同じカメラ相対座標・内部解像度を使う
+PostConstants post_view_constants(const ScenePostFrame &a_frame)
+{
+    PostConstants data{};
+    data.inverseViewProjection = math::float4x4::identity();
+    data.renderSize = {a_frame.sample.width, a_frame.sample.height};
+    const auto &settings = a_frame.options;
+    data.lens = {settings.focusDistance, settings.aperture, settings.motionBlur, settings.sharpening};
+    if (a_frame.camera)
+    {
+        // 遠方の静止カメラで大きな平行移動と透視除算を同時に反転すると残差が増える
+        // カメラ相対の座標を復元し、ワールド原点が要る空と霧だけに別途視点を渡す
+        auto basis = a_frame.camera->view;
+        auto offset = basis.values[3];
+        basis.values[3] = {0, 0, 0, 1};
+        const auto projection = math::inverse(a_frame.sample.projection);
+        const auto view = math::inverse(basis);
+        if (projection.has_value() && view.has_value())
+        {
+            const auto origin = math::transform_direction(math::float3{-offset[0], -offset[1], -offset[2]},
+                                                          *view.try_value());
+            if (const auto *eye = origin.try_value())
+            {
+                data.inverseViewProjection = *projection.try_value() * *view.try_value();
+                data.eye = {eye->x, eye->y, eye->z, 0.0f};
+                data.flags |= 16;
+            }
+        }
+    }
+    return data;
+}
+
+/// @brief 広いボケで小さな発光面を取りこぼさないよう、各 View の HDR を 4×4 画素単位で集計する
+class BokehPrefilter final : public FrameGraphPass
+{
+  public:
+    /// @brief ハンドルは同じ View の合成 Pass と共有し、実体の寿命は Graph に委ねる
+    explicit BokehPrefilter(std::shared_ptr<PostInputs> a_inputs) : m_inputs(std::move(a_inputs)) {}
+
+    /// @brief Scene と Game の計測区間を区別する
+    const char *name() const noexcept override
+    {
+        return m_inputs->secondary ? "Secondary.BokehPrefilter" : "Scene.BokehPrefilter";
+    }
+
+    /// @brief HDR の生成・合成と同じ Queue で実行する
+    QueueType type() const noexcept override { return QueueType::Graphics; }
+
+    /// @brief 輝度で重み付けした線形 RGB と重みを同じ Texture に格納する
+    Result<void> setup(FrameGraphBuilder &a_builder) override
+    {
+        const auto hdr = a_builder.texture_desc(m_inputs->hdr);
+        if (!hdr.has_value())
+        {
+            return Result<void>::failure(*hdr.try_error());
+        }
+        const GpuTexture2DDesc desc{.width = extent(hdr.try_value()->width),
+                                    .height = extent(hdr.try_value()->height),
+                                    .format = GpuTextureFormat::Rgba16Float,
+                                    .isRenderTarget = true,
+                                    .isShaderReadable = true,
+                                    .clearColor = {}};
+        auto target = a_builder.create_transient_texture2d(name(), desc);
+        if (!target.has_value())
+        {
+            return Result<void>::failure(*target.try_error());
+        }
+        m_inputs->bokeh = target.take_value();
+        RootSignatureDesc root;
+        root.name = std::string(name()) + ".Root";
+        root.parameters = {{RootParameterType::SrvTable, ShaderVisibility::Pixel, 0},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 1},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 5},
+                           {RootParameterType::Constants, ShaderVisibility::Pixel, 0, 0, k_postWords}};
+        auto signature = a_builder.create_root_signature(std::move(root));
+        if (!signature.has_value())
+        {
+            return Result<void>::failure(*signature.try_error());
+        }
+        auto vertex = a_builder.create_shader_blob({std::string(name()) + ".VS",
+            "Hlsl/FullscreenTriangle.hlsl", "vs_main", ShaderStage::Vertex});
+        if (!vertex.has_value())
+        {
+            return Result<void>::failure(*vertex.try_error());
+        }
+        auto pixel = a_builder.create_shader_blob({std::string(name()) + ".PS",
+            "Hlsl/ScenePostProcess.hlsl", "ps_bokeh_prefilter", ShaderStage::Pixel});
+        if (!pixel.has_value())
+        {
+            return Result<void>::failure(*pixel.try_error());
+        }
+        GraphicsPipelineStateDesc pipeline;
+        pipeline.name = std::string(name()) + ".Pipeline";
+        pipeline.rootSignature = signature.take_value();
+        pipeline.vertexShader = vertex.take_value();
+        pipeline.pixelShader = pixel.take_value();
+        pipeline.renderTargetFormat = desc.format;
+        auto state = a_builder.create_graphics_pipeline(std::move(pipeline));
+        if (!state.has_value())
+        {
+            return Result<void>::failure(*state.try_error());
+        }
+        m_pipeline = state.take_value();
+        return Result<void>::success();
+    }
+
+    /// @brief 不透明面と透過面の両方で、ピントの合った光を隣の画素へ拡散させない
+    Result<void> describe_resources(FrameGraphBuilder &a_builder) override
+    {
+        for (auto handle : {m_inputs->hdr, m_inputs->depth, m_inputs->basis})
+        {
+            auto used = a_builder.use(handle, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead);
+            if (!used.has_value())
+            {
+                return used;
+            }
+        }
+        return a_builder.write_attachment(m_inputs->bokeh, {FrameGraphLoad::Discard, FrameGraphStore::Preserve});
+    }
+
+    /// @brief 固定の縮小画像へ全画面三角形を一度だけ描くため、開始時の破棄を Driver へ委ねられる
+    [[nodiscard]] bool allows_native_render_pass() const noexcept override
+    {
+        return true;
+    }
+
+    /// @brief 小半径では縮小像を読まないので描画を省略する
+    Result<void> execute(FrameGraphContext &a_context) override
+    {
+        const auto frame = m_inputs->snapshot();
+        if (!frame.isVisible || !frame.camera || frame.display != SceneDisplay::Lit || frame.options.aperture <= 4.0f)
+        {
+            return Result<void>::success();
+        }
+        const auto width = extent(frame.sample.width);
+        const auto height = extent(frame.sample.height);
+        auto result = a_context.set_graphics_pipeline(m_pipeline);
+        // 合成側は有効範囲内の画素だけを Load するので、内部解像度を縮小しても余白の Clear は不要
+        if (result.has_value())
+        {
+            result = a_context.set_render_target(m_inputs->bokeh);
+        }
+        if (result.has_value())
+        {
+            result = a_context.set_viewport_scissor(width, height);
+        }
+        std::uint32_t parameter = 0;
+        for (auto handle : {m_inputs->hdr, m_inputs->depth, m_inputs->basis})
+        {
+            if (!result.has_value())
+            {
+                return result;
+            }
+            result = a_context.bind_texture2d(handle, parameter++);
+        }
+        if (result.has_value())
+        {
+            const auto data = post_view_constants(frame);
+            result = a_context.set_root_constants(3, std::bit_cast<std::array<std::uint32_t, k_postWords>>(data));
+        }
+        if (!result.has_value())
+        {
+            return result;
+        }
+        return a_context.draw_instanced(3, 1);
+    }
+
+  private:
+    /// @brief 奇数寸法でも端の画素を落とさず、確保と描画で同じ寸法を使う
+    static std::uint32_t extent(std::uint32_t a_pixels) { return (a_pixels + 3) / 4; }
+
+    std::shared_ptr<PostInputs> m_inputs;
+    PipelineStateHandle m_pipeline;
+};
 
 /// @brief HDR 入力と深度から表示用の色を生成し、後続の HUD 合成に渡す
 class ResolveSceneColor final : public FrameGraphPass
@@ -391,7 +567,8 @@ class ResolveSceneColor final : public FrameGraphPass
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 3},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 4},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 5},
-                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 6}};
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 6},
+                           {RootParameterType::SrvTable, ShaderVisibility::Pixel, 7}};
         root.samplers = {{0, 0, ShaderVisibility::Pixel, SamplerFilter::Linear, SamplerAddressMode::Clamp}};
         auto signature = a_builder.create_root_signature(std::move(root));
         if (!signature.has_value())
@@ -433,7 +610,7 @@ class ResolveSceneColor final : public FrameGraphPass
     Result<void> describe_resources(FrameGraphBuilder &a_builder) override
     {
         for (auto handle : {m_inputs->hdr, m_inputs->depth, m_inputs->exposure, m_inputs->motion,
-                            m_inputs->glow.back(), m_inputs->basis, m_inputs->indirect})
+                            m_inputs->glow.back(), m_inputs->basis, m_inputs->indirect, m_inputs->bokeh})
         {
             auto used = a_builder.use(handle, FrameGraphAccess::Read, FrameGraphResourceState::PixelShaderRead);
             if (!used.has_value())
@@ -469,35 +646,12 @@ class ResolveSceneColor final : public FrameGraphPass
         const auto &settings = frame.options;
         const bool temporal = frame.camera && frame.display == SceneDisplay::Lit && settings.temporalSmoothing &&
                               settings.distortion == 0 && settings.rain == 0;
-        PostConstants data{};
-        data.inverseViewProjection = math::float4x4::identity();
-        data.renderSize = {frame.sample.width, frame.sample.height};
+        auto data = post_view_constants(frame);
         data.outputSize = {a_context.width(), a_context.height()};
         data.jitterDeltaUv = frame.sample.jitterDeltaUv;
         data.occlusionRadius = settings.occlusionRadius;
         data.reflectionDistance = settings.reflectionDistance;
         data.historyWeight = settings.historyWeight;
-        if (frame.camera)
-        {
-            // 遠方の静止カメラで大きな平行移動と透視除算を同時に反転すると残差が増える
-            // カメラ相対の座標を復元し、ワールド原点が要る空と霧だけに別途視点を渡す
-            auto basis = frame.camera->view;
-            auto offset = basis.values[3];
-            basis.values[3] = {0, 0, 0, 1};
-            const auto projection = math::inverse(frame.sample.projection);
-            const auto view = math::inverse(basis);
-            if (projection.has_value() && view.has_value())
-            {
-                const auto origin = math::transform_direction(math::float3{-offset[0], -offset[1], -offset[2]},
-                                                               *view.try_value());
-                if (const auto *eye = origin.try_value())
-                {
-                    data.inverseViewProjection = *projection.try_value() * *view.try_value();
-                    data.eye = {eye->x, eye->y, eye->z, 0.0f};
-                    data.flags |= 16;
-                }
-            }
-        }
         if (temporal && (data.flags & 16u) != 0)
         {
             data.flags |= 32u | (frame.number % 2 == 0 ? 0u : 64u);
@@ -508,7 +662,6 @@ class ResolveSceneColor final : public FrameGraphPass
         }
         data.eye[3] = static_cast<float>(std::fmod(frame.seconds, 4096.0));
         data.exposure = {std::exp2(settings.exposureEv), settings.bloom, settings.lensDirt, settings.ambientOcclusion};
-        data.lens = {settings.focusDistance, settings.aperture, settings.motionBlur, settings.sharpening};
         data.film = {settings.distortion, settings.chromaticAberration, settings.filmGrain, settings.scanlines};
         data.lensWeather = {settings.rain, settings.reflections};
         data.flags |= (settings.toneMapping ? 1u : 0u) | (settings.autoExposure ? 2u : 0u) |
@@ -545,7 +698,8 @@ class ResolveSceneColor final : public FrameGraphPass
         if (result.has_value())
         {
             std::uint32_t parameter = 5;
-            for (const auto texture : {m_inputs->motion, m_inputs->glow.back(), m_inputs->basis, m_inputs->indirect})
+            for (const auto texture : {m_inputs->motion, m_inputs->glow.back(), m_inputs->basis, m_inputs->indirect,
+                                       m_inputs->bokeh})
             {
                 result = a_context.bind_texture2d(texture, parameter++);
                 if (!result.has_value())
@@ -633,6 +787,11 @@ Result<void> add_scene_post_process(FrameGraph &a_graph, bool a_secondary, std::
         {
             return result;
         }
+    }
+    result = a_graph.add_pass(std::make_unique<BokehPrefilter>(inputs));
+    if (!result.has_value())
+    {
+        return result;
     }
     return a_graph.add_pass(std::make_unique<ResolveSceneColor>(inputs));
 }

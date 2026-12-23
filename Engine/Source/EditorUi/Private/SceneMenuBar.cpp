@@ -691,6 +691,13 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
     {
         return;
     }
+    // Effect 専用の履歴と Scene への保存操作が同じ入力で同時に走ることを防ぐ
+    if (a_state.effectEditor.isOpen && a_state.effectEditor.hasEditorFocus && !io.KeyShift &&
+        (ImGui::IsKeyPressed(ImGuiKey_S, false) || ImGui::IsKeyPressed(ImGuiKey_Z, false) ||
+         ImGui::IsKeyPressed(ImGuiKey_Y, false)))
+    {
+        return;
+    }
     if (!a_context.build.isBuilding && (!io.KeyShift || !a_document->is_prefab()) &&
         ImGui::IsKeyPressed(ImGuiKey_S, false))
         request(io.KeyShift ? EditorActionKind::SaveSceneAs : EditorActionKind::SaveScene);

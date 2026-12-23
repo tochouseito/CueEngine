@@ -10,6 +10,8 @@
 
 namespace cue::dx12
 {
+class DX12FrameGraphContext;
+
 /// @brief 主 View の間接描画を一画素だけ再生し、同じ Queue で読み戻す
 class DX12ScenePicking final : public FrameGraphPass
 {
@@ -28,7 +30,7 @@ class DX12ScenePicking final : public FrameGraphPass
                                     const std::shared_ptr<ScenePickQuery> &a_query,
                                     std::vector<std::size_t> &a_indices, std::size_t a_objectCount);
     /// @brief 元画面の選択画素が専用ターゲットの原点に重なるようにする
-    void set_viewport(ID3D12GraphicsCommandList &a_list, const FrameGraphContext &a_context) const;
+    void set_viewport(DX12FrameGraphContext &a_context) const;
 
     /// @brief 描画と別の Copy 区間を計測する
     [[nodiscard]] const char *name() const noexcept override;

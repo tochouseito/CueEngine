@@ -128,19 +128,24 @@ std::optional<RenderAmbientLight> SceneStreaming::fallback_ambient() const noexc
     return {};
 }
 
-std::optional<float> SceneStreaming::clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept
+std::shared_ptr<const SkinnedMeshData> SceneStreaming::skin(std::string_view a_id) const noexcept
 {
     for (const auto &model : m_published.models)
     {
-        if (model && model->asset.assetId == a_id && model->mesh && model->mesh->skin())
+        if (model && model->asset.assetId == a_id && model->mesh)
         {
-            const auto &clips = model->mesh->skin()->clips;
-            if (a_clip < clips.size())
-            {
-                return clips[a_clip].durationSeconds;
-            }
-            break;
+            return model->mesh->skin();
         }
+    }
+    return {};
+}
+
+std::optional<float> SceneStreaming::clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept
+{
+    const auto skeleton = skin(a_id);
+    if (skeleton && a_clip < skeleton->clips.size())
+    {
+        return skeleton->clips[a_clip].durationSeconds;
     }
     return std::nullopt;
 }
@@ -151,9 +156,21 @@ const EffectResource *SceneStreaming::effect(std::string_view a_id) const noexce
     {
         for (const auto &effect : a_effects)
         {
-            if (effect && effect->asset.assetId == a_id)
+            if (!effect)
+            {
+                continue;
+            }
+            if (effect->asset.assetId == a_id)
             {
                 return effect.get();
+            }
+            // Root が保持する子孫からも探し、再生中の参照解決で追加の I/O を行わない
+            for (const auto &child : effect->childEffects)
+            {
+                if (child.asset.assetId == a_id)
+                {
+                    return &child;
+                }
             }
         }
         return nullptr;
@@ -478,6 +495,22 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
         a_request.dependencies.push_back(dependency.take_value());
         ++a_request.dependencyIndex;
     }
+    // Effect と Scene の双方から参照される Model は、既定 Material を含め同じ公開世代へまとめる
+    const auto addModel = [&](std::shared_ptr<const ModelResource> a_model)
+    {
+        if (a_model->material)
+        {
+            a_request.assets.materials.push_back(a_model->material);
+        }
+        for (const auto &material : a_model->materials)
+        {
+            if (material)
+            {
+                a_request.assets.materials.push_back(material);
+            }
+        }
+        a_request.assets.models.push_back(std::move(a_model));
+    };
     // 空き Queue に先行投入してから完了分だけを保持する。資源数に比例した Frame 待機を避ける
     for (std::size_t index = 0; index < a_request.dependencies.size();)
     {
@@ -494,18 +527,7 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
         auto &resource = **polled.try_value();
         if (auto *model = std::get_if<std::shared_ptr<const ModelResource>>(&resource); model && *model)
         {
-            if ((*model)->material)
-            {
-                a_request.assets.materials.push_back((*model)->material);
-            }
-            for (const auto &material : (*model)->materials)
-            {
-                if (material)
-                {
-                    a_request.assets.materials.push_back(material);
-                }
-            }
-            a_request.assets.models.push_back(std::move(*model));
+            addModel(std::move(*model));
         }
         else if (auto *material = std::get_if<std::shared_ptr<const MaterialResource>>(&resource); material && *material)
         {
@@ -513,6 +535,12 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
         }
         else if (const auto *effect = std::get_if<std::shared_ptr<const EffectResource>>(&resource); effect && *effect)
         {
+            for (const auto &particleModel : (*effect)->models)
+            {
+                addModel(particleModel);
+            }
+            const auto &overrides = (*effect)->materials;
+            a_request.assets.materials.insert(a_request.assets.materials.end(), overrides.begin(), overrides.end());
             for (const auto &texture : (*effect)->textures)
             {
                 if (!texture || texture->data.isCube)

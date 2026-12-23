@@ -1,10 +1,14 @@
 #include <DX12/DX12FrameGraphFrames.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <DX12/DX12CommandPool.h>
@@ -58,7 +62,7 @@ void transition(ID3D12GraphicsCommandList& a_list, ID3D12Resource& a_resource,
 }
 
 /// @brief 外部 Texture の View が枠の準備時にだけ有効になることを WARP で確認する
-int run_imported_view_tests()
+int run_imported_view_tests(cue::dx12::AdapterSelection a_adapter)
 {
     cue::GpuTexture2DDesc desc{4, 4};
     desc.isRenderTarget = true;
@@ -91,7 +95,7 @@ int run_imported_view_tests()
         return 23;
     }
     auto plan = planResult.take_value();
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(a_adapter);
     if (!deviceResult.has_value())
     {
         return 24;
@@ -138,7 +142,8 @@ int run_imported_view_tests()
     auto frames = framesResult.take_value();
     auto native = nativeResult.take_value();
     auto wrong = wrongResult.take_value();
-    const std::array<cue::dx12::DX12FrameGraphExternalResource, 1> valid{{texture, native->resource()}};
+    const std::array<cue::dx12::DX12FrameGraphExternalResource, 1> valid{{
+        {texture, native->resource(), native->generation()}}};
     const std::array<cue::dx12::DX12FrameGraphExternalResource, 1> invalid{{texture, wrong->resource()}};
     if (frames->rtv(0, texture).has_value() || frames->srv(0, texture).has_value() ||
         !frames->begin_frame(0).has_value() ||
@@ -161,6 +166,63 @@ int run_imported_view_tests()
     }
     const auto firstSrv = firstSrvResult.take_value();
     const auto secondSrv = secondSrvResult.take_value();
+    if (frames->imported_view_stats(0).writes != 2 || frames->imported_view_stats(1).writes != 2)
+    {
+        return 41;
+    }
+    // 世代未指定なら毎回検証する。同じ世代を引き続き使う枠では書き込みは一度だけ
+    for (const bool reuse : {false, true})
+    {
+        auto bindings = valid;
+        if (!reuse)
+        {
+            bindings[0].generation = 0;
+        }
+        std::size_t writes = 0;
+        std::size_t hits = 0;
+        std::size_t misses = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int iteration = 0; iteration < 1000; ++iteration)
+        {
+            if (!frames->begin_frame(0).has_value() || !frames->prepare_imported_views(0, plan, bindings).has_value())
+            {
+                return 42;
+            }
+            const auto stats = frames->imported_view_stats(0);
+            writes += stats.writes;
+            hits += stats.reused;
+            misses += stats.validated;
+        }
+        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+        std::printf("views x1000 reuse=%d hits=%zu misses=%zu writes=%zu us=%.2f\n",
+                    reuse, hits, misses, writes, elapsed.count());
+        if (reuse ? (hits != 999 || writes != 2) : (hits || writes != 2000))
+        {
+            return 43;
+        }
+    }
+    auto changed = valid;
+    ++changed[0].generation;
+    if (!frames->begin_frame(0).has_value() || !frames->prepare_imported_views(0, plan, changed).has_value() ||
+        frames->imported_view_stats(0).writes != 2 || !frames->begin_frame(0).has_value() ||
+        frames->prepare_imported_views(0, plan, invalid).has_value() || frames->srv(0, texture).has_value() ||
+        !frames->prepare_imported_views(0, plan, valid).has_value() || frames->imported_view_stats(0).writes != 2)
+    {
+        return 44;
+    }
+    auto replacement = cue::dx12::DX12GpuResource::create_texture2d(*device->device(), desc);
+    if (!replacement.has_value())
+    {
+        return 45;
+    }
+    auto replaced = valid;
+    replaced[0].resource = (*replacement.try_value())->resource();
+    if (!frames->begin_frame(0).has_value() || !frames->prepare_imported_views(0, plan, replaced).has_value() ||
+        frames->imported_view_stats(0).writes != 2 || !frames->begin_frame(0).has_value() ||
+        !frames->prepare_imported_views(0, plan, replaced).has_value() || frames->imported_view_stats(0).writes != 0)
+    {
+        return 46;
+    }
     if (firstSrv.ptr == secondSrv.ptr || !frames->begin_frame(0).has_value() ||
         frames->rtv(0, texture).has_value() || frames->srv(0, texture).has_value() ||
         !frames->shutdown().has_value())
@@ -171,7 +233,7 @@ int run_imported_view_tests()
 }
 
 /// @brief WARP で枠ごとの RenderTarget と SRV、Clear、Readback を検証する
-int run_tests()
+int run_tests(cue::dx12::AdapterSelection a_adapter)
 {
     cue::GpuTexture2DDesc colorDesc{4, 4};
     colorDesc.clearColor = {0.25f, 0.5f, 0.75f, 1.0f};
@@ -204,7 +266,7 @@ int run_tests()
         return 4;
     }
     auto plan = planResult.take_value();
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(a_adapter);
     if (!deviceResult.has_value())
     {
         return 5;
@@ -252,8 +314,11 @@ int run_tests()
     {
         return 92;
     }
+    // 失敗は待機へ進まず、提出済みの枠を未回収のまま保つ
+    std::optional<std::chrono::nanoseconds> waited = std::chrono::nanoseconds(1);
     pending->hasFailed = true;
-    if (frames->is_frame_ready(0).has_value() || pending->waits != 0)
+    if (frames->is_frame_ready(0).has_value() || frames->begin_frame(0, &waited).has_value() || waited ||
+        frames->mark_submitted(0, pending).has_value() || pending->waits != 0)
     {
         return 93;
     }
@@ -261,9 +326,16 @@ int run_tests()
     pending->isDone = true;
     auto completed = frames->is_frame_ready(0);
     if (!completed.has_value() || !*completed.try_value() || pending->waits != 0 ||
-        !frames->begin_frame(0).has_value() || pending->waits != 1)
+        !frames->begin_frame(0, &waited).has_value() || waited || pending->waits != 0)
     {
         return 94;
+    }
+    // 同じ枠を未完了で再提出するときだけ、通知待機の標本を残す
+    pending->isDone = false;
+    if (!frames->mark_submitted(0, pending).has_value() || !frames->begin_frame(0, &waited).has_value() ||
+        !waited || pending->waits != 1 || !pending->isDone)
+    {
+        return 95;
     }
     auto* second = frames->resource(1, color);
     if (frames->frame_count() != 2 || !first || !second ||
@@ -379,8 +451,10 @@ int run_tests()
 } // namespace
 
 /// @brief FinalColorTexture の枠分離と WARP 上の画素値を確認する
-int main()
+int main(int a_count, char **a_args)
 {
-    const auto result = run_tests();
-    return result == 0 ? run_imported_view_tests() : result;
+    const auto adapter = a_count == 2 && std::string_view(a_args[1]) == "--hardware"
+                             ? cue::dx12::AdapterSelection::HardwareOnly : cue::dx12::AdapterSelection::Warp;
+    const auto result = run_tests(adapter);
+    return result == 0 ? run_imported_view_tests(adapter) : result;
 }

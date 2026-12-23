@@ -116,19 +116,29 @@ class DX12ImGuiBackend::State final
     std::uint64_t ringCalls = 0;
     std::unique_ptr<Profiler> ownedProfiler;
     ProfileMetric gpuWaitTimes;
+    WaitMetric ringTimings;
 
     /// @brief 再利用する資源の完了済 Fence は待たず、必要な CPU 待機の経過時間だけを記録する
-    [[nodiscard]] Result<void> wait_for_usage(std::uint64_t a_fence)
+    [[nodiscard]] Result<void> wait_for_usage(std::uint64_t a_fence, bool a_isRing = false)
     {
         TimingTraceScope traceUsage("ImGui.GpuUsage", a_fence);
         // 既に完了している利用点は待機時間へ加えない
         if (!a_fence || queue->is_fence_complete(a_fence))
         {
+            if (a_isRing)
+            {
+                ringTimings.add(std::nullopt);
+            }
             return Result<void>::success();
         }
         const auto started = clock->now();
         auto result = queue->wait_for_fence(a_fence);
-        gpuWaitTimes.add(clock->now() - started);
+        const auto elapsed = clock->now() - started;
+        gpuWaitTimes.add(elapsed);
+        if (a_isRing)
+        {
+            ringTimings.add(elapsed);
+        }
         return result;
     }
 
@@ -349,6 +359,8 @@ Result<std::unique_ptr<DX12ImGuiBackend>> DX12ImGuiBackend::create(IBackend &a_b
             a_profiler = state.ownedProfiler.get();
         }
         state.gpuWaitTimes = a_profiler->create_metric("ImGui.GpuFenceWait");
+        state.ringTimings = {a_profiler->create_metric("ImGui.RingWait"),
+                             a_profiler->create_metric("ImGui.RingBlocked")};
         state.context = &a_context;
         state.device = device->device();
         state.queue = queue;
@@ -537,10 +549,10 @@ Result<void> DX12ImGuiBackend::record(ImDrawData &a_draw, FrameGraphContext &a_c
     const bool advancesRing = a_draw.DisplaySize.x > 0.0f && a_draw.DisplaySize.y > 0.0f;
     // 公式 Backend が次に更新する VB / IB の枠を選ぶ
     const auto ring = static_cast<std::size_t>(state.ringCalls % state.info.frameCount);
-    if (advancesRing && state.ringFences[ring] != 0)
+    if (advancesRing)
     {
         // 同じ VB / IB 枠を GPU が参照している間は上書きしない
-        auto waited = state.wait_for_usage(state.ringFences[ring]);
+        auto waited = state.wait_for_usage(state.ringFences[ring], true);
         if (!waited.has_value())
         {
             return waited;
@@ -747,6 +759,8 @@ ImGuiRendererInfo DX12ImGuiBackend::info() const noexcept
     if (m_state)
     {
         info.gpuWait = m_state->gpuWaitTimes.statistics();
+        info.ringWait = m_state->ringTimings.checks.statistics();
+        info.ringBlocked = m_state->ringTimings.waits.statistics();
     }
     return info;
 }

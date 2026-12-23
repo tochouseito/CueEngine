@@ -239,6 +239,20 @@ Result<void> GameObject::seek_animation(float a_seconds) const
     return script_result(m_api.seek_animation(m_api.context, m_entity, a_seconds));
 }
 
+Result<void> GameObject::control_effect(std::uint32_t a_action, double a_value, std::string_view a_name) const
+{
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, control_effect) + sizeof(CueScriptEngineApi::control_effect);
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_21 || m_api.structSize < k_fieldEnd || !m_api.control_effect)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.effect.unavailable"});
+    }
+    if (a_name.size() > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.name_size"});
+    }
+    return script_result(m_api.control_effect(m_api.context, m_entity, a_action, a_value, borrow(a_name)));
+}
+
 Result<DisplaySettings> GameObject::display_settings() const
 {
     constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, get_display_settings) +

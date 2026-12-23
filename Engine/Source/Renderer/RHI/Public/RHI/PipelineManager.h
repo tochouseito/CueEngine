@@ -58,7 +58,8 @@ enum class ShaderStage
     Pixel,
     Compute,
     Mesh,
-    Amplification
+    Amplification,
+    Library
 };
 /// @brief Root Parameter の GPU Binding 方式
 enum class RootParameterType

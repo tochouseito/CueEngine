@@ -1,6 +1,8 @@
 #include <DX12/DX12FrameGraphExecutor.h>
 
 #include <array>
+#include <chrono>
+#include <string_view>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -126,7 +128,7 @@ bool check_compute_read(cue::dx12::DX12RenderDevice &a_device, cue::ICommandPool
 } // namespace
 
 /// @brief WARP で Pass 順、Alias、外部 Binding、UAV Barrier 記録と GPU 転送を検証する
-int main()
+int main(int a_count, char **a_args)
 {
     auto builderResult = cue::FrameGraphBuilder::create();
     if (!builderResult.has_value())
@@ -212,7 +214,9 @@ int main()
         return 6;
     }
 
-    auto deviceResult = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+    auto deviceResult = cue::dx12::DX12RenderDevice::create(
+        a_count == 2 && std::string_view(a_args[1]) == "--hardware" ? cue::dx12::AdapterSelection::HardwareOnly
+                                                                    : cue::dx12::AdapterSelection::Warp);
     if (!deviceResult.has_value())
     {
         return 7;
@@ -342,11 +346,93 @@ int main()
             });
     }
     const std::array<cue::dx12::DX12FrameGraphExternalResource, 4> bindings = {{
-        {upload, nativeUpload->resource()},
-        {output, nativeOutput->resource()},
-        {readback, nativeReadback->resource()},
-        {uav, nativeUav.Get()},
+        {upload, nativeUpload->resource(), nativeUpload->generation()},
+        {output, nativeOutput->resource(), nativeOutput->generation()},
+        {readback, nativeReadback->resource(), nativeReadback->generation()},
+        {uav, nativeUav.Get(), 1},
     }};
+    // 同じ Plan で毎回失効する場合と、同じ枠で全件を再利用する場合を比較する
+    cue::dx12::DX12FrameGraphPrepared prepared;
+    const auto prepare = [&](const auto &a_bindings)
+    {
+        return cue::dx12::DX12FrameGraphExecutor::prepare(plan, *resources, a_bindings, *context, prepared);
+    };
+    if (!prepare(bindings).has_value() || prepared.validatedBindings < bindings.size() || !prepared.convertedBarriers)
+    {
+        return 41;
+    }
+    for (const bool reuse : {false, true})
+    {
+        const auto start = std::chrono::steady_clock::now();
+        std::size_t conversions = 0;
+        std::size_t hits = 0;
+        std::size_t misses = 0;
+        for (int iteration = 0; iteration < 1000; ++iteration)
+        {
+            if (!reuse)
+            {
+                prepared.cachedPlanId = 0;
+            }
+            if (!prepare(bindings).has_value())
+            {
+                return 42;
+            }
+            conversions += prepared.convertedBarriers;
+            hits += prepared.reusedBindings;
+            misses += prepared.validatedBindings;
+        }
+        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+        std::printf("prepare x1000 reuse=%d hits=%zu misses=%zu barriers=%zu us=%.2f\n",
+                    reuse, hits, misses, conversions, elapsed.count());
+        if (reuse ? (misses || conversions || !hits) : (!misses || !conversions || hits))
+        {
+            return 43;
+        }
+    }
+    auto changed = bindings;
+    ++changed[3].generation;
+    if (!prepare(changed).has_value() || prepared.validatedBindings != 1 || !prepared.convertedBarriers)
+    {
+        return 44;
+    }
+    // 生 Pointer が異なる場合は同世代の指定だけで再利用しない
+    auto replacement = cue::dx12::DX12GpuResource::create_buffer(*device->device(), {32});
+    if (!replacement.has_value())
+    {
+        return 46;
+    }
+    changed[1].resource = (*replacement.try_value())->resource();
+    if (!prepare(changed).has_value() || prepared.validatedBindings != 1 || !prepared.convertedBarriers)
+    {
+        return 47;
+    }
+    // 実機側では同じ形状を持つ WARP Resource を渡し、再利用後の Device 照合を確認する
+    if (!device->is_warp())
+    {
+        auto software = cue::dx12::DX12RenderDevice::create(cue::dx12::AdapterSelection::Warp);
+        if (!software.has_value())
+        {
+            return 48;
+        }
+        auto foreign = cue::dx12::DX12GpuResource::create_buffer(*(*software.try_value())->device(), {32});
+        if (!foreign.has_value())
+        {
+            return 49;
+        }
+        auto wrongDevice = changed;
+        wrongDevice[1].resource = (*foreign.try_value())->resource();
+        if (prepare(wrongDevice).has_value() || prepared.planId || prepared.cachedPlanId || !prepare(changed).has_value())
+        {
+            return 50;
+        }
+    }
+    changed[0] = changed[1];
+    if (prepare(changed).has_value() || prepared.planId || prepared.cachedPlanId ||
+        !prepare(bindings).has_value() || !prepared.convertedBarriers ||
+        !prepare(bindings).has_value() || prepared.convertedBarriers)
+    {
+        return 45;
+    }
     auto rebuiltResult = builder->build();
     if (!rebuiltResult.has_value() || rebuiltResult.try_value()->id() == plan.id() ||
         cue::dx12::DX12FrameGraphExecutor::record(*rebuiltResult.try_value(), *resources, bindings, callbacks, *context)
@@ -377,7 +463,8 @@ int main()
     {
         return 13;
     }
-    if (!cue::dx12::DX12FrameGraphExecutor::record(plan, *resources, bindings, callbacks, *context).has_value() ||
+    if (!cue::dx12::DX12FrameGraphExecutor::record_prepared(
+            plan, *resources, prepared, callbacks, *context, 0, passes.size(), true, true).has_value() ||
         recorded != passes.size() || !command->close().has_value())
     {
         return 14;

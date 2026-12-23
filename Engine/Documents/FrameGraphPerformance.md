@@ -1,6 +1,6 @@
 # FrameGraph の Queue 同期と性能計測
 
-対象: M06 #89、#91、#92、#96、#97、#99、#100
+対象は M06 #89、#91、#92、#96、#97、#99、#100、M07 #102、#103、#106、M24 #203、#207、#209。
 
 ## State と Queue の受渡し
 
@@ -19,7 +19,22 @@
 
 同じ Queue の連続 Pass は一つの Command List にまとめる。区間内部の依存は記録順で満たし、区間外の依存だけ Queue Fence で待つ。依存に使う値は `submit()` が返す Completion の `queue_identity()` / `fence_value()` であり、追加 Signal は発行しない
 
-Build 後に描画枠ごとの Pass Callback を構築する。枠の初回記録時に Binding、Device、形状、用途を検証し Native Barrier 表を準備する。後続の区間はその表と Callback の部分範囲だけを使う。枠の再利用で Plan と外部 Binding を再検証し、容量は保持する
+Build 後に描画枠ごとの Pass Callback を構築する。枠の初回記録時に Binding、Device、形状、用途を検証し Native Barrier 表を準備する。後続の区間はその表と Callback の部分範囲だけを使う。枠の再利用時には以下の単位で差分を処理する。
+
+### 再利用と無効化の条件
+
+| 項目 | 所有者と照合内容 | 更新と破棄 |
+| --- | --- | --- |
+| 提出計画 | `FrameGraphPlan::submissions()` が Build 後の Pass 順、Queue 種別、区間外の依存先、合流元を保持する。 | Build ごとに作成し、Plan と同時に破棄する。区間は最大で Pass 数。各区間で他の Queue ごとに最も後の Producer だけを待つ。実 Queue と Fence は実行ごとに決める。 |
+| Native Barrier | `DX12MainFrameGraph` の描画枠ごとに 1 つの `DX12FrameGraphPrepared` を保持する。Plan ID、Device、Native Resource と生成番号を照合する。 | 各枠に Plan の Barrier 件数分を保持する。変更のあった Resource のみ再変換する。準備に失敗すると記録と再利用の両方を無効にする。 |
+| Imported Texture | `DX12FrameGraphFrames` が Plan と固定の View 仕様、枠別の Descriptor を所有する。各 Texture の実体と生成番号を照合する。 | Descriptor は枠と同じ寿命で固定する。全件の検証後に変更分だけ書き、完了した組だけを公開する。SwapChain の RTV は今回の Back Buffer から毎回借りる。 |
+| Placed Resource | Device ごとのキャッシュが同じ Alias Slot に属する一時 Resource をまとめて保持する。形状、形式、用途、Clear 値、Slot 内の順序を照合する。 | 所有 Graph の最終 Fence が完了してから返却する。再利用時は論理 Handle、View、Activation Barrier を再作成する。共有 Heap の容量は重複計上しない。保持上限は既定 16 MiB、0 なら保持しない。Resize、予算超過、Device 破棄で未使用分を回収する。 |
+
+描画枠の準備・記録・破棄は Graph の所有 Thread が直列に行い、前回の GPU 完了後にだけ枠を書き換える。Device 上の再利用待ちの Slot は Mutex で保護する。各枠の可変 Buffer の保持予算は別枠で、同じ `reuseBudgetBytes` から設定する。再 Build と Resize では旧 Plan の View と実行表を破棄する。外部実体の世代が不明な場合は 0 を渡し、毎回検証する。世代が同じでも重複、欠落、Handle の所属と Pass の有効状態は別途照合する。
+
+`create_inferred_texture2d` と `create_inferred_buffer` は除外後に残った使用宣言から必要な Flag と最初の使用状態を確定する。物理的な初期状態は Default の COMMON、Upload の GENERIC_READ、Readback の COPY_DEST に従う。明示指定した一時 Texture の用途と宣言が矛盾すれば Build で失敗する。
+
+描画先を固定し、区間内に追加の Clear、転送、Barrier、Dispatch がない Pass は `allows_native_render_pass()` で明示的に許可する。実 GPU 上で対応 API が使える場合に `BeginRenderPass` と `EndRenderPass` を記録する。Tier 0 では D3D12 のエミュレーションで処理する。WARP と対象外の Pass では個別の Clear・Discard・Bind を維持する。
 
 ## CPU 時間
 
@@ -49,4 +64,23 @@ Build 後に描画枠ごとの Pass Callback を構築する。枠の初回記�
 - Executor: Common 開始 Buffer と Graphics 専用 ShaderRead 開始 Texture をそれぞれ Compute の Non-Pixel State へ渡し、終了 State へ戻す経路を WARP / Debug Layer で記録・提出する
 - MainFrameGraph: 96 個の連続 Compute Pass を 2 Frame 実行し、Compute Queue の Fence 増加が 2 であること、全 Callback 実行、CPU Sample と GPU Timestamp 回収を確認する
 
-Build と実行結果は中央の M06 検証記録に保存する。PIX Capture と実 GPU の性能比較は今回の Test だけでは検証できない
+### M07 の CPU 準備処理
+
+Windows x64、GeForce RTX 3060。各試験で同じ入力を 1,000 回処理した CPU 経過時間の合計（µs）。左は毎回準備した場合、右は同じ Plan で再利用した場合。描画の提出と Present を含まないため、VSync、FPS 上限、GPU 時間は比較対象外。並行するビルドや他の検証の影響もあり、1 回の計測からフレーム全体の速度向上は推定できない。
+
+| 構成 | #102 Binding と Barrier | #103 提出区間と依存 | #106 Imported Texture の View |
+| --- | ---: | ---: | ---: |
+| Debug | 53340.60 → 23689.60 | 91087.50 → 96.30 | 11152.60 → 3070.50 |
+| Development | 2030.30 → 641.80 | 22667.20 → 73.10 | 2337.00 → 486.00 |
+| Release | 1184.40 → 289.70 | 561.80 → 16.60 | 1703.10 → 64.70 |
+
+- `CueDX12FrameGraphExecutorTests --hardware` は同じ描画枠で 6 件の Binding を確認する。毎回再準備すると Hit 0、Miss 6,000、変換 12,000。準備済みの表では Hit 6,000、Miss 0、変換 0。
+- `CueFrameGraphBuilderTests` は 128 Pass の区間・依存探索を再現し、Build 済みの 16 区間の参照と比較する。探索は 127,000 回から 0 回。どちらも合計 16,000 区間、15,000 待機。実際の Queue への提出は別途 MainFrameGraph で検証する。
+- `CueDX12FrameGraphFramesTests --hardware` は同じ枠の同じ外部 Texture に対して 2 View を準備する。毎回再検証すると Hit 0、Miss 1,000、書込み 2,000。生成番号を使うと初回のみ書き、Hit 999、Miss 1、書込み 2。
+
+### M24 の互換性検証
+
+Windows x64 の Debug、Development、Release で FrameGraph、Pipeline、Resource、Ray Scene のテスト 10 本を実行した。実機と WARP の切り替えを含めて構成ごとに 15 件、全 45 件が成功した。
+
+- `CueDX12MainFrameGraphTests` は WARP の個別命令と `--hardware` の GeForce RTX 3060 で、描画先の画素、連続 Resize、古い Handle の拒否、再構築失敗からの回復を確認した。実機の Render Pass Tier は 0。テスト用の対応 Pass で Render Pass API の使用を確認した。Tier 1 以上の実機と PIX Capture は未検証。
+- `CueFrameGraphBuilderTests` と `CueDX12FrameGraphResourcesTests` で用途と状態の矛盾を検出し、後者では WARP と `--hardware` の実機で Placed Resource を別 Graph から再利用できること、仕様差、待機失敗、保持予算、キャッシュ破棄時の動作を確認した。

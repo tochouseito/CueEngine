@@ -58,6 +58,9 @@ struct ImGuiRendererInfo final
     std::uint32_t activeDescriptors = 0;
     std::uint64_t recordedFrames = 0;
     TimingStatistics gpuWait;
+    // 描画 Ring が実際に進む回数と、そのうち未完了 Fence を待った場合の分布
+    TimingStatistics ringWait;
+    TimingStatistics ringBlocked;
 };
 
 /// @brief 最後に確定した UI Frame の入力 Capture と CPU 描画 Data の概要
@@ -97,6 +100,9 @@ struct ImGuiTimingInfo final
     TimingStatistics snapshotCopy;
     TimingStatistics contextWait;
     TimingStatistics gpuWait;
+    // 描画 Ring が実際に進む回数と、そのうち未完了 Fence を待った場合の分布
+    TimingStatistics ringWait;
+    TimingStatistics ringBlocked;
 };
 
 /// @brief ImGui Context、Font、Style、Layout と Win32 入力接続を一意所有する

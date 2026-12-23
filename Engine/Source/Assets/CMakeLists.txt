@@ -8,6 +8,8 @@ add_library(Cue.Assets STATIC
     Private/AssetPack.cpp
     Private/DataTable.cpp
     Private/DiffuseIbl.cpp
+    Private/EffectModule.cpp
+    Private/EffectGraphHlsl.cpp
     Private/MeshData.cpp
     Private/MeshOptimization.cpp
     Private/ModelAsset.cpp
@@ -16,6 +18,7 @@ add_library(Cue.Assets STATIC
     Private/ResourceRequests.cpp
     Private/SpecularIbl.cpp
     Private/TextureData.cpp
+    Private/VideoClip.cpp
     Private/BuiltinMesh.cpp
 )
 target_include_directories(Cue.Assets PUBLIC Public)

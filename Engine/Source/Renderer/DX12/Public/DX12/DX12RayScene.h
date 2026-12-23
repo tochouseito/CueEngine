@@ -7,14 +7,17 @@
 #include <vector>
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <DX12/DX12GpuResource.h>
 #include <RHI/PipelineManager.h>
+#include <RHI/RenderDevice.h>
 
 namespace cue::dx12
 {
 class DX12GpuCommandContext;
 class DX12PipelineManager;
+class DX12RenderDevice;
 
 /// @brief 一つの不透明三角形集合。統合 VB／IB の一部を Byte 単位の先頭位置で借用する
 /// 各 Index は指定した位置を起点とするローカル値。範囲内であることは Mesh 生成側で保証する
@@ -84,5 +87,55 @@ class DX12RayScene final : public std::enable_shared_from_this<DX12RayScene>
     [[nodiscard]] static Result<std::shared_ptr<const DX12RayScene>> build_internal(
         DX12GpuCommandContext &a_command, std::span<const DX12RayGeometry> a_geometries,
         std::span<const DX12RayInstance> a_instances, const DX12RayScene *a_previous);
+};
+/// @brief Auto は Inline を優先し、DXR 1.0 では DispatchRays を使用する。非対応なら描画を追加しない
+enum class DX12RayQueryPath
+{
+    Auto,
+    Disabled,
+    Inline,
+    DispatchRays
+};
+
+/// @brief 一つの TLAS と同じ入出力規約を両方式で共有する最近接の三角形検索
+class DX12RayQueryPipeline final : public std::enable_shared_from_this<DX12RayQueryPipeline>
+{
+    struct CreateToken final
+    {
+    };
+    friend class DX12PipelineManager;
+
+  public:
+    /// @brief create が初期化を終えるまで GPU 実体は空のままにする
+    explicit DX12RayQueryPipeline(CreateToken) noexcept {}
+
+    /// @brief 非対応と Software Adapter での DXR 実行を避け、強制指定では暗黙に別方式を使わない
+    [[nodiscard]] static DX12RayQueryPath select_path(const RenderDeviceInfo &a_info, bool a_software,
+                                                       DX12RayQueryPath a_request = DX12RayQueryPath::Auto) noexcept;
+    /// @brief 対応する形式のみをコンパイルする。非対応時は Disabled を返す
+    [[nodiscard]] static Result<std::shared_ptr<DX12RayQueryPipeline>> create(
+        DX12RenderDevice &a_device, DX12PipelineManager &a_manager,
+        DX12RayQueryPath a_request = DX12RayQueryPath::Auto);
+    /// @brief 実際に使用する経路を返す
+    [[nodiscard]] DX12RayQueryPath path() const noexcept
+    {
+        return m_path;
+    }
+
+    /// @brief 36 Byte の SceneRay 配列から最寄りの Instance ID を uint32 に出力する
+    /// 入力は NON_PIXEL_SHADER_RESOURCE、出力は UNORDERED_ACCESS。遷移と内容の上書きは呼出側で同期する
+    [[nodiscard]] Result<void> dispatch(DX12GpuCommandContext &a_command, const DX12RayScene &a_scene,
+                                        DX12GpuResource &a_input, DX12GpuResource &a_output,
+                                        std::uint32_t a_count) const;
+
+  private:
+    /// @brief DXIL Library から RayGen・Miss・ClosestHit を作成し、専用の Shader Table を保持する
+    [[nodiscard]] Result<void> build_dispatch(ID3D12Device &a_device, D3D12_SHADER_BYTECODE a_shader);
+
+    DX12RayQueryPath m_path = DX12RayQueryPath::Disabled;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_root;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_compute;
+    Microsoft::WRL::ComPtr<ID3D12StateObject> m_state;
+    std::unique_ptr<DX12GpuResource> m_table;
 };
 } // namespace cue::dx12

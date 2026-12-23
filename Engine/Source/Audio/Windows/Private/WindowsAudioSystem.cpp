@@ -18,6 +18,8 @@
 #include <wrl/client.h>
 #include <xaudio2.h>
 
+#include <Foundation/Windows/UtfConversion.h>
+
 #include "AudioDecode.h"
 
 namespace cue
@@ -223,8 +225,8 @@ struct CachedWave final
 class Output final
 {
   public:
-    /// @brief デバイス停止中も Host が出力可否を確認できるよう、所有者の Callback を借用する
-    explicit Output(EngineCallback &a_callback) : callback(a_callback)
+    /// @brief 切替中に新旧の機器から届くエラーを混同しないよう、Callback を個別に所有する
+    explicit Output(HANDLE a_wake) : callback(a_wake)
     {
     }
 
@@ -241,8 +243,8 @@ class Output final
         }
     }
 
-    /// @brief Windows 既定出力へつながる Master とカテゴリ別 Submix を作成する
-    [[nodiscard]] Result<void> initialize()
+    /// @brief 指定された Windows 出力へつながる Master とカテゴリ別 Submix を作成する
+    [[nodiscard]] Result<void> initialize(const wchar_t *a_deviceId = nullptr)
     {
         auto status = XAudio2Create(engine.GetAddressOf(), 0, XAUDIO2_DEFAULT_PROCESSOR);
         if (FAILED(status))
@@ -256,7 +258,8 @@ class Output final
         }
         isCallbackRegistered = true;
         IXAudio2MasteringVoice *masteringVoice = nullptr;
-        status = engine->CreateMasteringVoice(&masteringVoice);
+        status = engine->CreateMasteringVoice(&masteringVoice, XAUDIO2_DEFAULT_CHANNELS,
+                                              XAUDIO2_DEFAULT_SAMPLERATE, 0, a_deviceId);
         if (FAILED(status))
         {
             return Result<void>::failure(audio_error("Audio.CreateMasteringVoice", status));
@@ -324,7 +327,7 @@ class Output final
         return Result<void>::success();
     }
 
-    EngineCallback &callback;
+    EngineCallback callback;
     Microsoft::WRL::ComPtr<IXAudio2> engine;
     voiceOwner<IXAudio2MasteringVoice> master;
     voiceOwner<IXAudio2SubmixVoice> bgm;
@@ -419,10 +422,16 @@ class Output final
 
 class WindowsAudioSystem final : public IAudioSystem
 {
+    struct OutputRequest final
+    {
+        std::wstring id;
+        std::promise<Result<void>> done;
+    };
+
   public:
     /// @brief Host から借用する ResourceManager への Callback を所有する
     WindowsAudioSystem(eventOwner a_wake, AudioClipLoader a_loader, AudioDiagnostic a_diagnostic)
-        : m_wake(std::move(a_wake)), m_callback(m_wake.get()), m_loader(std::move(a_loader)),
+        : m_wake(std::move(a_wake)), m_loader(std::move(a_loader)),
           m_diagnostic(std::move(a_diagnostic))
     {
     }
@@ -455,10 +464,10 @@ class WindowsAudioSystem final : public IAudioSystem
         }
     }
 
-    /// @brief 音声 Thread がファイル読込中でも、デバイス停止通知を受けた時点で無音にする
+    /// @brief 音声 Thread が出力停止を確認した時点で無音の状態を返す
     [[nodiscard]] bool has_output() const noexcept override
     {
-        return m_isReady.load(std::memory_order_acquire) && SUCCEEDED(m_callback.status.load(std::memory_order_acquire));
+        return m_isReady.load(std::memory_order_acquire);
     }
 
     /// @brief Voice 作成を内部へ委ね、Scene や Script をファイル I/O で待たせない
@@ -481,6 +490,44 @@ class WindowsAudioSystem final : public IAudioSystem
         m_requests.push_back({std::string(a_clipId), a_bus, a_isLooping, a_gain});
         SetEvent(m_wake.get());
         return Result<void>::success();
+    }
+
+    /// @brief 出力交換は音声 Thread 上で行い、成功または失敗が確定してから復帰する
+    [[nodiscard]] Result<void> select_output(std::string_view a_deviceId) override
+    {
+        if (a_deviceId.find('\0') != std::string_view::npos)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Audio.output.id"});
+        }
+        if (m_thread.get_id() == std::this_thread::get_id())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Audio.output.callback"});
+        }
+        try
+        {
+            auto id = utf8_to_utf16(a_deviceId);
+            if (!id.has_value())
+            {
+                return Result<void>::failure(*id.try_error());
+            }
+            auto request = std::make_unique<OutputRequest>();
+            request->id = std::move(*id.try_value());
+            auto done = request->done.get_future();
+            {
+                std::scoped_lock lock(m_mutex);
+                if (!has_output() || m_pendingOutput)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "Audio.output.unavailable"});
+                }
+                m_pendingOutput = std::move(request);
+                SetEvent(m_wake.get());
+            }
+            return done.get();
+        }
+        catch (const std::exception &)
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "Audio.output.switch"});
+        }
     }
 
     /// @brief 同じ Bus へ続けて届いた値は最新の値を適用する
@@ -676,19 +723,50 @@ class WindowsAudioSystem final : public IAudioSystem
         }
     }
 
+    /// @brief 旧デバイスを停止する前に新デバイスの生成と Bus 設定を済ませる
+    void switch_output(std::unique_ptr<Output> &a_output)
+    {
+        std::unique_ptr<OutputRequest> request;
+        std::array<float, k_busCount> gains{};
+        {
+            std::scoped_lock lock(m_mutex);
+            request = std::move(m_pendingOutput);
+            if (!request)
+            {
+                return;
+            }
+            gains = m_gains;
+        }
+        auto next = std::make_unique<Output>(m_wake.get());
+        auto init = next->initialize(request->id.empty() ? nullptr : request->id.c_str());
+        if (!init.has_value())
+        {
+            request->done.set_value(std::move(init));
+            return;
+        }
+        auto applied = next->apply_gains(gains);
+        if (applied.has_value())
+        {
+            a_output = std::move(next);
+        }
+        request->done.set_value(std::move(applied));
+    }
+
     /// @brief Buffer 完了時と新規要求時だけ起き、フレーム進行とは独立して音声を補充する
-    void process(Output &a_output, std::stop_token a_stop)
+    void process(std::unique_ptr<Output> &a_current, std::stop_token a_stop)
     {
         while (!a_stop.stop_requested())
         {
-            const auto status = a_output.callback.status.load(std::memory_order_acquire);
+            switch_output(a_current);
+            auto &output = *a_current;
+            const auto status = output.callback.status.load(std::memory_order_acquire);
             if (FAILED(status))
             {
                 diagnose(audio_error("Audio.OnCriticalError", status));
                 break;
             }
 
-            update_voices(a_output, a_stop);
+            update_voices(output, a_stop);
             if (a_stop.stop_requested())
             {
                 break;
@@ -698,7 +776,7 @@ class WindowsAudioSystem final : public IAudioSystem
             take_requests(play, gains);
             if (gains)
             {
-                auto result = a_output.apply_gains(*gains);
+                auto result = output.apply_gains(*gains);
                 if (auto *error = result.try_error())
                 {
                     diagnose(*error);
@@ -706,7 +784,7 @@ class WindowsAudioSystem final : public IAudioSystem
             }
             if (play)
             {
-                auto result = play_now(a_output, *play, a_stop);
+                auto result = play_now(output, *play, a_stop);
                 if (auto *error = result.try_error(); error && !a_stop.stop_requested())
                 {
                     diagnose_clip(std::move(*error), play->clipId);
@@ -734,8 +812,8 @@ class WindowsAudioSystem final : public IAudioSystem
                 a_ready.set_value(Result<void>::failure(audio_error("Audio.CoInitializeEx", com.status)));
                 return;
             }
-            Output output(m_callback);
-            auto init = output.initialize();
+            auto output = std::make_unique<Output>(m_wake.get());
+            auto init = output->initialize();
             initialized = init.has_value();
             m_isReady.store(initialized, std::memory_order_release);
             a_ready.set_value(std::move(init));
@@ -761,10 +839,11 @@ class WindowsAudioSystem final : public IAudioSystem
         m_waves = {};
         std::scoped_lock lock(m_mutex);
         m_requests.clear();
+        m_pendingOutput.reset();
     }
 
     eventOwner m_wake;
-    EngineCallback m_callback;
+    std::unique_ptr<OutputRequest> m_pendingOutput;
     AudioClipLoader m_loader;
     AudioDiagnostic m_diagnostic;
     std::array<CachedWave, k_cachedWaves> m_waves;

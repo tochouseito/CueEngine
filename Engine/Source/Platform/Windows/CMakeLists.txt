@@ -1,6 +1,5 @@
-# 公開契約の Windows 実装と診断出力を一つの Target にまとめる
+# 公開契約の Windows 実装と Debugger 用 Log Sink をまとめる
 add_library(Cue.Platform.Windows STATIC
-    Private/Diagnostics.cpp
     Private/WindowsPlatform.cpp
     Private/WindowsGameInput.cpp
     Private/WindowsThreadServices.cpp
@@ -32,9 +31,8 @@ if(MSVC)
     )
 endif()
 
-# 緊急出力は Debug / Development で有効にし、通常の出力は Host の Sink 設定に従う
+# Release 用の Windows 実装を選択する
 target_compile_definitions(Cue.Platform.Windows PRIVATE
-    $<$<OR:$<CONFIG:Debug>,$<CONFIG:Development>>:CUE_DEBUG_OUTPUT=1>
     $<$<CONFIG:Release>:CUE_SHIPPING=1>
 )
 
