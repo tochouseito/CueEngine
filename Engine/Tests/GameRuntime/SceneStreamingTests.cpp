@@ -297,9 +297,9 @@ int main()
         // 追加 Scene と Prefab が複数あっても、Play の編集対象制限を毎回は通知しない
         config.hasPlayInspector = true;
         unsigned inspectorWarnings = 0;
-        const auto report = [&](std::uint32_t a_level, std::string_view a_message)
+        const auto report = [&](const cue::ScriptDiagnostic &a_diagnostic)
         {
-            if (a_level == 1 && a_message.starts_with("Play.inspector.startup_only"))
+            if (a_diagnostic.severity == 1 && a_diagnostic.text.starts_with("Play.inspector.startup_only"))
             {
                 ++inspectorWarnings;
             }

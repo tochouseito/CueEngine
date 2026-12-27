@@ -20,8 +20,10 @@
 #include <utility>
 #include <vector>
 
+#include <CueRuntime/ManagedState.h>
 #include <Math/Quaternion.h>
 #include <Math/VectorOperations.h>
+#include <Foundation/CpuMemory.h>
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
@@ -179,8 +181,10 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_22
+    const auto expected = g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_24
                               ? sizeof(CueScriptEngineApi)
+                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_22
+                              ? offsetof(CueScriptEngineApi, list_save_slots)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_21
                               ? offsetof(CueScriptEngineApi, control_effect)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_20
@@ -334,7 +338,9 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
         const bool hasLifecycle = a_version >= CUE_SCRIPT_ABI_VERSION_11;
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_15 ? offsetof(CueScriptModuleApi, animation_event)
+        a_api->begin_update = nullptr;
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_23 ? offsetof(CueScriptModuleApi, begin_update)
+                            : a_version >= CUE_SCRIPT_ABI_VERSION_15 ? offsetof(CueScriptModuleApi, animation_event)
                             : hasLifecycle                         ? offsetof(CueScriptModuleApi, collision)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
                                                                    : offsetof(CueScriptModuleApi, set_extended_property);
@@ -505,6 +511,143 @@ int test_lifecycle()
     CUE_RUNTIME_SCRIPT_CHECK(g_counters.stopped == 1 && g_counters.destroyed == 1 && g_counters.stoppedDeadEntity == 1);
     CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value() && world.shutdown().has_value());
     CUE_RUNTIME_SCRIPT_CHECK(g_counters.stopped == 1 && g_counters.destroyed == 1);
+    return 0;
+}
+
+struct StateObservations final
+{
+    std::shared_ptr<cue::MemoryBudget> budget;
+    std::array<cue::ManagedRef, 2> roots{};
+    std::array<std::weak_ptr<const void>, 2> lifetimes{};
+    unsigned starts = 0;
+    unsigned updates = 0;
+    unsigned disables = 0;
+};
+
+// テスト用の静的 Module から生成された実体の参照失効・確保量を外側から観測する
+StateObservations g_states;
+
+class StateBehaviour final : public cue::Behaviour
+{
+  public:
+    /// @brief C# から生成されるクラスと同じ Scope とフィールドを用い、自己参照を生存させる
+    void start() override
+    {
+        cue::ManagedStateHeap::Scope scope(m_heap, m_roots);
+        if (g_states.starts >= g_states.roots.size())
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "StateBehaviour.restart"};
+        }
+        m_index = g_states.starts++;
+        m_roots[0] = m_heap.create(41.0);
+        m_heap.get(m_roots[0]).next = m_roots[0];
+        g_states.roots[m_index] = m_roots[0];
+        g_states.lifetimes[m_index] = m_heap.lifetime();
+    }
+
+    /// @brief 一時循環を大量に生成し、前回のコールバックの一時値が残っていないことを検査する
+    void update() override
+    {
+        cue::ManagedStateHeap::Scope scope(m_heap, m_roots);
+        auto &state = m_heap.get(m_roots[0]);
+        if (m_heap.count() != 1 || state.value != 41.0 + m_updates || !m_heap.same(state.next, g_states.roots[m_index]))
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "StateBehaviour.root"};
+        }
+        state.value += 1.0;
+        ++m_updates;
+        // 個別では枠内に収まり、2 本とも無効化すると合計が 1 更新の返却枠を超える
+        constexpr auto k_temporaryCount = 640 * cue::ManagedHeap<cue::ManagedState>::page_capacity();
+        for (std::size_t i = 0; i < k_temporaryCount; ++i)
+        {
+            const auto temporary = m_heap.create();
+            m_heap.get(temporary).next = temporary;
+        }
+        ++g_states.updates;
+    }
+
+    /// @brief 無効化の時点ではフィールドだけが生存し、再有効化で引き継がれる
+    void on_disable() override
+    {
+        cue::ManagedStateHeap::Scope scope(m_heap, m_roots, true, managed_page_queue());
+        if (m_heap.count() == 1 && m_heap.same(m_roots.front(), g_states.roots[m_index]))
+        {
+            ++g_states.disables;
+        }
+    }
+
+  private:
+    cue::ManagedStateHeap m_heap{cue::MemoryAllocatorDesc{.budget = g_states.budget}};
+    std::array<cue::ManagedRef, 1> m_roots;
+    unsigned m_index = 0;
+    unsigned m_updates = 0;
+};
+
+/// @brief Script 削除、Scene 破棄、World 停止の各経路で、再利用待ちを含む全 Page が返ることを確認する
+int test_managed_state_lifetime()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    enum class Exit
+    {
+        Remove,
+        Unload,
+        Shutdown
+    };
+    auto budget = std::make_shared<MemoryBudget>();
+    for (auto exit : {Exit::Remove, Exit::Unload, Exit::Shutdown})
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+        g_states = {budget};
+        auto module = ScriptModule::create({make_script_registration<StateBehaviour>({"test.state", "State", 1, {}})});
+        CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+        g_module = module.take_value();
+        auto script = assignment();
+        script.typeId = "test.state";
+        auto other = assignment(k_secondScriptId);
+        other.typeId = script.typeId;
+        auto prepared = prepare({script, other});
+        CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+        auto fixture = prepared.take_value();
+        auto &world = *fixture.world;
+        CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && world.update(1ms).has_value());
+        const auto allocated = budget->statistics().allocatedBytes;
+        CUE_RUNTIME_SCRIPT_CHECK(allocated > 8192 && g_states.updates == 2);
+        auto component = world.get_component<ScriptComponent>(fixture.entity);
+        CUE_RUNTIME_SCRIPT_CHECK(component.has_value());
+        script.isEnabled = other.isEnabled = false;
+        CUE_RUNTIME_SCRIPT_CHECK((*component.try_value())->set_scripts({script, other}).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_states.updates == 2 && g_states.disables == 2);
+        CUE_RUNTIME_SCRIPT_CHECK(!g_states.lifetimes[0].expired() && !g_states.lifetimes[1].expired());
+        const auto pending = budget->statistics().allocatedBytes;
+        CUE_RUNTIME_SCRIPT_CHECK(pending > 8192 && pending < allocated && allocated - pending <= 1024 * 4096);
+        // 更新できるインスタンスが 0 件でも Module の返却待ちは処理する
+        for (int i = 0; i < 64 && budget->statistics().allocatedBytes > 8192; ++i)
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_states.updates == 2 && g_states.disables == 2);
+        }
+        CUE_RUNTIME_SCRIPT_CHECK(budget->statistics().allocatedBytes == 8192);
+        script.isEnabled = other.isEnabled = true;
+        CUE_RUNTIME_SCRIPT_CHECK((*component.try_value())->set_scripts({script, other}).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_states.updates == 4 && g_states.starts == 2);
+        CUE_RUNTIME_SCRIPT_CHECK(budget->statistics().allocatedBytes == allocated);
+        if (exit == Exit::Remove)
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(world.remove_component<ScriptComponent>(fixture.entity).has_value());
+        }
+        else if (exit == Exit::Unload)
+        {
+            CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(fixture.instance).has_value());
+        }
+        CUE_RUNTIME_SCRIPT_CHECK((exit == Exit::Shutdown ? world.shutdown() : world.update(1ms)).has_value());
+        const auto stats = budget->statistics();
+        CUE_RUNTIME_SCRIPT_CHECK(g_states.lifetimes[0].expired() && g_states.lifetimes[1].expired() &&
+                                 g_states.disables == 4);
+        CUE_RUNTIME_SCRIPT_CHECK(!stats.pendingBytes && !stats.allocatedBytes && !stats.retainedBytes &&
+                                 stats.allocationCount == stats.releaseCount);
+        CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    }
+    g_states = {};
     return 0;
 }
 
@@ -815,11 +958,11 @@ int test_diagnostics()
     std::uint32_t severity = 0;
     std::string message;
     auto prepared = prepare({assignment()},
-                            [&](std::uint32_t a_severity, std::string_view a_message)
+                            [&](const cue::ScriptDiagnostic &a_diagnostic)
                             {
                                 ++received;
-                                severity = a_severity;
-                                message = a_message;
+                                severity = a_diagnostic.severity;
+                                message = a_diagnostic.text;
                             });
     CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
     auto fixture = prepared.take_value();
@@ -872,7 +1015,7 @@ int test_hardware_api()
     auto script = assignment();
     script.typeId = "test.hardware";
     std::string observed;
-    const auto receive = [&](std::uint32_t, std::string_view a_value) { observed = a_value; };
+    const auto receive = [&](const cue::ScriptDiagnostic &a_diagnostic) { observed = a_diagnostic.text; };
     {
         auto prepared = prepare({script}, receive);
         CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
@@ -1148,6 +1291,7 @@ int test_invalid_module_tables()
         invalid_module_table<&CueScriptModuleApi::enable, nullptr>,
         invalid_module_table<&CueScriptModuleApi::disable, nullptr>,
         invalid_module_table<&CueScriptModuleApi::collision, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::begin_update, nullptr>,
         invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
     int unloads = 0;
     int attempted = 0;
@@ -1203,12 +1347,13 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 22〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 24〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_22, CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19,
+         {CUE_SCRIPT_ABI_VERSION_24, CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
+          CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19,
           CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
           CUE_SCRIPT_ABI_VERSION_16,
           CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
@@ -2372,7 +2517,8 @@ int main()
         return assets;
 #endif
     for (auto test :
-         {test_lifecycle, test_multiple_and_instances, test_script_order, test_diagnostics, test_audio_api,
+         {test_lifecycle, test_managed_state_lifetime, test_multiple_and_instances, test_script_order, test_diagnostics,
+          test_audio_api,
           test_hardware_api, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
           test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,
@@ -2381,6 +2527,10 @@ int main()
         const int result = test();
         if (result)
             return result;
+        // 正常終了、登録失敗、例外、無効化のいずれでも System 破棄後に Record を残さない
+        const auto stats = cue::cpu_memory_statistics(cue::CpuMemoryUse::Script);
+        CUE_RUNTIME_SCRIPT_CHECK(stats.allocatedBytes == 0 && stats.pendingBytes == 0);
     }
+    CUE_RUNTIME_SCRIPT_CHECK(cue::cpu_memory_statistics(cue::CpuMemoryUse::Script).peakAllocatedBytes > 0);
     return 0;
 }

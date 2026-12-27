@@ -194,7 +194,7 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(write(
         files, projectFile,
         "formatVersion=1\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\nname=Fixture\napplicationName=FixtureApp\n"
-        "sourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=FixtureGame\n"));
+        "scriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=FixtureGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
     if (checkSettings)
@@ -269,6 +269,11 @@ int wmain(int a_count, wchar_t **a_arguments)
     layered.postProcess.weather.fogMode = 2;
     layered.postProcess.weather.seaLevel = -2.25f;
     layered.postProcess.weather.rainfall = 0.5f;
+    layered.postProcess.weather.useSolarClock = true;
+    layered.postProcess.weather.solarHour = 18.25f;
+    layered.postProcess.weather.localFogX = -15.0f;
+    layered.postProcess.weather.localFogRadius = 6.0f;
+    layered.postProcess.weather.localFogDensity = 0.45f;
     layered.postProcess.lensDirt = 0.8f;
     layered.postProcess.historyWeight = 0.7f;
     layered.postProcess.occlusionRadius = 1.25f;
@@ -325,6 +330,19 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(created.has_value());
     auto service = created.take_value();
     const cue::GameBuildTarget target{"Windows", "x64", cue::GameBuildConfiguration::Debug};
+    // Editor を通さない要求も、IDE 構成・DLL・製品 App の準備に入る前に拒否する
+    const auto legacyFile = path(root.join("Old.cueproj"));
+    auto legacyText = read(files, projectFile);
+    legacyText.erase(legacyText.find("scriptMode="), std::string_view("scriptMode=cue-runtime\n").size());
+    CHECK(write(files, legacyFile, legacyText));
+    auto legacy = cue::Project::load(files, legacyFile);
+    CHECK(legacy.has_value());
+    for (auto purpose : {cue::GameBuildPurpose::IdeProject, cue::GameBuildPurpose::ScriptModule, cue::GameBuildPurpose::App})
+    {
+        auto rejected = service->start(*legacy.try_value(), target, purpose);
+        CHECK(!rejected.has_value() && rejected.try_error()->operation == "GameBuild.script_migration_required");
+    }
+    CHECK(read(files, legacyFile) == legacyText);
     CHECK(service->reset_project().has_value());
     CHECK(!service->launch().has_value());
     CHECK(!service->start(*project.try_value(), {"Linux", "x64", cue::GameBuildConfiguration::Debug}).has_value());
@@ -446,6 +464,18 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(wait(*service, cue::GameBuildState::Succeeded));
     auto compiler = files.exists(path(service->status().outputDirectory.join("dxcompiler.dll")));
     CHECK(compiler.has_value() && !*compiler.try_value());
+    // 完成後に失われた同梱 DLL、外部で壊された入力設定を起動直前にも検知する
+    const auto runtime = path(service->status().outputDirectory.join("FixtureRuntime.dll"));
+    CHECK(files.remove(runtime).has_value());
+    const auto missingRuntime = service->launch();
+    CHECK(!missingRuntime.has_value() &&
+          missingRuntime.try_error()->operation == "GameBuild.runtime_file_missing:FixtureRuntime.dll");
+    CHECK(write(files, runtime, "Fixture runtime"));
+    const auto invalidInput = path(service->status().outputDirectory.join("InputSettings.cueinput"));
+    CHECK(write(files, invalidInput, "formatVersion=2\n"));
+    const auto badInput = service->launch();
+    CHECK(!badInput.has_value() && badInput.try_error()->operation == "InputSettings.formatVersion");
+    CHECK(files.remove(invalidInput).has_value());
     // 完了後に失われた Marker を、前回の成功状態だけで起動しない
     CHECK(files.remove(path(service->status().outputDirectory.join("GamePackage.cuepackage"))).has_value());
     CHECK(!service->launch().has_value());

@@ -17,6 +17,9 @@ set(taskBootstrap [=[
 cmake_minimum_required(VERSION 4.2)
 project(CueGameAppFixture LANGUAGES CXX)
 add_library(Cue.Script INTERFACE)
+add_library(Cue.Memory INTERFACE)
+add_library(CueRuntime.Foundation INTERFACE)
+target_include_directories(Cue.Script INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_library(Cue.GameHost.Windows INTERFACE)
 add_executable(CueAssetCooker IMPORTED GLOBAL)
 set_target_properties(CueAssetCooker PROPERTIES IMPORTED_LOCATION "@CUE_ASSET_COOKER@")
@@ -53,7 +56,14 @@ if(taskOriginalShader STREQUAL taskFixtureShader)
     message(FATAL_ERROR "StaticMesh fixture cannot apply its Include to the Pixel Shader")
 endif()
 file(WRITE "${taskShader}" "#include \"FixtureColor.hlsli\"\n${taskFixtureShader}")
-file(WRITE "${taskGame}/Source/CMakeLists.txt" "cue_add_game_module(OtherGame SOURCES Game.cpp)\n")
+# 空の登録表から通常の入口を生成し、リンク確認用の関数だけを両方の対象へ追加する
+file(WRITE "${taskEngine}/Script/ModuleEntry.h" "#define CUE_DEFINE_SCRIPT_MODULE(...)\n")
+file(WRITE "${taskGame}/Source/ScriptSources.cueide" "formatVersion=2\n")
+file(WRITE "${taskGame}/Source/CMakeLists.txt" [=[
+cue_add_game_scripts(OtherGame)
+target_sources(OtherGame PRIVATE Game.cpp)
+target_sources(OtherGame.Static PRIVATE Game.cpp)
+]=])
 file(WRITE "${taskGame}/Source/Game.cpp" "extern \"C\" __declspec(dllexport) int game_value() { return 42; }\n")
 set(taskScene "${taskGame}/Content/Scenes/Start.cuescene")
 set(taskSceneId "f949fddd-d27b-4fd4-9ebe-48a220f7ff40")
@@ -93,7 +103,7 @@ set(taskMaterialBase "version=1\nassetId=${taskMaterialId}\ntype=Material\nbaseC
 file(WRITE "${taskMaterial}" "${taskMaterialBase}0.8,0.1,0.2,1\n")
 file(WRITE "${taskGame}/Content/Materials/Unused.cuemat"
     "version=1\nassetId=83976976-4819-4af3-aab4-670bf3bf1255\ntype=Material\nbaseColor=1,1,1,1\n")
-set(taskDescriptor "formatVersion=1\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\nname=日本語 App; $<literal title>\napplicationName=123Game\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=OtherGame\n")
+set(taskDescriptor "formatVersion=1\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\nname=日本語 App; $<literal title>\napplicationName=123Game\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=OtherGame\n")
 file(WRITE "${taskProject}" "${taskDescriptor}")
 file(SHA256 "${taskScene}" taskSourceHash)
 set(taskConfigure "${CMAKE_COMMAND}" -S "${taskEngine}" -B "${taskBuild}" -G "${CUE_GENERATOR}"
@@ -293,6 +303,18 @@ file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
 if(NOT taskResult EQUAL 0 OR NOT taskPackagedInput STREQUAL "formatVersion=1\nSpace=Enter,1,0\n"
    OR NOT taskDebugInput STREQUAL taskPackagedInput OR NOT taskPreservedPack STREQUAL taskOldPack)
     message(FATAL_ERROR "InputManager settings change did not publish independently: ${taskOutput}\n${taskError}")
+endif()
+# Runtime が読めない設定で、前回正常に起動できた製品と F5 の設定を上書きしない
+file(WRITE "${taskInputFile}" "formatVersion=2\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+file(READ "${taskApp}/InputSettings.cueinput" taskAfterInvalidInput)
+file(READ "${taskStagedApp}/InputSettings.cueinput" taskAfterInvalidDebugInput)
+file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
+if(taskResult EQUAL 0 OR NOT "${taskOutput}${taskError}" MATCHES "InputSettings.formatVersion"
+   OR NOT taskAfterInvalidInput STREQUAL taskPackagedInput OR NOT taskAfterInvalidDebugInput STREQUAL taskDebugInput
+   OR NOT taskPreservedPack STREQUAL taskOldPack)
+    message(FATAL_ERROR "Invalid InputManager settings were not rejected safely: ${taskOutput}\n${taskError}")
 endif()
 file(REMOVE "${taskInputFile}")
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
@@ -515,7 +537,10 @@ if(NOT taskResult EQUAL 0 OR taskWeatherPosition EQUAL -1 OR NOT taskStagedWeath
     message(FATAL_ERROR "Weather settings missing ${taskOutput}\n${taskError}")
 endif()
 
-# 旧画質設定と共存し、F5 と製品の両方が同じ表示条件で起動する
+# 太陽時刻と局所霧を含む現行形式が F5 と製品の両方に届くことを確かめる
+string(REGEX REPLACE "^4," "5," taskSolarPost "${taskWeatherPost}")
+string(APPEND taskSolarPost ",1,18.25,-15,0,0,6,0.45")
+string(REPLACE "${taskWeatherPost}" "${taskSolarPost}" taskSettingsText "${taskSettingsText}")
 string(REPLACE "formatVersion=6" "formatVersion=7" taskSettingsText "${taskSettingsText}")
 set(taskDisplay "1920,1080,120,2,1,144,16,10,1,0")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n")
@@ -523,7 +548,8 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CU
     --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
 file(READ "${taskApp}/GameStartup.cueapp" taskDisplayStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedDisplayStartup)
-if(NOT taskResult EQUAL 0 OR NOT taskDisplayStartup MATCHES "display=${taskDisplay}\n" OR
+string(FIND "${taskDisplayStartup}" "postProcess=${taskSolarPost}\n" taskSolarPosition)
+if(NOT taskResult EQUAL 0 OR taskSolarPosition EQUAL -1 OR NOT taskDisplayStartup MATCHES "display=${taskDisplay}\n" OR
    NOT taskDisplayStartup MATCHES "windowWidth=1920\nwindowHeight=1080\ntargetFramesPerSecond=120\n" OR
    NOT taskStagedDisplayStartup STREQUAL taskDisplayStartup)
     message(FATAL_ERROR "Display settings missing ${taskOutput}\n${taskError}")

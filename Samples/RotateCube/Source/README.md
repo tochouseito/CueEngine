@@ -1,5 +1,6 @@
 # RotateCube Source
 
-`RotateCube.cpp` に回転する Behaviour と型登録を配置する。
-各 Script の `CUE_DEFINE_SCRIPT(...)` が型登録を定義し、対応表を読む CMake が接続入口を一つだけ生成する。
-Script の追加は Editor の `Script > New Script...` から行える。手書きの `Game.cpp` は不要とする。
+[RotateCube.cs](RotateCube.cs) の `Start()` でカメラと初期位置を設定し、`Update()` で移動と回転を処理する。
+`ScriptSources.cueide` がシーンの型 ID `sample.RotateCube` と C# ファイル、登録名を結び付ける。
+`Edit > New Script...` で新しいスクリプトを作成すると、Editor がこの対応表に追記する。
+`Script > Build Scripts` で CueRuntime が C# を検査し、ゲーム用モジュールを生成する。

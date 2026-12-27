@@ -8,10 +8,7 @@ target_include_directories(Cue.Runtime.Frame PUBLIC
     Public
 )
 
-target_link_libraries(Cue.Runtime.Frame PUBLIC
-    Cue.Platform
-    Cue.Profiler
-)
+target_link_libraries(Cue.Runtime.Frame PUBLIC Cue.Foundation Cue.Platform Cue.Profiler)
 
 target_compile_features(Cue.Runtime.Frame PUBLIC cxx_std_20)
 

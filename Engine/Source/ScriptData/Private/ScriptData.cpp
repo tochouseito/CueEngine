@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 #include <utility>
 
 #include <Foundation/BuiltinAssetId.h>
@@ -74,9 +75,10 @@ bool is_valid_script_property_value(const ScriptPropertyValue &a_value) noexcept
 
 bool script_property_accepts(const ScriptPropertyDescriptor &a_property, const ScriptPropertyValue &a_value) noexcept
 {
-    return a_property.kind == a_value.kind && is_valid_script_property_value(a_value) &&
-           (a_property.assetKind != ScriptAssetKind::Audio || a_value.text.empty() ||
-            is_valid_uuid_text(a_value.text)) &&
+    return a_property.propertyId == a_value.propertyId && a_property.kind == a_value.kind &&
+           is_valid_script_property_value(a_value) &&
+           (a_value.kind != ScriptPropertyKind::Asset || a_property.assetKind == ScriptAssetKind::Any ||
+            a_property.assetKind == ScriptAssetKind::Model || !is_builtin_mesh_id(a_value.text)) &&
            (a_value.kind != ScriptPropertyKind::Enum ||
             std::ranges::any_of(a_property.options, [&](const auto &a_option) { return a_option.id == a_value.text; }));
 }
@@ -171,9 +173,12 @@ Result<void> validate_script_binding(const ScriptDescriptor &a_script, const Scr
     {
         return valid;
     }
-    if (a_script.typeId != a_type.typeId || a_script.schemaVersion > a_type.schemaVersion)
+    if (!a_type.metadata().accepts({a_script.typeId, a_script.schemaVersion}))
     {
-        return invalid("Script.schema_mismatch");
+        return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                      "Script.schema_mismatch:" + a_script.typeId + ":" +
+                                          std::to_string(a_script.schemaVersion) + ":" + a_type.typeId + ":" +
+                                          std::to_string(a_type.schemaVersion)});
     }
     for (const auto &property : a_script.properties)
     {
@@ -192,6 +197,11 @@ Result<void> validate_script_binding(const ScriptDescriptor &a_script, const Scr
         case ScriptPropertyCompatibility::Compatible:
             if (!script_property_accepts(*metadata, property))
             {
+                if (property.kind == ScriptPropertyKind::Asset)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument,
+                        "Script.asset_kind_mismatch:" + property.propertyId + ":" + property.text});
+                }
                 return Result<void>::failure(
                     {ErrorCategory::InvalidArgument, "Script.property_option_removed:" + property.propertyId});
             }
@@ -199,6 +209,46 @@ Result<void> validate_script_binding(const ScriptDescriptor &a_script, const Scr
         }
     }
     return Result<void>::success();
+}
+
+Result<ScriptDescriptor> resolve_script_descriptor(const ScriptDescriptor &a_saved, const ScriptTypeDescriptor *a_type,
+                                                    ScriptPropertyScope a_scope)
+{
+    try
+    {
+        if (!a_type)
+        {
+            return Result<ScriptDescriptor>::failure(
+                {ErrorCategory::InvalidArgument, "Script.type_missing:" + a_saved.typeId});
+        }
+        // 型は登録時に検証済み。値の省略と、移行が必要な未解決項目を区別する
+        auto valid = validate_script_binding(a_saved, *a_type);
+        if (!valid.has_value())
+        {
+            return Result<ScriptDescriptor>::failure(std::move(*valid.try_error()));
+        }
+
+        ScriptDescriptor resolved{a_saved.instanceId, a_saved.typeId, a_type->schemaVersion, a_saved.isEnabled, {}};
+        resolved.properties.reserve(a_type->properties.size());
+        for (const auto &property : a_type->properties)
+        {
+            const auto metadata = property.metadata();
+            if ((a_scope == ScriptPropertyScope::Persistent && !metadata.access.isPersistent) ||
+                (a_scope == ScriptPropertyScope::Editable && !metadata.access.can_edit_saved_value()))
+            {
+                continue;
+            }
+
+            // 表示名や宣言順の変更は設定に影響させず、未指定の ID だけに既定値を補う
+            const auto saved = std::ranges::find(a_saved.properties, metadata.id, &ScriptPropertyValue::propertyId);
+            resolved.properties.push_back(saved == a_saved.properties.end() ? property.default_value() : *saved);
+        }
+        return Result<ScriptDescriptor>::success(std::move(resolved));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<ScriptDescriptor>::failure({ErrorCategory::PlatformFailure, "Script.resolve.allocation"});
+    }
 }
 
 Result<void> validate_script_property_edit(const ScriptDescriptor &a_script, const ScriptTypeDescriptor &a_type,

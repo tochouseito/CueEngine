@@ -63,7 +63,7 @@ internal static class Program
             var listPage = (Grid)window.FindName("ProjectListPage");
             var creationPage = (ProjectCreationView)window.FindName("ProjectCreationPage");
             var engineSelector = (ComboBox)creationPage.FindName("CreationEngineSelector");
-            var scriptModeSelector = (ComboBox)creationPage.FindName("CreationScriptModeSelector");
+            var submit = (Button)creationPage.FindName("CreateProjectButton");
             if (projects.Items.Count != 1 || !Equals(projects.Items[0], remembered) ||
                 !Equals(add.Content, "追加") || !Equals(create.Content, "新しいプロジェクト") ||
                 add.Command != model.RegisterProject || create.Command != model.ShowProjectCreation ||
@@ -76,10 +76,9 @@ internal static class Program
             Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             if (creationPage.Visibility != Visibility.Visible || listPage.Visibility != Visibility.Collapsed || model.IsBusy)
                 throw new InvalidOperationException("新しい Project の作成ページへ切り替わりません");
-            if (scriptModeSelector.Items.Count != 1 || !Equals(scriptModeSelector.SelectedValue, ProjectScriptMode.NativeCpp) ||
-                model.SelectedScriptMode != ProjectScriptMode.NativeCpp)
+            if (creationPage.FindName("CreationScriptModeSelector") != null || submit.Command != model.CreateProject || submit.IsEnabled)
             {
-                throw new InvalidOperationException("新規 Project のスクリプト方式に現行 C++ が表示されません");
+                throw new InvalidOperationException("新規 Project では方式を選ばず、Engine 選択後に作成できる必要があります");
             }
             // 入力は親 Folder のままとし、表示する作成先だけを Project 名へ追従させる
             var initialParent = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
@@ -120,7 +119,7 @@ internal static class Program
                 throw new InvalidOperationException("作成ページで Engine 未選択でも Project を作成できます");
             engineSelector.SelectedItem = local;
             Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
-            if (model.SelectedCreationEngine != local || !model.CreateProject.CanExecute(null))
+            if (model.SelectedCreationEngine != local || !submit.IsEnabled || !submit.Command.CanExecute(null))
                 throw new InvalidOperationException("作成ページの Engine 選択が反映されません");
             model.SelectedProject = new ProjectRegistration { EngineVersion = required.Version };
             if (model.OpenProject.CanExecute(null) || !model.Status.Contains(required.Version, StringComparison.Ordinal))
@@ -141,7 +140,7 @@ internal static class Program
             model.ShowProjectCreation.Execute(null);
             var previousDirectory = model.ProjectDirectory;
             model.ProjectDirectory = "relative-project";
-            model.CreateProject.Execute(null);
+            submit.Command.Execute(null);
             Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             if (!model.IsProjectCreationOpen || !model.Status.StartsWith("失敗:", StringComparison.Ordinal) ||
                 model.SelectedCreationEngine != local || model.ProjectName != "MyGame" ||

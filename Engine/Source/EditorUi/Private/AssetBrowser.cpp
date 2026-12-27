@@ -7,6 +7,8 @@
 
 #include <imgui_internal.h>
 
+#include <Assets/AudioClip.h>
+
 namespace cue
 {
 namespace
@@ -225,6 +227,20 @@ void begin_audio_loop_edit(const EditorUiContext &a_context, EditorUiState &a_st
         a_state.editingAudioClip = clip->definition;
         a_state.audioLoopStartFrame = clip->loopStartFrame;
         a_state.audioLoopEndFrame = clip->loopEndFrame;
+        a_state.audioFrameCount = 0;
+        a_state.audioFrameError.clear();
+        if (a_context.audioFrameCount)
+        {
+            const auto frames = a_context.audioFrameCount(*clip);
+            if (frames.has_value())
+            {
+                a_state.audioFrameCount = *frames.try_value();
+            }
+            else
+            {
+                a_state.audioFrameError = frames.try_error()->operation;
+            }
+        }
     }
 }
 
@@ -561,7 +577,7 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             type = a_context.text("Scene", "シーン");
             break;
         case EditorAssetKind::Script:
-            type = a_context.text("C++ Script", "C++ スクリプト");
+            type = a_context.text("C# Script", "C# スクリプト");
             break;
         case EditorAssetKind::Texture:
             type = a_context.text("Texture", "テクスチャ");
@@ -808,6 +824,14 @@ void draw_audio_loop_editor(const EditorUiContext &a_context, EditorUiState &a_s
         return;
     }
     ImGui::TextUnformatted(clip->source.filename().c_str());
+    if (a_state.audioFrameCount == 0)
+    {
+        ImGui::TextUnformatted(a_context.text("Could not read clip length.", "音源の長さを取得できません。"));
+        ImGui::TextUnformatted(a_state.audioFrameError.c_str());
+        return;
+    }
+    ImGui::Text(a_context.text("Length: %llu PCM frames", "長さ %llu PCM フレーム"),
+                static_cast<unsigned long long>(a_state.audioFrameCount));
     const EditorDisabledScope editingDisabled(!a_context.canManageAssets);
     ImGui::InputScalar(a_context.text("Start Frame###AudioStart", "開始フレーム###AudioStart"),
                        ImGuiDataType_U64, &a_state.audioLoopStartFrame);
@@ -815,8 +839,13 @@ void draw_audio_loop_editor(const EditorUiContext &a_context, EditorUiState &a_s
                        ImGuiDataType_U64, &a_state.audioLoopEndFrame);
     const bool hasChanged = a_state.audioLoopStartFrame != clip->loopStartFrame ||
                             a_state.audioLoopEndFrame != clip->loopEndFrame;
-    const bool hasValidRange = a_state.audioLoopEndFrame == 0 ||
-                               a_state.audioLoopStartFrame < a_state.audioLoopEndFrame;
+    const bool hasValidRange = is_valid_audio_loop(a_state.audioLoopStartFrame, a_state.audioLoopEndFrame,
+                                                  a_state.audioFrameCount);
+    if (!hasValidRange)
+    {
+        ImGui::TextUnformatted(a_context.text("Start must precede end, and end cannot exceed the clip length.",
+                                               "開始は終了より前、終了は音源の長さ以下に設定してください。"));
+    }
     const EditorDisabledScope applyDisabled(!hasChanged || !hasValidRange);
     if (ImGui::Button(a_context.text("Apply", "適用")))
     {
@@ -1085,6 +1114,8 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
     const EditorDisabledScope disabled(!a_context.canManageAssets);
     ImGui::ColorEdit4(a_context.text("Base Color###BaseColor", "ベースカラー###BaseColor"),
                       a_state.materialBaseColor.data(), ImGuiColorEditFlags_Float);
+    draw_material_map(a_context, a_state, a_context.text("Base Color Map", "ベースカラーマップ"),
+                      "##BaseColorMap", TextureColorSpace::Srgb, a_state.baseColorTexture);
     draw_material_alpha(a_context, *material, a_state.materialAlphaOverride);
     ImGui::Checkbox(a_context.text("Metallic/Roughness (PBR)###UseMetallicRoughness",
                                   "メタリック／ラフネス（PBR）###UseMetallicRoughness"),
@@ -1107,6 +1138,7 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
     }
     draw_surface_layers(a_context, a_state);
     const EditorDisabledScope unchanged(material->baseColor == a_state.materialBaseColor &&
+                                        material->baseColorTexture == a_state.baseColorTexture &&
                                         material->metallicRoughness == metallicRoughness &&
                                         material->metallicRoughnessTexture == metallicRoughnessTexture &&
                                         material->alphaOverride == a_state.materialAlphaOverride &&
@@ -1118,6 +1150,7 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
         auto &action = a_actions.back();
         action.assetPath = a_state.editingMaterial;
         action.materialBaseColor = a_state.materialBaseColor;
+        action.baseColorTexture = a_state.baseColorTexture;
         action.materialMetallicRoughness = metallicRoughness;
         action.metallicRoughnessTexture = std::move(metallicRoughnessTexture);
         action.materialAlphaOverride = a_state.materialAlphaOverride;
@@ -1135,6 +1168,7 @@ void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_stat
     }
     a_state.editingMaterial = a_material.source;
     a_state.materialBaseColor = a_material.baseColor;
+    a_state.baseColorTexture = a_material.baseColorTexture;
     a_state.isEditingPbrMaterial = a_material.metallicRoughness.has_value();
     a_state.materialMetallicRoughness = a_material.metallicRoughness.value_or(MetallicRoughness{});
     a_state.metallicRoughnessTexture = a_material.metallicRoughnessTexture;
@@ -1282,10 +1316,18 @@ void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state
             request_script_creation(a_state, a_actions);
         const auto &root = a_context.assetContentRoot.utf8();
         const auto &folder = a_state.assetFolder.utf8();
-        if (ImGui::MenuItem(a_context.text("New Folder...", "フォルダーを作成..."), nullptr, false,
-                            a_context.canManageAssets && !root.empty() && (folder == root || folder.starts_with(root + '/'))))
+        const bool canCreate = a_context.canManageAssets && !root.empty() &&
+                               (folder == root || folder.starts_with(root + '/'));
+        if (ImGui::MenuItem(a_context.text("New Folder...", "フォルダーを作成..."), nullptr, false, canCreate))
         {
             begin_workspace_operation(a_context, a_state, a_state.assetFolder, EditorAssetOperation::CreateFolder);
+        }
+        if (ImGui::MenuItem(a_context.text("Create Material###CreateMaterial", "マテリアルを作成###CreateMaterial"),
+                            nullptr, false, canCreate))
+        {
+            finish_transform_input(a_state, a_actions);
+            emit_editor_action(a_actions, EditorActionKind::CreateMaterial);
+            a_actions.back().assetPath = a_state.assetFolder;
         }
         if (ImGui::MenuItem(a_context.text("Create Effect###CreateEffect", "エフェクトを作成###CreateEffect"),
                             nullptr, false, a_context.canManageAssets && !a_state.assetFolder.is_empty()))

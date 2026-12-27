@@ -8,12 +8,23 @@ find_package(Threads REQUIRED)
 
 add_executable(CueMemoryAllocatorTests Memory/MemoryAllocatorTests.cpp)
 target_link_libraries(CueMemoryAllocatorTests PRIVATE Cue.Memory Threads::Threads)
+# 決定済みの構成で集計の有無を確認する。TracyX へのリンクは不要
+if(CUE_ENABLE_MEMORY_ACTIVITY OR TARGET Cue.TracyXClient)
+    target_compile_definitions(CueMemoryAllocatorTests PRIVATE
+        "$<$<CONFIG:Debug,Development>:CUE_TEST_EXPECT_MEMORY_ACTIVITY=1>")
+endif()
 add_test(NAME Cue.Memory.Allocator COMMAND CueMemoryAllocatorTests)
 set_tests_properties(Cue.Memory.Allocator PROPERTIES TIMEOUT 10)
 add_executable(CuePagePoolTests Memory/PagePoolTests.cpp)
 target_link_libraries(CuePagePoolTests PRIVATE Cue.Memory Threads::Threads)
 add_test(NAME Cue.Memory.PagePool COMMAND CuePagePoolTests)
 set_tests_properties(Cue.Memory.PagePool PROPERTIES TIMEOUT 10)
+
+# 複数の所有元、PMR、ページ、実際の World が用途別の予算を共有することを確認する
+add_executable(CueCpuBudgetTests Memory/CpuBudgetTests.cpp)
+target_link_libraries(CueCpuBudgetTests PRIVATE Cue.CpuMemory Cue.Runtime Threads::Threads)
+add_test(NAME Cue.Memory.CpuBudget COMMAND CueCpuBudgetTests)
+set_tests_properties(Cue.Memory.CpuBudget PROPERTIES TIMEOUT 30)
 
 # Camera の数値契約と Scene Component を Native API なしで検証する
 add_executable(CueProjectionTests Math/ProjectionTests.cpp)
@@ -79,14 +90,15 @@ add_test(NAME Cue.Assets.MeshOrder COMMAND CueMeshOrderTests)
 add_executable(CueMeshHeaderCompile Assets/PublicHeaderCompile.cpp)
 target_link_libraries(CueMeshHeaderCompile PRIVATE Cue.Assets)
 add_test(NAME Cue.Assets.PublicHeaders COMMAND CueMeshHeaderCompile)
-foreach(taskAssetHeader AssetCatalog AssetId AssetPack MeshData BuiltinMesh ResourceManager TextureData)
+foreach(taskAssetHeader AssetCatalog AssetId AssetPack AudioClip AudioDecode MeshData BuiltinMesh
+                        ResourceManager TextureData)
     set(taskAssetHeaderSource "${CMAKE_CURRENT_BINARY_DIR}/AssetHeaders/${taskAssetHeader}.cpp")
     file(GENERATE OUTPUT "${taskAssetHeaderSource}" CONTENT "#include <Assets/${taskAssetHeader}.h>\n")
     target_sources(CueMeshHeaderCompile PRIVATE "${taskAssetHeaderSource}")
 endforeach()
 
 add_executable(CueResourceManagerTests Assets/ResourceManagerTests.cpp)
-target_link_libraries(CueResourceManagerTests PRIVATE Cue.Assets Cue.Platform Threads::Threads)
+target_link_libraries(CueResourceManagerTests PRIVATE Cue.Assets Cue.Platform Cue.CpuMemory Threads::Threads)
 add_test(NAME Cue.Assets.ResourceManager COMMAND CueResourceManagerTests)
 set_tests_properties(Cue.Assets.ResourceManager PROPERTIES TIMEOUT 15)
 
@@ -134,10 +146,17 @@ if(WIN32)
     target_link_libraries(CuePrefabTests PRIVATE Cue.WindowsHost Cue.Physics Cue.Memory Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Scene.PrefabPack COMMAND "${CMAKE_COMMAND}"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
         "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/PrefabPack/$<CONFIG>"
         "-DCUE_TEST_EXE=$<TARGET_FILE:CuePrefabTests>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/Scene/PrefabPackTests.cmake")
-    set_tests_properties(Cue.Scene.PrefabPack PROPERTIES TIMEOUT 30)
+    set_tests_properties(Cue.Scene.PrefabPack PROPERTIES TIMEOUT 60)
+    add_test(NAME Cue.Assets.PackagePlan COMMAND "${CMAKE_COMMAND}"
+        "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
+        "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/PackagePlan/$<CONFIG>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/Assets/AssetPackagePlanTests.cmake")
+    set_tests_properties(Cue.Assets.PackagePlan PROPERTIES TIMEOUT 120)
 endif()
 
 # World の Instance・Handle・System・Transform を Window / GPU なしで検証する
@@ -146,7 +165,7 @@ target_link_libraries(CueWorldTests PRIVATE Cue.Runtime Threads::Threads)
 add_test(NAME Cue.Runtime.World COMMAND CueWorldTests)
 
 add_executable(CuePhysicsTests Runtime/PhysicsTests.cpp)
-target_link_libraries(CuePhysicsTests PRIVATE Cue.Physics)
+target_link_libraries(CuePhysicsTests PRIVATE Cue.Physics Cue.SceneRuntime)
 add_test(NAME Cue.Runtime.Physics COMMAND CuePhysicsTests)
 set_tests_properties(Cue.Runtime.World PROPERTIES TIMEOUT 20)
 add_executable(CueWorldHeaderCompile Runtime/WorldHeaderCompile.cpp)
@@ -249,6 +268,7 @@ if(WIN32)
     target_link_libraries(CueDX12SceneRendererTests PRIVATE Cue.Renderer.DX12 Cue.Jobs Cue.Memory Cue.Platform.Windows
                                                                Cue.Foundation.Windows Cue.WindowsHost Cue.Project Cue.SceneRuntime)
     add_test(NAME Cue.Renderer.DX12.SceneRenderer COMMAND CueDX12SceneRendererTests)
+    add_test(NAME Cue.Renderer.DX12.ScriptTexture COMMAND CueDX12SceneRendererTests --script-texture)
     add_test(NAME Cue.Renderer.DX12.SpotLight COMMAND CueDX12SceneRendererTests --spotlight)
     add_test(NAME Cue.Renderer.DX12.PointLightShadow COMMAND CueDX12SceneRendererTests --point-shadow)
     add_test(NAME Cue.Renderer.DX12.DiffuseModels COMMAND CueDX12SceneRendererTests --diffuse-models)
@@ -270,7 +290,7 @@ if(WIN32)
     add_test(NAME Cue.Renderer.DX12.Skybox COMMAND CueDX12SceneRendererTests --skybox)
     # WARP で Shader と複数 View の Pipeline を初回生成する時間も含める。
     set_tests_properties(Cue.Renderer.DX12.DebugViews Cue.Renderer.DX12.FilterViews Cue.Renderer.DX12.ShadingRate
-        Cue.Renderer.DX12.SceneRenderer Cue.Renderer.DX12.SpotLight
+        Cue.Renderer.DX12.SceneRenderer Cue.Renderer.DX12.ScriptTexture Cue.Renderer.DX12.SpotLight
         Cue.Renderer.DX12.PointLightShadow Cue.Renderer.DX12.DiffuseModels Cue.Renderer.DX12.AlphaMask
         Cue.Renderer.DX12.TriangleOrder
         Cue.Renderer.DX12.GpuOcclusionCells Cue.Renderer.DX12.EffectParticles Cue.Renderer.DX12.Vignette Cue.Renderer.DX12.PostProcess
@@ -479,6 +499,13 @@ if(WIN32)
     target_link_libraries(CueAudioEndpointTests PRIVATE Cue.Audio.Windows Cue.Foundation.Windows ole32)
     add_test(NAME Cue.Audio.Endpoints COMMAND CueAudioEndpointTests)
     set_tests_properties(Cue.Audio.Endpoints PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_dependencies(CueAudioEndpointTests CueAssetCooker)
+    add_test(NAME Cue.Audio.LoopCook COMMAND "${CMAKE_COMMAND}"
+        "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/AudioLoop/$<CONFIG>"
+        "-DCUE_TEST_EXE=$<TARGET_FILE:CueAudioEndpointTests>"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/Assets/AudioLoopTests.cmake")
     add_executable(CueHardwareTests Platform/HardwareTests.cpp)
     target_link_libraries(CueHardwareTests PRIVATE Cue.WindowsHost)
     add_test(NAME Cue.WindowsHost.Hardware COMMAND CueHardwareTests)
@@ -501,7 +528,7 @@ if(WIN32)
         Cue.GameRuntime Cue.Script Cue.Assets Cue.Jobs Cue.Platform.Windows)
     add_test(NAME Cue.GameRuntime.SceneStreaming COMMAND CueSceneStreamingTests)
     set_tests_properties(Cue.GameRuntime.SceneStreaming PROPERTIES TIMEOUT 10)
-    target_link_libraries(CueWindowsHostTests PRIVATE Cue.WindowsHost Cue.Platform.Windows Cue.Renderer.DX12)
+    target_link_libraries(CueWindowsHostTests PRIVATE Cue.Jobs Cue.WindowsHost Cue.Platform.Windows Cue.Renderer.DX12)
     add_test(NAME Cue.WindowsHost.Lifecycle COMMAND CueWindowsHostTests --lifecycle)
     add_test(NAME Cue.WindowsHost.InputPacing COMMAND CueWindowsHostTests --pacing)
     add_test(NAME Cue.WindowsHost.ResizeLifecycle COMMAND CueWindowsHostTests --resize)
@@ -539,7 +566,7 @@ if(WIN32)
     set_tests_properties(Cue.Platform.Windows.Threading PROPERTIES TIMEOUT 5)
 
     add_executable(CueJobSystemTests Jobs/JobSystemTests.cpp)
-    target_link_libraries(CueJobSystemTests PRIVATE Cue.Jobs Cue.Platform.Windows)
+    target_link_libraries(CueJobSystemTests PRIVATE Cue.Jobs Cue.Platform.Windows Cue.CpuMemory)
     add_test(NAME Cue.Jobs.System COMMAND CueJobSystemTests)
     set_tests_properties(Cue.Jobs.System PROPERTIES TIMEOUT 15)
 
@@ -635,7 +662,7 @@ if(WIN32)
     set(taskProjectFixtures "${CMAKE_CURRENT_BINARY_DIR}/ProjectFixtures")
     set(taskEditorSample "${taskProjectFixtures}/RotateCube")
     foreach(taskFile IN ITEMS RotateCube.cueproj Source/CMakeLists.txt Source/ScriptSources.cueide
-                              Source/RotateCube.cpp Content/Scenes/RotateCube.cuescene)
+                              Source/RotateCube.cs Content/Scenes/RotateCube.cuescene)
         configure_file("${PROJECT_SOURCE_DIR}/Samples/RotateCube/${taskFile}" "${taskEditorSample}/${taskFile}" COPYONLY)
     endforeach()
     # 共通の Process Fixture で Editor の Executable の表示と正常 Close を確認する
@@ -659,8 +686,10 @@ if(WIN32)
     set(taskProjectFixture "${CMAKE_CURRENT_BINARY_DIR}/ProjectFixtures/回転 Cube")
     file(MAKE_DIRECTORY "${taskProjectFixture}/Source" "${taskProjectFixture}/Content")
     # gameTarget 付き Project は Source の CMake Entry も持つ。成果物未生成でも編集は起動できる
-    configure_file("${PROJECT_SOURCE_DIR}/Samples/RotateCube/Source/CMakeLists.txt"
-                   "${taskProjectFixture}/Source/CMakeLists.txt" COPYONLY)
+    foreach(taskFile IN ITEMS CMakeLists.txt ScriptSources.cueide RotateCube.cs)
+        configure_file("${PROJECT_SOURCE_DIR}/Samples/RotateCube/Source/${taskFile}"
+                       "${taskProjectFixture}/Source/${taskFile}" COPYONLY)
+    endforeach()
     configure_file("${PROJECT_SOURCE_DIR}/Samples/RotateCube/RotateCube.cueproj"
                    "${taskProjectFixture}/回転 Cube.cueproj" COPYONLY)
     file(MAKE_DIRECTORY "${taskProjectFixture}/Content/Scenes")
@@ -679,6 +708,19 @@ if(WIN32)
                      "${taskProjectFixture}/Missing.cueproj")
     # 未対応 Version も GPU 初期化前の診断と終了 Code 1 で処理する
     file(READ "${PROJECT_SOURCE_DIR}/Samples/RotateCube/RotateCube.cueproj" taskProjectDescriptor)
+    # 起動引数から開いた場合も、方式を省略した旧版と明示した旧版をどちらも拒否する
+    foreach(taskMode IN ITEMS Unspecified Native)
+        set(taskReplacement "")
+        if(taskMode STREQUAL "Native")
+            set(taskReplacement "scriptMode=native-cpp")
+        endif()
+        string(REPLACE "scriptMode=cue-runtime" "${taskReplacement}" taskLegacyProject "${taskProjectDescriptor}")
+        file(WRITE "${taskProjectFixture}/Legacy${taskMode}.cueproj" "${taskLegacyProject}")
+        add_test(NAME Cue.EditorHost.ProjectLegacy${taskMode}
+                 COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueEditorHost> --project-failure
+                         "${taskProjectFixture}/Legacy${taskMode}.cueproj")
+        set_tests_properties(Cue.EditorHost.ProjectLegacy${taskMode} PROPERTIES TIMEOUT 15)
+    endforeach()
     string(REPLACE "formatVersion=1" "formatVersion=2" taskUnsupportedProject "${taskProjectDescriptor}")
     file(WRITE "${taskProjectFixture}/Unsupported.cueproj" "${taskUnsupportedProject}")
     add_test(NAME Cue.EditorHost.ProjectUnsupportedVersion
@@ -712,7 +754,7 @@ target_link_libraries(CueInputActionMapTests PRIVATE Cue.Script)
 add_test(NAME Cue.Script.InputActions COMMAND CueInputActionMapTests)
 
 add_executable(CueScriptRuntimeTests Script/ScriptRuntimeTests.cpp)
-target_link_libraries(CueScriptRuntimeTests PRIVATE Cue.ScriptRuntime Cue.SceneRuntime Threads::Threads)
+target_link_libraries(CueScriptRuntimeTests PRIVATE Cue.ScriptRuntime Cue.SceneRuntime Cue.CpuMemory Threads::Threads)
 if(WIN32)
     target_link_libraries(CueScriptRuntimeTests PRIVATE Cue.Assets Cue.Platform.Windows)
 endif()
@@ -731,7 +773,8 @@ if(WIN32)
     target_link_libraries(CueProjectBuildContractTests PRIVATE Cue.Project Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Project.BuildContract COMMAND CueProjectBuildContractTests)
     add_executable(CueGameBuildArtifactTests Project/GameBuildArtifactTests.cpp)
-    target_link_libraries(CueGameBuildArtifactTests PRIVATE Cue.ProjectBuild Cue.Platform.Windows Cue.Foundation.Windows)
+    target_link_libraries(CueGameBuildArtifactTests PRIVATE
+        Cue.Project Cue.ProjectBuild Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Project.GameBuildArtifacts COMMAND CueGameBuildArtifactTests)
 
     # Build 対象の選択と、製品・Play 共通の実行契約を独立して確認する
@@ -766,7 +809,7 @@ if(WIN32)
         target_compile_options(CueGameBuildServiceFixture PRIVATE /utf-8)
     endif()
     add_executable(CueGameBuildServiceTests Project/GameBuildServiceTests.cpp)
-    target_link_libraries(CueGameBuildServiceTests PRIVATE
+    target_link_libraries(CueGameBuildServiceTests PRIVATE Cue.Project
         Cue.ProjectBuild.Windows Cue.Platform.Windows Cue.Foundation.Windows)
     add_dependencies(CueGameBuildServiceTests CueGameBuildServiceFixture)
     add_test(NAME Cue.Project.GameBuildService COMMAND CueGameBuildServiceTests $<TARGET_FILE:CueGameBuildServiceFixture>)
@@ -804,7 +847,7 @@ if(WIN32)
     # 実 VS 検証は明示 Mode だけで行う。通常 Build でも診断用の入口を作る
     add_executable(CueScriptDebugPlayTests Script/ScriptDebugPlayTests.cpp)
     target_include_directories(CueScriptDebugPlayTests PRIVATE ../Source/ScriptPlay/Private)
-    target_link_libraries(CueScriptDebugPlayTests PRIVATE Cue.ScriptPlay Cue.EditorIde.Windows
+    target_link_libraries(CueScriptDebugPlayTests PRIVATE Cue.ScriptPlay Cue.Scene Cue.EditorIde.Windows
         Cue.Platform.Windows Cue.Foundation.Windows)
     add_dependencies(CueScriptDebugPlayTests CuePlayHost)
     add_executable(CueEditorScriptControllerTests EditorHost/EditorScriptControllerTests.cpp)
@@ -837,7 +880,7 @@ if(WIN32)
     add_test(NAME Cue.Runtime.SaveSlots COMMAND CueSaveSlotsTests)
     set_tests_properties(Cue.Runtime.SaveSlots PROPERTIES TIMEOUT 30)
     add_executable(CueGameSessionTests Runtime/GameSessionTests.cpp)
-    target_link_libraries(CueGameSessionTests PRIVATE Cue.GameRuntime Threads::Threads)
+    target_link_libraries(CueGameSessionTests PRIVATE Cue.GameRuntime Cue.EffectAudio Threads::Threads)
     add_test(NAME Cue.Runtime.GameSession COMMAND CueGameSessionTests)
 
     get_property(taskConfiguredGame GLOBAL PROPERTY CUE_CONFIGURED_GAME_TARGET)
@@ -877,8 +920,8 @@ if(WIN32)
         "-DCUE_CONFIGURATION=$<CONFIG>"
         "-DCUE_DXC_RUNTIME_DIR=${taskAppDxcDirectory}"
         -P "${PROJECT_SOURCE_DIR}/Engine/Tests/Project/GameAppCMakeTests.cmake")
-    # 速度の有無を含む Shader Cook と設定変更時の再パッケージ化を同じプロジェクトで検証する
-    set_tests_properties(Cue.Project.GameAppCMake PROPERTIES TIMEOUT 360)
+    # Shader Cook、設定変更時の再パッケージ化と不正な入力設定での公開中止を順次検証する
+    set_tests_properties(Cue.Project.GameAppCMake PROPERTIES TIMEOUT 600)
     add_test(NAME Cue.Project.GameSdkCMake COMMAND "${CMAKE_COMMAND}"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
         "-DCUE_FIXTURE_ROOT=${PROJECT_SOURCE_DIR}/out/tests/GameSdk"
@@ -920,6 +963,16 @@ if(WIN32)
     add_executable(CueEditorScriptUiTests Editor/EditorScriptUiTests.cpp)
     target_link_libraries(CueEditorScriptUiTests PRIVATE Cue.Editor.Ui imgui::imgui)
     add_test(NAME Cue.Editor.ScriptUi COMMAND CueEditorScriptUiTests)
+    # 実際の登録 DLL、Inspector の履歴、Scene 永続化、Play 子を一つの入力で照合する
+    add_library(CueReflectionGame SHARED Script/ReflectionGame.cpp)
+    target_link_libraries(CueReflectionGame PRIVATE Cue.Script)
+    set_target_properties(CueReflectionGame PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
+    add_executable(CueReflectionPlayTests Script/ReflectionPlayTests.cpp)
+    target_link_libraries(CueReflectionPlayTests PRIVATE Cue.Editor Cue.ScriptPlay Threads::Threads)
+    add_dependencies(CueReflectionPlayTests CuePlayHost CueReflectionGame)
+    add_test(NAME Cue.Script.ReflectionPlay COMMAND CueReflectionPlayTests
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CueReflectionGame>)
+    set_tests_properties(Cue.Script.ReflectionPlay PROPERTIES TIMEOUT 50)
     # Native Crash / Hang を Test Process へ持ち込まず、所有 Job の回収と再 Play を検証する
     add_library(CuePlayFailureGame SHARED Script/PlayFailureGame.cpp)
     target_link_libraries(CuePlayFailureGame PRIVATE Cue.Script)
@@ -940,6 +993,11 @@ if(WIN32)
     target_link_libraries(CueEditorEmbeddedPlayTests PRIVATE
         Cue.EditorHost Cue.ScriptPlay Cue.Renderer.DX12 Cue.Platform.Windows Cue.Foundation.Windows)
     add_dependencies(CueEditorEmbeddedPlayTests CuePlayHost CuePlayFailureGame CuePlayProtocolFixture)
+    target_link_libraries(CueEditorEmbeddedPlayTests PRIVATE Cue.CpuMemory)
+    # 同じ Host で Play を開始・停止・再開し、Host 破棄後に再利用待ちと未返却を区別する
+    add_test(NAME Cue.Editor.MemoryPlay COMMAND CueEditorEmbeddedPlayTests
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> --memory-play)
+    set_tests_properties(Cue.Editor.MemoryPlay PROPERTIES TIMEOUT 300)
     # 投影の受け渡しは WARP の描画テストと独立して検証できるようにする
     add_test(NAME Cue.Editor.DecalPlay COMMAND CueEditorEmbeddedPlayTests
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> --decal-play)
@@ -964,7 +1022,7 @@ if(WIN32)
         set_target_properties(CueRotateCubeIntegrationTests PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
         add_dependencies(CueRotateCubeIntegrationTests CueEditorHost CueProjectTool CueGameAppProcessTests)
-        foreach(taskMode IN ITEMS Legacy NativeCpp NativeCppTables)
+        foreach(taskMode IN ITEMS Sample CueRuntime CueRuntimeTables CueRuntimeAuthoring)
             add_test(NAME Cue.RotateCube.${taskMode} COMMAND pwsh -NoProfile -NonInteractive -File
                 "${CMAKE_CURRENT_SOURCE_DIR}/EditorHost/RotateCubeIntegrationTests.ps1"
                 -Mode "${taskMode}" -EngineRoot "${PROJECT_SOURCE_DIR}" -CMake "${CMAKE_COMMAND}"
@@ -978,7 +1036,7 @@ if(WIN32)
 
     # 実際に三構成の Game DLL を作り、同一 Host の C ABI / CRT 境界と構成照合を確認する
     add_executable(CueGameConfigurationTests Script/GameConfigurationTests.cpp)
-    target_link_libraries(CueGameConfigurationTests PRIVATE Cue.ScriptPlay)
+    target_link_libraries(CueGameConfigurationTests PRIVATE Cue.ScriptPlay Cue.Scene)
     add_dependencies(CueGameConfigurationTests CuePlayHost)
     add_test(NAME Cue.Script.GameConfigurations COMMAND "${CMAKE_COMMAND}"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
@@ -989,10 +1047,21 @@ if(WIN32)
         "-DCUE_TEST_EXE=$<TARGET_FILE:CueGameConfigurationTests>"
         -P "${PROJECT_SOURCE_DIR}/Engine/Tests/Script/GameConfigurationBuildTests.cmake")
     set_tests_properties(Cue.Script.GameConfigurations PROPERTIES TIMEOUT 240)
+    # Pad の IPC は Sample を選択しない既定 Build でも子 Process で検証する
+    add_executable(CueScriptPlayTests Script/ScriptPlayTests.cpp)
+    target_link_libraries(CueScriptPlayTests PRIVATE Cue.ScriptPlay Cue.Scene)
+    add_dependencies(CueScriptPlayTests CuePlayHost CuePlayFailureGame)
+    add_test(NAME Cue.Script.GamepadPlay COMMAND CueScriptPlayTests --gamepad
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame>)
+    set_tests_properties(Cue.Script.GamepadPlay PROPERTIES TIMEOUT 30)
+    add_test(NAME Cue.Script.PlayLogs COMMAND CueScriptPlayTests --logs
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame>)
+    set_tests_properties(Cue.Script.PlayLogs PROPERTIES TIMEOUT 30)
+    add_test(NAME Cue.Script.ViewTimeout COMMAND CueScriptPlayTests --view-timeout
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame>)
+    set_tests_properties(Cue.Script.ViewTimeout PROPERTIES TIMEOUT 75)
     if(taskConfiguredProjectId STREQUAL "7f533c49-d416-47ea-98c1-026822b1e6ed" AND TARGET RotateCubeGame)
-        add_executable(CueScriptPlayTests Script/ScriptPlayTests.cpp)
-        target_link_libraries(CueScriptPlayTests PRIVATE Cue.ScriptPlay)
-        add_dependencies(CueScriptPlayTests CuePlayHost RotateCubeGame CuePlayFailureGame CuePlayProtocolFixture)
+        add_dependencies(CueScriptPlayTests RotateCubeGame CuePlayProtocolFixture)
         add_test(NAME Cue.Script.Play COMMAND CueScriptPlayTests $<TARGET_FILE:CuePlayHost>
                  $<TARGET_FILE:RotateCubeGame> $<TARGET_FILE:CuePlayFailureGame> $<TARGET_FILE:CuePlayProtocolFixture>)
         set_tests_properties(Cue.Script.Play PROPERTIES TIMEOUT 160)
@@ -1013,7 +1082,7 @@ if(WIN32)
     target_link_libraries(CueProjectCreatorTests PRIVATE Cue.ProjectTools Cue.Scene Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.ProjectTools.Create COMMAND CueProjectCreatorTests "${PROJECT_SOURCE_DIR}/Templates")
     add_executable(CueGameWorkspaceTests ProjectTools/GameWorkspaceTests.cpp)
-    target_link_libraries(CueGameWorkspaceTests PRIVATE
+    target_link_libraries(CueGameWorkspaceTests PRIVATE Cue.Project
         Cue.ProjectBuild.Windows Cue.Platform.Windows Cue.Foundation.Windows)
     target_include_directories(CueGameWorkspaceTests PRIVATE
         "${PROJECT_SOURCE_DIR}/Engine/Source/ProjectBuild/Windows/Private")
@@ -1040,7 +1109,7 @@ if(WIN32)
 endif()
 
 add_executable(CueEditorApplicationTests Editor/EditorApplicationTests.cpp)
-target_link_libraries(CueEditorApplicationTests PRIVATE Cue.Editor)
+target_link_libraries(CueEditorApplicationTests PRIVATE Cue.Editor Cue.CpuMemory)
 add_test(NAME Cue.Editor.Application COMMAND CueEditorApplicationTests)
 add_executable(CueSceneDocumentTests Editor/SceneDocumentTests.cpp)
 target_link_libraries(CueSceneDocumentTests PRIVATE Cue.Editor)

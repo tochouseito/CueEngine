@@ -1,5 +1,16 @@
 # Third-party notices
 
+## CueEngine MCP・CueEditor MCP（開発ツール専用）
+
+- [Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) `@modelcontextprotocol/sdk` 1.32.3、MIT、Copyright (c) 2024 Anthropic, PBC
+- [Zod](https://github.com/colinhacks/zod) 4.6.7、MIT、Copyright (c) 2025 Colin McDonnell
+
+[CueEngine MCP](../Tools/CueEngineMCP/package-lock.json) と [CueEditor MCP](../Tools/CueEditorMCP/package-lock.json) の各ロックファイルに取得先と整合性情報を記録する。
+開発環境で npm から取得し、Engine SDK・Editor・製品 App には同梱しない。
+開発ツールを依存物と一緒に再配布する場合は、依存パッケージごとの著作権表記・許諾文を保持する。
+直接依存の原文は各ツールのインストール先の `node_modules/@modelcontextprotocol/sdk/LICENSE` と
+`node_modules/zod/LICENSE` にある。
+
 ## DirectXShaderCompiler
 
 - 出自: https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609

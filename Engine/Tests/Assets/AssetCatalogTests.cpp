@@ -16,7 +16,9 @@
 #include <vector>
 
 #include <Assets/AssetPack.h>
+#include <Assets/AudioDecode.h>
 #include <Assets/BuiltinMesh.h>
+#include <Assets/TextureData.h>
 #include <Memory/MemoryAllocator.h>
 #include <Platform/AsyncFile.h>
 
@@ -270,10 +272,20 @@ int test_audio_clips()
         CHECK(!rejected.has_value() && rejected.try_error()->operation.starts_with("Audio.wave.over_16_MiB"));
     }
     CHECK(files.write_all(*source.try_value(), wav, true).has_value());
+    // PCM は 2 Frame。空の区間を新規登録してから編集で回復する必要がないことを確認する
+    const auto emptyLoop = cue::import_audio(files, fixture.root, *source.try_value(), k_audioId, 2, 0);
+    CHECK(!emptyLoop.has_value() && emptyLoop.try_error()->operation.starts_with("Audio.clip.loop_range") &&
+          emptyLoop.try_error()->operation.find("start=2 end=0 frames=2") != std::string::npos);
     auto imported = cue::import_audio(files, fixture.root, *source.try_value(), k_audioId, 0, 2);
     CHECK(imported.has_value());
+    const auto count = cue::audio_frame_count(files, *imported.try_value());
+    CHECK(count.has_value() && *count.try_value() == 2);
     const auto updated = cue::set_audio_loop(files, *imported.try_value(), 1, 0);
     CHECK(updated.has_value());
+    CHECK(!cue::set_audio_loop(files, *updated.try_value(), 2, 0).has_value());
+    CHECK(!cue::set_audio_loop(files, *updated.try_value(), 1, 3).has_value());
+    CHECK(!cue::set_audio_loop(files, *updated.try_value(), 1, 1).has_value());
+    CHECK(cue::validate_audio_definition(files, updated.try_value()->definition).has_value());
     const auto catalog = cue::AssetCatalog::load(files, fixture.root);
     CHECK(catalog.has_value() && catalog.try_value()->audio_clips().size() == 1);
     CHECK(catalog.try_value()->lookup(*id.try_value()).has_value());
@@ -283,6 +295,14 @@ int test_audio_clips()
     CHECK(loose.has_value() && loose.try_value()->encoding == cue::AudioEncoding::WavPcm &&
           loose.try_value()->size == wav.size() && loose.try_value()->loopStartFrame == 1 &&
           loose.try_value()->loopEndFrame == 0);
+    const auto decoded = cue::audio::decode_wave(*loose.try_value(), {});
+    CHECK(decoded.has_value() && decoded.try_value()->loop.begin == 1 && decoded.try_value()->loop.end == 2);
+    auto invalid = *loose.try_value();
+    invalid.loopStartFrame = 2;
+    CHECK(!cue::audio::decode_wave(invalid, {}).has_value());
+    invalid.loopStartFrame = 0;
+    invalid.loopEndFrame = 3;
+    CHECK(!cue::audio::decode_wave(invalid, {}).has_value());
     const auto pcm = loose.try_value()->read(44, 4, {});
     CHECK(pcm.has_value() && std::ranges::equal(*pcm.try_value(), std::span(wav).last(4)));
     CHECK(!loose.try_value()->read(44, 5, {}).has_value());
@@ -1395,6 +1415,71 @@ int test_material_map_pack()
     return 0;
 }
 
+/// @brief 新規 Material の作成・画像指定・解除が再読込後も残り、不正な参照で元の定義を失わない
+int test_new_material()
+{
+    cue::tests::TemporaryFiles fixture;
+    CHECK(fixture.files && fixture.isCreated);
+    auto &files = *fixture.files;
+    const auto &root = fixture.root;
+    const auto path = root.join("New Material.cuemat");
+    const auto duplicate = root.join("New Material(1).cuemat");
+    const auto image = root.join("Color.png");
+    const auto sky = root.join("Sky.dds");
+    CHECK(path.has_value() && duplicate.has_value() && image.has_value() && sky.has_value());
+    const auto &source = *path.try_value();
+    const auto created = cue::create_material_asset(files, root, source, k_materialId);
+    CHECK(created.has_value() && created.try_value()->assetId == k_materialId &&
+          created.try_value()->baseColor == cue::MaterialAsset{}.baseColor && !created.try_value()->baseColorTexture);
+    CHECK(!cue::create_material_asset(files, root, *duplicate.try_value(), k_materialId).has_value());
+    CHECK(!cue::create_material_asset(files, root, source, k_otherId).has_value());
+    CHECK(!cue::create_material_asset(files, root, *image.try_value(), k_otherId).has_value());
+
+    CHECK(write(files, root, "Color.png", "color source fixture"));
+    CHECK(cue::import_texture(files, root, *image.try_value(), k_textureId, cue::TextureColorSpace::Linear).has_value());
+    CHECK(!cue::create_material_asset(files, root, *duplicate.try_value(), k_textureId).has_value());
+    const auto apply = [&](const std::optional<std::string> &a_texture)
+    {
+        return cue::set_material_properties(files, root, source, created.try_value()->baseColor, {}, {}, nullptr,
+                                            nullptr, &a_texture);
+    };
+    const std::optional<std::string> color{k_textureId};
+    CHECK(!apply(color).has_value());
+    CHECK(cue::set_texture_color_space(files, root, *image.try_value(), cue::TextureColorSpace::Srgb).has_value());
+    CHECK(apply(color).has_value());
+
+    // 実際の Cubemap と登録されていない ID は拒否し、直前の Base Color と Material ID を保つ
+    cue::TextureData cube;
+    cube.width = 1;
+    cube.height = 1;
+    cube.isCube = true;
+    cube.bytes.resize(6 * 4);
+    const auto dds = cue::encode_texture_dds(cube);
+    CHECK(dds.has_value() && files.write_all(*sky.try_value(), *dds.try_value()).has_value());
+    CHECK(cue::import_texture(files, root, *sky.try_value(), k_otherId).has_value());
+    const auto invalid = apply(std::string(k_otherId));
+    CHECK(!invalid.has_value() &&
+          invalid.try_error()->operation.starts_with("AssetCatalog.baseColorTexture.requires_2d"));
+    CHECK(!apply(std::string(k_modelId)).has_value());
+    CHECK(!apply(std::string(k_materialId)).has_value());
+    const auto reloaded = cue::AssetCatalog::load(files, root);
+    CHECK(reloaded.has_value() && reloaded.try_value()->materials().size() == 1 &&
+          reloaded.try_value()->materials().front().assetId == k_materialId &&
+          reloaded.try_value()->materials().front().baseColorTexture == color);
+    CHECK(apply(std::nullopt).has_value());
+    const auto cleared = cue::AssetCatalog::load(files, root);
+    CHECK(cleared.has_value() && cleared.try_value()->materials().size() == 1 &&
+          cleared.try_value()->materials().front().assetId == k_materialId &&
+          !cleared.try_value()->materials().front().baseColorTexture);
+
+    // Editor を通さない手編集でも Cook 前の索引検証で同じ誤指定を止める
+    CHECK(write(files, root, source.filename(), material(k_otherId)));
+    const auto invalidCatalog = cue::AssetCatalog::load(files, root);
+    CHECK(!invalidCatalog.has_value() &&
+          invalidCatalog.try_error()->operation.starts_with("AssetCatalog.baseColorTexture.requires_2d"));
+    return 0;
+}
+
 /// @brief 旧 Material の読み込みと、色・係数の一括保存および不正入力時の無変更を確認する
 int test_material_properties()
 {
@@ -1932,6 +2017,10 @@ int main()
         return result;
     }
     if (const int result = test_audio_clips(); result != 0)
+    {
+        return result;
+    }
+    if (const int result = test_new_material(); result != 0)
     {
         return result;
     }

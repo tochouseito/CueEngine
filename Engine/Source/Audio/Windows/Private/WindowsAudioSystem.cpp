@@ -18,9 +18,8 @@
 #include <wrl/client.h>
 #include <xaudio2.h>
 
+#include <Assets/AudioDecode.h>
 #include <Foundation/Windows/UtfConversion.h>
-
-#include "AudioDecode.h"
 
 namespace cue
 {
@@ -34,6 +33,19 @@ constexpr auto k_streamFrames = 4096;
 constexpr auto k_streamBuffers = 3;
 constexpr std::size_t k_cachedWaves = 4;
 constexpr std::size_t k_cachedWaveBytes = 2 * 1024 * 1024;
+
+/// @brief 検証済み PCM をデバイスの形式に変換し、Windows 固有の型を出力処理に閉じ込める
+[[nodiscard]] WAVEFORMATEX make_format(const audio::PcmFormat &a_pcm) noexcept
+{
+    WAVEFORMATEX format{};
+    format.wFormatTag = WAVE_FORMAT_PCM;
+    format.nChannels = static_cast<WORD>(a_pcm.channels);
+    format.nSamplesPerSec = a_pcm.sampleRate;
+    format.wBitsPerSample = static_cast<WORD>(a_pcm.bitsPerSample);
+    format.nBlockAlign = static_cast<WORD>(a_pcm.frame_bytes());
+    format.nAvgBytesPerSec = a_pcm.sampleRate * format.nBlockAlign;
+    return format;
+}
 
 template <typename Voice> struct VoiceDeleter
 {
@@ -665,7 +677,8 @@ class WindowsAudioSystem final : public IAudioSystem
                 cache_wave(a_playback);
             }
         }
-        const auto &format = a_playback.stream ? a_playback.stream->decoder->format() : a_playback.wave->format;
+        const auto &pcm = a_playback.stream ? a_playback.stream->decoder->format() : a_playback.wave->format;
+        const auto format = make_format(pcm);
         auto created = a_output.create_voice(a_playback, format, a_request.gain);
         if (!created.has_value())
         {

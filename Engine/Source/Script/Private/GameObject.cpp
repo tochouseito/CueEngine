@@ -66,7 +66,105 @@ std::uint32_t CUE_SCRIPT_CALL collect_overlap(void *a_output, const CueScriptEnt
         return 0;
     }
 }
+/// @brief 旧 ABI の場合は追加された関数ポインタの読み取り自体を避ける
+bool has_save_api(const CueScriptEngineApi &a_api) noexcept
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, remove_slot) + sizeof(CueScriptEngineApi::remove_slot);
+    return a_api.abiVersion > CUE_SCRIPT_ABI_VERSION_23 && a_api.structSize >= k_end;
+}
+
+/// @brief 配列の解放元が DLL 境界を越えないように受取側で所有する
+std::uint32_t CUE_SCRIPT_CALL collect_slots(void *a_target, const std::uint32_t *a_slots, std::uint64_t a_count) noexcept
+{
+    try
+    {
+        auto &slots = *static_cast<std::vector<std::uint32_t> *>(a_target);
+        if (a_count > slots.max_size() || (a_count && !a_slots))
+        {
+            return 0;
+        }
+        if (a_count)
+        {
+            slots.assign(a_slots, a_slots + a_count);
+        }
+        return 1;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+/// @brief 空の保存データでも受取済みにして未保存と区別する
+std::uint32_t CUE_SCRIPT_CALL collect_bytes(void *a_target, const void *a_data, std::uint64_t a_count) noexcept
+{
+    try
+    {
+        auto &bytes = static_cast<std::optional<std::vector<std::byte>> *>(a_target)->emplace();
+        if (a_count > bytes.max_size() || (a_count && !a_data))
+        {
+            return 0;
+        }
+        if (a_count)
+        {
+            const auto *first = static_cast<const std::byte *>(a_data);
+            bytes.assign(first, first + a_count);
+        }
+        return 1;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
 } // namespace
+
+Result<std::vector<std::uint32_t>> GameObject::list_save_slots() const
+{
+    using listResult = Result<std::vector<std::uint32_t>>;
+    if (!has_save_api(m_api) || !m_api.list_save_slots)
+    {
+        return listResult::failure({ErrorCategory::InvalidState, "Script.saves.unavailable"});
+    }
+    std::vector<std::uint32_t> slots;
+    auto result = script_result(m_api.list_save_slots(m_api.context, &slots, collect_slots));
+    return result.has_value() ? listResult::success(std::move(slots)) : listResult::failure(*result.try_error());
+}
+
+Result<std::optional<std::vector<std::byte>>> GameObject::load_slot(std::uint32_t a_slot) const
+{
+    using loadResult = Result<std::optional<std::vector<std::byte>>>;
+    if (!has_save_api(m_api) || !m_api.load_slot)
+    {
+        return loadResult::failure({ErrorCategory::InvalidState, "Script.saves.unavailable"});
+    }
+    std::optional<std::vector<std::byte>> bytes;
+    auto result = script_result(m_api.load_slot(m_api.context, a_slot, &bytes, collect_bytes));
+    return result.has_value() ? loadResult::success(std::move(bytes)) : loadResult::failure(*result.try_error());
+}
+
+Result<ScriptSaveOutcome> GameObject::save_slot(std::uint32_t a_slot, std::span<const std::byte> a_data) const
+{
+    if (!has_save_api(m_api) || !m_api.save_slot)
+    {
+        return Result<ScriptSaveOutcome>::failure({ErrorCategory::InvalidState, "Script.saves.unavailable"});
+    }
+    std::uint32_t durable = 0;
+    auto result = script_result(m_api.save_slot(m_api.context, a_slot, a_data.data(), a_data.size(), &durable));
+    return result.has_value() ? Result<ScriptSaveOutcome>::success({durable != 0})
+                              : Result<ScriptSaveOutcome>::failure(*result.try_error());
+}
+
+Result<bool> GameObject::remove_slot(std::uint32_t a_slot) const
+{
+    if (!has_save_api(m_api) || !m_api.remove_slot)
+    {
+        return Result<bool>::failure({ErrorCategory::InvalidState, "Script.saves.unavailable"});
+    }
+    std::uint32_t removed = 0;
+    auto result = script_result(m_api.remove_slot(m_api.context, a_slot, &removed));
+    return result.has_value() ? Result<bool>::success(removed != 0) : Result<bool>::failure(*result.try_error());
+}
 
 Result<bool> GameObject::submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
                                         float a_fraction) const

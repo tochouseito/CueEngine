@@ -71,21 +71,6 @@ bool has_asset_extension(std::string_view a_extension, std::string_view a_expect
     { return (a_left >= 'A' && a_left <= 'Z' ? a_left + ('a' - 'A') : a_left) == a_right; });
 }
 
-/// @brief 既存の命名規約で一組になっている Script Header の Path を返す
-Result<Path> script_header(const Path &a_source)
-{
-    return a_source.parent().join(a_source.stem() + ".h");
-}
-
-/// @brief 一覧中の汎用ファイルから専用の Script 項目へまとめる対象か判定する
-bool is_script_file(const Path &a_path, const ScriptSourceEntry &a_entry)
-{
-    if (same_path(a_path, a_entry.source))
-        return true;
-    auto header = script_header(a_entry.source);
-    return header.has_value() && same_path(a_path, *header.try_value());
-}
-
 /// @brief 走査を Project 内に限定し、Link と深過ぎる Directory で無制限に再帰しない
 Result<EditorAssetFolder> scan_folder(IFileSystem &a_files, const Path &a_path,
                                       std::span<const ScriptSourceEntry> a_scripts, std::size_t a_depth,
@@ -118,7 +103,7 @@ Result<EditorAssetFolder> scan_folder(IFileSystem &a_files, const Path &a_path,
             folder.folders.push_back(child.take_value());
         }
         else if (path.filename() != "ScriptSources.cueide" && path.filename() != "CMakeLists.txt" &&
-                 !std::ranges::any_of(a_scripts, [&](const auto &a_script) { return is_script_file(path, a_script); }))
+                 !std::ranges::any_of(a_scripts, [&](const auto &a_script) { return same_path(path, a_script.source); }))
         {
             const auto extension = path.extension();
             if (a_isContent && (has_asset_extension(extension, ".cuemeta") ||
@@ -601,16 +586,15 @@ Result<EditorScriptRemoval> inspect_script_removal(IFileSystem &a_files, const P
             removal.activeScene = *a_document.file();
         removal.changes.push_back({catalog.file, catalog.text, remove_source_lines(catalog.text, a_typeId)});
 
-        auto header = script_header(script->source);
-        if (!header.has_value())
-            return RemovalResult::failure(*header.try_error());
-        for (const auto &path : {script->source, header.take_value()})
+        // C# と同名の Header は独立したファイルなので削除対象に含めない
+        auto sourceRemoval = add_removal(a_files, script->source, removal, bytes);
+        if (!sourceRemoval.has_value())
         {
-            auto added = add_removal(a_files, path, removal, bytes);
-            if (!added.has_value())
-                return RemovalResult::failure(*added.try_error());
-            if (removal.changes.back().path.utf8() == path.utf8())
-                removal.files.push_back(path.utf8());
+            return RemovalResult::failure(*sourceRemoval.try_error());
+        }
+        if (removal.changes.back().path.utf8() == script->source.utf8())
+        {
+            removal.files.push_back(script->source.utf8());
         }
         // ソース削除後は構成ごとの旧 DLL を成功済み成果物として再利用しない
         for (const auto configuration :

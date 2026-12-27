@@ -2,6 +2,7 @@ formatVersion=2
 projectId=8b618356-b5fd-475d-bc4c-589347c613df
 name=RotateCubeTest
 applicationName=RotateCubeTest
+scriptMode=cue-runtime
 sourceRoot=Source
 contentRoot=Content
 startupScene=Scenes/Rig.cuescene

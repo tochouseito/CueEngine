@@ -1357,14 +1357,18 @@ void draw_game_ui_inspector(const SceneObjectDescriptor &a_object, const EditorU
     }
     else
     {
-        std::array<char, k_maxGameUiTextBytes + 1> buffer{};
-        std::ranges::copy(ui.text, buffer.begin());
-        draw_inspector_field_label(a_context.text("Text", "テキスト"));
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::InputText("##GameUiText", buffer.data(), buffer.size(), ImGuiInputTextFlags_EnterReturnsTrue))
+        // Bar は文字を描かない。別の種類へ戻した際に復元できるよう保存済みの値は維持する
+        if (ui.kind != GameUiElementKind::Bar)
         {
-            ui.text = buffer.data();
-            changed = true;
+            std::array<char, k_maxGameUiTextBytes + 1> buffer{};
+            std::ranges::copy(ui.text, buffer.begin());
+            draw_inspector_field_label(a_context.text("Text", "テキスト"));
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::InputText("##GameUiText", buffer.data(), buffer.size(), ImGuiInputTextFlags_EnterReturnsTrue))
+            {
+                ui.text = buffer.data();
+                changed = true;
+            }
         }
         if (ui.kind == GameUiElementKind::Checkbox || ui.kind == GameUiElementKind::Slider ||
             ui.kind == GameUiElementKind::Bar)
@@ -1490,6 +1494,34 @@ void draw_rigid_body_inspector(const SceneObjectDescriptor &a_object, const Edit
     {
         emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
         a_actions.back().componentValues = value;
+    }
+}
+
+/// @brief 透視投影の画角は度で入力し、確定した値を Scene と同じ単位で編集履歴へ渡す
+void draw_camera_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                           std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    const EditorDisabledScope disabled(!a_canEdit);
+    const EditorIdScope objectId(a_object.objectId.c_str());
+    auto camera = *a_object.camera;
+
+    // Clip 距離だけを変更するときは、既存の画角を度から逆変換して丸めない
+    float degrees = math::radians_to_degrees(camera.verticalFovRadians);
+    bool changed = edit_inspector_scalar(a_context.text("Vertical FOV (deg)", "垂直画角（度）"),
+                                         "##CameraVerticalFov", degrees);
+    if (changed)
+    {
+        camera.verticalFovRadians = math::degrees_to_radians(degrees);
+    }
+    changed = edit_inspector_scalar(a_context.text("Near Clip", "近クリップ距離"), "##CameraNearClip",
+                                    camera.nearClip) || changed;
+    changed = edit_inspector_scalar(a_context.text("Far Clip", "遠クリップ距離"), "##CameraFarClip",
+                                    camera.farClip) || changed;
+    if (a_canEdit && changed)
+    {
+        // Scene の共通検証で画角と 0 < Near < Far をまとめて確認し、不正値なら正本と履歴を維持する
+        emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
+        a_actions.back().componentValues = camera;
     }
 }
 
@@ -1733,7 +1765,7 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     bool keepCamera = true;
     drawSection(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
     {
-        ImGui::TextUnformatted(a_context.text("Perspective Camera", "透視投影カメラ"));
+        draw_camera_inspector(a_object, a_context, a_actions, canEdit);
     }, canRemove ? &keepCamera : nullptr, [&] { return *a_object.camera; });
     if (!keepCamera)
     {

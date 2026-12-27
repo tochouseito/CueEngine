@@ -13,9 +13,7 @@ target_include_directories(Cue.Platform.Windows PUBLIC
     Public
 )
 
-target_link_libraries(Cue.Platform.Windows PUBLIC
-    Cue.Platform
-)
+target_link_libraries(Cue.Platform.Windows PUBLIC Cue.Foundation Cue.Platform PRIVATE Cue.Memory)
 
 target_link_libraries(Cue.Platform.Windows PRIVATE
     Cue.Foundation.Windows

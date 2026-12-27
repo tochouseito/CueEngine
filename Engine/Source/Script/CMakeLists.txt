@@ -9,7 +9,7 @@ add_library(Cue.Script STATIC
     Private/WorldApi.cpp
 )
 target_include_directories(Cue.Script PUBLIC Public)
-target_link_libraries(Cue.Script PUBLIC Cue.Math Cue.ScriptData)
+target_link_libraries(Cue.Script PUBLIC Cue.Foundation Cue.Math Cue.ScriptData)
 target_compile_features(Cue.Script PUBLIC cxx_std_20)
 target_compile_definitions(Cue.Script PRIVATE
     $<$<CONFIG:Debug>:CUE_SCRIPT_CONFIGURATION=1>

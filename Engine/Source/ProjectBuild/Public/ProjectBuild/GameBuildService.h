@@ -6,12 +6,29 @@
 
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
+#include <ProjectBuild/AssetPackage.h>
 #include <ProjectBuild/BuildTarget.h>
 #include <ProjectBuild/GameAppSettings.h>
 
 namespace cue
 {
 class Project;
+
+/// @brief 収録予定の確認と、確認した ID に対する設定変更を区別する
+struct PackageInclusionChange final
+{
+    std::string assetId;
+    bool includeInPackage = false;
+};
+
+/// @brief 製品のビルド進行と独立した、保存済み Content の解析結果
+struct AssetPlanStatus final
+{
+    std::optional<AssetPackagePlan> plan;
+    std::string error;
+    std::uint64_t revision = 0;
+    bool isBusy = false;
+};
 
 /// @brief 一つの製品 Build 要求の進行。成功は Package の再検証完了を含む
 enum class GameBuildState
@@ -65,6 +82,23 @@ class IGameBuildService
     virtual ~IGameBuildService() = default;
     IGameBuildService(const IGameBuildService &) = delete;
     IGameBuildService &operator=(const IGameBuildService &) = delete;
+    /// @brief 指定時は明示収録を保存してから、製品を出力せずに収録予定を非同期で再計算する
+    [[nodiscard]] virtual Result<void> refresh_asset_plan(
+        const Project &a_project, const std::optional<PackageInclusionChange> &a_change = std::nullopt)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.asset_plan_unsupported"});
+    }
+    /// @brief 解析未対応なら nullptr。結果の借用期間は次の Service 操作まで
+    [[nodiscard]] virtual const AssetPlanStatus *asset_plan_status() const noexcept
+    {
+        return nullptr;
+    }
+    /// @brief 通常のビルドと同じ排他を保持している間だけ true を返す
+    [[nodiscard]] bool is_analyzing_assets() const noexcept
+    {
+        const auto *analysis = asset_plan_status();
+        return analysis && analysis->isBusy;
+    }
     /// @brief 入力を検証し非待機で開始する。二重実行・製品稼働中は拒否し、検証失敗では旧結果を維持する
     [[nodiscard]] virtual Result<void> start(const Project &a_project, const GameBuildTarget &a_target) = 0;
     /// @brief IDE 生成・開発 DLL Build を明示する。旧実装は製品だけを受け付ける互換入口

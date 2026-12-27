@@ -4,16 +4,16 @@
 #include <atomic>
 #include <exception>
 #include <limits>
+#include <memory_resource>
 #include <new>
 #include <queue>
 #include <unordered_map>
 #include <utility>
 
+#include <Foundation/CpuMemory.h>
 #include <Foundation/Utf8.h>
 #include <Jobs/JobSystem.h>
 #include <Memory/MemoryAllocator.h>
-#include <Runtime/Components/CameraComponent.h>
-#include <Runtime/Components/TransformComponent.h>
 
 namespace cue
 {
@@ -192,7 +192,7 @@ class World::SystemAdapter final : public ecs::ECSManager::ISystem
 
 Result<std::unique_ptr<World>> World::create()
 {
-    auto allocator = MemoryAllocator::create();
+    auto allocator = create_cpu_allocator(CpuMemoryUse::World);
     if (const auto *error = allocator.try_error())
     {
         return Result<std::unique_ptr<World>>::failure(*error);
@@ -525,7 +525,9 @@ void World::erase_entity(EntityHandle a_entity)
     auto &entry = m_entityStorage->slots[a_entity.index];
     if (entry.generation != a_entity.generation ||
         (entry.state != SlotState::Live && entry.state != SlotState::Retiring))
+    {
         return;
+    }
     if (m_mainCamera == a_entity)
     {
         m_mainCamera = {};
@@ -582,14 +584,18 @@ void World::erase_instance(SceneInstanceHandle a_instance)
     auto &instance = m_instances[a_instance.index];
     if (instance.generation != a_instance.generation ||
         (instance.state != SlotState::Live && instance.state != SlotState::Retiring))
+    {
         return;
+    }
     ScopedFlag mutation(m_isMutating);
     instance.state = SlotState::Retiring;
     for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
+    {
         if (m_entityStorage->slots[index].instance == a_instance)
         {
             erase_entity(entity_handle(index));
         }
+    }
     instance.sceneId.clear();
     if (instance.generation == (std::numeric_limits<std::uint64_t>::max)())
     {
@@ -656,10 +662,12 @@ Result<void> World::destroy_scene_instance(SceneInstanceHandle a_instance)
         {
             m_instances[a_instance.index].state = SlotState::Retiring;
             for (auto &entry : m_entityStorage->slots)
+            {
                 if (entry.state == SlotState::Live && entry.instance == a_instance)
                 {
                     entry.state = SlotState::Retiring;
                 }
+            }
         }
         return queued;
     }
@@ -700,7 +708,9 @@ Result<EntityHandle> World::find(SceneInstanceHandle a_instance, std::string_vie
         const auto &entry = m_entityStorage->slots[index];
         if (entry.state != SlotState::Live || entry.instance != a_instance ||
             (a_byName ? entry.name : entry.objectId) != a_key)
+        {
             continue;
+        }
         if (found)
         {
             return Result<EntityHandle>::failure({ErrorCategory::InvalidState, "World.find.ambiguous_name"});
@@ -754,28 +764,45 @@ Result<bool> World::has_entities(SceneInstanceHandle a_instance) const
 
 Result<std::vector<EntityHandle>> World::entities(SceneInstanceHandle a_instance) const
 {
+    return collect_entities(a_instance);
+}
+
+Result<std::vector<EntityHandle>> World::entities() const
+{
+    return collect_entities(std::nullopt);
+}
+
+Result<std::vector<EntityHandle>> World::collect_entities(std::optional<SceneInstanceHandle> a_instance) const
+{
+    using entityListResult = Result<std::vector<EntityHandle>>;
     auto access = check_access();
     if (!access.has_value())
     {
-        return Result<std::vector<EntityHandle>>::failure(*access.try_error());
+        return entityListResult::failure(*access.try_error());
     }
-    if (!live(a_instance))
+    if (a_instance && !live(*a_instance))
     {
-        return Result<std::vector<EntityHandle>>::failure(invalid_handle("World.entities.instance"));
+        return entityListResult::failure(invalid_handle("World.entities.instance"));
     }
     try
     {
+        // Scene 指定時は対象の件数だけを予約し、どちらの呼び方でも Slot 順を保つ
+        const auto &slots = m_entityStorage->slots;
         std::vector<EntityHandle> result;
-        for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
-            if (m_entityStorage->slots[index].state == SlotState::Live && m_entityStorage->slots[index].instance == a_instance)
+        result.reserve(a_instance ? m_instances[a_instance->index].entityCount : slots.size());
+        for (std::size_t index = 0; index < slots.size(); ++index)
+        {
+            const auto &slot = slots[index];
+            if (slot.state == SlotState::Live && (!a_instance || slot.instance == *a_instance))
             {
                 result.push_back(entity_handle(index));
             }
-        return Result<std::vector<EntityHandle>>::success(std::move(result));
+        }
+        return entityListResult::success(std::move(result));
     }
     catch (...)
     {
-        return Result<std::vector<EntityHandle>>::failure({ErrorCategory::Fatal, "World.entities.exception"});
+        return entityListResult::failure({ErrorCategory::Fatal, "World.entities.exception"});
     }
 }
 
@@ -788,221 +815,6 @@ Result<bool> World::is_alive(EntityHandle a_entity) const
     return Result<bool>::success(m_lifecycle != Lifecycle::Failed && live(a_entity));
 }
 
-Result<std::vector<EntityHandle>> World::entities() const
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return Result<std::vector<EntityHandle>>::failure(*access.try_error());
-    }
-    try
-    {
-        std::vector<EntityHandle> result;
-        result.reserve(m_entityStorage->slots.size());
-        for (std::size_t index = 0; index < m_entityStorage->slots.size(); ++index)
-            if (m_entityStorage->slots[index].state == SlotState::Live)
-            {
-                result.push_back(entity_handle(index));
-            }
-        return Result<std::vector<EntityHandle>>::success(std::move(result));
-    }
-    catch (...)
-    {
-        return Result<std::vector<EntityHandle>>::failure({ErrorCategory::Fatal, "World.entities.exception"});
-    }
-}
-
-Result<void> World::set_parent(EntityHandle a_child, EntityHandle a_parent)
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return access;
-    }
-    if (!live(a_child) || (a_parent != EntityHandle{} && !live(a_parent)))
-    {
-        return Result<void>::failure(invalid_handle("World.set_parent"));
-    }
-    auto &storage = *m_entityStorage;
-    auto &child = storage.slots[a_child.index];
-    if (a_parent != EntityHandle{} && storage.slots[a_parent.index].instance != child.instance)
-    {
-        return Result<void>::failure({ErrorCategory::InvalidArgument, "World.set_parent.instance"});
-    }
-    for (auto ancestor = a_parent; live(ancestor); ancestor = storage.slots[ancestor.index].parent)
-    {
-        if (ancestor == a_child)
-        {
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "World.set_parent.cycle"});
-        }
-    }
-
-    if (must_defer())
-    {
-        return defer([a_child, a_parent](World &a_world) { return a_world.set_parent(a_child, a_parent); });
-    }
-    auto structure = check_structure();
-    if (!structure.has_value())
-    {
-        return structure;
-    }
-    if (child.parent == a_parent)
-    {
-        return Result<void>::success();
-    }
-
-    storage.parentCount -= child.parent != EntityHandle{};
-    storage.parentCount += a_parent != EntityHandle{};
-    child.parent = a_parent;
-    storage.isHierarchyDirty = true;
-    return Result<void>::success();
-}
-
-Result<std::optional<EntityHandle>> World::parent(EntityHandle a_child) const
-{
-    using parentResult = Result<std::optional<EntityHandle>>;
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return parentResult::failure(*access.try_error());
-    }
-    if (!live(a_child))
-    {
-        return parentResult::failure(invalid_handle("World.parent"));
-    }
-    const auto parent = m_entityStorage->slots[a_child.index].parent;
-    return parentResult::success(live(parent) ? std::optional{parent} : std::nullopt);
-}
-
-Result<bool> World::is_active(EntityHandle a_entity) const
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return Result<bool>::failure(*access.try_error());
-    }
-    if (!live(a_entity))
-    {
-        return Result<bool>::failure(invalid_handle("World.is_active"));
-    }
-    return Result<bool>::success(m_ecs->is_entity_active(m_entityStorage->slots[a_entity.index].entity));
-}
-
-Result<SceneInstanceHandle> World::scene_instance(EntityHandle a_entity) const
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return Result<SceneInstanceHandle>::failure(*access.try_error());
-    }
-    if (!live(a_entity))
-    {
-        return Result<SceneInstanceHandle>::failure(invalid_handle("World.scene_instance"));
-    }
-    return Result<SceneInstanceHandle>::success(m_entityStorage->slots[a_entity.index].instance);
-}
-
-Result<bool> World::is_alive(SceneInstanceHandle a_instance) const
-{
-    if (std::this_thread::get_id() != m_owner)
-    {
-        return Result<bool>::failure({ErrorCategory::WrongThread, "World.owner_thread"});
-    }
-    return Result<bool>::success(m_lifecycle != Lifecycle::Failed && live(a_instance));
-}
-
-Result<void> World::set_active(EntityHandle a_entity, bool a_active)
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return access;
-    }
-    if (!live(a_entity))
-    {
-        return Result<void>::failure(invalid_handle("World.set_active"));
-    }
-    m_ecs->set_entity_active(m_entityStorage->slots[a_entity.index].entity, a_active);
-    if (!a_active && m_mainCamera == a_entity)
-    {
-        m_mainCamera = {};
-    }
-    return Result<void>::success();
-}
-
-Result<bool> World::can_be_main_camera(EntityHandle a_entity)
-{
-    if (!live(a_entity))
-    {
-        return Result<bool>::success(false);
-    }
-    auto active = is_active(a_entity);
-    if (!active.has_value() || !*active.try_value())
-    {
-        return active;
-    }
-    auto camera = find_component<const CameraComponent>(a_entity);
-    if (!camera.has_value())
-    {
-        return Result<bool>::failure(*camera.try_error());
-    }
-    auto transform = find_component<const TransformComponent>(a_entity);
-    if (!transform.has_value())
-    {
-        return Result<bool>::failure(*transform.try_error());
-    }
-    return Result<bool>::success(*camera.try_value() && (*camera.try_value())->is_active() &&
-                                *transform.try_value() && (*transform.try_value())->is_active());
-}
-
-Result<void> World::set_main_camera(EntityHandle a_entity)
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return access;
-    }
-    if (a_entity != EntityHandle{})
-    {
-        auto valid = can_be_main_camera(a_entity);
-        if (!valid.has_value())
-        {
-            return Result<void>::failure(*valid.try_error());
-        }
-        if (!*valid.try_value())
-        {
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "World.main_camera.invalid"});
-        }
-    }
-    m_mainCamera = a_entity;
-    return Result<void>::success();
-}
-
-Result<std::optional<EntityHandle>> World::main_camera()
-{
-    using cameraResult = Result<std::optional<EntityHandle>>;
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return cameraResult::failure(*access.try_error());
-    }
-    if (m_mainCamera == EntityHandle{})
-    {
-        return cameraResult::success(std::nullopt);
-    }
-    auto valid = can_be_main_camera(m_mainCamera);
-    if (!valid.has_value())
-    {
-        return cameraResult::failure(*valid.try_error());
-    }
-    if (!*valid.try_value())
-    {
-        m_mainCamera = {};
-        return cameraResult::success(std::nullopt);
-    }
-    return cameraResult::success(m_mainCamera);
-}
-
 Result<void> World::add_system(std::unique_ptr<WorldSystem> a_system, std::int32_t a_priority)
 {
     auto access = check_structure();
@@ -1012,7 +824,9 @@ Result<void> World::add_system(std::unique_ptr<WorldSystem> a_system, std::int32
     }
     if (m_lifecycle != Lifecycle::Created || m_phase != Phase::Idle || !a_system || a_priority < 0 ||
         m_systems.size() >= static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+    {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "World.add_system.arguments"});
+    }
     try
     {
         ScopedFlag mutation(m_isMutating);
@@ -1215,7 +1029,9 @@ Result<void> World::run_query_group(std::span<SystemAdapter *const> a_systems, J
 
     // World と ECS の照合は Owner だけが行い、Job が動いている間は構造変更を確定しない
     const ScopedFlag iteration(m_isIterating);
-    std::vector<PreparedQuery> queries;
+    // 途中失敗を含め、全 Job の回収後にだけ Query と一時領域を解放する
+    CpuScratch scratch(CpuMemoryUse::Frame);
+    std::pmr::vector<PreparedQuery> queries(scratch.resource());
     queries.reserve(a_systems.size());
     for (auto *system : a_systems)
     {
@@ -1238,7 +1054,7 @@ Result<void> World::run_query_group(std::span<SystemAdapter *const> a_systems, J
     const auto workers = static_cast<std::size_t>(a_jobs.worker_count());
     const auto partitions = std::max(std::size_t{1}, workers / queries.size());
     constexpr std::size_t k_minRows = 64;
-    std::vector<Range> ranges;
+    std::pmr::vector<Range> ranges(scratch.resource());
     for (auto &query : queries)
     {
         const auto count = query.work.count;
@@ -1254,7 +1070,7 @@ Result<void> World::run_query_group(std::span<SystemAdapter *const> a_systems, J
     }
 
     // 途中の投入や最初の Job が失敗しても、借用先を解放する前に投入済みの Job をすべて回収する
-    std::vector<JobHandle> pending;
+    std::pmr::vector<JobHandle> pending(scratch.resource());
     const auto limit = std::min(workers, ranges.size());
     pending.reserve(limit);
     std::optional<Error> failure;
@@ -1490,119 +1306,6 @@ Result<void> World::apply_command(const WorldCommandBuffer::command &a_command)
         }, a_command);
 }
 
-void World::rebuild_hierarchy_order()
-{
-    auto &storage = *m_entityStorage;
-    auto &order = storage.hierarchyOrder;
-    order.clear();
-    order.reserve(storage.slots.size());
-    std::pmr::vector<bool> visited(storage.slots.size(), false, order.get_allocator().resource());
-    for (std::size_t index = 0; index < storage.slots.size(); ++index)
-    {
-        if (storage.slots[index].state != SlotState::Live || visited[index])
-        {
-            continue;
-        }
-        const auto start = order.size();
-        auto current = index;
-        // 一つの経路を逆順に追加する。すでに追加した祖先は走査し直さない
-        while (!visited[current])
-        {
-            visited[current] = true;
-            order.push_back(current);
-            const auto parent = storage.slots[current].parent;
-            if (!live(parent))
-            {
-                break;
-            }
-            current = parent.index;
-        }
-        std::reverse(order.begin() + start, order.end());
-    }
-}
-
-Result<void> World::refresh_world_transforms()
-{
-    auto access = check_access();
-    if (!access.has_value())
-    {
-        return access;
-    }
-    if (m_phase != Phase::Updating || m_isIterating || m_isMutating)
-    {
-        return Result<void>::failure({ErrorCategory::InvalidState, "World.refresh_world_transforms"});
-    }
-    auto permission = check_component_access(ecs::ComponentID<TransformComponent>(), true);
-    if (!permission.has_value())
-    {
-        return permission;
-    }
-    return synchronize_transforms();
-}
-
-Result<void> World::synchronize_transforms()
-{
-    // 未使用の型を Archetype の Bit で照会しない。型 ID が上限外でも Pool がなければ同期不要
-    auto *pool = m_ecs->get_component_pool<TransformComponent>();
-    if (!pool)
-    {
-        return Result<void>::success();
-    }
-
-    auto &storage = *m_entityStorage;
-    const bool isHierarchyDirty = storage.isHierarchyDirty;
-    if (storage.parentCount == 0)
-    {
-        // 親参照を持たない World は従来の順次走査で更新する
-        for (const auto &entry : storage.slots)
-        {
-            if (entry.state != SlotState::Live)
-            {
-                continue;
-            }
-            if (auto *transform = pool->get_component(entry.entity))
-            {
-                auto result = transform->synchronize(nullptr, isHierarchyDirty);
-                if (!result.has_value())
-                {
-                    return result;
-                }
-            }
-        }
-        storage.isHierarchyDirty = false;
-        return Result<void>::success();
-    }
-
-    if (isHierarchyDirty)
-    {
-        rebuild_hierarchy_order();
-    }
-    for (const auto index : storage.hierarchyOrder)
-    {
-        auto &entry = storage.slots[index];
-        auto *transform = pool->get_component(entry.entity);
-        const auto *parent = live(entry.parent) ? &storage.slots[entry.parent.index] : nullptr;
-        const auto inheritedSource = parent ? parent->transformSource : k_invalidSlot;
-        const auto source = transform ? index : inheritedSource;
-        // Transform を持たない中間 Object は祖先の座標系をそのまま渡す
-        entry.isWorldChanged = isHierarchyDirty || entry.transformSource != source ||
-                               (parent && parent->isWorldChanged) || (transform && transform->is_dirty());
-        entry.transformSource = source;
-        if (transform && entry.isWorldChanged)
-        {
-            const auto *parentTransform =
-                inheritedSource == k_invalidSlot ? nullptr : pool->get_component(storage.slots[inheritedSource].entity);
-            auto result = transform->synchronize(parentTransform, true);
-            if (!result.has_value())
-            {
-                return result;
-            }
-        }
-    }
-    storage.isHierarchyDirty = false;
-    return Result<void>::success();
-}
-
 Result<void> World::commit()
 {
     const auto previousPhase = m_phase;
@@ -1732,7 +1435,9 @@ Result<void> World::update_impl(std::chrono::nanoseconds a_deltaTime, JobSystem 
     }
     if (m_phase != Phase::Idle || m_lifecycle != Lifecycle::Running || a_deltaTime.count() < 0 ||
         m_context.tick == (std::numeric_limits<std::uint64_t>::max)())
+    {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.update.arguments"});
+    }
     if (a_jobs && JobSystem::is_executing_job())
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.update.job_reentry"});

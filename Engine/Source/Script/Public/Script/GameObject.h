@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -26,6 +27,12 @@
 
 namespace cue
 {
+/// @brief 保存に成功した時点で置換済み。電源断耐性の確認は別に扱う
+struct ScriptSaveOutcome final
+{
+    bool isDurabilityConfirmed = false;
+};
+
 class Behaviour;
 class GameObjectRef;
 class ScriptModule;
@@ -218,11 +225,13 @@ class GameObject final
         return control_effect(CUE_SCRIPT_EFFECT_SEED, a_seed);
     }
     /// @brief この Effect の名前付きパラメーターを上書きする。名前は呼出中だけ借用する
+    /// 子 Effect も含め、有効な入力名と大文字小文字まで一致しない場合は値を変更せず失敗する
     [[nodiscard]] Result<void> set_effect_parameter(std::string_view a_name, float a_value) const
     {
         return control_effect(CUE_SCRIPT_EFFECT_SET, a_value, a_name);
     }
     /// @brief この Effect の上書きだけを解除し、Asset の既定値に戻す
+    /// 未定義の入力名は失敗する。定義済みで上書きのない入力は変更なしで成功する
     [[nodiscard]] Result<void> clear_effect_parameter(std::string_view a_name) const
     {
         return control_effect(CUE_SCRIPT_EFFECT_CLEAR, 0.0, a_name);
@@ -261,8 +270,19 @@ class GameObject final
     [[nodiscard]] Result<void> unload_scene(CueScriptSceneInstance a_instance) const;
     /// @brief Host の診断窓口へ通知する。ファイル出力先を Script 側で決めない
     [[nodiscard]] Result<void> report(std::uint32_t a_severity, std::string_view a_text) const;
+
+    /// @brief World Owner の Callback で現在の Project の保存済み番号を昇順で取得する
+    [[nodiscard]] Result<std::vector<std::uint32_t>> list_save_slots() const;
+    /// @brief 保存内容を所有値で返す。未保存なら nullopt、読み込み失敗なら Error
+    [[nodiscard]] Result<std::optional<std::vector<std::byte>>> load_slot(std::uint32_t a_slot) const;
+    /// @brief 呼出中だけデータを借用して同期保存する。置換に失敗した場合は元の内容を維持する
+    [[nodiscard]] Result<ScriptSaveOutcome> save_slot(std::uint32_t a_slot, std::span<const std::byte> a_data) const;
+    /// @brief 保存済みの番号だけを削除する。未保存なら false
+    [[nodiscard]] Result<bool> remove_slot(std::uint32_t a_slot) const;
     /// @brief update 中にだけ、所有 Runtime へその Tick の表示要素を渡す
     /// Button の場合は Game View で押された Tick だけ true を返す
+    /// UTF-8 で 1024 バイトを超える文字列や不正な UTF-8 は登録せずに失敗する
+    /// 改行は表示用のコピーだけで空白に置換し、同じ提出位置の連続した警告を抑制する
     [[nodiscard]] Result<bool> submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
                                               float a_fraction = 0.0f) const;
 

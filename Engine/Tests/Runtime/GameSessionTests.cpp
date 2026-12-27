@@ -1,8 +1,10 @@
 #include <GameRuntime/GameSession.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -11,13 +13,17 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include <Assets/DataTable.h>
 #include <Assets/EffectAsset.h>
 #include <Assets/ResourceManager.h>
 #include <GameRuntime/EffectAudio.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Scene/Scene.h>
+#include <Script/DataTable.h>
+#include <Script/InputActionMap.h>
 #include <Script/Module.h>
 
 namespace
@@ -236,6 +242,226 @@ cue::Result<cue::Scene> scene()
     return cue::Scene::create(std::move(descriptor));
 }
 
+/// @brief 先行 Script とボタン提出後の Script が読む左入力を X、Y に、発火回数を Z に記録する
+template <bool DrawMenu> class UiInputProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief 生の入力と Action の一致、UI 操作中も右ボタンを利用できることを確認する
+    void update() override
+    {
+        using cue::GameMouseButton;
+        auto pose = transform.get();
+        if constexpr (DrawMenu)
+        {
+            ui_label({0.05f, 0.05f, 0.2f, 0.08f}, "HP");
+            if (ui_button({0.05f, 0.23f, 0.2f, 0.08f}, "Heal"))
+            {
+                pose.position.z += 1.0f;
+            }
+            if (ui_button({0.05f, 0.23f, 0.2f, 0.08f}, "Behind"))
+            {
+                throw std::runtime_error("covered UI button");
+            }
+        }
+        const auto frame = input();
+        const auto attack = input_action("Attack");
+        if (!frame.has_value() || attack.wasPressed != frame.try_value()->was_pressed(GameMouseButton::Left) ||
+            attack.isDown != frame.try_value()->is_down(GameMouseButton::Left) ||
+            attack.wasReleased != frame.try_value()->was_released(GameMouseButton::Left) ||
+            !frame.try_value()->is_down(GameMouseButton::Right) || !input_button_down("Guard"))
+        {
+            throw std::runtime_error("game UI input mismatch");
+        }
+        auto &flags = DrawMenu ? pose.position.y : pose.position.x;
+        flags = static_cast<float>(frame.try_value()->buttons[static_cast<std::size_t>(GameMouseButton::Left)]);
+        transform.set(pose);
+    }
+};
+
+/// @brief 前回表示した UI が扱う操作だけを Script の実行順にかかわらずゲーム入力から除く
+int test_game_ui_input()
+{
+    using namespace cue;
+    auto module = ScriptModule::create({
+        make_script_registration<UiInputProbe<false>>({"test.Attack", "Attack", 1, {}}),
+        make_script_registration<UiInputProbe<true>>({"test.Menu", "Menu", 1, {}})});
+    CHECK(module.has_value());
+    g_module = module.take_value();
+    auto source = scene();
+    CHECK(source.has_value());
+    auto descriptor = source.try_value()->descriptor();
+    auto &cube = descriptor.objects.front();
+    cube.scripts.front().typeId = "test.Attack";
+    cube.scripts.push_back({"fe914f01-07c1-4ff6-8f88-d1d777ea297b", "test.Menu", 1, true, {}});
+    auto &button = cube.gameUi.emplace();
+    button.kind = GameUiElementKind::Button;
+    button.text = "Scene";
+    button.offset = {0.05f, 0.23f};
+    button.size = {0.75f, 0.08f};
+    auto &slider = descriptor.objects[1].gameUi.emplace();
+    slider.kind = GameUiElementKind::Slider;
+    slider.text = "Volume";
+    slider.offset = {0.0f, 0.4f};
+    slider.size = {1.0f, 0.1f};
+    auto definition = Scene::create(std::move(descriptor));
+    auto runtime = RuntimeGameModule::from_static(entry);
+    CHECK(definition.has_value() && runtime.has_value());
+    InputActionMap actions;
+    CHECK(actions.set_bindings("Attack", {{GameMouseButton::Left}}).has_value());
+    CHECK(actions.set_bindings("Guard", {{GameMouseButton::Right}}).has_value());
+    auto created = GameSession::create(*definition.try_value(), runtime.take_value(), {}, nullptr, {},
+                                       std::move(actions));
+    CHECK(created.has_value());
+    const auto session = created.take_value();
+    GameInputState input;
+    input.set_captured(true);
+    input.set_button(GameMouseButton::Right, true);
+    const auto step = [&](std::uint8_t a_left, float a_clicks)
+    {
+        if (!session->update(std::chrono::milliseconds(1), input.take_frame()).has_value())
+        {
+            return false;
+        }
+        const auto pose = session->read_transform(k_cube);
+        return pose.has_value() && pose.try_value()->position.x == a_left && pose.try_value()->position.y == a_left &&
+               pose.try_value()->position.z == a_clicks;
+    };
+    const auto displayed = [&](std::string_view a_name, float a_value)
+    {
+        const auto snapshot = session->snapshot();
+        if (!snapshot.has_value())
+        {
+            return false;
+        }
+        const auto &widgets = snapshot.try_value()->gameUi;
+        const auto found = std::ranges::find(widgets, a_name, &GameUiWidget::text);
+        return found != widgets.end() && found->fraction == a_value;
+    };
+    CHECK(step(0, 0));
+    // 即時ボタンと Scene ボタンの重なりでは最前面だけが反応し、外へドラッグしても攻撃しない
+    input.set_pointer(0.15f, 0.27f);
+    input.set_button(GameMouseButton::Left, true);
+    CHECK(step(0, 1));
+    CHECK(displayed("Scene", 0.0f));
+    input.set_pointer(0.9f, 0.8f);
+    CHECK(step(0, 1));
+    input.set_button(GameMouseButton::Left, false);
+    CHECK(step(0, 1));
+    // 同じ Tick で押して離した Scene ボタンも一度だけ反応する
+    input.set_pointer(0.65f, 0.27f);
+    input.set_button(GameMouseButton::Left, true);
+    input.set_button(GameMouseButton::Left, false);
+    CHECK(step(0, 1));
+    CHECK(displayed("Scene", 1.0f));
+    // Slider が先に受けたドラッグを即時ボタンの上で続ける
+    input.set_pointer(0.6f, 0.45f);
+    input.set_button(GameMouseButton::Left, true);
+    CHECK(step(0, 1));
+    input.set_pointer(0.15f, 0.27f);
+    CHECK(step(0, 1));
+    CHECK(displayed("Volume", 0.15f));
+    // Slider 解放直後の Label 上の押下はゲームに届き、ボタン上へ動いても保持と解放が届く
+    input.set_button(GameMouseButton::Left, false);
+    input.set_pointer(0.15f, 0.1f);
+    input.set_button(GameMouseButton::Left, true);
+    CHECK(step(k_inputDown | k_inputPressed, 1));
+    input.set_pointer(0.15f, 0.27f);
+    CHECK(step(k_inputDown, 1));
+    input.set_button(GameMouseButton::Left, false);
+    CHECK(step(k_inputReleased, 1));
+    CHECK(session->shutdown().has_value());
+    return 0;
+}
+
+constexpr const char *k_uiNames = "d537973c-8dfc-4da8-ae6f-2593c4b0896e";
+
+/// @brief 名前表の翻訳を Script の表示関数へ渡し、上限を超える合成文は提出時の診断を確認する
+class UiTextProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief 元の表を変更せず、表示に使う単一行と不正入力を区別する
+    void update() override
+    {
+        cue::GameLocalization names(open_table(cue::TableRef<cue::ItemNameRow>{k_uiNames}));
+        ui_label({0, 0, 1, 0.1f}, names.text("sword"));
+        names.set_language(cue::GameLanguage::English);
+        const auto english = names.text("sword");
+        (void)ui_button({0, 0.1f, 1, 0.1f}, english);
+        ui_label({0, 0.2f, 1, 0.1f}, names.text("hint"));
+        const auto object = game_object();
+        const auto limit = object.submit_game_ui(CUE_SCRIPT_UI_LABEL, {0, 0, 1, 1}, english + "!");
+        const auto invalid = object.submit_game_ui(CUE_SCRIPT_UI_LABEL, {0, 0, 1, 1}, "\xe5\x89");
+        if (limit.has_value() || !limit.try_error()->operation.starts_with("Script.game_ui.text_limit") ||
+            limit.try_error()->operation.find("1025") == std::string::npos ||
+            limit.try_error()->operation.find("1024") == std::string::npos || invalid.has_value() ||
+            invalid.try_error()->operation != "Script.game_ui.invalid_utf8" || names.text("hint") != "Line\nBreak")
+        {
+            throw std::runtime_error("game UI text validation");
+        }
+    }
+};
+
+/// @brief 日本語の 300 バイト、英語の上限値と改行を含む翻訳を共通 Session で確認する
+int test_game_ui_text()
+{
+    using namespace cue;
+    auto module = ScriptModule::create({make_script_registration<UiTextProbe>({"test.UiText", "UI Text", 1, {}})});
+    CHECK(module.has_value());
+    g_module = module.take_value();
+    auto source = scene();
+    CHECK(source.has_value());
+    auto descriptor = source.try_value()->descriptor();
+    descriptor.objects.front().scripts.front().typeId = "test.UiText";
+    auto definition = Scene::create(std::move(descriptor));
+    auto runtime = RuntimeGameModule::from_static(entry);
+    CHECK(definition.has_value() && runtime.has_value());
+    std::string japanese;
+    for (int i = 0; i < 100; ++i)
+    {
+        japanese += "剣";
+    }
+    const std::string english(1024, 'A');
+    AsyncResourceLoaders loaders;
+    loaders.readTexture = [](const AssetId &, std::stop_token)
+    { return Result<std::shared_ptr<const TextureResource>>::failure({ErrorCategory::InvalidArgument, "Test.texture"}); };
+    loaders.readMaterial = [](const AssetId &, std::stop_token)
+    { return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "Test.material"}); };
+    loaders.readModel = [](const AssetId &, std::stop_token)
+    { return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "Test.model"}); };
+    loaders.readTables = [&](std::stop_token)
+    {
+        DataTable names{DataTableKind::ItemNames, {}, true};
+        names.rows.push_back({.id = "hint", .text = "説明", .en = "Line\nBreak"});
+        names.rows.push_back({.id = "sword", .text = japanese, .en = english});
+        std::vector<std::pair<std::string, DataTable>> tables;
+        tables.emplace_back(k_uiNames, std::move(names));
+        return Result<decltype(tables)>::success(std::move(tables));
+    };
+    auto resources = ResourceManager::create_for_startup(std::move(loaders));
+    CHECK(resources.has_value());
+    auto assets = resources.take_value();
+    unsigned warnings = 0;
+    const auto report = [&](const ScriptDiagnostic &a_diagnostic)
+    {
+        if (a_diagnostic.severity == 1 && a_diagnostic.typeId == "test.UiText" &&
+            a_diagnostic.instanceId == k_script && a_diagnostic.text.starts_with("Script.game_ui.single_line"))
+        {
+            ++warnings;
+        }
+    };
+    auto created = GameSession::create(*definition.try_value(), runtime.take_value(), report, assets.get());
+    CHECK(created.has_value());
+    auto session = created.take_value();
+    CHECK(session->update(std::chrono::milliseconds(1)).has_value());
+    CHECK(session->update(std::chrono::milliseconds(1)).has_value() && warnings == 1);
+    const auto snapshot = session->snapshot();
+    CHECK(snapshot.has_value() && snapshot.try_value()->gameUi.size() == 3);
+    const auto &ui = snapshot.try_value()->gameUi;
+    CHECK(ui[0].text == japanese && ui[1].text == english && ui[2].text == "Line Break");
+    CHECK(session->shutdown().has_value());
+    return 0;
+}
+
 /// @brief .cuefx の解決を Session 内で共有し、Tick 経過と不正 Asset を描画境界で確認する
 int test_effect_session()
 {
@@ -390,6 +616,18 @@ class EffectControls final : public cue::Behaviour
         set_effect_parameter("radius", 2.0f);
         game_object_ref().set_effect_parameter("radius", 3.5f);
         const auto object = game_object();
+        // 子 Effect 内の Graph 入力も照合し、名前を間違えても既存の上書き値を維持する
+        const auto typo = object.set_effect_parameter("Powre", 2.0f);
+        if (typo.has_value() || typo.try_error()->category != cue::ErrorCategory::InvalidArgument ||
+            typo.try_error()->operation != "Script.effect.unknown_parameter:Powre" ||
+            object.clear_effect_parameter("Powre").has_value() ||
+            object.set_effect_parameter("power", 2.0f).has_value() ||
+            object.set_effect_parameter("unused", 2.0f).has_value() ||
+            !object.set_effect_parameter("Power", 2.0f).has_value() ||
+            !object.clear_effect_parameter("Power").has_value())
+        {
+            throw std::runtime_error("effect input validation failed");
+        }
         if (object.seek_effect(-1).has_value() || object.set_effect_speed(65.0f).has_value() ||
             object.set_effect_parameter("", 2).has_value() ||
             object.set_effect_parameter("radius", std::numeric_limits<float>::quiet_NaN()).has_value())
@@ -458,6 +696,18 @@ int test_effect_controls()
         {
             sound.playback.startDelay = 0.875f;
             asset.emitters.front() = sound;
+            auto &nested = asset.emitters.emplace_back();
+            nested.node.id = 3;
+            nested.node.kind = EffectNodeKind::Group;
+            auto &parameter = nested.modules.emplace_back();
+            parameter.target = EffectTarget::PositionX;
+            parameter.source = EffectSource::Graph;
+            parameter.parameter = "Power";
+            parameter.graph = {{EffectMath::Parameter}};
+            auto disconnected = parameter;
+            disconnected.parameter = "unused";
+            disconnected.graph.push_back({EffectMath::Number});
+            nested.modules.push_back(std::move(disconnected));
             return Result<EffectAsset>::success(std::move(asset));
         }
         auto &emitter = asset.emitters.front();
@@ -676,6 +926,26 @@ int test_rig_session()
     CHECK(tilt.has_value());
     descriptor.objects.back().transform->rotation = tilt.take_value();
     box("91c42ba9-0dd2-41b6-bcca-478b8a3a1904", {2, 0.7f, 0}, {0.1f, 0.5f, 1});
+    // 初回 50 ms で Root Motion が 5 cm 進む。2.5 cm 先の壁で、足 IK の問い合わせ前に止める
+    {
+        auto initial = descriptor;
+        initial.objects.back().transform->position.x = 0.225f;
+        auto nearWall = Scene::create(std::move(initial));
+        auto module = RuntimeGameModule::from_static(entry);
+        CHECK(nearWall.has_value() && module.has_value());
+        SceneLoadingConfig firstStep;
+        firstStep.startupModels.push_back(model);
+        auto first = GameSession::create(*nearWall.try_value(), module.take_value(), {},
+                                         resources.try_value()->get(), std::move(firstStep));
+        CHECK(first.has_value());
+        auto simulation = first.take_value();
+        CHECK(simulation->update(50ms).has_value());
+        auto snapshot = simulation->snapshot();
+        CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1);
+        const auto x = snapshot.try_value()->objects.front().world.values[3][0];
+        CHECK(x > 0.02f && x <= 0.0251f);
+        CHECK(simulation->shutdown().has_value());
+    }
     auto definition = Scene::create(std::move(descriptor));
     CHECK(definition.has_value());
     auto runtime = RuntimeGameModule::from_static(entry);
@@ -727,9 +997,9 @@ int main()
     CHECK(runtimeModule.has_value());
     AudioCalls audio;
     unsigned uiWarnings = 0;
-    const auto report = [&](std::uint32_t a_level, std::string_view a_text)
+    const auto report = [&](const cue::ScriptDiagnostic &a_diagnostic)
     {
-        if (a_level == 1 && a_text.starts_with("GameSession.game_ui.capacity"))
+        if (a_diagnostic.severity == 1 && a_diagnostic.text.starts_with("GameSession.game_ui.capacity"))
         {
             ++uiWarnings;
         }
@@ -863,6 +1133,16 @@ int main()
     if (effect != 0)
     {
         return effect;
+    }
+    const int uiInput = test_game_ui_input();
+    if (uiInput != 0)
+    {
+        return uiInput;
+    }
+    const int uiText = test_game_ui_text();
+    if (uiText != 0)
+    {
+        return uiText;
     }
     const int controls = test_effect_controls();
     if (controls != 0)

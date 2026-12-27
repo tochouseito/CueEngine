@@ -2,8 +2,11 @@
 
 #include <chrono>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <typeinfo>
@@ -22,6 +25,7 @@
 
 namespace cue
 {
+class ManagedPageQueue;
 template <typename... Args> class ScriptEvent;
 
 /// @brief 固定 Tick 後の接触通知。other は非所有で Exit では失効している場合がある
@@ -90,6 +94,12 @@ class Behaviour
         return Result<void>::failure({ErrorCategory::InvalidArgument, "Behaviour.property_missing"});
     }
   protected:
+    /// @brief 生成した OnDisable が Module 所有の返却キューを借用する。直接生成した場合は同期で返す
+    [[nodiscard]] ManagedPageQueue *managed_page_queue() const noexcept
+    {
+        return m_managedPages;
+    }
+
     /// @brief 自分の Entity を操作する非所有の窓口を返す。Owner Thread の現在の Callback 内だけで使う
     /// Callback 外では取得を拒否する。取得に成功しても Entity の生存は is_alive() で確認する
     [[nodiscard]] Result<GameObject> self() const
@@ -108,6 +118,30 @@ class Behaviour
     void report(std::uint32_t a_severity, std::string_view a_message) const
     {
         script::require(game_object().report(a_severity, a_message));
+    }
+
+    /// @brief 現在の Project の保存済み番号を昇順で取得する。失敗は Script 実行境界へ伝える
+    [[nodiscard]] std::vector<std::uint32_t> list_save_slots() const
+    {
+        return script::require(game_object().list_save_slots());
+    }
+
+    /// @brief 未保存なら nullopt。読み込み失敗を処理する場合は game_object().load_slot を使う
+    [[nodiscard]] std::optional<std::vector<std::byte>> load_slot(std::uint32_t a_slot) const
+    {
+        return script::require(game_object().load_slot(a_slot));
+    }
+
+    /// @brief World Owner の Callback 中に同期保存する。データ形式と版の管理はゲームが担当する
+    ScriptSaveOutcome save_slot(std::uint32_t a_slot, std::span<const std::byte> a_data) const
+    {
+        return script::require(game_object().save_slot(a_slot, a_data));
+    }
+
+    /// @brief 保存を削除する。既に未保存なら false、失敗は Script 実行境界へ伝える
+    bool remove_slot(std::uint32_t a_slot) const
+    {
+        return script::require(game_object().remove_slot(a_slot));
     }
 
     /// @brief 現在の表示設定を取得する。変更待ちなら最後に予約した値を返す
@@ -590,6 +624,7 @@ class Behaviour
 
     std::vector<std::shared_ptr<EventSubscription>> m_eventSubscriptions;
     detail::AsyncRequests m_asyncRequests;
+    ManagedPageQueue *m_managedPages = nullptr;
     GameObject::ScriptAccess *m_scriptAccess = nullptr;
     GameObject::CallbackScope *m_callback = nullptr;
     CueScriptEntity m_entity{};

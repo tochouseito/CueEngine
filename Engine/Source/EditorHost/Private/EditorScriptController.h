@@ -45,6 +45,8 @@ class EditorScriptController final
     [[nodiscard]] Result<void> build_scripts();
     /// @brief 要求時の所有 Scene を保持し、Build / 子待機 / Attach / 開始の順に進める
     [[nodiscard]] Result<void> debug_play(const Scene &a_scene);
+    /// @brief Owner Thread で通常 Play の開始に成功した後、前回の Debug Play の失敗表示を解除する
+    void on_play_started() noexcept;
     /// @brief Bridge と所有 Build を取り消し、管理中の Debug Play へ Stop を要求する
     [[nodiscard]] Result<void> cancel();
     /// @brief Host が Build / Play を poll した後、IDE と状態遷移を非待機で進める

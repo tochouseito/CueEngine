@@ -61,6 +61,25 @@ void append_script_property(ScriptRegistration &a_registration, ScriptPropertyBi
     a_registration.setters.push_back(std::move(a_binding.setter));
 }
 
+/// @brief 共通の値種別と参照先から Script ABI の識別子を決める。登録できない型はコンパイル時に拒否する
+template <PropertyValueKind Kind, PropertyReferenceKind Reference = PropertyReferenceKind::None>
+[[nodiscard]] consteval ScriptPropertyKind reflected_script_kind()
+{
+    constexpr auto kind = []
+    {
+        for (const auto &format : k_scriptPropertyFormats)
+        {
+            if (format.valueKind == Kind && format.reference == Reference)
+            {
+                return format.kind;
+            }
+        }
+        return ScriptPropertyKind{};
+    }();
+    static_assert(script_property_format(kind).valueKind != PropertyValueKind::Invalid);
+    return kind;
+}
+
 /// @brief Scalar を型変換し、検証を終えてから公開メンバーへ代入する
 /// 数値の検証には保存形式の double を渡し、float への丸めで拒否条件が変わらないようにする
 template <std::derived_from<Behaviour> T, typename V, typename Validate>
@@ -73,11 +92,12 @@ template <std::derived_from<Behaviour> T, typename V, typename Validate>
     descriptor.access = a_access;
     if constexpr (std::same_as<V, bool>)
     {
-        descriptor.kind = ScriptPropertyKind::Boolean;
+        descriptor.kind = reflected_script_kind<PropertyValueKind::Boolean>();
         descriptor.defaultBoolean = a_default;
     }
     else
     {
+        descriptor.kind = reflected_script_kind<PropertyValueKind::Number>();
         descriptor.defaultNumber = a_default;
     }
     return {std::move(descriptor),
@@ -138,46 +158,51 @@ template <std::derived_from<Behaviour> T, typename V>
     descriptor.access = a_access;
     if constexpr (std::same_as<V, std::string>)
     {
-        descriptor.kind = ScriptPropertyKind::String;
+        descriptor.kind = detail::reflected_script_kind<PropertyValueKind::String>();
         descriptor.defaultText = std::move(a_default);
     }
     else if constexpr (std::same_as<V, math::float2>)
     {
-        descriptor.kind = ScriptPropertyKind::Vector2;
+        descriptor.kind = detail::reflected_script_kind<PropertyValueKind::Vector2>();
         descriptor.defaultVector = {a_default.x, a_default.y};
     }
     else if constexpr (std::same_as<V, math::float3>)
     {
-        descriptor.kind = ScriptPropertyKind::Vector3;
+        descriptor.kind = detail::reflected_script_kind<PropertyValueKind::Vector3>();
         descriptor.defaultVector = {a_default.x, a_default.y, a_default.z};
     }
     else if constexpr (std::same_as<V, math::float4>)
     {
-        descriptor.kind = ScriptPropertyKind::Vector4;
+        descriptor.kind = detail::reflected_script_kind<PropertyValueKind::Vector4>();
         descriptor.defaultVector = {a_default.x, a_default.y, a_default.z, a_default.w};
     }
     else
     {
         if constexpr (std::same_as<V, ScriptSceneRef>)
         {
-            descriptor.kind = ScriptPropertyKind::Scene;
+            descriptor.kind =
+                detail::reflected_script_kind<PropertyValueKind::Reference, PropertyReferenceKind::Scene>();
         }
         else if constexpr (std::same_as<V, ScriptPrefabRef>)
         {
-            descriptor.kind = ScriptPropertyKind::Prefab;
+            descriptor.kind =
+                detail::reflected_script_kind<PropertyValueKind::Reference, PropertyReferenceKind::Prefab>();
         }
         else if constexpr (std::same_as<V, ScriptAssetRef>)
         {
-            descriptor.kind = ScriptPropertyKind::Asset;
+            descriptor.kind =
+                detail::reflected_script_kind<PropertyValueKind::Reference, PropertyReferenceKind::Asset>();
         }
         else if constexpr (requires { V::assetKind; })
         {
-            descriptor.kind = ScriptPropertyKind::Asset;
+            descriptor.kind =
+                detail::reflected_script_kind<PropertyValueKind::Reference, PropertyReferenceKind::Asset>();
             descriptor.assetKind = V::assetKind;
         }
         else
         {
-            descriptor.kind = ScriptPropertyKind::Object;
+            descriptor.kind =
+                detail::reflected_script_kind<PropertyValueKind::Reference, PropertyReferenceKind::Object>();
         }
         descriptor.defaultText = std::move(a_default.id);
     }
@@ -233,7 +258,8 @@ template <std::derived_from<Behaviour> T, typename E>
     std::string a_id, std::string a_displayName, E T::*a_member, std::type_identity_t<E> a_default,
     std::initializer_list<ScriptEnumOption<E>> a_options, ScriptPropertyAccess a_access = {})
 {
-    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName), ScriptPropertyKind::Enum};
+    ScriptPropertyDescriptor descriptor{std::move(a_id), std::move(a_displayName),
+                                         detail::reflected_script_kind<PropertyValueKind::Enum>()};
     descriptor.access = a_access;
     std::vector<std::pair<std::string, E>> values;
     for (const auto &option : a_options)

@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=15ccb6ef-0846-4509-8733-657b0fdb6209
+name=Disable
+applicationName=Disable
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Disable.cuescene
+gameTarget=DisableGame
+scriptMode=cue-runtime

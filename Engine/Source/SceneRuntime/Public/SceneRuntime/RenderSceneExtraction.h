@@ -7,7 +7,7 @@
 #include <span>
 #include <string_view>
 
-#include <Assets/EffectModule.h>
+#include <Assets/EffectAsset.h>
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
@@ -16,10 +16,6 @@
 namespace cue
 {
 class World;
-struct EffectEmitterDesc;
-
-/// @brief Effect Asset の保存設定を借用する。World Owner Thread で、次の解決まで有効な範囲を返す
-using effectEmitterResolver = std::function<Result<std::span<const EffectEmitterDesc>>(std::string_view)>;
 
 /// @brief 一つの再生に対する借用値。非表示と Solo は Preview だけに指定する
 struct EffectSampleInput final

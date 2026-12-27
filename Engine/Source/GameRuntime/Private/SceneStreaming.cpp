@@ -4,7 +4,6 @@
 #include <limits>
 #include <map>
 #include <new>
-#include <set>
 #include <string_view>
 #include <utility>
 
@@ -38,61 +37,6 @@ Result<Scene> parse_scene_resource(const SceneResource &a_resource)
         return Result<Scene>::failure({ErrorCategory::InvalidArgument, "SceneStreaming.scene_id"});
     }
     return parsed;
-}
-
-/// @brief 有効化可能な Object の直接参照を収集する。既定 Material と Texture は Loader が解決する
-Result<std::vector<AssetId>> find_dependencies(const Scene &a_scene)
-{
-    std::set<AssetId> ids;
-    for (const auto &object : a_scene.descriptor().objects)
-    {
-        if (object.effect && !object.effect->effectAssetId.empty())
-        {
-            auto id = AssetId::parse(object.effect->effectAssetId, AssetKind::Effect);
-            if (!id.has_value())
-            {
-                return Result<std::vector<AssetId>>::failure(*id.try_error());
-            }
-            ids.insert(id.take_value());
-        }
-        if (object.gameUi && !object.gameUi->textureAssetId.empty())
-        {
-            auto id = AssetId::parse(object.gameUi->textureAssetId, AssetKind::Texture);
-            if (!id.has_value())
-            {
-                return Result<std::vector<AssetId>>::failure(*id.try_error());
-            }
-            ids.insert(id.take_value());
-        }
-        if (object.mesh)
-        {
-            auto id = AssetId::parse(object.mesh->assetId, AssetKind::Model);
-            if (!id.has_value())
-            {
-                return Result<std::vector<AssetId>>::failure(*id.try_error());
-            }
-            ids.insert(id.take_value());
-        }
-        if (object.material)
-        {
-            auto id = AssetId::parse(object.material->assetId, AssetKind::Material);
-            if (!id.has_value())
-            {
-                return Result<std::vector<AssetId>>::failure(*id.try_error());
-            }
-            ids.insert(id.take_value());
-        }
-        for (const auto &override : object.materialSlotOverrides)
-        {
-            auto id = AssetId::parse(override.materialAssetId, AssetKind::Material);
-            if (!id.has_value())
-            {
-                return Result<std::vector<AssetId>>::failure(*id.try_error());
-            }
-            ids.insert(id.take_value());
-        }
-    }
-    return Result<std::vector<AssetId>>::success({ids.begin(), ids.end()});
 }
 } // namespace
 
@@ -210,6 +154,39 @@ std::shared_ptr<const TextureResource> SceneStreaming::sprite(std::string_view a
     return {};
 }
 
+Result<std::span<const EffectEmitterDesc>> SceneStreaming::effect_nodes(std::string_view a_assetId)
+{
+    using effectResult = Result<std::span<const EffectEmitterDesc>>;
+    if (const auto *resource = effect(a_assetId))
+    {
+        return effectResult::success(resource->asset.emitters);
+    }
+    if (const auto found = m_effectTemplates.find(a_assetId); found != m_effectTemplates.end())
+    {
+        return effectResult::success(found->second);
+    }
+    auto resource = m_assets.read_effect(a_assetId);
+    if (!resource.has_value())
+    {
+        return effectResult::failure(*resource.try_error());
+    }
+    try
+    {
+        // read_effect が検証した同一世代の子孫を使い、再生中の個別再読込を防ぐ
+        for (auto &child : resource.try_value()->childEffects)
+        {
+            m_effectTemplates.try_emplace(child.asset.assetId, std::move(child.asset.emitters));
+        }
+        const auto stored = m_effectTemplates.try_emplace(std::string(a_assetId),
+                                                          std::move(resource.try_value()->asset.emitters));
+        return effectResult::success(stored.first->second);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return effectResult::failure({ErrorCategory::PlatformFailure, "GameSession.effect_cache.allocation"});
+    }
+}
+
 ScriptSceneServices SceneStreaming::services()
 {
     ScriptSceneServices result;
@@ -221,6 +198,24 @@ ScriptSceneServices SceneStreaming::services()
     result.unload = [this](auto a_instance) { return unload(a_instance); };
     result.retainMaterial = [this](auto a_owner, auto a_material)
     { return retain_material(a_owner, std::move(a_material)); };
+    result.validateEffectParameter = [this](std::string_view a_id, std::string_view a_name)
+    {
+        const auto nodes = effect_nodes(a_id);
+        if (!nodes.has_value())
+        {
+            return Result<void>::failure(*nodes.try_error());
+        }
+        bool found = false;
+        auto visited = visit_effect_inputs(*nodes.try_value(),
+            [this](std::string_view a_child) { return effect_nodes(a_child); },
+            [&](const EffectModule &a_module) { found |= a_module.parameter == a_name; });
+        if (!visited.has_value() || found)
+        {
+            return visited;
+        }
+        return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                      "Script.effect.unknown_parameter:" + std::string(a_name)});
+    };
     return result;
 }
 
@@ -383,7 +378,7 @@ Result<SceneStreaming::ParsedDefinition> SceneStreaming::parse_definition(const 
     {
         return parseResult::failure({ErrorCategory::InvalidState, "SceneStreaming.resource_kind"});
     }
-    auto dependencies = find_dependencies(*scene);
+    auto dependencies = scene->direct_dependencies(SceneDependencyUsage::Streaming);
     if (!dependencies.has_value())
     {
         return parseResult::failure(*dependencies.try_error());

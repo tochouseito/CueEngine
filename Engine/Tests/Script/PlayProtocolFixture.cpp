@@ -205,16 +205,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             real(payload, 0.1f);
             real(payload, 1000.0f);
             const bool badMaterial = module.find(L"material") != std::wstring::npos;
-            append(payload, module.find(L"bad-view-count") != std::wstring::npos ? 4097 : badMaterial ? 1 : 0, 4);
-            if (badMaterial)
+            const bool badTexture = module.find(L"bad-view-texture") != std::wstring::npos;
+            const bool hasObject = badMaterial || badTexture;
+            append(payload, module.find(L"bad-view-count") != std::wstring::npos ? 4097 : hasObject ? 1 : 0, 4);
+            if (hasObject)
             {
                 for (unsigned row = 0; row < 4; ++row)
                     for (unsigned column = 0; column < 4; ++column)
                         real(payload, row == column ? 1.0f : 0.0f);
                 text(payload, "cue://engine/mesh/cube");
                 append(payload, 0, 4); // Model 全体を参照する
-                text(payload, "invalid-material-id");
-                // 色の上書き Flag まで正しく送り、Material ID だけを不正にする
+                text(payload, badMaterial ? "invalid-material-id" : "");
+                text(payload, badTexture ? "cue://engine/mesh/cube" : "");
+                // 以降は正しく送り、Material または Texture の ID だけを不正にする
                 append(payload, 0, 4);
                 append(payload, 0, 4);
                 append(payload, 0, 4); // Animation なし

@@ -387,8 +387,8 @@ void draw_script_creation(const EditorUiContext &a_context, EditorUiState &a_sta
                 ImGui::EndPopup();
             }
         } popup;
-        ImGui::TextUnformatted(a_context.text("Create a C++ Behaviour with script registration.",
-                                              "登録処理を含む C++ Behaviour を作成します。"));
+        ImGui::TextUnformatted(a_context.text("Create a CueRuntime C# Behaviour.",
+                                              "CueRuntime の C# Behaviour を作成します。"));
         if (a_state.needsScriptNameFocus)
         {
             ImGui::SetKeyboardFocusHere();
@@ -399,8 +399,7 @@ void draw_script_creation(const EditorUiContext &a_context, EditorUiState &a_sta
                                                   a_state.scriptName.size(), ImGuiInputTextFlags_EnterReturnsTrue);
         const std::string_view name(a_state.scriptName.data());
         const bool isValid = is_script_name_input(name);
-        ImGui::Text("Source/%s.h", a_state.scriptName.data());
-        ImGui::Text("Source/%s.cpp", a_state.scriptName.data());
+        ImGui::Text("Source/%s.cs", a_state.scriptName.data());
         if (!name.empty() && !isValid)
             ImGui::TextUnformatted(a_context.text("Use ASCII letters, digits and underscores; start with a letter.",
                                                   "半角英字で始め、半角英数字とアンダースコアを使ってください。"));
@@ -484,6 +483,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         if (context.projectFile != m_state->clipboardProject)
         {
             m_state->clipboardProject = context.projectFile;
+            m_state->assetPackage = {};
             m_state->componentClipboard.reset();
             m_state->editingAudioClip = {};
             m_state->editingMaterial = {};
@@ -577,6 +577,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             if (a_document && context.isProjectOpen)
             {
                 draw_build_panel(context, *m_state, actions);
+                draw_asset_package_panel(context, *m_state, actions);
             }
             draw_editor_status(a_document, context, *m_state);
             draw_editor_toolbar(a_document, context, *m_state, actions, !isInputBlocked);
@@ -693,6 +694,7 @@ void EditorUi::reset_project() noexcept
     if (m_state)
     {
         m_state->clipboardProject.clear();
+        m_state->assetPackage = {};
         m_state->componentClipboard.reset();
         m_state->effectEditor = {};
         m_state->editingAudioClip = {};

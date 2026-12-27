@@ -12,6 +12,23 @@
 
 namespace cue
 {
+float effect_parent_delay(std::span<const EffectEmitterDesc> a_nodes, const EffectEmitterDesc &a_node) noexcept
+{
+    float delay = 0.0f;
+    auto parent = a_node.node.parentId;
+    for (std::size_t depth = 0; parent && depth < a_nodes.size(); ++depth)
+    {
+        const auto it = std::ranges::find(a_nodes, parent, [](const auto &a_item) { return a_item.node.id; });
+        if (it == a_nodes.end())
+        {
+            break;
+        }
+        delay += it->playback.startDelay;
+        parent = it->node.parentId;
+    }
+    return delay;
+}
+
 std::array<float, k_maxEffectEmittersPerAsset>
 effect_event_windows(std::span<const EffectEmitterDesc> a_nodes) noexcept
 {
@@ -51,17 +68,7 @@ effect_event_windows(std::span<const EffectEmitterDesc> a_nodes) noexcept
                 continue;
             }
             end += entry.playback.emissionDuration;
-            auto parent = entry.node.parentId;
-            for (std::size_t depth = 0; parent && depth < a_nodes.size(); ++depth)
-            {
-                const auto parentIndex = findNode(parent);
-                if (parentIndex >= a_nodes.size())
-                {
-                    break;
-                }
-                end += a_nodes[parentIndex].playback.startDelay;
-                parent = a_nodes[parentIndex].node.parentId;
-            }
+            end += effect_parent_delay(a_nodes, entry);
             if (entry.playback.isLooping)
             {
                 end = std::numeric_limits<float>::infinity();
@@ -72,6 +79,32 @@ effect_event_windows(std::span<const EffectEmitterDesc> a_nodes) noexcept
             }
             break;
         }
+    }
+    return result;
+}
+
+EffectTimeline effect_timeline(std::span<const EffectEmitterDesc> a_nodes) noexcept
+{
+    EffectTimeline result;
+    result.eventWindows = effect_event_windows(a_nodes);
+    for (const auto end : result.eventWindows)
+    {
+        if (std::isfinite(end))
+        {
+            result.end = (std::max)(result.end, end);
+        }
+    }
+    for (const auto &node : a_nodes)
+    {
+        if (node.node.kind != EffectNodeKind::Group)
+        {
+            result.end = (std::max)(result.end, effect_parent_delay(a_nodes, node) + effect_track_end(node));
+            result.hasLoop |= node.playback.isLooping;
+        }
+    }
+    if (result.end <= 0.0f)
+    {
+        result.end = 1.0f;
     }
     return result;
 }
@@ -99,6 +132,63 @@ std::optional<double> effect_local_time(std::span<const EffectEmitterDesc> a_nod
 
 namespace
 {
+/// @brief Graph の未接続 Parameter や別の入力方式へ切替後に残った名前は Script へ公開しない
+[[nodiscard]] bool reads_parameter(const EffectModule &a_module) noexcept
+{
+    if (!a_module.isEnabled || a_module.parameter.empty())
+    {
+        return false;
+    }
+    if (a_module.source != EffectSource::Graph)
+    {
+        return a_module.source == EffectSource::Parameter;
+    }
+    if (a_module.graph.empty() || !effect_graph_widths(a_module.graph))
+    {
+        return false;
+    }
+    // 各演算が参照するのは手前のノードだけなので、出力から一度逆順にたどればよい
+    std::array<bool, k_maxEffectExpressions> used{};
+    if (a_module.outputs.empty())
+    {
+        used[a_module.graph.size() - 1] = true;
+    }
+    for (const auto &output : a_module.outputs)
+    {
+        if (output.node < a_module.graph.size())
+        {
+            used[output.node] = true;
+        }
+    }
+    for (auto i = a_module.graph.size(); i > 0; --i)
+    {
+        const auto index = i - 1;
+        if (!used[index])
+        {
+            continue;
+        }
+        const auto &node = a_module.graph[index];
+        if (node.op == EffectMath::Parameter)
+        {
+            return true;
+        }
+        const auto count = effect_input_count(node.op);
+        if (count > 0)
+        {
+            used[node.left] = true;
+        }
+        if (count > 1)
+        {
+            used[node.right] = true;
+        }
+        if (count > 2)
+        {
+            used[node.third] = true;
+        }
+    }
+    return false;
+}
+
 /// @brief シーク時に過去フレームや共有乱数の状態に依存しない
 float unit_random(std::uint32_t a_seed) noexcept
 {
@@ -179,6 +269,61 @@ template <class T> bool read(std::string_view &a_text, T &a_value)
     return true;
 }
 } // namespace
+
+Result<void> visit_effect_inputs(std::span<const EffectEmitterDesc> a_nodes, const effectEmitterResolver &a_resolve,
+                                 const std::function<void(const EffectModule &)> &a_visit)
+{
+    if (!a_visit)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Effect.input_visitor"});
+    }
+    std::size_t instances = 0;
+    const auto visit = [&](const auto &a_self, std::span<const EffectEmitterDesc> a_items,
+                           std::size_t a_depth) -> Result<void>
+    {
+        if (a_depth >= k_maxEffectNesting || ++instances > k_maxNestedEffectInstances ||
+            a_items.size() > k_maxEffectEmittersPerAsset)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Effect.hierarchy_limit"});
+        }
+        for (std::size_t i = 0; i < a_items.size(); ++i)
+        {
+            // 現在の再生位置に左右されず、開始可能な階層だけを対象にする
+            constexpr double k_latestStart = k_maxEffectPlaybackTime * k_maxEffectEmittersPerAsset;
+            if (!effect_local_time(a_items, i, k_latestStart))
+            {
+                continue;
+            }
+            const auto &item = a_items[i];
+            for (const auto &module : item.modules)
+            {
+                if (reads_parameter(module))
+                {
+                    a_visit(module);
+                }
+            }
+            if (item.node.kind == EffectNodeKind::Effect && !item.node.assetId.empty())
+            {
+                if (!a_resolve)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "Effect.missing_resolver"});
+                }
+                const auto child = a_resolve(item.node.assetId);
+                if (!child.has_value())
+                {
+                    return Result<void>::failure(*child.try_error());
+                }
+                auto visited = a_self(a_self, *child.try_value(), a_depth + 1);
+                if (!visited.has_value())
+                {
+                    return visited;
+                }
+            }
+        }
+        return Result<void>::success();
+    };
+    return visit(visit, a_nodes, 0);
+}
 
 std::array<std::size_t, k_maxEffectModules> effect_module_order(std::span<const EffectModule> a_modules) noexcept
 {

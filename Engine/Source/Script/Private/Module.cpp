@@ -1,6 +1,7 @@
 #include <Script/Module.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -8,6 +9,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+
+#include <CueRuntime/ManagedPageQueue.h>
 
 namespace cue
 {
@@ -80,6 +83,7 @@ struct ScriptModule::State final
     };
 
     std::vector<ScriptRegistration> registrations;
+    ManagedPageQueue managedPages;
     std::unordered_map<CueScriptInstance, Instance> instances;
     CueScriptInstance nextInstance = 1;
     std::size_t callDepth = 0;
@@ -267,6 +271,14 @@ struct ScriptModule::State final
                           return a_instance.behaviour->set_property(a_value.propertyId, a_value);
                       });
     }
+    /// @brief Script ごとの確保量は維持し、1 更新の返却枠だけを同じ Module の全 Instance で共有する
+    static void CUE_SCRIPT_CALL begin_update(void *a_context, std::uint32_t a_pageLimit) noexcept
+    {
+        // 大量の解放に時間がかかる環境でも、残りを次の更新に回す
+        constexpr auto k_timeLimit = std::chrono::microseconds{1000};
+        static_cast<State *>(a_context)->managedPages.begin_update(a_pageLimit, k_timeLimit);
+    }
+
     /// @brief Factory と既定値の適用が全て成功してから Token を公開する
     static CueScriptStatus CUE_SCRIPT_CALL create(void *a_context, std::uint32_t a_type,
                                                   CueScriptInstance *a_token) noexcept
@@ -282,6 +294,7 @@ struct ScriptModule::State final
             Instance instance{a_type, state.registrations[a_type].create()};
             if (!instance.behaviour)
                 return invalid_status("Script.create.null_instance");
+            instance.behaviour->m_managedPages = &state.managedPages;
             for (const auto &property : state.registrations[a_type].descriptor.properties)
             {
                 auto assigned = assign(state, instance, property.default_value());
@@ -705,7 +718,7 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::property_option,
              State::enable,
              State::disable,
-             State::collision, State::animation_event};
+             State::collision, State::animation_event, State::begin_update};
     return {};
 }
 } // namespace cue

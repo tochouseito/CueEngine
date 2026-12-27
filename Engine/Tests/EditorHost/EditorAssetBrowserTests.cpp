@@ -12,6 +12,7 @@
 #include <Assets/AssetCatalog.h>
 #include <Assets/DataTable.h>
 #include <Editor/EditorApplication.h>
+#include <EditorIde/ScriptCreation.h>
 #include <EditorIde/ScriptSource.h>
 #include <Project/Project.h>
 
@@ -154,7 +155,7 @@ int main()
     constexpr std::string_view projectText =
         "formatVersion=2\nprojectId=05241921-394d-4bd5-bf44-65e53292094b\nname=Asset Test\n"
         "applicationName=AssetTest\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Main.cuescene\n"
-        "gameTarget=CueGame_AssetTest\nengineVersion=0.1.0\n";
+        "gameTarget=CueGame_AssetTest\nengineVersion=0.1.0\nscriptMode=cue-runtime\n";
     constexpr std::string_view sceneText =
         "formatVersion=2\r\nsceneId=5b655272-4ad6-43f4-a90b-1cbb3392eb2d\r\nname=Main\r\n"
         "# Keep this comment\r\n\r\n[object 19ba7840-e9ee-4941-81f9-ca4cfdf8166a]\r\nname=Cube\r\nactive=true\r\n"
@@ -162,7 +163,7 @@ int main()
         "script.0b0d4772-370c-4631-b355-0a20712e4739.schemaVersion=1\r\n"
         "script.0b0d4772-370c-4631-b355-0a20712e4739.enabled=true\r\n";
     constexpr std::string_view catalogText =
-        "formatVersion=2\r\n# Keep this catalog comment\r\nscript.game.Move=Move.cpp\r\n"
+        "formatVersion=2\r\n# Keep this catalog comment\r\nscript.game.Move=Move.cs\r\n"
         "registration.game.Move=Move\r\n";
     CHECK(write(files, root, "Game.cueproj", projectText));
     CHECK(write(files, root, "Content/Scenes/Main.cuescene", sceneText));
@@ -174,8 +175,7 @@ int main()
     CHECK(write(files, root, "Content/Models/External.gltf", "{}"));
     CHECK(write(files, root, "Source/CMakeLists.txt", "cue_add_game_scripts(CueGame_AssetTest)\n"));
     CHECK(write(files, root, "Source/ScriptSources.cueide", catalogText));
-    CHECK(write(files, root, "Source/Move.cpp", "#include \"Move.h\"\n"));
-    CHECK(write(files, root, "Source/Move.h", "#pragma once\n"));
+    CHECK(write(files, root, "Source/Move.cs", "// C# source\n"));
     CHECK(write(files, root, "Build/Windows/x64/Development/GameModule.cuebuild", "previous build"));
     auto projectFile = root.join("Game.cueproj");
     CHECK(projectFile.has_value());
@@ -197,6 +197,9 @@ int main()
     CHECK(importedAudio.has_value() && importedAudio.try_value()->definition.filename() == "Pickup.cuesound");
     auto loopedAudio = set_audio_loop(files, *importedAudio.try_value(), 1, 2);
     CHECK(loopedAudio.has_value());
+    // 終了 0 は音源末尾。末尾から始めると空になるため、直前の 1〜2 Frame を保存したままにする
+    const auto invalidLoop = set_audio_loop(files, *loopedAudio.try_value(), 2, 0);
+    CHECK(!invalidLoop.has_value() && invalidLoop.try_error()->operation.starts_with("Audio.clip.loop_range"));
     // CSV の再取込を拒否した場合も、直前の正常な Snapshot と Asset ID を維持する
     const auto namesCsv = root.join("Content/Data/ItemNames.csv");
     const auto itemsCsv = root.join("Content/Data/Items.csv");
@@ -219,6 +222,8 @@ int main()
     auto updated = import_data_table(files, game.content_directory(), *itemsCsv.try_value(), {});
     CHECK(updated.has_value() && updated.try_value()->assetId == items.try_value()->assetId &&
           updated.try_value()->snapshot.find("iron_sword")->attack == 15);
+    // 列順や改行だけが変わっても、取り込んだ値が同じなら再取り込みは不要
+    CHECK(write(files, root, "Content/Data/Items.csv", "id,name_key,attack,price\r\niron_sword,items.sword,15,300\r\n"));
     auto cooked = cook_data_tables(files, game.content_directory());
     CHECK(cooked.has_value() && cooked.try_value()->size() == 2);
     const auto payload = std::ranges::find(*cooked.try_value(), updated.try_value()->assetId, &CookedDataTable::assetId);
@@ -233,6 +238,12 @@ int main()
     CHECK(bilingual.has_value() && bilingual.try_value()->assetId == names.try_value()->assetId &&
           bilingual.try_value()->snapshot.hasEnglish &&
           bilingual.try_value()->snapshot.find("enemies.slime")->en == "Slime");
+    CHECK(write(files, root, "Content/Data/ItemNames.csv",
+                "key,ja,en\nitems.sword,鉄の剣,Steel Sword\nenemies.slime,スライム,Slime\n"));
+    const auto staleNames = cook_data_tables(files, game.content_directory());
+    CHECK(!staleNames.has_value() && staleNames.try_error()->operation.find("ItemNames.csv") != std::string::npos);
+    CHECK(write(files, root, "Content/Data/ItemNames.csv",
+                "key,ja,en\nenemies.slime,スライム,Slime\nitems.sword,鉄の剣,Iron Sword\n"));
     CHECK(write(files, root, "Content/Data/Enemies.csv",
                 "id,name_key,hp,attack,attack_interval_ms\nslime,enemies.slime,15,2,1000\n"));
     auto enemies = import_data_table(files, game.content_directory(), *enemiesCsv.try_value(),
@@ -242,6 +253,14 @@ int main()
           enemies.try_value()->namesAssetId == bilingual.try_value()->assetId);
     CHECK(write(files, root, "Content/Data/Enemies.csv",
                 "attack_interval_ms,attack,name_key,id,hp\n1200,3,enemies.slime,slime,24\n"));
+    const auto staleEnemy = cook_data_tables(files, game.content_directory());
+    CHECK(!staleEnemy.has_value() && staleEnemy.try_error()->operation.find("Enemies.csv") != std::string::npos &&
+          staleEnemy.try_error()->operation.find("Reimport Table") != std::string::npos);
+    const auto previous = read_data_table_asset(files, enemies.try_value()->definition);
+    CHECK(previous.has_value() && previous.try_value()->snapshot.find("slime")->hp == 15);
+    const auto updatedEnemy = import_data_table(files, game.content_directory(), *enemiesCsv.try_value(), {});
+    CHECK(updatedEnemy.has_value() && updatedEnemy.try_value()->assetId == enemies.try_value()->assetId &&
+          updatedEnemy.try_value()->namesAssetId == bilingual.try_value()->assetId);
     auto cookedExtended = cook_data_tables(files, game.content_directory());
     CHECK(cookedExtended.has_value() && cookedExtended.try_value()->size() == 3);
     const auto enemyPayload = std::ranges::find(*cookedExtended.try_value(), enemies.try_value()->assetId,
@@ -256,8 +275,13 @@ int main()
     auto invalidEnemy = import_data_table(files, game.content_directory(), *enemiesCsv.try_value(), {});
     CHECK(!invalidEnemy.has_value() &&
           invalidEnemy.try_error()->operation.find(":2: attack_interval_ms:") != std::string::npos);
+    const auto invalidCook = cook_data_tables(files, game.content_directory());
+    CHECK(!invalidCook.has_value() &&
+          invalidCook.try_error()->operation.find("Enemies.csv:2: attack_interval_ms:") != std::string::npos);
     auto existingEnemy = read_data_table_asset(files, enemies.try_value()->definition);
-    CHECK(existingEnemy.has_value() && existingEnemy.try_value()->snapshot.find("slime")->hp == 15);
+    CHECK(existingEnemy.has_value() && existingEnemy.try_value()->snapshot.find("slime")->hp == 24 &&
+          existingEnemy.try_value()->assetId == enemies.try_value()->assetId &&
+          existingEnemy.try_value()->namesAssetId == bilingual.try_value()->assetId);
 
     auto loaded = Scene::load(files, sceneFile);
     CHECK(loaded.has_value());
@@ -300,10 +324,11 @@ int main()
     const auto &source = assets.try_value()->back();
     CHECK(source.assets.size() == 1 && source.assets.front().kind == EditorAssetKind::Script &&
           !source.assets.front().isMissing);
-    auto cpp = game.source_directory().join("Move.cpp");
-    CHECK(cpp.has_value() && files.remove(*cpp.try_value()).has_value());
+    auto scriptPath = game.source_directory().join("Move.cs");
+    CHECK(scriptPath.has_value() && files.remove(*scriptPath.try_value()).has_value());
     auto missing = scan_editor_assets(files, game);
     CHECK(missing.has_value() && missing.try_value()->back().assets.front().isMissing);
+    CHECK(write(files, root, "Source/Move.cs", "// C# source\n"));
     const auto &object = editor->document().scene().descriptor().objects.front();
     auto editedScripts = object.scripts;
     editedScripts.front().isEnabled = false;
@@ -317,10 +342,10 @@ int main()
     const auto reload = [&]() { return editor->open_scene(files, sceneFile); };
 
     // 確認後の外部修正がある場合、別の File も一切変更しない
-    CHECK(write(files, root, "Source/Move.h", "#pragma once\n// External edit\n"));
+    CHECK(write(files, root, "Source/Move.cs", "// C# source\n// External edit\n"));
     auto changed = execute_script_removal(files, game, editor->document(), *plan.try_value(), reload);
     CHECK(!changed.has_value() && changed.try_error()->operation == "EditorAssets.removal_changed");
-    CHECK(write(files, root, "Source/Move.h", "#pragma once\n"));
+    CHECK(write(files, root, "Source/Move.cs", "// C# source\n"));
     FailingMapWrite failing(files);
     auto failed = execute_script_removal(failing, game, editor->document(), *plan.try_value(), reload);
     CHECK(!failed.has_value() && failed.try_error()->operation == "Test.asset_map_failure");
@@ -337,12 +362,32 @@ int main()
     auto modified = files.read_all(sceneFile);
     const auto expected = sceneText.substr(0, sceneText.find("script."));
     CHECK(modified.has_value() && std::ranges::equal(*modified.try_value(), std::as_bytes(std::span(expected))));
-    for (const auto *name : {"Source/Move.h", "Build/Windows/x64/Development/GameModule.cuebuild"})
+    for (const auto *name : {"Source/Move.cs", "Build/Windows/x64/Development/GameModule.cuebuild"})
     {
         auto path = root.join(name);
         CHECK(path.has_value());
         auto info = files.stat(*path.try_value());
         CHECK(info.has_value() && !*info.try_value());
     }
+    // 既存と同名の独立した Header があっても C# の生成と削除は .cs だけを対象にする
+    CHECK(write(files, root, "Source/CMakeLists.txt", "cue_add_game_scripts(CueGame_AssetTest)\n"));
+    CHECK(write(files, root, "Source/Move.h", "// unrelated\n"));
+    auto runtime = Project::load(files, *projectFile.try_value());
+    CHECK(runtime.has_value());
+    const auto &runtimeProject = *runtime.try_value();
+    for (const auto *name : {"event", "delegate", "Behaviour", "Start", "Update"})
+    {
+        CHECK(!create_script_source(files, runtimeProject, name).has_value());
+    }
+    auto scriptCreated = create_script_source(files, runtimeProject, "Move");
+    CHECK(scriptCreated.has_value() && scriptCreated.try_value()->filename() == "Move.cs");
+    auto runtimeMap = load_script_source_map(files, runtimeProject);
+    CHECK(runtimeMap.has_value() && runtimeMap.try_value()->entries.size() == 1);
+    auto removal = inspect_script_removal(files, runtimeProject, editor->document(), "game.Move");
+    CHECK(removal.has_value() && removal.try_value()->files.size() == 1 &&
+          removal.try_value()->files.front().ends_with("Move.cs"));
+    CHECK(execute_script_removal(files, runtimeProject, editor->document(), *removal.try_value(), reload).has_value());
+    auto unrelated = root.join("Source/Move.h");
+    CHECK(unrelated.has_value() && files.read_all(*unrelated.try_value()).has_value());
     return 0;
 }

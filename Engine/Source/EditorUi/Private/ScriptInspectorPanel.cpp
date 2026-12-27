@@ -4,6 +4,8 @@
 #include <array>
 #include <utility>
 
+#include <Foundation/BuiltinAssetId.h>
+
 namespace cue
 {
 namespace
@@ -74,13 +76,13 @@ bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescr
 {
     ImGui::SetNextItemWidth(-1);
     constexpr auto k_confirm = ImGuiInputTextFlags_EnterReturnsTrue;
-    switch (a_value.kind)
+    switch (script_property_format(a_value.kind).valueKind)
     {
-    case ScriptPropertyKind::Number:
+    case PropertyValueKind::Number:
         return ImGui::InputDouble("##Value", &a_value.number, 0, 0, "%.3f", k_confirm);
-    case ScriptPropertyKind::Boolean:
+    case PropertyValueKind::Boolean:
         return ImGui::Checkbox("##Value", &a_value.boolean);
-    case ScriptPropertyKind::String:
+    case PropertyValueKind::String:
     {
         std::array<char, k_maxScriptPropertyTextBytes + 1> buffer{};
         std::copy_n(a_value.text.data(), (std::min)(a_value.text.size(), buffer.size() - 1), buffer.data());
@@ -91,19 +93,20 @@ bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescr
         }
         return false;
     }
-    case ScriptPropertyKind::Vector2:
-    case ScriptPropertyKind::Vector3:
-    case ScriptPropertyKind::Vector4:
+    case PropertyValueKind::Vector2:
+    case PropertyValueKind::Vector3:
+    case PropertyValueKind::Vector4:
         return ImGui::InputScalarN("##Value", ImGuiDataType_Float, a_value.vector.data(),
                                   static_cast<int>(script_vector_size(a_value.kind)), nullptr, nullptr, "%.3f", k_confirm);
-    case ScriptPropertyKind::Enum:
+    case PropertyValueKind::Enum:
         return draw_enum_choices(a_value, a_metadata);
-    case ScriptPropertyKind::Scene:
-    case ScriptPropertyKind::Prefab:
-    case ScriptPropertyKind::Asset:
-    case ScriptPropertyKind::Object:
+    case PropertyValueKind::Reference:
         return draw_inspector_reference("##Value", a_context.text("None", "なし"), a_value,
             a_metadata ? a_metadata->assetKind : ScriptAssetKind::Any, a_objects, a_context, a_state, a_canEdit);
+    case PropertyValueKind::Invalid:
+    case PropertyValueKind::Quaternion:
+        // Script ABI が未対応の種類は編集操作を生成しない
+        return false;
     }
     return false;
 }
@@ -116,8 +119,7 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
 {
     const auto matches = [&](const EditorScriptReferenceChoice &a_choice)
     {
-        if (a_choice.kind != a_value.kind ||
-            (a_kind != ScriptAssetKind::Any && a_kind != a_choice.assetKind))
+        if (!a_choice.matches(a_value.kind, a_kind))
         {
             return false;
         }
@@ -131,8 +133,9 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
         return texture != a_context.textures.end() && texture->assetId == a_choice.id &&
                !texture->isCube && (!a_textureColorSpace || texture->colorSpace == *a_textureColorSpace);
     };
-    const bool isObject = a_value.kind == ScriptPropertyKind::Object;
-    const char *label = a_value.text.empty() ? a_empty : a_value.text.c_str();
+    const auto target = script_property_format(a_value.kind).reference;
+    const bool isObject = target == PropertyReferenceKind::Object;
+    const char *label = a_value.text.empty() ? a_empty : nullptr;
     if (isObject)
     {
         const auto found = std::ranges::find(a_objects, a_value.text, &SceneObjectDescriptor::objectId);
@@ -150,6 +153,22 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
         if (found != a_context.scriptReferences.end())
         {
             label = found->name.c_str();
+        }
+    }
+    // 保存された ID は消さず、未設定・組み込み Mesh と参照切れを区別して再割当を可能にする
+    const bool isBuiltin = target == PropertyReferenceKind::Asset && is_builtin_mesh_id(a_value.text) &&
+                           (a_kind == ScriptAssetKind::Any || a_kind == ScriptAssetKind::Model);
+    std::string missing;
+    if (!label)
+    {
+        if (isBuiltin)
+        {
+            label = a_value.text.c_str();
+        }
+        else
+        {
+            missing = a_context.text("Missing reference: ", "参照先なし: ") + a_value.text;
+            label = missing.c_str();
         }
     }
     ImGui::SetNextItemWidth(-1);
@@ -300,8 +319,10 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
             }
     }
     if (a_context.isPlaying)
+    {
         ImGui::TextWrapped(a_context.text("Changes affect this Play session only. Values update after confirmation.",
                                           "変更はこの再生中だけ有効です。適用が確認されると値が更新されます。"));
+    }
     const bool hasMultipleScripts = object->scripts.size() > 1;
     for (std::size_t scriptIndex = 0; scriptIndex < object->scripts.size(); ++scriptIndex)
     {
@@ -310,7 +331,9 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
         const auto found = std::find_if(a_context.scriptTypes.begin(), a_context.scriptTypes.end(),
                                         [&](const auto &a_type) { return a_type.typeId == script.typeId; });
         const auto *type = found == a_context.scriptTypes.end() ? nullptr : &*found;
-        const bool isCompatible = type && validate_script_binding(script, *type).has_value();
+        // Play と同じ宣言順・既定値で描画し、移行できない場合は保存値を読み取り専用で残す
+        const auto resolved = resolve_script_descriptor(script, type, ScriptPropertyScope::All);
+        const bool isCompatible = resolved.has_value();
         const char *name = type ? type->displayName.c_str() : script.typeId.c_str();
         const char *remove = a_context.text("Remove", "削除###Remove");
         const char *moveUp = a_context.text("Up###MoveScriptUp", "上へ###MoveScriptUp");
@@ -341,18 +364,11 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
             const auto operation = draw_inspector_value_menu(a_context, canEditValues, canPaste);
             if (operation == EditorValueOperation::Copy)
             {
-                EditorScriptValues values{script.typeId, {}};
-                for (const auto &metadata : type->properties)
+                auto values = resolve_script_descriptor(script, type, ScriptPropertyScope::Editable);
+                if (values.has_value())
                 {
-                    if (metadata.can_edit())
-                    {
-                        const auto property = std::ranges::find(script.properties, metadata.propertyId,
-                                                                &ScriptPropertyValue::propertyId);
-                        values.properties.push_back(property == script.properties.end() ? metadata.default_value()
-                                                                                       : *property);
-                    }
+                    a_state.componentClipboard = EditorScriptValues{script.typeId, std::move(values.try_value()->properties)};
                 }
-                a_state.componentClipboard = std::move(values);
             }
             else if (operation == EditorValueOperation::Reset || operation == EditorValueOperation::Paste)
             {
@@ -439,19 +455,11 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
             ImGui::TextWrapped("%s", a_context.text("Saved settings require migration. The original values are preserved.",
                                                    "設定の移行が必要です。元の保存値は保持されます。"));
         }
-        // 省略された Property も型の既定値から表示する。編集するまでは保存正本へ追加しない
-        auto properties = script.properties;
-        if (type)
+        if (!isCompatible)
         {
-            for (const auto &metadata : type->properties)
-            {
-                if (std::none_of(properties.begin(), properties.end(),
-                                 [&](const auto &a_value) { return a_value.propertyId == metadata.propertyId; }))
-                {
-                    properties.push_back(metadata.default_value());
-                }
-            }
+            ImGui::TextWrapped("%s", resolved.try_error()->operation.c_str());
         }
+        const auto &properties = isCompatible ? resolved.try_value()->properties : script.properties;
         // 未解決型の設定は破壊せず、登録型と一致する Property だけを編集する
         for (std::size_t index = 0; index < properties.size(); ++index)
         {
@@ -468,7 +476,7 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
                 changed = draw_property_value(value, metadata, a_objects, a_context, a_state, canEdit);
             }
             // 新しい Schema の未知 ID は追加された項目の可能性があるため、削除とは判定しない
-            if (type && script.schemaVersion <= type->schemaVersion && index < script.properties.size())
+            if (!isCompatible && type && script.schemaVersion <= type->schemaVersion)
             {
                 draw_property_migration(check_saved_script_property(metadata, property.kind), a_context);
             }

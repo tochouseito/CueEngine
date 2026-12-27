@@ -2,7 +2,7 @@
 
 Version の正本は `Engine/Version.json` と `Tools/CueHub/Version.json`。
 Hub は .NET 10 / WPF、配布 Engine は Development / x64 とする。
-初期 SDK はゲームを Source から Build する方式であり、利用者の Visual Studio / Windows SDK / CMake が必要。
+SDK はゲームを Source からビルドする。Visual Studio / Windows SDK / CMake に加え、CueRuntime の C# 変換には PowerShell 7.4 以上が必要。
 Toolchain 本体、Microsoft Debug CRT、PIX Tool は同梱しない。
 
 ## ローカル生成
@@ -64,7 +64,8 @@ dotnet run --project Tools/CueHub.UiTests/CueHub.UiTests.csproj -c Release --no-
 ```
 
 Tag 公開 Test は GitHub を模擬し、ネットワークへ公開・投稿しない。
-実 ZIP の導入、Font / License の同梱、空 Project 作成、CLI 検証、利用中 Lease の確認は
+実 ZIP の導入、CueRuntime 変換器と移行・復旧ツールの同梱、VisualStudioBridge の bin / obj の除外、
+Font / License の同梱、空 Project 作成、CLI 検証、利用中 Lease の確認は
 `Engine/Validation/CueEnginePackageProbe.csproj` を使う。
 
 ```powershell

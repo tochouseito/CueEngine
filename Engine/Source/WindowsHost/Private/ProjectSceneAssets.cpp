@@ -21,7 +21,10 @@
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/BuiltinMesh.h>
+#include <Assets/DataTable.h>
 #include <Assets/ResourceManager.h>
+#include <Foundation/CpuMemory.h>
+#include <Memory/MemoryAllocator.h>
 #include <Platform/FileSystem.h>
 #include <Scene/Prefab.h>
 
@@ -58,7 +61,9 @@ class ImageApartment final
     ~ImageApartment()
     {
         if (SUCCEEDED(result))
+        {
             CoUninitialize();
+        }
     }
     HRESULT result;
 };
@@ -71,8 +76,10 @@ Result<TextureData> decode_wic_image(const TextureAsset &a_asset, std::span<std:
     const std::string_view diagnosticPrefix = a_expectedFormat == GUID_ContainerFormatPng ? "Texture.png."
                                                                                          : "Texture.jpeg.";
     if (a_bytes.empty())
+    {
         return Result<TextureData>::failure(
             {ErrorCategory::InvalidArgument, std::string(diagnosticPrefix) + "empty:" + a_asset.source.utf8()});
+    }
     const ImageApartment apartment;
     const auto failure = [&](const char *a_operation, HRESULT a_code)
     {
@@ -81,53 +88,75 @@ Result<TextureData> decode_wic_image(const TextureAsset &a_asset, std::span<std:
                  a_asset.source.utf8(), a_code});
     };
     if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE)
+    {
         return failure("apartment", apartment.result);
+    }
 
     using Microsoft::WRL::ComPtr;
     ComPtr<IWICImagingFactory> factory;
     auto result = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     if (FAILED(result))
+    {
         return failure("factory", result);
+    }
     ComPtr<IWICStream> stream;
     result = factory->CreateStream(&stream);
     if (FAILED(result))
+    {
         return failure("stream", result);
+    }
     result = stream->InitializeFromMemory(reinterpret_cast<BYTE *>(a_bytes.data()), static_cast<DWORD>(a_bytes.size()));
     if (FAILED(result))
+    {
         return failure("stream_data", result);
+    }
     ComPtr<IWICBitmapDecoder> decoder;
     result = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
     if (FAILED(result))
+    {
         return failure("decoder", result);
+    }
     GUID format{};
     result = decoder->GetContainerFormat(&format);
     if (FAILED(result) || format != a_expectedFormat)
+    {
         return failure("format", FAILED(result) ? result : WINCODEC_ERR_UNKNOWNIMAGEFORMAT);
+    }
     ComPtr<IWICBitmapFrameDecode> frame;
     result = decoder->GetFrame(0, &frame);
     if (FAILED(result))
+    {
         return failure("frame", result);
+    }
     UINT width = 0;
     UINT height = 0;
     result = frame->GetSize(&width, &height);
     const auto pixelBytes = std::uint64_t{width} * height * 4;
     if (FAILED(result) || width == 0 || height == 0 || width > maxDimension || height > maxDimension ||
         pixelBytes > k_maxTextureBytes)
+    {
         return failure("dimensions", FAILED(result) ? result : WINCODEC_ERR_IMAGESIZEOUTOFRANGE);
+    }
     ComPtr<IWICFormatConverter> converter;
     result = factory->CreateFormatConverter(&converter);
     if (FAILED(result))
+    {
         return failure("converter", result);
+    }
     result = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0f,
                                    WICBitmapPaletteTypeCustom);
     if (FAILED(result))
+    {
         return failure("convert", result);
+    }
     TextureData decoded{width, height, a_asset.colorSpace, {}};
     decoded.bytes.resize(static_cast<std::size_t>(pixelBytes));
     result = converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixelBytes),
                                    reinterpret_cast<BYTE *>(decoded.bytes.data()));
     if (FAILED(result))
+    {
         return failure("pixels", result);
+    }
     return Result<TextureData>::success(std::move(decoded));
 }
 
@@ -140,7 +169,9 @@ read_project_texture(IFileSystem &a_files, const TextureAsset &a_asset, const Pr
     const bool isDds = is_dds_texture_source(a_asset.source);
     auto bytes = a_files.read_all(a_asset.source, isDds ? k_maxDdsSize : k_maxTextureBytes);
     if (!bytes.has_value())
+    {
         return TextureResult::failure(*bytes.try_error());
+    }
 
     // ファイル時刻が同じまま差し替えられる場合もあるので、今回読んだ入力を直接比較する
     if (a_previous != nullptr && a_next != nullptr)
@@ -296,51 +327,19 @@ Result<PrefabResource> read_project_prefab(IFileSystem &a_files, const Path &a_r
     {
         return Result<PrefabResource>::failure(*prefab.try_error());
     }
-    std::set<AssetId> ids;
-    const auto append = [&](std::string_view a_text, AssetKind a_kind)
+    auto dependencies = prefab.try_value()->objects().direct_dependencies(SceneDependencyUsage::Pack);
+    if (!dependencies.has_value())
     {
-        auto id = AssetId::parse(a_text, a_kind);
-        if (!id.has_value())
-        {
-            return Result<void>::failure(*id.try_error());
-        }
-        if (!id.try_value()->is_builtin())
-        {
-            ids.insert(id.take_value());
-        }
-        return Result<void>::success();
-    };
-    for (const auto &object : prefab.try_value()->objects().descriptor().objects)
-    {
-        auto model = object.mesh ? append(object.mesh->assetId, AssetKind::Model) : Result<void>::success();
-        if (!model.has_value())
-        {
-            return Result<PrefabResource>::failure(*model.try_error());
-        }
-        auto material = object.material ? append(object.material->assetId, AssetKind::Material)
-                                        : Result<void>::success();
-        if (!material.has_value())
-        {
-            return Result<PrefabResource>::failure(*material.try_error());
-        }
-        for (const auto &override : object.materialSlotOverrides)
-        {
-            auto slotMaterial = append(override.materialAssetId, AssetKind::Material);
-            if (!slotMaterial.has_value())
-            {
-                return Result<PrefabResource>::failure(*slotMaterial.try_error());
-            }
-        }
-        if (object.audioSource && !object.audioSource->clipAssetId.empty())
-        {
-            auto audio = append(object.audioSource->clipAssetId, AssetKind::Audio);
-            if (!audio.has_value())
-            {
-                return Result<PrefabResource>::failure(*audio.try_error());
-            }
-        }
+        return Result<PrefabResource>::failure(*dependencies.try_error());
     }
-    return Result<PrefabResource>::success({a_id.text(), bytes.take_value(), {ids.begin(), ids.end()}});
+    return Result<PrefabResource>::success({a_id.text(), bytes.take_value(), dependencies.take_value()});
+}
+
+/// @brief 非同期要求の診断から参照元とは異なる欠落先を識別できるようにする
+Error project_asset_error(Error a_error, const AssetId &a_id)
+{
+    a_error.operation += ":" + a_id.text();
+    return a_error;
 }
 } // namespace
 
@@ -354,10 +353,14 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const Path &a_cont
                                        std::shared_ptr<const ProjectTextureCache> *a_textureCache, std::stop_token a_stop)
 {
     if (a_stop.stop_requested())
+    {
         return Result<SceneAssets>::failure({ErrorCategory::InvalidState, "ResourceManager.cancelled"});
+    }
     auto catalog = AssetCatalog::load(a_files, a_contentRoot);
     if (!catalog.has_value())
+    {
         return Result<SceneAssets>::failure(*catalog.try_error());
+    }
     return load_project_assets(a_files, *catalog.try_value(), a_textureCache, a_stop);
 }
 
@@ -379,7 +382,9 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             {
                 auto texture = a_catalog.texture(a_id.text());
                 if (!texture.has_value())
+                {
                     return Result<std::shared_ptr<const TextureResource>>::failure(*texture.try_error());
+                }
                 // 同じ FileSystem と次の Texture Cache への書き込みを直列化する
                 const std::lock_guard lock(fileAccess);
                 return read_project_texture(a_files, **texture.try_value(), previous, next.get());
@@ -394,13 +399,17 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             {
                 auto model = a_catalog.model(a_id.text());
                 if (!model.has_value())
+                {
                     return Result<ModelData>::failure(*model.try_error());
+                }
                 const std::lock_guard lock(fileAccess);
                 return read_model_asset(a_files, (*model.try_value())->source);
             },
         });
         if (!resources.has_value())
+        {
             return AssetResult::failure(*resources.try_error());
+        }
         auto models = a_catalog.models();
         auto materials = a_catalog.materials();
         std::vector<ModelAsset> selectedModels;
@@ -408,24 +417,9 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
         if (a_objects)
         {
             // Scene をまたいで同じ ID を持つ参照を一件にまとめ、別 Scene の描画資源は GPU に送らない
-            std::set<std::string_view> modelIds(a_effects.models.begin(), a_effects.models.end());
-            std::set<std::string_view> materialIds(a_effects.materials.begin(), a_effects.materials.end());
-            for (const auto &decal : a_decals)
-            {
-                materialIds.insert(decal.materialId);
-            }
-            for (const auto &object : *a_objects)
-            {
-                modelIds.insert(object.meshId);
-                if (object.materialId)
-                {
-                    materialIds.insert(*object.materialId);
-                }
-                for (const auto &slot : object.materialSlotOverrides)
-                {
-                    materialIds.insert(slot.materialAssetId);
-                }
-            }
+            std::set<std::string_view> modelIds;
+            std::set<std::string_view> materialIds;
+            collect_scene_render_ids(*a_objects, a_decals, a_effects, modelIds, materialIds);
             for (const auto &model : models)
             {
                 if (!modelIds.contains(model.assetId))
@@ -514,7 +508,9 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             assets.try_value()->materials.push_back({std::string(text), {1, 1, 1, 1}, texture.take_value()});
         }
         if (a_textureCache != nullptr)
+        {
             *a_textureCache = std::move(next);
+        }
         return assets;
     }
     catch (const std::bad_alloc &)
@@ -534,7 +530,12 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
         {
             return managerResult::failure(*catalog.try_error());
         }
-        auto allocator = MemoryAllocator::create();
+        auto valid = validate_data_table_sources(a_files, a_contentRoot, catalog.try_value()->tables());
+        if (!valid.has_value())
+        {
+            return managerResult::failure(*valid.try_error());
+        }
+        auto allocator = create_cpu_allocator(CpuMemoryUse::Asset);
         if (!allocator.has_value())
         {
             return managerResult::failure(*allocator.try_error());
@@ -544,21 +545,23 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
         return ResourceManager::create_async({
             [&a_files, assets](const AssetId &a_id, std::stop_token)
             {
+                using textureResult = Result<std::shared_ptr<const TextureResource>>;
                 auto asset = assets->texture(a_id.text());
                 return asset.has_value() ? read_project_texture(a_files, **asset.try_value(), nullptr, nullptr)
-                                         : Result<std::shared_ptr<const TextureResource>>::failure(*asset.try_error());
+                                         : textureResult::failure(project_asset_error(*asset.try_error(), a_id));
             },
             [assets](const AssetId &a_id, std::stop_token)
             {
+                using materialResult = Result<MaterialAsset>;
                 auto asset = assets->material(a_id.text());
-                return asset.has_value() ? Result<MaterialAsset>::success(**asset.try_value())
-                                         : Result<MaterialAsset>::failure(*asset.try_error());
+                return asset.has_value() ? materialResult::success(**asset.try_value())
+                                         : materialResult::failure(project_asset_error(*asset.try_error(), a_id));
             },
             [&a_files, assets](const AssetId &a_id, std::stop_token)
             {
                 auto asset = assets->model(a_id.text());
                 return asset.has_value() ? read_model_asset(a_files, (*asset.try_value())->source)
-                                         : Result<ModelData>::failure(*asset.try_error());
+                                         : Result<ModelData>::failure(project_asset_error(*asset.try_error(), a_id));
             },
             [&a_files, a_contentRoot, memory](const AssetId &a_id, std::stop_token a_stop)
             {
@@ -595,13 +598,14 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
             { return assets->read_audio(a_files, a_id.text(), a_stop); },
             [assets](const AssetId &a_id, std::stop_token a_stop)
             {
+                using effectResult = Result<EffectAsset>;
                 if (a_stop.stop_requested())
                 {
-                    return Result<EffectAsset>::failure({ErrorCategory::InvalidState, "ProjectStreaming.cancelled"});
+                    return effectResult::failure({ErrorCategory::InvalidState, "ProjectStreaming.cancelled"});
                 }
                 const auto effect = assets->effect(a_id.text());
-                return effect.has_value() ? Result<EffectAsset>::success(**effect.try_value())
-                                          : Result<EffectAsset>::failure(*effect.try_error());
+                return effect.has_value() ? effectResult::success(**effect.try_value())
+                                          : effectResult::failure(project_asset_error(*effect.try_error(), a_id));
             },
         }, a_factory);
     }
@@ -610,6 +614,34 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
         return managerResult::failure({ErrorCategory::PlatformFailure, "ProjectStreaming.allocation"});
     }
 }
+
+Result<std::shared_ptr<const TextureResource>> load_project_texture_override(
+    IFileSystem &a_files, const AssetCatalog &a_catalog, std::string_view a_textureAssetId)
+{
+    using textureResult = Result<std::shared_ptr<const TextureResource>>;
+    try
+    {
+        auto asset = a_catalog.texture(a_textureAssetId);
+        if (!asset.has_value())
+        {
+            auto error = std::move(*asset.try_error());
+            error.operation += ":" + std::string(a_textureAssetId);
+            return textureResult::failure(std::move(error));
+        }
+        auto texture = read_project_texture(a_files, **asset.try_value(), nullptr, nullptr);
+        if (texture.has_value() && (*texture.try_value())->data.isCube)
+        {
+            return textureResult::failure(
+                {ErrorCategory::InvalidArgument, "Play.texture_not_2d:" + std::string(a_textureAssetId)});
+        }
+        return texture;
+    }
+    catch (const std::bad_alloc &)
+    {
+        return textureResult::failure({ErrorCategory::PlatformFailure, "Play.texture_allocation"});
+    }
+}
+
 Result<std::shared_ptr<const TextureResource>> load_project_skybox(
     IFileSystem &a_files, const AssetCatalog &a_catalog, std::string_view a_textureAssetId)
 {

@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include <Foundation/Path.h>
@@ -77,6 +78,9 @@ class IFile
     [[nodiscard]] virtual Result<std::size_t> read(std::span<std::byte> a_destination) = 0;
     /// @brief 成功した部分書込み数を返す
     [[nodiscard]] virtual Result<std::size_t> write(std::span<const std::byte> a_source) = 0;
+    /// @brief 現在位置から全バイトを転送する。Flush と Close は所有者が行う
+    /// 進捗異常には呼出元の操作名を付ける。途中失敗でも転送済みの部分は巻き戻さない
+    [[nodiscard]] Result<void> write_exact(std::span<const std::byte> a_source, std::string_view a_progressOperation);
     /// @brief 指定基準から移動し、新しい位置を返す
     [[nodiscard]] virtual Result<std::uint64_t> seek(std::int64_t a_offset, SeekOrigin a_origin) = 0;
     /// @brief 現在の位置を返す

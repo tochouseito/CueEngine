@@ -1,5 +1,6 @@
-# Error と Result は Header のみで公開する
+# 基礎型を CueRuntime から再公開し、既存の Include パスを維持する
 add_library(Cue.Foundation INTERFACE)
+target_link_libraries(Cue.Foundation INTERFACE CueRuntime.Foundation)
 
 target_include_directories(Cue.Foundation INTERFACE
     Public
@@ -25,4 +26,12 @@ if(WIN32)
     target_compile_definitions(Cue.Diagnostics PRIVATE
         $<$<OR:$<CONFIG:Debug>,$<CONFIG:Development>>:CUE_DEBUG_OUTPUT=1>)
     add_subdirectory(Windows)
+endif()
+
+# 用途別の配分は Engine が所有し、独立した CueRuntime は Engine の用途名や Profiler を参照しない
+if(NOT _CUE_GAME_SDK_SCRIPT_ONLY)
+    add_library(Cue.CpuMemory STATIC Private/CpuMemory.cpp)
+    target_include_directories(Cue.CpuMemory PUBLIC Public)
+    target_link_libraries(Cue.CpuMemory PUBLIC Cue.Foundation Cue.Memory)
+    target_compile_features(Cue.CpuMemory PUBLIC cxx_std_20)
 endif()

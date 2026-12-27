@@ -16,63 +16,6 @@ namespace
 using effectInput = EditorUiState::EffectEditorInput;
 constexpr float k_previewFps = 60.0f;
 
-/// @brief 親の遅延を合算し、絶対時刻で親子のバーを揃える
-[[nodiscard]] float parent_delay(std::span<const EffectEmitterDesc> a_nodes, const EffectEmitterDesc &a_node)
-{
-    float delay = 0.0f;
-    auto parent = a_node.node.parentId;
-    for (std::size_t depth = 0; parent && depth < a_nodes.size(); ++depth)
-    {
-        const auto it = std::ranges::find_if(a_nodes, [&](const auto &a_item) { return a_item.node.id == parent; });
-        if (it == a_nodes.end())
-        {
-            break;
-        }
-        delay += it->playback.startDelay;
-        parent = it->node.parentId;
-    }
-    return delay;
-}
-
-struct Duration final
-{
-    float end = 0.0f;
-    bool hasLoop = false;
-};
-
-/// @brief 放出を持つのは粒子だけで、子 Effect や Light の Loop 周期は寿命で決まる
-[[nodiscard]] float track_end(const EffectEmitterDesc &a_item)
-{
-    return a_item.node.kind == EffectNodeKind::Emitter ? effect_playback_end(a_item.playback, a_item.lifetime) :
-                                              a_item.playback.startDelay + a_item.lifetime;
-}
-
-/// @brief Group 自身に寿命はない。単発放出が終わった後の残存期間も含める
-[[nodiscard]] Duration duration(std::span<const EffectEmitterDesc> a_nodes)
-{
-    Duration result;
-    for (const auto end : effect_event_windows(a_nodes))
-    {
-        if (std::isfinite(end))
-        {
-            result.end = (std::max)(result.end, end);
-        }
-    }
-    for (const auto &node : a_nodes)
-    {
-        if (node.node.kind != EffectNodeKind::Group)
-        {
-            result.end = (std::max)(result.end, parent_delay(a_nodes, node) + track_end(node));
-            result.hasLoop |= node.playback.isLooping;
-        }
-    }
-    if (result.end <= 0.0f)
-    {
-        result.end = 1.0f;
-    }
-    return result;
-}
-
 /// @brief 整数 Frame の丸めはユーザーが Frame 表示を選択したときだけ行う
 [[nodiscard]] float snapped_time(float a_time, bool a_showFrames)
 {
@@ -89,7 +32,7 @@ void seek(effectInput &a_input, double a_time)
 }
 
 /// @brief 再生中の Loop は Emitter 固有の周期とは独立して、指定区間を繰り返す
-void draw_controls(const EditorUiContext &a_context, effectInput &a_input, Duration a_duration)
+void draw_controls(const EditorUiContext &a_context, effectInput &a_input, const EffectTimeline &a_duration)
 {
     auto &elapsed = a_input.preview.ageSeconds;
     const auto *play = a_input.isPlaying ? a_context.text("Pause###EffectPlay", "一時停止###EffectPlay")
@@ -213,13 +156,13 @@ void draw_track(const EditorUiContext &a_context, effectInput &a_input, std::siz
 {
     auto &item = a_input.preview.emitters[a_index];
     auto &playback = item.playback;
-    const auto offset = parent_delay(a_input.preview.emitters, item);
+    const auto offset = effect_parent_delay(a_input.preview.emitters, item);
     const auto pos = ImGui::GetCursorScreenPos();
     const float height = ImGui::GetTextLineHeight() + 5.0f;
     ImGui::InvisibleButton("##Bar", {a_axis.width, height});
     const auto start = pos.x + a_axis.pixels(offset + playback.startDelay);
     const bool group = item.node.kind == EffectNodeKind::Group;
-    const float end = group ? start + 6.0f : pos.x + a_axis.pixels(offset + track_end(item));
+    const float end = group ? start + 6.0f : pos.x + a_axis.pixels(offset + effect_track_end(item));
     const bool repeatingEmitter = playback.isLooping && item.node.kind == EffectNodeKind::Emitter;
     const auto mouseX = ImGui::GetIO().MousePos.x;
     const bool canEdit = a_context.canManageAssets && mouseX >= start - 2.0f && mouseX <= end + 3.0f;
@@ -288,7 +231,7 @@ void draw_track(const EditorUiContext &a_context, effectInput &a_input, std::siz
 
 void advance_effect_preview(EditorUiState::EffectEditorInput &a_input)
 {
-    const auto span = duration(a_input.preview.emitters);
+    const auto span = effect_timeline(a_input.preview.emitters);
     auto &age = a_input.preview.ageSeconds;
     auto &range = a_input.timelineRange;
     // 試聴には実際に区間を折り返した Frame だけ境界を渡し、通常の Seek と区別する
@@ -332,7 +275,7 @@ void advance_effect_preview(EditorUiState::EffectEditorInput &a_input)
 
 void draw_effect_timeline(const EditorUiContext &a_context, EditorUiState::EffectEditorInput &a_input)
 {
-    const auto span = duration(a_input.preview.emitters);
+    const auto span = effect_timeline(a_input.preview.emitters);
     draw_controls(a_context, a_input, span);
     const auto width = ImGui::GetContentRegionAvail().x;
     const auto label = (std::min)(width * 0.28f, ImGui::GetFontSize() * 10.0f);

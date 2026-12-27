@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <Foundation/CpuMemory.h>
 #include <Memory/MemoryAllocator.h>
 
 namespace cue
@@ -64,7 +65,7 @@ template <class T> class SharedAllocator final
 /// @brief 引数なし Profiler 用の予算を作り、Handle と共有できる所有権へ移す
 [[nodiscard]] std::shared_ptr<MemoryAllocator> make_profiler_allocator()
 {
-    auto created = MemoryAllocator::create();
+    auto created = create_cpu_allocator(CpuMemoryUse::Profiler);
     if (!created.has_value())
     {
         throw std::bad_alloc();

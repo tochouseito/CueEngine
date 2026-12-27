@@ -17,6 +17,8 @@ namespace cue
 {
 namespace
 {
+constexpr std::string_view k_manifestName = "GameModule.cuebuild";
+constexpr std::string_view k_notBuilt = "GameBuild.not_built:";
 constexpr std::array<std::string_view, 11> k_keys{
     "formatVersion", "projectId", "gameTarget",    "configuration", "platform",           "architecture",
     "abiVersion",    "module",    "staticLibrary", "moduleSha256",  "staticLibrarySha256"};
@@ -62,7 +64,7 @@ Result<void> validate_file(IFileSystem &a_files, const Path &a_root, const Path 
         }
         if (!*info.try_value())
         {
-            return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.not_built:" + a_file.utf8()});
+            return Result<void>::failure({ErrorCategory::InvalidState, std::string(k_notBuilt) + a_file.utf8()});
         }
         const auto expected = separator == std::string_view::npos ? FileType::Regular : FileType::Directory;
         if ((**info.try_value()).type != expected)
@@ -129,6 +131,15 @@ Result<std::array<std::string, k_keys.size()>> parse_manifest(std::string_view a
 
 } // namespace
 
+bool is_game_build_manifest_missing(const Error &a_error) noexcept
+{
+    // 診断に含む要求先のファイル名で区別し、検証後にファイルの有無を再問い合わせしない。
+    const std::string_view operation = a_error.operation;
+    const auto separator = operation.find_last_of('/');
+    return a_error.category == ErrorCategory::InvalidState && operation.starts_with(k_notBuilt) &&
+           separator != std::string_view::npos && operation.substr(separator + 1) == k_manifestName;
+}
+
 Result<Path> game_build_directory(const Project &a_project, const GameBuildTarget &a_target)
 {
     auto valid = validate_game_build_target(a_target);
@@ -166,7 +177,7 @@ Result<GameBuildArtifacts> load_game_build_artifacts(IFileSystem &a_files, const
         {
             return ArtifactResult::failure(*directory.try_error());
         }
-        auto manifest = directory.try_value()->join("GameModule.cuebuild");
+        auto manifest = directory.try_value()->join(k_manifestName);
         if (!manifest.has_value())
         {
             return ArtifactResult::failure(*manifest.try_error());

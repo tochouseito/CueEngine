@@ -1,13 +1,16 @@
 #include <Scene/Prefab.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <Assets/AssetId.h>
 #include <Assets/BuiltinMesh.h>
@@ -19,14 +22,21 @@
 #include <SceneRuntime/PrefabInstantiation.h>
 
 #ifdef _WIN32
+#include <Assets/AssetCatalog.h>
 #include <Assets/AssetPack.h>
+#include <Assets/EffectAsset.h>
 #include <Assets/ResourceManager.h>
+#include <Assets/TextureData.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Memory/MemoryAllocator.h>
 #include <Physics/PhysicsSystem.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
+#include <Runtime/Components/EffectComponent.h>
+#include <Runtime/Components/GameUiComponent.h>
 #include <WindowsHost/SceneAssets.h>
+
+#include "../Support/TemporaryFiles.h"
 #endif
 
 namespace
@@ -158,13 +168,42 @@ bool verify_invalid_definitions()
     auto texture = AssetId::parse(k_child, AssetKind::Texture);
     CHECK(model.has_value() && texture.has_value());
     const auto missingModel = Prefab::parse_resource(resource);
-    CHECK(!missingModel.has_value() && missingModel.try_error()->operation.starts_with("Prefab.pack_dependency_missing"));
+    CHECK(!missingModel.has_value() &&
+          missingModel.try_error()->operation == "Prefab.pack_dependency_missing:" + std::string(k_child));
     resource.dependencies.push_back(texture.take_value());
     CHECK(!Prefab::parse_resource(resource).has_value());
     resource.dependencies.front() = model.take_value();
     CHECK(Prefab::parse_resource(resource).has_value());
+    resource.dependencies.push_back(resource.dependencies.front());
+    CHECK(!Prefab::parse_resource(resource).has_value());
+    resource.dependencies.pop_back();
     resource.assetId = k_parent;
     CHECK(!Prefab::parse_resource(resource).has_value());
+    return true;
+}
+
+/// @brief Object 数が 4,096 を超えても本文の Byte 予算まで保存・再読込できることを確かめる
+bool verify_definition_limits()
+{
+    auto text = std::string(k_definition);
+    for (std::size_t index = 2; index < 4097; ++index)
+    {
+        text += "[object 10000000-0000-4000-8000-" + std::to_string(100000000000ull + index) + "]\nname=Extra\n";
+        if (index >= 4095)
+        {
+            const auto prefab = Prefab::parse(text);
+            CHECK(prefab.has_value());
+            const auto saved = prefab.try_value()->serialize();
+            CHECK(saved.has_value());
+            const auto restored = Prefab::parse(*saved.try_value());
+            CHECK(restored.has_value() && restored.try_value()->objects().descriptor().objects.size() == index + 1);
+        }
+    }
+    text += '#';
+    text.resize(Scene::k_maxFileBytes, 'x');
+    CHECK(Prefab::parse(text).has_value());
+    text += 'x';
+    CHECK(!Prefab::parse(text).has_value());
     return true;
 }
 
@@ -195,15 +234,22 @@ bool verify_script_definition()
     text += "script.2e6e88c2-1900-4ad9-be5e-000000000004.typeId=game.Spawned\n"
             "script.2e6e88c2-1900-4ad9-be5e-000000000004.schemaVersion=1\n"
             "script.2e6e88c2-1900-4ad9-be5e-000000000004.enabled=true\n"
-            "script.2e6e88c2-1900-4ad9-be5e-000000000004.property.angle=vector3:0,90,0\n";
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.property.angle=vector3:0,90,0\n"
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.property.next=scene:2e6e88c2-1900-4ad9-be5e-000000000005\n"
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.property.self=prefab:2e6e88c2-1900-4ad9-be5e-000000000001\n"
+            "script.2e6e88c2-1900-4ad9-be5e-000000000004.property.mesh=asset:cue://engine/mesh/plane\n";
     CHECK(!Prefab::parse(text).has_value());
     text.replace(std::string_view("prefabVersion=").size(), 1, "2");
     const auto prefab = Prefab::parse(text);
     CHECK(prefab.has_value());
     const auto &scripts = prefab.try_value()->objects().descriptor().objects.back().scripts;
-    CHECK(scripts.size() == 1 && scripts.front().typeId == "game.Spawned" && scripts.front().properties.size() == 1);
+    CHECK(scripts.size() == 1 && scripts.front().typeId == "game.Spawned" && scripts.front().properties.size() == 4);
     const auto &angle = scripts.front().properties.front();
     CHECK(angle.kind == ScriptPropertyKind::Vector3 && angle.vector[1] == 90);
+    const auto packed = prefab.try_value()->objects().direct_dependencies(SceneDependencyUsage::Pack);
+    const auto active = prefab.try_value()->objects().direct_dependencies(SceneDependencyUsage::Streaming);
+    CHECK(packed.has_value() && packed.try_value()->empty());
+    CHECK(active.has_value() && active.try_value()->size() == 1 && active.try_value()->front().text() == k_cubeMeshId);
     return true;
 }
 
@@ -285,6 +331,95 @@ bool verify_rollback(const Prefab &a_prefab)
 }
 
 #ifdef _WIN32
+/// @brief Play と同じ読込経路で、組み込み Cube と重複する Effect／UI 画像の直接依存を確認する
+bool verify_project_prefab(bool a_hasEffect, bool a_hasImage)
+{
+    constexpr std::string_view k_effect = "2e6e88c2-1900-4ad9-be5e-000000000010";
+    constexpr std::string_view k_texture = "2e6e88c2-1900-4ad9-be5e-000000000011";
+    tests::TemporaryFiles fixture;
+    CHECK(fixture.isCreated && fixture.files);
+    auto &files = *fixture.files;
+    const auto source = Prefab::parse(k_definition);
+    CHECK(source.has_value());
+    auto descriptor = source.try_value()->objects().descriptor();
+    if (a_hasEffect)
+    {
+        const auto path = fixture.root.join("Flash.cuefx");
+        CHECK(path.has_value() && create_effect_asset(files, fixture.root, *path.try_value(), k_effect).has_value());
+        for (auto &object : descriptor.objects)
+        {
+            object.effect = SceneEffectDescriptor{std::string(k_effect), false};
+        }
+    }
+    if (a_hasImage)
+    {
+        const auto path = fixture.root.join("Image.dds");
+        TextureData data;
+        data.width = data.height = 1;
+        data.bytes.resize(4, std::byte{0xff});
+        const auto dds = encode_texture_dds(data);
+        CHECK(path.has_value() && dds.has_value() && files.write_all(*path.try_value(), *dds.try_value()).has_value());
+        CHECK(import_texture(files, fixture.root, *path.try_value(), k_texture).has_value());
+        for (auto &object : descriptor.objects)
+        {
+            auto &image = object.gameUi.emplace();
+            image.kind = GameUiElementKind::Image;
+            image.textureAssetId = k_texture;
+        }
+    }
+    const auto prefab = Prefab::create(std::move(descriptor));
+    CHECK(prefab.has_value());
+    const auto text = prefab.try_value()->serialize();
+    const auto path = fixture.root.join("Linked.cueprefab");
+    CHECK(text.has_value() && path.has_value() &&
+          files.write_all(*path.try_value(), std::as_bytes(std::span(*text.try_value()))).has_value());
+
+    auto threads = create_windows_thread_services();
+    CHECK(threads.has_value());
+    auto manager = create_project_streaming_manager(files, fixture.root, *threads.try_value()->threadFactory);
+    const auto id = AssetId::parse(k_prefabId, AssetKind::Prefab);
+    const auto effect = AssetId::parse(k_effect, AssetKind::Effect);
+    const auto texture = AssetId::parse(k_texture, AssetKind::Texture);
+    CHECK(manager.has_value() && id.has_value() && effect.has_value() && texture.has_value());
+    auto &assets = **manager.try_value();
+    const auto resource = assets.load_prefab(*id.try_value());
+    CHECK(resource.has_value());
+    const auto &packed = (*resource.try_value())->dependencies;
+    const std::size_t count = (a_hasEffect ? 1u : 0u) + (a_hasImage ? 1u : 0u);
+    CHECK(packed.size() == count && std::ranges::count(packed, *effect.try_value()) == (a_hasEffect ? 1 : 0) &&
+          std::ranges::count(packed, *texture.try_value()) == (a_hasImage ? 1 : 0));
+    const auto loaded = Prefab::parse_resource(**resource.try_value());
+    CHECK(loaded.has_value());
+    const auto active = loaded.try_value()->objects().direct_dependencies(SceneDependencyUsage::Streaming);
+    CHECK(active.has_value() && active.try_value()->size() == count + 1 &&
+          std::ranges::count(*active.try_value(), k_cubeMeshId, &AssetId::text) == 1);
+    const auto flash = assets.read_effect(k_effect);
+    const auto image = assets.load_texture(*texture.try_value());
+    CHECK(flash.has_value() == a_hasEffect && image.has_value() == a_hasImage);
+    CHECK(a_hasEffect || flash.try_error()->operation == "AssetCatalog.missing_effect:" + std::string(k_effect));
+    CHECK(a_hasImage || image.try_error()->operation == "AssetCatalog.missing_texture:" + std::string(k_texture));
+
+    auto created = World::create();
+    CHECK(created.has_value());
+    auto &world = **created.try_value();
+    const auto instance = instantiate_prefab(*loaded.try_value(), world);
+    CHECK(instance.has_value());
+    const auto child = world.find_by_id(*instance.try_value(), k_child);
+    CHECK(child.has_value());
+    if (a_hasEffect)
+    {
+        const auto component = world.get_component<const EffectComponent>(*child.try_value());
+        CHECK(component.has_value() && (*component.try_value())->effectAssetId == k_effect &&
+              !(*component.try_value())->playOnStart);
+    }
+    if (a_hasImage)
+    {
+        const auto component = world.get_component<const GameUiComponent>(*child.try_value());
+        CHECK(component.has_value() && (*component.try_value())->element.textureAssetId == k_texture);
+    }
+    return assets.shutdown().has_value();
+}
+
 /// @brief Cook 済みの共有 Prefab から 2 体を生成し、Collider の寸法・剛体設定と個別解放を照会する
 bool verify_packed_physics(const Prefab &a_prefab)
 {
@@ -356,8 +491,26 @@ bool verify_packed_video(const AssetPack &a_pack)
     return true;
 }
 
+/// @brief 製品で IBL 用の先頭行を付加するための最小 HDR Cubemap を用意する
+bool write_limit_cubemap(std::wstring_view a_target)
+{
+    const auto native = utf16_to_utf8(a_target);
+    CHECK(native.has_value());
+    const auto target = Path::create(*native.try_value());
+    auto files = create_windows_file_system();
+    TextureData cube;
+    cube.width = cube.height = 2;
+    cube.colorSpace = TextureColorSpace::Linear;
+    cube.format = TextureFormat::Rgba16Float;
+    cube.isCube = true;
+    cube.bytes.resize(6 * cube.width * cube.height * 8);
+    const auto dds = encode_texture_dds(cube);
+    CHECK(files.has_value() && target.has_value() && dds.has_value());
+    return (*files.try_value())->write_all(*target.try_value(), *dds.try_value()).has_value();
+}
+
 /// @brief 実 Cooker の Pack から非同期 ResourceManager を経由して Asset ID で生成する
-bool verify_product(std::wstring_view a_productDirectory)
+bool verify_product(std::wstring_view a_productDirectory, bool a_checkLimits)
 {
     auto native = utf16_to_utf8(a_productDirectory);
     CHECK(native.has_value());
@@ -382,6 +535,16 @@ bool verify_product(std::wstring_view a_productDirectory)
     const auto startup = Scene::load(**pack.try_value(), *startupId.try_value());
     CHECK(startup.has_value() && startup.try_value()->descriptor().ambientLight ==
                                      (SceneAmbientLightDescriptor{{1.0f, 1.0f, 1.0f}, 0.3f}));
+    if (a_checkLimits)
+    {
+        const auto sceneEntry = (*pack.try_value())->lookup(*startupId.try_value());
+        const auto prefabEntry = (*pack.try_value())->lookup(*prefabId.try_value());
+        CHECK(sceneEntry.has_value() && (*sceneEntry.try_value())->size > Scene::k_maxFileBytes &&
+              (*sceneEntry.try_value())->size <= k_maxPackedSceneBytes);
+        CHECK(prefabEntry.has_value() && (*prefabEntry.try_value())->size == Scene::k_maxFileBytes);
+        const auto &skybox = startup.try_value()->descriptor().skybox;
+        CHECK(skybox && skybox->cookedDiffuseIbl && skybox->hasCookedSpecularIbl);
+    }
     const auto &startupObjects = startup.try_value()->descriptor().objects;
     CHECK(startupObjects.size() == 1 && startupObjects.front().directionalLight ==
           (SceneDirectionalLightDescriptor{{1.0f, 0.75f, 0.5f}, 0.4f, true}));
@@ -411,9 +574,18 @@ bool verify_product(std::wstring_view a_productDirectory)
 #ifdef _WIN32
 int wmain(int a_argc, wchar_t **a_argv)
 {
-    if (a_argc == 2)
+    if (a_argc == 3 && std::wstring_view(a_argv[1]) == L"--cubemap")
     {
-        return verify_product(a_argv[1]) ? 0 : 1;
+        return write_limit_cubemap(a_argv[2]) ? 0 : 1;
+    }
+    if (a_argc == 2 || (a_argc == 3 && std::wstring_view(a_argv[2]) == L"--limits"))
+    {
+        return verify_product(a_argv[1], a_argc == 3) ? 0 : 1;
+    }
+    if (!verify_project_prefab(false, false) || !verify_project_prefab(true, false) ||
+        !verify_project_prefab(false, true) || !verify_project_prefab(true, true))
+    {
+        return 1;
     }
 #else
 int main()
@@ -421,6 +593,6 @@ int main()
 #endif
     const auto prefab = Prefab::parse(k_definition);
     return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_default_transform() &&
-           verify_invalid_definitions() && verify_decal_definition() && verify_script_definition() && verify_physics_definition() &&
-           verify_rollback(*prefab.try_value()) ? 0 : 1;
+           verify_invalid_definitions() && verify_definition_limits() && verify_decal_definition() &&
+           verify_script_definition() && verify_physics_definition() && verify_rollback(*prefab.try_value()) ? 0 : 1;
 }

@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <Foundation/CpuMemory.h>
 #include <Memory/MemoryActivity.h>
 #include <Profiler/TimingTrace.h>
 #include <Profiler/TransferTrace.h>
@@ -127,6 +128,27 @@ void trace_copy_recorded(std::uint64_t a_bytes) noexcept
     s_copyBytes.fetch_add(a_bytes, std::memory_order_relaxed);
 }
 
+/// @brief 用途別に保持中と使用中を区別する。確保・返却・再利用はプロセス起動後の累計を渡す
+void trace_cpu_memory(std::uint64_t a_frame) noexcept
+{
+    for (std::uint8_t index = 0; index < static_cast<std::uint8_t>(CpuMemoryUse::Count); ++index)
+    {
+        const auto use = static_cast<CpuMemoryUse>(index);
+        const auto name = cpu_memory_name(use);
+        const auto statistics = cpu_memory_statistics(use);
+        char record[320]{};
+        const auto length = std::snprintf(
+            record, sizeof(record), "CueCpuMem1 %llu %.*s %zu %zu %zu %zu %zu %zu %zu %zu %zu",
+            a_frame, static_cast<int>(name.size()), name.data(), statistics.allocatedBytes, statistics.retainedBytes,
+            statistics.peakAllocatedBytes, statistics.allocationCount, statistics.releaseCount, statistics.reuseCount,
+            statistics.rejectionCount, statistics.pendingBytes, statistics.byteLimit);
+        if (length > 0 && static_cast<std::size_t>(length) < sizeof(record))
+        {
+            trace_tracy_graph({record, static_cast<std::size_t>(length)});
+        }
+    }
+}
+
 /// @brief 初回は接続前の処理を含めない。以後は前回提出からの差分を採取する
 void trace_frame_activity(std::uint64_t a_frame) noexcept
 {
@@ -152,6 +174,7 @@ void trace_frame_activity(std::uint64_t a_frame) noexcept
     if (now >= last.nextQuery)
     {
         last.nextQuery = now + std::chrono::milliseconds(500);
+        trace_cpu_memory(frame);
         PROCESS_MEMORY_COUNTERS process{};
         last.sampleFrame = GetProcessMemoryInfo(GetCurrentProcess(), &process, sizeof(process)) ? frame : 0;
         last.resident = process.WorkingSetSize;

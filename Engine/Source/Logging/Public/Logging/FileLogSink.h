@@ -3,10 +3,13 @@
 #include <memory>
 
 #include <Foundation/Logging.h>
-#include <Platform/FileSystem.h>
 
 namespace cue
 {
+class IFile;
+class IFileSystem;
+class Path;
+
 /// @brief 一つの File を開いたまま保持し、UTF-8 の追記を行う
 /// Factory は FileSystem を同期で借用する。FileSystem は Sink より長く維持する
 /// 全操作を外部で直列化し再入しない。書込み失敗後は追記を停止し、部分行を再送しない

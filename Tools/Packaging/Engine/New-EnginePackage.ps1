@@ -75,16 +75,32 @@ $payload = Join-Path $stage 'payload'
 [IO.Directory]::CreateDirectory($payload) | Out-Null
 try
 {
-    # Source-backed SDK の許可リスト。Git、個人設定、Test、Compiler、元Projectの生成物は含めない
+    # Source-backed SDK とビルド時の変換器を含める。ゲームや検証結果は同梱しない
     foreach ($name in @('CMakeLists.txt', 'CMakePresets.json', 'LICENSE.txt'))
     {
         [IO.File]::Copy((Join-Path $engineRoot $name), (Join-Path $payload $name), $false)
     }
-    foreach ($name in @('Engine/Source', 'Engine/Shader', 'cmake', 'Templates', 'Tools/VisualStudioBridge', 'ThirdParty/Fonts', 'ThirdParty/Ports'))
+    foreach ($name in @('Engine/Source', 'Engine/Shader', 'cmake', 'Templates', 'ThirdParty/Fonts', 'ThirdParty/Ports'))
     {
         Copy-CuePackageTree (Join-Path $engineRoot $name) (Join-Path $payload $name)
     }
+    # 開発環境の bin / obj や個人設定を SDK に含めず、再ビルドに必要な入力だけを配布する
+    $bridge = Join-Path $payload 'Tools/VisualStudioBridge'
+    [void][IO.Directory]::CreateDirectory($bridge)
+    foreach ($name in @('VisualStudioBridge.csproj', 'App.config', 'Program.cs', 'FolderWorkspace.cs',
+        'NativeMethods.cs', 'VisualStudioAutomation.cs'))
+    {
+        $source = Assert-CuePlainPath (Join-Path $engineRoot "Tools/VisualStudioBridge/$name")
+        [IO.File]::Copy($source, (Join-Path $bridge $name), $false)
+    }
     [IO.Directory]::CreateDirectory((Join-Path $payload 'Engine')) | Out-Null
+    # 移行と復元の入口を配布する。検証用プロジェクト、ネイティブ補助の移植例は含めない
+    $migration = Join-Path $payload 'Tools/CueRuntimeMigration'
+    [void][IO.Directory]::CreateDirectory($migration)
+    foreach ($name in @('Common.ps1', 'Migrate.ps1', 'Restore.ps1', 'README.md'))
+    {
+        [IO.File]::Copy((Join-Path $engineRoot "Tools/CueRuntimeMigration/$name"), (Join-Path $migration $name), $false)
+    }
     [IO.File]::Copy((Join-Path $engineRoot 'Engine/Version.json'), (Join-Path $payload 'Engine/Version.json'), $false)
     Copy-CuePackageTree (Join-Path $engineRoot 'ThirdParty/Licenses') (Join-Path $payload 'ThirdParty/Licenses')
     Copy-CuePackageTree (Join-Path $engineRoot 'ThirdParty/Licenses') (Join-Path $payload 'Licenses')
@@ -171,6 +187,11 @@ try
         if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Copy($file, (Join-Path $editorDirectory $name), $false) }
     }
     Copy-CuePackageTree (Join-Path $binaries 'EngineResources') (Join-Path $editorDirectory 'EngineResources')
+    # 音源検査でも再生と同じ Vorbis Decoder を使う
+    foreach ($name in @('ogg.dll', 'vorbis.dll', 'vorbisfile.dll'))
+    {
+        [IO.File]::Copy((Join-Path $binaries $name), (Join-Path $toolDirectory $name), $false)
+    }
     foreach ($name in @('CueProjectTool.exe', 'CueProjectTool.pdb', 'CueAssetCooker.exe', 'CueAssetCooker.pdb'))
     {
         $file = Join-Path $binaries $name

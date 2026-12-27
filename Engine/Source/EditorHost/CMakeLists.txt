@@ -8,8 +8,13 @@ add_library(Cue.EditorHost STATIC
     Public/EditorHost/ImGuiPass.h
     Public/EditorHost/PerformanceSettingsEditing.h
     Public/EditorHost/EditorLaunchOptions.h
+    Private/EditorDiagnostics.cpp
+    Private/EditorDiagnostics.h
+    Private/EditorEditingState.h
+    Private/EditorGraphicsPreferences.cpp
     Private/EditorHost.cpp
     Private/EditorLaunchOptions.cpp
+    Private/EditorMcpActions.cpp
     Private/EditorWindowsServices.cpp
     Private/EditorPlayServices.cpp
     Private/EditorGameSettings.cpp
@@ -27,17 +32,27 @@ add_library(Cue.EditorHost STATIC
 )
 
 target_include_directories(Cue.EditorHost PUBLIC Public)
-target_link_libraries(Cue.EditorHost PUBLIC Cue.WindowsHost Cue.Profiler Cue.Project Cue.SceneRuntime Cue.ProjectBuild Cue.EditorIde Cue.ScriptPlay Cue.RenderData PRIVATE Cue.Editor Cue.Editor.Ui imgui::imgui Cue.Platform.Windows Cue.Foundation.Windows Cue.Renderer.DX12 Cue.Renderer.SceneRender ole32 shell32)
+target_link_libraries(Cue.EditorHost
+    PUBLIC Cue.Foundation Cue.Math Cue.Platform Cue.Renderer.FrameGraph Cue.Runtime Cue.Runtime.Frame Cue.Scene
+        Cue.WindowsHost Cue.Profiler Cue.Project Cue.ProjectBuild Cue.EditorIde Cue.ScriptPlay Cue.RenderData
+    PRIVATE Cue.Renderer.RHI Cue.SceneRuntime Cue.Editor Cue.Editor.Ui imgui::imgui Cue.Platform.Windows
+        Cue.Foundation.Windows Cue.Renderer.DX12 Cue.Renderer.SceneRender ole32 shell32
+)
 target_compile_features(Cue.EditorHost PUBLIC cxx_std_20)
 target_link_libraries(Cue.EditorHost PRIVATE Cue.EngineVersion)
-target_link_libraries(Cue.EditorHost PRIVATE Cue.Assets Cue.Audio.Windows Cue.EffectAudio Cue.ModelImport)
+target_link_libraries(Cue.EditorHost PRIVATE Cue.Assets Cue.Audio Cue.Audio.Windows Cue.EffectAudio Cue.ModelImport)
 
-add_executable(CueEditorHost WIN32 Main.cpp)
+# MCP 通信は Windows の Editor 実行ファイルだけに含める
+add_executable(CueEditorHost WIN32 Main.cpp Private/EditorMcpBridge.cpp)
 cue_copy_editor_fonts(CueEditorHost)
-target_link_libraries(CueEditorHost PRIVATE Cue.EditorHost Cue.ProjectBuild.Windows Cue.EditorIde.Windows Cue.EngineInstallation Cue.Platform.Windows Cue.Foundation.Windows shell32)
+target_link_libraries(CueEditorHost
+    PRIVATE Cue.Platform Cue.EditorHost Cue.ProjectBuild.Windows Cue.EditorIde.Windows Cue.EngineInstallation
+        Cue.Platform.Windows Cue.Foundation.Windows shell32 advapi32
+)
 cue_copy_visual_studio_bridge(CueEditorHost)
 # 未選択起動から Project を開いた場合も Metadata / Play の実行先を用意する
-add_dependencies(CueEditorHost CuePlayHost)
+# 収録予定の解析は製品と同じ AssetCooker を Editor から使用する
+add_dependencies(CueEditorHost CuePlayHost CueAssetCooker)
 # Visual Studio で Editor Target だけを Build しても、選択 Project の完成 Manifest を用意する
 if(TARGET Cue.GameProjectBuild)
     add_dependencies(CueEditorHost Cue.GameProjectBuild)

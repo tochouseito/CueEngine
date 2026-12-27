@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string_view>
@@ -44,6 +45,38 @@ struct SceneEffectReferences final
     std::vector<std::string_view> materials;
 };
 
+/// @brief 描画に必要な直接参照を集める。Editor は文字列を所有し、同期読み込みは Snapshot から借用する
+template <class Id, class Compare>
+void collect_scene_render_ids(std::span<const RenderObjectData> a_objects, std::span<const RenderDecalData> a_decals,
+                              const SceneEffectReferences &a_effects, std::set<Id, Compare> &a_models,
+                              std::set<Id, Compare> &a_materials)
+{
+    for (const auto id : a_effects.models)
+    {
+        a_models.emplace(id);
+    }
+    for (const auto id : a_effects.materials)
+    {
+        a_materials.emplace(id);
+    }
+    for (const auto &decal : a_decals)
+    {
+        a_materials.insert(decal.materialId);
+    }
+    for (const auto &object : a_objects)
+    {
+        a_models.insert(object.meshId);
+        if (object.materialId)
+        {
+            a_materials.insert(*object.materialId);
+        }
+        for (const auto &slot : object.materialSlotOverrides)
+        {
+            a_materials.insert(slot.materialAssetId);
+        }
+    }
+}
+
 /// @brief 製品 Scene の描画入力と、Runtime でも同じ読み込み結果を使うための CPU 所有参照
 struct ProductSceneAssets final
 {
@@ -54,6 +87,11 @@ struct ProductSceneAssets final
     std::shared_ptr<const TextureResource> skybox;
     std::vector<std::shared_ptr<const EffectResource>> effects;
 };
+
+/// @brief Play から受信した ID を Catalog で解決し、上書き用の二次元画像を所有参照で返す
+/// Editor の Owner Thread で直列に呼ぶ。入力は呼出中だけ借用し、失敗時に部分画像を公開しない
+[[nodiscard]] Result<std::shared_ptr<const TextureResource>> load_project_texture_override(
+    IFileSystem &a_files, const AssetCatalog &a_catalog, std::string_view a_textureAssetId);
 
 /// @brief Catalog の Cubemap を背景用に読み、検証済みの CPU 資源を返す
 /// FileSystem と Catalog は呼出中だけ借用し、返却値は選択中の Scene と描画 Frame が共有できる

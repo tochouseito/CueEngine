@@ -77,6 +77,8 @@ class PlayServer final
     [[nodiscard]] Result<void> send_transform_ack(const PlayTransformAck &a_ack);
     /// @brief 異常終了前に可能な範囲で診断を送信する
     [[nodiscard]] Result<void> send_error(std::string_view a_message);
+    /// @brief 通知を次の poll へまとめ、送信待ちが多い場合も Script の実行を止めない
+    void notify_log(const ScriptDiagnostic &a_diagnostic) noexcept;
     /// @brief 送信予約が残っているか返す。終了時の排出は上位が期限を設ける
     [[nodiscard]] bool has_pending_output() const noexcept;
 

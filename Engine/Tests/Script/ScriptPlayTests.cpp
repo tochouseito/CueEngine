@@ -3,8 +3,10 @@
 #include <chrono>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <thread>
 
+#include <Foundation/GameInput.h>
 #include <Scene/Scene.h>
 
 #include "../Support/RotateCubeCamera.h"
@@ -37,7 +39,8 @@ bool wait_state(cue::PlayClient &a_client, cue::PlayState a_state, std::uint32_t
 }
 
 /// @brief File 書込をせず、未保存の Script 割当を持つ Scene を作る
-cue::Result<cue::Scene> make_scene(std::string a_type = "sample.RotateCube", double a_mode = 0)
+cue::Result<cue::Scene> make_scene(std::string a_type = "sample.RotateCube", double a_mode = 0,
+                                  unsigned int a_extraTransforms = 0)
 {
     cue::SceneDescriptor descriptor;
     descriptor.sceneId = "8d94c2b1-9b6a-435c-ade7-c01f473c3951";
@@ -53,6 +56,16 @@ cue::Result<cue::Scene> make_scene(std::string a_type = "sample.RotateCube", dou
         script.properties.push_back({"mode", cue::ScriptPropertyKind::Number, a_mode, false});
     object.scripts.push_back(std::move(script));
     descriptor.objects.push_back(std::move(object));
+    for (unsigned int i = 0; i < a_extraTransforms; ++i)
+    {
+        char id[37]{};
+        std::snprintf(id, sizeof(id), "38a8ebd2-31db-42ec-8792-%012x", i);
+        cue::SceneObjectDescriptor extra;
+        extra.objectId = id;
+        extra.name = id;
+        extra.transform = cue::math::floatTransform{};
+        descriptor.objects.push_back(std::move(extra));
+    }
     if (a_type == "sample.RotateCube")
     {
         cue::tests::add_rotate_cube_camera(descriptor);
@@ -250,6 +263,236 @@ int test_embedded_input(const cue::Path &a_executable, const cue::Path &a_fixtur
         return __LINE__;
     }
     if (!client->submit_input(input.take_frame()).has_value() || !waitPose(true) ||
+        !client->stop().has_value() || !wait_state(*client, cue::PlayState::Stopped))
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief Editor の描画待ちと、要求を受け取った子が応答しない場合を実際の Pipe で区別する
+int test_view_timeout(const cue::Path &a_executable, const cue::Path &a_fixture)
+{
+    auto created = cue::PlayClient::create({a_executable, a_fixture, true, 0, true});
+    // ID と Transform で 80 Byte ずつ入るため、1 回に受信できる 256 KiB を確実に超える。
+    constexpr unsigned int k_extraTransforms = 3500;
+    auto scene = make_scene("test.Failure", 0, k_extraTransforms);
+    if (!created.has_value() || !scene.has_value())
+    {
+        return __LINE__;
+    }
+    auto client = created.take_value();
+    if (!client->start(*scene.try_value()).has_value() || !wait_state(*client, cue::PlayState::Running))
+    {
+        return __LINE__;
+    }
+
+    // Running へ移った poll で最初の要求を予約する。次の送信まで従来の応答期限を超えて待つ。
+    std::this_thread::sleep_for(std::chrono::seconds(16));
+    if (!client->poll().has_value() || client->state() != cue::PlayState::Running)
+    {
+        return __LINE__;
+    }
+    // 送信後にも長い描画を挟み、分割応答の先頭だけで期限切れにならないことを確認する。
+    std::this_thread::sleep_for(std::chrono::seconds(16));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!client->view_snapshot() && std::chrono::steady_clock::now() < deadline)
+    {
+        if (!client->poll().has_value() || client->state() != cue::PlayState::Running)
+        {
+            return __LINE__;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!client->view_snapshot() || client->view_snapshot()->transforms.size() != k_extraTransforms + 1 ||
+        !client->stop().has_value() || !wait_state(*client, cue::PlayState::Stopped))
+    {
+        return __LINE__;
+    }
+
+    // 同じ Client を再起動し、更新中に停止する Script を確実に回収する。
+    auto hung = make_scene("test.Failure", 5);
+    if (!hung.has_value() || !client->start(*hung.try_value()).has_value() ||
+        !wait_state(*client, cue::PlayState::Running) || !wait_state(*client, cue::PlayState::Failed, 25000) ||
+        client->error() != "Play.view_timeout" || client->process_id() || client->view_snapshot())
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief 実行失敗と通知を分離し、大量通知時の停止と再起動時の履歴初期化も検証する
+int test_play_logs(const cue::Path &a_executable, const cue::Path &a_fixture)
+{
+    auto created = cue::PlayClient::create({a_executable, a_fixture, true, 0, true});
+    if (!created.has_value())
+    {
+        return __LINE__;
+    }
+    auto client = created.take_value();
+    for (const int mode : {13, 14, 13})
+    {
+        auto scene = make_scene("test.Failure", mode);
+        if (!scene.has_value() || !client->start(*scene.try_value()).has_value() ||
+            !client->log_history().empty() || client->dropped_logs() || !wait_state(*client, cue::PlayState::Running))
+        {
+            return __LINE__;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!client->poll().has_value() || client->state() != cue::PlayState::Running || !client->error().empty())
+            {
+                return __LINE__;
+            }
+            const auto *view = client->view_snapshot();
+            if (view && view->tick >= 12 && client->log_history().size() >= (mode == 13 ? 2u : 128u))
+            {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!client->view_snapshot() || client->view_snapshot()->tick < 12 || !client->stop().has_value() ||
+            !wait_state(*client, cue::PlayState::Stopped) || client->process_id())
+        {
+            return __LINE__;
+        }
+        const auto &logs = client->log_history();
+        const auto source = std::string{" [test.Failure / "} + k_scriptId + "] ";
+        if (mode == 13 && (logs.size() != 2 || client->dropped_logs() ||
+                           logs.front() != "[Info]" + source + "開始 100%" || logs.back() != "[Error]" + source + "通知のみ"))
+        {
+            return __LINE__;
+        }
+        if (mode == 14 && (logs.size() != 128 || !client->dropped_logs() || logs.back() != "[Warning]" + source + "burst"))
+        {
+            return __LINE__;
+        }
+    }
+    return 0;
+}
+
+/// @brief マウスとキーが静止したままでも Pad の変化だけで子の Script が更新されることを確認する
+int test_embedded_gamepad(const cue::Path &a_executable, const cue::Path &a_fixture)
+{
+    auto created = cue::PlayClient::create({a_executable, a_fixture, true, 0, true});
+    auto scene = make_scene("test.Failure", 12);
+    if (!created.has_value() || !scene.has_value())
+    {
+        return __LINE__;
+    }
+    auto client = created.take_value();
+    if (!client->start(*scene.try_value()).has_value() || !wait_state(*client, cue::PlayState::Running))
+    {
+        return __LINE__;
+    }
+    // Position は接続と両端の軸、Scale は保持と累積した押下・解放回数を 1 起点で表す
+    const auto send = [&](const cue::GameInputFrame &a_frame, cue::math::float3 a_position, cue::math::float3 a_scale)
+    {
+        if (!client->submit_input(a_frame).has_value())
+        {
+            return false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!client->poll().has_value() || client->state() != cue::PlayState::Running)
+            {
+                return false;
+            }
+            if (const auto *view = client->view_snapshot(); view && view->transforms.size() == 1)
+            {
+                const auto &pose = view->transforms.front().transform;
+                if (pose.position == a_position && pose.scale == a_scale)
+                {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    cue::GameInputState input;
+    input.set_captured(true);
+    if (!send(input.take_frame(), {}, {1, 1, 1}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, true, 0, {});
+    if (!send(input.take_frame(), {1, 0, 0}, {1, 1, 1}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, false, 0, {});
+    if (!send(input.take_frame(), {}, {1, 1, 1}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, true, 0, {});
+    if (!send(input.take_frame(), {1, 0, 0}, {1, 1, 1}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, true, 1, {});
+    if (!send(input.take_frame(), {1, 0, 0}, {2, 2, 1}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, true, 1, {0.75f});
+    if (!send(input.take_frame(), {1, 0.75f, 0}, {2, 2, 1}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, true, 0, {0.75f});
+    if (!send(input.take_frame(), {1, 0.75f, 0}, {1, 2, 2}))
+    {
+        return __LINE__;
+    }
+    // 同一 Frame で押して離す操作を続けて行う。保持状態も前回のフラグも変わらない
+    for (float count : {3.0f, 4.0f})
+    {
+        input.set_gamepad(0, true, 1, {0.75f});
+        input.set_gamepad(0, true, 0, {0.75f});
+        if (!send(input.take_frame(), {1, 0.75f, 0}, {1, count, count}))
+        {
+            return __LINE__;
+        }
+    }
+    input.set_gamepad(cue::k_gamepadCount - 1, true, 0, {0, 0, 0, 0, 0, 0.5f});
+    if (!send(input.take_frame(), {1, 0.75f, 0.5f}, {1, 4, 4}))
+    {
+        return __LINE__;
+    }
+    // 押下通知のない保持状態だけの変更も取り込む
+    auto held = input.take_frame();
+    held.gamepads.front().buttons.front() = cue::k_inputDown;
+    if (!send(held, {1, 0.75f, 0.5f}, {2, 4, 4}) ||
+        !send(input.take_frame(), {1, 0.75f, 0.5f}, {1, 4, 4}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, false, 0, {});
+    if (!send(input.take_frame(), {0, 0, 0.5f}, {1, 4, 4}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, true, 1, {});
+    if (!send(input.take_frame(), {1, 0, 0.5f}, {2, 5, 4}))
+    {
+        return __LINE__;
+    }
+    input.set_gamepad(0, false, 0, {});
+    if (!send(input.take_frame(), {0, 0, 0.5f}, {1, 5, 5}))
+    {
+        return __LINE__;
+    }
+    input.set_captured(false);
+    if (!send(input.take_frame(), {-1, 0, 0}, {1, 5, 5}))
+    {
+        return __LINE__;
+    }
+    input.set_captured(true);
+    if (!send(input.take_frame(), {}, {1, 5, 5}) ||
         !client->stop().has_value() || !wait_state(*client, cue::PlayState::Stopped))
     {
         return __LINE__;
@@ -512,6 +755,27 @@ int test_debug_wait(const cue::Path &a_executable)
 /// @brief 同じ Build 構成の実行 File と DLL を受け取り、別 Process 契約を確認する
 int main(int a_count, char **a_arguments)
 {
+    if (a_count == 4 && (std::string_view{a_arguments[1]} == "--gamepad" ||
+                         std::string_view{a_arguments[1]} == "--logs" ||
+                         std::string_view{a_arguments[1]} == "--view-timeout"))
+    {
+        auto executable = cue::Path::create(a_arguments[2]);
+        auto fixture = cue::Path::create(a_arguments[3]);
+        if (!executable.has_value() || !fixture.has_value())
+        {
+            return 2;
+        }
+        const auto mode = std::string_view{a_arguments[1]};
+        const auto test = mode == "--view-timeout" ? test_view_timeout
+                        : mode == "--logs"         ? test_play_logs
+                                                   : test_embedded_gamepad;
+        const auto result = test(*executable.try_value(), *fixture.try_value());
+        if (result)
+        {
+            std::fprintf(stderr, "%s Play test failed at line %d\n", a_arguments[1], result);
+        }
+        return result ? 1 : 0;
+    }
     if (a_count != 5)
         return 2;
     auto executable = cue::Path::create(a_arguments[1]);

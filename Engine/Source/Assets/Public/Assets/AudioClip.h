@@ -20,6 +20,14 @@ enum class AudioEncoding
     OggVorbis,
 };
 
+/// @brief 終了 0 は実尺に置き換える。空の区間や実尺を超える PCM Frame は許可しない
+[[nodiscard]] constexpr bool is_valid_audio_loop(std::uint64_t a_start, std::uint64_t a_end,
+                                                std::uint64_t a_frameCount) noexcept
+{
+    const auto end = a_end == 0 ? a_frameCount : a_end;
+    return a_start < end && end <= a_frameCount;
+}
+
 /// @brief Audio Decoder が開いた音源の範囲を読み取るための所有値
 /// read は指定範囲を全量取得し、範囲外または取消時は Error を返す
 /// 位置は音源の先頭を基準とし、元 File や Pack の所有契約は作成元に従う

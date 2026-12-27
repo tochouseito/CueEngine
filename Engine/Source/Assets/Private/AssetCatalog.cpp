@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <Assets/AudioDecode.h>
 #include <Foundation/Utf8.h>
 #include <Platform/FileSystem.h>
 
@@ -473,6 +474,30 @@ Result<AudioClip> open_audio_file(IFileSystem &a_files, const AudioAsset &a_asse
             return read_audio_file(*source, size, a_offset, a_count, a_token);
         },
     });
+}
+
+/// @brief 実尺を含む診断を付け、音源の差替え後も Import・保存・Cook で同じ範囲を許可する
+Result<void> validate_audio_range(IFileSystem &a_files, const AudioAsset &a_asset)
+{
+    const auto count = audio_frame_count(a_files, a_asset);
+    if (!count.has_value())
+    {
+        auto error = *count.try_error();
+        if (!error.operation.ends_with(a_asset.source.utf8()))
+        {
+            error.operation += ": " + a_asset.source.utf8();
+        }
+        return Result<void>::failure(std::move(error));
+    }
+    if (!is_valid_audio_loop(a_asset.loopStartFrame, a_asset.loopEndFrame, *count.try_value()))
+    {
+        return Result<void>::failure(
+            {ErrorCategory::InvalidArgument,
+             "Audio.clip.loop_range: " + a_asset.definition.utf8() +
+                 " start=" + std::to_string(a_asset.loopStartFrame) + " end=" + std::to_string(a_asset.loopEndFrame) +
+                 " frames=" + std::to_string(*count.try_value())});
+    }
+    return Result<void>::success();
 }
 
 /// @brief 一覧の型判定だけに必要な DDS Header を読み、画素データの転送を避ける
@@ -1655,13 +1680,16 @@ struct MaterialMap final
 {
     const char *field;
     const std::optional<std::string> &id;
-    TextureColorSpace space;
+    std::optional<TextureColorSpace> space;
 };
 
 /// @brief 呼出中だけ借用し、画像の再設定と Material 保存の両方で使う
-std::array<MaterialMap, 6> material_maps(const MaterialAsset &a_material)
+std::array<MaterialMap, 7> material_maps(const MaterialAsset &a_material, bool a_checkBaseColorSpace = true)
 {
-    return {{{"metallicRoughnessTexture", a_material.metallicRoughnessTexture, TextureColorSpace::Linear},
+    // 旧データでは Linear の Base Color も使われているため、色空間を制限するのは新規割り当てと色空間変更時のみ
+    const auto baseSpace = a_checkBaseColorSpace ? std::optional{TextureColorSpace::Srgb} : std::nullopt;
+    return {{{"baseColorTexture", a_material.baseColorTexture, baseSpace},
+             {"metallicRoughnessTexture", a_material.metallicRoughnessTexture, TextureColorSpace::Linear},
              {"normalTexture", a_material.surface.normalTexture, TextureColorSpace::Linear},
              {"emissiveTexture", a_material.surface.emissiveTexture, TextureColorSpace::Srgb},
              {"occlusionTexture", a_material.surface.occlusionTexture, TextureColorSpace::Linear},
@@ -1670,7 +1698,8 @@ std::array<MaterialMap, 6> material_maps(const MaterialAsset &a_material)
 }
 
 /// @brief 線形係数の範囲、Map の存在と種類、色空間を保存・読込時に照合する
-Result<void> verify_material_surface(const AssetCatalog &a_catalog, const MaterialAsset &a_material)
+Result<void> verify_material_surface(const AssetCatalog &a_catalog, const MaterialAsset &a_material,
+                                     bool a_checkBaseColorSpace)
 {
     if (!is_valid_surface_layers(a_material.surface.layers))
     {
@@ -1682,7 +1711,7 @@ Result<void> verify_material_surface(const AssetCatalog &a_catalog, const Materi
         return Result<void>::failure(
             {ErrorCategory::InvalidArgument, "AssetCatalog.material_metallic_roughness_texture"});
     }
-    for (const auto &map : material_maps(a_material))
+    for (const auto &map : material_maps(a_material, a_checkBaseColorSpace))
     {
         if (!map.id)
         {
@@ -1696,7 +1725,7 @@ Result<void> verify_material_surface(const AssetCatalog &a_catalog, const Materi
             error.operation += reference;
             return Result<void>::failure(std::move(error));
         }
-        if ((*texture.try_value())->isCube || (*texture.try_value())->colorSpace != map.space)
+        if ((*texture.try_value())->isCube || (map.space && (*texture.try_value())->colorSpace != *map.space))
         {
             const auto requirement = (*texture.try_value())->isCube ? ".requires_2d"
                 : map.space == TextureColorSpace::Linear ? ".requires_linear" : ".requires_srgb";
@@ -1799,18 +1828,7 @@ Result<AssetCatalog> AssetCatalog::load(IFileSystem &a_files, const Path &a_cont
         }
         for (const auto &material : catalog.m_materials)
         {
-            if (material.baseColorTexture)
-            {
-                const auto texture = catalog.texture(*material.baseColorTexture);
-                if (!texture.has_value())
-                {
-                    auto error = *texture.try_error();
-                    error.operation += ": " + material.source.utf8() + " [baseColorTexture] -> " +
-                                       *material.baseColorTexture;
-                    return Result<AssetCatalog>::failure(std::move(error));
-                }
-            }
-            const auto map = verify_material_surface(catalog, material);
+            const auto map = verify_material_surface(catalog, material, false);
             if (!map.has_value())
             {
                 return Result<AssetCatalog>::failure(*map.try_error());
@@ -2150,8 +2168,7 @@ Result<void> set_texture_color_space(IFileSystem &a_files, const Path &a_content
         const auto materials = catalog.try_value()->materials();
         for (const auto &material : materials)
         {
-            const char *field = a_colorSpace == TextureColorSpace::Linear && material.baseColorTexture == texture->assetId
-                ? "baseColorTexture" : nullptr;
+            const char *field = nullptr;
             for (const auto &map : material_maps(material))
             {
                 if (map.space != a_colorSpace && map.id == texture->assetId)
@@ -2209,7 +2226,8 @@ Result<void> update_material(IFileSystem &a_files, const Path &a_contentRoot, co
         }
         auto updated = *material;
         a_update(updated);
-        auto map = verify_material_surface(*catalog.try_value(), updated);
+        const bool hasNewBaseColor = updated.baseColorTexture != material->baseColorTexture;
+        auto map = verify_material_surface(*catalog.try_value(), updated, hasNewBaseColor);
         if (!map.has_value())
         {
             return map;
@@ -2285,7 +2303,8 @@ Result<void> set_material_properties(IFileSystem &a_files, const Path &a_content
                                      const std::array<float, 4> &a_color, std::optional<MetallicRoughness> a_values,
                                      std::optional<std::string> a_metallicRoughnessTexture,
                                      const std::optional<MaterialAlpha> *a_alphaOverride,
-                                     const MaterialSurface *a_surface)
+                                     const MaterialSurface *a_surface,
+                                     const std::optional<std::string> *a_baseColorTexture)
 {
     if (!is_valid_base_color(a_color))
     {
@@ -2304,6 +2323,10 @@ Result<void> set_material_properties(IFileSystem &a_files, const Path &a_content
         a_material.baseColor = a_color;
         a_material.metallicRoughness = a_values;
         a_material.metallicRoughnessTexture = std::move(a_metallicRoughnessTexture);
+        if (a_baseColorTexture)
+        {
+            a_material.baseColorTexture = *a_baseColorTexture;
+        }
         if (a_alphaOverride)
         {
             a_material.alphaOverride = *a_alphaOverride;
@@ -2374,6 +2397,39 @@ Result<void> set_model_lod_levels(IFileSystem &a_files, const Path &a_contentRoo
     }
 }
 
+Result<std::uint64_t> audio_frame_count(IFileSystem &a_files, const AudioAsset &a_asset)
+{
+    try
+    {
+        auto clip = open_audio_file(a_files, a_asset, {});
+        return clip.has_value() ? audio::frame_count(clip.take_value())
+                                : Result<std::uint64_t>::failure(*clip.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<std::uint64_t>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+
+Result<void> validate_audio_definition(IFileSystem &a_files, const Path &a_definition)
+{
+    try
+    {
+        const auto regular = verify_audio_path(a_files, a_definition, FileType::Regular);
+        if (!regular.has_value())
+        {
+            return Result<void>::failure(*regular.try_error());
+        }
+        const auto asset = read_audio_asset(a_files, a_definition);
+        return asset.has_value() ? validate_audio_range(a_files, *asset.try_value())
+                                 : Result<void>::failure(*asset.try_error());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
+    }
+}
+
 Result<AudioAsset> import_audio(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_source,
                                 std::string_view a_assetId, std::uint64_t a_loopStartFrame,
                                 std::uint64_t a_loopEndFrame)
@@ -2414,7 +2470,9 @@ Result<AudioAsset> import_audio(IFileSystem &a_files, const Path &a_contentRoot,
         { return a_asset.source.utf8() == a_source.utf8(); });
         if (existing != catalog.audio.end())
         {
-            return Result<AudioAsset>::success(*existing);
+            const auto valid = validate_audio_range(a_files, *existing);
+            return valid.has_value() ? Result<AudioAsset>::success(*existing)
+                                     : Result<AudioAsset>::failure(*valid.try_error());
         }
         if (find_asset(catalog.audio, a_assetId) || find_asset(catalog.textures, a_assetId) ||
             find_asset(catalog.materials, a_assetId) || find_asset(catalog.models, a_assetId) ||
@@ -2438,10 +2496,10 @@ Result<AudioAsset> import_audio(IFileSystem &a_files, const Path &a_contentRoot,
         {
             return Result<AudioAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.audio_source"});
         }
-        const auto clip = open_audio_file(a_files, *parsed.try_value(), {});
-        if (!clip.has_value())
+        const auto valid = validate_audio_range(a_files, *parsed.try_value());
+        if (!valid.has_value())
         {
-            return Result<AudioAsset>::failure(*clip.try_error());
+            return Result<AudioAsset>::failure(*valid.try_error());
         }
         const auto published = publish_metadata(a_files, *definition.try_value(), a_assetId, contents);
         return published.has_value() ? std::move(parsed) : Result<AudioAsset>::failure(*published.try_error());
@@ -2479,6 +2537,11 @@ Result<AudioAsset> set_audio_loop(IFileSystem &a_files, const AudioAsset &a_asse
         }
         asset.loopStartFrame = a_loopStartFrame;
         asset.loopEndFrame = a_loopEndFrame;
+        const auto valid = validate_audio_range(a_files, asset);
+        if (!valid.has_value())
+        {
+            return Result<AudioAsset>::failure(*valid.try_error());
+        }
         const auto base = asset.definition.parent();
         const auto relative = std::string_view(asset.source.utf8()).substr(
             base.utf8().size() + (base.utf8().ends_with('/') ? 0u : 1u));
@@ -2492,22 +2555,28 @@ Result<AudioAsset> set_audio_loop(IFileSystem &a_files, const AudioAsset &a_asse
         return Result<AudioAsset>::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
     }
 }
-Result<EffectAsset> create_effect_asset(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_file,
-                                       std::string_view a_assetId)
+
+namespace
 {
-    using effectResult = Result<EffectAsset>;
+/// @brief Material・Effect の新規作成時に配置先と ID を共通検証し、既定値を上書きなしで公開する
+template <typename Asset>
+Result<Asset> create_definition(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_file,
+                                std::string_view a_assetId, std::string_view a_extension,
+                                std::string (*a_serialize)(const Asset &))
+{
+    using assetResult = Result<Asset>;
     try
     {
-        if (!a_contentRoot.is_absolute() || !a_file.is_absolute() || !has_extension(a_file, ".cuefx") ||
+        if (!a_contentRoot.is_absolute() || !a_file.is_absolute() || !has_extension(a_file, a_extension) ||
             !is_valid_asset_id(a_assetId))
         {
-            return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.create_arguments"});
+            return assetResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.create_arguments"});
         }
         const auto &root = a_contentRoot.utf8();
         const auto prefix = root.ends_with('/') ? root : root + '/';
         if (!a_file.utf8().starts_with(prefix) || a_file.utf8().size() <= prefix.size())
         {
-            return effectResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.outside_root"});
+            return assetResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.outside_root"});
         }
         // 選んだフォルダが Link へ差し替わっていれば、Asset を Content の外へ書き出さない
         for (auto parent = a_file.parent();; parent = parent.parent())
@@ -2515,11 +2584,11 @@ Result<EffectAsset> create_effect_asset(IFileSystem &a_files, const Path &a_cont
             auto info = a_files.stat(parent);
             if (!info.has_value())
             {
-                return effectResult::failure(*info.try_error());
+                return assetResult::failure(*info.try_error());
             }
             if (!*info.try_value() || (*info.try_value())->type != FileType::Directory)
             {
-                return effectResult::failure({ErrorCategory::InvalidArgument, "EffectAsset.parent:" + parent.utf8()});
+                return assetResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.parent:" + parent.utf8()});
             }
             if (parent.utf8() == root)
             {
@@ -2529,25 +2598,38 @@ Result<EffectAsset> create_effect_asset(IFileSystem &a_files, const Path &a_cont
         const auto entries = scan_catalog(a_files, a_contentRoot);
         if (!entries.has_value())
         {
-            return effectResult::failure(*entries.try_error());
+            return assetResult::failure(*entries.try_error());
         }
         const auto &catalog = *entries.try_value();
         if (find_asset(catalog.effects, a_assetId) || find_asset(catalog.textures, a_assetId) ||
             find_asset(catalog.materials, a_assetId) || find_asset(catalog.models, a_assetId) ||
             find_asset(catalog.tables, a_assetId) || find_asset(catalog.audio, a_assetId))
         {
-            return effectResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
+            return assetResult::failure({ErrorCategory::InvalidArgument, "AssetCatalog.duplicate_id"});
         }
-        EffectAsset effect{std::string(a_assetId), a_file};
-        const auto text = serialize_effect_asset(effect);
+        Asset asset{std::string(a_assetId), a_file};
+        const auto text = a_serialize(asset);
         const auto published = publish_metadata(a_files, a_file, a_assetId, text);
-        return published.has_value() ? effectResult::success(std::move(effect))
-                                     : effectResult::failure(*published.try_error());
+        return published.has_value() ? assetResult::success(std::move(asset))
+                                     : assetResult::failure(*published.try_error());
     }
     catch (const std::bad_alloc &)
     {
-        return effectResult::failure({ErrorCategory::PlatformFailure, "EffectAsset.allocation"});
+        return assetResult::failure({ErrorCategory::PlatformFailure, "AssetCatalog.allocation"});
     }
+}
+} // namespace
+
+Result<MaterialAsset> create_material_asset(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_file,
+                                           std::string_view a_assetId)
+{
+    return create_definition(a_files, a_contentRoot, a_file, a_assetId, ".cuemat", serialize_material_asset);
+}
+
+Result<EffectAsset> create_effect_asset(IFileSystem &a_files, const Path &a_contentRoot, const Path &a_file,
+                                       std::string_view a_assetId)
+{
+    return create_definition(a_files, a_contentRoot, a_file, a_assetId, ".cuefx", serialize_effect_asset);
 }
 
 Result<void> save_effect_module_library(IFileSystem &a_files, const Path &a_path,

@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include <Assets/AssetId.h>
 #include <Assets/BuiltinMesh.h>
 #include <Assets/DiffuseIbl.h>
 #include <Assets/SceneAssetFormat.h>
@@ -20,7 +21,6 @@
 
 namespace cue
 {
-class AssetId;
 class AssetPack;
 class IFileSystem;
 
@@ -245,6 +245,13 @@ struct SceneDescriptor final
     std::optional<SceneSkyboxDescriptor> skybox;
 };
 
+/// @brief Pack の索引は組み込み Mesh を除き、追加 Scene の描画準備は音声と Skybox を除く
+enum class SceneDependencyUsage
+{
+    Pack,
+    Streaming,
+};
+
 /// @brief 検証済みで不変の Scene 定義を所有する。World / Editor / File Handle は保持しない
 /// 借用は破棄・Move・代入まで有効。公開後の読み取り・Serialize は複数 Thread から利用できる
 class Scene final
@@ -265,6 +272,9 @@ class Scene final
     /// 入力は呼出中だけ借用する。返された Scene は本文や索引の寿命に依存しない
     [[nodiscard]] static Result<Scene> parse_packed(std::span<const std::byte> a_bytes, const AssetId &a_id,
                                                     std::span<const AssetId> a_dependencies);
+    /// @brief Scene または Prefab の直接依存を型付き ID ごとにまとめて返す。Script の動的参照は含めない
+    /// 結果は Scene から独立して所有でき、失敗時は途中の一覧を返さない
+    [[nodiscard]] Result<std::vector<AssetId>> direct_dependencies(SceneDependencyUsage a_usage) const;
     /// @brief round-trip 可能な UTF-8 を所有文字列で返す。外部出力はせず、保存側が replace_file を利用する
     [[nodiscard]] Result<std::string> serialize() const;
     /// @brief Scene が所有する永続設定を読み取り専用で借用する

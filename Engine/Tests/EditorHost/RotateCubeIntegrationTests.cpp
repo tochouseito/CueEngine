@@ -13,6 +13,8 @@
 #include <thread>
 #include <utility>
 
+#include <Assets/AssetCatalog.h>
+#include <Assets/AssetPack.h>
 #include <Assets/DataTable.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12RenderDevice.h>
@@ -31,6 +33,9 @@ constexpr float k_editedX = 0.25f;
 constexpr std::string_view k_itemsId = "a88ba95e-8404-4a94-bcba-bc254148d401";
 constexpr std::string_view k_namesId = "a88ba95e-8404-4a94-bcba-bc254148d402";
 constexpr std::string_view k_enemiesId = "a88ba95e-8404-4a94-bcba-bc254148d403";
+constexpr std::string_view k_testMaterial = "42fbe8a8-3fea-4a95-88a2-036674cc5161";
+constexpr std::string_view k_testTexture = "2181d4af-2340-4915-88a2-4e3febc71a1b";
+constexpr std::string_view k_extraMaterial = "d14be229-5030-47cb-b494-fc2bedacc06f";
 
 #define CHECK(...)                                                                                                     \
     do                                                                                                                 \
@@ -307,8 +312,59 @@ bool observe_rotation(cue::EditorHost &a_host, std::string_view a_id, bool a_isD
                        });
 }
 
+/// @brief Asset 編集の指定・解除・再指定を経て再読込した参照を検査する
+bool prepare_material(cue::IFileSystem &a_files, const cue::Path &a_root)
+{
+    const auto png = a_root.join("Color.png");
+    const auto file = a_root.join("Authored.cuemat");
+    if (!succeeded(png) || !succeeded(file) ||
+        !succeeded(cue::import_texture(a_files, a_root, *png.try_value(), k_testTexture)) ||
+        !succeeded(cue::create_material_asset(a_files, a_root, *file.try_value(), k_testMaterial)))
+    {
+        return false;
+    }
+    for (const bool assigned : {true, false, true})
+    {
+        std::optional<std::string> map;
+        if (assigned)
+        {
+            map.emplace(k_testTexture);
+        }
+        if (!succeeded(cue::set_material_properties(a_files, a_root, *file.try_value(), {1, 1, 1, 1}, {}, {},
+                                                     nullptr, nullptr, &map)))
+        {
+            return false;
+        }
+        const auto catalog = cue::AssetCatalog::load(a_files, a_root);
+        if (!succeeded(catalog))
+        {
+            return false;
+        }
+        const auto material = catalog.try_value()->material(k_testMaterial);
+        if (!succeeded(material) || (*material.try_value())->baseColorTexture != map)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// @brief Play 子プロセスから受信した実際の描画データを調べる
+bool check_authoring(const cue::PlayViewSnapshot *a_view)
+{
+    if (!a_view || !a_view->render.camera || a_view->render.objects.size() != 1 ||
+        a_view->render.objects.front().materialId != k_testMaterial || a_view->transforms.size() != 4097)
+    {
+        return false;
+    }
+    const auto &camera = *a_view->render.camera;
+    return std::abs(camera.verticalFovRadians - cue::math::degrees_to_radians(50.0f)) < 0.00001f &&
+           camera.nearClip == 0.25f && camera.farClip == 200.0f;
+}
+
 /// @brief Inspector と同じ編集経路で Transform とテーブル参照を割り当て、Scene に保存する
-std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, bool a_testTables)
+std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, bool a_testTables,
+                      bool a_authoring)
 {
     const auto *sceneFile = a_project.startup_scene_file();
     if (!sceneFile)
@@ -325,6 +381,16 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, 
     if (cube == objects.end() || !cube->transform || !cube->mesh || cube->scripts.empty())
     {
         return {};
+    }
+    std::string cameraId;
+    if (a_authoring)
+    {
+        const auto camera = std::ranges::find(objects, "Camera", &cue::SceneObjectDescriptor::name);
+        if (objects.size() != 4097 || camera == objects.end() || !camera->camera)
+        {
+            return {};
+        }
+        cameraId = camera->objectId;
     }
     const auto id = cube->objectId;
     auto transform = *cube->transform;
@@ -343,6 +409,15 @@ std::string edit_cube(cue::IFileSystem &a_files, const cue::Project &a_project, 
         !succeeded(editor.preview_transform(transform)) || !succeeded(editor.commit_transform_edit()))
     {
         return {};
+    }
+    if (a_authoring)
+    {
+        const cue::SceneCameraDescriptor projection{cue::math::degrees_to_radians(50.0f), 0.25f, 200.0f};
+        if (!succeeded(editor.set_material(id, k_testMaterial)) ||
+            !succeeded(editor.set_component_values(cameraId, projection)))
+        {
+            return {};
+        }
     }
     if (a_testTables)
     {
@@ -372,15 +447,29 @@ int wmain(int a_count, wchar_t **a_arguments)
     const bool rig = noIk || (a_count == 7 && std::wstring_view(a_arguments[6]) == L"--rig");
     const bool skin = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--skinned-shadow";
     const bool animation = rig || skin || (a_count == 7 && std::wstring_view(a_arguments[6]) == L"--animation");
-    CHECK(a_count == 6 || testTables || animation);
+    const bool testPackage = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--package";
+    const bool authoring = a_count == 7 && std::wstring_view(a_arguments[6]) == L"--authoring";
+    CHECK(a_count == 6 || testTables || animation || testPackage || authoring);
     const auto projectFile = argument_path(a_arguments[1]);
     CHECK(projectFile.is_absolute());
     auto files = cue::create_windows_file_system();
     CHECK(succeeded(files));
     auto project = cue::Project::load(**files.try_value(), projectFile);
-    CHECK(succeeded(project) && project.try_value()->descriptor().scriptMode == cue::ProjectScriptMode::NativeCpp);
+    CHECK(succeeded(project) && project.try_value()->descriptor().scriptMode == cue::ProjectScriptMode::CueRuntime);
     auto &fileSystem = **files.try_value();
     const auto &contentRoot = project.try_value()->content_directory();
+    if (testPackage)
+    {
+        // Scene から参照されないため、明示指定したときだけ製品で読める材質
+        auto path = contentRoot.join("Extra.cuemat");
+        const auto text = "version=1\nassetId=" + std::string(k_extraMaterial) +
+                          "\ntype=Material\nbaseColor=0.5,0.25,0.125,1.0\n";
+        CHECK(succeeded(path) && succeeded(fileSystem.write_all(*path.try_value(), std::as_bytes(std::span(text)))));
+    }
+    if (authoring)
+    {
+        CHECK(prepare_material(fileSystem, contentRoot));
+    }
     const auto itemsCsv = contentRoot.join("Data/Items.csv");
     const auto enemiesCsv = contentRoot.join("Data/Enemies.csv");
     if (testTables)
@@ -393,7 +482,7 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(succeeded(cue::import_data_table(fileSystem, contentRoot, *enemiesCsv.try_value(), k_enemiesId, k_namesId)));
     }
     // 骨格検証では入力済みの 2 体を保ち、Cube 用の編集を加えない
-    const auto id = animation ? std::string("Animation") : edit_cube(fileSystem, *project.try_value(), testTables);
+    const auto id = animation ? std::string("Animation") : edit_cube(fileSystem, *project.try_value(), testTables, authoring);
     CHECK(!id.empty());
 
     auto builder = cue::create_windows_game_build_service(
@@ -432,6 +521,33 @@ int wmain(int a_count, wchar_t **a_arguments)
                (!host.script_status() || !host.script_status()->isBusy);
     };
     CHECK(wait_editor(host, readyForBuild, 120s));
+    if (testPackage)
+    {
+        const auto checkPlan = [&](bool a_included)
+        {
+            if (!wait_editor(host, [&] { return host.asset_plan_status() && !host.asset_plan_status()->isBusy; }, 60s))
+            {
+                return false;
+            }
+            const auto &status = *host.asset_plan_status();
+            if (!status.plan)
+            {
+                std::fprintf(stderr, "Asset plan: %s\n", status.error.c_str());
+                return false;
+            }
+            const auto &entries = status.plan->entries;
+            const auto entry = std::ranges::find(entries, k_extraMaterial, &cue::AssetPackageEntry::assetId);
+            return entry != entries.end() && entry->isExplicit == a_included && entry->isIncluded == a_included &&
+                   entry->reason == (a_included ? "explicit" : "unused") && entry->referrers.empty();
+        };
+        // Project 切替直後は IDE 用 Configure が同じ Build 排他を保持していることがある
+        CHECK(wait_editor(host, [&] { return host.can_open_project(); }, 120s));
+        CHECK(succeeded(host.request_asset_plan()));
+        CHECK(!host.request_asset_plan().has_value());
+        CHECK(checkPlan(false));
+        CHECK(succeeded(host.request_asset_plan(cue::PackageInclusionChange{std::string(k_extraMaterial), true})));
+        CHECK(checkPlan(true));
+    }
     const auto saved = host.read_preview_transform(id);
     if (!animation)
     {
@@ -597,9 +713,36 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(finished && independent && paused && resumed && blend && action && returned);
         return 0;
     }
+    if (testTables)
+    {
+        // 子プロセスが不正な割当を拒否した後でも、設定を直せば同じ Editor から再生できる
+        const auto inputFile = contentRoot.join("InputSettings.cueinput");
+        CHECK(succeeded(inputFile));
+        constexpr std::string_view invalidInput = "formatVersion=2\n";
+        constexpr std::string_view validInput = "formatVersion=1\nSpace=Space,1,0\n";
+        CHECK(succeeded(fileSystem.replace_file(*inputFile.try_value(), std::as_bytes(std::span(invalidInput)))));
+        CHECK(succeeded(host.start_play()));
+        CHECK(wait_editor(host, [&] { return host.play_state() == cue::PlayState::Failed; }));
+        CHECK(!host.play_view_snapshot());
+        CHECK(succeeded(fileSystem.replace_file(*inputFile.try_value(), std::as_bytes(std::span(validInput)))));
+    }
     CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, testTables ? 0.12f : k_editedX));
+    CHECK(!authoring || check_authoring(host.play_view_snapshot()));
     CHECK(succeeded(host.stop_play()) && waitStopped());
     std::puts("Editor Play rotation passed");
+    if (authoring)
+    {
+        // Debug Play が復元後に削除する前に、製品用の保存先を変更していないことも確認する
+        auto local = fileSystem.local_data_directory();
+        CHECK(succeeded(local));
+        const auto relative = project.try_value()->descriptor().projectId + "/7.cuesave";
+        const auto playPath = local.try_value()->join("CuePlaySaves/" + relative);
+        const auto productPath = local.try_value()->join("CueSaves/" + relative);
+        CHECK(succeeded(playPath) && succeeded(productPath));
+        const auto play = fileSystem.exists(*playPath.try_value());
+        const auto product = fileSystem.exists(*productPath.try_value());
+        CHECK(succeeded(play) && *play.try_value() && succeeded(product) && !*product.try_value());
+    }
     if (testTables)
     {
         constexpr std::string_view updatedItems = "id,name_key,attack,price\niron_sword,item.iron_sword.name,15,300\n";
@@ -614,9 +757,29 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, 0.15f));
         CHECK(succeeded(host.stop_play()) && waitStopped());
         std::puts("Editor Play table reimport passed: item attack 12 -> 15 and enemy HP 32 -> 35 with bilingual names");
+
+        // CSV だけを更新すると Play と Cook の両方が拒否し、再取り込み後は同じ参照から新しい値を読める
+        constexpr std::string_view nextItems = "id,name_key,attack,price\niron_sword,item.iron_sword.name,17,300\n";
+        constexpr std::string_view nextEnemies =
+            "id,name_key,hp,attack,attack_interval_ms\nslime,enemy.slime.name,37,3,750\n";
+        CHECK(succeeded(fileSystem.replace_file(*itemsCsv.try_value(), std::as_bytes(std::span(nextItems)))));
+        CHECK(succeeded(fileSystem.replace_file(*enemiesCsv.try_value(), std::as_bytes(std::span(nextEnemies)))));
+        CHECK(succeeded(host.start_play()));
+        CHECK(wait_editor(host, [&] { return host.play_state() == cue::PlayState::Failed; }));
+        CHECK(!host.play_view_snapshot());
+        const auto stale = cue::cook_data_tables(fileSystem, contentRoot);
+        CHECK(!stale.has_value() && stale.try_error()->operation.find("Items.csv") != std::string::npos &&
+              stale.try_error()->operation.find("Reimport Table") != std::string::npos);
+        CHECK(succeeded(host.import_table_csv(*itemsCsv.try_value())));
+        CHECK(succeeded(host.import_table_csv(*enemiesCsv.try_value())));
+        CHECK(succeeded(host.start_play()) && observe_rotation(host, id, false, 0.17f));
+        CHECK(succeeded(host.stop_play()) && waitStopped());
+        std::puts("Play and Cook rejected stale CSV files. Play read attack 17 and HP 37 after reimport.");
     }
 
-    CHECK(succeeded(host.debug_play()) && observe_rotation(host, id, true, testTables ? 0.15f : k_editedX));
+    const auto debugX = authoring ? 0.5f : (testTables ? 0.17f : k_editedX);
+    CHECK(succeeded(host.debug_play()) && observe_rotation(host, id, true, debugX));
+    CHECK(!authoring || check_authoring(host.play_view_snapshot()));
     CHECK(succeeded(host.stop_play()) && waitStopped());
     const auto afterPlay = host.read_preview_transform(id);
     CHECK(succeeded(afterPlay) && afterPlay.try_value()->position == saved.try_value()->position &&
@@ -638,6 +801,26 @@ int wmain(int a_count, wchar_t **a_arguments)
                           return status && status->purpose == cue::GameBuildPurpose::App &&
                                  status->state == cue::GameBuildState::Succeeded;
                       }, 600s));
+    if (authoring)
+    {
+        const auto path = host.game_build_status()->outputDirectory.join(cue::k_gameAssetPack);
+        CHECK(succeeded(path));
+        auto pack = cue::AssetPack::open(fileSystem, *path.try_value());
+        CHECK(succeeded(pack));
+        const auto material = pack.try_value()->read_material(k_testMaterial, {});
+        CHECK(succeeded(material) && material.try_value()->baseColorTexture == k_testTexture);
+        const auto image = pack.try_value()->read_texture(k_testTexture);
+        CHECK(succeeded(image) && image.try_value()->width == 1 && image.try_value()->height == 1);
+        std::puts("Play/Debug Play save restore, camera, object 4097 and packaged Base Color passed");
+    }
+    if (testPackage)
+    {
+        // 一覧の表示だけでなく、出荷先に書かれた実際の Pack の内容を照合する
+        auto path = host.game_build_status()->outputDirectory.join(cue::k_gameAssetPack);
+        CHECK(succeeded(path));
+        auto pack = cue::AssetPack::open(fileSystem, *path.try_value());
+        CHECK(succeeded(pack) && succeeded(pack.try_value()->read_material(k_extraMaterial, {})));
+    }
     CHECK(succeeded(host.shutdown()));
     std::puts("Editor Release App build passed");
     return 0;

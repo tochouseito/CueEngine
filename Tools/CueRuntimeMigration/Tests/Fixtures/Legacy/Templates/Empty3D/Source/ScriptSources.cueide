@@ -1,0 +1,3 @@
+formatVersion=2
+script.game.Empty=EmptyBehaviour.cpp
+registration.game.Empty=EmptyBehaviour

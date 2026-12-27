@@ -4,6 +4,7 @@
 #include <map>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -36,6 +37,8 @@ class SceneStreaming final
     [[nodiscard]] std::optional<float> clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept;
     /// @brief 起動世代と追加 Scene が所有する定義を次の advance まで借用する
     [[nodiscard]] const EffectResource *effect(std::string_view a_id) const noexcept;
+    /// @brief Scene の保持中は読込済み定義を優先し、Play の未解決分は子孫も Session に固定する
+    [[nodiscard]] Result<std::span<const EffectEmitterDesc>> effect_nodes(std::string_view a_assetId);
     /// @brief 公開済みの Sprite に対する所有参照を返す。未読込なら空
     [[nodiscard]] std::shared_ptr<const TextureResource> sprite(std::string_view a_id) const noexcept;
     /// @brief 完了した I/O を確認し、構造公開・回収を World 更新前に確定する
@@ -122,6 +125,8 @@ class SceneStreaming final
     AssetSet m_startupAssets;
     AssetSet m_published;
     std::map<std::uint64_t, Request> m_requests;
+    // Script の初期化時から描画・音声と同じ定義を再利用し、Frame ごとの再読込を避ける
+    std::map<std::string, std::vector<EffectEmitterDesc>, std::less<>> m_effectTemplates;
     struct PreparedAssets final
     {
         const Request *request;

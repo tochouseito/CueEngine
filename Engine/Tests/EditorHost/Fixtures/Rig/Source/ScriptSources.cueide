@@ -1,3 +1,3 @@
 formatVersion=2
-script.game.DirectionalLightsCamera=DirectionalLightsCamera.cpp
+script.game.DirectionalLightsCamera=DirectionalLightsCamera.cs
 registration.game.DirectionalLightsCamera=DirectionalLightsCamera

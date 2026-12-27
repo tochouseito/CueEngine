@@ -148,7 +148,7 @@ bool make_project(cue::IFileSystem &a_files, const cue::Path &a_root, std::strin
     const auto descriptor =
         std::string(a_isWrongVersion ? "formatVersion=2\nengineVersion=999.0.0\n" : "formatVersion=1\n") +
         "projectId=" + std::string(a_id) + "\nname=" + std::string(a_name) +
-        "\napplicationName=SwitchFixture\nsourceRoot=Source\ncontentRoot=Content\n"
+        "\napplicationName=SwitchFixture\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\n"
         "startupScene=Scenes/Start.cuescene\n" +
         std::string(a_hasGameTarget ? "gameTarget=SwitchFixtureGame\n" : "");
     return write(a_files, joined(a_root, "Source/CMakeLists.txt"), "# Project switch fixture\n") &&
@@ -264,9 +264,9 @@ int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     observedBuild->current.state = cue::GameBuildState::Succeeded;
     // Source の作成は文書や製品 Target を変更せず、同名作成と不正名を拒否する
     CHECK(write(files, joined(firstRoot, "Source/CMakeLists.txt"), "cue_add_game_scripts(SwitchFixtureGame)\n"));
-    CHECK(write(files, joined(firstRoot, "Source/Existing.cpp"), "// Existing script\n"));
+    CHECK(write(files, joined(firstRoot, "Source/Existing.cs"), "// Existing script\n"));
     CHECK(write(files, joined(firstRoot, "Source/ScriptSources.cueide"),
-                "formatVersion=2\nscript.game.Existing=Existing.cpp\nregistration.game.Existing=Existing\n"));
+                "formatVersion=2\nscript.game.Existing=Existing.cs\nregistration.game.Existing=Existing\n"));
     CHECK(host.request_script_creation("CreatedScript").has_value());
     CHECK(observedBuild->configureRequests == 2);
     CHECK(observedBuild->current.purpose == cue::GameBuildPurpose::IdeProject);
@@ -276,15 +276,15 @@ int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     CHECK(!host.request_script_creation("CreatedScript").has_value());
     CHECK(!host.request_script_creation("../Escape").has_value());
     CHECK(observedBuild->configureRequests == 2);
-    CHECK(read(files, joined(firstRoot, "Source/CreatedScript.cpp")).find("CUE_DEFINE_SCRIPT(CreatedScript") !=
+    CHECK(read(files, joined(firstRoot, "Source/CreatedScript.cs")).find("class CreatedScript : Behaviour") !=
           std::string::npos);
     // 構成生成を開始できない場合にも確定した Script と登録を保持する
     observedBuild->failConfigure = true;
     CHECK(host.request_script_creation("SavedScript").has_value());
     CHECK(observedBuild->configureRequests == 3);
-    CHECK(read(files, joined(firstRoot, "Source/ScriptSources.cueide")).find("script.game.SavedScript=SavedScript.cpp") !=
+    CHECK(read(files, joined(firstRoot, "Source/ScriptSources.cueide")).find("script.game.SavedScript=SavedScript.cs") !=
           std::string::npos);
-    CHECK(read(files, joined(firstRoot, "Source/SavedScript.cpp")).find("CUE_DEFINE_SCRIPT(SavedScript") !=
+    CHECK(read(files, joined(firstRoot, "Source/SavedScript.cs")).find("class SavedScript : Behaviour") !=
           std::string::npos);
     observedBuild->failConfigure = false;
     auto afterConfiguration = host.scene()->serialize();
@@ -293,6 +293,18 @@ int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     // 不正な候補の失敗は現在の Project、Document、Build 結果を変更しない
     CHECK(!host.request_open_project(joined(brokenRoot, "Project.cueproj")).has_value());
     CHECK(!host.request_open_project(joined(wrongRoot, "Project.cueproj")).has_value());
+    // 旧方式への切替は開いている Project と編集内容を破棄する前に拒否する
+    const auto legacyFile = joined(wrongRoot, "Legacy.cueproj");
+    auto descriptor = read(files, first);
+    descriptor.erase(descriptor.find("scriptMode="), std::string_view("scriptMode=cue-runtime\n").size());
+    for (const auto *mode : {"", "scriptMode=native-cpp\n"})
+    {
+        CHECK(write(files, legacyFile, descriptor + mode));
+        auto denied = host.request_open_project(legacyFile);
+        CHECK(!denied.has_value() && denied.try_error()->operation == "EditorHost.script_migration_required");
+        CHECK(host.project() && host.project()->file().utf8() == first.utf8());
+        CHECK(read(files, legacyFile) == descriptor + mode);
+    }
     CHECK(!host.request_open_project(joined(fixture.root, "Missing.cueproj")).has_value());
     observedFiles->failedFilename = "Start.cuescene";
     CHECK(!host.request_open_project(second).has_value());

@@ -131,7 +131,7 @@ function(cue_resolve_project_directory a_root a_relative a_key a_output)
 endfunction()
 
 # Source の一覧と依存はゲーム側 CMake の一箇所に置き、DLL / Static に共用する
-function(cue_add_game_module a_target)
+function(_cue_link_runtime_module a_target)
     cmake_parse_arguments(PARSE_ARGV 1 taskGame "" "" "SOURCES;LIBRARIES")
     cue_validate_game_target("${a_target}")
     if(NOT DEFINED _CUE_GAME_TARGET OR NOT "${a_target}" STREQUAL "${_CUE_GAME_TARGET}")
@@ -240,8 +240,10 @@ function(cue_add_game_project a_file)
     elseif(DEFINED task_engineVersion)
         message(FATAL_ERROR "Cue engineVersion requires formatVersion 2")
     endif()
-    # 未記載の旧 Project も現在の Native C++ ビルド経路を利用する
-    if("scriptMode" IN_LIST taskSeen AND NOT task_scriptMode STREQUAL "native-cpp")
+    # 旧 Project は登録・移行専用。ユーザーの Source/CMakeLists.txt を実行する前に停止する
+    if(NOT "scriptMode" IN_LIST taskSeen OR task_scriptMode STREQUAL "native-cpp")
+        message(FATAL_ERROR "CueRuntime migration required. Open the original with its previous SDK or migrate a copy.")
+    elseif(NOT task_scriptMode STREQUAL "cue-runtime")
         message(FATAL_ERROR "Cue project scriptMode is unsupported: ${task_scriptMode}")
     endif()
     string(LENGTH "${task_projectId}" taskIdLength)
@@ -306,7 +308,8 @@ function(cue_add_game_project a_file)
         cue_validate_generated_directory("${taskBinary}/Manifest/${taskConfiguration}")
     endforeach()
     add_subdirectory("${taskSource}" "${taskBinary}")
-    if(NOT TARGET "${task_gameTarget}" OR NOT TARGET "${task_gameTarget}.Static")
+    if(NOT TARGET "${task_gameTarget}" OR NOT TARGET "${task_gameTarget}.Static"
+       OR NOT TARGET "${task_gameTarget}.CueRuntime")
         message(FATAL_ERROR "Cue gameTarget is not declared by Source/CMakeLists.txt: ${task_gameTarget}")
     endif()
     get_target_property(taskDynamicType "${task_gameTarget}" TYPE)
@@ -501,7 +504,7 @@ function(cue_load_game_app_settings a_root a_defaultTitle a_defaultExe a_title a
         endif()
         if(taskSettingsVersion GREATER_EQUAL 6)
             # 設定本文を CMake 式として評価せず、数値だけの一行で製品へ渡す
-            if(NOT taskPostLine MATCHES "^postProcess=([1234],[-0-9eE+.,]+)\n$")
+            if(NOT taskPostLine MATCHES "^postProcess=([1-5],[-0-9eE+.,]+)\n$")
                 message(FATAL_ERROR "Invalid Cue App post-process settings")
             endif()
             set(taskPostProcess "${CMAKE_MATCH_1}")
@@ -511,8 +514,15 @@ function(cue_load_game_app_settings a_root a_defaultTitle a_defaultExe a_title a
             if((taskPostVersion EQUAL 1 AND NOT taskPostValueCount EQUAL 28) OR
                (taskPostVersion EQUAL 2 AND NOT taskPostValueCount EQUAL 32) OR
                (taskPostVersion EQUAL 3 AND NOT taskPostValueCount EQUAL 37) OR
-               (taskPostVersion EQUAL 4 AND NOT taskPostValueCount EQUAL 66))
+               (taskPostVersion EQUAL 4 AND NOT taskPostValueCount EQUAL 66) OR
+               (taskPostVersion EQUAL 5 AND NOT taskPostValueCount EQUAL 73))
                 message(FATAL_ERROR "Invalid Cue App post-process field count")
+            endif()
+            # 全版共通の露出は構成時にも検出する。全項目の型・値域は配布前に C++ で検証する
+            list(GET taskPostValues 1 taskExposure)
+            if(NOT taskExposure MATCHES "^-?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$" OR
+               taskExposure LESS -12 OR taskExposure GREATER 12)
+                message(FATAL_ERROR "Invalid Cue App post-process exposure")
             endif()
         elseif(NOT taskPostLine STREQUAL "")
             message(FATAL_ERROR "Cue App post-processing requires build settings formatVersion=6")

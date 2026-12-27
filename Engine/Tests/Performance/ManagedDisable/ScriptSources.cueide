@@ -1,0 +1,5 @@
+formatVersion=2
+script.probe.Driver=Driver.cs
+registration.probe.Driver=Driver
+script.probe.Worker=Worker.cs
+registration.probe.Worker=Worker

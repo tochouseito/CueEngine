@@ -31,6 +31,8 @@
 
 namespace cue
 {
+struct AssetPackagePlan;
+
 /// @brief UI が要求する操作。Native Dialog / World / FileSystem の実行は Host と Editor が担当する
 enum class EditorActionKind
 {
@@ -119,6 +121,9 @@ enum class EditorActionKind
     SetSceneSkybox,
     LoadAnimationRetarget,
     SaveAnimationRetarget,
+    RefreshAssetPlan,
+    SetPackageInclusion,
+    CreateMaterial,
 };
 
 /// @brief 転送元の Model 本体を保持せず、Inspector の対応編集に必要な骨名だけを公開する
@@ -167,6 +172,7 @@ struct EditorAction final
     TextureColorSpace textureColorSpace = TextureColorSpace::Srgb;
     std::array<float, 4> materialBaseColor{};
     std::optional<MetallicRoughness> materialMetallicRoughness;
+    std::optional<std::string> baseColorTexture;
     std::optional<std::string> metallicRoughnessTexture;
     std::optional<MaterialAlpha> materialAlphaOverride;
     std::uint64_t loopEndFrame = 0;
@@ -179,6 +185,8 @@ struct EditorAction final
     MaterialSurface materialSurface;
     std::string recoverySlot;
     std::optional<AnimationRetarget> retarget;
+    std::string packageAssetId;
+    bool includeInPackage = false;
 };
 
 /// @brief Scene View で最後にクリックした三角形のワールド座標と幾何法線
@@ -210,6 +218,12 @@ struct EditorBuildContext final
     std::string_view defaultWindowTitle;
     std::string_view defaultExecutableName;
     bool canEditAppSettings = false;
+    // 一覧は draw 中だけ借用する。Host は内容の更新ごとに世代を進める
+    const AssetPackagePlan *assetPlan = nullptr;
+    bool isAssetPlanBusy = false;
+    std::string_view assetPlanError;
+    bool canRefreshAssetPlan = false;
+    std::uint64_t assetPlanRevision = 0;
 };
 
 /// @brief IDE / Script 操作の表示値。Source の解決や外部 Process 操作は Host へ要求する
@@ -225,6 +239,8 @@ struct EditorScriptContext final
     bool isDebuggerAttached = false;
     std::uint32_t processId = 0;
     std::string_view statusText;
+    std::span<const std::string> logHistory;
+    std::uint64_t droppedLogs = 0;
     GameBuildConfiguration configuration = GameBuildConfiguration::Development;
     bool canSelectConfiguration = false;
     bool isBuildRequired = false;
@@ -367,6 +383,8 @@ struct EditorUiContext final
     std::span<const EditorScriptReferenceChoice> scriptReferences;
     std::span<const DataTableAsset> dataTables;
     std::span<const AudioAsset> audioClips;
+    // 編集を開くときだけ Host が同期取得する。毎 Frame 全音源を展開しない
+    std::function<Result<std::uint64_t>(const AudioAsset &)> audioFrameCount;
     std::span<const EffectAsset> effects;
     EffectModuleLibrary *effectLibrary = nullptr;
     std::uint64_t effectTextureId = 0;

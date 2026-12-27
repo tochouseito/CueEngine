@@ -139,6 +139,16 @@ int test_instances_and_handles()
     auto replacement = world->create_entity(a, "cube-id", "Cube");
     CUE_WORLD_CHECK(replacement.has_value() && replacement.try_value()->index == stale.index &&
                     replacement.try_value()->generation != stale.generation);
+    // Slot を再利用しても生成順に並び替えず、Scene 指定時にも同じ順序の部分列を返す
+    const auto allEntities = world->entities();
+    const auto secondEntities = world->entities(b);
+    CUE_WORLD_CHECK(allEntities.has_value() && allEntities.try_value()->size() == 3);
+    CUE_WORLD_CHECK(secondEntities.has_value() && secondEntities.try_value()->size() == 2);
+    CUE_WORLD_CHECK(allEntities.try_value()->front() == *replacement.try_value());
+    CUE_WORLD_CHECK((*allEntities.try_value())[1] == *cubeB.try_value() &&
+                    (*allEntities.try_value())[2] == *another.try_value());
+    CUE_WORLD_CHECK(secondEntities.try_value()->front() == *cubeB.try_value() &&
+                    secondEntities.try_value()->back() == *another.try_value());
     auto staleAlive = world->is_alive(stale);
     CUE_WORLD_CHECK(staleAlive.has_value() && !*staleAlive.try_value());
     CUE_WORLD_CHECK(!world->add_component<WorldNumber>(stale).has_value());
@@ -157,6 +167,10 @@ int test_instances_and_handles()
     CUE_WORLD_CHECK(replacementScene.has_value() && replacementScene.try_value()->index == b.index &&
                     replacementScene.try_value()->generation != b.generation);
     CUE_WORLD_CHECK(!world->find_by_id(b, "cube-id").has_value());
+    const auto oldEntities = world->entities(b);
+    CUE_WORLD_CHECK(!oldEntities.has_value() && oldEntities.try_error()->operation == "World.entities.instance");
+    const auto emptyScene = world->entities(*replacementScene.try_value());
+    CUE_WORLD_CHECK(emptyScene.has_value() && emptyScene.try_value()->empty());
     CUE_WORLD_CHECK(!world->create_scene_instance(std::string_view("bad\0id", 6)).has_value());
     CUE_WORLD_CHECK(!world->create_entity(a, "", "Name").has_value());
     CUE_WORLD_CHECK(world->shutdown().has_value() && world->shutdown().has_value());

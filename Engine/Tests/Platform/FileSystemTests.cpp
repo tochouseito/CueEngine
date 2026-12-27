@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <string>
@@ -25,6 +26,7 @@ struct MemoryState final
     bool failFlush = false;
     bool failClose = false;
     bool returnZeroWrite = false;
+    bool returnExcessWrite = false;
     unsigned destructions = 0;
 };
 /// @brief OS の成功条件に依存せず部分転送と後処理の失敗を再現する
@@ -51,6 +53,10 @@ class MemoryFile final : public IFile
     /// @brief 1 回で最大 2 Byte 書込み、進捗なしも再現する
     Result<std::size_t> write(std::span<const std::byte> a_source) override
     {
+        if (m_state.returnExcessWrite)
+        {
+            return Result<std::size_t>::success(a_source.size() + 1);
+        }
         const auto count = m_state.returnZeroWrite ? 0 : std::min(a_source.size(), std::size_t(2));
         m_state.data.insert(m_state.data.end(), a_source.begin(), a_source.begin() + count);
         return Result<std::size_t>::success(count);
@@ -155,8 +161,63 @@ int test_helpers(IFileSystem &a_files, const Path &a_path)
         return __LINE__;
     }
     memory.state.failClose = false;
+    memory.state.returnExcessWrite = true;
+    auto excess = memory.write_all(a_path, bytes);
+    if (excess.has_value() || excess.try_error()->operation != "FileSystem.write_all.progress" ||
+        !memory.write_all(a_path, {}).has_value())
+    {
+        return __LINE__;
+    }
+    memory.state.returnExcessWrite = false;
     memory.state.returnZeroWrite = true;
     if (memory.write_all(a_path, bytes).has_value())
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief Project 公開と同じ親 Directory の変更を子 File の共有制限中に開始する
+int test_publish_directory(tests::TemporaryFiles &a_fixture)
+{
+    auto &files = *a_fixture.files;
+    auto staging = a_fixture.root.join("staging");
+    auto project = a_fixture.root.join("新規 Project");
+    if (!staging.has_value() || !project.has_value())
+    {
+        return __LINE__;
+    }
+    auto child = staging.try_value()->join("Script.cs");
+    auto published = project.try_value()->join("Script.cs");
+    const std::array contents{std::byte{1}, std::byte{2}};
+    if (!child.has_value() || !published.has_value() || !files.write_all(*child.try_value(), contents, true).has_value())
+    {
+        return __LINE__;
+    }
+    auto reader = files.open(*child.try_value(), {FileAccess::Read, FileCreation::OpenExisting});
+    if (!reader.has_value())
+    {
+        return __LINE__;
+    }
+    // 読み取り側が削除共有なしで開いたままでも、待機中に閉じたら同じ Directory を公開できる
+    std::jthread release([handle = reader.take_value()]() mutable
+                         {
+                             std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                             handle.reset();
+                         });
+    if (!files.rename(*staging.try_value(), *project.try_value()).has_value())
+    {
+        return __LINE__;
+    }
+    release.join();
+    // 同名への再公開は拒否し、先に公開したファイルの内容を保つ
+    if (!files.create_directories(*staging.try_value()).has_value() ||
+        files.rename(*staging.try_value(), *project.try_value()).has_value())
+    {
+        return __LINE__;
+    }
+    auto loaded = files.read_all(*published.try_value());
+    if (!loaded.has_value() || *loaded.try_value() != std::vector<std::byte>(contents.begin(), contents.end()))
     {
         return __LINE__;
     }
@@ -399,7 +460,8 @@ int main()
 {
     cue::tests::TemporaryFiles fixture;
     const auto native = fixture.isCreated ? test_native(fixture) : __LINE__;
-    const auto result = native ? native : test_storage(fixture);
+    const auto published = native ? native : test_publish_directory(fixture);
+    const auto result = published ? published : test_storage(fixture);
     if (result)
     {
         std::fprintf(stderr, "FileSystemTests line %d\n", result);

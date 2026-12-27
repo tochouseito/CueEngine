@@ -1,11 +1,14 @@
 include_guard(GLOBAL)
 
 # 計測用 Client は明示した TracyX 作業コピーから開発構成へだけ組み込む
+option(CUE_ENABLE_MEMORY_ACTIVITY "Track allocator activity in Debug and Development even without TracyX" OFF)
 option(CUE_ENABLE_TRACYX "Enable the TracyX client in Debug and Development" OFF)
 set(CUE_TRACYX_SOURCE_DIR "" CACHE PATH "Path to the local TracyX source checkout")
 if(NOT CUE_ENABLE_TRACYX)
     return()
 endif()
+# Engine と単独 App のどちらから構成しても、Profiler が Memory の Target を書き換えずに集計を選べる
+set(CUE_ENABLE_MEMORY_ACTIVITY ON)
 if(NOT WIN32)
     message(FATAL_ERROR "CueEngine's TracyX integration requires Windows")
 endif()

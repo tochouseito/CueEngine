@@ -62,7 +62,7 @@ int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_eng
                             "applicationName=Game\n") +
                     (a_useAssets ? "sourceRoot=Assets/Source\ncontentRoot=Assets/Content\n" :
                                    "sourceRoot=Source\ncontentRoot=Content\n") +
-                    "gameTarget=GameModule\n"));
+                    "gameTarget=GameModule\nscriptMode=cue-runtime\n"));
     auto loaded = cue::Project::load(files, projectFile);
     CHECK(loaded.has_value());
     const auto &project = *loaded.try_value();

@@ -157,6 +157,8 @@ class EditorHost final
     [[nodiscard]] PlayState play_state() const noexcept;
     /// @brief 最新の実行描画値を Owner に借用する。次の step / 停止 / Project 切替で失効する
     [[nodiscard]] const PlayViewSnapshot *play_view_snapshot() const noexcept;
+    /// @brief ログパネルと検証から今回の Play の通知を借りる。次の更新で失効する
+    [[nodiscard]] std::span<const std::string> play_log_history() const noexcept;
     /// @brief 実行中 Object の姿勢を次の更新前に変更する。編集正本 / Undo は変更しない
     [[nodiscard]] Result<void> request_play_transform(std::string_view a_objectId,
                                                       const math::floatTransform &a_transform);
@@ -172,6 +174,11 @@ class EditorHost final
     [[nodiscard]] Result<void> run_game();
     /// @brief 現在の表示値を借用する。Owner 専用、次の step / Build 操作で失効する
     [[nodiscard]] const GameBuildStatus *game_build_status() const noexcept;
+    /// @brief ディスク上の収録予定を照会する。変更を指定した場合は保存後に再解析する
+    [[nodiscard]] Result<void> request_asset_plan(
+        const std::optional<PackageInclusionChange> &a_change = std::nullopt);
+    /// @brief Owner Thread でのみ、次の操作まで解析結果を借用する
+    [[nodiscard]] const AssetPlanStatus *asset_plan_status() const noexcept;
     /// @brief Build の未保存確認が保留中か返す。Owner Thread 以外では false
     [[nodiscard]] bool has_pending_game_build_confirmation() const noexcept;
     /// @brief IDE Workspace の準備と起動を非待機で要求する。Owner Thread、初期化後専用
@@ -238,6 +245,9 @@ class EditorHost final
     [[nodiscard]] Result<void> shutdown();
 
   private:
+    // 編集操作は Owner Thread の Frame 境界でのみ受け付け、Editor 型を公開 API に持ち込まない
+    friend class EditorMcpBridge;
+    std::uint64_t m_projectGeneration = 0;
     /// @brief Window の生存中に Context と Win32 入力接続を所有する
     [[nodiscard]] Result<void> initialize_ui(Window &a_window);
 
@@ -272,6 +282,10 @@ class EditorHost final
     [[nodiscard]] Result<void> start_game_build();
     /// @brief Project を切り替えたときに、保存済みの製品ビルド設定を UI に読み込む
     void reload_game_app_settings();
+    /// @brief Project の状態が保存時から変わっていれば設定の上書きを拒否する
+    [[nodiscard]] Result<void> check_app_settings_revision();
+    /// @brief Project を開いたときにビルド済みの型を取得する。未ビルドなら画面のビルド案内を残す
+    void describe_project_scripts();
     /// @brief 停止済みの接続を破棄し、開始時点の Project 成果物を再検証して PlayClient を準備する
     /// 失敗時は古い Metadata を残さない。稼働中の接続に対しては変更せず再入を拒否する
     [[nodiscard]] Result<void> prepare_play();

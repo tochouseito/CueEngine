@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <new>
+#include <set>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,6 +14,7 @@
 
 #include <Assets/AssetCatalog.h>
 #include <Assets/AssetPack.h>
+#include <Assets/ColliderGeometry.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/ResourceManager.h>
 #include <Foundation/TextParser.h>
@@ -128,31 +130,23 @@ struct ParsedScript final
     unsigned fields = 0;
 };
 
-constexpr std::array<std::pair<ScriptPropertyKind, std::string_view>, 11> k_scriptPropertyTags{{
-    {ScriptPropertyKind::Number, "number"}, {ScriptPropertyKind::Boolean, "boolean"},
-    {ScriptPropertyKind::String, "string"}, {ScriptPropertyKind::Enum, "enum"},
-    {ScriptPropertyKind::Vector2, "vector2"}, {ScriptPropertyKind::Vector3, "vector3"},
-    {ScriptPropertyKind::Vector4, "vector4"}, {ScriptPropertyKind::Scene, "scene"},
-    {ScriptPropertyKind::Prefab, "prefab"}, {ScriptPropertyKind::Asset, "asset"},
-    {ScriptPropertyKind::Object, "object"}}};
-
 /// @brief 行の Trim と衝突しない書式から Script の値を読む。未知の型 Tag を拒否する
 bool read_script_property(ScriptPropertyValue &a_property, std::string_view a_value)
 {
     const auto separator = a_value.find(':');
-    const auto type = std::ranges::find(k_scriptPropertyTags, a_value.substr(0, separator),
-                                        &decltype(k_scriptPropertyTags)::value_type::second);
-    if (separator == std::string_view::npos || type == k_scriptPropertyTags.end())
+    const auto type = std::ranges::find(k_scriptPropertyFormats, a_value.substr(0, separator),
+                                        &ScriptPropertyFormat::tag);
+    if (separator == std::string_view::npos || type == k_scriptPropertyFormats.end())
     {
         return false;
     }
-    a_property.kind = type->first;
+    a_property.kind = type->kind;
     a_value.remove_prefix(separator + 1);
-    if (a_property.kind == ScriptPropertyKind::Number)
+    if (type->valueKind == PropertyValueKind::Number)
     {
         return text::parse_number(a_value, a_property.number);
     }
-    if (a_property.kind == ScriptPropertyKind::Boolean)
+    if (type->valueKind == PropertyValueKind::Boolean)
     {
         a_property.boolean = a_value == "true";
         return a_property.boolean || a_value == "false";
@@ -172,7 +166,7 @@ bool read_script_property(ScriptPropertyValue &a_property, std::string_view a_va
         }
         return true;
     }
-    if (a_property.kind == ScriptPropertyKind::String)
+    if (type->valueKind == PropertyValueKind::String)
     {
         if (a_value.size() % 2 != 0 || a_value.size() > k_maxScriptPropertyTextBytes * 2)
         {
@@ -261,9 +255,9 @@ Result<void> store_script(std::vector<ParsedScript> &a_scripts, std::string_view
 }
 
 /// @brief File と所有 Descriptor で同じ表示名の制約を使う
-bool valid_name(std::string_view a_name) noexcept
+bool valid_name(std::string_view a_name, std::size_t a_maxBytes = 256) noexcept
 {
-    return !a_name.empty() && a_name.size() <= 256 && text::trim(a_name) == a_name && is_valid_utf8_text(a_name) &&
+    return !a_name.empty() && a_name.size() <= a_maxBytes && text::trim(a_name) == a_name && is_valid_utf8_text(a_name) &&
            std::none_of(a_name.begin(), a_name.end(),
                         [](unsigned char a_value) { return a_value < 0x20 || a_value == 0x7f; });
 }
@@ -879,18 +873,18 @@ void append_number(std::string &a_text, float a_value)
 /// @brief Script の値を型 Tag とともに書く。String は前後の空白を失わない UTF-8 の Hex 表現で保存する
 void append_script_property(std::string &a_text, const ScriptPropertyValue &a_value)
 {
-    const auto kind = std::ranges::find(k_scriptPropertyTags, a_value.kind,
-                                        &decltype(k_scriptPropertyTags)::value_type::first);
-    a_text += kind->second;
+    // 作成時に未知の種別は拒否済み。読込側と同じ Metadata から保存用 Tag を選ぶ
+    const auto format = script_property_format(a_value.kind);
+    a_text += format.tag;
     a_text += ':';
-    if (a_value.kind == ScriptPropertyKind::Number)
+    if (format.valueKind == PropertyValueKind::Number)
     {
         std::array<char, 64> buffer{};
         const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), a_value.number,
                                               std::chars_format::general, std::numeric_limits<double>::max_digits10);
         a_text.append(buffer.data(), converted.ptr);
     }
-    else if (a_value.kind == ScriptPropertyKind::Boolean)
+    else if (format.valueKind == PropertyValueKind::Boolean)
     {
         a_text += a_value.boolean ? "true" : "false";
     }
@@ -905,7 +899,7 @@ void append_script_property(std::string &a_text, const ScriptPropertyValue &a_va
             append_number(a_text, a_value.vector[index]);
         }
     }
-    else if (a_value.kind == ScriptPropertyKind::String)
+    else if (format.valueKind == PropertyValueKind::String)
     {
         constexpr std::string_view k_hex = "0123456789abcdef";
         for (const unsigned char byte : a_value.text)
@@ -958,25 +952,28 @@ template <typename... T> void append_values(std::string &a_text, std::string_vie
            a_color.z >= 0.0f && a_color.z <= 1.0f && std::isfinite(a_intensity) && a_intensity >= 0.0f;
 }
 
-/// @brief 全形状の編集値を保存可能に保ち、剛体単独の設定を拒否する
-Result<void> validate_physics(const SceneObjectDescriptor &a_object)
+/// @brief 親の拡縮を反映した寸法と剛体の組み合わせを、Scene の公開前に検証する
+Result<void> validate_physics(const SceneObjectDescriptor &a_object, const math::float4x4 &a_world)
 {
     if (a_object.collider)
     {
         const auto &collider = *a_object.collider;
-        if (static_cast<std::size_t>(collider.shape) >= k_colliderShapes.size() || collider.layer > k_maxColliderLayer ||
-            !valid_positive(collider.halfExtents.x) || !valid_positive(collider.halfExtents.y) ||
-            !valid_positive(collider.halfExtents.z) || !valid_positive(collider.radius) ||
-            !valid_positive(collider.halfHeight) || !std::isfinite(collider.offset.x) ||
-            !std::isfinite(collider.offset.y) || !std::isfinite(collider.offset.z))
+        if (collider.layer > k_maxColliderLayer)
         {
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.collider"});
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.collider.layer:" + a_object.objectId});
+        }
+        const auto geometry = resolve_collider_geometry(collider, a_world);
+        if (!geometry.has_value())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument,
+                "Scene." + geometry.try_error()->operation + " object=" + a_object.objectId});
         }
         if (collider.shape == SceneColliderShape::Mesh &&
             (!a_object.mesh || collider.isTrigger ||
              (a_object.rigidBody && a_object.rigidBody->motion != SceneRigidBodyMotion::Static)))
         {
-            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.collider.mesh_requires_static_model"});
+            return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                          "Scene.collider.mesh_requires_static_model:" + a_object.objectId});
         }
     }
     if (a_object.rigidBody &&
@@ -988,7 +985,8 @@ Result<void> validate_physics(const SceneObjectDescriptor &a_object)
     return Result<void>::success();
 }
 /// @brief Scene と Prefab に共通の親索引を生成し、欠落と循環を検証する
-Result<std::vector<std::optional<std::size_t>>> resolve_parents(const SceneDescriptor &a_descriptor)
+Result<std::vector<std::optional<std::size_t>>> resolve_parents(const SceneDescriptor &a_descriptor,
+                                                               std::span<math::float4x4> a_physicsTransforms)
 {
     using parentResult = Result<std::vector<std::optional<std::size_t>>>;
     const auto &objects = a_descriptor.objects;
@@ -1045,6 +1043,23 @@ Result<std::vector<std::optional<std::size_t>>> resolve_parents(const SceneDescr
             if (hasMovingParent && object.collider)
             {
                 return parentResult::failure({ErrorCategory::InvalidArgument, "Scene.physics.moving_parent"});
+            }
+            if (!a_physicsTransforms.empty())
+            {
+                // 親は解決済みなので Local を World に上書きできる。非一様拡縮と子の回転も実行時と同じ順で合成する
+                auto &world = a_physicsTransforms[*it];
+                if (const auto parent = parents[*it])
+                {
+                    world = world * a_physicsTransforms[*parent];
+                }
+                if (object.collider || object.rigidBody)
+                {
+                    auto physics = validate_physics(object, world);
+                    if (!physics.has_value())
+                    {
+                        return parentResult::failure(*physics.try_error());
+                    }
+                }
             }
             hasMovingParent = hasMovingParent ||
                               (object.rigidBody && object.rigidBody->motion != SceneRigidBodyMotion::Static);
@@ -1109,6 +1124,16 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
                 a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_specularIblSceneVersion);
             }
         }
+        // 親を持つ Collider がある場合だけ、後段の階層解決まで各 Local 行列を保持する
+        const bool hasChildCollider = std::ranges::any_of(a_descriptor.objects, [](const auto &a_object)
+        {
+            return a_object.parentObjectId && a_object.collider;
+        });
+        std::vector<math::float4x4> physicsTransforms;
+        if (hasChildCollider)
+        {
+            physicsTransforms.reserve(a_descriptor.objects.size());
+        }
         std::unordered_set<std::string_view> ids;
         for (auto &object : a_descriptor.objects)
         {
@@ -1168,7 +1193,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.line"});
             }
             if (object.gameUi && (!valid_game_ui_element(*object.gameUi) ||
-                (!object.gameUi->text.empty() && !valid_name(object.gameUi->text)) ||
+                (!object.gameUi->text.empty() && !valid_name(object.gameUi->text, k_maxGameUiTextBytes)) ||
                 (!object.gameUi->textureAssetId.empty() && (object.gameUi->kind != GameUiElementKind::Image ||
                                                            !is_valid_uuid_text(object.gameUi->textureAssetId)))))
             {
@@ -1217,10 +1242,17 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
                 }
                 a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_materialSlotSceneVersion);
             }
-            auto physics = validate_physics(object);
-            if (!physics.has_value())
+            if (hasChildCollider)
             {
-                return Result<Scene>::failure(*physics.try_error());
+                physicsTransforms.push_back(*matrix.try_value());
+            }
+            else if (object.collider || object.rigidBody)
+            {
+                auto physics = validate_physics(object, *matrix.try_value());
+                if (!physics.has_value())
+                {
+                    return Result<Scene>::failure(*physics.try_error());
+                }
             }
             if (object.collider)
             {
@@ -1290,7 +1322,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             if (!object.scripts.empty() && a_descriptor.formatVersion == 1)
                 a_descriptor.formatVersion = 2;
         }
-        auto parents = resolve_parents(a_descriptor);
+        auto parents = resolve_parents(a_descriptor, physicsTransforms);
         if (!parents.has_value())
         {
             return Result<Scene>::failure(*parents.try_error());
@@ -1309,16 +1341,70 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 
 namespace
 {
+enum class DefinitionSource
+{
+    Scene,
+    Prefab,
+    PackedScene,
+};
+
+/// @brief 制作本文に許される大きさは変えず、製品でのみ Cook が先頭に追加した IBL 行を別枠で数える
+bool fits_definition_budget(std::string_view a_text, DefinitionSource a_source) noexcept
+{
+    if (a_source != DefinitionSource::PackedScene)
+    {
+        return a_text.size() <= k_maxSceneAssetBytes;
+    }
+    if (a_text.size() > k_maxPackedSceneBytes)
+    {
+        return false;
+    }
+
+    // CookGameAssets は鏡面フラグ、拡散係数、元の本文の順に出力する。値と重複は通常の解析で検証する
+    const auto total = a_text.size();
+    for (const auto key : {k_skyboxKeys[8], k_skyboxKeys[5]})
+    {
+        if (a_text.starts_with(key) && a_text.size() > key.size() && a_text[key.size()] == '=')
+        {
+            const auto end = a_text.find('\n');
+            if (end == std::string_view::npos || end <= key.size() + 1)
+            {
+                return false;
+            }
+            a_text.remove_prefix(end + 1);
+        }
+    }
+    return total - a_text.size() <= k_maxSceneCookHeaderBytes && a_text.size() <= k_maxSceneAssetBytes;
+}
+
+/// @brief ファイルからの読み込みで本文上限に達した場合は対象のパスも診断する
+Result<std::vector<std::byte>> read_definition(IFileSystem &a_files, const Path &a_file)
+{
+    auto bytes = a_files.read_all(a_file, k_maxSceneAssetBytes);
+    if (auto *error = bytes.try_error(); error && error->operation == "FileSystem.read_all.limit")
+    {
+        error->operation = "Scene.size_limit: " + a_file.utf8() + " > " + std::to_string(k_maxSceneAssetBytes) + " bytes";
+    }
+    return bytes;
+}
+
 /// @brief Scene と Prefab のヘッダーを区別し、Object と親参照を共通の定義に読む
-Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab = false)
+Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource a_source)
 {
     using parseResult = Result<SceneDescriptor>;
     try
     {
-        if (a_text.size() > Scene::k_maxFileBytes || !is_valid_utf8_text(a_text))
+        if (!fits_definition_budget(a_text, a_source))
+        {
+            return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.size_limit"});
+        }
+        if (!is_valid_utf8_text(a_text))
+        {
             return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.text"});
+        }
+        const bool isPrefab = a_source == DefinitionSource::Prefab;
         SceneDescriptor descriptor;
-        const auto &headerKeys = a_isPrefab ? k_prefabKeys : k_sceneKeys;
+        const auto &headerKeys = isPrefab ? k_prefabKeys : k_sceneKeys;
         std::array<std::string_view, k_sceneKeys.size()> header{};
         std::array<std::string_view, k_ambientLightKeys.size()> ambientLight{};
         std::array<std::string_view, k_skyboxKeys.size()> skybox{};
@@ -1410,14 +1496,14 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             {
                 if (!parentId.empty() || !is_valid_uuid_text(value))
                 {
-                    return parseResult::failure({ErrorCategory::InvalidArgument, a_isPrefab ? "Prefab.parent_id" : "Scene.parent_id"});
+                    return parseResult::failure({ErrorCategory::InvalidArgument, isPrefab ? "Prefab.parent_id" : "Scene.parent_id"});
                 }
                 parentId = value;
                 continue;
             }
             if (!objectId.empty() && key == "prefab.sourceId")
             {
-                if (a_isPrefab || !prefabSourceId.empty() || !is_valid_uuid_text(value))
+                if (isPrefab || !prefabSourceId.empty() || !is_valid_uuid_text(value))
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.prefab_source_id"});
                 }
@@ -1426,7 +1512,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
             }
             if (!objectId.empty() && key.starts_with("script."))
             {
-                if (a_isPrefab && header[0] != "2" && header[0] != "3" && header[0] != k_pointLightPrefabVersion &&
+                if (isPrefab && header[0] != "2" && header[0] != "3" && header[0] != k_pointLightPrefabVersion &&
                     header[0] != k_audioPrefabVersion && header[0] != k_materialSlotPrefabVersion &&
                     header[0] != k_modelMeshPrefabVersion && header[0] != k_directionalLightPrefabVersion &&
                     header[0] != k_directionalShadowPrefabVersion && header[0] != k_spotLightPrefabVersion &&
@@ -1453,7 +1539,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 materialSlots.push_back({std::string(slotId), std::string(value)});
                 continue;
             }
-            if (objectId.empty() && !a_isPrefab && std::ranges::find(k_ambientLightKeys, key) != k_ambientLightKeys.end())
+            if (objectId.empty() && !isPrefab && std::ranges::find(k_ambientLightKeys, key) != k_ambientLightKeys.end())
             {
                 auto stored = store_value(k_ambientLightKeys, ambientLight, key, value);
                 if (!stored.has_value())
@@ -1462,7 +1548,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
                 }
                 continue;
             }
-            if (objectId.empty() && !a_isPrefab && std::ranges::find(k_skyboxKeys, key) != k_skyboxKeys.end())
+            if (objectId.empty() && !isPrefab && std::ranges::find(k_skyboxKeys, key) != k_skyboxKeys.end())
             {
                 auto stored = store_value(k_skyboxKeys, skybox, key, value);
                 if (!stored.has_value())
@@ -1510,7 +1596,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
         const bool hasDecals = std::ranges::any_of(descriptor.objects, [](const auto &a_object)
                                                     { return a_object.material && a_object.material->isDecal; });
         const bool hasAnimationPhysics = std::ranges::any_of(descriptor.objects, uses_animation_physics_fields);
-        if (a_isPrefab)
+        if (isPrefab)
         {
             const bool supportsDecals = header[0] == k_decalPrefabVersion;
             const bool supportsAnimationPhysics = supportsDecals || header[0] == k_animationPhysicsPrefabVersion;
@@ -1614,7 +1700,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, bool a_isPrefab =
 
 Result<Scene> Scene::parse(std::string_view a_text)
 {
-    auto parsed = parse_objects(a_text);
+    auto parsed = parse_objects(a_text, DefinitionSource::Scene);
     return parsed.has_value() ? create(parsed.take_value()) : Result<Scene>::failure(*parsed.try_error());
 }
 
@@ -1624,7 +1710,7 @@ Prefab::Prefab(Scene a_objects) : m_objects(std::move(a_objects))
 
 Result<Prefab> Prefab::parse(std::string_view a_text)
 {
-    auto parsed = parse_objects(a_text, true);
+    auto parsed = parse_objects(a_text, DefinitionSource::Prefab);
     if (!parsed.has_value())
     {
         return Result<Prefab>::failure(*parsed.try_error());
@@ -1679,7 +1765,7 @@ Result<Prefab> Prefab::load(IFileSystem &a_files, const Path &a_file)
         {
             return Result<Prefab>::failure({ErrorCategory::InvalidArgument, "Prefab.extension"});
         }
-        auto bytes = a_files.read_all(*file.try_value(), Scene::k_maxFileBytes);
+        auto bytes = read_definition(a_files, *file.try_value());
         if (!bytes.has_value())
         {
             return Result<Prefab>::failure(*bytes.try_error());
@@ -1712,7 +1798,7 @@ Result<Scene> Scene::load(IFileSystem &a_files, const Path &a_file)
             return Result<Scene>::failure(*file.try_error());
         if (!file.try_value()->is_absolute() || file.try_value()->extension() != ".cuescene")
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.extension"});
-        auto bytes = a_files.read_all(*file.try_value(), k_maxFileBytes);
+        auto bytes = read_definition(a_files, *file.try_value());
         if (!bytes.has_value())
             return Result<Scene>::failure(*bytes.try_error());
         const auto &data = *bytes.try_value();
@@ -1744,84 +1830,93 @@ Result<Scene> Scene::load(const AssetPack &a_pack, const AssetId &a_id)
 
 namespace
 {
-/// @brief Scene 設定と Object の型付き参照を Package の直接依存と照合する
-Result<void> verify_object_dependencies(const SceneDescriptor &a_descriptor, std::span<const AssetId> a_dependencies,
-                                        std::string_view a_kind)
+/// @brief 定義から ID を借用し、同じ資産を参照する Object が複数あっても用途ごとに一度だけ列挙する
+std::set<std::pair<std::string_view, AssetKind>> collect_dependencies(const SceneDescriptor &a_descriptor,
+                                                                    SceneDependencyUsage a_usage)
 {
-    // 組み込み Mesh は Pack の行を持たない。Project 内の直接参照だけを索引と照合する
-    std::unordered_set<std::string_view> models;
-    std::unordered_set<std::string_view> materials;
-    std::unordered_set<std::string_view> audioClips;
-    std::unordered_set<std::string_view> effects;
-    std::unordered_set<std::string_view> textures;
-    if (a_descriptor.skybox)
+    std::set<std::pair<std::string_view, AssetKind>> ids;
+    const bool isPack = a_usage == SceneDependencyUsage::Pack;
+    if (isPack && a_descriptor.skybox)
     {
-        textures.insert(a_descriptor.skybox->textureAssetId);
+        ids.emplace(a_descriptor.skybox->textureAssetId, AssetKind::Texture);
     }
     for (const auto &object : a_descriptor.objects)
     {
-        if (object.mesh && !is_builtin_mesh_id(object.mesh->assetId))
+        if (object.mesh && (!isPack || !is_builtin_mesh_id(object.mesh->assetId)))
         {
-            models.insert(object.mesh->assetId);
+            ids.emplace(object.mesh->assetId, AssetKind::Model);
         }
         if (object.material)
         {
-            materials.insert(object.material->assetId);
+            ids.emplace(object.material->assetId, AssetKind::Material);
         }
         for (const auto &slot : object.materialSlotOverrides)
         {
-            materials.insert(slot.materialAssetId);
+            ids.emplace(slot.materialAssetId, AssetKind::Material);
         }
-        if (object.audioSource && !object.audioSource->clipAssetId.empty())
+        if (isPack && object.audioSource && !object.audioSource->clipAssetId.empty())
         {
-            audioClips.insert(object.audioSource->clipAssetId);
+            ids.emplace(object.audioSource->clipAssetId, AssetKind::Audio);
         }
         if (object.effect && !object.effect->effectAssetId.empty())
         {
-            effects.insert(object.effect->effectAssetId);
+            ids.emplace(object.effect->effectAssetId, AssetKind::Effect);
         }
         if (object.gameUi && !object.gameUi->textureAssetId.empty())
         {
-            textures.insert(object.gameUi->textureAssetId);
+            ids.emplace(object.gameUi->textureAssetId, AssetKind::Texture);
         }
     }
+    return ids;
+}
+
+/// @brief Pack の索引にある重複や型違いと、本文に必要な依存の欠落を区別する
+Result<void> verify_object_dependencies(const SceneDescriptor &a_descriptor, std::span<const AssetId> a_dependencies,
+                                        std::string_view a_kind)
+{
+    auto expected = collect_dependencies(a_descriptor, SceneDependencyUsage::Pack);
     for (const auto &dependency : a_dependencies)
     {
-        bool matches = false;
-        switch (dependency.kind())
-        {
-        case AssetKind::Model:
-            matches = models.erase(dependency.text()) == 1;
-            break;
-        case AssetKind::Material:
-            matches = materials.erase(dependency.text()) == 1;
-            break;
-        case AssetKind::Audio:
-            matches = audioClips.erase(dependency.text()) == 1;
-            break;
-        case AssetKind::Effect:
-            matches = effects.erase(dependency.text()) == 1;
-            break;
-        case AssetKind::Texture:
-            matches = textures.erase(dependency.text()) == 1;
-            break;
-        default:
-            break;
-        }
-        if (!matches)
+        if (expected.erase({dependency.text(), dependency.kind()}) != 1)
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument,
                                           std::string(a_kind) + ".pack_dependency:" + dependency.text()});
         }
     }
-    if (!models.empty() || !materials.empty() || !audioClips.empty() || !effects.empty() || !textures.empty())
+    if (!expected.empty())
     {
-        return Result<void>::failure({ErrorCategory::InvalidArgument,
-                                      std::string(a_kind) + ".pack_dependency_missing:" + a_descriptor.sceneId});
+        const std::string missingId(expected.begin()->first);
+        return Result<void>::failure(
+            {ErrorCategory::InvalidArgument, std::string(a_kind) + ".pack_dependency_missing:" + missingId});
     }
     return Result<void>::success();
 }
 } // namespace
+
+Result<std::vector<AssetId>> Scene::direct_dependencies(SceneDependencyUsage a_usage) const
+{
+    using dependencyResult = Result<std::vector<AssetId>>;
+    try
+    {
+        const auto ids = collect_dependencies(m_descriptor, a_usage);
+        std::vector<AssetId> result;
+        result.reserve(ids.size());
+        for (const auto &[text, kind] : ids)
+        {
+            auto id = AssetId::parse(text, kind);
+            if (!id.has_value())
+            {
+                return dependencyResult::failure(*id.try_error());
+            }
+            result.push_back(id.take_value());
+        }
+        return dependencyResult::success(std::move(result));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return dependencyResult::failure({ErrorCategory::PlatformFailure, "Scene.dependencies.allocation"});
+    }
+}
 
 Result<Scene> Scene::parse_packed(std::span<const std::byte> a_bytes, const AssetId &a_id,
                                   std::span<const AssetId> a_dependencies)
@@ -1830,7 +1925,13 @@ Result<Scene> Scene::parse_packed(std::span<const std::byte> a_bytes, const Asse
     {
         if (a_id.kind() != AssetKind::Scene)
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "AssetPack.scene_kind:" + a_id.text()});
-        auto scene = parse({a_bytes.empty() ? "" : reinterpret_cast<const char *>(a_bytes.data()), a_bytes.size()});
+        auto parsed = parse_objects({a_bytes.empty() ? "" : reinterpret_cast<const char *>(a_bytes.data()), a_bytes.size()},
+                                    DefinitionSource::PackedScene);
+        if (!parsed.has_value())
+        {
+            return Result<Scene>::failure(*parsed.try_error());
+        }
+        auto scene = create(parsed.take_value());
         if (!scene.has_value())
             return scene;
         const auto &descriptor = scene.try_value()->descriptor();

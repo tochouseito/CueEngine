@@ -16,6 +16,7 @@
 #include <variant>
 
 #include <Assets/BuiltinMesh.h>
+#include <Foundation/CpuMemory.h>
 #include <Memory/MemoryAllocator.h>
 #include <Platform/Thread.h>
 
@@ -647,6 +648,54 @@ bool verify_async_cancellation()
     return true;
 }
 
+/// @brief Worker の読み込み中と Scene の参照中は同じ Asset 予算に課金し、最後の参照で回収する
+bool verify_scene_budget_cycles()
+{
+    using namespace cue;
+    const auto before = cpu_memory_statistics(CpuMemoryUse::Asset);
+    auto allocator = create_cpu_allocator(CpuMemoryUse::Asset);
+    auto id = AssetId::parse(k_sceneId, AssetKind::Scene);
+    CHECK(allocator.has_value() && id.has_value());
+    TestThreadFactory factory;
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        ReadGate gate;
+        auto loaders = test_readers([](const AssetId &a_id, std::stop_token) { return load_test_texture(a_id); });
+        loaders.readScene = [&](const AssetId &, std::stop_token)
+        {
+            auto bytes = (*allocator.try_value())->allocate(64);
+            // 取消要求より遅れて完了する I/O を再現する。2 回目の読込は開いた Gate を通過する
+            if (!gate.wait_for_release({}))
+            {
+                return Result<MemoryBuffer>::failure({ErrorCategory::InvalidState, "Test.scene_gate"});
+            }
+            return bytes;
+        };
+        auto created = ResourceManager::create_async(std::move(loaders), factory);
+        CHECK(created.has_value());
+        auto manager = created.take_value();
+        auto first = manager->request(*id.try_value());
+        CHECK(first.has_value() && gate.wait_for_start());
+        first.try_value()->cancel();
+        const auto duringCancel = cpu_memory_statistics(CpuMemoryUse::Asset);
+        gate.release();
+        CHECK(duringCancel.allocatedBytes == before.allocatedBytes + 64);
+        auto retry = manager->request(*id.try_value());
+        CHECK(retry.has_value() && wait_for_status(*retry.try_value(), ResourceRequestStatus::Ready));
+        auto scene = poll_resource<SceneResource>(*retry.try_value());
+        CHECK(scene && scene->bytes().size() == 64);
+        retry.try_value()->cancel();
+        CHECK(manager->shutdown().has_value());
+        manager.reset();
+        CHECK(cpu_memory_statistics(CpuMemoryUse::Asset).allocatedBytes == before.allocatedBytes + 64);
+        scene.reset();
+        const auto after = cpu_memory_statistics(CpuMemoryUse::Asset);
+        CHECK(after.pendingBytes == 0 && after.allocatedBytes == before.allocatedBytes);
+        CHECK(after.allocationCount - before.allocationCount == after.releaseCount - before.releaseCount);
+    }
+    return true;
+}
+
 /// @brief 下位依存の失敗と取消を区別し、同じ ID の再要求で依存ごと読み直せることを確認する
 bool verify_async_dependency_failure()
 {
@@ -898,7 +947,7 @@ int main()
 {
     const bool passed = verify_builtin_cube() && verify_dependency_lifetime() && verify_material_map_lifetime() &&
                         verify_overlapping_requests() &&
-                        verify_startup_handoff() &&
+                        verify_startup_handoff() && verify_scene_budget_cycles() &&
                         verify_async_effect() && verify_async_sharing() && verify_async_cancellation() && verify_async_dependency_failure() &&
                         verify_async_dependency_sharing() && verify_multi_mesh_materials() &&
                         verify_streaming_priority() && verify_streaming_cache();

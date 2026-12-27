@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -180,21 +181,41 @@ bool delayed_death()
     child.lifetime = 0.20f;
     child.playback.startDelay = 0.10f;
     child.advanced.trigger = EffectTrigger::Death;
-    SceneRenderSnapshot scene;
-    auto remaining = k_maxViewEffectParticles;
-    EffectSampleInput input;
-    input.playbackKey = 123;
-    input.age = 0.40;
-    const auto &items = scene.effectEmitters;
-    if (!append_effect_snapshot(scene, remaining, asset.emitters, input, {}).has_value() || items.size() != 2 ||
-        !items[0].preserveHistory || items[1].eventSourceKey != items[0].instanceKey)
+    // 死亡後の残存中も親と子が同じ全体時計を使う。親の開始遅延を二重に足さない
+    auto &curve = child.modules.emplace_back();
+    curve.stage = EffectStage::EffectUpdate;
+    curve.operation = EffectOperation::Set;
+    curve.source = EffectSource::Curve;
+    curve.keys = {{0, 1}, {1, 3}};
+    for (const float delay : {0.0f, 0.5f})
     {
-        return false;
+        parent.playback.startDelay = delay;
+        const auto timeline = effect_timeline(asset.emitters);
+        if (std::abs(timeline.end - (delay + 0.55f)) > 0.0001f || timeline.eventWindows[0] != timeline.eventWindows[1])
+        {
+            return false;
+        }
+        SceneRenderSnapshot scene;
+        auto remaining = k_maxViewEffectParticles;
+        EffectSampleInput input;
+        input.playbackKey = 123;
+        input.age = delay + 0.40;
+        const auto &items = scene.effectEmitters;
+        if (!append_effect_snapshot(scene, remaining, asset.emitters, input, {}).has_value() || items.size() != 2 ||
+            !items[0].preserveHistory || items[1].eventSourceKey != items[0].instanceKey ||
+            std::abs(items[1].size - (1.0f + 2.0f * float(input.age) / timeline.end)) > 0.0001f)
+        {
+            return false;
+        }
+        scene = {};
+        remaining = k_maxViewEffectParticles;
+        input.age = delay + 0.56;
+        if (!append_effect_snapshot(scene, remaining, asset.emitters, input, {}).has_value() || !items.empty())
+        {
+            return false;
+        }
     }
-    scene = {};
-    remaining = k_maxViewEffectParticles;
-    input.age = 0.56;
-    return append_effect_snapshot(scene, remaining, asset.emitters, input, {}).has_value() && items.empty();
+    return true;
 }
 
 /// @brief サンプルの保存往復、複数出力グラフの明滅、衝突元と子の対応、二周目の再現を確認する

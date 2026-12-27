@@ -109,6 +109,22 @@ if(EXISTS "${taskInputSettingsSource}" OR IS_SYMLINK "${taskInputSettingsSource}
     list(APPEND taskCopiedFiles "${taskInputSettings}")
 endif()
 
+# 入力設定は Pack 外のため、素材変更の検出と最終コピーの両方で検査してから既存の配布物に触れる
+set(taskValidateSettings --input "${taskInputSettingsSource}")
+file(STRINGS "${CUE_STARTUP_TEMPLATE}" taskPostLine REGEX "^postProcess=" ENCODING UTF-8)
+if(NOT taskPostLine STREQUAL "")
+    string(REGEX REPLACE "^postProcess=" "" taskPost "${taskPostLine}")
+    list(APPEND taskValidateSettings --post-process "${taskPost}")
+endif()
+if(EXISTS "${taskInputSettingsSource}" OR NOT taskPostLine STREQUAL "")
+    cue_app_validate_path("${CUE_APP_ASSET_COOKER}")
+    execute_process(COMMAND "${CUE_APP_ASSET_COOKER}" validate-app ${taskValidateSettings}
+        RESULT_VARIABLE taskValidationResult OUTPUT_VARIABLE taskValidationMessage OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT taskValidationResult STREQUAL "0")
+        message(FATAL_ERROR "Invalid Cue App settings: ${taskValidationMessage} (${taskValidationResult})")
+    endif()
+endif()
+
 # Asset が起動 Scene だけの場合も Pack を生成する。設定には同じ Cook で確定した UUID を使う
 cue_app_validate_path("${taskStagedAssets}")
 cue_app_validate_path("${CUE_COOKED_SCENE_ID_FILE}")

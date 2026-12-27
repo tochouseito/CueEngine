@@ -4,15 +4,16 @@ add_subdirectory(Frame)
 add_library(Cue.Runtime STATIC
     Private/Runtime.cpp
     Private/World.cpp
+    Private/WorldHierarchy.cpp
 )
 
 target_include_directories(Cue.Runtime PUBLIC
     Public
 )
 
-target_link_libraries(Cue.Runtime PUBLIC Cue.Runtime.Frame Cue.ECS Cue.Math Cue.Assets Cue.RenderData)
+target_link_libraries(Cue.Runtime PUBLIC Cue.Foundation Cue.Runtime.Frame Cue.ECS Cue.Math Cue.Assets Cue.RenderData)
 # World は既存の JobSystem を借用し、Job の実装を公開 Header に持たない
-target_link_libraries(Cue.Runtime PRIVATE Cue.Jobs Cue.Memory)
+target_link_libraries(Cue.Runtime PRIVATE Cue.CpuMemory Cue.Jobs Cue.Memory)
 
 # Transform の配置を World・SceneRuntime・利用側で同じ設定に揃える
 option(CUE_ENABLE_TRANSFORM_MICRO_ARRAY "Store TransformComponent in MicroArray pages" OFF)

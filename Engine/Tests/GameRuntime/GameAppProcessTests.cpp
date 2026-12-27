@@ -259,7 +259,8 @@ std::optional<std::array<float, 16>> read_world(std::string_view a_text)
 }
 /// @brief 移動済み Package を別 CWD から実行し、可視描画・静的登録・回転・正常停止を検証する
 int test_run(cue::IFileSystem &a_files, const cue::Path &a_package, const cue::Path &a_cwd, const cue::Path &a_report,
-             const cue::GameStartupConfig &a_config, bool a_usesCookedShaders, std::optional<float> a_expectedX)
+             const cue::GameStartupConfig &a_config, bool a_usesCookedShaders, std::optional<float> a_expectedX,
+             bool a_expectBaseColor)
 {
     const auto executable = path(a_package.join(a_config.applicationName + ".exe"));
     auto report = cue::utf8_to_utf16(a_report.utf8());
@@ -294,6 +295,12 @@ int test_run(cue::IFileSystem &a_files, const cue::Path &a_package, const cue::P
     CHECK(std::stoull(value(text, "completedRenders")) >= 90 &&
           std::stoull(value(text, "completedSimulationTicks")) > 0);
     CHECK(std::stoull(value(text, "meshCount")) >= 1 && value(text, "hasCamera") == "true");
+    if (a_expectBaseColor)
+    {
+        CHECK(value(text, "startupResidentTextureCount") == "1");
+        std::printf("Product Base Color resident, renders=%s, ticks=%s\n", value(text, "completedRenders").c_str(),
+                    value(text, "completedSimulationTicks").c_str());
+    }
     const auto initial = read_world(value(text, "initialWorld"));
     const auto final = read_world(value(text, "finalWorld"));
     CHECK(initial && final);
@@ -487,7 +494,8 @@ int wmain(int a_count, wchar_t **a_arguments)
 {
     const bool isRotationOnly = a_count == 4 && std::wstring_view(a_arguments[2]) == L"--rotation-only";
     const bool checkCook = a_count == 4 && std::wstring_view(a_arguments[2]) == L"--check-cooked";
-    CHECK(a_count == 2 || isRotationOnly || checkCook);
+    const bool authoring = a_count == 3 && std::wstring_view(a_arguments[2]) == L"--check-authoring";
+    CHECK(a_count == 2 || isRotationOnly || checkCook || authoring);
     std::optional<float> expectedX;
     if (isRotationOnly || checkCook)
     {
@@ -526,7 +534,24 @@ int wmain(int a_count, wchar_t **a_arguments)
         CHECK(present.has_value() && !*present.try_value());
     }
     auto result = test_run(files, moved, cwd, path(fixture.root.join("validation.txt")), *config.try_value(),
-                           true, expectedX);
+                           true, authoring ? std::optional<float>(0.25f) : expectedX, authoring);
+    if (!result && authoring)
+    {
+        // 先に起動した Play と別の領域に書かれたことを確認して、製品の次回起動で復元・削除する
+        auto local = files.local_data_directory();
+        CHECK(local.has_value());
+        const auto relative = config.try_value()->projectId + "/7.cuesave";
+        const auto slot = path(local.try_value()->join("CueSaves/" + relative));
+        const auto playSlot = path(local.try_value()->join("CuePlaySaves/" + relative));
+        auto saved = files.exists(slot);
+        auto play = files.exists(playSlot);
+        CHECK(saved.has_value() && *saved.try_value() && play.has_value() && !*play.try_value());
+        result = test_run(files, moved, cwd, path(fixture.root.join("restart.txt")), *config.try_value(), true, 0.5f,
+                          true);
+        auto removed = files.exists(slot);
+        CHECK(!result && removed.has_value() && !*removed.try_value());
+        return 0;
+    }
     if (isRotationOnly)
     {
         return result;

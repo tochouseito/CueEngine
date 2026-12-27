@@ -2,9 +2,30 @@
 
 #include <array>
 #include <new>
+#include <string>
 
 namespace cue
 {
+Result<void> IFile::write_exact(std::span<const std::byte> a_source, std::string_view a_progressOperation)
+{
+    // 部分転送の残りだけを再送し、停止や不正な転送数を次の subspan より前に拒否する
+    while (!a_source.empty())
+    {
+        auto written = write(a_source);
+        if (const auto *error = written.try_error())
+        {
+            return Result<void>::failure(*error);
+        }
+        const auto count = *written.try_value();
+        if (count == 0 || count > a_source.size())
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, std::string(a_progressOperation)});
+        }
+        a_source = a_source.subspan(count);
+    }
+    return Result<void>::success();
+}
+
 Result<std::unique_ptr<IAsyncFile>> IFileSystem::open_async(const Path &)
 {
     return Result<std::unique_ptr<IAsyncFile>>::failure({ErrorCategory::InvalidState, "FileSystem.open_async.unsupported"});
@@ -98,20 +119,10 @@ Result<void> IFileSystem::write_all(const Path &a_path, std::span<const std::byt
         return Result<void>::failure(*opened.try_error());
     }
     auto file = opened.take_value();
-    std::size_t offset = 0;
-    // 短い書込みが返っても未処理部分を続けて書く
-    while (offset < a_data.size())
+    auto written = file->write_exact(a_data, "FileSystem.write_all.progress");
+    if (!written.has_value())
     {
-        auto written = file->write(a_data.subspan(offset));
-        if (!written.has_value())
-        {
-            return Result<void>::failure(*written.try_error());
-        }
-        if (*written.try_value() == 0 || *written.try_value() > a_data.size() - offset)
-        {
-            return Result<void>::failure({ErrorCategory::PlatformFailure, "FileSystem.write_all.progress"});
-        }
-        offset += *written.try_value();
+        return written;
     }
     // 書込み後の Flush と Close の結果も呼出側へ返す
     auto flushed = file->flush();

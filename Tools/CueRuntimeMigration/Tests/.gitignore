@@ -1,0 +1,5 @@
+# Debug のテストソースだけを含め、ビルド生成物は引き続き除外する
+!/Debug/
+/Debug/*
+!/Debug/Verify.ps1
+!/Debug/README.md

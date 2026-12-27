@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -154,7 +155,8 @@ Result<void> validate_catalog(IFileSystem &a_files, const Project &a_project, st
         }
         else if (key.starts_with("script.") && valid_type_id(key.substr(7)))
         {
-            if (!value.ends_with(".cpp") || value.find_first_of("\\;$<>\"|?*:") != std::string_view::npos ||
+            if (!value.ends_with(".cs") ||
+                value.find_first_of("\\;$<>\"|?*:") != std::string_view::npos ||
                 !sourceNames.emplace(folded(value)).second || !typeNames.emplace(folded(key.substr(7))).second)
                 return Result<void>::failure(invalid("EditorIde.script_catalog_source"));
             scripts.emplace(std::string(key.substr(7)), std::string(value));
@@ -182,44 +184,12 @@ Result<void> validate_catalog(IFileSystem &a_files, const Project &a_project, st
             return parent;
     }
     const auto name = folded(a_name);
-    if (sourceNames.contains(name + ".cpp") || symbols.contains(name) || typeNames.contains("game." + name))
+    if (sourceNames.contains(name + ".cs") ||
+        symbols.contains(name) || typeNames.contains("game." + name))
         return Result<void>::failure(invalid("EditorIde.script_exists"));
     return Result<void>::success();
 }
 
-/// @brief 他の Script から型を参照できるように Behaviour の宣言を生成する
-std::string make_header(std::string_view a_name)
-{
-    const std::string name(a_name);
-    return "#pragma once\n\n#include <Script/Behaviour.h>\n\nnamespace game\n{\n"
-           "/// @brief ゲームの開始時と更新時の処理を実装する Script\nclass " +
-           name +
-           " final : public ::cue::Behaviour\n{\n  public:\n"
-           "    // 他の Script に公開する関数名を CUE_SCRIPT_METHOD(function_name) で列挙する\n"
-           "    CUE_SCRIPT_API(::game::" +
-           name +
-           ")\n\n"
-           "    /// @brief 最初の更新より前に初期化する\n"
-           "    void start() override;\n"
-           "    /// @brief 更新処理を World の Owner Thread で実行する\n"
-           "    void update() override;\n};\n} // namespace game\n";
-}
-
-/// @brief 開始・更新処理と型の登録を cpp に生成し、共通 C ABI 入口は Build 時に生成する
-std::string make_source(std::string_view a_name)
-{
-    const std::string name(a_name);
-    return "#include \"" + name + ".h\"\n\n#include <Script/ModuleEntry.h>\n\nnamespace game\n{\n"
-           "void " +
-           name + "::start()\n{\n}\n\n"
-           "void " +
-           name +
-           "::update()\n{\n}\n} // namespace game\n\n"
-           "// この cpp の型だけを登録し、接続入口は Build が一つに集約する\n"
-           "CUE_DEFINE_SCRIPT(" +
-           name + ", ::cue::make_script_registration<::game::" + name + ">({\"game." + name + "\", \"" + name +
-           "\", 1, {}}))\n";
-}
 } // namespace
 
 bool is_valid_script_name(std::string_view a_name) noexcept
@@ -273,8 +243,11 @@ Result<Path> create_script_source(IFileSystem &a_files, const Project &a_project
         std::size_t ownedBytes = 0;
         bool isCreated = false;
     };
-    std::array<ScriptFile, 2> outputs;
-    auto &[header, source] = outputs;
+    if (a_project.descriptor().requires_script_migration())
+    {
+        return Result<Path>::failure(invalid("EditorIde.script_migration_required"));
+    }
+    ScriptFile source;
     bool isPublished = false;
     std::unique_ptr<IFile> lock;
     // 新規作成した内容と一致する File だけを回収し、競合する利用者の変更を削除しない
@@ -282,23 +255,21 @@ Result<Path> create_script_source(IFileSystem &a_files, const Project &a_project
     {
         if (isPublished)
             return Result<Path>::failure(std::move(a_error));
-        for (const auto &output : outputs)
+        if (source.isCreated)
         {
-            if (!output.isCreated)
-                continue;
-            auto parent = validate_directory(a_files, output.path.parent());
-            auto info = a_files.stat(output.path);
+            auto parent = validate_directory(a_files, source.path.parent());
+            auto info = a_files.stat(source.path);
             auto current = parent.has_value() && info.has_value() && *info.try_value() &&
                                    (**info.try_value()).type == FileType::Regular
-                               ? a_files.read_all(output.path, output.text.size())
+                               ? a_files.read_all(source.path, source.text.size())
                                : Result<std::vector<std::byte>>::failure(invalid("EditorIde.script_cleanup_kind"));
-            if (!current.has_value() || current.try_value()->size() != output.ownedBytes ||
+            if (!current.has_value() || current.try_value()->size() != source.ownedBytes ||
                 !std::equal(current.try_value()->begin(), current.try_value()->end(),
-                            reinterpret_cast<const std::byte *>(output.text.data())))
+                            reinterpret_cast<const std::byte *>(source.text.data())))
                 a_error.operation += ";cleanup:EditorIde.script_source_changed";
             else
             {
-                auto removed = a_files.remove(output.path);
+                auto removed = a_files.remove(source.path);
                 if (!removed.has_value())
                     a_error.operation += ";cleanup:" + removed.try_error()->operation;
             }
@@ -307,20 +278,28 @@ Result<Path> create_script_source(IFileSystem &a_files, const Project &a_project
     };
     try
     {
-        if (!is_valid_script_name(a_className) || !a_project.descriptor().gameTarget)
+        // 共通の識別子検査に加え、C# でだけ予約されている語と生成する基底・メソッド名を除外する
+        constexpr std::string_view runtimeKeywords[] = {
+            "abstract", "as", "base", "byte", "checked", "decimal", "delegate", "event", "finally", "fixed",
+            "foreach", "implicit", "in", "interface", "internal", "is", "lock", "null", "object", "out",
+            "override", "params", "readonly", "ref", "sbyte", "sealed", "stackalloc", "string", "typeof", "uint",
+            "ulong", "unchecked", "unsafe", "ushort", "Cue", "Behaviour", "Script", "ScriptAttribute", "Start", "Update"};
+        if (!is_valid_script_name(a_className) || !a_project.descriptor().gameTarget ||
+            std::ranges::find(runtimeKeywords, a_className) != std::end(runtimeKeywords))
+        {
             return fail(invalid("EditorIde.script_name"));
+        }
         auto sourceValid = validate_directory(a_files, a_project.source_directory());
         if (!sourceValid.has_value())
             return fail(*sourceValid.try_error());
         auto catalogPath = a_project.source_directory().join("ScriptSources.cueide");
         auto cmakePath = a_project.source_directory().join("CMakeLists.txt");
-        auto headerPath = a_project.source_directory().join(std::string(a_className) + ".h");
-        auto sourcePath = a_project.source_directory().join(std::string(a_className) + ".cpp");
+        constexpr auto extension = ".cs";
+        auto sourcePath = a_project.source_directory().join(std::string(a_className) + extension);
         auto lockPath = a_project.root().join("Intermediate/Editor/ScriptCreation.lock");
-        if (!catalogPath.has_value() || !cmakePath.has_value() || !headerPath.has_value() || !sourcePath.has_value() ||
+        if (!catalogPath.has_value() || !cmakePath.has_value() || !sourcePath.has_value() ||
             !lockPath.has_value())
             return fail(invalid("EditorIde.script_path"));
-        header.path = headerPath.take_value();
         source.path = sourcePath.take_value();
         auto lockParent = validate_directory(a_files, lockPath.try_value()->parent(), true);
         if (!lockParent.has_value())
@@ -356,46 +335,50 @@ Result<Path> create_script_source(IFileSystem &a_files, const Project &a_project
         auto children = a_files.list_directory(a_project.source_directory());
         if (!children.has_value())
             return fail(*children.try_error());
-        // 両方の出力先を先に検証し、片方だけが既に存在するときも上書きしない
-        for (const auto &output : outputs)
+        // 同名の Native 補助コードは所有しない。C# の出力先だけを大文字小文字を区別せず確認する
+        const auto filename = folded(source.path.filename());
+        for (const auto &child : *children.try_value())
         {
-            const auto name = folded(output.path.filename());
-            for (const auto &child : *children.try_value())
-                if (folded(child.filename()) == name)
-                    return fail(invalid("EditorIde.script_exists"));
-            auto info = a_files.stat(output.path);
-            if (!info.has_value() || *info.try_value())
-                return fail(info.has_value() ? invalid("EditorIde.script_exists") : *info.try_error());
+            if (folded(child.filename()) == filename)
+            {
+                return fail(invalid("EditorIde.script_exists"));
+            }
         }
-        header.text = make_header(a_className);
-        source.text = make_source(a_className);
+        auto info = a_files.stat(source.path);
+        if (!info.has_value() || *info.try_value())
+        {
+            return fail(info.has_value() ? invalid("EditorIde.script_exists") : *info.try_error());
+        }
+        const std::string name(a_className);
+        source.text = "using Cue;\n\n[Script(\"game." + name + "\", \"" + name + "\", 1)]\npublic sealed class " +
+                      name + " : Behaviour\n{\n    protected override void Start()\n    {\n    }\n\n"
+                             "    protected override void Update()\n    {\n    }\n}\n";
         auto updated = *catalog.try_value();
         if (!updated.empty() && !updated.ends_with('\n'))
             updated += '\n';
         updated += "script.game." + std::string(a_className) + '=' + std::string(a_className) +
-                   ".cpp\nregistration.game." + std::string(a_className) + '=' + std::string(a_className) + '\n';
+                   extension + "\nregistration.game." + std::string(a_className) + '=' + std::string(a_className) + '\n';
         if (updated.size() > k_maxCatalogBytes)
             return fail(invalid("EditorIde.script_catalog_size"));
-        // Header と cpp の両方が書き込み済みになってから型の対応表を公開する
-        for (auto &output : outputs)
+        // C# ファイルの書き込みと Close が完了してから型の対応表を公開する
         {
-            auto created = a_files.open(output.path, {FileAccess::Write, FileCreation::CreateNew, false, false, false});
+            auto created = a_files.open(source.path, {FileAccess::Write, FileCreation::CreateNew, false, false, false});
             if (!created.has_value())
                 return fail(*created.try_error());
             auto file = created.take_value();
-            output.isCreated = true;
-            const auto bytes = std::as_bytes(std::span(output.text.data(), output.text.size()));
+            source.isCreated = true;
+            const auto bytes = std::as_bytes(std::span(source.text.data(), source.text.size()));
             std::optional<Error> writeError;
-            while (output.ownedBytes < bytes.size())
+            while (source.ownedBytes < bytes.size())
             {
-                auto written = file->write(bytes.subspan(output.ownedBytes));
+                auto written = file->write(bytes.subspan(source.ownedBytes));
                 if (!written.has_value() || *written.try_value() == 0 ||
-                    *written.try_value() > bytes.size() - output.ownedBytes)
+                    *written.try_value() > bytes.size() - source.ownedBytes)
                 {
                     writeError = written.has_value() ? invalid("EditorIde.script_write") : *written.try_error();
                     break;
                 }
-                output.ownedBytes += *written.try_value();
+                source.ownedBytes += *written.try_value();
             }
             if (!writeError)
             {

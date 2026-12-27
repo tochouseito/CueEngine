@@ -10,6 +10,7 @@
 
 #include <Assets/BuiltinMesh.h>
 #include <Assets/SceneAssetFormat.h>
+#include <Foundation/CpuMemory.h>
 #include <Foundation/Utf8.h>
 #include <Jobs/JobSystem.h>
 #include <Memory/MemoryAllocator.h>
@@ -78,7 +79,8 @@ std::optional<AssetKind> read_asset_kind(std::uint32_t a_kind, std::uint64_t a_s
         }
         break;
     case 4:
-        if (a_hasScene && a_size != 0 && a_size <= k_maxSceneAssetBytes)
+        // 索引では合計を制限し、本文を解釈する Scene 側で Cook 専用の先頭行と制作本文を別々に検査する
+        if (a_hasScene && a_size != 0 && a_size <= k_maxPackedSceneBytes)
         {
             return AssetKind::Scene;
         }
@@ -402,7 +404,7 @@ AssetPack::~AssetPack() = default;
 
 Result<AssetPack> AssetPack::open(IFileSystem &a_files, const Path &a_file)
 {
-    auto allocator = MemoryAllocator::create();
+    auto allocator = create_cpu_allocator(CpuMemoryUse::Asset);
     if (!allocator.has_value())
     {
         return Result<AssetPack>::failure(*allocator.try_error());

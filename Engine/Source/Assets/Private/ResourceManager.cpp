@@ -7,9 +7,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <set>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 #include <Assets/BuiltinMesh.h>
@@ -17,6 +15,7 @@
 
 #include "EffectDependencies.h"
 #include "ResourceRequests.h"
+#include "RetainedResourceCache.h"
 
 namespace cue
 {
@@ -38,179 +37,6 @@ namespace
         return modelResult::failure(std::move(*mesh.try_error()));
     }
     return modelResult::success({{a_id.text(), {}, std::nullopt}, mesh.take_value()});
-}
-
-/// @brief 共有参照をたどり、同じ不変資源と DDS 領域を一度だけ CPU 保持量へ加える
-[[nodiscard]] std::size_t retained_size(const resourceValue &a_value, std::set<const void *> &a_seen)
-{
-    const auto texture_size = [&](const TextureResource *a_texture)
-    {
-        if (!a_texture || !a_seen.insert(a_texture).second)
-        {
-            return std::size_t{0};
-        }
-        std::size_t bytes = sizeof(TextureResource) + a_texture->assetId.size();
-        const auto &data = a_texture->data;
-        if (data.ddsBytes)
-        {
-            if (a_seen.insert(data.ddsBytes.get()).second)
-            {
-                bytes += data.ddsBytes->size();
-            }
-        }
-        else
-        {
-            bytes += data.bytes.size();
-        }
-        return bytes;
-    };
-    const auto material_size = [&](const MaterialResource *a_material)
-    {
-        if (!a_material || !a_seen.insert(a_material).second)
-        {
-            return std::size_t{0};
-        }
-        std::size_t bytes = sizeof(MaterialResource) + a_material->material.assetId.size() +
-                            a_material->material.source.utf8().size();
-        if (a_material->material.baseColorTexture)
-        {
-            bytes += a_material->material.baseColorTexture->size();
-        }
-        if (a_material->material.metallicRoughnessTexture)
-        {
-            bytes += a_material->material.metallicRoughnessTexture->size();
-        }
-        bytes += texture_size(a_material->texture.get());
-        bytes += texture_size(a_material->metallicRoughnessTexture.get());
-        const auto &surface = a_material->material.surface;
-        for (const auto *id : {&surface.normalTexture, &surface.emissiveTexture, &surface.occlusionTexture,
-                           &surface.anisotropyTexture, &surface.coatNormalTexture})
-        {
-            if (*id)
-            {
-                bytes += (*id)->size();
-            }
-        }
-        bytes += texture_size(a_material->normalTexture.get());
-        bytes += texture_size(a_material->emissiveTexture.get());
-        bytes += texture_size(a_material->occlusionTexture.get());
-        bytes += texture_size(a_material->anisotropyTexture.get());
-        bytes += texture_size(a_material->coatNormalTexture.get());
-        return bytes;
-    };
-    return std::visit([&](const auto &a_resource) -> std::size_t
-    {
-        using T = typename std::decay_t<decltype(a_resource)>::element_type;
-        if (!a_resource)
-        {
-            return 0;
-        }
-        if constexpr (std::is_same_v<T, const TextureResource>)
-        {
-            return texture_size(a_resource.get());
-        }
-        else if constexpr (std::is_same_v<T, const MaterialResource>)
-        {
-            return material_size(a_resource.get());
-        }
-        else if constexpr (std::is_same_v<T, const EffectResource>)
-        {
-            if (!a_seen.insert(a_resource.get()).second)
-            {
-                return 0;
-            }
-            const auto definitionSize = [](const EffectAsset &a_effect)
-            {
-                std::size_t size = sizeof(EffectResource) + a_effect.assetId.size() + a_effect.source.utf8().size();
-                for (const auto &emitter : a_effect.emitters)
-                {
-                    size += sizeof(EffectEmitterDesc) + emitter.name.size() + emitter.node.assetId.size();
-                    for (const auto *id : {&emitter.textureAssetId, &emitter.modelAssetId, &emitter.materialAssetId})
-                    {
-                        if (*id)
-                        {
-                            size += (*id)->size();
-                        }
-                    }
-                    for (const auto &module : emitter.modules)
-                    {
-                        size += sizeof(EffectModule) + module.parameter.size() + module.keys.size() * sizeof(EffectKey) +
-                                module.graph.size() * sizeof(EffectExpression);
-                    }
-                }
-                return size;
-            };
-            std::size_t bytes = definitionSize(a_resource->asset);
-            for (const auto &child : a_resource->childEffects)
-            {
-                bytes += definitionSize(child.asset);
-            }
-            for (const auto &texture : a_resource->textures)
-            {
-                bytes += sizeof(texture) + texture_size(texture.get());
-            }
-            for (const auto &model : a_resource->models)
-            {
-                bytes += sizeof(model) + retained_size(resourceValue{model}, a_seen);
-            }
-            for (const auto &material : a_resource->materials)
-            {
-                bytes += sizeof(material) + material_size(material.get());
-            }
-            return bytes;
-        }
-        else if constexpr (std::is_same_v<T, const ModelResource>)
-        {
-            if (!a_seen.insert(a_resource.get()).second)
-            {
-                return 0;
-            }
-            std::size_t bytes = sizeof(ModelResource) + a_resource->asset.assetId.size() +
-                                a_resource->asset.source.utf8().size();
-            if (a_resource->asset.materialAssetId)
-            {
-                bytes += a_resource->asset.materialAssetId->size();
-            }
-            for (const auto &mesh : a_resource->asset.meshes)
-            {
-                bytes += sizeof(ModelMesh) + mesh.name.size();
-                for (const auto &part : mesh.submeshes)
-                {
-                    bytes += sizeof(ModelSubMesh) + part.materialSlotId.size();
-                }
-            }
-            for (const auto &slot : a_resource->asset.materialSlots)
-            {
-                bytes += sizeof(ModelMaterialSlot) + slot.id.size() + slot.name.size();
-                if (slot.materialAssetId)
-                {
-                    bytes += slot.materialAssetId->size();
-                }
-            }
-            if (a_resource->mesh && a_seen.insert(a_resource->mesh.get()).second)
-            {
-                const auto &mesh = *a_resource->mesh;
-                bytes += sizeof(MeshData) + mesh.positions().size_bytes() + mesh.normals().size_bytes() +
-                         mesh.uv0().size_bytes() + mesh.indices16().size_bytes() + mesh.indices32().size_bytes();
-            }
-            bytes += material_size(a_resource->material.get()) +
-                     a_resource->materials.size() * sizeof(std::shared_ptr<const MaterialResource>);
-            for (const auto &material : a_resource->materials)
-            {
-                bytes += material_size(material.get());
-            }
-            return bytes;
-        }
-        else if constexpr (std::is_same_v<T, const SceneResource>)
-            return a_seen.insert(a_resource.get()).second
-                       ? sizeof(SceneResource) + a_resource->assetId.size() + a_resource->payload.size()
-                       : 0;
-        else
-            return a_seen.insert(a_resource.get()).second
-                       ? sizeof(PrefabResource) + a_resource->assetId.size() + a_resource->bytes.size() +
-                             a_resource->dependencies.size() * sizeof(AssetId)
-                       : 0;
-    }, a_value);
 }
 
 /// @brief 同じ型の CPU 資源を、実行中の共有と利用中の再利用に分けて保持する
@@ -323,12 +149,6 @@ class ResourceCache final
 
 struct ResourceManager::State final
 {
-    struct Cached final
-    {
-        resourceValue value;
-        std::uint64_t recency = 0;
-    };
-
     /// @brief 検証済み Reader を保管し、型ごとのキャッシュを空にする
     State(AsyncResourceLoaders a_loaders, bool a_isStartup)
         : loaders(std::move(a_loaders)), isStartup(a_isStartup)
@@ -345,75 +165,22 @@ struct ResourceManager::State final
     // Script の実行中は保持予算に関係なく同じ世代の Table を返す
     std::map<std::string, DataTable, std::less<>> tables;
     bool hasPreloadedTables = false;
-    std::mutex cacheMutex;
-    std::map<AssetId, Cached> cached;
-    std::size_t maxCachedBytes = 0;
-    std::uint64_t nextRecency = 0;
-
-    /// @brief 上限を超えた古い所有参照だけを返し、外部利用者と共有依存の寿命を維持する
-    void retain(const AssetId &a_id, const resourceValue &a_value) noexcept
-    {
-        if (maxCachedBytes == 0)
-        {
-            return;
-        }
-        try
-        {
-            const std::lock_guard lock(cacheMutex);
-            // 一件だけで上限を超す Asset は利用者へ返し、既存の有用な Cache を追い出さない
-            std::set<const void *> standalone;
-            if (retained_size(a_value, standalone) > maxCachedBytes)
-            {
-                return;
-            }
-            cached.insert_or_assign(a_id, Cached{a_value, ++nextRecency});
-            for (;;)
-            {
-                std::set<const void *> seen;
-                std::size_t bytes = 0;
-                bool isOverBudget = false;
-                for (const auto &[id, entry] : cached)
-                {
-                    const auto valueBytes = retained_size(entry.value, seen);
-                    if (valueBytes > maxCachedBytes - bytes)
-                    {
-                        isOverBudget = true;
-                        break;
-                    }
-                    bytes += valueBytes;
-                }
-                if (!isOverBudget)
-                {
-                    break;
-                }
-                const auto oldest = std::ranges::min_element(cached, {}, [](const auto &a_entry)
-                { return a_entry.second.recency; });
-                cached.erase(oldest);
-            }
-        }
-        catch (const std::bad_alloc &)
-        {
-            // 計測途中の失敗でも保持量を無制限にしない。利用者の所有参照は維持する
-            const std::lock_guard lock(cacheMutex);
-            cached.clear();
-        }
-    }
+    detail::RetainedResourceCache retained;
 };
 
 void ResourceManager::set_cache_budget(std::size_t a_bytes) noexcept
 {
-    m_state->maxCachedBytes = a_bytes;
+    m_state->retained.set_budget(a_bytes);
 }
 
 void ResourceManager::retain_async(const AssetId &a_id, const resourceValue &a_value) noexcept
 {
-    m_state->retain(a_id, a_value);
+    m_state->retained.retain(a_id, a_value);
 }
 
 void ResourceManager::clear_cached() noexcept
 {
-    const std::lock_guard lock(m_state->cacheMutex);
-    m_state->cached.clear();
+    m_state->retained.clear();
 }
 
 Result<void> ResourceManager::preload_tables(std::stop_token a_stop)
@@ -526,24 +293,34 @@ Result<EffectResource> ResourceManager::read_effect_impl(std::string_view a_asse
         {
             return effectResult::failure({ErrorCategory::InvalidState, "ResourceManager.no_effect"});
         }
-        const auto id = AssetId::parse(a_assetId, AssetKind::Effect);
-        if (!id.has_value())
+        // 親と子の両方で参照先 ID と読み込んだ定義を照合してから依存関係を辿る
+        const auto readDefinition = [&](std::string_view a_key) -> Result<EffectAsset>
         {
-            return effectResult::failure(*id.try_error());
-        }
-        auto asset = m_state->loaders.readEffect(*id.try_value(), a_stop);
+            const auto id = AssetId::parse(a_key, AssetKind::Effect);
+            if (!id.has_value())
+            {
+                return Result<EffectAsset>::failure(*id.try_error());
+            }
+            auto asset = m_state->loaders.readEffect(*id.try_value(), a_stop);
+            if (!asset.has_value())
+            {
+                return Result<EffectAsset>::failure(*asset.try_error());
+            }
+            if (asset.try_value()->assetId != a_key)
+            {
+                return Result<EffectAsset>::failure({ErrorCategory::InvalidState, "ResourceManager.effect_id"});
+            }
+            const auto valid = validate_effect_asset(*asset.try_value());
+            if (!valid.has_value())
+            {
+                return Result<EffectAsset>::failure(*valid.try_error());
+            }
+            return asset;
+        };
+        auto asset = readDefinition(a_assetId);
         if (!asset.has_value())
         {
             return effectResult::failure(*asset.try_error());
-        }
-        if (asset.try_value()->assetId != a_assetId)
-        {
-            return effectResult::failure({ErrorCategory::InvalidState, "ResourceManager.effect_id"});
-        }
-        const auto valid = validate_effect_asset(*asset.try_value());
-        if (!valid.has_value())
-        {
-            return effectResult::failure(*valid.try_error());
         }
         // 同一 Worker 内で子定義を解決し、走査中の参照が挿入で無効にならないようにする
         std::map<std::string, EffectAsset, std::less<>> definitions;
@@ -558,24 +335,10 @@ Result<EffectResource> ResourceManager::read_effect_impl(std::string_view a_asse
             {
                 return childResult::success(&found->second);
             }
-            const auto childId = AssetId::parse(a_key, AssetKind::Effect);
-            if (!childId.has_value())
-            {
-                return childResult::failure(*childId.try_error());
-            }
-            auto child = m_state->loaders.readEffect(*childId.try_value(), a_stop);
+            auto child = readDefinition(a_key);
             if (!child.has_value())
             {
                 return childResult::failure(*child.try_error());
-            }
-            if (child.try_value()->assetId != a_key)
-            {
-                return childResult::failure({ErrorCategory::InvalidState, "ResourceManager.effect_id"});
-            }
-            const auto checked = validate_effect_asset(*child.try_value());
-            if (!checked.has_value())
-            {
-                return childResult::failure(*checked.try_error());
             }
             const auto inserted = definitions.emplace(a_key, child.take_value());
             return childResult::success(&inserted.first->second);
@@ -669,8 +432,10 @@ Result<EffectResource> ResourceManager::read_effect_impl(std::string_view a_asse
 Result<std::unique_ptr<ResourceManager>> ResourceManager::create_for_startup(AsyncResourceLoaders a_loaders)
 {
     if (!a_loaders.readTexture || !a_loaders.readMaterial || !a_loaders.readModel)
+    {
         return Result<std::unique_ptr<ResourceManager>>::failure(
             {ErrorCategory::InvalidArgument, "ResourceManager.loaders"});
+    }
     return create_source(std::move(a_loaders), true);
 }
 

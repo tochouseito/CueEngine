@@ -1,6 +1,7 @@
 #include <Editor/SceneDocument.h>
 
 #include <cstdio>
+#include <string>
 
 #include "EditorTestSupport.h"
 
@@ -14,9 +15,46 @@
         }                                                                                                              \
     } while (false)
 
+/// @brief 旧個数上限付近の文書を開き、本文上限の前後で不正な入力に差し替わらないことを確認する
+int test_document_limits()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    EditorMemoryFiles files;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    const auto path = editor_value(Path::create("/Content/Scenes/Large.cuescene"));
+    std::string body = "formatVersion=1\nsceneId=30000000-0000-4000-8000-000000000001\nname=Large\n";
+    for (std::size_t count = 1; count <= 4097; ++count)
+    {
+        body += "[object 30000000-0000-4000-8000-" + std::to_string(100000000000ull + count) + "]\nname=Extra\n";
+        if (count < 4096)
+        {
+            continue;
+        }
+        auto &entry = files.entries[path.utf8()];
+        entry = {FileType::Regular, body + '#'};
+        entry.text.resize(Scene::k_maxFileBytes - (4097 - count), 'x');
+        CUE_DOCUMENT_CHECK(app->open_scene(files, path).has_value());
+        CUE_DOCUMENT_CHECK(app->document().scene().descriptor().objects.size() == count);
+        CUE_DOCUMENT_CHECK(app->save_scene(files, path).has_value());
+        CUE_DOCUMENT_CHECK(app->open_scene(files, path).has_value());
+        CUE_DOCUMENT_CHECK(app->document().scene().descriptor().objects.size() == count);
+    }
+    const auto revision = app->document().revision();
+    files.entries[path.utf8()].text.resize(Scene::k_maxFileBytes + 1, 'x');
+    const auto rejected = app->open_scene(files, path);
+    CUE_DOCUMENT_CHECK(!rejected.has_value() && rejected.try_error()->operation.find(path.utf8()) != std::string::npos &&
+                       rejected.try_error()->operation.find(std::to_string(Scene::k_maxFileBytes)) != std::string::npos);
+    CUE_DOCUMENT_CHECK(app->document().revision() == revision && app->document().scene().descriptor().objects.size() == 4097);
+    CUE_DOCUMENT_CHECK(app->shutdown().has_value());
+    return 0;
+}
+
 /// @brief Undo 境界・Draft・保存基準・FileSystem 失敗の原子性を検証する
 int main()
 {
+    CUE_DOCUMENT_CHECK(test_document_limits() == 0);
     using namespace cue;
     using namespace cue::tests;
     unsigned ids = 0;

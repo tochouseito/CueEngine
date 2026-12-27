@@ -551,6 +551,8 @@ class World final
     [[nodiscard]] bool live(EntityHandle a_entity) const noexcept;
     /// @brief Instance の World / 世代 / 生存を検証する。Owner Thread 専用
     [[nodiscard]] bool live(SceneInstanceHandle a_instance) const noexcept;
+    /// @brief 生存中の Entity を全体または指定した Scene から Slot 順に集める
+    [[nodiscard]] Result<std::vector<EntityHandle>> collect_entities(std::optional<SceneInstanceHandle> a_instance) const;
     /// @brief Entity が有効な表示 Camera かを検証する。Component の読取権限違反も伝播する
     [[nodiscard]] Result<bool> can_be_main_camera(EntityHandle a_entity);
     /// @brief Slot の現在世代を非所有 Handle にする

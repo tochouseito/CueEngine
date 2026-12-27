@@ -12,6 +12,15 @@
 
 namespace cue
 {
+/// @brief 通知中だけ有効な診断情報。GameSession 自身の警告は Script の識別子を持たない
+struct ScriptDiagnostic final
+{
+    std::uint32_t severity = 0;
+    std::string_view text;
+    std::string_view typeId{};
+    std::string_view instanceId{};
+};
+
 /// @brief Game Module の構成。C ABI の既存 configuration 値と対応し、Host の構成とは独立して選択する
 enum class ScriptConfiguration : std::uint32_t
 {
@@ -43,20 +52,44 @@ enum class ScriptPropertyKind : std::uint32_t
     Object = 11
 };
 
-/// @brief ベクトルを軸数で扱う。ほかの型には軸がない
+/// @brief Script の ABI 値と CueRuntime の値種別、保存形式、参照先を結ぶ唯一の対応表
+struct ScriptPropertyFormat final
+{
+    ScriptPropertyKind kind;
+    PropertyValueKind valueKind;
+    std::string_view tag;
+    PropertyReferenceKind reference = PropertyReferenceKind::None;
+};
+
+inline constexpr std::array<ScriptPropertyFormat, 11> k_scriptPropertyFormats{{
+    {ScriptPropertyKind::Number, PropertyValueKind::Number, "number"},
+    {ScriptPropertyKind::Boolean, PropertyValueKind::Boolean, "boolean"},
+    {ScriptPropertyKind::String, PropertyValueKind::String, "string"},
+    {ScriptPropertyKind::Enum, PropertyValueKind::Enum, "enum"},
+    {ScriptPropertyKind::Vector2, PropertyValueKind::Vector2, "vector2"},
+    {ScriptPropertyKind::Vector3, PropertyValueKind::Vector3, "vector3"},
+    {ScriptPropertyKind::Vector4, PropertyValueKind::Vector4, "vector4"},
+    {ScriptPropertyKind::Scene, PropertyValueKind::Reference, "scene", PropertyReferenceKind::Scene},
+    {ScriptPropertyKind::Prefab, PropertyValueKind::Reference, "prefab", PropertyReferenceKind::Prefab},
+    {ScriptPropertyKind::Asset, PropertyValueKind::Reference, "asset", PropertyReferenceKind::Asset},
+    {ScriptPropertyKind::Object, PropertyValueKind::Reference, "object", PropertyReferenceKind::Object}
+}};
+
+/// @brief ABI 値は 1 始まり。外部からの未対応値を配列の添字に使わない
+[[nodiscard]] constexpr ScriptPropertyFormat script_property_format(ScriptPropertyKind a_kind) noexcept
+{
+    const auto index = static_cast<std::size_t>(a_kind);
+    if (index == 0 || index > k_scriptPropertyFormats.size() || k_scriptPropertyFormats[index - 1].kind != a_kind)
+    {
+        return {a_kind, PropertyValueKind::Invalid, {}};
+    }
+    return k_scriptPropertyFormats[index - 1];
+}
+
+/// @brief 保存形式と Inspector で同じ成分数を使用する
 [[nodiscard]] constexpr std::size_t script_vector_size(ScriptPropertyKind a_kind) noexcept
 {
-    switch (a_kind)
-    {
-    case ScriptPropertyKind::Vector2:
-        return 2;
-    case ScriptPropertyKind::Vector3:
-        return 3;
-    case ScriptPropertyKind::Vector4:
-        return 4;
-    default:
-        return 0;
-    }
+    return property_vector_size(script_property_format(a_kind).valueKind);
 }
 
 /// @brief Scene の永続 ID。空の ID は未設定を表す
@@ -166,11 +199,7 @@ struct ScriptDescriptor final
 };
 
 /// @brief Inspector からの編集と Scene への保存をそれぞれ許可する
-struct ScriptPropertyAccess final
-{
-    bool isEditable = true;
-    bool isPersistent = true;
-};
+using ScriptPropertyAccess = PropertyAccess;
 
 /// @brief Game Module から複写する公開 Property の不変 Metadata
 struct ScriptPropertyDescriptor final
@@ -189,33 +218,8 @@ struct ScriptPropertyDescriptor final
     /// @brief C++ Script の保存形式・ABI 値から共通 Metadata へ対応付ける
     [[nodiscard]] PropertyMetadata metadata() const noexcept
     {
-        const auto valueKind = [this]
-        {
-            switch (kind)
-            {
-            case ScriptPropertyKind::Number:
-                return PropertyValueKind::Number;
-            case ScriptPropertyKind::Boolean:
-                return PropertyValueKind::Boolean;
-            case ScriptPropertyKind::String:
-                return PropertyValueKind::String;
-            case ScriptPropertyKind::Enum:
-                return PropertyValueKind::Enum;
-            case ScriptPropertyKind::Vector2:
-                return PropertyValueKind::Vector2;
-            case ScriptPropertyKind::Vector3:
-                return PropertyValueKind::Vector3;
-            case ScriptPropertyKind::Vector4:
-                return PropertyValueKind::Vector4;
-            case ScriptPropertyKind::Scene:
-            case ScriptPropertyKind::Prefab:
-            case ScriptPropertyKind::Asset:
-            case ScriptPropertyKind::Object:
-                return PropertyValueKind::Reference;
-            }
-            return PropertyValueKind::Invalid;
-        }();
-        return {propertyId, valueKind, {access.isEditable, access.isPersistent}};
+        const auto format = script_property_format(kind);
+        return {propertyId, format.valueKind, access, format.reference};
     }
 
     /// @brief 保存する設定だけを Inspector の編集対象として扱う
@@ -281,6 +285,20 @@ inline constexpr std::size_t k_maxScriptPropertyOptions = 32;
 /// @brief 同じ型の過去 Schema も、保存値が全て適用できれば受理する
 [[nodiscard]] Result<void> validate_script_binding(const ScriptDescriptor &a_script,
                                                    const ScriptTypeDescriptor &a_type);
+/// @brief 生成先が必要とする値を明示する。実行時は非保存項目も既定値で初期化する
+enum class ScriptPropertyScope
+{
+    All,
+    Persistent,
+    Editable
+};
+
+/// @brief 登録済みの型を使い、宣言順の値を所有する新しい Descriptor を生成する
+/// 引数は呼出中のみ借用。型未解決や未対応 Schema では失敗し、Scene / Prefab の保存値を変更しない
+/// 同じ入力を並行して読み取り可能。出力に DLL への参照を残さない
+[[nodiscard]] Result<ScriptDescriptor> resolve_script_descriptor(const ScriptDescriptor &a_saved,
+                                                                  const ScriptTypeDescriptor *a_type,
+                                                                  ScriptPropertyScope a_scope);
 /// @brief 既知の Schema に属する型付き設定だけを Inspector から変更できるようにする
 [[nodiscard]] Result<void> validate_script_property_edit(const ScriptDescriptor &a_script,
                                                          const ScriptTypeDescriptor &a_type,

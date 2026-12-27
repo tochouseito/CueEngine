@@ -13,7 +13,7 @@ internal static partial class Program
         var original = File.ReadAllBytes(file);
         var utf8 = new UTF8Encoding(false, true);
         var source = utf8.GetString(original);
-        var sceneFile = Path.Combine(Path.GetDirectoryName(file)!, "Content", "Scenes", "Main.cuescene");
+        var sceneFile = Path.Combine(Path.GetDirectoryName(file)!, "Assets", "Content", "Scenes", "Main.cuescene");
         var scene = File.ReadAllBytes(sceneFile);
         var opened = DateTimeOffset.Parse("2026-01-02T03:04:05Z");
         a_store.update(state => state.Projects[0] = state.Projects[0] with { LastOpenedUtc = opened });

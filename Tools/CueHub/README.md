@@ -54,7 +54,12 @@ dotnet build Tools/CueHub/CueHub.csproj -c Debug /p:RestoreLockedMode=true
 Engine を選択して新規作成、または `.cueproj` を登録する。
 登録時は現在導入済み SDK の ProjectTool を読み取り用に利用するため、最初の Engine 登録が必要。
 その Reader が対応する形式なら、Project の指定 Engine がまだ未導入でも一覧へ登録できる。
-新規作成は C++ ProjectTool に委譲し、空 Project を作成する。Hub にテンプレート選択機能は設けない。
+新規作成では「使用する Engine」、プロジェクト名、アプリ識別名、保存先を指定する。
+Hub は選択した SDK の `CueProjectTool` に `Empty3D` の作成を依頼する。スクリプト方式の選択欄はなく、`--script-mode` も渡さない。
+現行 SDK は `.cueproj` に `scriptMode=cue-runtime` を記録し、`Assets/Source/EmptyBehaviour.cs` を生成して `ScriptSources.cueide` に登録する。
+作成後は一覧で「Editor で開く」を選び、初回は「Script → Build Scripts」で型を読み込む。
+旧 SDK ではその SDK の既定の方式を使う。登録時に既存プロジェクトのスクリプト方式は変更しない。
+移行は [バックアップと別フォルダへの複製](../CueRuntimeMigration/README.md) を参照する。
 公開済み ProjectTool との互換性のため、内部 CLI 呼び出しでは必須の `--template Empty3D` を渡す。
 Engine の指定は Project に Version として保存し、PC の絶対 Path は保存しない。
 「一覧から外す」は登録解除だけであり、Project File を削除しない。

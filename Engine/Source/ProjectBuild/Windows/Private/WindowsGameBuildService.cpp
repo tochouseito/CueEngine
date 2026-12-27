@@ -19,6 +19,7 @@
 #include <Foundation/Windows/UtfConversion.h>
 #include <GameRuntime/GameStartup.h>
 #include <Platform/Windows/WindowsFileSystem.h>
+#include <Project/InputSettings.h>
 #include <Project/Project.h>
 #include <ProjectBuild/GameBuild.h>
 #include <Scene/Scene.h>
@@ -43,6 +44,72 @@ Result<void> require_type(IFileSystem &a_files, const Path &a_path, FileType a_t
         return Result<void>::failure(*info.try_error());
     if (!*info.try_value() || (**info.try_value()).type != a_type)
         return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.file_kind:" + a_path.utf8()});
+    return Result<void>::success();
+}
+
+/// @brief 構成ごとの同梱 DLL と入力設定を、生成直後と Editor からの起動直前に確認する
+Result<void> validate_app_files(IFileSystem &a_files, const Path &a_directory)
+{
+    // DLL 名は SDK とソースビルドで変わるため、公開時の所有リストを参照する
+    auto list = a_directory.join(".cue-app-files");
+    if (!list.has_value())
+    {
+        return Result<void>::failure(*list.try_error());
+    }
+    constexpr std::size_t k_maxFileListBytes = 64 * 1024;
+    auto bytes = a_files.read_all(*list.try_value(), k_maxFileListBytes);
+    if (!bytes.has_value())
+    {
+        return Result<void>::failure(*bytes.try_error());
+    }
+    const auto &payload = *bytes.try_value();
+    std::string_view remaining(reinterpret_cast<const char *>(payload.data()), payload.size());
+    bool hasMarker = false;
+    while (!remaining.empty())
+    {
+        const auto end = remaining.find('\n');
+        auto name = remaining.substr(0, end);
+        remaining.remove_prefix(end == std::string_view::npos ? remaining.size() : end + 1);
+        if (name.ends_with('\r'))
+        {
+            name.remove_suffix(1);
+        }
+        hasMarker |= name == "GamePackage.cuepackage";
+        if (!name.ends_with(".dll") && name != k_inputSettingsFile)
+        {
+            continue;
+        }
+        // Runtime ファイルは exe の直下だけを検査する。外部への相対参照は受け付けない
+        if (name.find_first_of("/\\:") != std::string_view::npos)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.invalid_runtime_path"});
+        }
+        auto path = a_directory.join(name);
+        if (!path.has_value())
+        {
+            return Result<void>::failure(*path.try_error());
+        }
+        auto status = a_files.stat(*path.try_value());
+        if (!status.has_value())
+        {
+            return Result<void>::failure(*status.try_error());
+        }
+        const auto &info = *status.try_value();
+        if (!info || info->type != FileType::Regular || info->size == 0)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                          "GameBuild.runtime_file_missing:" + std::string(name)});
+        }
+    }
+    if (!hasMarker)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.incomplete_file_list"});
+    }
+    auto input = load_game_input_actions(a_files, a_directory);
+    if (!input.has_value())
+    {
+        return Result<void>::failure(*input.try_error());
+    }
     return Result<void>::success();
 }
 
@@ -180,6 +247,14 @@ class WindowsGameBuildService final : public IGameBuildService
     Result<void> start(const Project &a_project, const GameBuildTarget &a_target) override;
     /// @brief IDE と開発 DLL を同じ生成 Tree に接続し、製品出力と区別する
     Result<void> start(const Project &a_project, const GameBuildTarget &a_target, GameBuildPurpose a_purpose) override;
+    /// @brief 既存の Build Job と排他を共有し、保存済みのアセットだけを照会する
+    Result<void> refresh_asset_plan(const Project &a_project,
+                                    const std::optional<PackageInclusionChange> &a_change) override;
+    /// @brief 直近の結果は同一 Project 内でのみ利用する
+    const AssetPlanStatus *asset_plan_status() const noexcept override
+    {
+        return &m_assetStatus;
+    }
     /// @brief 出力を上限付きで読み、Configure / Build / 製品の終了を進める
     Result<void> poll() override;
     /// @brief Job の子孫を停止要求し、次の poll で Cancelled へ移す
@@ -199,6 +274,10 @@ class WindowsGameBuildService final : public IGameBuildService
   private:
     /// @brief Owner Thread と停止状態を検証する
     Result<void> check_access() const;
+    /// @brief 起動前に生成物と入力を検査し、明示指定の変更は排他中だけ許可する
+    Result<void> start_asset_plan(const Project &a_project, const std::optional<PackageInclusionChange> &a_change);
+    /// @brief 解析成功時だけ一覧を差し替える。過去のビルド結果へ解析ログを混ぜない
+    Result<void> finish_asset_plan(DWORD a_exitCode);
     /// @brief ログの末尾を UTF-8 の文字境界で保持する
     void append_log(std::string a_text);
     /// @brief Pipe を待たずに一回の予算まで読み、EOF を所有値で返す
@@ -221,6 +300,10 @@ class WindowsGameBuildService final : public IGameBuildService
     std::optional<EngineInstallation> m_installation;
     std::thread::id m_owner;
     GameBuildStatus m_status;
+    AssetPlanStatus m_assetStatus;
+    Path m_planContentRoot;
+    Path m_planFile;
+    std::string m_planLog;
     std::optional<Project> m_project;
     Path m_tree;
     // 取消で残った生成 Stamp は、Project の再読込後も次の Configure 成功まで利用しない
@@ -245,6 +328,15 @@ Result<void> WindowsGameBuildService::check_access() const
 
 void WindowsGameBuildService::append_log(std::string a_text)
 {
+    if (m_assetStatus.isBusy)
+    {
+        m_planLog += a_text;
+        if (m_planLog.size() > k_maxLogBytes)
+        {
+            m_planLog.erase(0, m_planLog.size() - k_maxLogBytes);
+        }
+        return;
+    }
     m_status.log += a_text;
     if (m_status.log.size() > k_maxLogBytes)
     {
@@ -317,6 +409,15 @@ Result<void> WindowsGameBuildService::fail(Error a_error)
     if (m_build.job)
         TerminateJobObject(m_build.job.get(), 1);
     m_build.output.reset();
+    if (m_assetStatus.isBusy)
+    {
+        // 解析時だけの失敗で、それまでの製品ビルドの成否を変えない
+        m_build = {};
+        m_assetStatus.isBusy = false;
+        m_assetStatus.error = a_error.operation;
+        detail::release_build_lock(m_lock);
+        return Result<void>::failure(std::move(a_error));
+    }
     // 非待機の失敗回収でも、子孫終了を次の poll が確認するまで排他を保持する
     if (!m_build.process)
         detail::release_build_lock(m_lock);
@@ -324,6 +425,163 @@ Result<void> WindowsGameBuildService::fail(Error a_error)
     m_status.error = std::move(a_error);
     consume_output({}, true);
     return Result<void>::failure(*m_status.error);
+}
+
+Result<void> WindowsGameBuildService::refresh_asset_plan(
+    const Project &a_project, const std::optional<PackageInclusionChange> &a_change)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_build.process || m_application)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.already_running"});
+    }
+    try
+    {
+        auto started = start_asset_plan(a_project, a_change);
+        if (!started.has_value())
+        {
+            m_assetStatus.error = started.try_error()->operation;
+            m_assetStatus.plan.reset();
+        }
+        return started;
+    }
+    catch (...)
+    {
+        m_assetStatus.plan.reset();
+        m_assetStatus.error = "GameBuild.asset_plan.exception";
+        return Result<void>::failure({ErrorCategory::PlatformFailure, m_assetStatus.error});
+    }
+}
+
+Result<void> WindowsGameBuildService::start_asset_plan(
+    const Project &a_project, const std::optional<PackageInclusionChange> &a_change)
+{
+    const auto *startup = a_project.startup_scene_file();
+    if (!startup || !a_project.descriptor().gameTarget)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.asset_plan.startup"});
+    }
+    // SDK 版では Tools、開発版では Editor と同じ構成の隣接 exe を使う
+    auto cooker = m_installation ? m_tools.engineRoot.join("Bin/Tools/CueAssetCooker.exe")
+                                 : m_files->executable_directory();
+    if (!m_installation && cooker.has_value())
+    {
+        cooker = cooker.try_value()->join("CueAssetCooker.exe");
+    }
+    auto script = m_tools.engineRoot.join("cmake/PreviewGameAssets.cmake");
+    auto output = a_project.root().join("Intermediate/CookPreview/Assets.tsv");
+    if (!cooker.has_value() || !script.has_value() || !output.has_value())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.asset_plan.paths"});
+    }
+    for (const auto *tool : {cooker.try_value(), script.try_value()})
+    {
+        auto regular = require_type(*m_files, *tool, FileType::Regular);
+        if (!regular.has_value())
+        {
+            return regular;
+        }
+    }
+    auto prepared = prepare_directory(*m_files, output.try_value()->parent());
+    if (!prepared.has_value())
+    {
+        return prepared;
+    }
+    auto lock = detail::acquire_build_lock(a_project.root());
+    if (!lock.has_value())
+    {
+        return Result<void>::failure(*lock.try_error());
+    }
+    // 古い一覧は新しい解析に失敗した場合にも読み直さない
+    auto info = m_files->stat(*output.try_value());
+    if (!info.has_value())
+    {
+        return Result<void>::failure(*info.try_error());
+    }
+    if (*info.try_value())
+    {
+        if ((**info.try_value()).type != FileType::Regular)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.asset_plan.file_kind"});
+        }
+        auto removed = m_files->remove(*output.try_value());
+        if (!removed.has_value())
+        {
+            return Result<void>::failure(*removed.try_error());
+        }
+    }
+    if (a_change)
+    {
+        if (!m_assetStatus.plan || m_planContentRoot.utf8() != a_project.content_directory().utf8())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "GameBuild.asset_plan.refresh_required"});
+        }
+        auto saved = set_package_inclusion(*m_files, a_project.content_directory(), *m_assetStatus.plan,
+                                           a_change->assetId, a_change->includeInPackage);
+        if (!saved.has_value())
+        {
+            return saved;
+        }
+        // 設定変更前の成果物を新しい設定のまま起動させない
+        if (m_status.purpose == GameBuildPurpose::App)
+        {
+            m_status = {};
+        }
+    }
+
+    m_planFile = output.take_value();
+    m_planContentRoot = a_project.content_directory();
+    const std::array<std::string, 6> arguments{"-P", script.try_value()->utf8(), m_planContentRoot.utf8(),
+                                                startup->utf8(), cooker.try_value()->utf8(), m_planFile.utf8()};
+    auto process = detail::start_build_process(m_tools.cmakeExecutable, arguments, m_tools.engineRoot, m_tools.vcpkgRoot);
+    if (!process.has_value())
+    {
+        return Result<void>::failure(*process.try_error());
+    }
+    m_lock = lock.take_value();
+    m_build = process.take_value();
+    m_pendingLog.clear();
+    m_planLog.clear();
+    m_assetStatus.error.clear();
+    m_assetStatus.plan.reset();
+    m_isCancelRequested = false;
+    m_assetStatus.isBusy = true;
+    return Result<void>::success();
+}
+
+Result<void> WindowsGameBuildService::finish_asset_plan(DWORD a_exitCode)
+{
+    if (m_isCancelRequested)
+    {
+        m_assetStatus.error = "GameBuild.asset_plan.cancelled";
+    }
+    else if (a_exitCode != 0)
+    {
+        m_assetStatus.error = m_planLog.empty() ? "GameBuild.asset_plan.failed" : display_text(std::move(m_planLog));
+    }
+    else
+    {
+        auto bytes = m_files->read_all(m_planFile);
+        if (!bytes.has_value())
+        {
+            return fail(*bytes.try_error());
+        }
+        const auto &data = *bytes.try_value();
+        auto parsed = parse_asset_package_plan({reinterpret_cast<const char *>(data.data()), data.size()});
+        if (!parsed.has_value())
+        {
+            return fail(*parsed.try_error());
+        }
+        m_assetStatus.plan = parsed.take_value();
+        ++m_assetStatus.revision;
+    }
+    m_assetStatus.isBusy = false;
+    detail::release_build_lock(m_lock);
+    return Result<void>::success();
 }
 
 Result<void> WindowsGameBuildService::start(const Project &a_project, const GameBuildTarget &a_target)
@@ -350,6 +608,11 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
         if (a_purpose != GameBuildPurpose::App && a_purpose != GameBuildPurpose::ScriptModule &&
             a_purpose != GameBuildPurpose::IdeProject)
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.purpose_unsupported"});
+        // 旧方式では IDE 設定の生成や既存成果物への書き込みも開始しない
+        if (a_project.descriptor().requires_script_migration())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.script_migration_required"});
+        }
         if (!a_project.descriptor().gameTarget ||
             (a_purpose == GameBuildPurpose::App && !a_project.startup_scene_file()))
             return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.project_contract"});
@@ -524,6 +787,10 @@ Result<void> WindowsGameBuildService::validate_app()
         value.applicationName != project.applicationName || value.platform != m_status.target.platform ||
         value.architecture != m_status.target.architecture ||
         value.windowTitle != expectedTitle || value.streamingGpuTextureBytes != expectedTextureBudget ||
+        value.streamingCpuCacheBytes != static_cast<std::uint64_t>(m_status.appSettings.cpuCacheMiB) * 1024 * 1024 ||
+        value.streamingMaxQueued != m_status.appSettings.streamingMaxQueued ||
+        value.sceneResources != m_status.appSettings.sceneResources ||
+        value.postProcess != m_status.appSettings.postProcess ||
         value.display != m_status.appSettings.display ||
         value.lightingMode != m_status.appSettings.lightingMode ||
         value.useScreenEdgeLod != m_status.appSettings.useScreenEdgeLod ||
@@ -577,7 +844,7 @@ Result<void> WindowsGameBuildService::validate_app()
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "GameBuild.cooked_shaders_missing"});
     }
-    return Result<void>::success();
+    return validate_app_files(*m_files, m_status.outputDirectory);
 }
 
 Result<void> WindowsGameBuildService::poll_application()
@@ -636,8 +903,12 @@ Result<void> WindowsGameBuildService::poll()
         DWORD code = 0;
         if (!GetExitCodeProcess(m_build.process.get(), &code))
             return fail(detail::build_process_error("GameBuild.exit_code"));
-        m_status.exitCode = code;
         m_build = {};
+        if (m_assetStatus.isBusy)
+        {
+            return finish_asset_plan(code);
+        }
+        m_status.exitCode = code;
         if (m_status.state == GameBuildState::Failed)
         {
             detail::release_build_lock(m_lock);
@@ -761,6 +1032,9 @@ Result<void> WindowsGameBuildService::reset_project()
     // FileSystem / Tool / Engine の Lease は共通所有とし、Project に属する値だけを解放する
     detail::release_build_lock(m_lock);
     m_project.reset();
+    m_planContentRoot = {};
+    m_assetStatus.plan.reset();
+    m_assetStatus.error.clear();
     m_tree = {};
     m_pendingLog.clear();
     m_isCancelRequested = false;

@@ -16,6 +16,9 @@ cmake_minimum_required(VERSION 4.2)
 include("@CUE_SOURCE_ROOT@/cmake/CueGameSolution.cmake")
 project("${CUE_SOLUTION_NAME}" LANGUAGES CXX)
 add_library(Cue.Script INTERFACE)
+add_library(Cue.Memory INTERFACE)
+add_library(CueRuntime.Foundation INTERFACE)
+target_include_directories(Cue.Script INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 include("@CUE_SOURCE_ROOT@/cmake/CueGameProject.cmake")
 cue_add_game_project("${CUE_GAME_PROJECT}")
 # Engine の Host が設定した既定 Target を、最後にゲームへ切り替える
@@ -41,11 +44,18 @@ file(WRITE "${CMAKE_BINARY_DIR}/StartupProject.txt" "${taskStartupProject}")
 ]=])
 string(CONFIGURE "${taskBootstrap}" taskBootstrap @ONLY)
 file(WRITE "${taskEngine}/CMakeLists.txt" "${taskBootstrap}")
-file(WRITE "${taskGame}/Source/CMakeLists.txt" "cue_add_game_module(OtherGame SOURCES Game.cpp)\n")
+# 空の登録表から通常の入口を生成し、リンク確認用の関数だけを両方の対象へ追加する
+file(WRITE "${taskEngine}/Script/ModuleEntry.h" "#define CUE_DEFINE_SCRIPT_MODULE(...)\n")
+file(WRITE "${taskGame}/Source/ScriptSources.cueide" "formatVersion=2\n")
+file(WRITE "${taskGame}/Source/CMakeLists.txt" [=[
+cue_add_game_scripts(OtherGame)
+target_sources(OtherGame PRIVATE Game.cpp)
+target_sources(OtherGame.Static PRIVATE Game.cpp)
+]=])
 file(WRITE "${taskGame}/Source/Game.cpp"
     "/// @brief 独立 Project の DLL / Static 共通 Source を識別する\nextern \"C\" __declspec(dllexport) int game_value() { return 42; }\n")
 file(WRITE "${taskGame}/CMakeLists.txt" "message(FATAL_ERROR \"UNSAFE_SOURCE_EXECUTED\")\n")
-set(taskDescriptor "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=日本語 Project; $<display only>\napplicationName=OtherGame\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=OtherGame\n")
+set(taskDescriptor "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=日本語 Project; $<display only>\napplicationName=OtherGame\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=OtherGame\n")
 file(WRITE "${taskProject}" "${taskDescriptor}")
 set(taskConfigure "${CMAKE_COMMAND}" -S "${taskEngine}" -B "${taskBuild}" -G "${CUE_GENERATOR}"
     "-DCMAKE_CONFIGURATION_TYPES=Debug;Development;Release" "-DCMAKE_BUILD_TYPE=${CUE_CONFIGURATION}"

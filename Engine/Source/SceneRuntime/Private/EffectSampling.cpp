@@ -152,13 +152,8 @@ struct Sampling final
         const bool legacy = std::ranges::all_of(a_nodes, [](const auto &a_e) { return !a_e.node.id; });
         // 子 Asset を展開しても同じ階層の発生器は共通の識別範囲に残す
         const auto scope = a_input.playbackKey ? a_input.playbackKey : instances;
-        const auto eventWindows = effect_event_windows(a_nodes);
-        double totalTime = 0.0;
-        for (const auto &entry : a_nodes)
-        {
-            totalTime = (std::max)(totalTime, double(effect_playback_end(entry.playback, entry.lifetime)));
-        }
-        const float effectAge = totalTime > 0 ? float((std::min)(a_input.age / totalTime, 1.0)) : 0.0f;
+        const auto timeline = effect_timeline(a_nodes);
+        const float effectAge = float((std::min)(a_input.age / timeline.end, 1.0));
         std::size_t processed = 0;
         while (processed < a_nodes.size())
         {
@@ -198,7 +193,7 @@ struct Sampling final
                 // 旧形式では配列の順番、新形式では永続 ID に対して乱数を安定させる
                 const auto seed = a_input.seed + (node.id ? node.id - 1 : static_cast<std::uint32_t>(index)) * 0x85ebca6bu;
                 auto sample = sample_effect_emitter(definition, parent.time, 0, seed);
-                if (!sample && a_input.age < eventWindows[index])
+                if (!sample && a_input.age < timeline.eventWindows[index])
                 {
                     // 親の描画が終わっても、死亡位置と経過時間は子の Dispatch に必要
                     sample = sample_effect_emitter(definition, 0, 0, seed);
@@ -218,8 +213,7 @@ struct Sampling final
                 }
                 LocalNode local{node.position, node.rotation, node.intensity, node.range};
                 const double period = node.kind == EffectNodeKind::Emitter ?
-                    effect_playback_end(definition.playback, definition.lifetime) - definition.playback.startDelay :
-                    definition.lifetime;
+                    effect_track_end(definition) - definition.playback.startDelay : definition.lifetime;
                 const double elapsed = (std::max)(current.time, 0.0);
                 const double time = definition.playback.isLooping && period > 0 ? std::fmod(elapsed, period) : elapsed;
                 const float age = period > 0 ? static_cast<float>((std::min)(time / period, 1.0)) : 0.0f;

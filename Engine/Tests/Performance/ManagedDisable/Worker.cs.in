@@ -1,0 +1,37 @@
+using System;
+using Cue;
+[Script("probe.Worker", "Worker", 1)]
+[NativeBase("Native/Probe.h", "probe::Actor")]
+public sealed class Worker : Behaviour
+{
+    private State root = new State(42);
+    [NativeCall("sleep_now")] private extern bool SleepNow();
+    [NativeCall("check_disable")] private extern void CheckDisable();
+    [NativeCall("check_enable")] private extern void CheckEnable();
+    private void CreateCycle()
+    {
+        var temp = new State();
+        temp.Next = temp;
+    }
+    private void Batch()
+    {
+        @cycles@
+    }
+    protected override void OnEnable()
+    {
+        if (StateCount != 1 || root.Value != 42) { throw new Exception("Invalid root"); }
+        CheckEnable();
+    }
+    protected override void Update()
+    {
+        if (SleepNow())
+        {
+            @batches@
+        }
+    }
+    protected override void OnDisable()
+    {
+        if (StateCount != 1 || root.Value != 42) { throw new Exception("Survivors"); }
+        CheckDisable();
+    }
+}

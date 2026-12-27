@@ -248,7 +248,18 @@ internal static partial class Program
         check(SafePaths.same(Path.GetDirectoryName(created.ProjectFile)!, directory) && !Directory.Exists(Path.Combine(parent, "NewProject")), "project created under display-name folder independently of application identifier");
         var loaded = await service.register_async(engine, created.ProjectFile, CancellationToken.None);
         check(loaded.EngineVersion == engine.Version && loaded.ProjectId == created.ProjectId, "real project create validate without template selection");
-        var scene = File.ReadAllText(Path.Combine(Path.GetDirectoryName(created.ProjectFile)!, "Content", "Scenes", "Main.cuescene"));
+        var assets = Path.Combine(Path.GetDirectoryName(created.ProjectFile)!, "Assets");
+        var source = Path.Combine(assets, "Source");
+        check(File.ReadAllLines(created.ProjectFile).Contains("scriptMode=cue-runtime"), "CueRuntime creation without a script mode selector");
+        var script = File.ReadAllText(Path.Combine(source, "EmptyBehaviour.cs"));
+        check(script.Contains("class EmptyBehaviour : Behaviour", StringComparison.Ordinal) &&
+            script.Contains("override void Start()", StringComparison.Ordinal) &&
+            script.Contains("override void Update()", StringComparison.Ordinal) &&
+            !File.Exists(Path.Combine(source, "EmptyBehaviour.cpp")), "initial C# behaviour without a native stub");
+        var registrations = File.ReadAllLines(Path.Combine(source, "ScriptSources.cueide"));
+        check(registrations.Contains("script.game.Empty=EmptyBehaviour.cs") &&
+            registrations.Contains("registration.game.Empty=EmptyBehaviour"), "initial C# behaviour registered by type and source");
+        var scene = File.ReadAllText(Path.Combine(assets, "Content", "Scenes", "Main.cuescene"));
         check(scene.Contains("camera.projection=perspective", StringComparison.Ordinal) && !scene.Contains("mesh.", StringComparison.Ordinal), "new project contains camera without sample meshes");
         await rejected(() => service.create_async(engine, Path.GetDirectoryName(created.ProjectFile)!, "NewProject", "NewProject", CancellationToken.None), "existing project preserved");
         var bytes = File.ReadAllBytes(created.ProjectFile);

@@ -413,6 +413,25 @@ bool verify_skybox_schema()
     const auto reopened = cue::Scene::parse(*authoringText.try_value());
     CHECK(reopened.has_value() && reopened.try_value()->descriptor().skybox == descriptor.skybox);
 
+    // 制作本文が上限ちょうどの状態で、Cook が追加する拡散・鏡面 IBL の行だけを別枠で許可する
+    auto full = *authoringText.try_value() + '#';
+    full.resize(cue::Scene::k_maxFileBytes, 'x');
+    CHECK(cue::Scene::parse(full).has_value());
+    full.replace(0, std::string_view("formatVersion=19").size(), "formatVersion=20");
+    const std::string header = "skybox.specularIblCooked=true\n"
+                               "skybox.diffuseIblCoefficients=1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n";
+    const auto loadPacked = [&](const std::string &a_text)
+    {
+        return cue::Scene::parse_packed(std::as_bytes(std::span{a_text}), *sceneId.try_value(), dependencies);
+    };
+    const auto fullPacked = loadPacked(header + full);
+    CHECK(fullPacked.has_value() && fullPacked.try_value()->descriptor().skybox->hasCookedSpecularIbl &&
+          fullPacked.try_value()->descriptor().skybox->cookedDiffuseIbl.has_value());
+    CHECK(!cue::Scene::parse(header + full).has_value());
+    CHECK(!loadPacked(full + 'x').has_value() && !loadPacked(header + full + 'x').has_value());
+    CHECK(!loadPacked("skybox.specularIblCooked=true" + std::string(cue::k_maxSceneCookHeaderBytes, ' ') + "\n" +
+                      *authoringText.try_value()).has_value());
+
     descriptor.skybox->cookedDiffuseIbl.emplace();
     descriptor.skybox->cookedDiffuseIbl->at(3) = {-0.5f, 2.0f, 0.0f};
     const auto cooked = cue::Scene::create(descriptor);
@@ -925,6 +944,11 @@ bool verify_authored_game_ui()
         descriptor.objects.push_back(std::move(object));
     };
     append("a37567ef-d26a-4028-9e87-021db2fbf929", cue::GameUiElementKind::Checkbox);
+    const std::string longLabel(1024, 'A');
+    descriptor.objects.back().gameUi->text = longLabel;
+    auto tooLong = descriptor;
+    tooLong.objects.back().gameUi->text += '!';
+    CHECK(!cue::Scene::create(std::move(tooLong)).has_value());
     append("24e09bd3-c719-49a0-8f28-662d9446357a", cue::GameUiElementKind::Slider);
     append("eaca574a-09e3-4610-852c-c432d0fce6b3", cue::GameUiElementKind::Image);
     auto prepared = cue::Scene::create(std::move(descriptor));
@@ -954,7 +978,8 @@ bool verify_authored_game_ui()
     CHECK(clicked.has_value() && *clicked.try_value() && !capture);
     auto widgets = cue::extract_game_ui(*world);
     CHECK(widgets.has_value() && widgets.try_value()->size() == 3);
-    CHECK((*widgets.try_value())[0].kind == cue::GameUiKind::Checkbox && (*widgets.try_value())[0].fraction == 1.0f);
+    CHECK((*widgets.try_value())[0].kind == cue::GameUiKind::Checkbox && (*widgets.try_value())[0].fraction == 1.0f &&
+          (*widgets.try_value())[0].text == longLabel);
     input.pointerY = input.pointerPressY = 0.5f;
     clicked = cue::update_game_ui(*world, input, capture);
     widgets = cue::extract_game_ui(*world);

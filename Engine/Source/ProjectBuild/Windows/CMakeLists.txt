@@ -2,8 +2,11 @@
 add_library(Cue.ProjectBuild.Windows STATIC
     Private/BuildProcess.cpp Private/GameWorkspace.cpp Private/WindowsGameBuildService.cpp)
 target_include_directories(Cue.ProjectBuild.Windows PUBLIC Public)
-target_link_libraries(Cue.ProjectBuild.Windows PUBLIC Cue.ProjectBuild PRIVATE
-    Cue.Platform.Windows Cue.Foundation.Windows Cue.GameRuntime Cue.EngineInstallation Cue.EngineVersion)
+target_link_libraries(Cue.ProjectBuild.Windows
+    PUBLIC Cue.Foundation Cue.ProjectBuild
+    PRIVATE Cue.Assets Cue.Platform Cue.Project Cue.Scene Cue.Platform.Windows Cue.Foundation.Windows Cue.GameRuntime
+        Cue.EngineInstallation Cue.EngineVersion
+)
 target_compile_features(Cue.ProjectBuild.Windows PUBLIC cxx_std_20)
 if(MSVC)
     target_compile_options(Cue.ProjectBuild.Windows PRIVATE /utf-8

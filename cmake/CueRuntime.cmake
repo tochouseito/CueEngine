@@ -1,0 +1,22 @@
+include_guard(GLOBAL)
+
+# SDK は配布時に検証した版を使い、開発時のみ別の Checkout を明示選択できる
+function(cue_add_runtime a_root a_output)
+    set(taskRuntime "${a_root}/Engine/Source/CueRuntime")
+    if(CUE_RUNTIME_SOURCE_DIR)
+        if(EXISTS "${a_root}/engine.cueengine" OR NOT IS_ABSOLUTE "${CUE_RUNTIME_SOURCE_DIR}")
+            message(FATAL_ERROR "CueRuntime override requires an absolute development checkout")
+        endif()
+        set(taskRuntime "${CUE_RUNTIME_SOURCE_DIR}")
+    endif()
+    if(NOT EXISTS "${taskRuntime}/CMakeLists.txt")
+        message(FATAL_ERROR "Missing CueRuntime checkout: ${taskRuntime}")
+    endif()
+    add_subdirectory("${taskRuntime}" "${a_output}/CueRuntime" EXCLUDE_FROM_ALL)
+    get_directory_property(taskVersion DIRECTORY "${taskRuntime}" DEFINITION PROJECT_VERSION)
+    if(NOT taskVersion VERSION_EQUAL "0.1.0" OR NOT TARGET CueRuntime.Foundation OR NOT TARGET Cue.Memory)
+        message(FATAL_ERROR "This SDK requires CueRuntime 0.1.0")
+    endif()
+    # Game 側の生成規則も同じ Runtime の Compiler を参照する
+    set_property(TARGET CueRuntime.Foundation PROPERTY CUE_RUNTIME_ROOT "${taskRuntime}")
+endfunction()

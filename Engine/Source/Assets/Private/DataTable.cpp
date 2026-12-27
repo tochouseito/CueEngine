@@ -5,6 +5,7 @@
 #include <charconv>
 #include <limits>
 #include <new>
+#include <tuple>
 #include <utility>
 
 #include <Assets/AssetCatalog.h>
@@ -20,7 +21,6 @@ constexpr std::string_view k_extendedPayloadMagic = "CUETBL02";
 constexpr std::string_view k_definitionMagic = "CUETDEF1";
 constexpr std::uint32_t k_maxRows = 65536;
 constexpr std::size_t k_maxIdentifier = 128;
-constexpr std::size_t k_maxName = 1024;
 constexpr std::size_t k_maxDefinitionBytes = k_maxDataTableBytes + 1024;
 constexpr std::size_t k_maxCookedBytes = 64 * 1024 * 1024;
 
@@ -270,7 +270,8 @@ DataTable read_csv(IFileSystem &a_files, const Path &a_source)
         {
             csv_error(a_source, line, names[0], "invalid row ID");
         }
-        if (text.empty() || text.size() > k_maxName || (table.kind != DataTableKind::ItemNames && !is_row_id(text)))
+        if (text.empty() || text.size() > k_maxDataTableNameBytes ||
+            (table.kind != DataTableKind::ItemNames && !is_row_id(text)))
         {
             csv_error(a_source, line, names[1], "invalid name or name key");
         }
@@ -294,7 +295,7 @@ DataTable read_csv(IFileSystem &a_files, const Path &a_source)
             if (table.hasEnglish)
             {
                 const auto english = trim(cells[columns[2]]);
-                if (english.empty() || english.size() > k_maxName)
+                if (english.empty() || english.size() > k_maxDataTableNameBytes)
                 {
                     csv_error(a_source, line, names[2], "invalid English name");
                 }
@@ -480,7 +481,7 @@ Result<DataTable> decode_data_table(std::span<const std::byte> a_bytes)
         for (std::uint32_t index = 0; index < count; ++index)
         {
             const auto id = reader.text(k_maxIdentifier);
-            const auto text = reader.text(k_maxName);
+            const auto text = reader.text(k_maxDataTableNameBytes);
             if (!is_row_id(id) || text.empty() || (index != 0 && table.rows.back().id >= id))
             {
                 invalid("DataTable.invalid_or_unsorted_row");
@@ -519,7 +520,7 @@ Result<DataTable> decode_data_table(std::span<const std::byte> a_bytes)
             case DataTableKind::ItemNames:
                 if (hasEnglish)
                 {
-                    const auto english = reader.text(k_maxName);
+                    const auto english = reader.text(k_maxDataTableNameBytes);
                     if (english.empty())
                     {
                         invalid("DataTable.name_values");
@@ -711,24 +712,52 @@ Result<DataTableAsset> import_data_table(IFileSystem &a_files, const Path &a_con
     }
 }
 
+Result<void> validate_data_table_sources(IFileSystem &a_files, const Path &a_contentRoot,
+                                         std::span<const DataTableAsset> a_tables)
+{
+    // CSV の行番号は診断専用で、取り込み済みの表には保存されない
+    const auto values = [](const DataTableRow &a_row)
+    {
+        return std::tie(a_row.id, a_row.text, a_row.attack, a_row.price, a_row.hp, a_row.attackIntervalMs, a_row.en);
+    };
+    for (const auto &table : a_tables)
+    {
+        try
+        {
+            validate_import_path(a_files, a_contentRoot, table.source);
+            const auto current = read_csv(a_files, table.source);
+            const auto &snapshot = table.snapshot;
+            if (current.kind != snapshot.kind || current.hasEnglish != snapshot.hasEnglish ||
+                !std::ranges::equal(current.rows, snapshot.rows, {}, values, values))
+            {
+                invalid("CSV changed since the last import");
+            }
+        }
+        catch (Error &error)
+        {
+            if (!error.operation.starts_with(table.source.utf8()))
+            {
+                error.operation = table.source.utf8() + ": " + error.operation;
+            }
+            error.operation += ". In Assets, right-click the CSV and select Reimport Table (テーブルを再取り込み).";
+            return Result<void>::failure(std::move(error));
+        }
+        catch (const std::bad_alloc &)
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "DataTable.sources.allocation"});
+        }
+    }
+    return Result<void>::success();
+}
+
 Result<std::vector<CookedDataTable>> cook_data_tables(IFileSystem &a_files, const Path &a_contentRoot)
 {
     using CookResult = Result<std::vector<CookedDataTable>>;
     try
     {
         const auto catalog = checked(AssetCatalog::load(a_files, a_contentRoot));
-        auto tables = std::vector<DataTableAsset>(catalog.tables().begin(), catalog.tables().end());
-        for (auto &table : tables)
-        {
-            validate_import_path(a_files, a_contentRoot, table.source);
-            auto current = read_csv(a_files, table.source);
-            if (current.kind != table.snapshot.kind)
-            {
-                invalid(table.source.utf8() + ": CSV schema changed after registration");
-            }
-            table.snapshot = std::move(current);
-        }
-        auto valid = validate_data_table_links(tables);
+        const auto tables = catalog.tables();
+        auto valid = validate_data_table_sources(a_files, a_contentRoot, tables);
         if (auto *error = valid.try_error())
         {
             return CookResult::failure(std::move(*error));
@@ -736,7 +765,7 @@ Result<std::vector<CookedDataTable>> cook_data_tables(IFileSystem &a_files, cons
         std::vector<CookedDataTable> result;
         result.reserve(tables.size());
         std::size_t totalBytes = 0;
-        for (auto &table : tables)
+        for (const auto &table : tables)
         {
             auto payload = encode(table.snapshot);
             totalBytes += payload.size();
@@ -744,7 +773,7 @@ Result<std::vector<CookedDataTable>> cook_data_tables(IFileSystem &a_files, cons
             {
                 invalid("DataTable.cooked_budget");
             }
-            result.push_back({std::move(table.assetId), std::move(payload)});
+            result.push_back({table.assetId, std::move(payload)});
         }
         return CookResult::success(std::move(result));
     }

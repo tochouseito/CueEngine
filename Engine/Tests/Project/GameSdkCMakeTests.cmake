@@ -11,8 +11,8 @@ file(MAKE_DIRECTORY "${taskGame}/Source" "${taskGame}/Content/Scenes")
 file(READ "${CUE_SOURCE_ROOT}/Engine/Version.json" taskVersionJson)
 string(JSON taskVersion GET "${taskVersionJson}" version)
 file(WRITE "${taskGame}/Standalone.cueproj"
-    "formatVersion=2\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\nname=SDK Game\napplicationName=SdkGame\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=SdkGameModule\nengineVersion=${taskVersion}\n")
-file(COPY_FILE "${CUE_SOURCE_ROOT}/Templates/Empty3D/Source/EmptyBehaviour.cpp" "${taskGame}/Source/EmptyBehaviour.cpp")
+    "formatVersion=2\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\nname=SDK Game\napplicationName=SdkGame\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=SdkGameModule\nengineVersion=${taskVersion}\n")
+file(COPY_FILE "${CUE_SOURCE_ROOT}/Templates/Empty3D/Source/EmptyBehaviour.cs" "${taskGame}/Source/EmptyBehaviour.cs")
 file(COPY_FILE "${CUE_SOURCE_ROOT}/Templates/Empty3D/Source/ScriptSources.cueide" "${taskGame}/Source/ScriptSources.cueide")
 file(APPEND "${taskGame}/Source/ScriptSources.cueide" "# Comment: ; $ < >\n")
 file(WRITE "${taskGame}/Source/CMakeLists.txt" [=[
@@ -46,12 +46,18 @@ if(CUE_GAME_BUILD_APP)
        NOT TARGET CueAssetCooker)
         message(FATAL_ERROR "The independent App target is missing")
     endif()
+    # 単独 App が Engine/Source/CMakeLists.txt を通らなくても共通の計測設定を適用する
+    if(NOT DEFINED CUE_ENABLE_TRACYX OR NOT DEFINED CUE_ENABLE_MEMORY_ACTIVITY)
+        message(FATAL_ERROR "The independent App did not load the profiling options")
+    endif()
     get_target_property(taskOutputName Cue.GameApp OUTPUT_NAME)
     if(NOT taskOutputName STREQUAL "SdkGame")
         message(FATAL_ERROR "The independent App lost its applicationName")
     endif()
+elseif(NOT TARGET CueRuntime.Foundation OR NOT TARGET Cue.Memory)
+    message(FATAL_ERROR "Script SDK is missing the shared CueRuntime or its allocator")
 elseif(TARGET Cue.GameApp OR TARGET Cue.GameHost.Windows OR TARGET Cue.Renderer.DX12 OR
-       TARGET CueProjectTool OR TARGET Cue.Audio.Windows)
+       TARGET CueProjectTool OR TARGET Cue.Audio.Windows OR TARGET Cue.CpuMemory OR TARGET Cue.Profiler)
     message(FATAL_ERROR "Script editing unexpectedly builds the App or graphics runtime")
 endif()
 file(WRITE "${CMAKE_BINARY_DIR}/GameRoot.txt" "${CMAKE_SOURCE_DIR}")
@@ -103,39 +109,20 @@ foreach(taskOutput IN ITEMS Runtime/SdkGameModule.dll Runtime/SdkGameModule.pdb 
     endif()
 endforeach()
 
-# 対応表への追加で再構成し、単独 cpp と Header を分けた Script の登録が DLL / Static の双方に残ることを確認する
-file(WRITE "${taskGame}/Source/CueScriptApi.h" [=[
-#pragma once
+# 同名の公開 API がある型も C# から生成し、DLL と Static の双方で登録を確認する
+file(WRITE "${taskGame}/Source/CueScriptApi.cs" [=[
+using Cue;
 
-#include <Foundation/Result.h>
-#include <Script/Behaviour.h>
-
-namespace game
+[Script("game.CueScriptApi", "CueScriptApi", 1)]
+public sealed class CueScriptApi : Behaviour
 {
-class CueScriptApi final : public ::cue::Behaviour
-{
-  public:
-    CUE_SCRIPT_API(::game::CueScriptApi)
-
-    /// @brief 生成した Script の更新入口を提供する
-    void update() override;
-};
-} // namespace game
-]=])
-file(WRITE "${taskGame}/Source/CueScriptApi.cpp" [=[
-#include "CueScriptApi.h"
-
-#include <Script/ModuleEntry.h>
-
-void game::CueScriptApi::update()
-{
+    protected override void Update()
+    {
+    }
 }
-
-CUE_DEFINE_SCRIPT(CueScriptApi,
-                  ::cue::make_script_registration<::game::CueScriptApi>({"game.CueScriptApi", "CueScriptApi", 1, {}}))
 ]=])
 file(APPEND "${taskGame}/Source/ScriptSources.cueide"
-    "script.game.CueScriptApi=CueScriptApi.cpp\nregistration.game.CueScriptApi=CueScriptApi\n")
+    "script.game.CueScriptApi=CueScriptApi.cs\nregistration.game.CueScriptApi=CueScriptApi\n")
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskTree}" --config "${CUE_CONFIGURATION}"
     --target Cue.GameProjectBuild ModuleMetadataProbe RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
 if(NOT taskResult EQUAL 0)
@@ -154,7 +141,10 @@ foreach(taskMode IN ITEMS static dll)
 endforeach()
 # 不正な対応表を Code として実行せず、生成前に拒否する
 file(READ "${taskGame}/Source/ScriptSources.cueide" taskValidCatalog)
-foreach(taskInvalid IN ITEMS "registration.game.CueScriptApi=Invalid;Token\n" "unknown=value\n"
+# 実在する C++ ファイルもスクリプトとしては登録できない
+file(WRITE "${taskGame}/Source/Legacy.cpp" "// Native helper\n")
+foreach(taskInvalid IN ITEMS "script.game.Legacy=Legacy.cpp\nregistration.game.Legacy=Legacy\n"
+        "registration.game.CueScriptApi=Invalid;Token\n" "unknown=value\n"
         "registration.game.CueScriptApi=EmptyBehaviour\n")
     file(WRITE "${taskGame}/Source/ScriptSources.cueide" "${taskValidCatalog}${taskInvalid}")
     execute_process(COMMAND ${taskConfigure} RESULT_VARIABLE taskRejected OUTPUT_QUIET ERROR_QUIET)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -27,7 +29,7 @@ class Scene;
 class World;
 
 /// @brief Host の診断配送先。World Owner 上で同期実行し、借用文字列を呼出し後に保持しない
-using scriptDiagnosticCallback = std::function<void(std::uint32_t, std::string_view)>;
+using scriptDiagnosticCallback = std::function<void(const ScriptDiagnostic &)>;
 
 /// @brief GameSession が所有する Scene 管理を World Owner 上の Script から借りる
 struct ScriptSceneServices final
@@ -39,6 +41,8 @@ struct ScriptSceneServices final
     std::function<Result<void>(std::uint64_t)> cancel;
     std::function<Result<void>(SceneInstanceHandle)> unload;
     std::function<Result<void>(SceneInstanceHandle, std::shared_ptr<const struct MaterialResource>)> retainMaterial;
+    // 起動時と追加 Scene の双方で、実際に描画する Effect 定義から入力名を照合する
+    std::function<Result<void>(std::string_view, std::string_view)> validateEffectParameter;
 };
 
 /// @brief Host が Session 終了まで所有する。World Owner の更新と更新の間でのみ Host が読み戻す
@@ -56,6 +60,22 @@ struct ScriptAudioServices final
 {
     std::function<Result<void>(std::string_view, float)> playSound;
     std::function<Result<void>(ScriptAudioBus, float)> setVolume;
+};
+
+/// @brief ScriptSystem が所有し、World Owner の Callback でのみ同期利用するプロジェクト単位の保存先
+class IScriptSaveStorage
+{
+  public:
+    /// @brief 最後の停止通知後に保存先を解放する
+    virtual ~IScriptSaveStorage() = default;
+    /// @brief 保存済みの番号を昇順で返す
+    [[nodiscard]] virtual Result<std::vector<std::uint32_t>> list() = 0;
+    /// @brief 未保存は空の optional、読込失敗は Error とする
+    [[nodiscard]] virtual Result<std::optional<std::vector<std::byte>>> load(std::uint32_t a_slot) = 0;
+    /// @brief 入力は呼出中のみ借用し、置換成功時に永続化確認の有無を返す
+    [[nodiscard]] virtual Result<bool> save(std::uint32_t a_slot, std::span<const std::byte> a_data) = 0;
+    /// @brief 未保存なら false を返す
+    [[nodiscard]] virtual Result<bool> remove(std::uint32_t a_slot) = 0;
 };
 
 /// @brief Session が所有する物理機能を同じ World の Callback 中だけ借りる
@@ -106,7 +126,8 @@ class ScriptSystem final : public WorldSystem
                                                                       ScriptSceneServices a_scenes = {},
                                                                       InputActionMap a_inputActions = {},
                                                                       ScriptAudioServices a_audio = {},
-                                                                      ScriptDisplayState *a_display = nullptr);
+                                                                      ScriptDisplayState *a_display = nullptr,
+                                                                      std::unique_ptr<IScriptSaveStorage> a_saves = {});
     /// @brief 全割当を検証・生成し、対象の start を終えてから on_enable を呼ぶ
     /// 非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
@@ -121,7 +142,8 @@ class ScriptSystem final : public WorldSystem
     /// 借用する Event は呼出中だけ参照し、失敗は World の回収に委ねる
     [[nodiscard]] Result<void> dispatch_collision_events(World &a_world, std::span<const CollisionEvent> a_events);
     /// @brief World Owner が更新の直前に所有値を設定する。更新後は空の値に戻す
-    void set_input_frame(const GameInputFrame &a_input) noexcept;
+    /// Scene の UI が消費した左ボタンは即時 UI へ渡さず、両 UI の入力をゲーム用の読み取りから除く
+    void set_input_frame(const GameInputFrame &a_input, bool a_sceneUiConsumedLeft = false) noexcept;
     /// @brief World の初期化前に同じ World の物理窓口を設定する
     void set_physics_services(ScriptPhysicsServices a_physics) noexcept;
     /// @brief World Owner が直近 Tick の表示値を次の Tick まで借用する

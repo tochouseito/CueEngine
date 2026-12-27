@@ -4,6 +4,10 @@
 
 ## Build
 
+CueRuntime の GC は [負荷試験の手順と結果](../../../Docs/Research/M26-07-GC.md) を参照する。
+512 本を同時に無効化する試験は [Play と製品 App の計測手順・結果](../../../Docs/Research/M26-07-GC-Disable.md) と [MeasureScriptDisable.py](MeasureScriptDisable.py) を参照する。
+一括生成の負荷や参照設定と回収の内訳は [大量生成の計測結果と前後比較の手順](../../../Docs/Research/M26-07-GC-Create.md) を参照する。
+
 `CUE_BUILD_PERFORMANCE_TOOLS` は既定で `OFF`。`BUILD_TESTING=ON` の構成で明示的に有効にすると手動 Tool の Target を追加する。通常の単体 Test と Profiler Test はこの Option に依存しない。
 
 ```powershell

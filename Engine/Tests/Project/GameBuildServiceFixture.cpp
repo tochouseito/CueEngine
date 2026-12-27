@@ -176,6 +176,10 @@ void package(const std::filesystem::path &a_project, std::string_view a_config, 
               "\nwindowTitle=Fixture\nwindowWidth=1280\nwindowHeight=720\ntargetFramesPerSecond=60\n");
     if (a_mode != "missing-marker")
         write(output / L"GamePackage.cuepackage", "formatVersion=1\n" + identity);
+    // 実際の発行処理と同じ所有リストを用意し、DLL 欠落時の起動拒否を検査する
+    write(output / L".cue-app-files", "FixtureApp.exe\nContent/Assets.cuepak\nFixtureRuntime.dll\n"
+                                      "GameStartup.cueapp\nGamePackage.cuepackage\n");
+    write(output / L"FixtureRuntime.dll", "Fixture runtime");
     for (const auto *name : {L"dxcompiler.dll", L"dxil.dll", L"EngineResources/Shader/Hlsl/StaticMesh.hlsl",
                              L"EngineResources/Shader/Hlsl/IndirectStaticMesh.hlsl",
                              L"EngineResources/Shader/Hlsl/FullscreenTriangle.hlsl"})

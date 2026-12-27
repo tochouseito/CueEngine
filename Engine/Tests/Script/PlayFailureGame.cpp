@@ -5,8 +5,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <Foundation/GameInput.h>
 #include <Math/Quaternion.h>
 #include <Script/ModuleEntry.h>
+#include <Script/Require.h>
 
 namespace
 {
@@ -31,6 +33,10 @@ class FailureBehaviour final : public cue::Behaviour
             throw cue::Error{cue::ErrorCategory::InvalidState, "Failure.start.context"};
         }
         m_hasStarted = true;
+        if (m_mode == 13)
+        {
+            report(0, "開始 100%");
+        }
         auto camera = find_by_name("Camera");
         if (camera.has_value())
         {
@@ -48,6 +54,11 @@ class FailureBehaviour final : public cue::Behaviour
         {
             throw cue::Error{cue::ErrorCategory::PlatformFailure, "Failure.start"};
         }
+        if (m_mode == 31)
+        {
+            m_texture = cue::script::require(
+                request_asset("7a3a1152-2731-4c41-a283-1357d83f31ed", cue::ScriptAssetKind::Texture));
+        }
     }
     /// @brief void の入口の例外も子の異常停止として伝播する
     void update() override
@@ -58,6 +69,18 @@ class FailureBehaviour final : public cue::Behaviour
         }
         m_lastTick = update_tick();
         ++m_ticks;
+        if (m_mode == 13 && m_ticks == 1)
+        {
+            report(2, "通知のみ");
+        }
+        if (m_mode == 14)
+        {
+            // 停止要求と同時にも大量の通知を発生させ、送信待ちを検証する
+            for (unsigned i = 0; i < 256; ++i)
+            {
+                report(1, "burst");
+            }
+        }
         if (m_mode == 3)
             throw cue::Error{cue::ErrorCategory::Fatal, "Failure.update"};
         if (m_mode == 8)
@@ -104,6 +127,33 @@ class FailureBehaviour final : public cue::Behaviour
             }
             m_hadInputCapture = frame.isCaptured;
         }
+        if (m_mode == 12)
+        {
+            // 先頭と末尾の Pad の軸を同時に返す。Snapshot が Tick を飛ばしても押下・解放を数えられるようにする
+            const auto frame = cue::script::require(input());
+            const auto &first = frame.gamepads.front();
+            const auto flags = first.buttons.front();
+            auto pose = transform.get();
+            pose.position = {frame.isCaptured ? static_cast<float>(first.isConnected) : -1.0f,
+                             first.axes.front(), frame.gamepads.back().axes.back()};
+            pose.scale.x = (flags & cue::k_inputDown) ? 2.0f : 1.0f;
+            pose.scale.y += (flags & cue::k_inputPressed) ? 1.0f : 0.0f;
+            pose.scale.z += (flags & cue::k_inputReleased) ? 1.0f : 0.0f;
+            transform.set(pose);
+        }
+        // 画像の所有権は設定直後に要求から Object へ移る。親からの変更を待って解除する
+        if (m_mode == 31 && m_texture.value != 0 &&
+            cue::script::require(asset_status(m_texture)) != cue::ScriptAssetStatus::Loading)
+        {
+            cue::script::require(set_base_color_texture(m_texture));
+            cue::script::require(release_asset(m_texture));
+            m_texture = {};
+        }
+        if (m_mode == 32)
+        {
+            cue::script::require(clear_base_color_texture());
+            m_mode = 0;
+        }
         // Ready と最初の View の後に障害を起こし、実行中の分離・回復を確認する
         if (m_ticks > 20 && m_mode == 4)
             RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 0, nullptr);
@@ -137,6 +187,7 @@ class FailureBehaviour final : public cue::Behaviour
     std::uint64_t m_lastTick = 0;
     bool m_hasStarted = false;
     bool m_hadInputCapture = false;
+    CueScriptAssetRequest m_texture{};
 };
 
 } // namespace

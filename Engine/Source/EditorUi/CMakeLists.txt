@@ -9,6 +9,7 @@ add_library(Cue.Editor.Ui STATIC
     Private/ScriptInspectorPanel.cpp
     Private/SceneViewPanel.cpp
     Private/BuildPanel.cpp
+    Private/AssetPackagePanel.cpp
     Private/AssetBrowser.cpp
     Private/EffectEditor.cpp
     Private/EffectHierarchy.cpp
@@ -18,7 +19,10 @@ add_library(Cue.Editor.Ui STATIC
     Private/EffectTimeline.cpp
 )
 target_include_directories(Cue.Editor.Ui PUBLIC Public)
-target_link_libraries(Cue.Editor.Ui PUBLIC Cue.Editor Cue.ProjectBuild PRIVATE imgui::imgui imguizmo::imguizmo)
+target_link_libraries(Cue.Editor.Ui
+    PUBLIC Cue.Assets Cue.Foundation Cue.Math Cue.RenderData Cue.ScriptData Cue.Editor Cue.ProjectBuild
+    PRIVATE Cue.Scene imgui::imgui imguizmo::imguizmo
+)
 target_compile_features(Cue.Editor.Ui PUBLIC cxx_std_20)
 if(MSVC)
     target_compile_options(Cue.Editor.Ui PRIVATE /utf-8 $<$<CONFIG:Development>:/O2> $<$<CONFIG:Development>:/Zi>)

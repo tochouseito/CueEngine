@@ -142,6 +142,17 @@ Result<void> EditorScriptController::debug_play(const Scene &a_scene)
     return started;
 }
 
+void EditorScriptController::on_play_started() noexcept
+{
+    // 通常 Play は IDE 要求を発行しない。別の Build や IDE 操作の結果はそのまま保持する
+    if (std::this_thread::get_id() == m_owner && m_request == Request::DebugPlay &&
+        m_status.state == EditorScriptState::Failed)
+    {
+        m_status = {};
+        m_statusJapanese = "";
+    }
+}
+
 Result<void> EditorScriptController::fail(Error a_error)
 {
     auto cancelled = cancel();

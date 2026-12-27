@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include <Foundation/CpuMemory.h>
+#include <Jobs/RuntimeServices.h>
 #include <Platform/Windows/WindowsPlatform.h>
 
 namespace
@@ -49,6 +51,16 @@ int test_inline(cue::WindowsThreadServices &a_services)
     CUE_JOB_CHECK(created.has_value());
     auto system = created.take_value();
     CUE_JOB_CHECK(system->worker_count() == 0);
+    // 単独の同期実行から Engine の Job 経路へ差し替えても完了まで呼出側に戻らない
+    auto services = cue::make_runtime_services(*system);
+    CUE_JOB_CHECK(services.execute([](std::stop_token)
+                                   {
+                                       if (!JobSystem::is_executing_job())
+                                       {
+                                           return Result<void>::failure({cue::ErrorCategory::InvalidState, "job"});
+                                       }
+                                       return Result<void>::success();
+                                   }).has_value());
 
     const auto record = [&](int a_value)
     {
@@ -371,6 +383,10 @@ int main()
         {
             return result;
         }
+        // Job と外部 Handle をすべて破棄した時点で、停止した Worker の依存配列も返却する
+        const auto stats = cue::cpu_memory_statistics(cue::CpuMemoryUse::Job);
+        CUE_JOB_CHECK(stats.pendingBytes == 0 && stats.allocatedBytes == 0);
     }
+    CUE_JOB_CHECK(cue::cpu_memory_statistics(cue::CpuMemoryUse::Job).peakAllocatedBytes > 0);
     return 0;
 }

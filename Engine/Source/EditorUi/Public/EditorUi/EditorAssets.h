@@ -80,6 +80,12 @@ struct EditorScriptReferenceChoice final
     std::string name;
     ScriptAssetKind assetKind = ScriptAssetKind::Any;
     Path path;
+
+    /// @brief 同じ文字列表現の参照でも Scene・Prefab・Asset と具体的な種類を区別する
+    [[nodiscard]] bool matches(ScriptPropertyKind a_kind, ScriptAssetKind a_assetKind) const noexcept
+    {
+        return kind == a_kind && (a_assetKind == ScriptAssetKind::Any || assetKind == a_assetKind);
+    }
 };
 
 /// @brief Host が検証した削除対象と影響範囲を Frame 中だけ借用する

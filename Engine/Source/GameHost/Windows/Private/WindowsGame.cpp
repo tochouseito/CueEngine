@@ -24,6 +24,7 @@
 #include <DX12/DX12MeshPool.h>
 #include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
+#include <Foundation/CpuMemory.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <GameRuntime/GameSession.h>
 #include <GameRuntime/GameStartup.h>
@@ -39,12 +40,12 @@
 #include <SceneRender/SceneResolution.h>
 #include <ScriptRuntime/ScriptModule.h>
 #include <WindowsHost/GameFramePolicy.h>
+#include <WindowsHost/RuntimeSceneTextures.h>
 #include <WindowsHost/SceneAssets.h>
 #include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
 
 #include "AppValidation.h"
-#include "RuntimeSceneTextures.h"
 
 namespace cue
 {
@@ -107,7 +108,7 @@ Result<StartupContent> load_startup_content(IFileSystem &a_files, const Path &a_
         return contentResult::failure({ErrorCategory::InvalidArgument, "GameApp.legacy_package_rebuild_required"});
     }
     auto source = std::make_unique<ProductPack>();
-    auto allocator = MemoryAllocator::create();
+    auto allocator = create_cpu_allocator(CpuMemoryUse::Asset);
     if (!allocator.has_value())
     {
         return contentResult::failure(*allocator.try_error());
@@ -192,19 +193,19 @@ void report_failure(const Error &a_error, bool a_showDialog) noexcept
 }
 
 /// @brief Script 診断は Host の配送先へ明示的に接続し、Runtime に Native 出力を持たせない
-void report_script(std::uint32_t a_severity, std::string_view a_message)
+void report_script(const ScriptDiagnostic &a_diagnostic)
 {
-    const auto level = a_severity == 0   ? LogLevel::Info
-                       : a_severity == 1 ? LogLevel::Warning
-                       : a_severity == 2 ? LogLevel::Error
-                                         : LogLevel::Fatal;
-    report_log("GameScript", std::string(a_message).c_str(), level);
+    const auto level = a_diagnostic.severity == 0   ? LogLevel::Info
+                       : a_diagnostic.severity == 1 ? LogLevel::Warning
+                       : a_diagnostic.severity == 2 ? LogLevel::Error
+                                                    : LogLevel::Fatal;
+    report_log("GameScript", std::string(a_diagnostic.text).c_str(), level);
 }
 
 /// @brief 検証済み Scene から開始 Snapshot を取得し、World の一意所有を Main へ渡す
 Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScriptGetModuleFunction a_entry,
                                                    AppValidationMetrics &a_metrics, ResourceManager &a_resources,
-                                                   InputActionMap a_inputActions,
+                                                   InputActionMap a_inputActions, GameSaveConfig a_saves,
                                                    SceneLoadingConfig a_loading = {}, ScriptDisplayState *a_display = nullptr)
 {
     using sessionResult = Result<std::unique_ptr<GameSession>>;
@@ -223,7 +224,8 @@ Result<std::unique_ptr<GameSession>> start_session(const Scene &a_scene, CueScri
         a_display->hardware = hardware.snapshot();
     }
     auto session = GameSession::create(a_scene, module.take_value(), report_script, &a_resources,
-                                       std::move(a_loading), std::move(a_inputActions), std::move(audio), a_display);
+                                       std::move(a_loading), std::move(a_inputActions), std::move(audio), a_display,
+                                       std::move(a_saves));
     if (!session.has_value())
     {
         return session;
@@ -572,7 +574,8 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         };
         refreshHardware();
         auto created = start_session(content->scene, a_entry, a_metrics, *runtimeSource->resources,
-                                     std::move(a_inputActions), std::move(loading), &display);
+                                     std::move(a_inputActions), {&a_files, a_startup.projectId, SaveDomain::Product},
+                                     std::move(loading), &display);
         if (!created.has_value())
         {
             return Result<void>::failure(*created.try_error());
@@ -613,7 +616,8 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         observe_app_snapshot(a_metrics, *snapshot.try_value());
         const auto rejected = textures.budget_rejections();
         auto bound = textures.prepare_frame(*renderer, activeMaterials, *snapshot.try_value(), assetJobs,
-                                            runtimeSource->resources.get(), session.get());
+                                            runtimeSource->resources.get(),
+                                            [&](std::string_view a_id) { return session->sprite(a_id); });
         if (!bound.has_value())
         {
             return Result<void>::failure(*bound.try_error());
@@ -925,7 +929,9 @@ int run_windows_game(CueScriptGetModuleFunction a_entry, const WindowsGameBuildI
             }
             ScriptDisplayState display{startup.try_value()->display};
             auto session = start_session(content.try_value()->scene, a_entry, metrics, *source.resources,
-                                         inputActions.take_value(), {}, &display);
+                                         inputActions.take_value(),
+                                         {files.try_value()->get(), startup.try_value()->projectId, SaveDomain::Validation},
+                                         {}, &display);
             if (!session.has_value())
             {
                 return Result<void>::failure(*session.try_error());

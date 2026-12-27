@@ -7,9 +7,12 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <new>
 #include <utility>
 #include <vector>
+
+#include <Foundation/CpuMemory.h>
 
 namespace cue
 {
@@ -1028,7 +1031,13 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
     try
     {
         const std::size_t passCount = m_passes.size();
-        std::vector<std::vector<bool>> edges(passCount, std::vector<bool>(passCount, false));
+        // Plan に残らない依存グラフだけを Frame の一時領域に置く
+        CpuScratch scratch(CpuMemoryUse::Frame);
+        std::pmr::vector<std::pmr::vector<bool>> edges(passCount, scratch.resource());
+        for (auto &row : edges)
+        {
+            row.resize(passCount, false);
+        }
         // 利用側が明示した Pass 間の依存を有向辺へ反映する
         for (const auto &[before, after] : m_dependencies)
         {
@@ -1042,7 +1051,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
             FrameGraphAccess access = FrameGraphAccess::Read;
             FrameGraphResourceState state = FrameGraphResourceState::Common;
         };
-        std::vector<std::vector<AccessRecord>> accesses(m_resources.size());
+        std::pmr::vector<std::pmr::vector<AccessRecord>> accesses(m_resources.size(), scratch.resource());
         // Resource ごとに、宣言順の読込み・書込み一覧を集める
         for (const auto &pass : m_passes)
         {
@@ -1072,7 +1081,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
         }
 
         // 各 Pass の未解決の先行依存数を数える
-        std::vector<std::size_t> indegree(passCount, 0);
+        std::pmr::vector<std::size_t> indegree(passCount, 0, scratch.resource());
         for (std::size_t before = 0; before < passCount; ++before)
         {
             for (std::size_t after = 0; after < passCount; ++after)
@@ -1080,7 +1089,7 @@ Result<FrameGraphPlan> FrameGraphBuilder::build() const
                 indegree[after] += edges[before][after] ? 1 : 0;
             }
         }
-        std::vector<bool> emitted(passCount, false);
+        std::pmr::vector<bool> emitted(passCount, false, scratch.resource());
         std::vector<FrameGraphPassPlan> ordered;
         ordered.reserve(passCount);
         // 先行依存がなくなった Pass を宣言順に取り出す

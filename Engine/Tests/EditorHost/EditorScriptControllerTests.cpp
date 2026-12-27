@@ -178,13 +178,13 @@ int main()
     const auto projectFile = path(fixture.root.join("Game.cueproj"));
     const auto workspace = path(fixture.root.join("Assets"));
     CHECK(write(files, path(workspace.join("Source/CMakeLists.txt")), "# fixture\n"));
-    CHECK(write(files, path(workspace.join("Source/RotateCube.cpp")), "// script fixture\n"));
+    CHECK(write(files, path(workspace.join("Source/RotateCube.cs")), "// script fixture\n"));
     CHECK(write(files, path(workspace.join("Source/ScriptSources.cueide")),
-                "formatVersion=1\nscript.sample.RotateCube=RotateCube.cpp\n"));
+                "formatVersion=1\nscript.sample.RotateCube=RotateCube.cs\n"));
     CHECK(files.create_directories(path(workspace.join("Content"))).has_value());
     CHECK(write(files, projectFile,
                 "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=Controller\n"
-                "applicationName=Controller\nsourceRoot=Assets/Source\ncontentRoot=Assets/Content\n"
+                "applicationName=Controller\nscriptMode=cue-runtime\nsourceRoot=Assets/Source\ncontentRoot=Assets/Content\n"
                 "gameTarget=ControllerGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
@@ -237,7 +237,7 @@ int main()
     CHECK(controller.poll().has_value());
     CHECK(ide.sources == 1 && ide.current.sourceLine == 1);
     CHECK(ide.current.workspaceDirectory.utf8() == workspace.utf8());
-    CHECK(ide.current.source.utf8() == path(workspace.join("Source/RotateCube.cpp")).utf8());
+    CHECK(ide.current.source.utf8() == path(workspace.join("Source/RotateCube.cs")).utf8());
     ide.current.state = cue::IdeState::Succeeded;
     CHECK(controller.poll().has_value());
     CHECK(reloads == 0 && startsDebug == 0 && ide.attaches == 0);
@@ -283,6 +283,11 @@ int main()
     build.succeed(workspace);
     CHECK(!controller.poll().has_value() && startsDebug == 1 && debugSceneName == "Captured");
     CHECK(controller.status().state == cue::EditorScriptState::Failed);
+    // 通常 Play が起動したら、旧 Debug Play の失敗を表示し続けない
+    CHECK(controller.status().error && controller.status().error->operation == "Fixture.debug_start");
+    controller.on_play_started();
+    CHECK(controller.status().state == cue::EditorScriptState::Idle && !controller.status().isBusy);
+    CHECK(!controller.status().error && controller.status().message.empty() && controller.status().processId == 0);
 
     // 開始前の入力失敗も Busy を残さず、未完の所有要求だけを Cancel する
     build.shouldFailStart = true;
@@ -297,7 +302,10 @@ int main()
     ide.current.state = cue::IdeState::Failed;
     ide.current.error = cue::Error{cue::ErrorCategory::PlatformFailure, "Fixture.ide"};
     CHECK(!controller.poll().has_value());
+    // Visual Studio を開く操作の失敗は Play の再開では解消しない
+    controller.on_play_started();
     CHECK(controller.status().state == cue::EditorScriptState::Failed);
+    CHECK(controller.status().error && controller.status().error->operation == "Fixture.ide");
     const auto unownedCancels = build.cancels;
     build.current.state = cue::GameBuildState::Building;
     CHECK(!controller.build_scripts().has_value());

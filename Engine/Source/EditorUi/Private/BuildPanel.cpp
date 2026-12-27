@@ -425,6 +425,20 @@ void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, 
             request(EditorActionKind::RunGame);
         }
     }
+    const auto *packageLabel =
+        a_context.text("Packaged Assets...###OpenAssetPackage", "収録アセット...###OpenAssetPackage");
+    const float packageWidth =
+        ImGui::CalcTextSize(packageLabel, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2;
+    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + packageWidth <=
+        ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x)
+    {
+        ImGui::SameLine();
+    }
+    if (ImGui::Button(packageLabel))
+    {
+        a_state.assetPackage.isVisible = true;
+        a_state.assetPackage.shouldFocus = true;
+    }
     if (build.isApplicationRunning)
         ImGui::TextUnformatted(a_context.text("Application running. Close it before building again.",
                                               "アプリの実行中です。ビルドする前にアプリを閉じてください。"));

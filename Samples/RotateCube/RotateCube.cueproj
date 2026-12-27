@@ -7,3 +7,4 @@ sourceRoot=Source
 contentRoot=Content
 startupScene=Scenes/RotateCube.cuescene
 gameTarget=RotateCubeGame
+scriptMode=cue-runtime

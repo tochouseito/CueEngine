@@ -20,6 +20,10 @@
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/FileSystem.h>
 #include <Platform/Windows/WindowsFileSystem.h>
+#include <Project/InputSettings.h>
+#include <RenderData/ScenePostProcessFormat.h>
+#include <Scene/Prefab.h>
+#include <Scene/Scene.h>
 
 namespace
 {
@@ -338,6 +342,18 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
         }
         json += "\"}";
     }
+    // 収録予定の表示でテーブル定義のバイナリ形式を再解釈せず、検証済みの名前表参照を渡す
+    json += "],\"tableSources\":[";
+    for (const auto &table : a_catalog.tables())
+    {
+        if (json.back() != '[')
+        {
+            json += ',';
+        }
+        json += "{\"id\":" + cue::quote_json_string(table.assetId) +
+                ",\"source\":" + cue::quote_json_string(table.definition.utf8()) +
+                ",\"namesId\":" + cue::quote_json_string(table.namesAssetId) + "}";
+    }
     json += "]}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
     std::fflush(stdout);
@@ -397,6 +413,61 @@ int wmain(int a_count, wchar_t **a_arguments)
         auto files = createdFiles.take_value();
         const auto &values = *arguments.try_value();
         const std::wstring_view command(a_arguments[1]);
+        if (command == L"validate-audio" && values.size() == 1 && values.contains("--input"))
+        {
+            const auto path = cue::Path::create(values.at("--input"));
+            if (!path.has_value() || !path.try_value()->is_absolute())
+            {
+                return respond_status(false, "AssetCooker.validate_audio.absolute_path");
+            }
+            const auto valid = cue::validate_audio_definition(*files, *path.try_value());
+            return valid.has_value() ? respond_status(true, "") : respond_status(false, valid.try_error()->operation);
+        }
+        if (command == L"validate-app" && values.contains("--input") &&
+            (values.size() == 1 || (values.size() == 2 && values.contains("--post-process"))))
+        {
+            // 配布前に起動側と同じ規則で検査する。未作成の入力設定は既定の空マップとして扱う
+            const auto path = cue::Path::create(values.at("--input"));
+            if (!path.has_value() || !path.try_value()->is_absolute())
+            {
+                return respond_status(false, "AssetCooker.validate_app.absolute_path");
+            }
+            const auto input = cue::load_input_settings(*files, *path.try_value());
+            if (const auto *error = input.try_error())
+            {
+                return respond_status(false, error->operation);
+            }
+            if (const auto post = values.find("--post-process");
+                post != values.end() && !cue::parse_scene_post_process(post->second))
+            {
+                return respond_status(false, "GameStartup.post_process");
+            }
+            return respond_status(true, "");
+        }
+        if (command == L"validate-colliders" && values.size() == 1 &&
+            (values.contains("--scene") || values.contains("--prefab")))
+        {
+            // Pack に収録する本文の複製を読み、親の Scale も含めて Editor と同じ経路で検証する
+            const auto path = cue::Path::create(values.begin()->second);
+            if (!path.has_value() || !path.try_value()->is_absolute())
+            {
+                return respond_status(false, "AssetCooker.validate_colliders.absolute_path");
+            }
+            const auto bytes = files->read_all(*path.try_value(), cue::Scene::k_maxFileBytes);
+            if (const auto *error = bytes.try_error())
+            {
+                return respond_status(false, error->operation);
+            }
+            const auto &data = *bytes.try_value();
+            const std::string_view text(data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size());
+            if (values.contains("--prefab"))
+            {
+                const auto prefab = cue::Prefab::parse(text);
+                return respond_status(prefab.has_value(), prefab.has_value() ? "" : prefab.try_error()->operation);
+            }
+            const auto scene = cue::Scene::parse(text);
+            return respond_status(scene.has_value(), scene.has_value() ? "" : scene.try_error()->operation);
+        }
         if (command == L"catalog-render-assets" && values.size() == 1 && values.contains("--content"))
         {
             const auto path = cue::Path::create(values.at("--content"));

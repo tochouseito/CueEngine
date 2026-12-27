@@ -123,7 +123,7 @@ int main()
     const auto projectFile = joined(fixture.root, "Build.cueproj");
     CHECK(write(files, projectFile,
                 "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=Build Fixture\n"
-                "applicationName=BuildFixture\nsourceRoot=Source\ncontentRoot=Content\n"
+                "applicationName=BuildFixture\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\n"
                 "startupScene=Scenes/Start.cuescene\ngameTarget=BuildFixtureGame\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());

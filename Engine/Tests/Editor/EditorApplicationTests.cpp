@@ -9,6 +9,7 @@
 #include "EditorTestSupport.h"
 
 #include <Assets/EffectAsset.h>
+#include <Foundation/CpuMemory.h>
 #include <Scene/Prefab.h>
 
 #define CUE_EDITOR_CHECK(...)                                                                                          \
@@ -207,6 +208,22 @@ static int test_physics_components()
     invalid.radius = -0.5f;
     CUE_EDITOR_CHECK(!app->set_component_values(objectId, invalid).has_value() &&
                      app->document().revision() == revision);
+    invalid.radius = 0.00001f;
+    const auto tiny = app->set_component_values(objectId, invalid);
+    CUE_EDITOR_CHECK(!tiny.has_value() && tiny.try_error()->operation.starts_with("Scene.collider.radius") &&
+                     app->document().revision() == revision && editor_object(*app, objectId).collider == collider);
+    const auto parent = editor_value(app->add_cube());
+    CUE_EDITOR_CHECK(app->reparent_object(objectId, parent).has_value());
+    collider.radius = 0.0001f;
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, collider).has_value());
+    const auto beforeScale = app->document().revision();
+    auto scaled = *editor_object(*app, parent).transform;
+    scaled.scale = {0.5f, 0.5f, 0.5f};
+    const auto rejected = app->set_transform(parent, scaled);
+    CUE_EDITOR_CHECK(!rejected.has_value() && rejected.try_error()->operation.starts_with("Scene.collider.radius") &&
+                     app->document().revision() == beforeScale && editor_object(*app, parent).transform->scale.x == 1);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).collider->radius == 2.0f);
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, objectId).collider == collider);
     CUE_EDITOR_CHECK(app->add_component(objectId, EditorComponentKind::RigidBody).has_value());
     const SceneRigidBodyDescriptor body{SceneRigidBodyMotion::Kinematic, 3.0f, false};
     CUE_EDITOR_CHECK(app->set_component_values(objectId, body).has_value());
@@ -453,6 +470,66 @@ static int test_spot_shadow_caster()
     return 0;
 }
 
+/// @brief アニメーションイベントだけを編集した場合も、操作ごとに履歴と保存内容が更新されることを確認する
+static int test_animation_marker_edits()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    const auto objectId = editor_value(app->add_mesh_object("Actor", "21f20640-188e-4212-ba01-43431bd4fa9e"));
+    auto mesh = *editor_object(*app, objectId).mesh;
+    mesh.animation.emplace();
+    mesh.locomotion.emplace();
+    mesh.animationMarkers = {{1, 0.1f, 11}, {2, 0.1f, 12}, {3, 0.2f, 33}};
+    CUE_EDITOR_CHECK(app->set_component_values(objectId, mesh).has_value());
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Markers.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, file).has_value() && app->open_scene(files, file).has_value());
+
+    /// @brief 再読込で履歴を空にし、次の変更も単独で取り消せることを検証する
+    const auto checkEdit = [&]()
+    {
+        const auto before = editor_object(*app, objectId).mesh->animationMarkers;
+        const auto revision = app->document().revision();
+        CUE_EDITOR_CHECK(app->set_component_values(objectId, mesh).has_value());
+        CUE_EDITOR_CHECK(app->document().is_dirty() && app->document().revision() == revision + 1 &&
+                         app->document().can_undo());
+        CUE_EDITOR_CHECK(editor_object(*app, objectId).mesh->animationMarkers == mesh.animationMarkers);
+        CUE_EDITOR_CHECK(app->set_component_values(objectId, mesh).has_value() &&
+                         app->document().revision() == revision + 1);
+        CUE_EDITOR_CHECK(app->undo().has_value() && !app->document().is_dirty() && !app->document().can_undo() &&
+                         editor_object(*app, objectId).mesh->animationMarkers == before);
+        CUE_EDITOR_CHECK(app->redo().has_value() && app->document().is_dirty() &&
+                         editor_object(*app, objectId).mesh->animationMarkers == mesh.animationMarkers);
+        CUE_EDITOR_CHECK(app->save_scene(files, file).has_value() && !app->document().is_dirty());
+        CUE_EDITOR_CHECK(app->open_scene(files, file).has_value());
+        const auto &loaded = editor_object(*app, objectId).mesh;
+        CUE_EDITOR_CHECK(loaded && loaded->animationMarkers == mesh.animationMarkers &&
+                         loaded->animation == mesh.animation && loaded->locomotion == mesh.locomotion);
+        return 0;
+    };
+    mesh.animationMarkers.front().eventId = 44;
+    CUE_EDITOR_CHECK(checkEdit() == 0);
+    mesh.animationMarkers.front().seconds = 0.25f;
+    CUE_EDITOR_CHECK(checkEdit() == 0);
+    mesh.animationMarkers.front().clip = 0;
+    CUE_EDITOR_CHECK(checkEdit() == 0);
+    mesh.animationMarkers.push_back({0, 0.25f, 55});
+    CUE_EDITOR_CHECK(checkEdit() == 0);
+    std::swap(mesh.animationMarkers.front(), mesh.animationMarkers.back());
+    CUE_EDITOR_CHECK(checkEdit() == 0);
+    mesh.animationMarkers.clear();
+    CUE_EDITOR_CHECK(checkEdit() == 0);
+
+    const auto revision = app->document().revision();
+    mesh.animationMarkers.push_back({0, 0.1f, 0});
+    CUE_EDITOR_CHECK(!app->set_component_values(objectId, mesh).has_value() &&
+                     app->document().revision() == revision && !app->document().is_dirty() &&
+                     !app->document().can_undo() && editor_object(*app, objectId).mesh->animationMarkers.empty());
+    return 0;
+}
+
 /// @brief 音源の割り当て、削除、Undo と Redo が Scene 保存前後で同じ設定を保持する
 static int test_audio_source()
 {
@@ -678,6 +755,7 @@ int main()
     CUE_EDITOR_CHECK(test_directional_shadow_caster() == 0);
     CUE_EDITOR_CHECK(test_spot_light_component() == 0);
     CUE_EDITOR_CHECK(test_spot_shadow_caster() == 0);
+    CUE_EDITOR_CHECK(test_animation_marker_edits() == 0);
     CUE_EDITOR_CHECK(test_audio_source() == 0);
     CUE_EDITOR_CHECK(test_prefab_authoring() == 0);
     CUE_EDITOR_CHECK(test_material_slots() == 0);
@@ -866,5 +944,10 @@ int main()
     auto noCameraPreview = (*cameraLess.try_value())->preview_snapshot();
     CUE_EDITOR_CHECK(noCameraPreview.has_value() && !noCameraPreview.try_value()->camera &&
                      !noCameraPreview.try_value()->objects.empty());
+    // 部分木操作が終わった後は再利用用のページだけが残る
+    const auto stats = cpu_memory_statistics(CpuMemoryUse::Editor);
+    CUE_EDITOR_CHECK(stats.peakAllocatedBytes > 0 && stats.allocatedBytes == stats.retainedBytes);
+    trim_cpu_memory(CpuMemoryUse::Editor);
+    CUE_EDITOR_CHECK(cpu_memory_statistics(CpuMemoryUse::Editor).allocatedBytes == 0);
     return 0;
 }

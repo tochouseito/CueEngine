@@ -1,3 +1,3 @@
 formatVersion=2
-script.game.Empty=EmptyBehaviour.cpp
+script.game.Empty=EmptyBehaviour.cs
 registration.game.Empty=EmptyBehaviour

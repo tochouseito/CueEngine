@@ -22,6 +22,11 @@ Script の型情報は別 Process が返した所有 Metadata を draw 中だけ
 EditorUi は Game DLL を読み込まず、Script の追加・削除・有効化・Property 編集を所有 Action にする。
 数値 Property は Enter で確定し、Boolean は切替時に確定する。未解決型と Schema 不一致の設定は保持する。
 
+Camera の Inspector は垂直画角を度で入力し、Enter で確定するときにラジアンへ変換する。
+Near Clip と Far Clip は Scene と同じ距離単位を使う。垂直画角は 0 度より大きく 180 度未満、
+距離は `0 < Near < Far` を満たす必要がある。無効な変更は Scene の検証で拒否し、Undo 履歴を維持する。
+Play 中の Camera 欄は開始時の設定を読み取り専用で表示する。Script で変更した投影は Game View に反映される。
+
 Play 中は通常の Scene 編集を抑止し、Script Property と Transform を子 Process への変更要求にする。
 Transform は子 World の最新 Snapshot から表示し、入力中だけ再同期を抑止する。
 Escape は入力開始値を子 Process へ要求し、Authoring の Begin / Preview / Commit は発行しない。

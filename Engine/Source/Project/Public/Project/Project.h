@@ -15,15 +15,20 @@ class IFileSystem;
 /// FileSystem に触れず、Thread に依存しない。Target 名を Path や実行 Command として解釈しない
 [[nodiscard]] bool is_valid_game_target(std::string_view a_name) noexcept;
 
-/// @brief プロジェクト作成時に選んだゲームスクリプトの方式
+/// @brief 保存形式の識別用。NativeCpp は旧 Project の判定・復旧だけに使う
 enum class ProjectScriptMode : std::uint8_t
 {
-    NativeCpp
+    NativeCpp,
+    CueRuntime
 };
 
 /// @brief 既知の方式だけを永続 ID に変換する
 [[nodiscard]] constexpr std::string_view project_script_mode_id(ProjectScriptMode a_mode) noexcept
 {
+    if (a_mode == ProjectScriptMode::CueRuntime)
+    {
+        return "cue-runtime";
+    }
     return a_mode == ProjectScriptMode::NativeCpp ? std::string_view("native-cpp") : std::string_view{};
 }
 
@@ -33,6 +38,10 @@ enum class ProjectScriptMode : std::uint8_t
     if (a_id == project_script_mode_id(ProjectScriptMode::NativeCpp))
     {
         return ProjectScriptMode::NativeCpp;
+    }
+    if (a_id == project_script_mode_id(ProjectScriptMode::CueRuntime))
+    {
+        return ProjectScriptMode::CueRuntime;
     }
     return std::nullopt;
 }
@@ -52,8 +61,14 @@ struct ProjectDescriptor final
     std::optional<std::string> gameTarget;
     // v2 の指定 Engine。PC 固有の配置は Hub の登録情報で解決する
     std::optional<std::string> engineVersion;
-    // 方式が未記載の Project は、従来の Native C++ として読み込む
-    ProjectScriptMode scriptMode = ProjectScriptMode::NativeCpp;
+    // 新規設定は CueRuntime。保存済みの方式未記載ファイルは load 時に NativeCpp と識別する
+    ProjectScriptMode scriptMode = ProjectScriptMode::CueRuntime;
+
+    /// @brief 旧設定も Hub の一覧と移行用には読めるが、通常の編集・ビルドには移行を必要とする
+    [[nodiscard]] bool requires_script_migration() const noexcept
+    {
+        return scriptMode != ProjectScriptMode::CueRuntime;
+    }
 };
 
 /// @brief 検証済み Project 設定と、その File を基準に解決した配置を値で所有する

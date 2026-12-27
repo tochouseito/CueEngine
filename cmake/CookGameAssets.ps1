@@ -6,6 +6,7 @@ param(
     [string]$TargetPlatform = 'Windows',
     [string]$TargetArchitecture = 'x64',
     [switch]$PackStartupScene,
+    [switch]$PlanOnly,
     [ValidateNotNullOrEmpty()][string]$ShaderManifest,
     [Alias('DataTableCooker', 'ProjectTool')][ValidateNotNullOrEmpty()][string]$AssetCooker)
 
@@ -14,6 +15,8 @@ $texconvVersion = 'may2026'
 $texconvUrl = "https://github.com/microsoft/DirectXTex/releases/download/$texconvVersion/texconv.exe"
 $texconvSha256 = 'dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
+# Editor はパイプで診断を受け取るため、日本語の参照先も UTF-8 に揃える
+if ($PlanOnly) { [Console]::OutputEncoding = $utf8 }
 $culture = [Globalization.CultureInfo]::InvariantCulture
 $idPattern = '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
 $nilId = '00000000-0000-0000-0000-000000000000'
@@ -27,11 +30,13 @@ $maxDdsSize = 148L + 256 * 1024 * 1024
 $sceneFormatPath = Join-Path $PSScriptRoot '../Engine/Source/Assets/Public/Assets/SceneAssetFormat.h'
 $sceneFormat = Get-Content -LiteralPath $sceneFormatPath -Raw
 $sceneSize = [regex]::Match($sceneFormat, 'k_maxSceneAssetBytes\s*=\s*(?<mib>[0-9]+)\s*\*\s*1024\s*\*\s*1024\s*;')
-if (-not $sceneSize.Success)
+$sceneCookHeader = [regex]::Match($sceneFormat, 'k_maxSceneCookHeaderBytes\s*=\s*(?<bytes>[0-9]+)\s*;')
+if (-not $sceneSize.Success -or -not $sceneCookHeader.Success)
 {
     throw 'Scene asset size limit is missing'
 }
 $maxSceneSize = [long]$sceneSize.Groups['mib'].Value * 1024 * 1024
+$maxSceneCookHeaderSize = [long]$sceneCookHeader.Groups['bytes'].Value
 $maxIndexedDependencies = 2 * 65536
 # AssetPack.cpp の Shader 上限と同じにし、Pack を生成する前に容量を検証する
 $maxShaderKeySize = 4096
@@ -185,7 +190,7 @@ function Read-CueAssetFields([IO.FileInfo]$File, [string[]]$Required, [string[]]
     return ,$fields
 }
 
-# Scene と共有 Prefab で形状・剛体単位の値を同じ条件で検証し、不正な Pack の公開を防ぐ
+# Scene 本文を収録しない旧形式では依存収集時に単独の物理項目を検証する
 function Assert-CuePhysicsField([IO.FileInfo]$File, [string]$Key, [string]$Value)
 {
     $valid = switch -CaseSensitive ($Key)
@@ -214,6 +219,31 @@ function Assert-CuePhysicsField([IO.FileInfo]$File, [string]$Key, [string]$Value
         }
     }
     if (!$valid) { throw "Invalid physics field $Key in $($File.FullName)" }
+}
+
+# 読込後の編集が検証結果と Pack に別々に反映されないよう、収録する本文そのものを渡す
+function Assert-CuePhysicsDefinition([IO.FileInfo]$File, [byte[]]$Bytes, [string]$Kind)
+{
+    if (!$AssetCooker -or ![IO.Path]::IsPathFullyQualified($AssetCooker) -or ![IO.File]::Exists($AssetCooker))
+    {
+        throw "CueAssetCooker is required to validate colliders in $($File.FullName)"
+    }
+    $snapshot = [IO.Path]::GetTempFileName()
+    try
+    {
+        [IO.File]::WriteAllBytes($snapshot, $Bytes)
+        $result = & $AssetCooker validate-colliders $Kind $snapshot
+        $status = $LASTEXITCODE
+        $response = $result | ConvertFrom-Json
+        if ($status -ne 0 -or $response.schemaVersion -ne 1 -or $response.success -ne $true)
+        {
+            throw "Invalid physics field $($response.message) in $($File.FullName)"
+        }
+    }
+    finally
+    {
+        [IO.File]::Delete($snapshot)
+    }
 }
 
 # 短尺動画は非圧縮映像と音声を別々に受け取る。フレーム数と PCM の長さを照合する
@@ -280,7 +310,7 @@ function Read-CueFont([IO.FileInfo]$File)
     }
 }
 
-# WAV/Ogg の先頭とサイズだけを調べ、音源を展開せずに Pack Writer に渡す
+# WAV/Ogg の送出情報を読み、Editor と同じ Decoder が実尺を確認した音源を Pack Writer に渡す
 function Read-CueAudio([IO.FileInfo]$File)
 {
     $required = @('formatVersion', 'assetId', 'source')
@@ -347,6 +377,26 @@ function Read-CueAudio([IO.FileInfo]$File)
     {
         throw "Invalid audio loop range: $($File.FullName)"
     }
+    if (-not [IO.File]::Exists($AssetCooker))
+    {
+        throw "Audio loop validation requires CueAssetCooker: $($File.FullName)"
+    }
+    $previousEncoding = [Console]::OutputEncoding
+    try
+    {
+        [Console]::OutputEncoding = $utf8
+        $result = & $AssetCooker validate-audio --input $File.FullName
+        $code = $LASTEXITCODE
+    }
+    finally
+    {
+        [Console]::OutputEncoding = $previousEncoding
+    }
+    $validation = ConvertFrom-Json -InputObject ($result -join "`n") -AsHashtable
+    if ($code -ne 0 -or $validation.schemaVersion -ne 1 -or -not $validation.success)
+    {
+        throw "Audio validation failed: $($validation.message) ($($File.FullName))"
+    }
     return @{
         AssetId = $fields['assetId']
         Kind = [uint32]8
@@ -396,7 +446,7 @@ function Test-CueMaterialSlotKey([string]$Key)
 }
 
 # Catalog と同じ検証結果から描画 Asset を受け取り、PowerShell は変換と Pack の組み立てを担う
-function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
+function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content, $TableSources)
 {
     if (-not [IO.File]::Exists($Tool))
     {
@@ -414,6 +464,11 @@ function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
     {
         [Console]::OutputEncoding = $previousEncoding
     }
+    # 起動自体に失敗した場合は空の JSON を解析せず、OS から返った終了コードを残す
+    if ([string]::IsNullOrWhiteSpace($result -join "`n"))
+    {
+        throw "CueAssetCooker returned no render asset catalog (exit code $code): $Tool"
+    }
     $manifest = ConvertFrom-Json -InputObject ($result -join "`n") -AsHashtable -Depth 4
     if ($code -ne 0 -or -not $manifest.success)
     {
@@ -423,6 +478,13 @@ function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
         $manifest.assets.Count + $Assets.Count -gt 65536)
     {
         throw 'Invalid render asset catalog'
+    }
+    if ($PlanOnly)
+    {
+        foreach ($table in $manifest.tableSources)
+        {
+            $TableSources.Add($table.id, $table)
+        }
     }
     foreach ($record in $manifest.assets)
     {
@@ -482,6 +544,7 @@ function Add-CueRenderAssets($Assets, [string]$Tool, [string]$Content)
             default { throw "Unknown render asset kind: $($record.kind)" }
         }
         if ($Assets.ContainsKey($record.id)) { throw "Duplicate Asset ID: $($record.id) ($source)" }
+        if ($PlanOnly) { $asset.PlanPath = $source.FullName }
         $Assets.Add($record.id, $asset)
     }
 }
@@ -526,7 +589,7 @@ function Read-CueBoundedFile([IO.FileInfo]$File, [int]$MinimumSize, [int]$Maximu
     {
         if ($stream.Length -lt $MinimumSize -or $stream.Length -gt $MaximumSize)
         {
-            throw "$Label size is invalid: $($File.FullName)"
+            throw "$Label size is invalid: $($File.FullName) ($($stream.Length) bytes, expected $MinimumSize..$MaximumSize)"
         }
         $bytes = [byte[]]::new([int]$stream.Length)
         $stream.ReadExactly($bytes, 0, $bytes.Length)
@@ -538,7 +601,7 @@ function Read-CueBoundedFile([IO.FileInfo]$File, [int]$MinimumSize, [int]$Maximu
 # Editor と同じ C++ 検証を現在の CSV に適用し、成功した Payload だけを Pack の入力にする
 function Add-CueCookedTables(
     [Collections.Generic.SortedDictionary[string,object]]$Assets,
-    [string]$Cooker, [string]$Content, [string]$OutputDirectory)
+    [string]$Cooker, [string]$Content, [string]$OutputDirectory, $TableSources)
 {
     if (-not $Cooker -or -not [IO.Path]::IsPathFullyQualified($Cooker) -or -not [IO.File]::Exists($Cooker))
     {
@@ -548,8 +611,18 @@ function Add-CueCookedTables(
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     try
     {
-        $result = & $Cooker cook-tables --content ([IO.Path]::GetFullPath($Content)) --output $directory
-        if ($LASTEXITCODE -ne 0)
+        $previousEncoding = [Console]::OutputEncoding
+        try
+        {
+            [Console]::OutputEncoding = $utf8
+            $result = & $Cooker cook-tables --content ([IO.Path]::GetFullPath($Content)) --output $directory
+            $code = $LASTEXITCODE
+        }
+        finally
+        {
+            [Console]::OutputEncoding = $previousEncoding
+        }
+        if ($code -ne 0)
         {
             throw "Data table cook failed: $($result -join "`n")"
         }
@@ -571,7 +644,14 @@ function Add-CueCookedTables(
             $remaining = [Math]::Min($maxDataTableSize, $budget)
             $bytes = Read-CueBoundedFile $file 1 $remaining "Data table $id"
             $budget -= $bytes.Length
-            $Assets.Add($id, @{ Kind = [uint32]7; Table = $bytes; Size = [uint64]$bytes.Length })
+            $asset = @{ Kind = [uint32]7; Table = $bytes; Size = [uint64]$bytes.Length }
+            if ($PlanOnly)
+            {
+                if (-not $TableSources.ContainsKey($id)) { throw "Data table definition changed: $id" }
+                $asset.PlanPath = $TableSources[$id].source
+                $asset.PlanNames = $TableSources[$id].namesId
+            }
+            $Assets.Add($id, $asset)
         }
     }
     finally
@@ -588,9 +668,20 @@ function Add-CueCookedTables(
     }
 }
 
+# Script の動的参照は型を保って検証し、起動時に先読みする直接依存から分離する
+function Add-CueScriptReference($References, [string]$Key, [string]$Value)
+{
+    if ($Key.Contains('.property.', [StringComparison]::Ordinal) -and
+        $Value -cmatch '^(asset|scene|prefab):(.+)$')
+    {
+        [void]$References.Add($Value)
+    }
+}
+
 # Prefab の識別子、親子関係、直接依存を検証したうえで、元の UTF-8 本文を保持する
 function Read-CuePrefab([IO.FileInfo]$File)
 {
+    # 制作時と同じ本文サイズを上限とし、親参照は後段で各枝を一度だけ検証する
     $bytes = Read-CueBoundedFile $File 1 $maxSceneSize 'Prefab'
     try { $content = $utf8.GetString($bytes) }
     catch [Text.DecoderFallbackException] { throw "Invalid Prefab UTF-8: $($File.FullName)" }
@@ -600,6 +691,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
     $header = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $parents = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $objectFields = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $hasPhysics = $false
     $references = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
     $scriptAssets = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     $objectId = ''
@@ -622,7 +714,6 @@ function Read-CuePrefab([IO.FileInfo]$File)
             {
                 throw "Invalid or duplicate Prefab object ID '$objectId': $($File.FullName)"
             }
-            if ($parents.Count -gt 4096) { throw "Too many Prefab objects: $($File.FullName)" }
             $objectFields.Clear()
             continue
         }
@@ -652,11 +743,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
             {
                 throw "Prefab Script Component requires prefabVersion=2 or later: $($File.FullName)"
             }
-            if ($value.StartsWith('asset:', [StringComparison]::Ordinal))
-            {
-                $reference = $value.Substring(6)
-                if ($reference) { [void]$scriptAssets.Add($reference) }
-            }
+            Add-CueScriptReference $scriptAssets $key $value
             continue
         }
         if ($key -ceq 'parent')
@@ -670,7 +757,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -clike 'collider.*' -or $key -clike 'rigidBody.*')
         {
-            Assert-CuePhysicsField $File $key $value
+            $hasPhysics = $true
         }
         if ($key -cin @('collider.shape', 'collider.halfExtents', 'collider.offset', 'collider.radius',
                         'collider.halfHeight', 'collider.isTrigger', 'rigidBody.motion', 'rigidBody.mass',
@@ -848,6 +935,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         $validated.UnionWith($ancestry)
     }
 
+    if ($hasPhysics) { Assert-CuePhysicsDefinition $File $bytes '--prefab' }
     return @{
         AssetId = $header['prefabId']
         Kind = [uint32]6
@@ -875,6 +963,7 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     $specularIbl = $null
     $specularIblIntensity = $null
     $isObject = $false
+    $hasPhysics = $false
     $references = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
     $scriptAssets = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($sourceLine in $content.Split("`n"))
@@ -963,11 +1052,9 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
             }
             continue
         }
-        if ($RequiresIdentity -and $key.StartsWith('script.', [StringComparison]::Ordinal) -and
-            $value.StartsWith('asset:', [StringComparison]::Ordinal))
+        if ($RequiresIdentity -and $key.StartsWith('script.', [StringComparison]::Ordinal))
         {
-            $reference = $value.Substring(6)
-            if ($reference) { [void]$scriptAssets.Add($reference) }
+            Add-CueScriptReference $scriptAssets $key $value
         }
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
         if ($isMaterialSlot -and ((-not (Test-CueMaterialSlotKey $key)) -or $value -cnotmatch $idPattern -or
@@ -999,7 +1086,9 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         }
         if ($key -clike 'collider.*' -or $key -clike 'rigidBody.*')
         {
-            Assert-CuePhysicsField $File $key $value
+            $hasPhysics = $true
+            # 依存だけを読む旧形式には Scene のヘッダーがない
+            if (!$RequiresIdentity) { Assert-CuePhysicsField $File $key $value }
         }
         if ($RequiresIdentity -and $key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and
             $version -cnotin @('21', '22', '23'))
@@ -1090,10 +1179,12 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     {
         throw "Scene ID or format version is invalid: $($File.FullName)"
     }
+    if ($hasPhysics -and $RequiresIdentity) { Assert-CuePhysicsDefinition $File $bytes '--scene' }
     return @{
         AssetId = $id
         Kind = [uint32]4
         Scene = $bytes
+        CookHeaderSize = 0L
         Size = [uint64]$bytes.Length
         Source = $File
         TypedReferences = $references
@@ -1105,11 +1196,58 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     }
 }
 
+# 制作本文が上限ちょうどでも Cook 専用の IBL 行を追加できるよう、先頭行だけ別枠で数える
+function Add-CueSceneCookHeader($Asset, [string]$SceneText, [string]$Header)
+{
+    $headerSize = $Asset.CookHeaderSize + $utf8.GetByteCount($Header)
+    $bytes = $utf8.GetBytes($Header + $SceneText)
+    if ($headerSize -gt $maxSceneCookHeaderSize -or ($bytes.Length - $headerSize) -gt $maxSceneSize)
+    {
+        throw "Scene exceeds its size limit after IBL Cook: $($Asset.Source.FullName)"
+    }
+    $Asset.CookHeaderSize = $headerSize
+    $Asset.Scene = $bytes
+    $Asset.Size = [uint64]$bytes.Length
+}
+
+# 明示収録は永続 ID と登録時の種別で照合し、ファイル名や配置の変更に追従する
+function Read-CuePackageIncludes([string]$Content)
+{
+    $includes = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
+    $file = [IO.FileInfo]::new((Join-Path $Content 'PackageAssets.cueinclude'))
+    if ([IO.Directory]::Exists($file.FullName)) { throw "Invalid PackageAssets.cueinclude: $($file.FullName)" }
+    if (-not $file.Exists) { return ,$includes }
+    $bytes = Read-CueBoundedFile $file 1 (4 * 1024 * 1024) 'PackageAssets.cueinclude'
+    $text = $utf8.GetString($bytes)
+    if ($text.StartsWith([char]0xFEFF)) { $text = $text.Substring(1) }
+    $lines = $text -split '\r?\n'
+    if ($lines[0] -cne 'formatVersion=1') { throw 'Invalid PackageAssets.cueinclude formatVersion' }
+    for ($i = 1; $i -lt $lines.Length; ++$i)
+    {
+        $line = $lines[$i]
+        if ($line.Length -eq 0 -and $i -eq $lines.Length - 1) { break }
+        if ($line -cnotmatch '^asset\.([a-f0-9-]{36})=([12389])$')
+        {
+            throw "Invalid PackageAssets.cueinclude entry at line $($i + 1): $line"
+        }
+        $id = $Matches[1]
+        $kind = [uint32]$Matches[2]
+        if ($id -cnotmatch $idPattern -or $id -ceq $nilId -or $includes.Count -ge 65536 -or $includes.ContainsKey($id))
+        {
+            throw "Invalid or duplicate PackageAssets.cueinclude entry at line $($i + 1): $line"
+        }
+        $includes.Add($id, $kind)
+    }
+    return ,$includes
+}
+
 # Cook を始める前に ID と型を確定し、製品内の参照先が揃うことを確認する
+$packageIncludes = Read-CuePackageIncludes $ContentRoot
 $assets = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
 $startupFile = [IO.FileInfo]::new($StartupScene)
 $startup = Read-CueScene $startupFile ([bool]$PackStartupScene)
 $hasDataTables = $false
+$tableSources = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 $hasRenderAssets = $false
 $directories = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
 $directories.Push([IO.DirectoryInfo]::new($ContentRoot))
@@ -1160,17 +1298,19 @@ while ($directories.Count -ne 0)
         }
         else { continue }
         if ($assets.ContainsKey($id)) { throw "Duplicate Asset ID: $id ($($entry.FullName))" }
+        if ($PlanOnly) { $asset.PlanPath = if ($asset.Kind -eq 8) { $asset.Source.FullName } else { $entry.FullName } }
         $assets.Add($id, $asset)
         if ($assets.Count -gt 65536) { throw 'Too many assets for a single Cue asset pack' }
     }
 }
-if ($hasRenderAssets)
+if ($hasRenderAssets -or ($PlanOnly -and $hasDataTables))
 {
-    Add-CueRenderAssets $assets $AssetCooker $ContentRoot
+    Add-CueRenderAssets $assets $AssetCooker $ContentRoot $tableSources
 }
 if ($PackStartupScene)
 {
     if ($assets.ContainsKey($startup.AssetId)) { throw "Duplicate Asset ID for Startup Scene: $($startup.AssetId)" }
+    if ($PlanOnly) { $startup.PlanPath = $startupFile.FullName }
     $assets.Add($startup.AssetId, $startup)
 }
 $outputDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutputFile))
@@ -1180,69 +1320,148 @@ if ($hasDataTables)
     {
         throw 'Registered data tables require -PackStartupScene'
     }
-    Add-CueCookedTables $assets $AssetCooker $ContentRoot $outputDirectory
+    Add-CueCookedTables $assets $AssetCooker $ContentRoot $outputDirectory $tableSources
 }
-# 実行時読込み向けの明示指定を収録対象に加える。起動 Scene の依存情報には含めない
+# 起動依存には含めない Script の参照元も、プレビューでは直接の利用元として表示する
+$referrers = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+function Add-CuePlanReference([string]$Id, [string]$Referrer)
+{
+    if (-not $Id -or -not $Referrer) { return }
+    if (-not $referrers.ContainsKey($Id))
+    {
+        $referrers.Add($Id, [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal))
+    }
+    [void]$referrers[$Id].Add($Referrer)
+}
+
+# 選別の入口だけを区別し、明示指定と自動収録で同じ依存解決・検証を行う
 $selected = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+$reasons = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$pending = [Collections.Generic.Queue[string]]::new()
+function Select-CuePackageAsset([string]$Id, [string]$Reason)
+{
+    if ($selected.Add($Id))
+    {
+        $reasons.Add($Id, $Reason)
+        if ($assets[$Id].Kind -in @(2, 3, 9)) { $pending.Enqueue($Id) }
+    }
+    elseif ($Reason -ceq 'dependency' -and $reasons[$Id] -ceq 'explicit')
+    {
+        # 明示された親が残る限り、その子は単独の明示指定を外しても収録される
+        $reasons[$Id] = 'dependency'
+    }
+}
+
+function Resolve-CuePackageDependencies()
+{
+    while ($pending.Count)
+    {
+        $id = $pending.Dequeue()
+        $asset = $assets[$id]
+        if ($asset.Kind -eq 9)
+        {
+            foreach ($child in $asset.TypedReferences.GetEnumerator())
+            {
+                if (-not $assets.ContainsKey($child.Key) -or $assets[$child.Key].Kind -ne $child.Value)
+                {
+                    throw "Effect dependency is missing or has the wrong type: $id -> $($child.Key)"
+                }
+                Select-CuePackageAsset $child.Key 'dependency'
+            }
+        }
+        elseif ($asset.Kind -eq 3)
+        {
+            foreach ($materialId in $asset.MaterialIds)
+            {
+                if (-not $assets.ContainsKey($materialId) -or $assets[$materialId].Kind -ne 2)
+                {
+                    throw "$id Material is missing or has the wrong type: $materialId"
+                }
+                Select-CuePackageAsset $materialId 'dependency'
+            }
+        }
+        else
+        {
+            foreach ($textureId in $asset.TextureIds)
+            {
+                if (-not $assets.ContainsKey($textureId) -or $assets[$textureId].Kind -ne 1)
+                {
+                    throw "Material texture is missing or has the wrong type: $textureId (referenced by $id)"
+                }
+                if ($textureId -ceq $asset.MetallicRoughnessTextureId -and $assets[$textureId].ColorSpace -cne 'Linear')
+                {
+                    throw "Metallic/Roughness texture must be Linear: $textureId (referenced by $id)"
+                }
+                if ($textureId -cin @($asset.NormalTextureId, $asset.OcclusionTextureId, $asset.AnisotropyTextureId,
+                                     $asset.CoatNormalTextureId) -and $assets[$textureId].ColorSpace -cne 'Linear')
+                {
+                    throw "Normal, AO and anisotropy textures must be Linear: $textureId (referenced by $id)"
+                }
+                if ($textureId -ceq $asset.EmissiveTextureId -and $assets[$textureId].ColorSpace -cne 'sRGB')
+                {
+                    throw "Emissive texture must be sRGB: $textureId (referenced by $id)"
+                }
+                Select-CuePackageAsset $textureId 'dependency'
+            }
+        }
+    }
+}
+
 foreach ($entry in $assets.GetEnumerator())
 {
-    if ($entry.Value.Kind -in @(7, 10, 11) -or ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage))
+    if ($entry.Value.Kind -in @(7, 10, 11)) { Select-CuePackageAsset $entry.Key 'automatic' }
+    if ($entry.Value.Kind -eq 1 -and $entry.Value.IncludeInPackage) { Select-CuePackageAsset $entry.Key 'legacy' }
+    if ($PlanOnly)
     {
-        [void]$selected.Add($entry.Key)
+        # 未収録の Material なども含め、推移依存に置き換えず直接の参照元を残す
+        $references = switch ($entry.Value.Kind)
+        {
+            2 { $entry.Value.TextureIds }
+            3 { $entry.Value.MaterialIds }
+            4 { $entry.Value.References }
+            6 { $entry.Value.References }
+            7 { $entry.Value.PlanNames }
+            9 { $entry.Value.TypedReferences.Keys }
+        }
+        foreach ($reference in $references) { Add-CuePlanReference $reference $entry.Key }
     }
 }
 # Scene と Prefab の依存をすべて収録し、各 Scene の索引には自身の直接参照だけを保存する
-$referencedMaterials = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $definitions = if ($PackStartupScene) { $assets.Values | Where-Object Kind -in @(4, 6) } else { $startup }
 foreach ($definition in $definitions)
 {
-    if ($PackStartupScene) { [void]$selected.Add($definition.AssetId) }
+    if ($PackStartupScene) { Select-CuePackageAsset $definition.AssetId 'automatic' }
     $source = $definition.Source.FullName
     foreach ($reference in $definition.TypedReferences.GetEnumerator())
     {
         $id = $reference.Key
         if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne $reference.Value)
         {
-            $type = if ($reference.Value -eq 3) { 'Model' }
+            $type = if ($reference.Value -eq 1) { 'Texture' }
+                    elseif ($reference.Value -eq 3) { 'Model' }
                     elseif ($reference.Value -eq 8) { 'Audio' }
                     elseif ($reference.Value -eq 9) { 'Effect' }
                     else { 'Material' }
             throw "$type is missing or has the wrong type: $source -> $id"
         }
-        $isNew = $selected.Add($id)
-        if ($reference.Value -eq 9 -and $isNew)
-        {
-            # 同じ Effect を複数の枝から参照しても、Pack には各定義とその直接依存を一度だけ格納する
-            $pendingEffects = [Collections.Generic.Stack[string]]::new()
-            $pendingEffects.Push($id)
-            while ($pendingEffects.Count -gt 0)
-            {
-                $effectId = $pendingEffects.Pop()
-                foreach ($child in $assets[$effectId].TypedReferences.GetEnumerator())
-                {
-                    if (-not $assets.ContainsKey($child.Key) -or $assets[$child.Key].Kind -ne $child.Value)
-                    {
-                        throw "Effect dependency is missing or has the wrong type: $effectId -> $($child.Key)"
-                    }
-                    if ($selected.Add($child.Key) -and $child.Value -eq 9) { $pendingEffects.Push($child.Key) }
-                    # Effect 専用の Model も、既定 Material とその各 Texture を Scene と同じ規則で収録する
-                    if ($child.Value -eq 2) { [void]$referencedMaterials.TryAdd($child.Key, $effectId) }
-                    if ($child.Value -eq 3)
-                    {
-                        foreach ($materialId in $assets[$child.Key].MaterialIds)
-                        {
-                            [void]$referencedMaterials.TryAdd($materialId, $effectId)
-                        }
-                    }
-                }
-            }
-        }
-        $materialIds = if ($reference.Value -eq 2) { $id } else { $assets[$id].MaterialIds }
-        foreach ($materialId in $materialIds) { [void]$referencedMaterials.TryAdd($materialId, $source) }
+        Select-CuePackageAsset $id 'automatic'
     }
     # Script の参照先は必要になった時点で取得できるよう収録し、Scene の直接依存へは加えない
-    foreach ($id in $definition.ScriptAssets)
+    foreach ($typedId in $definition.ScriptAssets)
     {
+        $tag, $id = $typedId.Split(':', 2)
+        if ($tag -cne 'asset')
+        {
+            # Scene と Prefab 自体は全件収録する。循環し得る遅延参照を起動時の依存にしない
+            $expected = if ($tag -ceq 'scene') { 4 } else { 6 }
+            if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne $expected)
+            {
+                throw "Script $tag is missing or has the wrong type: $source -> $id"
+            }
+            if ($PlanOnly) { Add-CuePlanReference $id $definition.AssetId }
+            continue
+        }
+        if ($id -cin $builtinMeshIds) { continue }
         $audioId = $null
         if ($id.StartsWith('audio:', [StringComparison]::Ordinal))
         {
@@ -1254,48 +1473,70 @@ foreach ($definition in $definitions)
         {
             throw "Script Asset is missing or has the wrong type: $source -> $id"
         }
-        [void]$selected.Add($referenceId)
-        $materialIds = if ($assets[$referenceId].Kind -eq 2) { $referenceId } else { $assets[$referenceId].MaterialIds }
-        foreach ($materialId in $materialIds) { [void]$referencedMaterials.TryAdd($materialId, $source) }
+        if ($PlanOnly) { Add-CuePlanReference $referenceId $definition.AssetId }
+        Select-CuePackageAsset $referenceId 'automatic'
     }
 }
+Resolve-CuePackageDependencies
 
-foreach ($reference in $referencedMaterials.GetEnumerator())
+# 自動収録を先に確定し、明示を外した後も必要な Asset の理由を維持する
+$planIssues = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+foreach ($entry in $packageIncludes.GetEnumerator())
 {
-    $materialId = $reference.Key
-    if (-not $assets.ContainsKey($materialId) -or $assets[$materialId].Kind -ne 2)
+    $id = $entry.Key
+    if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne $entry.Value)
     {
-        throw "$($reference.Value) Material is missing or has the wrong type: $materialId"
+        $issue = if ($assets.ContainsKey($id)) { 'mismatch' } else { 'missing' }
+        if (-not $PlanOnly)
+        {
+            throw "PackageAssets.cueinclude $issue for $id (expected kind $($entry.Value))"
+        }
+        # 種別違いの実体が別の正しい明示指定から依存として選ばれる場合も、解除用の診断は残す
+        $planIssues.Add($id, $issue)
+        continue
     }
-    [void]$selected.Add($materialId)
-    $material = $assets[$materialId]
-    foreach ($textureId in $material.TextureIds)
+    Select-CuePackageAsset $id 'explicit'
+}
+Resolve-CuePackageDependencies
+
+if ($PackStartupScene -and $selected.Count -gt 65536) { throw 'Too many assets for a single Cue asset pack' }
+if ($PlanOnly)
+{
+    # Asset ID 順に未収録分・解除可能な不整合も表示する。Texconv と Pack Writer は起動しない
+    $ids = [Collections.Generic.SortedSet[string]]::new($assets.Keys, [StringComparer]::Ordinal)
+    $ids.UnionWith($packageIncludes.Keys)
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add('formatVersion=1')
+    foreach ($id in $ids)
     {
-        if (-not $assets.ContainsKey($textureId) -or $assets[$textureId].Kind -ne 1)
+        $explicit = [int]$packageIncludes.ContainsKey($id)
+        $reason = $planIssues[$id] ?? $reasons[$id] ?? 'unused'
+        $parents = $referrers[$id] -join ','
+        if ($reason -cin @('missing', 'mismatch'))
         {
-            throw "Material texture is missing or has the wrong type: $textureId (referenced by $materialId)"
+            $kind = $packageIncludes[$id]
+            $included = 0
+            $path = ''
         }
-        if ($textureId -ceq $material.MetallicRoughnessTextureId -and $assets[$textureId].ColorSpace -cne 'Linear')
+        else
         {
-            throw "Metallic/Roughness texture must be Linear: $textureId (referenced by $materialId)"
+            $asset = $assets[$id]
+            $kind = $asset.Kind
+            $included = [int]$selected.Contains($id)
+            $path = [IO.Path]::GetRelativePath($ContentRoot, $asset.PlanPath)
+            if ([IO.Path]::IsPathRooted($path)) { $path = [IO.Path]::GetFileName($path) }
+            $path = $path.Replace('\', '/')
+            if ($path -match '[\t\r\n]') { throw "Invalid asset plan path: $id" }
         }
-        if ($textureId -cin @($material.NormalTextureId, $material.OcclusionTextureId, $material.AnisotropyTextureId,
-                             $material.CoatNormalTextureId) -and
-            $assets[$textureId].ColorSpace -cne 'Linear')
-        {
-            throw "Normal, AO and anisotropy textures must be Linear: $textureId (referenced by $materialId)"
-        }
-        if ($textureId -ceq $material.EmissiveTextureId -and $assets[$textureId].ColorSpace -cne 'sRGB')
-        {
-            throw "Emissive texture must be sRGB: $textureId (referenced by $materialId)"
-        }
-        [void]$selected.Add($textureId)
+        $lines.Add((@($id, $kind, $explicit, $included, $reason, $parents, $path) -join "`t"))
     }
+    [void][IO.Directory]::CreateDirectory($outputDirectory)
+    [IO.File]::WriteAllLines($OutputFile, $lines, $utf8)
+    return
 }
 $packMagic = 'CUEPACK2'
 if ($PackStartupScene)
 {
-    if ($selected.Count -gt 65536) { throw 'Too many assets for a single Cue asset pack' }
     $packMagic = 'CUEPACK3'
 }
 
@@ -1484,12 +1725,7 @@ try
             $diffuseIblByTexture.Add($textureId, $coefficients)
         }
         $scene = $utf8.GetString($asset.Scene).TrimStart([char]0xfeff)
-        $asset.Scene = $utf8.GetBytes("skybox.diffuseIblCoefficients=$coefficients`n$scene")
-        $asset.Size = [uint64]$asset.Scene.Length
-        if ($asset.Size -gt $maxSceneSize)
-        {
-            throw "Scene exceeds its size limit after diffuse IBL Cook: $($asset.Source.FullName)"
-        }
+        Add-CueSceneCookHeader $asset $scene "skybox.diffuseIblCoefficients=$coefficients`n"
     }
 
     # 鏡面用 Mip を共有する Scene は、背景で元画像の Mip 0 を使うよう Cook 時に印を付ける
@@ -1504,12 +1740,7 @@ try
         {
             $scene = $versionLine.Replace($scene, 'formatVersion=20', 1)
         }
-        $asset.Scene = $utf8.GetBytes("skybox.specularIblCooked=true`n$scene")
-        $asset.Size = [uint64]$asset.Scene.Length
-        if ($asset.Size -gt $maxSceneSize)
-        {
-            throw "Scene exceeds its size limit after specular IBL Cook: $($asset.Source.FullName)"
-        }
+        Add-CueSceneCookHeader $asset $scene "skybox.specularIblCooked=true`n"
     }
 
     # 永続 ID 順の行番号を使って、本文の参照と同じ依存先を索引へ登録する

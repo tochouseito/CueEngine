@@ -81,6 +81,10 @@ Result<ScriptSourceMap> load_script_source_map(IFileSystem &a_files, const Proje
 {
     try
     {
+        if (a_project.descriptor().requires_script_migration())
+        {
+            return Result<ScriptSourceMap>::failure(invalid("EditorIde.script_migration_required"));
+        }
         auto map = a_project.source_directory().join("ScriptSources.cueide");
         if (!map.has_value())
             return Result<ScriptSourceMap>::failure(*map.try_error());
@@ -130,8 +134,12 @@ Result<ScriptSourceMap> load_script_source_map(IFileSystem &a_files, const Proje
                 registrations.emplace(std::string(key.substr(13)), std::string(value));
                 continue;
             }
-            if (!key.starts_with("script.") || key.size() <= 7 || key.size() > 263 || !valid_relative(value))
+            // 参照専用の v1 対応表でも C++ 補助ファイルを Script として公開しない
+            if (!key.starts_with("script.") || key.size() <= 7 || key.size() > 263 || !value.ends_with(".cs") ||
+                !valid_relative(value))
+            {
                 return Result<ScriptSourceMap>::failure(invalid("EditorIde.source_map_entry"));
+            }
             auto relative = Path::create(value);
             if (!relative.has_value() || relative.try_value()->is_absolute())
                 return Result<ScriptSourceMap>::failure(invalid("EditorIde.source_map_path"));
@@ -170,7 +178,7 @@ Result<ScriptSourceMap> load_script_source_map(IFileSystem &a_files, const Proje
                                             (a_character >= '0' && a_character <= '9') || a_character == '_' ||
                                             a_character == '.';
                                  }) ||
-                    !registrations.contains(typeId) || !source.ends_with(".cpp") ||
+                    !registrations.contains(typeId) ||
                     source.find_first_of("\\;$<>") != std::string::npos ||
                     !sourceNames.emplace(folded(source)).second || !typeNames.emplace(folded(typeId)).second ||
                     !symbols.emplace(folded(registrations.at(typeId))).second)

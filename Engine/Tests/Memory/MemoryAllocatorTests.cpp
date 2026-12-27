@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <Memory/MemoryActivity.h>
 #include <Memory/MemoryAllocator.h>
 
 namespace
@@ -27,6 +28,31 @@ static_assert(std::is_nothrow_move_assignable_v<cue::MemoryBuffer>);
             return __LINE__;                                                                                           \
         }                                                                                                              \
     } while (false)
+
+/// @brief 失敗した要求を数えず、停止後の返却も成功した確保と対応付ける
+int test_activity()
+{
+    auto created = cue::MemoryAllocator::create({64});
+    CHECK(created.has_value());
+    auto allocator = created.take_value();
+    const auto before = cue::memory_activity();
+    auto result = allocator->allocate(64);
+    CHECK(result.has_value());
+    CHECK(!allocator->allocate(1).has_value());
+    const auto during = cue::memory_activity();
+    allocator.reset();
+    result.try_value()->reset();
+    const auto after = cue::memory_activity();
+#if defined(CUE_TEST_EXPECT_MEMORY_ACTIVITY)
+    CHECK(during.allocated - before.allocated == 64 && during.released == before.released);
+    CHECK(after.allocated == during.allocated && after.released - before.released == 64);
+#else
+    CHECK(before.allocated == 0 && before.released == 0);
+    CHECK(during.allocated == 0 && during.released == 0);
+    CHECK(after.allocated == 0 && after.released == 0);
+#endif
+    return 0;
+}
 
 /// @brief アラインメントと、別 Thread に移した I/O Buffer のアドレスと返却を検証する
 int test_buffer_ownership()
@@ -82,13 +108,17 @@ int test_reallocation()
     CHECK(allocation.has_value());
     auto buffer = allocation.take_value();
     for (std::size_t index = 0; index < buffer.size(); ++index)
+    {
         buffer.bytes()[index] = static_cast<std::byte>(index);
+    }
 
     CHECK(!other->reallocate(buffer, 0).has_value() && buffer.size() == 128);
     CHECK(allocator->reallocate(buffer, 256).has_value());
     CHECK(buffer.size() == 256 && reinterpret_cast<std::uintptr_t>(buffer.bytes().data()) % 64 == 0);
     for (std::size_t index = 0; index < 128; ++index)
+    {
         CHECK(buffer.bytes()[index] == static_cast<std::byte>(index));
+    }
     const auto *grown = buffer.bytes().data();
     CHECK(!allocator->reallocate(buffer, 600).has_value());
     CHECK(!allocator->allocate((std::numeric_limits<std::size_t>::max)()).has_value());
@@ -123,13 +153,17 @@ int test_concurrent_budget()
             {
                 auto buffer = allocator->allocate(128);
                 if (buffer.has_value())
+                {
                     owned[index] = buffer.take_value();
+                }
             });
         }
     }
     CHECK(allocator->statistics().allocatedBytes == 256 && allocator->statistics().allocationCount == 2);
     for (auto &buffer : owned)
+    {
         buffer.reset();
+    }
     CHECK(allocator->statistics().allocatedBytes == 0 && allocator->statistics().allocationCount == 0);
     CHECK(allocator->allocate(256).has_value());
     return 0;
@@ -186,8 +220,13 @@ int test_container_resource()
 /// @brief CPU の確保、所有、返却を Platform 実装なしで検証する
 int main()
 {
-    for (const auto test : {test_buffer_ownership, test_reallocation, test_concurrent_budget, test_container_resource})
+    for (const auto test :
+         {test_activity, test_buffer_ownership, test_reallocation, test_concurrent_budget, test_container_resource})
+    {
         if (const auto result = test(); result != 0)
+        {
             return result;
+        }
+    }
     return 0;
 }

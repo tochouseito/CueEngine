@@ -25,7 +25,6 @@ struct ProjectCreateDesc final
     std::string applicationName;
     std::string engineVersion;
     ProjectTemplate projectTemplate = ProjectTemplate::Empty3D;
-    ProjectScriptMode scriptMode = ProjectScriptMode::NativeCpp;
 };
 
 /// @brief 公開済み Project の所有識別値。FileSystem や一時 Staging への借用を含まない

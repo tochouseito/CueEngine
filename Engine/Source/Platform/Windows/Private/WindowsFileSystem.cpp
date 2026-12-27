@@ -498,10 +498,31 @@ class WindowsFileSystem final : public IFileSystem
         {
             return Result<void>::failure(!from.has_value() ? *from.try_error() : *to.try_error());
         }
-        // Native の移動条件に従って Path を変更する
-        return MoveFileExW(from.try_value()->c_str(), to.try_value()->c_str(), 0)
-                   ? Result<void>::success()
-                   : Result<void>::failure(file_error("MoveFileExW.rename"));
+        const auto *source = from.try_value()->c_str();
+        const auto *destination = to.try_value()->c_str();
+        // 新規 Project の子 File が短時間開かれていると、親 Directory の移動も拒否される。
+        // Directory の公開だけ待ち時間を制限して再試行し、途中で同名の作成先が現れても上書きしない
+        constexpr std::array<DWORD, 5> retryDelaysMs{10, 20, 40, 80, 160};
+        for (std::size_t attempt = 0;; ++attempt)
+        {
+            if (MoveFileExW(source, destination, 0))
+            {
+                return Result<void>::success();
+            }
+            const auto error = GetLastError();
+            if (attempt == retryDelaysMs.size() || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION))
+            {
+                return Result<void>::failure(file_error("MoveFileExW.rename", error));
+            }
+            const auto attributes = GetFileAttributesW(source);
+            if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                (attributes & FILE_ATTRIBUTE_REPARSE_POINT) || GetFileAttributesW(destination) != INVALID_FILE_ATTRIBUTES ||
+                GetLastError() != ERROR_FILE_NOT_FOUND)
+            {
+                return Result<void>::failure(file_error("MoveFileExW.rename", error));
+            }
+            Sleep(retryDelaysMs[attempt]);
+        }
     }
     /// @brief Native Copy の上書き可否を呼出側の設定へ合わせる
     Result<void> copy_file(const Path &a_from, const Path &a_to, bool a_overwrite) override
@@ -594,7 +615,9 @@ class WindowsFileSystem final : public IFileSystem
         {
             auto path = native_path(a_path);
             if (!path.has_value())
+            {
                 return openResult::failure(std::move(*path.try_error()));
+            }
             return detail::open_windows_async_file(*path.try_value(), m_mode, m_usedFallback);
         }
         catch (const std::bad_alloc &)
@@ -678,20 +701,10 @@ class WindowsFileSystem final : public IFileSystem
             cleanup.isPublished = true;
             return saveResult::failure(std::move(a_error));
         };
-        std::size_t offset = 0;
-        // 短い書込みが返っても残りの Byte 列を最後まで保存する
-        while (offset < a_data.size())
+        auto written = writing->write_exact(a_data, "WindowsFileSystem.replace_file.progress");
+        if (const auto *error = written.try_error())
         {
-            auto written = writing->write(a_data.subspan(offset));
-            if (!written.has_value())
-            {
-                return fail(*written.try_error());
-            }
-            if (*written.try_value() == 0)
-            {
-                return fail({ErrorCategory::PlatformFailure, "WindowsFileSystem.replace_file.progress"});
-            }
-            offset += *written.try_value();
+            return fail(*error);
         }
         // 置換前に一時 File の内容を Flush する
         auto flushed = writing->flush();

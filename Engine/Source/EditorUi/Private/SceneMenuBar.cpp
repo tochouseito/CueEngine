@@ -603,6 +603,8 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                 a_state.shouldFocusLog = false;
                 a_state.isBuildPanelVisible = false;
                 a_state.shouldFocusBuildPanel = false;
+                a_state.assetPackage.isVisible = false;
+                a_state.assetPackage.shouldFocus = false;
             }
         }
         if (ImGui::BeginMenu(a_context.text("Script", "スクリプト###Script"), a_context.isProjectOpen))

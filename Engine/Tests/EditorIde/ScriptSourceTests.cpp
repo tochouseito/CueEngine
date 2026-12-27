@@ -61,36 +61,40 @@ int main()
     auto &files = *fixture.files;
     const auto projectFile = path(fixture.root.join("Game.cueproj"));
     const auto map = path(fixture.root.join("Source/ScriptSources.cueide"));
-    const auto source = path(fixture.root.join("Source/日本語 Folder/Rotate.cpp"));
+    const auto source = path(fixture.root.join("Source/日本語 Folder/Rotate.cs"));
     CHECK(files.create_directories(path(fixture.root.join("Content"))).has_value());
     CHECK(write(files, source, "// Fixture source\n"));
     CHECK(write(files, projectFile,
                 "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=Source "
-                "Test\napplicationName=SourceTest\nsourceRoot=Source\ncontentRoot=Content\n"));
+                "Test\napplicationName=SourceTest\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\n"));
     auto project = cue::Project::load(files, projectFile);
     CHECK(project.has_value());
-    const std::string valid = "formatVersion=1\nscript.sample.Rotate=日本語 Folder/Rotate.cpp\n";
+    const std::string valid = "formatVersion=1\nscript.sample.Rotate=日本語 Folder/Rotate.cs\n";
     CHECK(write(files, map, valid));
     Probe probe(files);
     auto resolved = cue::resolve_script_source(probe, *project.try_value(), "sample.Rotate");
     CHECK(resolved.has_value() && resolved.try_value()->utf8() == source.utf8());
     CHECK(probe.saveCount == 0);
     CHECK(!cue::resolve_script_source(probe, *project.try_value(), "missing").has_value());
+    // ファイルが実在しても C++ をスクリプトの編集対象にはしない
+    CHECK(write(files, path(fixture.root.join("Source/Rotate.cpp")), "// Native helper\n"));
     for (const auto &bad :
-         {std::string("formatVersion=2\nscript.sample.Rotate=日本語 Folder/Rotate.cpp\n"),
-          valid + "script.sample.Rotate=Other.cpp\n", valid + "unknown=x\n",
-          std::string("script.sample.Rotate=日本語 Folder/Rotate.cpp\n"),
-          std::string("formatVersion=1\nscript.sample.Rotate=../Outside.cpp\n"),
-          std::string("formatVersion=1\nscript.sample.Rotate=C:/Outside.cpp\n"),
-          std::string("formatVersion=1\nscript.sample.Rotate=/Outside.cpp\n"),
-          std::string("formatVersion=1\nscript.sample.Rotate=日本語 Folder/Rotate.cpp:stream\n"),
-          std::string("formatVersion=1\nscript.sample.Rotate=日本語 Folder /Rotate.cpp\n"), std::string(65537, 'x')})
+         {std::string("formatVersion=2\nscript.sample.Rotate=日本語 Folder/Rotate.cs\n"),
+          std::string("formatVersion=1\nscript.sample.Rotate=Rotate.cpp\n"),
+          std::string("formatVersion=2\nscript.sample.Rotate=Rotate.cpp\nregistration.sample.Rotate=Rotate\n"),
+          valid + "script.sample.Rotate=Other.cs\n", valid + "unknown=x\n",
+          std::string("script.sample.Rotate=日本語 Folder/Rotate.cs\n"),
+          std::string("formatVersion=1\nscript.sample.Rotate=../Outside.cs\n"),
+          std::string("formatVersion=1\nscript.sample.Rotate=C:/Outside.cs\n"),
+          std::string("formatVersion=1\nscript.sample.Rotate=/Outside.cs\n"),
+          std::string("formatVersion=1\nscript.sample.Rotate=日本語 Folder/Rotate.cs:stream\n"),
+          std::string("formatVersion=1\nscript.sample.Rotate=日本語 Folder /Rotate.cs\n"), std::string(65537, 'x')})
     {
         CHECK(write(files, map, bad));
         CHECK(!cue::resolve_script_source(probe, *project.try_value(), "sample.Rotate").has_value());
     }
     CHECK(write(files, map, valid));
-    for (const auto *name : {"ScriptSources.cueide", "Rotate.cpp", "日本語 Folder", "Source"})
+    for (const auto *name : {"ScriptSources.cueide", "Rotate.cs", "日本語 Folder", "Source"})
     {
         probe.linkName = name;
         CHECK(!cue::resolve_script_source(probe, *project.try_value(), "sample.Rotate").has_value());

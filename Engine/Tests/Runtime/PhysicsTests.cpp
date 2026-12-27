@@ -1,6 +1,11 @@
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <Physics/PhysicsSystem.h>
@@ -9,6 +14,10 @@
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
+#include <Scene/Prefab.h>
+#include <Scene/Scene.h>
+#include <SceneRuntime/PrefabInstantiation.h>
+#include <SceneRuntime/SceneInstantiation.h>
 
 namespace
 {
@@ -71,6 +80,181 @@ constexpr auto k_tick = std::chrono::nanoseconds{16666667};
         }
     }
     return matching;
+}
+
+/// @brief Script の start または update と同じ順序で、壁の向こうへ 1 回だけ移動を要求する
+struct FirstMove final : cue::WorldSystem
+{
+    cue::SceneInstanceHandle instance;
+    cue::EntityHandle actor;
+    std::uint64_t moveTick = 1;
+    bool changesScale = false;
+
+    /// @brief 初期化の完了時に World 行列が再同期される前に移動する
+    cue::Result<void> initialize(cue::World &a_world) override
+    {
+        return moveTick == 0 ? move(a_world) : cue::Result<void>::success();
+    }
+
+    /// @brief 物理更新の手前で Local の目標位置を変更する
+    cue::Result<void> update(cue::World &a_world, const cue::WorldUpdateContext &a_context) override
+    {
+        return moveTick == a_context.tick ? move(a_world) : cue::Result<void>::success();
+    }
+
+    /// @brief 半幅 0.5 の Box が X=2 の壁をまたぐ距離を指定する
+    cue::Result<void> move(cue::World &a_world)
+    {
+        const auto found = a_world.find_by_name(instance, "Actor");
+        if (!found.has_value())
+        {
+            return cue::Result<void>::failure(*found.try_error());
+        }
+        actor = *found.try_value();
+        auto transform = a_world.get_component<cue::TransformComponent>(actor);
+        if (!transform.has_value())
+        {
+            return cue::Result<void>::failure(*transform.try_error());
+        }
+        auto target = (*transform.try_value())->local();
+        target.position.x = 4.0f;
+        if (changesScale)
+        {
+            target.scale.y = 1.5f;
+        }
+        return (*transform.try_value())->set_local(target);
+    }
+};
+
+enum class MoveCase
+{
+    Start,
+    FirstTick,
+    SecondTick,
+    QueryBeforeMove,
+    QueryAfterStart,
+    AddedScene,
+    DeferredPrefab,
+    Resized
+};
+
+/// @brief 問い合わせや追加時期に関係なく、初回 Sweep が同じ位置で止まり Enter を 1 回だけ通知する
+int verify_first_move(MoveCase a_case)
+{
+    auto created = cue::World::create();
+    CUE_PHYSICS_CHECK(created.has_value());
+    auto world = created.take_value();
+    const auto scene = world->create_scene_instance("lane");
+    CUE_PHYSICS_CHECK(scene.has_value());
+    const auto wall = place(*world, *scene.try_value(), "wall", {2, 0, 5});
+    CUE_PHYSICS_CHECK(wall.has_value());
+    auto movement = std::make_unique<FirstMove>();
+    auto *driver = movement.get();
+    const bool startsEarly = a_case == MoveCase::Start || a_case == MoveCase::QueryAfterStart;
+    const bool isAdded = a_case == MoveCase::AddedScene || a_case == MoveCase::DeferredPrefab;
+    const bool startsLate = isAdded || a_case == MoveCase::SecondTick || a_case == MoveCase::Resized;
+    driver->moveTick = startsEarly ? 0 : startsLate ? 2 : 1;
+    driver->changesScale = a_case == MoveCase::Resized;
+    int enters = 0;
+    auto physics = cue::create_physics_system([&](cue::World &, std::span<const cue::CollisionEvent> a_events)
+    {
+        enters += count(a_events, driver->actor, *wall.try_value(), cue::CollisionPhase::Enter, false);
+        return cue::Result<void>::success();
+    });
+    CUE_PHYSICS_CHECK(physics.has_value());
+    auto *simulation = physics.try_value()->get();
+    CUE_PHYSICS_CHECK(world->add_system(std::move(movement)).has_value());
+    CUE_PHYSICS_CHECK(world->add_system(physics.take_value()).has_value());
+    if (isAdded)
+    {
+        CUE_PHYSICS_CHECK(world->initialize().has_value() && world->update(k_tick).has_value());
+    }
+
+    cue::SceneDescriptor definition;
+    definition.sceneId = "10000000-0000-4000-8000-000000000001";
+    definition.name = "First movement";
+    auto &actor = definition.objects.emplace_back();
+    actor.objectId = "10000000-0000-4000-8000-000000000002";
+    actor.name = "Actor";
+    // 原点や Transform だけで Sweep を始めると壁と異なる通路に入る
+    actor.transform->position.z = 2;
+    actor.collider.emplace().offset.z = 3;
+    actor.rigidBody.emplace().motion = cue::SceneRigidBodyMotion::Kinematic;
+    if (a_case == MoveCase::DeferredPrefab)
+    {
+        const auto prefab = cue::Prefab::create(std::move(definition));
+        CUE_PHYSICS_CHECK(prefab.has_value());
+        auto queued = cue::defer_prefab(*prefab.try_value(), *world, {}, [driver](cue::SceneInstanceHandle a_instance)
+        {
+            driver->instance = a_instance;
+        });
+        CUE_PHYSICS_CHECK(queued.has_value() && driver->instance.world == 0);
+    }
+    else
+    {
+        const auto actorScene = cue::Scene::create(std::move(definition));
+        CUE_PHYSICS_CHECK(actorScene.has_value());
+        const auto added = cue::instantiate_scene(*actorScene.try_value(), *world);
+        CUE_PHYSICS_CHECK(added.has_value());
+        driver->instance = *added.try_value();
+    }
+    if (!isAdded)
+    {
+        CUE_PHYSICS_CHECK(world->initialize().has_value());
+    }
+    if (a_case == MoveCase::QueryBeforeMove || a_case == MoveCase::QueryAfterStart)
+    {
+        const auto hit = simulation->raycast(*world, {{0, 2, 5}, {0, -1, 0}, 4});
+        const auto expected = world->find_by_name(driver->instance, "Actor");
+        CUE_PHYSICS_CHECK(expected.has_value() && hit.has_value() && hit.try_value()->has_value() &&
+                          (**hit.try_value()).entity == *expected.try_value());
+    }
+    if (a_case == MoveCase::SecondTick || a_case == MoveCase::Resized)
+    {
+        CUE_PHYSICS_CHECK(world->update(k_tick).has_value());
+    }
+    CUE_PHYSICS_CHECK(world->update(k_tick).has_value() && enters == 1);
+    CUE_PHYSICS_CHECK(world->update(k_tick).has_value() && enters == 1);
+    const auto pose = world->get_component<const cue::TransformComponent>(driver->actor);
+    CUE_PHYSICS_CHECK(pose.has_value());
+    const auto position = (*pose.try_value())->world_pose().position;
+    CUE_PHYSICS_CHECK(position.x > 0.998f && position.x < 1.001f && position.z > 1.999f && position.z < 2.001f);
+    CUE_PHYSICS_CHECK(world->shutdown().has_value());
+    return 0;
+}
+
+/// @brief Scene を通さない実行時の親 Scale 変更も、既存 Shape の再利用前に検査する
+int verify_runtime_dimensions()
+{
+    using namespace cue;
+    auto created = World::create();
+    CUE_PHYSICS_CHECK(created.has_value());
+    auto world = created.take_value();
+    const auto scene = world->create_scene_instance("dimensions");
+    CUE_PHYSICS_CHECK(scene.has_value());
+    const auto parent = world->create_entity(*scene.try_value(), "parent", "Parent");
+    const auto child = place(*world, *scene.try_value(), "small-sphere", {});
+    CUE_PHYSICS_CHECK(parent.has_value() && child.has_value());
+    const auto transform = world->add_component<TransformComponent>(*parent.try_value());
+    const auto shape = world->get_component<ColliderComponent>(*child.try_value());
+    CUE_PHYSICS_CHECK(transform.has_value() && shape.has_value());
+    (*shape.try_value())->shape = ColliderShape::Sphere;
+    (*shape.try_value())->radius = 0.00005f;
+    math::floatTransform local;
+    local.scale.x = -2.0f;
+    CUE_PHYSICS_CHECK((*transform.try_value())->set_local(local).has_value());
+    CUE_PHYSICS_CHECK(world->set_parent(*child.try_value(), *parent.try_value()).has_value());
+    auto physics = create_physics_system();
+    CUE_PHYSICS_CHECK(physics.has_value() && world->add_system(physics.take_value()).has_value());
+    CUE_PHYSICS_CHECK(world->initialize().has_value() && world->update(k_tick).has_value());
+
+    const auto updated = world->get_component<TransformComponent>(*parent.try_value());
+    local.scale.x = std::nextafter(-2.0f, 0.0f);
+    CUE_PHYSICS_CHECK(updated.has_value() && (*updated.try_value())->set_local(local).has_value());
+    const auto result = world->update(k_tick);
+    CUE_PHYSICS_CHECK(!result.has_value() && result.try_error()->operation.starts_with("Physics.collider.radius") &&
+                      result.try_error()->operation.find("small-sphere") != std::string::npos);
+    return 0;
 }
 
 /// @brief Dungeon と同じ薄い Box へ斜めに進み、壁の手前で高さを保って滑ることを確認する
@@ -312,6 +496,15 @@ int run()
 /// @brief テスト失敗時は検出した行番号を CTest に返す
 int main()
 {
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::FirstTick) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::SecondTick) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::QueryBeforeMove) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::Start) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::QueryAfterStart) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::AddedScene) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::DeferredPrefab) == 0);
+    CUE_PHYSICS_CHECK(verify_first_move(MoveCase::Resized) == 0);
+    CUE_PHYSICS_CHECK(verify_runtime_dimensions() == 0);
     const int existing = run();
     return existing != 0 ? existing : verify_queries_and_shapes();
 }

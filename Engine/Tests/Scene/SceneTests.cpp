@@ -2,6 +2,8 @@
 
 #include <cstdio>
 #include <limits>
+#include <string>
+#include <string_view>
 
 #include <Foundation/Uuid.h>
 #include <Scene/TransformMetadata.h>
@@ -137,6 +139,89 @@ int test_physics_values()
     return Scene::create(std::move(descriptor)).has_value() ? __LINE__ : 0;
 }
 
+/// @brief 親の非一様拡縮と子の回転を合成し、選択した形状に使う寸法だけに下限を適用する
+int test_collider_dimensions()
+{
+    using namespace cue;
+    SceneDescriptor scene;
+    scene.sceneId = "10000000-0000-4000-8000-000000000001";
+    scene.name = "Collider dimensions";
+    scene.objects.resize(2);
+    auto &child = scene.objects.front();
+    auto &parent = scene.objects.back();
+    child.objectId = "10000000-0000-4000-8000-000000000002";
+    child.name = "Child";
+    parent.objectId = "10000000-0000-4000-8000-000000000003";
+    parent.name = "Parent";
+    auto &shape = child.collider.emplace();
+    const auto rejects = [&](std::string_view a_field)
+    {
+        const auto result = Scene::create(scene);
+        return !result.has_value() && result.try_error()->operation.find(a_field) != std::string::npos &&
+               result.try_error()->operation.find(child.objectId) != std::string::npos;
+    };
+    shape.shape = SceneColliderShape::Sphere;
+    shape.radius = 0.00001f;
+    if (!rejects("collider.radius"))
+    {
+        return __LINE__;
+    }
+    shape.radius = 0.0001f;
+    if (!Scene::create(scene).has_value())
+    {
+        return __LINE__;
+    }
+    child.parentObjectId = parent.objectId;
+    parent.transform->scale = {0.5f, 0.5f, 0.5f};
+    if (!rejects("collider.radius"))
+    {
+        return __LINE__;
+    }
+    parent.transform->scale = {1, -16, 1};
+    shape.radius = 0.00001f;
+    if (!Scene::create(scene).has_value())
+    {
+        return __LINE__;
+    }
+    shape.shape = SceneColliderShape::Capsule;
+    if (!rejects("collider.radius"))
+    {
+        return __LINE__;
+    }
+    shape.radius = 0.0001f;
+    shape.halfHeight = 0.00001f;
+    if (!Scene::create(scene).has_value())
+    {
+        return __LINE__;
+    }
+    parent.transform->scale = {1, 1, 16};
+    if (!rejects("collider.halfHeight"))
+    {
+        return __LINE__;
+    }
+    shape.shape = SceneColliderShape::Box;
+    shape.halfExtents.x = 0.00001f;
+    parent.transform->scale = {1, 16, 1};
+    if (!rejects("collider.halfExtents.x"))
+    {
+        return __LINE__;
+    }
+    child.transform->rotation = {0, 0, 0.70710678f, 0.70710678f};
+    if (!Scene::create(scene).has_value())
+    {
+        return __LINE__;
+    }
+    shape.shape = SceneColliderShape::Box2D;
+    shape.halfExtents.z = 0.00001f;
+    if (!rejects("collider.halfExtents.z"))
+    {
+        return __LINE__;
+    }
+    shape.shape = SceneColliderShape::Mesh;
+    child.mesh.emplace();
+    return Scene::create(scene).has_value() ? 0 : __LINE__;
+}
+
 /// @brief 未対応形式・未知 Component・重複・非有限値を部分データとして公開しない
 int test_invalid_data()
 {
@@ -234,8 +319,8 @@ int test_text_boundaries()
 /// @brief Scene の形式・値・Serialize を Platform Backend なしで検証する
 int main()
 {
-    for (const auto test : {test_transform_metadata, test_values, test_physics_values, test_invalid_data,
-                            test_large_scene, test_text_boundaries})
+    for (const auto test : {test_transform_metadata, test_values, test_physics_values, test_collider_dimensions,
+                            test_invalid_data, test_large_scene, test_text_boundaries})
     {
         const auto result = test();
         if (result)

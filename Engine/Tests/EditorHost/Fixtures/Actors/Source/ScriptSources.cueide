@@ -1,3 +1,3 @@
 formatVersion=2
-script.test.Locomotion=Locomotion.cpp
+script.test.Locomotion=Locomotion.cs
 registration.test.Locomotion=LocomotionTest

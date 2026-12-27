@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +15,7 @@
 #include <Audio/AudioSystem.h>
 #include <Foundation/GameInput.h>
 #include <Foundation/Result.h>
+#include <GameRuntime/SaveSlots.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
 #include <Runtime/PhysicsSettings.h>
@@ -30,11 +30,20 @@ class JobSystem;
 class ResourceManager;
 class SceneStreaming;
 class World;
+class TransformComponent;
 struct EffectResource;
 struct TextureResource;
 struct MaterialResource;
 struct ModelResource;
 struct SceneResource;
+
+/// @brief Host が保存領域を選び、FileSystem は Session の破棄まで借用する
+struct GameSaveConfig final
+{
+    IFileSystem *files = nullptr;
+    std::string projectId;
+    SaveDomain domain = SaveDomain::Product;
+};
 
 /// @brief World Owner が描画資源を準備し、実体化が成功した更新境界でだけ採用する
 /// 全 Callback が揃っている場合に使用する。捕捉先を Session の停止まで生存させる
@@ -86,8 +95,7 @@ class GameSession final
     /// @brief Factory が検証した実行 World を所有する
     GameSession(CreateToken, std::unique_ptr<World> a_world, SceneInstanceHandle a_instance,
                 ScriptSystem *a_scripts, std::unique_ptr<SceneStreaming> a_scenes,
-                std::optional<RenderAmbientLight> a_ambientLight, std::unique_ptr<IAudioSystem> a_audio,
-                ResourceManager *a_assets) noexcept;
+                std::optional<RenderAmbientLight> a_ambientLight, std::unique_ptr<IAudioSystem> a_audio) noexcept;
     /// @brief Owner Thread で未停止の Script と World を回収する
     ~GameSession();
     GameSession(const GameSession &) = delete;
@@ -102,7 +110,8 @@ class GameSession final
                                                                      SceneLoadingConfig a_scenes = {},
                                                                      InputActionMap a_inputActions = {},
                                                                      std::unique_ptr<IAudioSystem> a_audio = {},
-                                                                     ScriptDisplayState *a_display = nullptr);
+                                                                     ScriptDisplayState *a_display = nullptr,
+                                                                     GameSaveConfig a_saves = {});
     /// @brief 外部の時間入力で Script と Transform を更新する。FPS 制御は Host が担当する
     [[nodiscard]] Result<void> update(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input = {});
     /// @brief 描画側へ渡せる独立した値を抽出する。World / Component の借用を含めない
@@ -132,8 +141,8 @@ class GameSession final
   private:
     /// @brief Thread・再入・停止・終端失敗を検証する
     [[nodiscard]] Result<void> check_running() const;
-    /// @brief Scene の保持中は読込済み定義を優先し、Play の未解決分は子孫も Session に固定する
-    [[nodiscard]] Result<std::span<const EffectEmitterDesc>> effect_nodes(std::string_view a_assetId);
+    /// @brief 実行状態と起動 Scene の ID を検証し、読み書きの間だけ Transform を借用する
+    [[nodiscard]] Result<TransformComponent *> find_transform(std::string_view a_objectId) const;
     /// @brief 前回の時刻を含めずに今回到達した発音点を処理する。先頭再生は負の開始時刻を渡す
     [[nodiscard]] Result<void> trigger_effect_audio(std::string_view a_assetId, double a_before, double a_after);
     std::thread::id m_owner;
@@ -146,9 +155,6 @@ class GameSession final
     ScriptSystem *m_scripts = nullptr;
     // 追加 Scene の Load / Unload で画面全体の照明が変わらないよう起動 Scene の値を保持する
     std::optional<RenderAmbientLight> m_ambientLight;
-    // 同じ Effect を毎 Frame File から読み直さず、Session 内では出典設定を固定する
-    std::map<std::string, std::vector<EffectEmitterDesc>, std::less<>> m_effectTemplates;
-    ResourceManager *m_assets = nullptr;
     std::optional<Error> m_failure;
     std::optional<EntityHandle> m_gameUiCapture;
     bool m_hasStartupAudio = false;

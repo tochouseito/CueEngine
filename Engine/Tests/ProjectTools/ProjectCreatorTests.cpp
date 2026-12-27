@@ -56,6 +56,7 @@ int test_templates(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_tem
     CHECK(project.has_value() && project.try_value()->descriptor().formatVersion == 2);
     CHECK(project.try_value()->descriptor().engineVersion == "0.1.0-preview.1");
     CHECK(project.try_value()->descriptor().gameTarget == "CueGame_123Game");
+    CHECK(project.try_value()->descriptor().scriptMode == cue::ProjectScriptMode::CueRuntime);
     CHECK(project.try_value()->descriptor().sourceRoot.utf8() == "Assets/Source");
     CHECK(project.try_value()->descriptor().contentRoot.utf8() == "Assets/Content");
     CHECK(project.try_value()->ide_workspace().utf8() == path(descriptor.directory.join("Assets")).utf8());
@@ -92,6 +93,21 @@ int test_templates(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_tem
     CHECK(ignore.has_value() && *ignore.try_value());
     auto emptyProject = cue::Project::load(files, empty.try_value()->projectFile);
     CHECK(emptyProject.has_value());
+    // どちらのテンプレートも C# のみを配布し、型登録と生成ファイルの名前を一致させる
+    for (const auto *item : {project.try_value(), emptyProject.try_value()})
+    {
+        CHECK(!item->descriptor().requires_script_migration());
+        const auto &source = item->source_directory();
+        const auto name = std::string(item == project.try_value() ? "RotateCube" : "EmptyBehaviour");
+        auto catalog = files.read_all(path(source.join("ScriptSources.cueide")));
+        CHECK(catalog.has_value());
+        const auto &bytes = *catalog.try_value();
+        CHECK(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()).find("=" + name + ".cs") !=
+              std::string_view::npos);
+        auto script = files.exists(path(source.join(name + ".cs")));
+        auto legacy = files.exists(path(source.join(name + ".cpp")));
+        CHECK(script.has_value() && *script.try_value() && legacy.has_value() && !*legacy.try_value());
+    }
     auto emptyScene = cue::Scene::load(files, *emptyProject.try_value()->startup_scene_file());
     CHECK(emptyScene.has_value() && emptyScene.try_value()->descriptor().objects.size() == 1);
     CHECK(emptyScene.try_value()->descriptor().objects.front().camera);
@@ -147,7 +163,7 @@ int test_rollback(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_temp
         if (a_path.filename() == ".cue-create-owner")
         {
             staging = a_path.parent();
-            probe.failedFilename = "EmptyBehaviour.cpp";
+            probe.failedFilename = "EmptyBehaviour.cs";
         }
     };
     auto failed = cue::create_project(probe, a_templates, descriptor, generated);

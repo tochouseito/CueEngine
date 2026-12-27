@@ -9,6 +9,7 @@
 #include <Assets/AssetCatalog.h>
 #include <Assets/AssetPack.h>
 #include <Assets/ResourceManager.h>
+#include <Memory/MemoryAllocator.h>
 #include <Platform/FileSystem.h>
 #include <Scene/Scene.h>
 

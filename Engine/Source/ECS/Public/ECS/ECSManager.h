@@ -235,7 +235,9 @@ class ECSManager
             m_entityToActive[entity] = true;
             m_archToEntities[Archetype{}].add(entity);
             if (m_isExecutingDeferred)
+            {
                 queue_new_matches(entity, Archetype{}, Archetype{}, true);
+            }
         }
         // Listener からも、確定済みまたは Staging の一貫した状態を照会できる
         for (auto &listener : m_entityListeners)
@@ -432,7 +434,9 @@ class ECSManager
                 m_archToEntities[newArch].add(dst);
             }
             if (m_isExecutingDeferred)
+            {
                 queue_new_matches(dst, oldArch, newArch);
+            }
         }
 
         return dst;
@@ -517,7 +521,9 @@ class ECSManager
                 m_archToEntities[newArch].add(a_dst);
             }
             if (m_isExecutingDeferred)
+            {
                 queue_new_matches(a_dst, oldArch, newArch);
+            }
         }
     }
 
@@ -600,7 +606,9 @@ class ECSManager
             m_archToEntities[oldArch].remove(a_dst);
             m_archToEntities[*pArchDst].add(a_dst);
             if (m_isExecutingDeferred)
+            {
                 queue_new_matches(a_dst, oldArch, *pArchDst);
+            }
         }
     }
 
@@ -640,7 +648,9 @@ class ECSManager
                 archetype.set(type);
                 m_archToEntities[archetype].add(a_entity);
                 if (m_isExecutingDeferred)
+                {
                     queue_new_matches(a_entity, previous, archetype);
+                }
             }
         }
         if constexpr (HasInitialize<T>)
@@ -677,7 +687,9 @@ class ECSManager
             archetype.set(type);
             m_archToEntities[archetype].add(a_e);
             if (m_isExecutingDeferred)
+            {
                 queue_new_matches(a_e, previous, archetype);
+            }
         }
         notify_component_restored_from_prefab(a_e, type);
     }
@@ -990,19 +1002,27 @@ class ECSManager
         {
             const Entity entity = m_stagingEntities[index];
             if (m_entityToActive.size() <= entity)
+            {
                 m_entityToActive.resize(entity + 1, false);
+            }
             if (m_entityToArchetype.size() <= entity)
+            {
                 m_entityToArchetype.resize(entity + 1);
+            }
             const auto previous = m_entityToArchetype[entity];
             const auto next = m_stagingEntityArchetypes[index];
             const bool isNew = m_stagingEntityIsNew[index];
             // 既存の Bucket から移動し、変更がない Entity を重複登録しない
             if (!isNew && previous != next)
+            {
                 m_archToEntities[previous].remove(entity);
+            }
             m_entityToActive[entity] = m_stagingEntityActive[index];
             m_entityToArchetype[entity] = next;
             if (isNew || previous != next)
+            {
                 m_archToEntities[next].add(entity);
+            }
             queue_new_matches(entity, previous, next, isNew);
         }
         m_stagingEntities.clear();
@@ -1029,10 +1049,14 @@ class ECSManager
             {
                 const auto index = m_entityToIndex[a_entity];
                 if (index < m_entities.size() && m_entities[index] == a_entity)
+                {
                     return;
+                }
             }
             if (m_entityToIndex.size() <= a_entity)
+            {
                 m_entityToIndex.resize(a_entity + 1, k_invalid);
+            }
             m_entities.push_back(a_entity);
             m_entityToIndex[a_entity] = static_cast<std::uint32_t>(m_entities.size() - 1);
         }
@@ -1040,10 +1064,14 @@ class ECSManager
         void remove(Entity a_entity)
         {
             if (a_entity >= m_entityToIndex.size())
+            {
                 return;
+            }
             const auto index = m_entityToIndex[a_entity];
             if (index >= m_entities.size() || m_entities[index] != a_entity)
+            {
                 return;
+            }
             const auto moved = m_entities.back();
             m_entities[index] = moved;
             m_entityToIndex[moved] = index;
@@ -2149,10 +2177,14 @@ class ECSManager
         [[nodiscard]] bool can_initialize_entity(Entity a_entity) const override
         {
             if (!m_pEcs->is_entity_active(a_entity))
+            {
                 return false;
+            }
             const auto *pool = m_pEcs->get_component_pool<T>();
             if (!pool)
+            {
                 return false;
+            }
             const auto it = pool->map().find(a_entity);
             return it != pool->map().end() && std::any_of(it->second.begin(), it->second.end(),
                                                           [](const T &a_component) { return a_component.is_active(); });
@@ -2226,8 +2258,12 @@ class ECSManager
         static void append_active(std::vector<T> &a_storage, std::vector<T *> &a_view)
         {
             for (auto &component : a_storage)
+            {
                 if (component.is_active())
+                {
                     a_view.push_back(&component);
+                }
+            }
         }
         /// @brief View の寿命中は構造変更を Staging / Deferred へ送り、Pointer を失効させない
         template <typename Plain, typename WithContext, typename Context>
@@ -2235,15 +2271,23 @@ class ECSManager
                     const Context &a_context, bool a_initializes)
         {
             if (a_view.empty())
+            {
                 return;
+            }
             CallbackScope scope(m_pEcs->m_isUpdating, m_pEcs->m_componentViewDepth);
             const componentView<T> view(a_view);
             if (a_initializes)
+            {
                 mark_initialized(a_entity);
+            }
             if (a_withContext)
+            {
                 a_withContext(a_entity, view, a_context);
+            }
             else
+            {
                 a_plain(a_entity, view);
+            }
         }
         /// @brief 確定した Entity 群だけを走査し、追加した要素は次の確定後から対象にする
         template <typename Plain, typename WithContext, typename Context>
@@ -2251,14 +2295,20 @@ class ECSManager
                          bool a_initializes = false)
         {
             if (!a_plain && !a_withContext)
+            {
                 return;
+            }
             auto *pool = m_pEcs->get_component_pool<T>();
             if (!pool)
+            {
                 return;
+            }
             for (auto &[entity, storage] : pool->map())
             {
                 if (!m_pEcs->is_entity_active(entity))
+                {
                     continue;
+                }
                 std::vector<T *> view;
                 view.reserve(storage.size());
                 append_active(storage, view);
@@ -2271,16 +2321,24 @@ class ECSManager
                             const Context &a_context, bool a_requiresActive = true, bool a_initializes = false)
         {
             if ((!a_plain && !a_withContext) || (a_requiresActive && !m_pEcs->is_entity_active(a_entity)))
+            {
                 return;
+            }
             auto *pool = m_pEcs->get_component_pool<T>();
             if (!pool)
+            {
                 return;
+            }
             std::vector<T *> view;
             if (auto it = pool->map().find(a_entity); it != pool->map().end())
+            {
                 append_active(it->second, view);
+            }
             auto &staging = pool->get_staging_multi();
             if (auto it = staging.find(a_entity); it != staging.end())
+            {
                 append_active(it->second, view);
+            }
             invoke(a_entity, view, a_plain, a_withContext, a_context, a_initializes);
         }
         UpdateFunc m_update;
@@ -2384,11 +2442,17 @@ class ECSManager
                 for (const Entity entity : pending)
                 {
                     if (!system->matches_archetype(get_archetype(entity)))
+                    {
                         continue;
+                    }
                     if (system->can_initialize_entity(entity))
+                    {
                         system->initialize_entity(entity, initializeContext);
+                    }
                     else
+                    {
                         m_pendingInitBeforeUpdate[system].push_back(entity);
+                    }
                 }
             }
 
@@ -2457,7 +2521,9 @@ class ECSManager
     {
         const auto pending = m_pendingInitBeforeUpdate.find(a_system);
         if (pending != m_pendingInitBeforeUpdate.end())
+        {
             std::erase(pending->second, a_entity);
+        }
     }
 
     /// @brief 構成変更で新しく Query に一致した Entity を重複なく初期化待ちへ登録する
@@ -2469,7 +2535,9 @@ class ECSManager
             {
                 auto &pending = m_pendingInitBeforeUpdate[system.get()];
                 if (std::find(pending.begin(), pending.end(), a_entity) == pending.end())
+                {
                     pending.push_back(a_entity);
+                }
             }
         }
     }
@@ -2597,11 +2665,15 @@ class ECSManager
     {
         if (a_e >= m_entityToArchetype.size() ||
             std::find(m_recycleEntities.begin(), m_recycleEntities.end(), a_e) != m_recycleEntities.end())
+        {
             return;
+        }
         clear_entity(a_e);
         // Finalize が作成した同じ Entity の未確定データを再公開しない
         for (auto &[id, pool] : m_typeToComponents)
+        {
             pool->discard_staging(a_e);
+        }
         const auto staged = std::find(m_stagingEntities.begin(), m_stagingEntities.end(), a_e);
         if (staged != m_stagingEntities.end())
         {
@@ -2612,13 +2684,17 @@ class ECSManager
             m_stagingEntityIsNew.erase(m_stagingEntityIsNew.begin() + index);
         }
         for (auto &[system, pending] : m_pendingInitBeforeUpdate)
+        {
             std::erase(pending, a_e);
+        }
         m_entityToActive[a_e] = false;
         m_recycleEntities.push_back(a_e);
         for (auto &listener : m_entityListeners)
         {
             if (auto owned = listener.lock())
+            {
                 owned->on_entity_destroyed(a_e);
+            }
         }
     }
 
@@ -2632,7 +2708,9 @@ class ECSManager
         try
         {
             for (auto &command : commands)
+            {
                 command();
+            }
         }
         catch (...)
         {

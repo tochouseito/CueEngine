@@ -30,9 +30,9 @@ namespace
 
 constexpr std::string_view k_descriptor =
     "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\nname=Script "
-    "Test\napplicationName=ScriptTest\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=FixtureGame\n";
+    "Test\napplicationName=ScriptTest\nsourceRoot=Source\ncontentRoot=Content\ngameTarget=FixtureGame\nscriptMode=cue-runtime\n";
 constexpr std::string_view k_catalog =
-    "formatVersion=2\nscript.game.Existing=Existing.cpp\nregistration.game.Existing=Existing\n";
+    "formatVersion=2\nscript.game.Existing=Existing.cs\nregistration.game.Existing=Existing\n";
 
 /// @brief Fixture の固定名だけを一意の Root へ結合する
 cue::Path joined(const cue::Path &a_root, std::string_view a_relative)
@@ -181,20 +181,35 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     const auto source = joined(root, "Source");
     const auto map = joined(source, "ScriptSources.cueide");
     const auto cmake = joined(source, "CMakeLists.txt");
-    const auto existing = joined(source, "Existing.cpp");
+    const auto existing = joined(source, "Existing.cs");
     const auto projectFile = joined(root, "Game.cueproj");
     CHECK(files.create_directories(source).has_value());
     CHECK(files.create_directories(joined(root, "Content")).has_value());
-    CHECK(write(files, projectFile, k_descriptor));
     CHECK(write(files, existing, "// existing source\n"));
     CHECK(write(files, cmake, "cue_add_game_scripts(FixtureGame)\n"));
     CHECK(write(files, map, k_catalog));
+    // 旧プロジェクトを識別できても、既存の登録表やソースには触れない
+    const auto base = k_descriptor.substr(0, k_descriptor.find("scriptMode="));
+    for (const auto *mode : {"", "scriptMode=native-cpp\n"})
+    {
+        const auto original = std::string(base) + mode;
+        CHECK(write(files, projectFile, original));
+        auto legacy = cue::Project::load(files, projectFile);
+        CHECK(legacy.has_value());
+        auto create = cue::create_script_source(files, *legacy.try_value(), "Denied");
+        auto resolve = cue::resolve_script_source(files, *legacy.try_value(), "game.Existing");
+        CHECK(!create.has_value() && create.try_error()->operation == "EditorIde.script_migration_required");
+        CHECK(!resolve.has_value() && resolve.try_error()->operation == "EditorIde.script_migration_required");
+        CHECK(read(files, projectFile) == original && read(files, map) == k_catalog);
+        CHECK(file_exists(files, joined(source, "Denied.cs")) == false);
+    }
+    CHECK(write(files, projectFile, k_descriptor));
     auto loaded = cue::Project::load(files, projectFile);
     CHECK(loaded.has_value());
     const auto project = loaded.take_value();
     CreationProbe probe(files);
     for (const auto *name : {"", "../Outside", "_Hidden", "Bad__Name", "class", "co_await", "CON", "lpt1", "9Wrong",
-                             "Bad-Name", "Bad.cpp", "日本語", "A\nB", "Bad;Command"})
+                             "Bad-Name", "Bad.cs", "日本語", "A\nB", "Bad;Command"})
     {
         CHECK(!cue::is_valid_script_name(name));
         CHECK(!cue::create_script_source(probe, project, name).has_value());
@@ -203,46 +218,41 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     CHECK(!cue::create_script_source(probe, project, std::string(65, 'A')).has_value());
     CHECK(cue::is_valid_script_name("RotateCube2"));
     auto created = cue::create_script_source(probe, project, "RotateCube");
-    CHECK(created.has_value() && created.try_value()->utf8() == joined(source, "RotateCube.cpp").utf8());
-    const auto header = read(files, joined(source, "RotateCube.h"));
+    CHECK(created.has_value() && created.try_value()->utf8() == joined(source, "RotateCube.cs").utf8());
+    CHECK(file_exists(files, joined(source, "RotateCube.h")) == false);
+    CHECK(file_exists(files, joined(source, "RotateCube.cpp")) == false);
     const auto generated = read(files, *created.try_value());
-    CHECK(header.find("class RotateCube final : public ::cue::Behaviour") != std::string::npos);
-    CHECK(header.find("CUE_SCRIPT_API(::game::RotateCube)") != std::string::npos);
-    CHECK(header.find("void start() override;") != std::string::npos);
-    CHECK(header.find("void update() override;") != std::string::npos);
-    CHECK(header.find("Result<void>") == std::string::npos);
-    CHECK(header.find("CUE_DEFINE_SCRIPT") == std::string::npos);
-    CHECK(generated.starts_with("#include \"RotateCube.h\"\n"));
-    CHECK(generated.find("void RotateCube::start()\n{\n}") != std::string::npos);
-    CHECK(generated.find("void RotateCube::update()\n{\n}") != std::string::npos);
-    CHECK(generated.find("Result<void>") == std::string::npos);
-    CHECK(generated.find("CUE_DEFINE_SCRIPT(RotateCube,") != std::string::npos);
-    CHECK(generated.find("CUE_DEFINE_SCRIPT_MODULE") == std::string::npos);
+    CHECK(generated.starts_with("using Cue;\n"));
+    CHECK(generated.find("[Script(\"game.RotateCube\", \"RotateCube\", 1)]") != std::string::npos);
+    CHECK(generated.find("public sealed class RotateCube : Behaviour") != std::string::npos);
+    CHECK(generated.find("protected override void Start()") != std::string::npos);
+    CHECK(generated.find("protected override void Update()") != std::string::npos);
     auto resolved = cue::resolve_script_source(files, project, "game.RotateCube");
     CHECK(resolved.has_value() && resolved.try_value()->utf8() == created.try_value()->utf8());
     CHECK(cue::create_script_source(probe, project, "MoveCamera").has_value());
-    // Engine Namespace と同じ Class 名でも、生成先の Namespace と完全修飾 API を混同しない
-    auto namespaceName = cue::create_script_source(probe, project, "cue");
-    CHECK(namespaceName.has_value());
-    const auto namespaceSource = read(files, *namespaceName.try_value());
-    CHECK(namespaceSource.find("namespace game\n") != std::string::npos);
-    CHECK(read(files, joined(source, "cue.h")).find("class cue final : public ::cue::Behaviour") != std::string::npos);
-    CHECK(namespaceSource.find("::cue::make_script_registration<::game::cue>") != std::string::npos);
-    auto apiName = cue::create_script_source(probe, project, "CueScriptApi");
-    CHECK(apiName.has_value());
-    CHECK(read(files, joined(source, "CueScriptApi.h")).find("CUE_SCRIPT_API(::game::CueScriptApi)") !=
-          std::string::npos);
+    // C# の予約名と衝突する場合は対応表にもファイルにも登録しない
+    for (const auto *reserved : {"event", "delegate", "Cue", "Script", "Start", "Update"})
+    {
+        CHECK(!cue::create_script_source(probe, project, reserved).has_value());
+    }
+    for (const auto *name : {"cue", "CueScriptApi"})
+    {
+        auto generatedFile = cue::create_script_source(probe, project, name);
+        CHECK(generatedFile.has_value());
+        CHECK(read(files, *generatedFile.try_value()).find(std::string("sealed class ") + name + " : Behaviour") !=
+              std::string::npos);
+    }
     auto before = read(files, map);
     CHECK(!cue::create_script_source(probe, project, "rotatecube").has_value());
-    CHECK(write(files, joined(source, "Manual.CPP"), "// user source\n"));
+    CHECK(write(files, joined(source, "Manual.CS"), "// user source\n"));
     CHECK(!cue::create_script_source(probe, project, "Manual").has_value());
     CHECK(file_exists(files, joined(source, "Manual.h")) == false);
     const auto manualHeader = joined(source, "ExistingHeader.H");
     CHECK(write(files, manualHeader, "// user header\n"));
-    CHECK(!cue::create_script_source(probe, project, "ExistingHeader").has_value());
+    CHECK(cue::create_script_source(probe, project, "ExistingHeader").has_value());
     CHECK(read(files, manualHeader) == "// user header\n");
-    CHECK(file_exists(files, joined(source, "ExistingHeader.cpp")) == false);
-    CHECK(read(files, map) == before);
+    CHECK(file_exists(files, joined(source, "ExistingHeader.cs")) == true);
+    before = read(files, map);
 
     // 二つの Editor が同時に対応表を上書きせず、OS の非共有 Handle で直列化する
     const auto lockPath = joined(root, "Intermediate/Editor/ScriptCreation.lock");
@@ -252,22 +262,22 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     CHECK(!cue::create_script_source(probe, project, "Locked").has_value());
     CHECK((*locked.try_value())->close().has_value());
     locked.try_value()->reset();
-    CHECK(file_exists(files, joined(source, "Locked.cpp")) == false);
+    CHECK(file_exists(files, joined(source, "Locked.cs")) == false);
 
     probe.failSave = true;
     CHECK(!cue::create_script_source(probe, project, "SaveFailed").has_value());
-    CHECK(file_exists(files, joined(source, "SaveFailed.cpp")) == false && read(files, map) == before);
+    CHECK(file_exists(files, joined(source, "SaveFailed.cs")) == false && read(files, map) == before);
     CHECK(file_exists(files, joined(source, "SaveFailed.h")) == false);
     probe.failSave = false;
-    probe.failedFilename = "OpenFailed.cpp";
+    probe.failedFilename = "OpenFailed.cs";
     CHECK(!cue::create_script_source(probe, project, "OpenFailed").has_value());
-    CHECK(file_exists(files, joined(source, "OpenFailed.cpp")) == false);
+    CHECK(file_exists(files, joined(source, "OpenFailed.cs")) == false);
     CHECK(file_exists(files, joined(source, "OpenFailed.h")) == false);
     probe.failedFilename.clear();
 
     for (const auto *name : {"WriteFailed", "FlushFailed", "CloseFailed"})
     {
-        probe.probeFilename = std::string(name) + ".cpp";
+        probe.probeFilename = std::string(name) + ".cs";
         probe.writeLimit = std::string_view(name) == "WriteFailed" ? 117 : (std::numeric_limits<std::size_t>::max)();
         probe.failFlush = std::string_view(name) == "FlushFailed";
         probe.failClose = std::string_view(name) == "CloseFailed";
@@ -283,7 +293,7 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     bool changed = false;
     probe.onOpen = [&](const cue::Path &a_path)
     {
-        if (!changed && a_path.filename() == "CatalogRace.cpp")
+        if (!changed && a_path.filename() == "CatalogRace.cs")
         {
             changed = true;
             (void)write(files, map, before + "# external edit\n");
@@ -291,12 +301,12 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     };
     CHECK(!cue::create_script_source(probe, project, "CatalogRace").has_value());
     CHECK(changed && read(files, map) == before + "# external edit\n");
-    CHECK(file_exists(files, joined(source, "CatalogRace.cpp")) == false);
+    CHECK(file_exists(files, joined(source, "CatalogRace.cs")) == false);
     probe.onOpen = {};
     CHECK(write(files, map, before));
 
     probe.failSave = true;
-    probe.changedSource = joined(source, "UserChanged.cpp");
+    probe.changedSource = joined(source, "UserChanged.cs");
     auto userChanged = cue::create_script_source(probe, project, "UserChanged");
     CHECK(!userChanged.has_value() && userChanged.try_error()->operation.find("cleanup:") != std::string::npos);
     CHECK(read(files, probe.changedSource) == "// user changed this file\n" && read(files, map) == before);
@@ -306,11 +316,11 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     auto cleanupFailed = cue::create_script_source(probe, project, "CleanupFailed");
     CHECK(!cleanupFailed.has_value() &&
           cleanupFailed.try_error()->operation.find("cleanup:Probe.remove") != std::string::npos);
-    CHECK(file_exists(files, joined(source, "CleanupFailed.cpp")) == true);
+    CHECK(file_exists(files, joined(source, "CleanupFailed.cs")) == true);
     probe.failSave = false;
     probe.failRemove = false;
     for (const auto *filename :
-         {"ScriptSources.cueide", "CMakeLists.txt", "Source", "Intermediate", "ScriptCreation.lock", "LinkTarget.cpp"})
+         {"ScriptSources.cueide", "CMakeLists.txt", "Source", "Intermediate", "ScriptCreation.lock", "LinkTarget.cs"})
     {
         probe.linkedFilename = filename;
         CHECK(!cue::create_script_source(probe, project, "LinkTarget").has_value());
@@ -319,16 +329,17 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     probe.linkedFilename.clear();
 
     for (const auto &bad :
-         {std::string("formatVersion=1\nscript.game.Existing=Existing.cpp\n"),
-          std::string("formatVersion=2\nscript.game.Existing=Existing.cpp\n"),
+         {std::string("formatVersion=1\nscript.game.Existing=Existing.cs\n"),
+          std::string("formatVersion=2\nscript.game.Existing=Existing.cs\n"),
+          std::string("formatVersion=2\nscript.game.Existing=Existing.cpp\nregistration.game.Existing=Existing\n"),
           std::string(k_catalog) + "unknown=value\n", std::string(k_catalog) + "registration.game.Other=Existing\n",
-          std::string("formatVersion=2\nscript.game.Existing=../Outside.cpp\nregistration.game.Existing=Existing\n"),
-          std::string("formatVersion=2\nscript.game.Existing=Existing.cpp\nregistration.game.Existing=Bad;Command\n"),
+          std::string("formatVersion=2\nscript.game.Existing=../Outside.cs\nregistration.game.Existing=Existing\n"),
+          std::string("formatVersion=2\nscript.game.Existing=Existing.cs\nregistration.game.Existing=Bad;Command\n"),
           std::string(65537, 'x')})
     {
         CHECK(write(files, map, bad));
         CHECK(!cue::create_script_source(probe, project, "Rejected").has_value());
-        CHECK(read(files, map) == bad && file_exists(files, joined(source, "Rejected.cpp")) == false);
+        CHECK(read(files, map) == bad && file_exists(files, joined(source, "Rejected.cs")) == false);
     }
     CHECK(write(files, map, before));
     // v2 の型 ID は Runtime の保存契約と同じ 128 Byte を上限にする
@@ -336,7 +347,7 @@ int test_creation(cue::tests::TemporaryFiles &a_fixture)
     {
         const std::string typeId(length, 'A');
         const auto bounded =
-            "formatVersion=2\nscript." + typeId + "=Existing.cpp\nregistration." + typeId + "=Existing\n";
+            "formatVersion=2\nscript." + typeId + "=Existing.cs\nregistration." + typeId + "=Existing\n";
         CHECK(write(files, map, bounded));
         CHECK(cue::resolve_script_source(probe, project, typeId).has_value() == (length == 128));
         if (length == 129)

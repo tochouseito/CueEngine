@@ -6,6 +6,7 @@
 #include "DX12MeshUpload.h"
 #include "DX12SceneHiZ.h"
 #include "DX12SceneMaterials.h"
+#include "DX12SceneMeshes.h"
 #include "DX12SceneMeshLod.h"
 #include "DX12ScenePicking.h"
 #include "DX12SceneShadingRate.h"
@@ -26,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -56,6 +58,7 @@
 #include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RayScene.h>
 #include <DX12/DX12RenderDevice.h>
+#include <Foundation/CpuMemory.h>
 #include <Jobs/JobSystem.h>
 #include <Math/Projection.h>
 #include <Math/VectorOperations.h>
@@ -72,14 +75,29 @@ namespace cue
 {
 namespace
 {
+using dx12::scene_mesh::MeshSphere;
+using dx12::scene_mesh::PreparedSceneMesh;
+using dx12::scene_mesh::RegisteredMesh;
+using dx12::scene_mesh::SceneMeshEntry;
+using dx12::scene_mesh::SceneMeshUpdate;
+using dx12::scene_mesh::SceneMeshlets;
+using dx12::scene_mesh::billboard_bounds;
+using dx12::scene_mesh::has_geometry;
+using dx12::scene_mesh::k_computeGroupSize;
+using dx12::scene_mesh::k_depthBins;
+using dx12::scene_mesh::k_dispatchGroupLimit;
+using dx12::scene_mesh::k_maxDraws;
+using dx12::scene_mesh::last_billboard_distance;
+using dx12::scene_mesh::object_sections;
+using dx12::scene_mesh::prepare_mesh_update;
+using dx12::scene_mesh::prepare_meshes;
+using dx12::scene_mesh::prepare_scene_mesh;
+using dx12::scene_mesh::resolve_material;
+using dx12::scene_mesh::sceneMeshSet;
+using dx12::scene_mesh::section_index_range;
+
 constexpr std::size_t k_maxFrames = 64;
-constexpr std::uint32_t k_depthBins = 8;
-constexpr std::uint32_t k_computeGroupSize = 64;
 constexpr std::uint32_t k_gpuHiZTileSize = 4;
-// 候補がすべて別 Group の場合も Reset の 1 次元 Dispatch で扱える件数
-constexpr auto k_dispatchGroupLimit = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-constexpr std::uint32_t k_maxDraws = k_dispatchGroupLimit * k_computeGroupSize / k_depthBins;
-constexpr std::string_view k_defaultSlotId = "default";
 constexpr std::uint64_t k_minSceneUploadBytes = 384ull * 1024 * 1024;
 
 /// @brief 常駐予算と別に、転送元と Texture の行パディング作業領域を確保できる上限を求める
@@ -545,42 +563,6 @@ void set_entity_color(LightingTransform &a_transform, const SceneRenderSnapshot 
            0.0f <= a_color.z && a_color.z <= 1.0f && std::isfinite(a_intensity) && a_intensity >= 0.0f;
 }
 
-using MeshSphere = MeshBoundingSphere;
-
-/// @brief 全頂点を包む AABB の対角線から球を作る。公開前の Geometry 準備で一度だけ評価する
-template <std::ranges::forward_range PositionRange>
-[[nodiscard]] MeshSphere make_mesh_sphere(const PositionRange &a_positions) noexcept
-{
-    auto lower = *std::ranges::begin(a_positions);
-    auto upper = lower;
-    for (const auto &position : a_positions)
-    {
-        lower.x = (std::min)(lower.x, position.x);
-        lower.y = (std::min)(lower.y, position.y);
-        lower.z = (std::min)(lower.z, position.z);
-        upper.x = (std::max)(upper.x, position.x);
-        upper.y = (std::max)(upper.y, position.y);
-        upper.z = (std::max)(upper.z, position.z);
-    }
-    const double halfX = (double(upper.x) - lower.x) * 0.5;
-    const double halfY = (double(upper.y) - lower.y) * 0.5;
-    const double halfZ = (double(upper.z) - lower.z) * 0.5;
-    return {{lower.x + halfX, lower.y + halfY, lower.z + halfZ},
-            std::sqrt(halfX * halfX + halfY * halfY + halfZ * halfZ)};
-}
-
-/// @brief 共有 Quad の大きさと切替には、元の頂点を包含する AABB 中心の最小半径を使う
-[[nodiscard]] double billboard_radius(std::span<const math::float3> a_positions, math::double3 a_center) noexcept
-{
-    double squared = 0.0;
-    for (const auto &point : a_positions)
-    {
-        const math::double3 delta{point.x - a_center.x, point.y - a_center.y, point.z - a_center.z};
-        squared = (std::max)(squared, math::dot(delta, delta));
-    }
-    return std::sqrt(squared);
-}
-
 // 画面縦半分を 1 とする投影半径。旧 CueEngine の最遠 LOD の既定の閾値に合わせる
 constexpr double k_maxBillboardProjectedRadius = 0.012;
 
@@ -751,731 +733,6 @@ constexpr double k_maxBillboardProjectedRadius = 0.012;
     }
     record[3] = std::nextafter(static_cast<float>(margin), std::numeric_limits<float>::infinity());
     return std::isfinite(record[3]) ? record : k_invalidMeshletEye;
-}
-
-/// @brief MeshPool の頂点と同じ Fence で公開し、GPU 枠が描画完了まで保持する
-struct SceneMeshlets final
-{
-    std::shared_ptr<dx12::DX12GpuResource> data;
-    std::array<std::uint64_t, 2> geometryOffsets{};
-    std::uint64_t boundsOffset = 0;
-    std::uint64_t conesOffset = 0;
-    std::vector<MeshletRange> sections;
-};
-
-/// @brief Project Mesh の Pool Handle を複数の公開世代で共有する
-/// Backend が Pool を所有し、記録済み GPU Frame の Lease は退役後も転送・描画完了まで有効
-/// @brief 各 Joint が動かす基準頂点を保守的に包み、姿勢ごとの合成範囲を求める
-struct SkinBounds final
-{
-    math::double3 lower{};
-    math::double3 upper{};
-    bool hasPoint = false;
-
-    /// @brief 初回は原点を含めず、以降は全軸で範囲を広げる
-    void include(math::double3 a_point) noexcept
-    {
-        if (!hasPoint)
-        {
-            lower = upper = a_point;
-            hasPoint = true;
-            return;
-        }
-        lower.x = (std::min)(lower.x, a_point.x);
-        lower.y = (std::min)(lower.y, a_point.y);
-        lower.z = (std::min)(lower.z, a_point.z);
-        upper.x = (std::max)(upper.x, a_point.x);
-        upper.y = (std::max)(upper.y, a_point.y);
-        upper.z = (std::max)(upper.z, a_point.z);
-    }
-
-    /// @brief 非一様 Scale と負 Scale を含めて Joint の変形後の全頂点を包む
-    void extend(const SkinBounds &a_bounds, const math::float4x4 &a_deform) noexcept
-    {
-        if (!a_bounds.hasPoint)
-        {
-            return;
-        }
-        const auto &matrix = a_deform.values;
-        for (unsigned corner = 0; corner < 8; ++corner)
-        {
-            const double x = (corner & 1) ? a_bounds.upper.x : a_bounds.lower.x;
-            const double y = (corner & 2) ? a_bounds.upper.y : a_bounds.lower.y;
-            const double z = (corner & 4) ? a_bounds.upper.z : a_bounds.lower.z;
-            const auto coordinate = [&](unsigned a_axis)
-            {
-                return x * matrix[0][a_axis] + y * matrix[1][a_axis] + z * matrix[2][a_axis] + matrix[3][a_axis];
-            };
-            include({coordinate(0), coordinate(1), coordinate(2)});
-        }
-    }
-
-    /// @brief 非負 Weight の正規化加重和は合成 AABB 内にある。GPU 演算の丸め分も確保する
-    [[nodiscard]] MeshSphere sphere() const noexcept
-    {
-        auto result = make_mesh_sphere(std::array{lower, upper});
-        result.radius += 32.0 * std::numeric_limits<float>::epsilon() *
-                         (1.0 + result.radius + math::length(result.center));
-        return result;
-    }
-};
-
-/// @brief Model 世代が保持する元頂点の重みと Render Thread 専用の姿勢計算
-struct SceneSkin final
-{
-    std::unique_ptr<SkeletalAnimation> animation;
-    std::unique_ptr<dx12::DX12GpuResource> influences;
-    std::vector<SkinBounds> jointBounds;
-    SkinBounds unweighted;
-};
-
-struct RegisteredMesh final
-{
-    /// @brief 同じ Geometry を再登録した場合の比較に CPU 正本を保持する
-    RegisteredMesh(IMeshPool &a_pool, std::shared_ptr<const MeshData> a_source,
-                   std::span<const SceneMeshSection> a_sections, std::span<const ModelLodLevel> a_levels = {})
-        : pool(a_pool), source(std::move(a_source)), lodLevels(a_levels.begin(), a_levels.end())
-    {
-        ranges.reserve(a_sections.size());
-        for (const auto &section : a_sections)
-        {
-            ranges.push_back({section.firstIndex, section.indexCount});
-        }
-    }
-
-    /// @brief 最後の公開世代が参照を返した時点で、新規 Lease の取得を止める
-    ~RegisteredMesh()
-    {
-        if (handle.is_valid())
-        {
-            auto retired = pool.retire(handle);
-            if (!retired.has_value())
-            {
-                report_log_error("SceneRenderer.retire_mesh", *retired.try_error(), LogLevel::Error);
-            }
-        }
-    }
-
-    /// @brief Render Thread が初めて Hi-Z に使う時だけ不変 Geometry の遮蔽候補を抽出する
-    [[nodiscard]] std::span<const dx12::SceneOccluderTriangle> occluder_triangles() const
-    {
-        if (!occluders)
-        {
-            occluders = dx12::select_scene_occluders(*source);
-        }
-        return *occluders;
-    }
-
-    IMeshPool &pool;
-    std::shared_ptr<const MeshData> source;
-    std::shared_ptr<const MeshletBounds> meshletBounds;
-    std::shared_ptr<const SceneMeshlets> meshlets;
-    SceneSkin skin;
-    std::vector<MeshIndexRange> ranges;
-    std::vector<ModelLodLevel> lodLevels;
-    std::vector<meshSectionLods> lods;
-    bool lodPrepared = false;
-    MeshSphere bounds;
-    double billboardRadius = 0.0;
-    MeshHandle handle;
-    mutable std::optional<std::vector<dx12::SceneOccluderTriangle>> occluders;
-};
-
-/// @brief 描画範囲は公開世代ごとに所有し、同じ Geometry なら Pool Handle を共有する
-struct SceneMeshEntry final
-{
-    std::shared_ptr<const RegisteredMesh> geometry;
-    std::vector<SceneMeshSection> sections;
-    std::vector<MeshSphere> sectionBounds;
-    std::vector<SceneModelMeshRange> modelMeshes;
-    std::vector<MeshSphere> modelMeshBounds;
-};
-
-/// @brief 個別 Model Mesh にはその区画の球を、Model 全体には頂点から求めた半径を使う
-[[nodiscard]] MeshSphere billboard_bounds(const SceneMeshEntry &a_mesh,
-                                          std::optional<std::uint32_t> a_modelMeshIndex) noexcept
-{
-    if (a_modelMeshIndex)
-    {
-        return a_mesh.modelMeshBounds[*a_modelMeshIndex];
-    }
-    return {a_mesh.geometry->bounds.center, a_mesh.geometry->billboardRadius};
-}
-
-/// @brief 明示した距離 LOD を使う場合、その最終段より手前に Billboard を持ち込まない
-[[nodiscard]] float last_billboard_distance(const SceneMeshEntry &a_mesh, const SceneRenderViews &a_views) noexcept
-{
-    const auto &levels = a_mesh.geometry->lodLevels;
-    return a_views.useAuthoredLods && !levels.empty() ? levels.back().switchDistanceMeters : 0.0f;
-}
-
-using sceneMeshSet = std::map<std::string, SceneMeshEntry, std::less<>>;
-
-/// @brief Section 列を構成する元 Index の連続範囲を返す。Section 列は空でないことを前提とする
-[[nodiscard]] MeshIndexRange section_index_range(std::span<const SceneMeshSection> a_sections) noexcept
-{
-    const auto first = a_sections.front().firstIndex;
-    const auto &last = a_sections.back();
-    return {first, last.firstIndex - first + last.indexCount};
-}
-
-/// @brief Index 範囲が実際に参照する頂点だけから、共有頂点列の局所 Bounds を作る
-[[nodiscard]] MeshSphere build_index_bounds(const MeshData &a_mesh, MeshIndexRange a_range) noexcept
-{
-    const auto positions = a_mesh.positions();
-    const auto calculate = [&](auto a_indices)
-    {
-        const auto indexed = a_indices.subspan(a_range.firstIndex, a_range.indexCount) |
-            std::views::transform([positions](auto a_index) { return positions[a_index]; });
-        return make_mesh_sphere(indexed);
-    };
-    return a_mesh.index_format() == MeshIndexFormat::Uint16 ? calculate(a_mesh.indices16())
-                                                           : calculate(a_mesh.indices32());
-}
-
-/// @brief 連続した範囲を ModelMesh に分け、各区画を一つの ModelMesh だけに所属させる
-[[nodiscard]] bool valid_model_meshes(std::span<const SceneModelMeshRange> a_meshes, std::size_t a_sectionCount,
-                                     std::size_t a_vertexCount) noexcept
-{
-    if (a_meshes.empty())
-    {
-        return true;
-    }
-    std::size_t nextSection = 0;
-    std::size_t nextVertex = 0;
-    for (const auto &mesh : a_meshes)
-    {
-        if (mesh.firstSection != nextSection || mesh.sectionCount == 0 ||
-            mesh.sectionCount > a_sectionCount - nextSection || mesh.firstVertex != nextVertex ||
-            mesh.vertexCount == 0 || mesh.vertexCount > a_vertexCount - nextVertex)
-        {
-            return false;
-        }
-        nextSection += mesh.sectionCount;
-        nextVertex += mesh.vertexCount;
-    }
-    return nextSection == a_sectionCount && nextVertex == a_vertexCount;
-}
-
-/// @brief 公開時に検証した ModelMesh が描画できる区画を借用する
-[[nodiscard]] std::span<const SceneMeshSection> object_sections(const SceneMeshEntry &a_entry,
-                                                               std::optional<std::uint32_t> a_modelMesh) noexcept
-{
-    const std::span sections{a_entry.sections};
-    if (!a_modelMesh)
-    {
-        return sections;
-    }
-    const auto &range = a_entry.modelMeshes[*a_modelMesh];
-    return sections.subspan(range.firstSection, range.sectionCount);
-}
-
-/// @brief Material だけ変わった場合、同じ Index 範囲の Bounds を再利用できるか調べる
-[[nodiscard]] bool same_section_ranges(std::span<const SceneMeshSection> a_left,
-                                       std::span<const SceneMeshSection> a_right)
-{
-    return std::ranges::equal(a_left, a_right, [](const auto &a_lhs, const auto &a_rhs)
-    {
-        return a_lhs.firstIndex == a_rhs.firstIndex && a_lhs.indexCount == a_rhs.indexCount;
-    });
-}
-
-/// @brief Asset を読み直しても同じ値なら、現在の GPU Upload と Page を再利用できる
-bool is_same_geometry(const MeshData &a_left, const MeshData &a_right)
-{
-    return &a_left == &a_right ||
-           (a_left.skin() == a_right.skin() && a_left.index_format() == a_right.index_format() &&
-            std::ranges::equal(a_left.positions(), a_right.positions()) &&
-            std::ranges::equal(a_left.normals(), a_right.normals()) &&
-            std::ranges::equal(a_left.uv0(), a_right.uv0()) &&
-            std::ranges::equal(a_left.indices16(), a_right.indices16()) &&
-            std::ranges::equal(a_left.indices32(), a_right.indices32()));
-}
-
-/// @brief MeshPass が使用する全頂点 Stream と Index が揃っているか確認する
-[[nodiscard]] bool has_geometry(const MeshData &a_mesh) noexcept
-{
-    return !a_mesh.positions().empty() && !a_mesh.normals().empty() && !a_mesh.uv0().empty() &&
-           a_mesh.index_count() != 0;
-}
-
-/// @brief 全 Index を重複なく使う場合にだけ、通常描画と選択 Mask が同じ Geometry を使用できる
-[[nodiscard]] bool valid_sections(std::span<const SceneMeshSection> a_sections, std::uint32_t a_indexCount) noexcept
-{
-    if (a_sections.empty())
-    {
-        return true;
-    }
-    if (a_sections.size() > k_maxDraws)
-    {
-        return false;
-    }
-    std::uint32_t nextIndex = 0;
-    for (const auto &section : a_sections)
-    {
-        if (section.firstIndex != nextIndex || section.indexCount == 0 || section.indexCount % 3 != 0 ||
-            section.indexCount > a_indexCount - nextIndex ||
-            (section.materialSlotId != k_defaultSlotId && !is_valid_uuid_text(section.materialSlotId)) ||
-            (section.materialAssetId && section.materialAssetId->empty()))
-        {
-            return false;
-        }
-        nextIndex += section.indexCount;
-    }
-    return nextIndex == a_indexCount;
-}
-
-/// @brief Slot の上書きを優先し、旧 MaterialComponent は default Slot のみに引き継ぐ
-[[nodiscard]] std::optional<std::string_view> resolve_material(const RenderObjectData &a_object,
-                                                              const SceneMeshSection *a_section) noexcept
-{
-    const std::string_view slotId = a_section ? std::string_view(a_section->materialSlotId) : k_defaultSlotId;
-    const auto override = std::ranges::find_if(a_object.materialSlotOverrides, [slotId](const auto &a_override)
-    {
-        return a_override.slotId == slotId;
-    });
-    if (override != a_object.materialSlotOverrides.end())
-    {
-        return std::string_view(override->materialAssetId);
-    }
-    if (slotId == k_defaultSlotId && a_object.materialId)
-    {
-        return std::string_view(*a_object.materialId);
-    }
-    if (a_section && a_section->materialAssetId)
-    {
-        return std::string_view(*a_section->materialAssetId);
-    }
-    return std::nullopt;
-}
-
-/// @brief 準備中の Mesh 世代と、Copy Queue に提出する新規 Geometry を所有する
-struct SceneMeshUpdate final
-{
-    std::shared_ptr<sceneMeshSet> meshes;
-    std::vector<std::shared_ptr<RegisteredMesh>> uploads;
-    std::size_t nextUpload = 0;
-};
-
-/// @brief 全定義を検証し、現在の世代と同一の Geometry は再利用する
-Result<SceneMeshUpdate> prepare_mesh_update(IMeshPool &a_pool, const sceneMeshSet &a_current,
-                                          std::span<const SceneMeshDesc> a_meshes)
-{
-    using R = Result<SceneMeshUpdate>;
-    try
-    {
-        SceneMeshUpdate update;
-        update.meshes = std::make_shared<sceneMeshSet>();
-        for (const auto &asset : a_meshes)
-        {
-            // 起動時に登録する Cube のみ別管理とし、他の組み込み形状は通常の Scene Mesh 世代に載せる
-            if (!is_valid_mesh_asset_id(asset.assetId) || asset.assetId == k_cubeMeshId ||
-                !asset.mesh || !has_geometry(*asset.mesh) ||
-                !valid_sections(asset.sections, asset.mesh->index_count()) ||
-                !valid_model_meshes(asset.modelMeshes, asset.sections.size(), asset.mesh->positions().size()) ||
-                !is_valid_model_lod_levels(asset.lodLevels) ||
-                !update.meshes->try_emplace(asset.assetId).second)
-            {
-                return R::failure(
-                    {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_definition:" + asset.assetId});
-            }
-            auto &registration = update.meshes->at(asset.assetId);
-            registration.sections = asset.sections;
-            registration.modelMeshes = asset.modelMeshes;
-            const auto previous = a_current.find(asset.assetId);
-            if (previous != a_current.end() && same_section_ranges(registration.sections, previous->second.sections) &&
-                previous->second.geometry->lodLevels == asset.lodLevels &&
-                is_same_geometry(*previous->second.geometry->source, *asset.mesh))
-            {
-                registration.geometry = previous->second.geometry;
-                registration.sectionBounds = previous->second.sectionBounds;
-            }
-            else
-            {
-                registration.sectionBounds.reserve(asset.sections.size());
-                for (const auto &section : asset.sections)
-                {
-                    registration.sectionBounds.push_back(
-                        build_index_bounds(*asset.mesh, {section.firstIndex, section.indexCount}));
-                }
-                auto uploaded = std::make_shared<RegisteredMesh>(a_pool, asset.mesh, asset.sections, asset.lodLevels);
-                registration.geometry = uploaded;
-                update.uploads.push_back(std::move(uploaded));
-            }
-            if (previous != a_current.end() && registration.geometry == previous->second.geometry &&
-                registration.modelMeshes == previous->second.modelMeshes)
-            {
-                registration.modelMeshBounds = previous->second.modelMeshBounds;
-                continue;
-            }
-            registration.modelMeshBounds.reserve(asset.modelMeshes.size());
-            const std::span sections{asset.sections};
-            for (const auto &modelMesh : asset.modelMeshes)
-            {
-                registration.modelMeshBounds.push_back(modelMesh.sectionCount == 1
-                    ? registration.sectionBounds[modelMesh.firstSection]
-                    : build_index_bounds(*asset.mesh,
-                        section_index_range(sections.subspan(modelMesh.firstSection, modelMesh.sectionCount))));
-            }
-        }
-        return R::success(std::move(update));
-    }
-    catch (const std::bad_alloc &)
-    {
-        return R::failure({ErrorCategory::PlatformFailure, "SceneRenderer.mesh_allocation"});
-    }
-}
-
-/// @brief Meshlet Bounds の確保に失敗した場合も、既存の区画 Bounds で描けるようにする
-[[nodiscard]] std::shared_ptr<const MeshletBounds> prepare_meshlet_bounds(
-    const MeshData &a_mesh, std::span<const MeshIndexRange> a_ranges, std::stop_token a_stop = {})
-{
-    try
-    {
-        auto bounds = build_meshlet_bounds(a_mesh, a_ranges, a_stop);
-        if (bounds.has_value() && !bounds.try_value()->spheres.empty())
-        {
-            return std::make_shared<const MeshletBounds>(bounds.take_value());
-        }
-    }
-    catch (const std::bad_alloc &)
-    {
-        // 描画資源の公開は続け、区画全体の Bounds を使う
-    }
-    return {};
-}
-
-/// @brief 作業 Thread が準備した VB／IB と Bounds、LOD の選択情報を公開側へ渡す
-struct PreparedSceneMesh final
-{
-    dx12::DX12PreparedMeshUpload upload;
-    MeshSphere bounds;
-    double billboardRadius;
-    std::vector<meshSectionLods> lods;
-    std::shared_ptr<const MeshletBounds> meshletBounds;
-    std::shared_ptr<const SceneMeshlets> meshlets;
-    SceneSkin skin;
-};
-
-/// @brief 静止頂点と同じ並びの重みを一度だけ GPU から読めるようにする
-[[nodiscard]] Result<SceneSkin> prepare_scene_skin(ID3D12Device &a_device, const MeshData &a_mesh)
-{
-    using skinResult = Result<SceneSkin>;
-    const auto &skin = a_mesh.skin();
-    if (!skin || skin->clips.empty())
-    {
-        return skinResult::success({});
-    }
-    auto animation = SkeletalAnimation::create(skin->joints, skin->clips);
-    if (!animation.has_value())
-    {
-        return skinResult::failure(*animation.try_error());
-    }
-    // HLSL の uint2 は 4 本の 16 bit Joint 番号を格納し、その直後に 4 重みを読む
-    static_assert(sizeof(SkinVertex) == 24 && offsetof(SkinVertex, weights) == 8);
-    const auto bytes = std::as_bytes(std::span{skin->vertices});
-    auto buffer = dx12::DX12GpuResource::create_buffer(
-        a_device, {bytes.size(), GpuMemoryUsage::Upload}, L"CueEngine Scene Skin Influences");
-    if (!buffer.has_value())
-    {
-        return skinResult::failure(*buffer.try_error());
-    }
-    auto written = (*buffer.try_value())->write(0, bytes);
-    if (!written.has_value())
-    {
-        return skinResult::failure(*written.try_error());
-    }
-    // Joint ごとの範囲は Asset 世代ごとに一度だけ作り、毎 Frame の全頂点走査を避ける
-    SceneSkin result{animation.take_value(), buffer.take_value()};
-    result.jointBounds.resize(skin->joints.size());
-    for (std::size_t vertex = 0; vertex < skin->vertices.size(); ++vertex)
-    {
-        const auto &influence = skin->vertices[vertex];
-        const auto &position = a_mesh.positions()[vertex];
-        bool weighted = false;
-        for (std::size_t i = 0; i < influence.weights.size(); ++i)
-        {
-            if (influence.weights[i] > 0.0f)
-            {
-                result.jointBounds[influence.joints[i]].include({position.x, position.y, position.z});
-                weighted = true;
-            }
-        }
-        if (!weighted)
-        {
-            result.unweighted.include({position.x, position.y, position.z});
-        }
-    }
-    return skinResult::success(std::move(result));
-}
-
-/// @brief CPU 側の詰め直し結果を返し、Fence まで必要な Upload Buffer の予約だけを残す
-void release_packed_scene_mesh(PackedMeshLods &a_lod, dx12::DX12PreparedMeshUpload &a_upload) noexcept
-{
-    if (!a_lod.packedMesh)
-    {
-        return;
-    }
-    a_lod.packedMesh.reset();
-    std::uint64_t uploadBytes = 0;
-    for (const auto &staging : a_upload.staging)
-    {
-        if (staging)
-        {
-            uploadBytes += staging->buffer_size();
-        }
-    }
-    a_upload.reservation.shrink(uploadBytes);
-}
-
-/// @brief Meshlet の形状とカリング用データを同じ Copy Fence で公開する
-[[nodiscard]] Result<std::shared_ptr<const SceneMeshlets>> prepare_scene_meshlets(
-    ID3D12Device &a_device, const MeshData &a_mesh, std::span<const MeshIndexRange> a_ranges,
-    PackedMeshLods &a_lod, std::span<const std::uint32_t> a_sharedLodIndices,
-    dx12::DX12PreparedMeshUpload &a_upload, std::stop_token a_stop,
-    const std::shared_ptr<dx12::SceneUploadBudget> &a_budget)
-{
-    using R = Result<std::shared_ptr<const SceneMeshlets>>;
-    try
-    {
-        std::vector<MeshIndexRange> ranges;
-        if (a_lod.packedMesh || !a_sharedLodIndices.empty())
-        {
-            ranges.assign(a_ranges.begin(), a_ranges.end());
-            if (ranges.empty())
-            {
-                ranges.push_back({0, a_mesh.index_count()});
-            }
-            for (auto &section : a_lod.sections)
-            {
-                for (auto &level : section)
-                {
-                    if (level.indices.indexCount != 0)
-                    {
-                        level.meshletSection = ranges.size();
-                        ranges.push_back(level.indices);
-                    }
-                }
-            }
-            a_ranges = ranges;
-        }
-        // Mesh Shader も Indexed Draw と同じ頂点番号を使い、Page 上の BaseVertex を共有する
-        auto built = build_meshlet_geometry(a_lod.packedMesh ? *a_lod.packedMesh : a_mesh, a_ranges, a_stop,
-                                            a_sharedLodIndices);
-        release_packed_scene_mesh(a_lod, a_upload);
-        if (!built.has_value())
-        {
-            return R::failure(*built.try_error());
-        }
-        auto geometry = built.take_value();
-        const std::array payloads = {std::as_bytes(std::span{geometry.meshlets}),
-                                     std::as_bytes(std::span{geometry.vertexIndices}),
-                                     std::as_bytes(std::span{geometry.triangles}),
-                                     std::as_bytes(std::span{geometry.bounds}),
-                                     std::as_bytes(std::span{geometry.cones})};
-        auto meshlets = std::make_shared<SceneMeshlets>();
-        std::array<std::uint64_t, payloads.size()> offsets{};
-        std::uint64_t bytes = 0;
-        for (std::size_t index = 0; index < payloads.size(); ++index)
-        {
-            // 各配列の先頭を揃え、頂点 Index と三角形だけは共通の Root SRV から参照する
-            bytes = (bytes + 15u) & ~std::uint64_t{15};
-            offsets[index] = bytes;
-            bytes += payloads[index].size();
-        }
-        // Root の 64 DWORD を維持するため、GPU 転送用の三角形位置を頂点 Index 配列の先頭基準に直す
-        const auto triangleBase = (offsets[2] - offsets[1]) / sizeof(std::uint32_t);
-        if (triangleBase + geometry.triangles.size() > UINT32_MAX)
-        {
-            return R::failure({ErrorCategory::InvalidArgument, "SceneMeshlets.index_range"});
-        }
-        for (auto &meshlet : geometry.meshlets)
-        {
-            meshlet.triangleOffset += static_cast<std::uint32_t>(triangleBase);
-        }
-        auto reservation = dx12::SceneUploadReservation::create(a_budget, bytes);
-        if (!reservation.has_value())
-        {
-            return R::failure(*reservation.try_error());
-        }
-        auto target = dx12::DX12GpuResource::create_buffer(a_device, {bytes}, L"CueEngine Scene Meshlets");
-        if (!target.has_value())
-        {
-            return R::failure(*target.try_error());
-        }
-        auto staging = dx12::DX12GpuResource::create_buffer(
-            a_device, {bytes, GpuMemoryUsage::Upload}, L"CueEngine Scene Meshlet Upload");
-        if (!staging.has_value())
-        {
-            return R::failure(*staging.try_error());
-        }
-        for (std::size_t index = 0; index < payloads.size(); ++index)
-        {
-            auto written = (*staging.try_value())->write(offsets[index], payloads[index]);
-            if (!written.has_value())
-            {
-                return R::failure(*written.try_error());
-            }
-        }
-        std::copy_n(offsets.begin(), meshlets->geometryOffsets.size(), meshlets->geometryOffsets.begin());
-        meshlets->boundsOffset = offsets[3];
-        meshlets->conesOffset = offsets[4];
-        meshlets->data = target.take_value();
-        meshlets->sections = std::move(geometry.sections);
-        a_upload.auxiliaryReservation = reservation.take_value();
-        a_upload.auxiliaryStaging = staging.take_value();
-        a_upload.auxiliaryDestination = meshlets->data;
-        return R::success(std::move(meshlets));
-    }
-    catch (const std::bad_alloc &)
-    {
-        return R::failure({ErrorCategory::PlatformFailure, "SceneRenderer.meshlet_allocation"});
-    }
-}
-
-/// @brief 待てば回復する予算不足やキャンセルを除き、転送形式の切り替えを試せる上限を判定する
-[[nodiscard]] bool exceeds_mesh_upload_limit(const Error &a_error) noexcept
-{
-    return a_error.operation == "SceneRenderer.upload_budget" || a_error.operation == "DX12MeshPool.upload.mesh" ||
-           a_error.operation == "DX12MeshPool.upload.lod_indices";
-}
-
-/// @brief LOD を詰めた頂点と Index を一つの MeshPool 転送にまとめる
-[[nodiscard]] Result<PreparedSceneMesh> prepare_scene_mesh(
-    ID3D12Device &a_device, const MeshData &a_mesh, std::span<const MeshIndexRange> a_ranges,
-    bool a_includeLod, bool a_includeMeshlets, std::stop_token a_stop = {},
-    const std::shared_ptr<dx12::SceneUploadBudget> &a_budget = {},
-    std::span<const ModelLodLevel> a_levels = {})
-{
-    using R = Result<PreparedSceneMesh>;
-    auto skin = prepare_scene_skin(a_device, a_mesh);
-    if (!skin.has_value())
-    {
-        return R::failure(*skin.try_error());
-    }
-    if (skin.try_value()->animation)
-    {
-        // 変形に使う頂点番号を保つ。基準姿勢の LOD や Meshlet Bounds は使わない
-        a_includeLod = false;
-        a_includeMeshlets = false;
-        a_levels = {};
-    }
-    PackedMeshLods lod;
-    if (a_includeLod || !a_levels.empty())
-    {
-        auto generated = build_packed_mesh_lods(a_mesh, a_ranges, a_stop, a_levels);
-        if (!generated.has_value() && (!a_levels.empty() || generated.try_error()->operation != "MeshLod.allocation"))
-        {
-            return R::failure(std::move(*generated.try_error()));
-        }
-        if (generated.has_value())
-        {
-            lod = generated.take_value();
-        }
-    }
-    auto upload = dx12::prepare_mesh_upload(a_device, lod.packedMesh ? *lod.packedMesh : a_mesh,
-                                           a_stop, a_budget, a_mesh.index_count());
-    MeshLodIndices sharedLod;
-    if (!upload.has_value() && lod.packedMesh && exceeds_mesh_upload_limit(*upload.try_error()))
-    {
-        // Vertex を複製できないときも、元 VB を参照する LOD で指定された統合方法を使う
-        lod = {};
-        auto generated = build_mesh_lod_indices(a_mesh, a_ranges, a_stop, a_levels);
-        if (!generated.has_value() && (!a_levels.empty() || generated.try_error()->operation != "MeshLod.allocation"))
-        {
-            return R::failure(std::move(*generated.try_error()));
-        }
-        if (generated.has_value())
-        {
-            sharedLod = generated.take_value();
-            lod.sections = std::move(sharedLod.sections);
-        }
-        upload = dx12::prepare_mesh_upload(a_device, a_mesh, a_stop, a_budget, 0, sharedLod.appendedIndices);
-    }
-    if (!upload.has_value() && a_levels.empty() && !sharedLod.appendedIndices.empty() &&
-        exceeds_mesh_upload_limit(*upload.try_error()))
-    {
-        // 詳細度を加えた転送だけが予算を超える場合、元 Geometry の公開を優先する
-        lod = {};
-        sharedLod = {};
-        upload = dx12::prepare_mesh_upload(a_device, a_mesh, a_stop, a_budget);
-    }
-    if (!upload.has_value())
-    {
-        return R::failure(std::move(*upload.try_error()));
-    }
-    // LOD の差し替えは元 Geometry の Meshlet Bounds を引き継いでいる
-    auto bounds = a_includeLod ? nullptr : prepare_meshlet_bounds(a_mesh, a_ranges, a_stop);
-    std::shared_ptr<const SceneMeshlets> meshlets;
-    if (a_includeMeshlets && !a_includeLod && !a_stop.stop_requested())
-    {
-        auto prepared = prepare_scene_meshlets(a_device, a_mesh, a_ranges, lod, sharedLod.appendedIndices,
-                                               *upload.try_value(), a_stop, a_budget);
-        if (prepared.has_value())
-        {
-            meshlets = prepared.take_value();
-        }
-        else if (!a_stop.stop_requested())
-        {
-            // 追加データを用意できない Mesh は既存の Indexed Draw で描く
-            report_log_error("SceneRenderer.prepare_meshlets", *prepared.try_error(), LogLevel::Warning);
-        }
-    }
-    release_packed_scene_mesh(lod, *upload.try_value());
-    if (a_stop.stop_requested())
-    {
-        return R::failure({ErrorCategory::InvalidState, "SceneRenderer.mesh_preparation_cancelled"});
-    }
-    const auto meshBounds = make_mesh_sphere(a_mesh.positions());
-    return R::success({upload.take_value(), meshBounds, billboard_radius(a_mesh.positions(), meshBounds.center),
-                       std::move(lod.sections), std::move(bounds), std::move(meshlets), skin.take_value()});
-}
-
-/// @brief 起動や Editor で、すべての Copy 完了後に次の Mesh 世代を返す
-Result<std::shared_ptr<const sceneMeshSet>>
-prepare_meshes(dx12::DX12MeshPool &a_pool, const sceneMeshSet &a_current, std::span<const SceneMeshDesc> a_meshes,
-               ID3D12Device &a_device, bool a_includeMeshlets)
-{
-    using R = Result<std::shared_ptr<const sceneMeshSet>>;
-    auto prepared = prepare_mesh_update(a_pool, a_current, a_meshes);
-    if (!prepared.has_value())
-    {
-        return R::failure(*prepared.try_error());
-    }
-    auto update = prepared.take_value();
-    for (auto &mesh : update.uploads)
-    {
-        auto data = prepare_scene_mesh(a_device, *mesh->source, mesh->ranges, false, a_includeMeshlets, {}, {},
-                                       mesh->lodLevels);
-        if (!data.has_value())
-        {
-            return R::failure(*data.try_error());
-        }
-        auto preparedMesh = data.take_value();
-        auto handle = a_pool.upload_unpublished(std::move(preparedMesh.upload));
-        if (!handle.has_value())
-        {
-            return R::failure(*handle.try_error());
-        }
-        mesh->handle = handle.take_value();
-        auto ready = a_pool.wait_ready(mesh->handle);
-        if (!ready.has_value())
-        {
-            return R::failure(*ready.try_error());
-        }
-        mesh->bounds = preparedMesh.bounds;
-        mesh->billboardRadius = preparedMesh.billboardRadius;
-        mesh->lods = std::move(preparedMesh.lods);
-        mesh->lodPrepared = !mesh->lodLevels.empty();
-        mesh->meshletBounds = std::move(preparedMesh.meshletBounds);
-        mesh->meshlets = std::move(preparedMesh.meshlets);
-        mesh->skin = std::move(preparedMesh.skin);
-    }
-    if (!update.uploads.empty())
-    {
-        a_pool.publish_upload_pages();
-    }
-    return R::success(std::move(update.meshes));
 }
 
 /// @brief Job の結果と停止要求を保持する。Job 本体は Renderer を借用しない
@@ -1783,7 +1040,7 @@ constexpr std::uint32_t k_meshCullCandidatesRootIndex = 22;
 }
 
 /// @brief 逆行列の各列を連続させ、余った列に Material 番号を格納する
-void append_decal(std::vector<LightRecord> &a_records, const RenderDecalData &a_decal, std::uint32_t a_material)
+void append_decal(std::pmr::vector<LightRecord> &a_records, const RenderDecalData &a_decal, std::uint32_t a_material)
 {
     const auto inverse = math::inverse(a_decal.world);
     if (!inverse.has_value())
@@ -3172,7 +2429,7 @@ struct CpuIndirectDraws final
         const auto depthBin = (std::min)(static_cast<std::uint32_t>(depth * k_depthBins), k_depthBins - 1);
         return a_candidate.groupIndex * k_depthBins + depthBin;
     };
-    std::vector<Batch> batches(a_ranges.size() * k_depthBins);
+    std::pmr::vector<Batch> batches(a_ranges.size() * k_depthBins, cpu_memory_resource(CpuMemoryUse::Render));
     for (const auto &candidate : a_candidates)
     {
         ++batches[batch_index(candidate)].count;
@@ -4266,7 +3523,9 @@ class MeshUploadPass final : public FrameGraphPass
         const auto prepTime = isTracyConnected ? clock::now() - prepStarted : clock::duration{};
         auto indirectTime = clock::duration{};
         // CPU の光源データから GPU の共通形式へ詰める。影の担当は深度を記録する Pass が決める
-        std::vector<LightRecord> lights;
+        // Copy 元の CPU 作業配列だけを管理し、提出後に残る Upload と GPU 資源の寿命は変えない
+        auto *renderMemory = cpu_memory_resource(CpuMemoryUse::Render);
+        std::pmr::vector<LightRecord> lights(renderMemory);
         lights.reserve(light_record_count(snapshot) + decal_record_count(snapshot) + (hasDiffuseIbl ? k_diffuseIblRecords : 0u));
         for (const auto &light : snapshot.pointLights)
         {
@@ -4306,7 +3565,7 @@ class MeshUploadPass final : public FrameGraphPass
             }
         }
         // 既存の SRV の末尾へ前回の WVP を連結し、MS の Root Signature は 64 DWORD 内に保つ
-        std::vector<LightingTransform> withMotion;
+        std::pmr::vector<LightingTransform> withMotion(renderMemory);
         std::span<const LightingTransform> shaderTransforms{lightingTransforms};
         if (tracksMotion && !lightingTransforms.empty())
         {
@@ -4519,7 +3778,7 @@ class MeshUploadPass final : public FrameGraphPass
                 return copied;
             }
         }
-        std::vector<Candidate> visible;
+        std::pmr::vector<Candidate> visible(renderMemory);
         std::vector<occlusionBounds> viewBounds;
         for (std::size_t view = 0; view < m_graph->view_count(); ++view)
         {
@@ -4712,7 +3971,8 @@ class MeshUploadPass final : public FrameGraphPass
             const SceneMeshEntry *asset = nullptr;
             std::optional<std::uint32_t> leaseIndex;
         };
-        std::map<std::string_view, ResolvedMesh> resolved;
+        CpuScratch scratch(CpuMemoryUse::Render);
+        std::pmr::map<std::string_view, ResolvedMesh> resolved(scratch.resource());
         // 同じ Geometry の範囲と Material だけを同じ Batch にまとめる
         struct DrawGroup final
         {
@@ -4722,8 +3982,9 @@ class MeshUploadPass final : public FrameGraphPass
             std::shared_ptr<const SceneMeshlets> meshlets;
             MeshletRange meshletRange;
         };
-        std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> groupIndices;
-        std::vector<DrawGroup> groups;
+        std::pmr::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t>
+            groupIndices(scratch.resource());
+        std::pmr::vector<DrawGroup> groups(cpu_memory_resource(CpuMemoryUse::Render));
         std::vector<GpuSelectionRecord> gpuInputs;
         auto &candidates = a_prepared.draws.candidates;
         auto &candidateBounds = a_prepared.draws.candidateBounds;
@@ -5302,9 +4563,11 @@ class MeshUploadPass final : public FrameGraphPass
             if (frame.pages.empty() ||
                 frame.meshes[frame.pages.back().meshLeaseIndex]->draw_range().pageId != range.pageId ||
                 frame.pages.back().meshlets != group.meshlets)
+            {
                 frame.pages.push_back(
                     {{static_cast<std::uint32_t>(meshRanges.size()), 0, commandOffset}, 0, group.meshLeaseIndex,
                      group.meshlets});
+            }
             auto &page = frame.pages.back();
             ++page.gpu.groupCount;
             page.maxCommands += group.candidateCount;
@@ -13357,16 +12620,7 @@ class SceneRenderer final : public ISceneRenderer
             }
             auto &registered = *meshes.uploads[meshes.nextUpload++];
             registered.handle = handle.take_value();
-            registered.bounds = mesh.bounds;
-            registered.billboardRadius = mesh.billboardRadius;
-            registered.lods = std::move(mesh.lods);
-            registered.skin = std::move(mesh.skin);
-            if (!update.isLodOnly)
-            {
-                registered.meshletBounds = std::move(mesh.meshletBounds);
-                registered.meshlets = std::move(mesh.meshlets);
-            }
-            registered.lodPrepared = update.isLodOnly || !registered.lodLevels.empty();
+            registered.apply_prepared(std::move(mesh), update.isLodOnly);
             // 次の照会より先に Copy が完了する場合もあるため、提出した Frame で一件だけ先行する
             return queue_mesh_preparation(update);
         }
@@ -13400,16 +12654,7 @@ class SceneRenderer final : public ISceneRenderer
                 return R::failure(std::move(*handle.try_error()));
             }
             mesh.handle = handle.take_value();
-            mesh.bounds = upload.bounds;
-            mesh.billboardRadius = upload.billboardRadius;
-            mesh.lods = std::move(upload.lods);
-            mesh.skin = std::move(upload.skin);
-            if (!update.isLodOnly)
-            {
-                mesh.meshletBounds = std::move(upload.meshletBounds);
-                mesh.meshlets = std::move(upload.meshlets);
-            }
-            mesh.lodPrepared = update.isLodOnly || !mesh.lodLevels.empty();
+            mesh.apply_prepared(std::move(upload), update.isLodOnly);
             ++meshes.nextUpload;
             return R::success(false);
         }
@@ -13564,7 +12809,9 @@ class SceneRenderer final : public ISceneRenderer
         std::unique_lock lock(m_state->mutex);
         if (m_state->isStopped || !m_state->materials || !m_state->meshAssets || m_state->pending.size() >= k_maxFrames ||
             (m_state->lastPublished && a_frame <= *m_state->lastPublished))
+        {
             return Result<void>::failure({ErrorCategory::InvalidState, "SceneRenderer.publish_frame"});
+        }
         try
         {
             if (a_views.frustumCulling != SceneFrustumCulling::Off &&
@@ -13775,7 +13022,9 @@ class SceneRenderer final : public ISceneRenderer
                 if (!math::is_finite(object.world) ||
                     (object.baseColorOverride && !std::ranges::all_of(*object.baseColorOverride, [](float a_value)
                         { return 0.0f <= a_value && a_value <= 1.0f; })))
+                {
                     return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.object"});
+                }
                 std::span<const SceneMeshSection> sections;
                 bool hasMesh = m_state->cube.is_valid();
                 bool canSplitLod = false;
@@ -13811,8 +13060,10 @@ class SceneRenderer final : public ISceneRenderer
                         {ErrorCategory::InvalidArgument, "SceneRenderer.model_mesh_index:" + object.meshId});
                 }
                 if (!hasMesh)
+                {
                     return Result<void>::failure(
                         {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_id:" + object.meshId});
+                }
                 const auto sectionCount = (std::max)(sections.size(), std::size_t{1});
                 // View ごとに LOD が異なるとき、同じ区画を二つの Group に分けられる容量を予約する
                 if (sectionCount > (k_maxDraws - drawCapacity) / (canSplitLod ? 2u : 1u))
@@ -14540,7 +13791,9 @@ enum class SceneRendererMode
     auto *meshes = native ? dynamic_cast<dx12::DX12MeshPool *>(native->get_mesh_pool()) : nullptr;
     if (!native || !meshes || !native->get_resource_context() || !native->get_queue_pool() ||
         !native->get_command_pool())
+    {
         return RendererResult::failure({ErrorCategory::InvalidArgument, "SceneRenderer.backend"});
+    }
     try
     {
         bool useExtendedTextureTable = false;
@@ -14611,9 +13864,10 @@ enum class SceneRendererMode
         if (cubeMesh)
         {
             if (!has_geometry(*cubeMesh))
+            {
                 return RendererResult::failure(
                     {ErrorCategory::InvalidArgument, "SceneRenderer.mesh_definition:" + std::string(k_cubeMeshId)});
-            state->cubeBounds = make_mesh_sphere(cubeMesh->positions());
+            }
             if (state->supportsInlineRayTracing)
             {
                 append_ray_triangles(*cubeMesh, {0, cubeMesh->index_count()}, state->cubeRayTriangles);
@@ -14627,6 +13881,7 @@ enum class SceneRendererMode
                 return RendererResult::failure(*prepared.try_error());
             }
             auto preparedCube = prepared.take_value();
+            state->cubeBounds = preparedCube.bounds;
             state->cubeMeshlets = std::move(preparedCube.meshlets);
             auto uploaded = state->meshes->upload_unpublished(std::move(preparedCube.upload));
             if (!uploaded.has_value())

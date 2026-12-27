@@ -19,6 +19,7 @@
 #include <Math/Projection.h>
 #include <Math/Quaternion.h>
 #include <Math/Scalar.h>
+#include <RenderData/GameUi.h>
 
 #include "EditorTestSupport.h"
 
@@ -58,6 +59,79 @@ float transform_field_y(const ImGuiWindow &a_inspector, int a_fieldIndex)
 {
     return a_inspector.DC.CursorStartPos.y + (2 + a_fieldIndex) * ImGui::GetFrameHeightWithSpacing() +
            ImGui::GetFrameHeight() * 0.5f;
+}
+
+/// @brief Camera の数値入力を正本へ渡し、投影の検証、履歴、保存後の Game View を確認する
+int test_camera_inspector_ui()
+{
+    unsigned ids = 0;
+    auto app = cue::tests::editor_value(cue::EditorApplication::create(std::nullopt, cue::tests::editor_config(ids)));
+    const auto objectId = app->document().scene().descriptor().objects.front().objectId;
+    CUE_EDITOR_UI_CHECK(app->select_object(objectId).has_value());
+    auto ui = cue::tests::editor_value(cue::EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    cue::EditorUiContext display;
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {display.displayWidth, display.displayHeight};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    CUE_EDITOR_UI_CHECK(inspector != nullptr);
+    const auto cameraId = ImHashStr(objectId.c_str(), 0, inspector->GetID("###InspectorCamera"));
+
+    // 文字入力中には正本を更新せず、Enter で検証対象の変更を一つだけ送る
+    const auto edit = [&](const char *a_field, const char *a_text, bool a_isValid)
+    {
+        ImGui::ActivateItemByID(ImHashStr(a_field, 0, cameraId));
+        CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+        io.AddInputCharactersUTF8(a_text);
+        const auto typing = frame(*ui, app->document(), display);
+        CUE_EDITOR_UI_CHECK(typing.has_value() && typing.try_value()->empty());
+        io.AddKeyEvent(ImGuiKey_Enter, true);
+        const auto actions = frame(*ui, app->document(), display);
+        CUE_EDITOR_UI_CHECK(actions.has_value() && actions.try_value()->size() == 1);
+        const auto &action = actions.try_value()->front();
+        CUE_EDITOR_UI_CHECK(action.kind == cue::EditorActionKind::SetComponentValues && action.objectId == objectId);
+        CUE_EDITOR_UI_CHECK(app->set_component_values(action.objectId, action.componentValues).has_value() == a_isValid);
+        io.AddKeyEvent(ImGuiKey_Enter, false);
+        CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+        return 0;
+    };
+    CUE_EDITOR_UI_CHECK(edit("##CameraVerticalFov", "50", true) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraNearClip", "0.25", true) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraFarClip", "200", true) == 0);
+    const auto revision = app->document().revision();
+    CUE_EDITOR_UI_CHECK(edit("##CameraVerticalFov", "180", false) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraNearClip", "0", false) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraFarClip", "0.25", false) == 0);
+    CUE_EDITOR_UI_CHECK(app->document().revision() == revision);
+    CUE_EDITOR_UI_CHECK(app->undo().has_value());
+    CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, objectId).camera->farClip == cue::SceneCameraDescriptor{}.farClip);
+    CUE_EDITOR_UI_CHECK(app->redo().has_value());
+
+    // Play の開始準備中は表示していても投影の編集を受け付けない
+    display.isPlayBusy = true;
+    ImGui::ActivateItemByID(ImHashStr("##CameraNearClip", 0, cameraId));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddInputCharactersUTF8("0.5");
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    const auto blocked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(blocked.has_value() && blocked.try_value()->empty());
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+
+    cue::tests::EditorMemoryFiles files;
+    const auto path = cue::tests::editor_value(cue::Path::create("/Content/Scenes/Camera.cuescene"));
+    CUE_EDITOR_UI_CHECK(app->save_scene(files, path).has_value() && app->open_scene(files, path).has_value());
+    CUE_EDITOR_UI_CHECK(app->select_game_view_camera(objectId).has_value());
+    const auto view = cue::tests::editor_value(app->preview_snapshot(false, cue::EditorPreviewCamera::GameView));
+    CUE_EDITOR_UI_CHECK(view.camera && view.camera->verticalFovRadians == cue::math::degrees_to_radians(50.0f) &&
+                        view.camera->nearClip == 0.25f && view.camera->farClip == 200.0f);
+    return 0;
 }
 
 /// @brief Inspector の追加 Popup が編集対象 ID を保持し、Play 準備中は開かないことを確認する
@@ -164,6 +238,26 @@ int test_add_component_ui()
     const auto &removeAction = removed.try_value()->front();
     CUE_EDITOR_UI_CHECK(removeAction.kind == cue::EditorActionKind::RemoveComponent &&
                         removeAction.objectId == objectId && removeAction.component == cue::EditorComponentKind::Mesh);
+    CUE_EDITOR_UI_CHECK(app->remove_component(objectId, removeAction.component).has_value());
+
+    // Bar へ切り替えても以前の文字列は保持し、Label でだけ文字欄を有効にする
+    CUE_EDITOR_UI_CHECK(app->add_component(objectId, cue::EditorComponentKind::GameUi).has_value());
+    cue::GameUiElement widget;
+    widget.kind = cue::GameUiElementKind::Bar;
+    widget.text = "HP";
+    CUE_EDITOR_UI_CHECK(app->set_component_values(objectId, widget).has_value());
+    ImGui::ActivateItemByID(transformHeader);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto section = ImHashStr(objectId.c_str(), 0, inspector->GetID("###InspectorGameUi"));
+    const auto field = ImHashStr("##GameUiText", 0, section);
+    ImGui::ActivateItemByID(field);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && context->ActiveId != field);
+    widget = *app->document().scene().descriptor().objects.front().gameUi;
+    CUE_EDITOR_UI_CHECK(widget.text == "HP");
+    widget.kind = cue::GameUiElementKind::Label;
+    CUE_EDITOR_UI_CHECK(app->set_component_values(objectId, widget).has_value());
+    ImGui::ActivateItemByID(field);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && context->ActiveId == field);
     return 0;
 }
 
@@ -590,6 +684,7 @@ int test_material_inspector_ui()
     display.hasAssetBrowser = true;
     display.canManageAssets = true;
     display.assetFolders = folders;
+    display.assetContentRoot = *folder.try_value();
     display.materialAssets = materials;
     display.textures = textures;
     display.scriptReferences = references;
@@ -603,6 +698,20 @@ int test_material_inspector_ui()
     CUE_EDITOR_UI_CHECK(assets);
     const auto *grid = ImGui::TableFindByID(ImHashStr("AssetGrid", 0, assets->ID));
     CUE_EDITOR_UI_CHECK(grid);
+
+    // 選択中の Content 内で作成を要求し、Host に保存先フォルダーだけを渡す
+    io.AddMousePosEvent(assets->WorkRect.Max.x - 16.0f, assets->WorkRect.Max.y - 12.0f);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(noAction());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("###CreateMaterial"));
+    const auto create = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(create.has_value() && create.try_value()->size() == 1 &&
+                        create.try_value()->front().kind == cue::EditorActionKind::CreateMaterial &&
+                        create.try_value()->front().assetPath.utf8() == folder.try_value()->utf8());
+
     io.AddMousePosEvent(grid->Columns[0].WorkMinX + 8,
                         grid->RowPosY1 + grid->RowCellPaddingY + ImGui::GetTextLineHeight() * 0.5f);
     CUE_EDITOR_UI_CHECK(noAction());
@@ -635,6 +744,34 @@ int test_material_inspector_ui()
     // Host が保存後に Catalog を更新しても、同じ編集中の値へ戻せる
     materials[0].metallicRoughness.reset();
     materials[0].metallicRoughnessTexture.reset();
+
+    // PBR が無効でも Base Color のみを設定・解除でき、Linear の係数 Map は選べない
+    const auto baseMap = inspector->GetID("##BaseColorMap");
+    ImGui::ActivateItemByID(baseMap);
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    auto *basePopup = context->OpenPopupStack.back().Window;
+    ImGui::ActivateItemByID(ImHashStr("Brushed", 0, basePopup->GetID(textures[0].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1);
+    ImGui::ActivateItemByID(ImHashStr("Color", 0, basePopup->GetID(textures[2].assetId.c_str())));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(apply);
+    const auto savedBaseMap = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(savedBaseMap.has_value() && savedBaseMap.try_value()->size() == 1 &&
+                        savedBaseMap.try_value()->front().kind == cue::EditorActionKind::SetMaterialProperties &&
+                        savedBaseMap.try_value()->front().baseColorTexture == textures[2].assetId &&
+                        !savedBaseMap.try_value()->front().materialMetallicRoughness);
+    materials[0].baseColorTexture = textures[2].assetId;
+    ImGui::ActivateItemByID(baseMap);
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("None"));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(apply);
+    const auto clearedBaseMap = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(clearedBaseMap.has_value() && clearedBaseMap.try_value()->size() == 1 &&
+                        clearedBaseMap.try_value()->front().kind == cue::EditorActionKind::SetMaterialProperties &&
+                        !clearedBaseMap.try_value()->front().baseColorTexture);
+    materials[0].baseColorTexture.reset();
+
     ImGui::ActivateItemByID(toggle);
     CUE_EDITOR_UI_CHECK(noAction());
     ImGui::ActivateItemByID(apply);
@@ -1482,6 +1619,24 @@ int test_play_view_ui()
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
     CUE_EDITOR_UI_CHECK(frame(*ui, application->document(), display).has_value());
 
+    // 実行失敗を表示しなくても通知を新しい順に表示し、本文の % をそのまま扱う
+    const std::array history{std::string{"[Info] [test.Player] load 100%"}, std::string{"[Error] [test.Player] retry"}};
+    display.script.logHistory = history;
+    display.script.droppedLogs = 23;
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    const auto logged = ui->draw(application->document(), display);
+    const std::string output(context->LogBuffer.c_str());
+    ImGui::LogFinish();
+    ImGui::Render();
+    const auto info = output.find(history.front());
+    const auto error = output.find(history.back());
+    CUE_EDITOR_UI_CHECK(logged.has_value() && output.find("23 messages omitted") != std::string::npos);
+    CUE_EDITOR_UI_CHECK(error < info && info != std::string::npos);
+    CUE_EDITOR_UI_CHECK(output.rfind(history.front()) == info && output.rfind(history.back()) == error);
+    display.script.logHistory = {};
+    display.script.droppedLogs = 0;
+
     // Live 値から始まる Scalar を編集し、Document の Begin / Preview / Commit を一件も発行しない
     auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
     CUE_EDITOR_UI_CHECK(inspector != nullptr);
@@ -1639,6 +1794,7 @@ int test_play_view_ui()
 /// @brief UI が正本を直接変えず、実入力を所有 Action と論理 Texture へ変換することを検証する
 int main()
 {
+    CUE_EDITOR_UI_CHECK(test_camera_inspector_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_add_component_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_scene_gizmos() == 0);
     CUE_EDITOR_UI_CHECK(test_unselected_editor() == 0);

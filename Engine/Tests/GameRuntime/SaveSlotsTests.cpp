@@ -102,10 +102,37 @@ int wmain(int a_count, wchar_t **a_args)
     {
         return 4;
     }
+    // 同一 Project ID でも Play、製品、検証専用起動でデータを共有しない
+    for (const auto domain : {cue::SaveDomain::Play, cue::SaveDomain::Validation})
+    {
+        auto other = cue::SaveSlots::create(files, k_project, fixture.root, 3, domain);
+        if (!other.has_value())
+        {
+            return 20;
+        }
+        auto absent = other.try_value()->load_if_saved(2);
+        if (!absent.has_value() || *absent.try_value() || !other.try_value()->save(2, {}).has_value())
+        {
+            return 21;
+        }
+        auto empty = other.try_value()->load_if_saved(2);
+        if (!empty.has_value() || !*empty.try_value() || !(**empty.try_value()).empty())
+        {
+            return 22;
+        }
+    }
     auto numbers = slots.list();
     if (!numbers.has_value() || *numbers.try_value() != std::vector<std::uint32_t>{2, 10})
     {
         return 5;
+    }
+    // 既存 File が読めないときに未保存として扱い、新規データで上書きすることを防ぐ
+    files.failRead = true;
+    auto failedRead = slots.load_if_saved(2);
+    files.failRead = false;
+    if (failedRead.has_value() || failedRead.try_error()->operation != "Probe.open")
+    {
+        return 23;
     }
     const std::array replacement{std::byte{4}, std::byte{5}};
     files.failSave = true;

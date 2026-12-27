@@ -7,6 +7,7 @@ sidebar_position: 1
 
 - Windows x64 と DirectX 12 に対応したグラフィックス環境。
 - アプリのビルドには Visual Studio 2026 の **C++ によるデスクトップ開発**、MSVC x64 ツールセット、Windows SDK、CMake 4.2 以上が必要です。Visual Studio に付属する CMake を使う場合もバージョンを確認してください。
+- CueRuntime のスクリプト変換と旧プロジェクトの移行には PowerShell 7.4 以上が必要です。`pwsh -Version` で確認できます。
 
 ## CueHub をインストールする
 
@@ -34,5 +35,7 @@ Hub は発行者の署名とファイルのハッシュを検証してから Eng
 4. 一覧から **Editor で開く** を押します。
 
 この操作は Engine の指定だけを置き換え、互換性確認やデータ変換は行いません。Engine 未指定の旧形式 Project の変換は未対応です。新規 Project では作成時に選んだ版が自動で保存されます。
+
+旧 C++ 方式または方式未指定の Project を CueRuntime に移行する場合は、元の Project と旧 SDK を残してください。新しい SDK の `Tools/CueRuntimeMigration/README.md` に従って別フォルダに移行し、Hub で移行先を追加します。
 
 変更ボタンのない旧版 Hub では、`.cueproj` の `engineVersion` を手動で変更し、**プロジェクト → 追加** で同じ `.cueproj` を再登録してください。

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -21,6 +22,7 @@
 #include <Assets/BuiltinMesh.h>
 #include <Assets/EffectAsset.h>
 #include <Assets/ModelAsset.h>
+#include <Assets/TextureData.h>
 #include <Foundation/DisplaySettingsFormat.h>
 #include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
@@ -35,6 +37,10 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_inputSchema = 1;
+// 1 回の通知を Pipe の送信予算より小さくし、停止や View の応答を優先する
+constexpr std::size_t k_logBatchLimit = 16;
+constexpr std::size_t k_logHistoryLimit = 128;
+constexpr std::array<std::string_view, 4> k_logLevels{"Info", "Warning", "Error", "Fatal"};
 constexpr std::wstring_view k_inputPipeSuffixWide = L".input";
 constexpr std::string_view k_inputPipeSuffix = ".input";
 constexpr std::size_t k_headerBytes = 32;
@@ -42,7 +48,7 @@ constexpr std::size_t k_headerBytes = 32;
 constexpr std::size_t k_maxMessageBytes = Scene::k_maxFileBytes + 1024 * 1024;
 constexpr std::size_t k_maxQueueBytes = k_maxMessageBytes + 3 * 1024 * 1024;
 // 空文字列と省略値を含む最短の Wire 形式。残り Bytes から要素数の妥当性を確認する
-constexpr std::size_t k_minViewObjectBytes = 22 * sizeof(std::uint32_t);
+constexpr std::size_t k_minViewObjectBytes = 23 * sizeof(std::uint32_t);
 constexpr std::size_t k_minViewTransformBytes = 11 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewPointLightBytes = 9 * sizeof(std::uint32_t);
 constexpr std::size_t k_viewSpotLightBytes = 14 * sizeof(std::uint32_t);
@@ -71,7 +77,8 @@ enum class Message : std::uint32_t
     Error = 104,
     DebugWaiting = 105,
     View = 106,
-    TransformAck = 107
+    TransformAck = 107,
+    ScriptLog = 108
 };
 
 /// @brief Win32 Handle の一意所有。所有 Job の Close は子 Process の回収にもなる
@@ -481,6 +488,10 @@ struct Endpoint final
     std::vector<std::uint8_t> incoming;
     std::vector<std::uint8_t> outgoing;
     std::size_t sent = 0;
+    // 送信済み領域を詰めた後も、要求の末尾が Pipe に届いたか判定できるようにする
+    std::uint64_t bytesWritten = 0;
+    // 今回の pump で受信が進み、まだ本文を組み立てている View の要求 ID
+    std::uint64_t partialViewProgress = 0;
 
     /// @brief Header と Payload を一つの送信 Queue に積む。容量不足では Queue を変更しない
     Result<void> queue(Message a_kind, std::uint64_t a_request, const Writer &a_payload)
@@ -510,6 +521,7 @@ struct Endpoint final
     /// @brief 到着済み Message だけを回収する。一回の呼出しで無制限に CPU を占有しない
     Result<std::vector<Packet>> pump()
     {
+        partialViewProgress = 0;
         if (!isClosed && !isConnected && isParent)
         {
             const auto connected = ConnectNamedPipe(pipe.value, nullptr);
@@ -564,6 +576,7 @@ struct Endpoint final
                 break;
             }
             sent += written;
+            bytesWritten += written;
             budget += written;
         }
         if (sent == outgoing.size())
@@ -571,6 +584,7 @@ struct Endpoint final
             outgoing.clear();
             sent = 0;
         }
+        const auto buffered = incoming.size();
         for (std::size_t budget = 0; !isClosed && budget < 256 * 1024;)
         {
             DWORD available = 0;
@@ -635,6 +649,11 @@ struct Endpoint final
             }
             if (incoming.size() - consumed - k_headerBytes < length)
             {
+                // 大きな Snapshot は複数回に分かれる。無関係なログや同じ断片の再検査では延長しない。
+                if (kind == Message::View && incoming.size() > buffered)
+                {
+                    partialViewProgress = request;
+                }
                 break;
             }
             const auto begin = incoming.begin() + static_cast<std::ptrdiff_t>(consumed + k_headerBytes);
@@ -824,6 +843,8 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
             (object.modelMeshIndex && is_builtin_mesh_id(object.meshId)) ||
             (object.animation && !is_valid_animation_frame(*object.animation)) ||
             (object.materialId && !is_valid_asset_id(*object.materialId)) ||
+            (object.textureOverride && (!is_valid_asset_id(object.textureOverride->assetId) ||
+                                        object.textureOverride->data.isCube)) ||
             (object.baseColorOverride && !std::ranges::all_of(*object.baseColorOverride, [](float a_value)
                 { return 0.0f <= a_value && a_value <= 1.0f; })))
         {
@@ -943,6 +964,16 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         if (!material.empty())
         {
             object.materialId.emplace(std::move(material));
+        }
+        auto texture = a_reader.text(36);
+        if (!texture.empty())
+        {
+            if (!is_valid_asset_id(texture))
+            {
+                a_reader.valid = false;
+                break;
+            }
+            snapshot.textureOverrides.push_back({index, std::move(texture)});
         }
         const auto hasBaseColorOverride = a_reader.u32();
         if (hasBaseColorOverride > 1)
@@ -1358,12 +1389,15 @@ struct PlayClient::State final
     std::vector<PlayPropertyAck> acks;
     std::unordered_map<std::uint64_t, PlayPropertyAck> pending;
     std::vector<PlayTransformAck> transformAcks;
+    std::vector<std::string> logHistory;
+    std::uint64_t droppedLogs = 0;
     std::unordered_map<std::uint64_t, PlayTransformAck> pendingTransforms;
     std::optional<PlayViewSnapshot> view;
     // 最後に送信予約に成功した状態を保持し、同じフレーム内容の再送を抑える
     HardwareSnapshot lastHardware;
     std::uint64_t viewRequest = 0;
     std::uint64_t viewDeadline = 0;
+    std::uint64_t viewWriteEnd = 0;
     std::string error;
     bool isDescribe = false;
     bool hasMetadata = false;
@@ -1375,7 +1409,30 @@ struct PlayClient::State final
     bool acceptsInput = false;
     bool isInputCaptured = false;
     std::optional<math::float2> inputPointer;
+    std::array<GamepadFrame, k_gamepadCount> inputGamepads{};
     bool hasPendingInput = false;
+
+    /// @brief 前回の保持状態と比較する。押下と解放は同じ Frame 内で完結した場合も毎回送る
+    [[nodiscard]] bool has_gamepad_changes(const GameInputFrame &a_input) const noexcept
+    {
+        for (std::size_t slot = 0; slot < inputGamepads.size(); ++slot)
+        {
+            const auto &previous = inputGamepads[slot];
+            const auto &current = a_input.gamepads[slot];
+            if (current.isConnected != previous.isConnected || current.axes != previous.axes)
+            {
+                return true;
+            }
+            for (std::size_t button = 0; button < current.buttons.size(); ++button)
+            {
+                if (current.buttons[button] != (previous.buttons[button] & k_inputDown))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     /// @brief 描画を初期化しない型取得・埋め込み Play は従来の起動期限を使う
     [[nodiscard]] std::uint64_t startup_deadline() const noexcept
@@ -1421,6 +1478,10 @@ Result<std::unique_ptr<PlayClient>> PlayClient::create(PlayClientConfig a_config
     if (!a_config.executable.is_absolute() || !a_config.module.is_absolute() ||
         (a_config.contentRoot && !a_config.contentRoot->is_absolute()))
         return Result<std::unique_ptr<PlayClient>>::failure({ErrorCategory::InvalidArgument, "Play.absolute_paths"});
+    if (!a_config.projectId.empty() && !is_valid_uuid_text(a_config.projectId))
+    {
+        return Result<std::unique_ptr<PlayClient>>::failure({ErrorCategory::InvalidArgument, "Play.project_id"});
+    }
     if (a_config.isEmbedded && !a_config.isHeadless)
     {
         return Result<std::unique_ptr<PlayClient>>::failure({ErrorCategory::InvalidArgument, "Play.embedded_headless"});
@@ -1479,10 +1540,13 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     state.acks.clear();
     state.pending.clear();
     state.transformAcks.clear();
+    state.logHistory.clear();
+    state.droppedLogs = 0;
     state.pendingTransforms.clear();
     state.view.reset();
     state.viewRequest = 0;
     state.viewDeadline = 0;
+    state.viewWriteEnd = 0;
     state.error.clear();
     state.isDescribe = a_describe;
     state.hasMetadata = false;
@@ -1495,6 +1559,7 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     state.acceptsInput = false;
     state.isInputCaptured = false;
     state.inputPointer.reset();
+    state.inputGamepads = {};
     state.hasPendingInput = false;
     auto pipeName = L"\\\\.\\pipe\\CueEngine.Play." + std::to_wstring(GetCurrentProcessId()) + L"." +
                     std::to_wstring(state.endpoint.session);
@@ -1542,6 +1607,12 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     if (state.config.isEmbedded)
     {
         command += L" --embedded";
+    }
+    // 識別子だけを渡し、保存先は子の Host が決める
+    if (!state.config.projectId.empty() && !a_describe)
+    {
+        const auto &id = state.config.projectId;
+        command += L" --project-id " + std::wstring(id.begin(), id.end());
     }
     // Embedded Play の子も Scene / Prefab / Asset を自身で読み込む
     if (state.config.contentRoot && !a_describe)
@@ -1857,6 +1928,55 @@ Result<void> PlayClient::poll()
                     state.pendingTransforms.erase(expected);
                     state.transformAcks.push_back(std::move(ack));
                 }
+                else if (packet.kind == Message::ScriptLog && packet.request == 0 && !state.isDescribe &&
+                         state.hasMetadata)
+                {
+                    // 全件の検証後に一括で公開し、不正な途中データを履歴に混ぜない
+                    const auto dropped = reader.u64();
+                    const auto count = reader.u32();
+                    if (count > k_logBatchLimit || (!count && !dropped) ||
+                        state.droppedLogs > (std::numeric_limits<std::uint64_t>::max)() - count ||
+                        dropped > (std::numeric_limits<std::uint64_t>::max)() - state.droppedLogs - count)
+                    {
+                        state.fail("Play.log_protocol");
+                        return Result<void>::success();
+                    }
+                    std::vector<std::string> received;
+                    received.reserve(count);
+                    for (std::uint32_t i = 0; i < count; ++i)
+                    {
+                        const auto level = reader.u32();
+                        const auto type = reader.text();
+                        const auto instance = reader.text(128);
+                        const auto message = reader.text();
+                        if (level >= k_logLevels.size() || type.empty() != instance.empty() ||
+                            (!instance.empty() && !is_valid_uuid_text(instance)))
+                        {
+                            state.fail("Play.log_protocol");
+                            return Result<void>::success();
+                        }
+                        const auto source = type.empty() ? "GameSession" : type + " / " + instance;
+                        received.push_back("[" + std::string(k_logLevels[level]) + "] [" + source + "] " + message);
+                    }
+                    if (!reader.complete())
+                    {
+                        state.fail("Play.log_protocol");
+                        return Result<void>::success();
+                    }
+                    state.droppedLogs += dropped;
+                    const auto total = state.logHistory.size() + count;
+                    if (total > k_logHistoryLimit)
+                    {
+                        const auto removed = total - k_logHistoryLimit;
+                        state.logHistory.erase(state.logHistory.begin(),
+                                               state.logHistory.begin() + static_cast<std::ptrdiff_t>(removed));
+                        state.droppedLogs += removed;
+                    }
+                    for (auto &entry : received)
+                    {
+                        state.logHistory.push_back(std::move(entry));
+                    }
+                }
                 else if (packet.kind == Message::Error && packet.request == 0)
                 {
                     auto error = reader.text();
@@ -1908,7 +2028,15 @@ Result<void> PlayClient::poll()
                 state.fail(input.try_error()->operation);
                 return Result<void>::success();
             }
-            if (state.viewRequest && state.isDebug && is_debugger_attached())
+            // WARP などで Editor の描画が長引くと、予約した要求は次の poll まで未送信のままになる。
+            // 送信待ちにも期限を設け、要求の最後のバイトを書いた時点で応答待ちへ一度だけ切り替える。
+            if (state.viewRequest && state.viewWriteEnd && state.endpoint.bytesWritten >= state.viewWriteEnd)
+            {
+                state.viewWriteEnd = 0;
+                state.viewDeadline = GetTickCount64() + k_startTimeoutMs;
+            }
+            else if (state.viewRequest && (state.endpoint.partialViewProgress == state.viewRequest ||
+                                           (state.isDebug && is_debugger_attached())))
             {
                 state.viewDeadline = GetTickCount64() + k_startTimeoutMs;
             }
@@ -1932,6 +2060,8 @@ Result<void> PlayClient::poll()
                     else
                     {
                         state.viewRequest = state.nextRequest++;
+                        state.viewWriteEnd = state.endpoint.bytesWritten +
+                                             (state.endpoint.outgoing.size() - state.endpoint.sent);
                         state.viewDeadline = GetTickCount64() + k_startTimeoutMs;
                     }
                 }
@@ -2129,10 +2259,12 @@ Result<void> PlayClient::submit_input(const GameInputFrame &a_input)
                              : std::nullopt;
     if (a_input.isCaptured != state.isInputCaptured || pointer != state.inputPointer || a_input.didReset ||
         a_input.mouseDeltaX || a_input.mouseDeltaY || a_input.wheelX || a_input.wheelY ||
-        std::ranges::any_of(a_input.keys, hasEdge) || std::ranges::any_of(a_input.buttons, hasEdge))
+        std::ranges::any_of(a_input.keys, hasEdge) || std::ranges::any_of(a_input.buttons, hasEdge) ||
+        (a_input.isCaptured && state.has_gamepad_changes(a_input)))
     {
         state.isInputCaptured = a_input.isCaptured;
         state.inputPointer = pointer;
+        state.inputGamepads = a_input.isCaptured ? a_input.gamepads : decltype(state.inputGamepads){};
         state.pendingInput.merge(a_input);
         state.hasPendingInput = true;
     }
@@ -2204,9 +2336,48 @@ std::vector<PlayTransformAck> PlayClient::take_transform_acknowledgements()
     return std::exchange(m_state->transformAcks, {});
 }
 
+const std::vector<std::string> &PlayClient::log_history() const noexcept
+{
+    return m_state->logHistory;
+}
+
+std::uint64_t PlayClient::dropped_logs() const noexcept
+{
+    return m_state->droppedLogs;
+}
+
 struct PlayServer::State final
 {
     Endpoint endpoint;
+    // Script からは所有するデータだけを積み、Pipe への書き込みは Owner だけが行う
+    std::mutex logMutex;
+    Writer logEntries;
+    std::uint32_t logCount = 0;
+    std::uint64_t droppedLogs = 0;
+
+    /// @brief 送信待ちの View があれば通知だけを次回に持ち越す
+    void flush_logs(bool a_beforeError = false)
+    {
+        if (!a_beforeError && endpoint.outgoing.size() != endpoint.sent)
+        {
+            return;
+        }
+        const std::scoped_lock lock(logMutex);
+        if (!logCount && !droppedLogs)
+        {
+            return;
+        }
+        Writer payload;
+        payload.u64(droppedLogs);
+        payload.u32(logCount);
+        payload.bytes.insert(payload.bytes.end(), logEntries.bytes.begin(), logEntries.bytes.end());
+        if (endpoint.queue(Message::ScriptLog, 0, payload).has_value())
+        {
+            logEntries.bytes.clear();
+            logCount = 0;
+            droppedLogs = 0;
+        }
+    }
     std::thread::id owner = std::this_thread::get_id();
     bool hasStart = false;
     DisplaySettings display;
@@ -2281,6 +2452,8 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
     try
     {
         auto packets = m_state->endpoint.pump();
+        // View が毎回届く場合も、直前の応答を送り切った時点で通知を予約する
+        m_state->flush_logs();
         if (!packets.has_value())
         {
             return Result<std::vector<PlayCommand>>::failure(*packets.try_error());
@@ -2537,6 +2710,7 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                 payload.u32(*object.modelMeshIndex);
             }
             payload.text(object.materialId ? std::string_view(*object.materialId) : std::string_view{});
+            payload.text(object.textureOverride ? std::string_view(object.textureOverride->assetId) : std::string_view{});
             payload.u32(object.baseColorOverride ? 1u : 0u);
             if (object.baseColorOverride)
             {
@@ -2838,6 +3012,33 @@ Result<void> PlayServer::send_transform_ack(const PlayTransformAck &a_ack)
     }
 }
 
+void PlayServer::notify_log(const ScriptDiagnostic &a_diagnostic) noexcept
+{
+    const std::scoped_lock lock(m_state->logMutex);
+    if (m_state->logCount >= k_logBatchLimit || a_diagnostic.severity >= k_logLevels.size() ||
+        a_diagnostic.text.size() > 4096 || a_diagnostic.typeId.size() > 4096 || a_diagnostic.instanceId.size() > 128)
+    {
+        ++m_state->droppedLogs;
+        return;
+    }
+    auto &entries = m_state->logEntries;
+    const auto previous = entries.bytes.size();
+    try
+    {
+        entries.u32(a_diagnostic.severity);
+        entries.text(a_diagnostic.typeId);
+        entries.text(a_diagnostic.instanceId);
+        entries.text(a_diagnostic.text);
+        ++m_state->logCount;
+    }
+    catch (...)
+    {
+        // 診断用メモリの確保失敗でゲームを止めず、未完成の 1 件だけ破棄する
+        entries.bytes.resize(previous);
+        ++m_state->droppedLogs;
+    }
+}
+
 Result<void> PlayServer::send_error(std::string_view a_message)
 {
     if (std::this_thread::get_id() != m_state->owner)
@@ -2845,12 +3046,14 @@ Result<void> PlayServer::send_error(std::string_view a_message)
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_error"});
     }
     Writer payload;
+    m_state->flush_logs(true);
     payload.text(a_message.substr(0, 4096));
     return m_state->endpoint.queue(Message::Error, 0, payload);
 }
 
 bool PlayServer::has_pending_output() const noexcept
 {
-    return m_state->endpoint.sent < m_state->endpoint.outgoing.size();
+    const std::scoped_lock lock(m_state->logMutex);
+    return m_state->logCount || m_state->droppedLogs || m_state->endpoint.sent < m_state->endpoint.outgoing.size();
 }
 } // namespace cue

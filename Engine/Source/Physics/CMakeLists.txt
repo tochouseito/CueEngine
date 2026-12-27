@@ -9,7 +9,7 @@ endif()
 set_property(TARGET Jolt::Jolt PROPERTY MAP_IMPORTED_CONFIG_DEVELOPMENT Release)
 add_library(Cue.Physics STATIC Private/PhysicsSystem.cpp)
 target_include_directories(Cue.Physics PUBLIC Public)
-target_link_libraries(Cue.Physics PUBLIC Cue.Runtime PRIVATE Cue.Assets Jolt::Jolt)
+target_link_libraries(Cue.Physics PUBLIC Cue.Foundation Cue.Runtime PRIVATE Cue.Math Cue.Assets Jolt::Jolt)
 target_compile_features(Cue.Physics PUBLIC cxx_std_20)
 target_link_libraries(Cue.Physics PRIVATE Cue.Profiler.Zones)
 

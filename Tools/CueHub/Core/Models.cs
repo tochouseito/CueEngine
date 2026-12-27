@@ -105,12 +105,6 @@ public static class DistributionLimits
 
 public sealed record InstallProgress(string Message, double? Percent = null);
 
-/// <summary>新規 Project に記録するスクリプト方式</summary>
-public enum ProjectScriptMode
-{
-    NativeCpp
-}
-
 public sealed record ProjectToolResult
 {
     public int SchemaVersion { get; init; }

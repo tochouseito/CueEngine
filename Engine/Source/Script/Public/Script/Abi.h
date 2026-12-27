@@ -10,7 +10,9 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 23u
+#define CUE_SCRIPT_ABI_VERSION 25u
+#define CUE_SCRIPT_ABI_VERSION_24 24u
+#define CUE_SCRIPT_ABI_VERSION_23 23u
 #define CUE_SCRIPT_ABI_VERSION_22 22u
 #define CUE_SCRIPT_ABI_VERSION_21 21u
 #define CUE_SCRIPT_ABI_VERSION_20 20u
@@ -138,6 +140,10 @@ extern "C"
         uint32_t includesTriggers;
         uint32_t layers;
     } CueScriptPhysicsCast;
+
+    // セーブデータのコピーに失敗した受取側は 0 を返す
+    typedef uint32_t(CUE_SCRIPT_CALL *CueScriptSlotsCallback)(void *, const uint32_t *, uint64_t);
+    typedef uint32_t(CUE_SCRIPT_CALL *CueScriptBytesCallback)(void *, const void *, uint64_t);
 
     // Entity 配列は Callback 中だけ借用する。コピー失敗では 0 を返す
     typedef uint32_t(CUE_SCRIPT_CALL *CueScriptOverlapCallback)(void *, const CueScriptEntity *, uint32_t);
@@ -432,6 +438,11 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *set_display_settings)(void *, const CueScriptDisplaySettings *);
         CueScriptStatus(CUE_SCRIPT_CALL *get_hardware_status)(void *, uint32_t, CueScriptHardwareStatus *);
         CueScriptStatus(CUE_SCRIPT_CALL *control_effect)(void *, CueScriptEntity, uint32_t, double, CueScriptString);
+        // ABI 24 では配列を同期 Callback 中だけ借用する。未保存では受取関数を呼ばない
+        CueScriptStatus(CUE_SCRIPT_CALL *list_save_slots)(void *, void *, CueScriptSlotsCallback);
+        CueScriptStatus(CUE_SCRIPT_CALL *load_slot)(void *, uint32_t, void *, CueScriptBytesCallback);
+        CueScriptStatus(CUE_SCRIPT_CALL *save_slot)(void *, uint32_t, const void *, uint64_t, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *remove_slot)(void *, uint32_t, uint32_t *);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -467,6 +478,8 @@ extern "C"
         // ABI 23 では所有側の Tick で通過した Clip 番号とイベント番号を順番に渡す
         CueScriptStatus(CUE_SCRIPT_CALL *animation_event)(void *, CueScriptInstance, const CueScriptEngineApi *,
                                                          CueScriptEntity, CueScriptUpdateContext, uint32_t, uint32_t);
+        // ABI 25 では Script が全て停止中でも更新の先頭で返却待ちの空き Page を処理する
+        void(CUE_SCRIPT_CALL *begin_update)(void *, uint32_t);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

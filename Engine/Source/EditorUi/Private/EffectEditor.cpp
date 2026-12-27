@@ -370,46 +370,66 @@ void draw_parameter_preview(const EditorUiContext &a_context, EditorEffectPrevie
 {
     auto &overrides = a_preview.parameters;
     std::vector<std::string_view> displayed;
-    for (const auto &emitter : a_preview.emitters)
+    const auto resolve = [&](std::string_view a_id) -> Result<std::span<const EffectEmitterDesc>>
     {
-        for (const auto &module : emitter.modules)
+        const auto *child = find_effect(a_context, a_id);
+        if (!child)
         {
-            const bool readsParameter = module.source == EffectSource::Parameter ||
-                (module.source == EffectSource::Graph && std::ranges::any_of(module.graph, [](const auto &a_op)
-                { return a_op.op == EffectMath::Parameter; }));
-            if (!readsParameter || module.parameter.empty() ||
-                std::ranges::find(displayed, module.parameter) != displayed.end())
-            {
-                continue;
-            }
-            displayed.push_back(module.parameter);
-            EditorIdScope id(module.parameter.c_str());
-            const auto found = std::ranges::find(overrides, module.parameter, &std::pair<std::string, float>::first);
-            const bool active = found != overrides.end();
-            float value = active ? found->second : module.value;
-            ImGui::TextUnformatted(module.parameter.c_str());
-            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
-            if (ImGui::DragFloat("##Value", &value, 0.01f, -1.0e6f, 1.0e6f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
-            {
-                if (active)
-                {
-                    found->second = value;
-                }
-                else
-                {
-                    overrides.emplace_back(module.parameter, value);
-                }
-            }
+            return Result<std::span<const EffectEmitterDesc>>::failure(
+                {ErrorCategory::InvalidArgument, "Effect.missing_child:" + std::string(a_id)});
+        }
+        return Result<std::span<const EffectEmitterDesc>>::success(child->emitters);
+    };
+    const auto visited = visit_effect_inputs(a_preview.emitters, resolve, [&](const EffectModule &a_module)
+    {
+        if (std::ranges::find(displayed, a_module.parameter) != displayed.end())
+        {
+            return;
+        }
+        displayed.push_back(a_module.parameter);
+        EditorIdScope id(a_module.parameter.c_str());
+        const auto found = std::ranges::find(overrides, a_module.parameter, &std::pair<std::string, float>::first);
+        const bool active = found != overrides.end();
+        float value = active ? found->second : a_module.value;
+        ImGui::TextUnformatted(a_module.parameter.c_str());
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        if (ImGui::DragFloat("##Value", &value, 0.01f, -1.0e6f, 1.0e6f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+        {
             if (active)
             {
-                ImGui::SameLine();
-                if (ImGui::SmallButton(a_context.text("Reset", "解除")))
-                {
-                    overrides.erase(found);
-                }
+                found->second = value;
+            }
+            else
+            {
+                overrides.emplace_back(a_module.parameter, value);
             }
         }
+        if (active)
+        {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(a_context.text("Reset", "解除")))
+            {
+                overrides.erase(found);
+            }
+        }
+    });
+    if (!visited.has_value())
+    {
+        ImGui::TextWrapped("%s", visited.try_error()->operation.c_str());
+        return;
     }
+    // 改名や接続変更で使われなくなった値は、Undo に備えてユーザーが解除するまで保持する
+    std::erase_if(overrides, [&](const auto &a_override)
+    {
+        if (std::ranges::find(displayed, a_override.first) != displayed.end())
+        {
+            return false;
+        }
+        EditorIdScope id(a_override.first.c_str());
+        ImGui::TextWrapped("%s %s", a_context.text("Unused input", "未使用の入力"), a_override.first.c_str());
+        ImGui::SameLine();
+        return ImGui::SmallButton(a_context.text("Reset", "解除"));
+    });
     if (displayed.empty())
     {
         ImGui::TextDisabled("%s", a_context.text("No named input", "名前付きの入力がありません"));
@@ -812,9 +832,9 @@ void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state
     record_edit(input);
     // 再生ボタンや停止、Seek を受けた当フレームにも同じ時刻の値を渡す
     input.preview.isPlaying = input.isPlaying;
+    const auto timeline = effect_timeline(draft);
     input.preview.hasParticles = input.hasStarted && validate_effect_emitters(draft).has_value() &&
-        (input.isPlaying || input.preview.ageSeconds < input.timelineRange || std::ranges::any_of(draft,
-            [](const auto &a_item) { return a_item.node.kind != EffectNodeKind::Group && a_item.playback.isLooping; }));
+        (timeline.hasLoop || input.preview.ageSeconds < timeline.end);
     draw_effect_switch(a_context, input);
 }
 

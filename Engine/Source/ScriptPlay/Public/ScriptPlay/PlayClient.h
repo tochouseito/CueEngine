@@ -45,6 +45,8 @@ struct PlayClientConfig final
     std::optional<ScriptConfiguration> moduleConfiguration;
     // Window を持つ PlayHost が使う制作時 Content の位置
     std::optional<Path> contentRoot;
+    // Project 未選択の単体試験ではセーブ操作を無効にする
+    std::string projectId;
 };
 
 /// @brief 実行中の Object の Local Transform。永続 ID だけを使い Runtime Handle を共有しない
@@ -52,6 +54,13 @@ struct PlayObjectTransform final
 {
     std::string objectId;
     math::floatTransform transform;
+};
+
+/// @brief 同じ Object ID を持つ複数の Scene を区別するため、受信した描画配列の位置に画像を対応付ける
+struct PlayTextureOverride final
+{
+    std::uint32_t objectIndex;
+    std::string textureAssetId;
 };
 
 /// @brief 子の更新完了時点の所有値。描画と Inspector が同じ確定境界を観測する
@@ -64,6 +73,8 @@ struct PlayViewSnapshot final
     std::uint64_t displayRevision = 0;
     // 埋め込み Play の音声は Editor でなく子プロセスが所有する
     bool hasAudioOutput = false;
+    // 子 Process 内の CPU 参照は共有せず、画像を指定した Object だけを親で解決する
+    std::vector<PlayTextureOverride> textureOverrides;
 };
 
 /// @brief 実行中 Transform の変更応答。保存用 Scene と Undo 履歴へ反映しない
@@ -148,6 +159,10 @@ class PlayClient final
     [[nodiscard]] const std::vector<ScriptTypeDescriptor> &types() const noexcept;
     /// @brief 最終の Process / 通信失敗の説明を借用する
     [[nodiscard]] std::string_view error() const noexcept;
+    /// @brief 次の poll まで、停止後も含めて今回の Play のログを古い順に貸す
+    [[nodiscard]] const std::vector<std::string> &log_history() const noexcept;
+    /// @brief 送信時の省略と履歴から押し出した件数の合計を返す
+    [[nodiscard]] std::uint64_t dropped_logs() const noexcept;
     /// @brief Process ごとに更新する非永続の Session 識別子を返す
     [[nodiscard]] std::uint64_t session_id() const noexcept;
     /// @brief 確定済み応答の所有権を移す。未応答要求は含めない

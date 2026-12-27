@@ -5,6 +5,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <Assets/EffectAsset.h>
@@ -54,6 +55,25 @@ bool beam(const char *a_path)
         return false;
     }
     const auto first = scene.effectEmitters.front();
+    std::string_view name;
+    unsigned inputs = 0;
+    const auto visited = visit_effect_inputs(nodes, {}, [&](const EffectModule &a_module)
+    {
+        ++inputs;
+        name = a_module.parameter;
+    });
+    if (!visited.has_value() || inputs != 1 || name != "Power" ||
+        !near(scene.effectEmitters[1].particles.emissive, 2.0f))
+    {
+        return false;
+    }
+    const std::array<std::pair<std::string, float>, 1> parameters{{{"Power", 2.0f}}};
+    input.parameters = parameters;
+    if (!sample() || scene.effectEmitters.size() != 5 || !near(scene.effectEmitters[1].particles.emissive, 4.0f))
+    {
+        return false;
+    }
+    input.parameters = {};
     if (first.renderMode != EffectRenderMode::Beam || !near(first.direction.x, 1) ||
         !near(first.origin.x, 1) || !near(first.origin.y, 0.9f) || !near(first.particles.beamLength, 4) ||
         !near(scene.pointLights.front().position.x, 5) ||
@@ -90,6 +110,62 @@ bool beam(const char *a_path)
     input.age += 0.5;
     return sample() && scene.effectEmitters.size() == 5 && scene.pointLights.size() == 2 &&
            near(first.size, scene.effectEmitters.front().size);
+}
+
+/// @brief 保存後の親遅延と全体カーブを同じ終端で評価し、シーク後に巻き戻しても同じ値を得る
+bool timeline()
+{
+    EffectAsset asset;
+    asset.assetId = "645b9e58-c43a-4758-a3e0-c2d95c8a5007";
+    asset.emitters.resize(2);
+    auto &group = asset.emitters[1];
+    group.node.kind = EffectNodeKind::Group;
+    group.node.id = 1;
+    group.lifetime = 30.0f;
+    auto &child = asset.emitters[0];
+    child.node.parentId = 1;
+    child.node.id = 2;
+    child.lifetime = 4.0f;
+    auto &curve = child.modules.emplace_back();
+    curve.stage = EffectStage::EffectUpdate;
+    curve.operation = EffectOperation::Set;
+    curve.source = EffectSource::Curve;
+    curve.keys = {{0, 1}, {1, 3}};
+    for (const float delay : {0.0f, 2.0f})
+    {
+        group.playback.startDelay = delay;
+        const auto saved = parse_effect_asset(serialize_effect_asset(asset));
+        if (!saved.has_value())
+        {
+            return false;
+        }
+        const auto &nodes = saved.try_value()->emitters;
+        const auto range = effect_timeline(nodes);
+        if (!near(range.end, delay + 4.0f) || range.hasLoop)
+        {
+            return false;
+        }
+        for (const float time : {3.0f, 3.5f, delay + 4.0f, 3.0f})
+        {
+            SceneRenderSnapshot scene;
+            auto remaining = k_maxViewEffectParticles;
+            const auto result = append_effect_snapshot(scene, remaining, nodes, {{}, time}, {});
+            if (!result.has_value() || scene.effectEmitters.size() != (time >= range.end ? 0u : 1u))
+            {
+                return false;
+            }
+            if (time < range.end && !near(scene.effectEmitters[0].size, 1.0f + 2.0f * time / range.end))
+            {
+                return false;
+            }
+        }
+    }
+    // Loop する Emitter は最初の放出周期、Light は寿命までを全体カーブの基準にする
+    child.playback = {0.25f, 0.5f, 0, true};
+    const auto emitterLoop = effect_timeline(asset.emitters);
+    child.node.kind = EffectNodeKind::PointLight;
+    const auto lightLoop = effect_timeline(asset.emitters);
+    return emitterLoop.hasLoop && near(emitterLoop.end, 2.75f) && lightLoop.hasLoop && near(lightLoop.end, 6.25f);
 }
 
 /// @brief 代入・加算・乗算の順序、スクリプト入力と粒子の補間値、循環式・入力先の範囲を確認する
@@ -173,6 +249,11 @@ int main(int a_argc, char **a_argv)
     {
         std::cerr << "ArcBeam hierarchy, playback or save failed\n";
         return 1;
+    }
+    if (!timeline())
+    {
+        std::cerr << "Effect timeline mismatch\n";
+        return 4;
     }
     if (!stack())
     {

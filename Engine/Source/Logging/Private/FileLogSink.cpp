@@ -4,6 +4,8 @@
 #include <span>
 #include <utility>
 
+#include <Platform/FileSystem.h>
+
 namespace cue
 {
 FileLogSink::FileLogSink(CreateToken, std::unique_ptr<IFile> a_file) : m_file(std::move(a_file))
@@ -67,25 +69,10 @@ Result<void> FileLogSink::write(std::string_view a_line)
     }
     try
     {
-        auto bytes = std::as_bytes(std::span(a_line.data(), a_line.size()));
-        // 部分書込みの場合も行の残りを最後まで出力する
-        while (!bytes.empty())
-        {
-            auto written = m_file->write(bytes);
-            if (!written.has_value())
-            {
-                m_hasWriteFailure = true;
-                return Result<void>::failure(*written.try_error());
-            }
-            // 書込み 0 や過大な返却値で Loop が進まなくなる状態を拒否する
-            const auto count = *written.try_value();
-            if (count == 0 || count > bytes.size())
-            {
-                m_hasWriteFailure = true;
-                return Result<void>::failure({ErrorCategory::PlatformFailure, "FileLogSink.write.progress"});
-            }
-            bytes = bytes.subspan(count);
-        }
+        const auto bytes = std::as_bytes(std::span(a_line.data(), a_line.size()));
+        auto written = m_file->write_exact(bytes, "FileLogSink.write.progress");
+        m_hasWriteFailure = !written.has_value();
+        return written;
     }
     catch (...)
     {
@@ -93,7 +80,6 @@ Result<void> FileLogSink::write(std::string_view a_line)
         m_hasWriteFailure = true;
         throw;
     }
-    return Result<void>::success();
 }
 
 Result<void> FileLogSink::flush()

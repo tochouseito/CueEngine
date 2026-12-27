@@ -50,7 +50,10 @@ Result<PlayClientConfig> resolve_editor_play_config(IFileSystem &a_files, const 
             {ErrorCategory::InvalidArgument, "EditorHost.play.partial_configuration"});
     PlayClientConfig config;
     if (a_project)
+    {
         config.contentRoot = a_project->content_directory();
+        config.projectId = a_project->descriptor().projectId;
+    }
     switch (a_configuration)
     {
     case GameBuildConfiguration::Debug:

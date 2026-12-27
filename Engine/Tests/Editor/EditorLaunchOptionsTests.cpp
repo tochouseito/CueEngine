@@ -22,9 +22,35 @@ int main()
         return __LINE__;
     }
     auto unspecified = cue::parse_editor_arguments({});
-    if (!unspecified.has_value() || !unspecified.try_value()->projectFile.is_empty())
+    if (!unspecified.has_value() || !unspecified.try_value()->projectFile.is_empty() ||
+        !unspecified.try_value()->mcpSession.empty() || !result.try_value()->mcpSession.empty())
+    {
         return __LINE__;
+    }
+    // 通信だけを有効にした未選択起動と Project 同時指定の両方を許可する
+    constexpr std::string_view session = "b24fb85c-a887-4987-aa6d-dc45d47bd635";
+    const std::array<std::string_view, 2> onlySession{"--mcp-session", session};
+    auto enabled = cue::parse_editor_arguments(onlySession);
+    if (!enabled.has_value() || !enabled.try_value()->projectFile.is_empty() ||
+        enabled.try_value()->mcpSession != session)
+    {
+        return __LINE__;
+    }
+    for (const auto &combined : {std::array<std::string_view, 4>{"--project", "a.cueproj", "--mcp-session", session},
+                                 std::array<std::string_view, 4>{"--mcp-session", session, "--project", "a.cueproj"}})
+    {
+        auto parsed = cue::parse_editor_arguments(combined);
+        if (!parsed.has_value() || parsed.try_value()->mcpSession != session ||
+            parsed.try_value()->projectFile.utf8() != "a.cueproj")
+        {
+            return __LINE__;
+        }
+    }
     const std::vector<std::vector<std::string_view>> invalid{{"--project"},
+                                                             {"--mcp-session"},
+                                                             {"--mcp-session", "../wrong"},
+                                                             {"--mcp-session", "00000000-0000-0000-0000-000000000000"},
+                                                             {"--mcp-session", session, "--mcp-session", session},
                                                              {"--project", ""},
                                                              {"--project", "bad.txt"},
                                                              {"--project", "--project"},

@@ -28,6 +28,8 @@ struct GameBuildArtifacts final
 [[nodiscard]] Result<Path> game_build_directory(const Project &a_project, const GameBuildTarget &a_target);
 /// @brief Native の Editor / Play 用の互換入口。製品 Build は明示対象の Overload を使う
 [[nodiscard]] Result<Path> game_build_directory(const Project &a_project, GameBuildConfiguration a_configuration);
+/// @brief 未ビルドで Manifest がない場合だけを判定する。公開済みの DLL やライブラリの欠落は含まない
+[[nodiscard]] bool is_game_build_manifest_missing(const Error &a_error) noexcept;
 /// @brief Manifest の Project / Target / 構成 / ABI と SHA-256 を検証し、完成済み成果物だけを返す
 /// FileSystem を呼出中だけ借りる。同期の読込は起動 / Reload / Play 前に行い、毎 Frame は呼ばない
 /// 存在確認後の変更を防ぐ Lock は持たない。実行時も子 Process 内で DLL の ABI を再検証する

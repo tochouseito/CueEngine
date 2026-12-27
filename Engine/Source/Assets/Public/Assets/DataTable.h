@@ -15,6 +15,7 @@ namespace cue
 class IFileSystem;
 
 inline constexpr std::size_t k_maxDataTableBytes = 4 * 1024 * 1024;
+inline constexpr std::size_t k_maxDataTableNameBytes = 1024;
 
 /// @brief 現行 Table の列定義。値は Cook と Script で共有する
 enum class DataTableKind : std::uint32_t
@@ -73,7 +74,11 @@ struct CookedDataTable final
 [[nodiscard]] Result<DataTableAsset> read_data_table_asset(IFileSystem &a_files, const Path &a_definition);
 /// @brief 正常な取り込み結果同士で Items / Enemies の名前参照を検証する
 [[nodiscard]] Result<void> validate_data_table_links(std::span<const DataTableAsset> a_tables);
-/// @brief 現在の CSV をすべて再検証し、製品用の Table Payload を ID 順で生成する
+/// @brief Play と Cook の開始時に AssetCatalog の取り込み済みの値と元 CSV の一致を確認する
+/// 呼出中だけ Catalog の表を借用する。失敗しても取り込み結果や参照を変更しない
+[[nodiscard]] Result<void> validate_data_table_sources(IFileSystem &a_files, const Path &a_contentRoot,
+                                                       std::span<const DataTableAsset> a_tables);
+/// @brief 元 CSV と一致する取り込み済みの値から製品用の Table Payload を ID 順で生成する
 [[nodiscard]] Result<std::vector<CookedDataTable>> cook_data_tables(IFileSystem &a_files, const Path &a_contentRoot);
 /// @brief Pack の Payload を検証し、Runtime が所有できる読み取り専用の行へ変換する
 [[nodiscard]] Result<DataTable> decode_data_table(std::span<const std::byte> a_bytes);

@@ -9,6 +9,9 @@
 #include <thread>
 #include <utility>
 
+#include <Windows.h>
+#include <psapi.h>
+
 #include <tracy/Tracy.hpp>
 
 #include <Foundation/Windows/UtfConversion.h>
@@ -152,6 +155,13 @@ int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_co
         std::fputs("RotateCube final rotation did not match the baseline\n", stderr);
         return 1;
     }
+    // 計測区間を抜けてから、ホストや TracyX 自体も含むプロセス全体のピークを一度だけ記録する
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+    {
+        return 1;
+    }
+    std::printf("peak_working_set_bytes=%zu\n", counters.PeakWorkingSetSize);
     std::printf("OK scripts=%u warmup=%u samples=%u dt_ns=%lld final_rotation_dot=%.7f\n", a_count, k_warmupTicks,
                 k_sampleTicks, static_cast<long long>(k_delta.count()), static_cast<double>(dot));
     return 0;
@@ -197,6 +207,8 @@ int wmain(int a_count, wchar_t **a_arguments)
     {
         return 1;
     }
+    // 計測前に実際にロードした DLL の ABI を記録し、旧 SDK と現行 SDK の取り違えを検出する
+    std::printf("script_abi=%u\n", (*module.try_value())->api().abiVersion);
     auto scene = make_scene(**files.try_value(), *source.try_value(), *output.try_value(), count);
     auto scripts = cue::ScriptSystem::create(module.take_value());
     auto world = cue::World::create();

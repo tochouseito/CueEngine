@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include <string>
 #include <string_view>
 
 #include <Foundation/Path.h>
@@ -11,9 +12,13 @@ namespace cue
 struct EditorLaunchOptions final
 {
     Path projectFile;
+    // 明示指定のときだけ当該 Editor のローカル照会を有効にする
+    std::string mcpSession;
+    // --mcp-session は照会専用を維持し、編集と Play の許可は起動時にだけ指定する
+    bool isMcpControlAllowed = false;
 };
 
-/// @brief 実行 File 名を除いた引数から任意の --project <path> を一組だけ受け取る
+/// @brief --project <path> と --mcp-session または --mcp-control <uuid> を順不同で各一組まで受け取る
 ///
 /// 入力は呼出中だけ借用し、結果は所有値。未知引数・重複・空指定は部分結果を返さず拒否する
 /// 独立した入力で同時呼出し可能。Allocation 失敗も Result にする

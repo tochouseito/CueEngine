@@ -229,7 +229,7 @@ int test_script_creation(cue::EditorUi &a_ui, const cue::SceneDocument &a_docume
     ImGui::NewFrame();
     ImGui::LogToBuffer();
     auto emptyName = a_ui.draw(a_document, display);
-    CUE_SCRIPT_UI_CHECK(std::strstr(ImGui::GetCurrentContext()->LogBuffer.c_str(), "Source/.cpp") != nullptr);
+    CUE_SCRIPT_UI_CHECK(std::strstr(ImGui::GetCurrentContext()->LogBuffer.c_str(), "Source/.cs") != nullptr);
     ImGui::LogFinish();
     ImGui::Render();
     CUE_SCRIPT_UI_CHECK(emptyName.has_value() && emptyName.try_value()->empty());
@@ -391,6 +391,18 @@ int main()
         cue::EditorScriptReferenceChoice{cue::ScriptPropertyKind::Asset, "99999999-9999-4999-8999-999999999999",
                                          "Japanese Names", cue::ScriptAssetKind::ItemNamesTable}};
     display.scriptReferences = references;
+    // ID が存在しても、Texture を要求していない Material の欄では参照切れとして示す
+    types.front().properties[3].defaultText = references[1].id;
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    auto unresolved = ui->draw(app->document(), display);
+    const std::string_view unresolvedLog = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    const bool hasMissingReference =
+        unresolvedLog.find("Missing reference: " + references[1].id) != std::string_view::npos;
+    ImGui::LogFinish();
+    ImGui::Render();
+    CUE_SCRIPT_UI_CHECK(unresolved.has_value() && unresolved.try_value()->empty() && hasMissingReference);
+    types.front().properties[3].defaultText.clear();
     CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
     const auto materialField = ImHashStr("##Value", 0, ImHashStr("material", 0, scriptSeed));
     ImGui::ActivateItemByID(materialField);

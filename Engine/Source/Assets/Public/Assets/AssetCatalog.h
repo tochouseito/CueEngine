@@ -111,6 +111,11 @@ struct MaterialAsset final
 /// @brief 検証済み Material の所有値を Editor と製品 Pack に共通の UTF-8 表現へ戻す
 [[nodiscard]] std::string serialize_material_asset(const MaterialAsset &a_material);
 
+/// @brief Content 内の既存 Folder に白い単色 Material を作成する。既存ファイルと登録済み ID は上書きしない
+/// 同じ Content への変更は呼出側で直列化する。作成後の値は呼出側が所有する
+[[nodiscard]] Result<MaterialAsset> create_material_asset(IFileSystem &a_files, const Path &a_contentRoot,
+                                                         const Path &a_file, std::string_view a_assetId);
+
 /// @brief Catalog に登録済みの Material の色を保存し、ID と Texture 参照を維持する
 /// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
 [[nodiscard]] Result<void> set_material_base_color(IFileSystem &a_files, const Path &a_contentRoot,
@@ -129,14 +134,16 @@ struct MaterialAsset final
                                                    std::optional<MetallicRoughness> a_values);
 
 /// @brief 色・係数・リニアの係数 Map を検証し、一回の置換で保存する。Map 未指定で参照を解除する
-/// Alpha と表面設定は呼出中だけ借用する。nullptr は既存の設定を維持し、空の値は手動設定を解除する
+/// Alpha・表面設定・Base Color Map は呼出中だけ借用する。nullptr は既存の設定を維持する
+/// Base Color Map は空の optional で解除し、新しい参照は sRGB の Texture2D に限る
 /// 同じ Content の更新は呼出側で直列化する。失敗時は旧定義を維持する
 [[nodiscard]] Result<void> set_material_properties(IFileSystem &a_files, const Path &a_contentRoot,
                                                    const Path &a_source, const std::array<float, 4> &a_color,
                                                    std::optional<MetallicRoughness> a_values,
                                                    std::optional<std::string> a_metallicRoughnessTexture,
                                                    const std::optional<MaterialAlpha> *a_alphaOverride = nullptr,
-                                                   const MaterialSurface *a_surface = nullptr);
+                                                   const MaterialSurface *a_surface = nullptr,
+                                                   const std::optional<std::string> *a_baseColorTexture = nullptr);
 
 /// @brief Content 内の Texture／Material／Model を同じ永続 ID 空間で管理する読み取り専用索引
 /// 参照・Span は索引の破棄、Move、代入まで借用する。公開後の読み取りは並行実行できる
@@ -212,7 +219,13 @@ class AssetCatalog final
                                                std::uint64_t a_loopEndFrame = 0);
 
 /// @brief 同じ ID と Source の定義へループ位置を原子的に保存し、更新した所有値を返す
-/// 既に開いた Clip は元のループ範囲を保持する。FileSystem は呼出中だけ借用する
+/// 現在の音源実尺を超える場合は保存しない。既に開いた Clip は元のループ範囲を保持する
 [[nodiscard]] Result<AudioAsset> set_audio_loop(IFileSystem &a_files, const AudioAsset &a_asset,
                                                 std::uint64_t a_loopStartFrame, std::uint64_t a_loopEndFrame);
+
+/// @brief 編集を開いた時点の PCM Frame 数を同期取得する。保存済みのループ範囲を変更しない
+[[nodiscard]] Result<std::uint64_t> audio_frame_count(IFileSystem &a_files, const AudioAsset &a_asset);
+
+/// @brief Cook 用に .cuesound と音源の実尺を再検査する。FileSystem は呼出中だけ借用する
+[[nodiscard]] Result<void> validate_audio_definition(IFileSystem &a_files, const Path &a_definition);
 } // namespace cue

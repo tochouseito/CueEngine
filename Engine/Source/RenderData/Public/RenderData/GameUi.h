@@ -10,7 +10,8 @@ namespace cue
 inline constexpr std::size_t k_maxGameUiWidgets = 64;
 // 製品の解像度変更確認はゲーム側の入力・描画枠を消費しない
 inline constexpr std::size_t k_maxPresentedGameUiWidgets = k_maxGameUiWidgets + 1;
-inline constexpr std::size_t k_maxGameUiTextBytes = 256;
+// 名前表の翻訳を省略せずに Scene、Script、Play IPC と描画の間で受け渡す
+inline constexpr std::size_t k_maxGameUiTextBytes = 1024;
 
 /// @brief Game View と製品 App で共有する画面上の要素
 enum class GameUiKind : std::uint32_t

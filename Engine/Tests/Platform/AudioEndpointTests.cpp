@@ -2,10 +2,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#include <Assets/AudioDecode.h>
 #include <Audio/WindowsAudioSystem.h>
 #include <Foundation/Windows/UtfConversion.h>
 
@@ -37,6 +41,30 @@ cue::AudioClip sample_clip(std::atomic<bool> &a_read)
         return readResult::success(std::move(bytes));
     };
     return clip;
+}
+
+/// @brief 出力機器を開かずに実行時の範囲判定を確認し、同じ既存の無音 WAV を Cook 試験に渡す
+int check_loop(const std::filesystem::path &a_file)
+{
+    std::atomic<bool> read{false};
+    auto clip = sample_clip(read);
+    clip.loopStartFrame = 1;
+    const auto wave = cue::audio::decode_wave(clip, {});
+    if (!wave.has_value() || wave.try_value()->loop.begin != 1 || wave.try_value()->loop.end != 8)
+    {
+        return 1;
+    }
+    clip.loopStartFrame = 8;
+    const auto rejected = cue::audio::decode_wave(clip, {});
+    if (rejected.has_value() || rejected.try_error()->operation != "Audio.clip.loop_range")
+    {
+        return 2;
+    }
+    const auto &file = wave.try_value()->file;
+    std::ofstream output(a_file, std::ios::binary);
+    output.write(reinterpret_cast<const char *>(file.data()), static_cast<std::streamsize>(file.size()));
+    output.close();
+    return output ? 0 : 3;
 }
 
 /// @brief 未接続の場合だけ Skip。出力の切替・復帰と再生中の資源解放を検証する
@@ -111,8 +139,17 @@ int check_endpoints()
 }
 } // namespace
 
-int main()
+/// @brief 範囲検証と実機出力を独立して実行する
+int wmain(int a_count, wchar_t **a_arguments)
 {
+    if (a_count == 3 && std::wstring_view(a_arguments[1]) == L"--check-loop")
+    {
+        return check_loop(a_arguments[2]);
+    }
+    if (a_count != 1)
+    {
+        return 10;
+    }
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
     {
         return 9;

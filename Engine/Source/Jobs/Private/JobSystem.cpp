@@ -6,11 +6,13 @@
 #include <exception>
 #include <iterator>
 #include <list>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include <Foundation/CpuMemory.h>
 #include <Foundation/ScopedFlag.h>
 #include <Platform/Waiter.h>
 
@@ -36,7 +38,8 @@ struct JobRecord final
     bool hasFailedPrerequisite = false;
     jobQueue::iterator position;
     // 子 Job は全依存の完了まで待機 Queue が保持する。停止後の完了処理では参照しない
-    std::vector<JobRecord *> dependents;
+    // 終了処理は予算が満杯でも実行するため、空の Vector も構築せず reset で返す
+    std::optional<std::pmr::vector<JobRecord *>> dependents{std::in_place, cpu_memory_resource(CpuMemoryUse::Job)};
 };
 } // namespace detail
 
@@ -128,7 +131,7 @@ struct JobSystem::State final
                 isInlineExecuting = false;
             if (!isStopping)
             {
-                for (auto *dependent : a_job->dependents)
+                for (auto *dependent : *a_job->dependents)
                 {
                     dependent->hasFailedPrerequisite |= outcome != JobStatus::Succeeded;
                     if (--dependent->prerequisites == 0)
@@ -139,7 +142,7 @@ struct JobSystem::State final
                 }
             }
             // 依存元の Handle は残り得るので、完了後の関連先配列を保持しない
-            std::vector<JobRecord *>{}.swap(a_job->dependents);
+            a_job->dependents.reset();
         }
         waiter.notify_all();
     }
@@ -241,11 +244,13 @@ Result<JobHandle> JobSystem::submit(ThreadRoutine a_routine, std::span<const Job
 
     try
     {
-        auto job = std::make_shared<JobRecord>();
+        // 外部の Handle が JobSystem より長生きしても制御ブロックを返却できる確保先を使う
+        auto *resource = cpu_memory_resource(CpuMemoryUse::Job);
+        auto job = std::allocate_shared<JobRecord>(std::pmr::polymorphic_allocator<JobRecord>(resource));
         job->owner = m_state->owner;
         job->routine = std::move(a_routine);
         job->priority = a_priority;
-        std::vector<JobRecord *> pending;
+        std::pmr::vector<JobRecord *> pending(resource);
         std::unique_lock lock(m_state->mutex);
         if (m_state->isStopping)
             return submitResult::failure({ErrorCategory::InvalidState, k_submissionStopped});
@@ -268,7 +273,7 @@ Result<JobHandle> JobSystem::submit(ThreadRoutine a_routine, std::span<const Job
         pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
         for (auto *parent : pending)
         {
-            auto &children = parent->dependents;
+            auto &children = *parent->dependents;
             if (children.size() == children.capacity())
                 children.reserve(children.size() + children.size() / 2 + 1);
         }
@@ -278,7 +283,7 @@ Result<JobHandle> JobSystem::submit(ThreadRoutine a_routine, std::span<const Job
         queue.push_back(job);
         job->position = std::prev(queue.end());
         for (auto *parent : pending)
-            parent->dependents.push_back(job.get());
+            parent->dependents->push_back(job.get());
         ++m_state->outstanding;
         lock.unlock();
         if (pending.empty())
@@ -359,7 +364,7 @@ Result<void> JobSystem::request_stop()
     for (const auto &job : cancelled)
     {
         job->routine = nullptr;
-        std::vector<JobRecord *>{}.swap(job->dependents);
+        job->dependents.reset();
     }
     {
         std::lock_guard lock(m_state->mutex);

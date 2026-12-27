@@ -1308,6 +1308,22 @@ void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state, s
     show(a_context.text("Error", "エラー"), a_context.errorText);
     show(a_context.text("Notice", "通知"), a_context.noticeText);
     show(a_context.text("Script", "スクリプト"), a_context.script.statusText);
+    if (!a_context.script.logHistory.empty() || a_context.script.droppedLogs)
+    {
+        ImGui::SeparatorText(a_context.text("Play log", "Play ログ"));
+        if (a_context.script.droppedLogs)
+        {
+            ImGui::Text(a_context.text("%llu messages omitted", "%llu 件の通知を省略しました"),
+                        static_cast<unsigned long long>(a_context.script.droppedLogs));
+        }
+        // 新しい通知を上に表示し、任意のメッセージ本文を書式文字列として解釈しない
+        ImGui::PushTextWrapPos();
+        for (auto it = a_context.script.logHistory.rbegin(); it != a_context.script.logHistory.rend(); ++it)
+        {
+            ImGui::TextUnformatted(it->c_str());
+        }
+        ImGui::PopTextWrapPos();
+    }
     show(a_context.text("Build", "ビルド"), a_context.build.statusText);
     if (a_context.script.isWaitingForDebugger)
         ImGui::Text(a_context.text("Waiting for debugger (PID %u)", "デバッガーの接続待ち (PID %u)"),

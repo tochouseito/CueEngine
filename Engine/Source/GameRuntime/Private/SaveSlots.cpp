@@ -39,7 +39,7 @@ constexpr std::string_view k_extension = ".cuesave";
 
 /// @brief CWD に依存しない保存先を Project ごとに用意する
 Result<SaveSlots> SaveSlots::create(IFileSystem &a_files, std::string_view a_projectId, const Path &a_dataRoot,
-                                   std::size_t a_maxBytes)
+                                   std::size_t a_maxBytes, SaveDomain a_domain)
 {
     using slotsResult = Result<SaveSlots>;
     if (!is_valid_uuid_text(a_projectId) || a_maxBytes == 0)
@@ -56,7 +56,22 @@ Result<SaveSlots> SaveSlots::create(IFileSystem &a_files, std::string_view a_pro
         return slotsResult::failure({ErrorCategory::InvalidArgument, "SaveSlots.root"});
     }
     auto path = root.take_value();
-    for (const auto folder : {std::string_view{"CueSaves"}, a_projectId})
+    std::string_view domain;
+    switch (a_domain)
+    {
+    case SaveDomain::Product:
+        domain = "CueSaves";
+        break;
+    case SaveDomain::Play:
+        domain = "CuePlaySaves";
+        break;
+    case SaveDomain::Validation:
+        domain = "CueValidationSaves";
+        break;
+    default:
+        return slotsResult::failure({ErrorCategory::InvalidArgument, "SaveSlots.domain"});
+    }
+    for (const auto folder : {domain, a_projectId})
     {
         auto child = path.join(folder);
         if (!child.has_value())
@@ -120,7 +135,7 @@ Result<std::vector<std::uint32_t>> SaveSlots::list() const
 }
 
 /// @brief スロット名は文字列入力を受け取らず番号から組み立てる
-Result<Path> SaveSlots::resolve(std::uint32_t a_slot) const
+Result<Path> SaveSlots::resolve(std::uint32_t a_slot, bool *a_exists) const
 {
     auto path = m_root.join(std::to_string(a_slot) + std::string(k_extension));
     if (!path.has_value())
@@ -136,7 +151,29 @@ Result<Path> SaveSlots::resolve(std::uint32_t a_slot) const
     {
         return Result<Path>::failure({ErrorCategory::InvalidArgument, "SaveSlots.file"});
     }
+    if (a_exists)
+    {
+        *a_exists = info.try_value()->has_value();
+    }
     return path;
+}
+
+Result<std::optional<std::vector<std::byte>>> SaveSlots::load_if_saved(std::uint32_t a_slot) const
+{
+    using loadResult = Result<std::optional<std::vector<std::byte>>>;
+    bool exists = false;
+    auto path = resolve(a_slot, &exists);
+    if (!path.has_value())
+    {
+        return loadResult::failure(*path.try_error());
+    }
+    if (!exists)
+    {
+        return loadResult::success(std::nullopt);
+    }
+    // 存在確認後の削除・権限変更は読み込み失敗として返し、初回起動と誤判定しない
+    auto bytes = m_files.read_all(*path.try_value(), m_maxBytes);
+    return bytes.has_value() ? loadResult::success(bytes.take_value()) : loadResult::failure(*bytes.try_error());
 }
 
 /// @brief ゲーム固有のスキーマには介入せず Byte 列を返す

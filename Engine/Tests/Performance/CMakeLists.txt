@@ -41,6 +41,16 @@ if(WIN32)
     list(APPEND taskPerformanceTargets CueM09FramePacingProbe CueSpikeTimingProbe CueSpikeEtwExport
         CueFrameControllerTimingProbe CueRenderOptimizationProbe)
     if(TARGET Cue.TracyXClient)
+        # 実際の Script と同じ回収境界を計測し、TracyX への依存はプローブ内に限定する
+        add_executable(CueManagedGcProbe EXCLUDE_FROM_ALL ManagedGcProbe.cpp)
+        target_link_libraries(CueManagedGcProbe PRIVATE Cue.Memory Cue.TracyXClient)
+        list(APPEND taskPerformanceTargets CueManagedGcProbe)
+
+        add_executable(CueCpuBudgetTimingProbe EXCLUDE_FROM_ALL CpuBudgetTimingProbe.cpp)
+        target_link_libraries(CueCpuBudgetTimingProbe PRIVATE Cue.Runtime Cue.Jobs Cue.Platform.Windows
+            Cue.CpuMemory Cue.Profiler Cue.TracyXClient)
+        list(APPEND taskPerformanceTargets CueCpuBudgetTimingProbe)
+
         add_executable(CueNativeScriptTimingProbe NativeScriptTimingProbe.cpp)
         target_link_libraries(CueNativeScriptTimingProbe PRIVATE Cue.SceneRuntime Cue.ScriptRuntime.Windows
             Cue.Platform.Windows Cue.Foundation.Windows Cue.TracyXClient)

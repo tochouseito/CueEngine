@@ -1,7 +1,10 @@
 # Native Process の所有を Windows Adapter に閉じ込める
 add_library(Cue.EditorIde.Windows STATIC Private/IdeProcess.cpp Private/WindowsIdeService.cpp)
 target_include_directories(Cue.EditorIde.Windows PUBLIC Public)
-target_link_libraries(Cue.EditorIde.Windows PUBLIC Cue.EditorIde PRIVATE Cue.Platform.Windows Cue.Foundation.Windows)
+target_link_libraries(Cue.EditorIde.Windows
+    PUBLIC Cue.EditorIde
+    PRIVATE Cue.Foundation Cue.Platform.Windows Cue.Foundation.Windows
+)
 target_compile_features(Cue.EditorIde.Windows PUBLIC cxx_std_20)
 if(MSVC)
     target_compile_options(Cue.EditorIde.Windows PRIVATE /utf-8)

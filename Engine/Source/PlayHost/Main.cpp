@@ -18,6 +18,7 @@
 #include <Assets/ResourceManager.h>
 #include <Assets/SpecularIbl.h>
 #include <EngineInstallation/EngineInstallation.h>
+#include <Foundation/Uuid.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <GameRuntime/GameSession.h>
 #include <GameRuntime/GameStartup.h>
@@ -25,6 +26,7 @@
 #include <Platform/Diagnostics.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Platform/Windows/WindowsPlatform.h>
+#include <Profiler/TransferTrace.h>
 #include <Runtime/FrameController.h>
 #include <Scene/Scene.h>
 #include <SceneRender/SceneHardware.h>
@@ -32,6 +34,7 @@
 #include <ScriptPlay/PlayServer.h>
 #include <ScriptRuntime/Windows/WindowsGameModule.h>
 #include <WindowsHost/GameFramePolicy.h>
+#include <WindowsHost/RuntimeSceneTextures.h>
 #include <WindowsHost/SceneAssets.h>
 #include <WindowsHost/SessionAudio.h>
 #include <WindowsHost/WindowsHost.h>
@@ -50,6 +53,7 @@ struct Options final
     bool isDebug = false;
     std::optional<cue::ScriptConfiguration> moduleConfiguration;
     std::optional<cue::Path> contentRoot;
+    std::string projectId;
 };
 
 /// @brief OS の Command Line 分割を利用し、未知引数・欠損値・重複を拒否する
@@ -150,6 +154,10 @@ cue::Result<Options> read_options()
             else
                 return cue::Result<Options>::failure(
                     {cue::ErrorCategory::InvalidArgument, "Play.module_configuration"});
+        }
+        else if (key == "--project-id" && options.projectId.empty() && cue::is_valid_uuid_text(text))
+        {
+            options.projectId = text;
         }
         else if (key == "--content-root" && !options.contentRoot)
         {
@@ -441,17 +449,18 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     const auto startSession = [&]() -> cue::Result<void>
     {
         refreshHardware(audio && audio->has_output());
+        cue::GameSaveConfig saves;
+        if (!a_options.projectId.empty())
+        {
+            saves = {installationFiles.try_value()->get(), a_options.projectId, cue::SaveDomain::Play};
+        }
         auto createdSession =
             cue::GameSession::create(*scene, module.take_value(),
-                                     [](std::uint32_t a_severity, std::string_view a_message)
+                                     [&a_server](const cue::ScriptDiagnostic &a_diagnostic)
                                      {
-                                         const auto level = a_severity == 0   ? cue::LogLevel::Info
-                                                            : a_severity == 1 ? cue::LogLevel::Warning
-                                                            : a_severity == 2 ? cue::LogLevel::Error
-                                                                              : cue::LogLevel::Fatal;
-                                         cue::report_log("GameScript", std::string(a_message).c_str(), level);
+                                         a_server.notify_log(a_diagnostic);
                                      }, resources.get(), {.jobs = parseJobs.get(), .hasPlayInspector = true}, std::move(inputActions),
-                                     std::move(audio), &display);
+                                     std::move(audio), &display, std::move(saves));
         if (!createdSession.has_value())
         {
             return cue::Result<void>::failure(*createdSession.try_error());
@@ -586,7 +595,12 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 }
                 return updated;
             },
-            [](std::uint64_t, std::stop_token) { return cue::Result<void>::success(); });
+            [](std::uint64_t a_frame, std::stop_token)
+            {
+                // Embedded Play は子側の描画提出がないため、同じ Frame 境界でプロセスの使用量を記録する
+                cue::trace_frame_activity(a_frame);
+                return cue::Result<void>::success();
+            });
         if (!registered.has_value())
         {
             return fail(a_server, *registered.try_error());
@@ -651,6 +665,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         // 最初の実装は Main と Update を同じ Owner に固定する。Render は所有 Snapshot だけ読む
         std::unique_ptr<cue::ISceneRenderer> renderer;
         cue::SceneAssets assets;
+        cue::RuntimeSceneTextures textures;
         cue::SceneRenderViews views;
         if (a_options.contentRoot)
         {
@@ -747,6 +762,18 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 views.diffuseIbl.reset();
                 views.hasPrefilteredSkybox = false;
                 views.specularIblIntensity = 0.0f;
+            }
+            const auto rejected = textures.budget_rejections();
+            auto bound = textures.prepare_frame(*renderer, assets.materials, *snapshot.try_value(), parseJobs.get(),
+                                                resources.get(),
+                                                [&](std::string_view a_id) { return session->sprite(a_id); });
+            if (!bound.has_value())
+            {
+                return cue::Result<void>::failure(*bound.try_error());
+            }
+            if (textures.budget_rejections() != rejected)
+            {
+                cue::report_log("Play", "GPU の Texture 予算を超えたため、既定の描画へ戻します", cue::LogLevel::Warning);
             }
             return renderer->publish_frame(a_frame.frameIndex, snapshot.take_value(), views);
         };

@@ -11,6 +11,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -47,6 +48,7 @@
 #include <Profiler/CpuZone.h>
 
 #include <Assets/BuiltinMesh.h>
+#include <Assets/ColliderGeometry.h>
 #include <Assets/ResourceManager.h>
 #include <Math/Transform.h>
 #include <Runtime/Components/MeshRendererComponent.h>
@@ -64,7 +66,7 @@ constexpr JPH::ObjectLayer k_triggerLayer = 2;
 constexpr JPH::ObjectLayer k_planarLayerOffset = 3;
 constexpr JPH::uint k_layerCount = 2 * k_planarLayerOffset;
 constexpr JPH::uint k_tempBytes = 4 * 1024 * 1024;
-constexpr float k_minDimension = 1.0e-4f;
+constexpr float k_minPlanarRotationLength = 1.0e-4f;
 constexpr float k_castSkin = 1.0e-3f;
 
 /// @brief XY 専用 Body と 3D Body を分離し、同じ空間の Moving だけを接触候補にする
@@ -566,9 +568,10 @@ struct BodyInput final
     float planarVisualDepth = 0.0f;
 };
 
-/// @brief World Transform と Component から Collider の寸法と中心を作る
+/// @brief 検証済みの World 寸法と剛体設定を Jolt の入力に変換する
 [[nodiscard]] Result<BodyInput> body_input(EntityHandle a_entity, const Pose &a_pose,
-                                           const ColliderComponent &a_collider, const RigidBodyComponent *a_rigidBody)
+                                           const ColliderComponent &a_collider, const ColliderGeometry &a_geometry,
+                                           const RigidBodyComponent *a_rigidBody)
 {
     BodyInput input;
     input.entity = a_entity;
@@ -593,25 +596,15 @@ struct BodyInput final
     }
 
     const auto &m = a_pose.matrix.values;
-    const auto scale = math::float3{std::hypot(m[0][0], m[0][1], m[0][2]), std::hypot(m[1][0], m[1][1], m[1][2]),
-                                    std::hypot(m[2][0], m[2][1], m[2][2])};
-    settings.halfExtents = {a_collider.halfExtents.x * scale.x, a_collider.halfExtents.y * scale.y,
-                            a_collider.halfExtents.z * scale.z};
-    const auto radiusScale = settings.shape == ColliderShape::Sphere ? (std::max)({scale.x, scale.y, scale.z})
-                                                                     : (std::max)(scale.x, scale.z);
-    settings.radius = a_collider.radius * radiusScale;
-    settings.halfHeight = a_collider.halfHeight * scale.y;
-    auto center = math::transform_point(a_collider.offset, a_pose.matrix);
-    if (!center.has_value())
-    {
-        return Result<BodyInput>::failure(*center.try_error());
-    }
+    settings.halfExtents = a_geometry.halfExtents;
+    settings.radius = a_geometry.radius;
+    settings.halfHeight = a_geometry.halfHeight;
     auto rotation = math::normalize(a_pose.rotation);
     if (!rotation.has_value())
     {
         return Result<BodyInput>::failure(*rotation.try_error());
     }
-    input.center = JPH::RVec3(to_jolt(*center.try_value()));
+    input.center = JPH::RVec3(to_jolt(a_geometry.center));
     input.rotation = to_jolt(*rotation.try_value());
     const auto origin = JPH::RVec3(m[3][0], m[3][1], m[3][2]);
     if (settings.shape == ColliderShape::Box2D)
@@ -619,8 +612,8 @@ struct BodyInput final
         const auto z = input.rotation.GetZ();
         const auto w = input.rotation.GetW();
         const auto length = std::hypot(z, w);
-        input.rotation = length > k_minDimension ? JPH::Quat(0, 0, z / length, w / length)
-                                                 : JPH::Quat::sIdentity();
+        input.rotation = length > k_minPlanarRotationLength ? JPH::Quat(0, 0, z / length, w / length)
+                                                            : JPH::Quat::sIdentity();
     }
     if (settings.shape == ColliderShape::Mesh)
     {
@@ -693,11 +686,10 @@ struct BodyInput final
     return JPH::MeshShapeSettings(std::move(vertices), std::move(triangles)).Create();
 }
 
-/// @brief Jolt の Shape を構築し、寸法不良は Body 作成前に拒否する
+/// @brief 検証済みの World 寸法から Jolt の Shape を構築する
 [[nodiscard]] Result<JPH::ShapeRefC> create_shape(const BodySettings &a_settings)
 {
     using shapeResult = Result<JPH::ShapeRefC>;
-    const auto positive = [](float a_value) { return std::isfinite(a_value) && a_value >= k_minDimension; };
     JPH::Shape::ShapeResult created;
     switch (a_settings.shape)
     {
@@ -705,26 +697,14 @@ struct BodyInput final
     case ColliderShape::Box2D:
     {
         const auto &size = a_settings.halfExtents;
-        if (!positive(size.x) || !positive(size.y) || !positive(size.z))
-        {
-            return shapeResult::failure({ErrorCategory::InvalidArgument, "Physics.collider.half_extents"});
-        }
         const float radius = (std::min)(0.05f, (std::min)({size.x, size.y, size.z}) * 0.25f);
         created = JPH::BoxShapeSettings(to_jolt(size), radius).Create();
         break;
     }
     case ColliderShape::Sphere:
-        if (!positive(a_settings.radius))
-        {
-            return shapeResult::failure({ErrorCategory::InvalidArgument, "Physics.collider.radius"});
-        }
         created = JPH::SphereShapeSettings(a_settings.radius).Create();
         break;
     case ColliderShape::Capsule:
-        if (!positive(a_settings.radius) || !positive(a_settings.halfHeight))
-        {
-            return shapeResult::failure({ErrorCategory::InvalidArgument, "Physics.collider.capsule_size"});
-        }
         created = JPH::CapsuleShapeSettings(a_settings.halfHeight, a_settings.radius).Create();
         break;
     case ColliderShape::Mesh:
@@ -819,6 +799,8 @@ class PhysicsSystem final : public PhysicsSimulation
         return description;
     }
 
+    /// @brief Script の start による移動前の中心を、最初の物理更新まで保持する
+    [[nodiscard]] Result<void> initialize(World &a_world) override;
     /// @brief 確定した時間だけ Jolt World を進め、接触を Owner Thread に返す
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
 
@@ -837,6 +819,9 @@ class PhysicsSystem final : public PhysicsSimulation
     [[nodiscard]] Result<void> add_impulse(World &a_world, EntityHandle a_entity, math::float3 a_impulse) override;
 
   private:
+    /// @brief 同期済みの親子姿勢と Collider の Offset から初回 Sweep の始点を確定する
+    [[nodiscard]] Result<void> remember_center(EntityHandle a_entity, const ColliderComponent &a_collider,
+                                               const TransformComponent &a_transform);
     /// @brief 初回のクエリを Script の start から呼べるよう Body を準備する
     [[nodiscard]] Result<void> prepare_query(World &a_world);
     /// @brief Entity の現在設定を集め、失効した Collider を識別する
@@ -870,12 +855,45 @@ class PhysicsSystem final : public PhysicsSimulation
     };
     std::vector<Force> m_forces;
     bool m_isStopped = false;
+    std::map<EntityHandle, math::float3, EntityLess> m_initialCenters;
     std::map<EntityHandle, BodyRecord, EntityLess> m_bodies;
     std::unique_ptr<PhysicsWorld> m_physics;
     std::vector<BodyInput> m_inputs;
     std::vector<ContactPair> m_previous;
     std::vector<CollisionEvent> m_events;
 };
+
+Result<void> PhysicsSystem::remember_center(EntityHandle a_entity, const ColliderComponent &a_collider,
+                                            const TransformComponent &a_transform)
+{
+    if (a_collider.isTrigger || m_initialCenters.contains(a_entity))
+    {
+        return Result<void>::success();
+    }
+    auto center = math::transform_point(a_collider.offset, a_transform.world_matrix());
+    if (!center.has_value())
+    {
+        return Result<void>::failure(*center.try_error());
+    }
+    m_initialCenters.emplace(a_entity, center.take_value());
+    return Result<void>::success();
+}
+
+Result<void> PhysicsSystem::initialize(World &a_world)
+{
+    // start 内の問い合わせですでに Body を登録した場合は、その位置を使う
+    if (m_physics)
+    {
+        return Result<void>::success();
+    }
+    return a_world.for_each<const RigidBodyComponent, const ColliderComponent, const TransformComponent>(
+        [&](EntityHandle a_entity, const RigidBodyComponent &a_body, const ColliderComponent &a_collider,
+            const TransformComponent &a_transform)
+        {
+            return a_body.motion == RigidBodyMotion::Kinematic ? remember_center(a_entity, a_collider, a_transform)
+                                                               : Result<void>::success();
+        });
+}
 
 Result<void> PhysicsSystem::update(World &a_world, const WorldUpdateContext &a_context)
 {
@@ -896,6 +914,7 @@ Result<void> PhysicsSystem::update(World &a_world, const WorldUpdateContext &a_c
     }
     if (!m_physics && m_inputs.empty())
     {
+        m_initialCenters.clear();
         m_forces.clear();
         return Result<void>::success();
     }
@@ -939,6 +958,7 @@ Result<void> PhysicsSystem::shutdown(World &)
 {
     // Jolt が BodyRecord を借用するため、物理 World を先に回収する
     m_physics.reset();
+    m_initialCenters.clear();
     m_bodies.clear();
     m_inputs.clear();
     m_previous.clear();
@@ -1243,7 +1263,8 @@ Result<void> PhysicsSystem::collect(World &a_world, std::uint64_t a_tick)
     m_inputs.clear();
     poseMap poses;
     return a_world.for_each<const ColliderComponent, const TransformComponent>(
-        [&](EntityHandle a_entity, const ColliderComponent &a_collider, const TransformComponent &) -> Result<void>
+        [&](EntityHandle a_entity, const ColliderComponent &a_collider,
+            const TransformComponent &a_transform) -> Result<void>
         {
             auto body = a_world.find_component<const RigidBodyComponent>(a_entity);
             if (!body.has_value())
@@ -1260,7 +1281,19 @@ Result<void> PhysicsSystem::collect(World &a_world, std::uint64_t a_tick)
                 // 移動剛体と子 Collider を別 Body にすると親の解決前の位置で接触する
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "Physics.collider.moving_parent"});
             }
-            auto input = body_input(a_entity, *pose.try_value(), a_collider, *body.try_value());
+            // 形状の再利用判定より前に検査し、最小寸法をわずかに下回った変更も拒否する
+            const auto geometry = resolve_collider_geometry(a_collider, pose.try_value()->matrix);
+            if (!geometry.has_value())
+            {
+                const auto id = a_world.object_id(a_entity);
+                if (!id.has_value())
+                {
+                    return Result<void>::failure(*id.try_error());
+                }
+                return Result<void>::failure({ErrorCategory::InvalidArgument,
+                    "Physics." + geometry.try_error()->operation + " object=" + std::string(*id.try_value())});
+            }
+            auto input = body_input(a_entity, *pose.try_value(), a_collider, *geometry.try_value(), *body.try_value());
             if (!input.has_value())
             {
                 return Result<void>::failure(*input.try_error());
@@ -1273,11 +1306,20 @@ Result<void> PhysicsSystem::collect(World &a_world, std::uint64_t a_tick)
                     return mesh;
                 }
             }
-            m_inputs.push_back(input.take_value());
             if (auto existing = m_bodies.find(a_entity); existing != m_bodies.end())
             {
                 existing->second.tick = a_tick;
             }
+            else if (input.try_value()->settings.motion == RigidBodyMotion::Kinematic)
+            {
+                // 実行中に追加された Scene や Prefab も、Local は既に移動先を指している
+                auto saved = remember_center(a_entity, a_collider, a_transform);
+                if (!saved.has_value())
+                {
+                    return saved;
+                }
+            }
+            m_inputs.push_back(input.take_value());
             return Result<void>::success();
         });
 }
@@ -1338,7 +1380,24 @@ Result<void> PhysicsSystem::sync_bodies(std::uint64_t a_tick)
         {
             layer = static_cast<JPH::ObjectLayer>(layer + k_planarLayerOffset);
         }
-        JPH::BodyCreationSettings settings(shape.try_value()->GetPtr(), input.center, input.rotation, motion, layer);
+        auto center = input.center;
+        if (input.settings.motion == RigidBodyMotion::Kinematic && !input.settings.isTrigger)
+        {
+            if (!record.id.IsInvalid())
+            {
+                // Scale 変更などで形状を作り直す場合も、直前の確定位置から移動する
+                center = bodies.GetPosition(record.id);
+            }
+            else if (const auto initial = m_initialCenters.find(input.entity); initial != m_initialCenters.end())
+            {
+                center = JPH::RVec3(to_jolt(initial->second));
+            }
+            if (input.settings.shape == ColliderShape::Box2D)
+            {
+                center.SetZ(0);
+            }
+        }
+        JPH::BodyCreationSettings settings(shape.try_value()->GetPtr(), center, input.rotation, motion, layer);
         if (input.settings.shape == ColliderShape::Box2D)
         {
             settings.mAllowedDOFs = JPH::EAllowedDOFs::Plane2D;
@@ -1378,6 +1437,7 @@ Result<void> PhysicsSystem::sync_bodies(std::uint64_t a_tick)
         }
         record.settings = input.settings;
     }
+    m_initialCenters.clear();
 
     // 移動可能な Body の Sweep は、今 Tick の Static 姿勢を設定してから行う
     for (const auto &input : m_inputs)
@@ -1389,6 +1449,11 @@ Result<void> PhysicsSystem::sync_bodies(std::uint64_t a_tick)
         const auto &record = m_bodies.find(input.entity)->second;
         bodies.SetPositionAndRotationWhenChanged(record.id, input.center, input.rotation,
                                                  JPH::EActivation::DontActivate);
+    }
+    // 初回の問い合わせでは始点を公開するだけで、移動と接触通知は物理更新に残す
+    if (a_tick == 0)
+    {
+        return Result<void>::success();
     }
     for (const auto &input : m_inputs)
     {

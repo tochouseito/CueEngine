@@ -6,6 +6,33 @@ namespace Cue.Packaging.Validation;
 /// <summary>製品と同じ Service を使い、実パッケージを専用 Root に導入して CLI まで接続する</summary>
 internal static class Program
 {
+    // 導入直後に検査し、起動やゲームのビルドで生成したファイルを同梱物と取り違えない
+    private static void check_script_tools(string a_engineRoot)
+    {
+        var compiler = Path.Combine(a_engineRoot, "Engine", "Source", "CueRuntime", "Compiler");
+        foreach (var name in new[] { "Compile.ps1", "Compiler.cs", "Contract.cs", "README.md" })
+        {
+            SafePaths.regular_file(Path.Combine(compiler, name));
+        }
+        var migration = Path.Combine(a_engineRoot, "Tools", "CueRuntimeMigration");
+        foreach (var name in new[] { "Common.ps1", "Migrate.ps1", "Restore.ps1", "README.md" })
+        {
+            SafePaths.regular_file(Path.Combine(migration, name));
+        }
+
+        // 配布用の実行ファイルは Bin/Editor に置き、開発 PC の出力と中間ファイルは除く
+        var bridge = Path.Combine(a_engineRoot, "Tools", "VisualStudioBridge");
+        SafePaths.regular_file(Path.Combine(bridge, "VisualStudioBridge.csproj"));
+        SafePaths.regular_file(Path.Combine(a_engineRoot, "Bin", "Editor", "VisualStudioBridge.exe"));
+        foreach (var name in new[] { "bin", "obj" })
+        {
+            if (Directory.Exists(Path.Combine(bridge, name)))
+            {
+                throw new InvalidDataException($"Unexpected build output in SDK: Tools/VisualStudioBridge/{name}");
+            }
+        }
+    }
+
     private static async Task<int> Main(string[] a_arguments)
     {
         try
@@ -28,6 +55,7 @@ internal static class Program
             var progress = new Progress<InstallProgress>(value => Console.WriteLine(value.Message));
             var engine = await installer.install_local_async(Path.Combine(releaseDirectory, verified.PackageFileName),
                 manifest, signature, progress, CancellationToken.None);
+            check_script_tools(engine.Root);
             foreach (var font in new[] { "Inter-VariableFont_opsz,wght.ttf", "NotoSansJP-VariableFont_wght.ttf",
                 "JetBrainsMono-VariableFont_wght.ttf", "MaterialSymbolsOutlined-VariableFont_FILL,GRAD,opsz,wght.ttf" })
             {
@@ -62,7 +90,7 @@ internal static class Program
                 createdAndValidated = true, sharedLeaseBlockedRemoval = true
             };
             HubStateStore.atomic_write(Path.Combine(root, "result.json"), JsonSerializer.SerializeToUtf8Bytes(result, HubStateStore.JsonOptions));
-            Console.WriteLine("Engine package installation, fonts, licenses, ProjectTool validation and use lease checks passed");
+            Console.WriteLine("Engine package installation, script tools, fonts, licenses, ProjectTool validation and use lease checks passed");
             return 0;
         }
         catch (Exception error)

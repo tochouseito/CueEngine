@@ -9,6 +9,7 @@
 
 #include <Foundation/Windows/UtfConversion.h>
 #include <Project/Project.h>
+#include <ProjectBuild/AssetPackage.h>
 
 #include "../Support/FileSystemProbe.h"
 #include "../Support/TemporaryFiles.h"
@@ -172,7 +173,8 @@ int test_success(cue::tests::TemporaryFiles &a_files, const FixturePaths &a_path
     const auto unknown = static_cast<cue::GameBuildConfiguration>(999);
     CHECK(cue::game_build_configuration_name(unknown).empty());
     CHECK(!cue::game_build_directory(a_project, unknown).has_value());
-    CHECK(!cue::load_game_build_artifacts(files, a_project, cue::GameBuildConfiguration::Development).has_value());
+    auto unbuilt = cue::load_game_build_artifacts(files, a_project, cue::GameBuildConfiguration::Development);
+    CHECK(!unbuilt.has_value() && cue::is_game_build_manifest_missing(*unbuilt.try_error()));
     return 0;
 }
 
@@ -236,6 +238,7 @@ int test_changed_artifacts(cue::IFileSystem &a_files, const FixturePaths &a_path
     CHECK(a_files.remove(a_paths.module).has_value());
     auto missing = cue::load_game_build_artifacts(a_files, a_project, cue::GameBuildConfiguration::Debug);
     CHECK(!missing.has_value() && missing.try_error()->category == cue::ErrorCategory::InvalidState);
+    CHECK(!cue::is_game_build_manifest_missing(*missing.try_error()));
     CHECK(write(a_files, a_paths.module, "abc"));
     return 0;
 }
@@ -272,6 +275,130 @@ int test_io(cue::IFileSystem &a_files, const FixturePaths &a_paths, const cue::P
     CHECK(hasChanged && !raced.has_value() && raced.try_error()->operation == "GameBuild.manifest_changed");
     CHECK(probe.writes == 0 && probe.saveCount == 0);
     CHECK(write(a_files, a_paths.manifest, k_manifestText));
+    return 0;
+}
+
+/// @brief UTF-8 の相対 Path、複数の直接参照元、未解決の指定の空欄を失わず読み取る
+int test_package_plan()
+{
+    using namespace cue;
+    const std::string scene = "4ca20000-0000-4000-8000-000000000001";
+    const std::string prefab = "4ca20000-0000-4000-8000-000000000002";
+    const std::string audio = "4ca20000-0000-4000-8000-000000000003";
+    const std::string missing = "4ca20000-0000-4000-8000-000000000004";
+    const auto plan =
+        parse_asset_package_plan("formatVersion=1\r\n" + prefab + "\t6\t0\t1\tautomatic\t\t扉.cueprefab\r\n" + scene +
+                                 "\t4\t0\t1\tautomatic\t\t../起動.cuescene\r\n" + audio + "\t8\t1\t1\tdependency\t" +
+                                 scene + "," + prefab + "\t音声/開く.wav\r\n" + missing + "\t2\t1\t0\tmissing\t\t");
+    CHECK(plan.has_value() && plan.try_value()->entries.size() == 4);
+    const auto &rows = plan.try_value()->entries;
+    CHECK(rows[0].assetId == scene && rows[1].assetId == prefab && rows[0].path == "../起動.cuescene" &&
+          !rows[0].isExplicit && rows[0].isIncluded);
+    CHECK(rows[2].assetId == audio && rows[2].kind == 8 && rows[2].isExplicit && rows[2].isIncluded &&
+          rows[2].reason == "dependency" && rows[2].path == "音声/開く.wav");
+    CHECK(rows[2].referrers.size() == 2 && rows[2].referrers[0] == scene && rows[2].referrers[1] == prefab);
+    CHECK(rows[3].isExplicit && !rows[3].isIncluded && rows[3].referrers.empty() && rows[3].path.empty());
+
+    CHECK(!parse_asset_package_plan("\xef\xbb\xbf"
+                                    "formatVersion=1\n")
+               .has_value());
+    CHECK(!parse_asset_package_plan("formatVersion=2\n").has_value());
+    CHECK(!parse_asset_package_plan("formatVersion=1\n\n").has_value());
+    const auto prefix = "formatVersion=1\n" + audio + "\t";
+    for (const auto *fields :
+         {"08\t0\t0\tunused\t\tx", "5\t0\t0\tunused\t\tx", "12\t0\t0\tunused\t\tx", "8\t2\t0\tunused\t\tx",
+          "8\t0\t-1\tunused\t\tx", "8\t0\t0\tother\t\tx", "8\t1\t0\tunused\t\tx", "8\t0\t1\texplicit\t\tx",
+          "8\t0\t0\tmissing\t\t", "4\t1\t1\tautomatic\t\tx", "8\t1\t0\tmissing\t", "8\t0\t0\tunused\t\t",
+          "8\t0\t0\tunused\t\tx\ty", "8\t0\t0\tunused\t\tC:/absolute", "8\t0\t1\tdependency\tbad-id\tx",
+          "8\t0\t0\tunused\t\t\xff"})
+    {
+        CHECK(!parse_asset_package_plan(prefix + fields).has_value());
+    }
+    CHECK(!parse_asset_package_plan(prefix + "8\t0\t1\tdependency\t" + scene + ",\tx").has_value());
+    CHECK(!parse_asset_package_plan(prefix + "8\t0\t1\tdependency\t" + scene + "," + scene + "\tx").has_value());
+    const auto row = audio + "\t8\t0\t0\tunused\t\tx\n";
+    const auto duplicate = parse_asset_package_plan("formatVersion=1\n" + row + row);
+    CHECK(!duplicate.has_value() && duplicate.try_error()->nativeCode == 3);
+    CHECK(!parse_asset_package_plan("formatVersion=1\n4CA" + row.substr(3)).has_value());
+    return 0;
+}
+
+/// @brief 明示指定のみを更新し、プレビュー後の外部編集・リンク・公開失敗で正本を失わない
+int test_package_inclusion(cue::IFileSystem &a_files, const FixturePaths &a_paths)
+{
+    using namespace cue;
+    const auto content = path(a_paths.root.join("Content"));
+    const auto manifest = path(content.join("PackageAssets.cueinclude"));
+    const std::string audio = "4ca20000-0000-4000-8000-000000000001";
+    const std::string scene = "4ca20000-0000-4000-8000-000000000002";
+    const std::string texture = "4ca20000-0000-4000-8000-000000000003";
+    const std::string header = "formatVersion=1\n";
+    const auto audioLine = "asset." + audio + "=8\n";
+    const auto textureLine = "asset." + texture + "=1\n";
+    const auto matches = [&](std::string_view a_expected)
+    {
+        const auto read = a_files.read_all(manifest);
+        return read.has_value() && !read.try_value()->empty() &&
+               std::string_view(reinterpret_cast<const char *>(read.try_value()->data()), read.try_value()->size()) ==
+                   a_expected;
+    };
+    const auto initial = parse_asset_package_plan(header + audio + "\t8\t0\t0\tunused\t\t音声.wav\n" + scene +
+                                                  "\t4\t0\t1\tautomatic\t\t起動.cuescene\n");
+    CHECK(initial.has_value());
+    const auto &plan = *initial.try_value();
+    ArtifactProbe probe(a_files);
+    CHECK(!set_package_inclusion(probe, content, plan, scene, true).has_value());
+    CHECK(!set_package_inclusion(probe, content, plan, texture, true).has_value());
+    CHECK(!set_package_inclusion(probe, path(content.join("Missing")), plan, audio, true).has_value());
+    CHECK(set_package_inclusion(probe, content, plan, audio, false).has_value() && probe.saveCount == 0);
+    CHECK(set_package_inclusion(probe, content, plan, audio, true).has_value() && probe.saveCount == 1);
+    CHECK(matches(header + audioLine));
+    const auto stale = set_package_inclusion(probe, content, plan, audio, true);
+    CHECK(!stale.has_value() && stale.try_error()->operation == "AssetPackage.manifest_changed");
+
+    const auto specified = parse_asset_package_plan(header + audio + "\t8\t1\t1\texplicit\t\t音声.wav\n");
+    CHECK(specified.has_value());
+    const auto &selected = *specified.try_value();
+    for (const auto &name : {manifest.filename(), content.filename(), a_paths.root.filename()})
+    {
+        probe.linkedName = name;
+        CHECK(!set_package_inclusion(probe, content, selected, audio, false).has_value());
+    }
+    probe.linkedName.clear();
+    probe.failRead = true;
+    CHECK(!set_package_inclusion(probe, content, selected, audio, false).has_value());
+    probe.failRead = false;
+    CHECK(probe.saveCount == 1 && matches(header + audioLine));
+    probe.failSave = true;
+    const auto failed = set_package_inclusion(probe, content, selected, audio, false);
+    CHECK(!failed.has_value() && failed.try_error()->operation == "Probe.replace_file" && matches(header + audioLine));
+    probe.failSave = false;
+    for (const auto &external : {header, header + audioLine + textureLine, header + "asset." + audio + "=9\n",
+                                 header + audioLine + audioLine, header + "asset." + audio + "=4\n",
+                                 header + "asset." + audio + "=08\n", header + audioLine + "\n", header + "unknown=x"})
+    {
+        CHECK(write(a_files, manifest, external));
+        CHECK(!set_package_inclusion(probe, content, selected, audio, false).has_value() && matches(external));
+    }
+    CHECK(probe.saveCount == 2);
+
+    // 収録対象が消えた指定は解除できる。併用中の旧指定は順序や改行形式によらず残す
+    for (const auto *reason : {"missing", "mismatch"})
+    {
+        const auto errors = parse_asset_package_plan(header + audio + "\t8\t1\t0\t" + reason + "\t\t\n" + texture +
+                                                     "\t1\t1\t1\tlegacy\t\tTexture.png\n");
+        CHECK(errors.has_value());
+        CHECK(write(a_files, manifest,
+                    "\xef\xbb\xbf"
+                    "formatVersion=1\r\nasset." +
+                        texture + "=1\r\nasset." + audio + "=8"));
+        CHECK(!set_package_inclusion(probe, content, *errors.try_value(), audio, true).has_value());
+        CHECK(set_package_inclusion(probe, content, *errors.try_value(), audio, false).has_value());
+        CHECK(matches(header + textureLine));
+    }
+    const auto legacy = parse_asset_package_plan(header + texture + "\t1\t1\t1\tlegacy\t\tTexture.png\n");
+    CHECK(legacy.has_value() && set_package_inclusion(probe, content, *legacy.try_value(), texture, false).has_value());
+    CHECK(matches(header));
     return 0;
 }
 
@@ -336,6 +463,14 @@ int wmain(int a_count, wchar_t **a_arguments)
         result = test_changed_artifacts(*files.files, paths, *project.try_value());
     if (!result)
         result = test_io(*files.files, paths, *project.try_value());
+    if (!result)
+    {
+        result = test_package_plan();
+    }
+    if (!result)
+    {
+        result = test_package_inclusion(*files.files, paths);
+    }
     if (!result)
         result = test_move_and_legacy(files, paths);
     return result;

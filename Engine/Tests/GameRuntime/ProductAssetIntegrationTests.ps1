@@ -66,6 +66,7 @@ formatVersion=1
 projectId=$projectId
 name=Product Asset Validation
 applicationName=ProductAssets
+scriptMode=cue-runtime
 sourceRoot=Source
 contentRoot=Content
 startupScene=Scenes/Startup.cuescene
@@ -81,14 +82,19 @@ streamingGpuTextureMiB=1
     [IO.File]::WriteAllText((Join-Path $source 'CMakeLists.txt'), 'cue_add_game_scripts(ProductAssetsGame)')
     [IO.File]::WriteAllText((Join-Path $source 'ScriptSources.cueide'), @"
 formatVersion=2
-script.test.StreamProductRoom=ProductAssetFixture.cpp
+script.test.StreamProductRoom=ProductAssetFixture.cs
 registration.test.StreamProductRoom=StreamProductRoom
-script.test.LeaveProductRoom=LeaveProductRoom.cpp
+script.test.LeaveProductRoom=LeaveProductRoom.cs
 registration.test.LeaveProductRoom=LeaveProductRoom
 "@)
-    foreach ($file in 'ProductAssetFixture.cpp', 'ProductAssetFixture.h', 'LeaveProductRoom.cpp')
+    foreach ($file in 'ProductAssetFixture.cs', 'LeaveProductRoom.cs')
     {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $source
+    }
+    $native = [IO.Directory]::CreateDirectory((Join-Path $source 'Native')).FullName
+    foreach ($file in 'ProductAssetFixture.h', 'StreamProductRoomProbe.h', 'LeaveProductRoomProbe.h')
+    {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $native
     }
 
     $identity = @'

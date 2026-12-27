@@ -21,6 +21,8 @@
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <ProjectBuild/Windows/WindowsGameBuildService.h>
 
+#include "Private/EditorMcpBridge.h"
+
 namespace
 {
 /// @brief Editor を生成した環境の Tool 配置を所有値へ変換する。起動 Shell の PATH を検索しない
@@ -88,12 +90,41 @@ cue::Result<cue::EditorLaunchOptions> read_launch_options()
 int report_startup_failure(const cue::Error &a_error)
 {
     cue::report_log_error("CueEditorHost project", a_error, cue::LogLevel::Error);
-    const auto message =
-        "Project could not be opened.\n" + a_error.operation + "\nNative code: " + std::to_string(a_error.nativeCode);
+    const std::string message = a_error.operation == "EditorHost.script_migration_required"
+        ? "This project uses legacy C++ scripts. Open it with its original SDK or migrate a copy with "
+          "Tools/CueRuntimeMigration/Migrate.ps1."
+        : "Project could not be opened.\n" + a_error.operation + "\nNative code: " + std::to_string(a_error.nativeCode);
     auto text = cue::utf8_to_utf16(message);
     MessageBoxW(nullptr, text.has_value() ? text.try_value()->c_str() : L"Project could not be opened.",
                 L"CueEngine Editor - Project", MB_OK | MB_ICONERROR);
     return 1;
+}
+
+/// @brief 初期化済み Editor の Frame 境界でだけ照会し、停止処理に入る前に Pipe を閉じる
+[[nodiscard]] cue::Result<void> run_editor_loop(cue::EditorHost &a_host, const cue::EditorLaunchOptions &a_options)
+{
+    // 起動時に指定した Session にだけ公開する。通常起動時は Pipe を作らない
+    cue::EditorMcpBridge bridge;
+    auto bridgeResult = bridge.initialize(a_options.mcpSession, a_options.isMcpControlAllowed);
+    if (!bridgeResult.has_value())
+    {
+        return bridgeResult;
+    }
+
+    while (true)
+    {
+        // Message Pump と採用 Frame の処理を一周期進める
+        auto stepResult = a_host.step();
+        if (!stepResult.has_value())
+        {
+            return cue::Result<void>::failure(*stepResult.try_error());
+        }
+        if (!*stepResult.try_value())
+        {
+            return cue::Result<void>::success();
+        }
+        bridge.poll(a_host);
+    }
 }
 
 /// @brief 実行失敗を保持して停止し、Cleanup の失敗も診断する
@@ -147,6 +178,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             if (!loaded.has_value())
                 return report_startup_failure(*loaded.try_error());
             project = loaded.take_value();
+            // 旧プロジェクトでは Scene の読み込みや作業ファイルの生成を始めない
+            if (project->descriptor().requires_script_migration())
+            {
+                return report_startup_failure(
+                    {cue::ErrorCategory::InvalidArgument, "EditorHost.script_migration_required"});
+            }
             if (project->descriptor().engineVersion &&
                 *project->descriptor().engineVersion != installation.try_value()->version)
                 return report_startup_failure(
@@ -195,20 +232,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             return stop_after_failure(host, *initResult.try_error());
         }
 
-        // メインループ。Close 要求が来るまで step() を繰り返す
-        while (true)
+        // Close 要求で通常終了し、通信の初期化失敗や Frame 失敗も同じ経路で回収する
+        auto loopResult = run_editor_loop(host, *options.try_value());
+        if (!loopResult.has_value())
         {
-            // Message Pump と採用 Frame の処理を一周期進める
-            auto stepResult = host.step();
-            if (!stepResult.has_value())
-            {
-                return stop_after_failure(host, *stepResult.try_error());
-            }
-            // 通常の Close 要求は失敗とせず Main Loop を終了する
-            if (!*stepResult.try_value())
-            {
-                break;
-            }
+            return stop_after_failure(host, *loopResult.try_error());
         }
 
         // GPU と Worker の停止を明示し、停止失敗も終了 Code に反映する

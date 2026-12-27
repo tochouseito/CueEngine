@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <memory_resource>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
@@ -10,6 +11,7 @@
 
 #include <Assets/BuiltinMesh.h>
 #include <Assets/ModelAsset.h>
+#include <Foundation/CpuMemory.h>
 #include <Foundation/ScopedFlag.h>
 #include <Foundation/Uuid.h>
 #include <Runtime/Components/TransformComponent.h>
@@ -22,6 +24,18 @@ namespace cue
 {
 namespace
 {
+/// @brief 編集を適用する前に保存用の本文を検証し、上限を超えた文書の場所を診断に残す
+Result<std::string> serialize_document(const auto &a_definition, const Path *a_file)
+{
+    auto text = a_definition.serialize();
+    if (auto *error = text.try_error(); error && error->operation == "Scene.serialize.size")
+    {
+        error->operation += ": " + (a_file ? a_file->utf8() : std::string("Untitled")) + " > " +
+                            std::to_string(Scene::k_maxFileBytes) + " bytes";
+    }
+    return text;
+}
+
 /// @brief 名前と属性の正本から Object の位置を検索する
 std::size_t find_object(const SceneDescriptor &a_scene, std::string_view a_id) noexcept
 {
@@ -40,9 +54,11 @@ std::vector<bool> subtree_mask(const Scene &a_scene, std::size_t a_root, const S
     const auto count = objects.size();
     const auto parents = a_scene.parents();
     std::vector<bool> included(count, false);
-    std::vector<std::size_t> firstChild(count, count);
-    std::vector<std::size_t> nextSibling(count, count);
-    std::vector<std::size_t> pending;
+    // Undo に渡す選択結果から、部分木を辿る間だけ必要な隣接リストを分離する
+    CpuScratch scratch(CpuMemoryUse::Editor);
+    std::pmr::vector<std::size_t> firstChild(count, count, scratch.resource());
+    std::pmr::vector<std::size_t> nextSibling(count, count, scratch.resource());
+    std::pmr::vector<std::size_t> pending(scratch.resource());
     for (std::size_t index = 0; index < count; ++index)
     {
         if (index == a_root || (a_selection && a_selection->is_selected(objects[index].objectId)))
@@ -198,7 +214,8 @@ Result<std::unique_ptr<EditorApplication>> EditorApplication::create(std::option
             }
             a_initialScene = created.take_value();
         }
-        auto text = a_initialScene->serialize();
+        const auto &file = app->m_config.sceneFile;
+        auto text = serialize_document(*a_initialScene, file ? &*file : nullptr);
         if (!text.has_value())
         {
             return AppResult::failure(*text.try_error());
@@ -447,7 +464,7 @@ Result<void> EditorApplication::apply_scene_structure(SceneDescriptor a_descript
     {
         return Result<void>::failure(*scene.try_error());
     }
-    auto text = scene.try_value()->serialize();
+    auto text = serialize_document(*scene.try_value(), m_document->file());
     if (!text.has_value())
     {
         return Result<void>::failure(*text.try_error());
@@ -647,7 +664,7 @@ Result<void> EditorApplication::open_scene(IFileSystem &a_files, const Path &a_f
         {
             return Result<void>::failure(*scene.try_error());
         }
-        auto text = scene.try_value()->serialize();
+        auto text = serialize_document(*scene.try_value(), path.try_value());
         if (!text.has_value())
         {
             return Result<void>::failure(*text.try_error());
@@ -692,7 +709,7 @@ Result<void> EditorApplication::restore_scene(Scene a_scene, std::optional<Path>
     const ScopedFlag mutation(m_isMutating);
     try
     {
-        auto text = a_scene.serialize();
+        auto text = serialize_document(a_scene, a_original ? &*a_original : nullptr);
         if (!text.has_value())
         {
             return Result<void>::failure(*text.try_error());
@@ -753,7 +770,7 @@ Result<void> EditorApplication::capture_initial_scene_file(IFileSystem &a_files)
         {
             return Result<void>::failure(*scene.try_error());
         }
-        auto text = scene.try_value()->serialize();
+        auto text = serialize_document(*scene.try_value(), target.try_value());
         if (!text.has_value())
         {
             return Result<void>::failure(*text.try_error());
@@ -858,7 +875,7 @@ Result<FileSaveOutcome> EditorApplication::save_scene(IFileSystem &a_files, cons
             {
                 return Result<FileSaveOutcome>::failure(*prefab.try_error());
             }
-            const auto text = prefab.try_value()->serialize();
+            const auto text = serialize_document(*prefab.try_value(), &*savedPath);
             if (!text.has_value())
             {
                 return Result<FileSaveOutcome>::failure(*text.try_error());
@@ -955,7 +972,7 @@ Result<FileSaveOutcome> EditorApplication::create_prefab(IFileSystem &a_files, c
         {
             return SaveResult::failure(*prefab.try_error());
         }
-        const auto text = prefab.try_value()->serialize();
+        const auto text = serialize_document(*prefab.try_value(), path.try_value());
         if (!text.has_value())
         {
             return SaveResult::failure(*text.try_error());
@@ -1026,7 +1043,7 @@ Result<void> EditorApplication::place_prefab(IFileSystem &a_files, const Path &a
         const auto &prefabDescriptor = prefab.try_value()->objects().descriptor();
         const auto &objects = prefabDescriptor.objects;
         auto descriptor = m_document->scene().descriptor();
-        std::unordered_map<std::string_view, std::string> ids;
+        std::pmr::unordered_map<std::string_view, std::string> ids(cpu_memory_resource(CpuMemoryUse::Editor));
         ids.reserve(objects.size());
         for (const auto &object : objects)
         {
@@ -1662,7 +1679,7 @@ Result<void> EditorApplication::change_transform(std::string_view a_id, const ma
     {
         return Result<void>::failure(*scene.try_error());
     }
-    auto text = scene.try_value()->serialize();
+    auto text = serialize_document(*scene.try_value(), m_document->file());
     if (!text.has_value())
     {
         return Result<void>::failure(*text.try_error());
@@ -2011,7 +2028,7 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
             const bool isGeometryChanged = object.mesh->assetId != mesh->assetId ||
                                            object.mesh->modelMeshIndex != mesh->modelMeshIndex;
             if (!isGeometryChanged && object.mesh->animation == mesh->animation &&
-                object.mesh->locomotion == mesh->locomotion)
+                object.mesh->locomotion == mesh->locomotion && object.mesh->animationMarkers == mesh->animationMarkers)
             {
                 return Result<void>::success();
             }
@@ -2351,7 +2368,7 @@ Result<void> EditorApplication::set_scripts(std::string_view a_objectId, std::ve
         {
             return Result<void>::failure(*scene.try_error());
         }
-        auto text = scene.try_value()->serialize();
+        auto text = serialize_document(*scene.try_value(), m_document->file());
         if (!text.has_value())
         {
             return Result<void>::failure(*text.try_error());

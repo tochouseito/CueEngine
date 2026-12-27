@@ -47,10 +47,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private string m_projectName = "MyGame";
     public string ProjectName { get => m_projectName; set { set(ref m_projectName, value); changed(nameof(ProjectCreationPath)); } }
     public string ApplicationName { get; set; } = "MyGame";
-    public IReadOnlyList<KeyValuePair<ProjectScriptMode, string>> ScriptModes { get; } =
-        [new(ProjectScriptMode.NativeCpp, "C++（ネイティブ）")];
-    private ProjectScriptMode? m_selectedScriptMode = ProjectScriptMode.NativeCpp;
-    public ProjectScriptMode? SelectedScriptMode { get => m_selectedScriptMode; set { set(ref m_selectedScriptMode, value); refresh_commands(); } }
     private string m_projectDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
     public string ProjectDirectory { get => m_projectDirectory; set { set(ref m_projectDirectory, value); changed(nameof(ProjectCreationPath)); } }
     /// <summary>入力と同じ規則で作成先を表示し、名前や親 Directory の編集に追従する</summary>
@@ -161,15 +157,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         CreateProject = command(async token =>
         {
             var engine = SelectedCreationEngine ?? throw new InvalidOperationException("使用する Engine を選択してください");
-            var scriptMode = SelectedScriptMode ?? throw new InvalidOperationException("スクリプト方式を選択してください");
             var directory = ProjectService.project_directory(ProjectDirectory, ProjectName);
             var created = await new ProjectService(m_store).create_async(engine, directory, ProjectName,
-                ApplicationName, token, scriptMode);
+                ApplicationName, token);
             reload();
+            // 同じバージョンのローカル版と導入版がある場合も、作成に使った Editor で開く。
+            SelectedEngine = Engines.FirstOrDefault(item => item.Id == engine.Id);
             SelectedProject = Projects.FirstOrDefault(item => item.ProjectFile == created.ProjectFile);
             IsProjectCreationOpen = false;
             Status = "Project を作成しました。一覧から Editor で開けます";
-        }, () => SelectedCreationEngine != null && SelectedScriptMode.HasValue);
+        }, () => SelectedCreationEngine != null);
         ShowProjectCreation = command(_ => { IsProjectCreationOpen = true; return Task.CompletedTask; });
         HideProjectCreation = command(_ => { IsProjectCreationOpen = false; return Task.CompletedTask; });
         OpenProject = command(async token =>

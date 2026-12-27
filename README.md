@@ -1,5 +1,7 @@
 # CueEngine
 
+[完成度向上ロードマップ](Docs/Roadmap.md)に、CueRuntimeへの基礎機能の移管、CPUメモリ管理の共通化、ゲームスクリプトの移行計画をまとめている。
+
 CueHub のダウンロードと導入ガイドの公開サイトは [Website](Website/README.md) で管理する。
 
 ログの Module 構成、保存先、Visual Studio デバッグ出力と停止契約は [Logging](Engine/Documents/Logging.md) を参照する。

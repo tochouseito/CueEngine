@@ -29,12 +29,14 @@ file(MAKE_DIRECTORY "${taskGame}/Source" "${taskGame}/Content/Scenes")
 file(READ "${CUE_SOURCE_ROOT}/Engine/Version.json" taskVersionJson)
 string(JSON taskVersion GET "${taskVersionJson}" version)
 file(WRITE "${taskGame}/GameConfiguration.cueproj"
-    "formatVersion=2\nprojectId=6a533c49-d416-47ea-98c1-026822b1e6ed\nname=Game Configuration Fixture\napplicationName=GameConfigurationFixture\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=CueGameConfigFixture\nengineVersion=${taskVersion}\n")
-# Production SDK の同じ Module Adapter を各 CRT / 最適化設定で生成する。元 Fixture は変更しない
-file(COPY_FILE "${CUE_SOURCE_ROOT}/Engine/Tests/Script/PlayFailureGame.cpp" "${taskGame}/Source/Game.cpp")
-file(WRITE "${taskGame}/Source/CMakeLists.txt" [=[
-cue_add_game_module(CueGameConfigFixture SOURCES "${PROJECT_SOURCE_DIR}/Source/Game.cpp")
-]=])
+    "formatVersion=2\nprojectId=6a533c49-d416-47ea-98c1-026822b1e6ed\nname=Game Configuration Fixture\napplicationName=GameConfigurationFixture\nscriptMode=cue-runtime\nsourceRoot=Source\ncontentRoot=Content\nstartupScene=Scenes/Start.cuescene\ngameTarget=CueGameConfigFixture\nengineVersion=${taskVersion}\n")
+# 同じ CueRuntime の型を各 CRT / 最適化設定で独立に生成する
+file(COPY_FILE "${CUE_SOURCE_ROOT}/Engine/Tests/Script/ConfigurationProbe.cs" "${taskGame}/Source/ConfigurationProbe.cs")
+file(MAKE_DIRECTORY "${taskGame}/Source/Native")
+file(COPY_FILE "${CUE_SOURCE_ROOT}/Engine/Tests/Script/ConfigurationProbe.h" "${taskGame}/Source/Native/ConfigurationProbe.h")
+file(WRITE "${taskGame}/Source/ScriptSources.cueide"
+    "formatVersion=2\nscript.test.Failure=ConfigurationProbe.cs\nregistration.test.Failure=ConfigurationProbe\n")
+file(WRITE "${taskGame}/Source/CMakeLists.txt" "cue_add_game_scripts(CueGameConfigFixture)\n")
 file(WRITE "${taskGame}/Content/Scenes/Start.cuescene"
     "formatVersion=1\nsceneId=8d94c2b1-9b6a-435c-ade7-c01f473c3951\nname=Game Configuration Fixture\n")
 file(WRITE "${taskGame}/CMakeLists.txt" [=[

@@ -12,6 +12,7 @@
 #include <imgui_internal.h>
 
 #include <Editor/EditorApplication.h>
+#include <ProjectBuild/AssetPackage.h>
 
 namespace
 {
@@ -201,6 +202,11 @@ int main()
     CHECK(activate(*ui, app->document(), display, *panel, "GPU texture budget (MiB)").has_value());
     io.AddInputCharactersUTF8("384");
     CHECK(frame(*ui, app->document(), display).has_value());
+    // 数値入力にフォーカスが残ると NavActivate を受け取れないため、Enter で確定してから Combo を開く
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CHECK(frame(*ui, app->document(), display).has_value());
     CHECK(activate(*ui, app->document(), display, *panel, "Lighting###AppLighting").has_value());
     // Popup は初回 Frame で寸法を計測してから配置するため、最終座標を待つ
     CHECK(frame(*ui, app->document(), display).has_value());
@@ -270,6 +276,92 @@ int main()
         display.isBuildConfirmationRequested = false;
         CHECK(frame(*ui, app->document(), display).has_value());
     }
+    // 初回の解析とエラー後の再試行は明示要求に限定し、処理中に重複させない
+    display.build.canRefreshAssetPlan = true;
+    auto analyze = activate(*ui, app->document(), display, *panel, "###OpenAssetPackage");
+    CHECK(is_action(analyze, cue::EditorActionKind::RefreshAssetPlan));
+    auto *package = ImGui::FindWindowByName("###AssetPackage");
+    CHECK(package && package->Active);
+    display.build.isAssetPlanBusy = true;
+    auto busy = activate(*ui, app->document(), display, *package, "###RefreshAssetPlan");
+    CHECK(busy.has_value() && busy.try_value()->empty() && draws_progress(*package));
+    display.build.isAssetPlanBusy = false;
+    display.build.assetPlanError = "Invalid path 100% test";
+    auto failed = frame(*ui, app->document(), display);
+    CHECK(failed.has_value() && failed.try_value()->empty() && !draws_progress(*package));
+    auto retry = activate(*ui, app->document(), display, *package, "###RefreshAssetPlan");
+    CHECK(is_action(retry, cue::EditorActionKind::RefreshAssetPlan));
+    display.build.assetPlanError = {};
+
+    // 借用した一覧は変更せず、収録対象の ID と明示指定だけを Host に渡す
+    cue::AssetPackagePlan plan;
+    plan.entries = {{"10000000-0000-4000-8000-000000000001", 3, false, false, "unused", {}, "Models/Hero.fbx"},
+                    {"10000000-0000-4000-8000-000000000002", 8, false, false, "unused", {}, "Audio/Fire.wav"},
+                    {"10000000-0000-4000-8000-000000000003", 1, false, true, "legacy", {}, "Textures/Tree.png"}};
+    display.build.assetPlan = &plan;
+    ++display.build.assetPlanRevision;
+    CHECK(frame(*ui, app->document(), display).has_value());
+    const auto toggle = [&](const cue::AssetPackageEntry &a_entry)
+    {
+        const auto seed = ImHashStr(a_entry.assetId.c_str(), 0, package->ID);
+        ImGui::ActivateItemByID(ImHashStr("###PackageExplicit", 0, seed));
+        return frame(*ui, app->document(), display);
+    };
+    auto &first = plan.entries.front();
+    auto add = toggle(first);
+    CHECK(is_action(add, cue::EditorActionKind::SetPackageInclusion));
+    CHECK(add.try_value()->front().packageAssetId == first.assetId && add.try_value()->front().includeInPackage);
+    CHECK(!first.isExplicit && !first.isIncluded);
+    first.isExplicit = true;
+    first.path.clear();
+    for (const auto *reason : {"missing", "mismatch"})
+    {
+        first.reason = reason;
+        ++display.build.assetPlanRevision;
+        auto remove = toggle(first);
+        CHECK(is_action(remove, cue::EditorActionKind::SetPackageInclusion));
+        CHECK(remove.try_value()->front().packageAssetId == first.assetId &&
+              !remove.try_value()->front().includeInPackage);
+        CHECK(first.isExplicit);
+    }
+    first.kind = 4;
+    first.isExplicit = false;
+    first.isIncluded = true;
+    first.reason = "automatic";
+    first.path = "Scenes/Startup.cuescene";
+    ++display.build.assetPlanRevision;
+    auto automatic = toggle(first);
+    CHECK(automatic.has_value() && automatic.try_value()->empty());
+
+    // 大文字小文字を区別せずパスを検索し、件数やアドレスが変わらない再解析でも対象を再選択する
+    display.language = cue::EditorLanguage::Japanese;
+    CHECK(activate(*ui, app->document(), display, *package, "##PackageSearch").has_value());
+    io.AddInputCharactersUTF8("fIRE");
+    CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CHECK(frame(*ui, app->document(), display).has_value());
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CHECK(frame(*ui, app->document(), display).has_value());
+    auto &audio = plan.entries[1];
+    auto includeAudio = toggle(audio);
+    CHECK(is_action(includeAudio, cue::EditorActionKind::SetPackageInclusion));
+    CHECK(includeAudio.try_value()->front().packageAssetId == audio.assetId);
+    auto &texture = plan.entries[2];
+    audio.path = "Audio/Bell.wav";
+    texture.path = "Textures/Fire.png";
+    texture.referrers.push_back(first.assetId);
+    ++display.build.assetPlanRevision;
+    auto includeTexture = toggle(texture);
+    CHECK(is_action(includeTexture, cue::EditorActionKind::SetPackageInclusion));
+    CHECK(includeTexture.try_value()->front().packageAssetId == texture.assetId);
+    CHECK(includeTexture.try_value()->front().includeInPackage && !texture.isExplicit && texture.isIncluded);
+    display.build.canRefreshAssetPlan = false;
+    auto disabled = toggle(texture);
+    CHECK(disabled.has_value() && disabled.try_value()->empty());
+    display.build.assetPlan = nullptr;
+    ui->reset_project();
+    CHECK(frame(*ui, app->document(), display).has_value());
+    CHECK(!package->Active);
     auto unchanged = app->document().scene().serialize();
     CHECK(unchanged.has_value() && *unchanged.try_value() == *original.try_value());
     CHECK(app->document().is_dirty());

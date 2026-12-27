@@ -186,10 +186,16 @@ int wmain(int a_count, wchar_t **a_arguments)
             return 1;
         }
         const auto scriptMode = hasExplicitScriptMode ? cue::parse_project_script_mode(scriptModeArgument->second)
-                                                       : std::optional{cue::ProjectScriptMode::NativeCpp};
+                                                       : std::optional{cue::ProjectScriptMode::CueRuntime};
         if (!scriptMode)
         {
             respond(false, {}, "ProjectTool.script_mode");
+            return 1;
+        }
+        // 新規作成は開発版と配布版で共通にする。既存 Project の validate は復旧用に維持する
+        if (*scriptMode != cue::ProjectScriptMode::CueRuntime)
+        {
+            respond(false, {}, "ProjectTool.cue_runtime_required");
             return 1;
         }
         auto directory = cue::Path::create(values["--directory"]);
@@ -203,12 +209,18 @@ int wmain(int a_count, wchar_t **a_arguments)
         }
         cue::ProjectCreateDesc descriptor{
             directory.take_value(), values["--name"], values["--application-name"], values["--engine-version"],
-            values["--template"] == "RotateCube" ? cue::ProjectTemplate::RotateCube : cue::ProjectTemplate::Empty3D,
-            *scriptMode};
+            values["--template"] == "RotateCube" ? cue::ProjectTemplate::RotateCube : cue::ProjectTemplate::Empty3D};
         auto result = cue::create_project(*files, *templates.try_value(), descriptor, cue::create_windows_uuid);
         if (!result.has_value())
         {
-            respond(false, {}, result.try_error()->operation);
+            // OS の失敗を識別できるようにし、通常の引数・検証エラーは従来の識別名を保つ
+            const auto &error = *result.try_error();
+            auto message = error.operation;
+            if (error.nativeCode != 0)
+            {
+                message += " (nativeCode=" + std::to_string(error.nativeCode) + ")";
+            }
+            respond(false, {}, message);
             return 1;
         }
         respond(true, *result.try_value(), "Created");

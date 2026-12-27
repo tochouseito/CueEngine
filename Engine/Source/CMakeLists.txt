@@ -1,5 +1,8 @@
+# 計測の選択を構成側で完結させ、下位の Memory が Profiler や Client を参照しないようにする
+include("${PROJECT_SOURCE_DIR}/cmake/CueTracyX.cmake")
+include("${PROJECT_SOURCE_DIR}/cmake/CueRuntime.cmake")
+cue_add_runtime("${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 add_subdirectory(Foundation)
-add_subdirectory(Memory)
 add_subdirectory(ScriptData)
 add_subdirectory(Math)
 add_subdirectory(RenderData)
@@ -54,7 +57,7 @@ if(WIN32)
         WindowsHost/Main.cpp
     )
 
-    target_link_libraries(CueWindowsHost PRIVATE Cue.WindowsHost Cue.Platform.Windows Cue.EngineInstallation)
+    target_link_libraries(CueWindowsHost PRIVATE Cue.Platform Cue.WindowsHost Cue.Platform.Windows Cue.EngineInstallation)
 
     # 構成別の実行 File を同じ配置規則で出力する
     set_target_properties(CueWindowsHost PROPERTIES

@@ -50,6 +50,7 @@
 #include <RenderData/SkeletalAnimationData.h>
 #include <Scene/Scene.h>
 #include <SceneRuntime/RenderSceneExtraction.h>
+#include <WindowsHost/RuntimeSceneTextures.h>
 #include <WindowsHost/SceneAssets.h>
 
 #include "../Support/MeshOrderGeometry.h"
@@ -3978,6 +3979,7 @@ enum class RendererTest
     FilterViews,
     FilterModern,
     FilterMesh,
+    ScriptTexture,
 };
 
 /// @brief 対応と報告された機能だけ PSO の生成を拒否し、残りの生成・回収は実際の Manager に委ねる
@@ -4128,7 +4130,8 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     const bool testsMeshFilters = a_test == RendererTest::FilterMesh;
     const bool testsModernFilters = a_test == RendererTest::FilterModern;
     const bool testsMeshletStats = a_test == RendererTest::Overdraw && a_adapter != cue::dx12::AdapterSelection::Warp;
-    const bool usesEditorRenderer = a_test == RendererTest::GpuOcclusionCells || testsDebugViews ||
+    const bool usesEditorRenderer = a_test == RendererTest::GpuOcclusionCells || a_test == RendererTest::ScriptTexture ||
+                                    testsDebugViews ||
                                     testsMeshFilters || testsMeshletStats || a_rayPost;
     auto rendererResult = usesEditorRenderer
         ? cue::create_scene_renderer(*backend, cube.try_value())
@@ -4275,6 +4278,15 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
         CHECK(renderer->publish_frame(a_frame, std::move(a_snapshot)).has_value());
         return record(a_frame);
     };
+    const auto waitForTextureCopy = [&]() -> bool
+    {
+        // SwapChain が Graphics Queue を保持している間も、転送に使った Copy Queue の Fence は待てる
+        auto acquired = backend->get_queue_pool()->acquire(cue::QueueType::Copy);
+        CHECK(acquired.has_value());
+        auto &queue = static_cast<cue::dx12::DX12GpuCommandQueue &>(**acquired.try_value());
+        const auto completed = queue.wait_for_fence_for(queue.latest_fence_value(), std::chrono::seconds(5));
+        return completed.has_value() && *completed.try_value();
+    };
     cue::math::floatTransform cameraTransform;
     cameraTransform.position.z = 3;
     auto view = cue::math::view_from_transform(cameraTransform);
@@ -4284,7 +4296,50 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     base.objects.push_back({cue::math::float4x4::identity(), std::string(cue::k_cubeMeshId)});
     if (isLightTest)
     {
-        if (a_test == RendererTest::SpotLights)
+        if (a_test == RendererTest::ScriptTexture)
+        {
+            // 保存した青の Material に Script から赤、緑を上書きし、解除後は青に戻す
+            auto red = std::make_shared<cue::TextureResource>();
+            red->assetId = "c08f72c8-6561-48e8-a400-a84c034544f1";
+            red->data.width = 1;
+            red->data.height = 1;
+            red->data.bytes = {std::byte{255}, std::byte{0}, std::byte{0}, std::byte{255}};
+            auto green = std::make_shared<cue::TextureResource>(*red);
+            green->assetId = "c08f72c8-6561-48e8-a400-a84c034544f2";
+            std::swap(green->data.bytes[0], green->data.bytes[1]);
+            auto blue = std::make_shared<cue::TextureResource>(*red);
+            blue->assetId = "c08f72c8-6561-48e8-a400-a84c034544f3";
+            std::swap(blue->data.bytes[0], blue->data.bytes[2]);
+            const std::array materials{cue::SceneMaterialDesc{"material-blue", {1, 1, 1, 1}, blue}};
+            base.objects.front().materialId = materials.front().assetId;
+            cue::RuntimeSceneTextures overrides;
+            CHECK(overrides.replace_scene_assets(*renderer, {}, materials, false).has_value());
+            const auto verifyOverride = [&](std::uint64_t a_frame,
+                                            const std::shared_ptr<const cue::TextureResource> &a_image,
+                                            const std::array<unsigned char, 4> &a_expected) -> bool
+            {
+                auto source = base;
+                source.objects.front().textureOverride = a_image;
+                auto waiting = source;
+                auto pending = overrides.prepare_frame(*renderer, materials, waiting, nullptr);
+                CHECK(pending.has_value() && !*pending.try_value() && !waiting.objects.front().textureOverride &&
+                      waiting.objects.front().materialId == materials.front().assetId);
+                CHECK(waitForTextureCopy());
+                auto ready = overrides.prepare_frame(*renderer, materials, source, nullptr);
+                CHECK(ready.has_value() && *ready.try_value() == static_cast<bool>(a_image) &&
+                      !source.objects.front().textureOverride);
+                cue::SceneRenderViews views{true, true, *base.camera};
+                CHECK(renderer->publish_frame(a_frame, std::move(source), views).has_value() && record(a_frame));
+                CHECK(check_pixel(capture.center(), a_expected));
+                CHECK(check_pixel(secondary.center(), a_expected));
+                return true;
+            };
+            CHECK(verifyOverride(0, red, {255, 0, 0, 255}));
+            CHECK(verifyOverride(1, green, {0, 255, 0, 255}));
+            CHECK(verifyOverride(2, nullptr, {0, 0, 255, 255}));
+            CHECK(renderer->texture_usage().residentCount == 1);
+        }
+        else if (a_test == RendererTest::SpotLights)
         {
             CHECK(verify_forward_spot_lights(*renderer, capture, secondary, std::move(base), cameraTransform, record));
         }
@@ -5180,16 +5235,6 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
         auto &queue = static_cast<cue::dx12::DX12GpuCommandQueue &>(**acquired.try_value());
         CHECK(SUCCEEDED(queue.command_queue()->Wait(gate.fence.Get(), 1)));
     }
-    const auto waitForTextureCopy = [&]() -> bool
-    {
-        // SwapChain が Graphics Queue を保持している間も、転送に使った Copy Queue の Fence は待てる
-        auto acquired = backend->get_queue_pool()->acquire(cue::QueueType::Copy);
-        CHECK(acquired.has_value());
-        auto &queue = static_cast<cue::dx12::DX12GpuCommandQueue &>(**acquired.try_value());
-        const auto completed = queue.wait_for_fence_for(queue.latest_fence_value(), std::chrono::seconds(5));
-        return completed.has_value() && *completed.try_value();
-    };
-
     std::weak_ptr<const cue::TextureResource> streamedLifetime;
     auto streamedFrame = base;
     {
@@ -6854,6 +6899,12 @@ int wmain(int a_count, wchar_t **a_args)
     }
     if (a_count != 2)
         return 2;
+    if (std::wstring_view{a_args[1]} == L"--script-texture" || std::wstring_view{a_args[1]} == L"--script-texture-hardware")
+    {
+        const auto adapter = std::wstring_view{a_args[1]} == L"--script-texture" ? cue::dx12::AdapterSelection::Warp :
+            cue::dx12::AdapterSelection::HardwarePreferred;
+        return verify_scene_renderer(nullptr, RendererTest::ScriptTexture, adapter) ? 0 : 1;
+    }
     if (std::wstring_view{a_args[1]} == L"--filter-modern")
     {
         return verify_scene_renderer(nullptr, RendererTest::FilterModern) ? 0 : 1;

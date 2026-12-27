@@ -1,6 +1,7 @@
 #include <EditorHost/EditorHost.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -8,10 +9,15 @@
 #include <thread>
 #include <utility>
 
+#include <Assets/AssetCatalog.h>
+#include <Assets/TextureData.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12RenderDevice.h>
+#include <Foundation/CpuMemory.h>
+#include <WindowsHost/SceneAssets.h>
 
 #include "../Support/RotateCubeCamera.h"
+#include "../Support/TemporaryFiles.h"
 
 namespace
 {
@@ -321,6 +327,67 @@ int test_decal_play(const cue::Path &a_executable, const cue::Path &a_module)
     return 0;
 }
 
+/// @brief 実 DLL が要求を解放した後も、Play から届く ID で親が二次元画像を復元し、解除を観測できる
+int test_texture_play(const cue::Path &a_executable, const cue::Path &a_module)
+{
+    constexpr std::string_view k_textureId = "7a3a1152-2731-4c41-a283-1357d83f31ed";
+    constexpr std::string_view k_scriptId = "6c78eb99-aee8-4602-9fba-66fa96080f99";
+    cue::tests::TemporaryFiles fixture;
+    CUE_EMBEDDED_CHECK(fixture.isCreated && fixture.files);
+    auto path = fixture.root.join("Override.dds");
+    cue::TextureData data;
+    data.width = data.height = 1;
+    data.bytes = {std::byte{255}, std::byte{0}, std::byte{0}, std::byte{255}};
+    const auto dds = cue::encode_texture_dds(data);
+    CUE_EMBEDDED_CHECK(path.has_value() && dds.has_value() &&
+                       fixture.files->write_all(*path.try_value(), *dds.try_value()).has_value());
+    CUE_EMBEDDED_CHECK(cue::import_texture(*fixture.files, fixture.root, *path.try_value(), k_textureId).has_value());
+    const auto catalog = cue::AssetCatalog::load(*fixture.files, fixture.root);
+    CUE_EMBEDDED_CHECK(catalog.has_value());
+
+    auto source = make_scene(31);
+    CUE_EMBEDDED_CHECK(source.has_value());
+    auto descriptor = source.try_value()->descriptor();
+    // 先頭の別 Mesh には上書きしない。描画順序が変わっても ID と配列の対応を照合する
+    auto &other = descriptor.objects.back();
+    other.material.reset();
+    other.mesh.emplace();
+    std::swap(descriptor.objects.front(), other);
+    auto scene = cue::Scene::create(std::move(descriptor));
+    auto created = cue::PlayClient::create({a_executable, a_module, true, 0, true, {}, fixture.root});
+    CUE_EMBEDDED_CHECK(scene.has_value() && created.has_value());
+    auto client = created.take_value();
+    CUE_EMBEDDED_CHECK(client->start(*scene.try_value()).has_value());
+    const auto wait = [&](const auto &a_ready)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+        while (std::chrono::steady_clock::now() < deadline && client->poll().has_value() &&
+               client->state() != cue::PlayState::Failed)
+        {
+            if (a_ready())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    CUE_EMBEDDED_CHECK(wait([&] { return client->view_snapshot() && !client->view_snapshot()->textureOverrides.empty(); }));
+    const auto &view = *client->view_snapshot();
+    CUE_EMBEDDED_CHECK(view.textureOverrides.size() == 1 && view.render.objects.size() == 2);
+    const auto &entry = view.textureOverrides.front();
+    CUE_EMBEDDED_CHECK(entry.textureAssetId == k_textureId && entry.objectIndex < view.render.objectIds.size() &&
+                       view.render.objectIds[entry.objectIndex] == k_cubeId &&
+                       !view.render.objects[entry.objectIndex].textureOverride);
+    const auto resolved = cue::load_project_texture_override(*fixture.files, *catalog.try_value(), entry.textureAssetId);
+    CUE_EMBEDDED_CHECK(resolved.has_value() && (*resolved.try_value())->data.bytes == data.bytes);
+    CUE_EMBEDDED_CHECK(client->set_property(k_cubeId, k_scriptId, {"mode", cue::ScriptPropertyKind::Number, 32}).has_value());
+    CUE_EMBEDDED_CHECK(wait([&] { return client->view_snapshot() && client->view_snapshot()->textureOverrides.empty(); }));
+    CUE_EMBEDDED_CHECK(client->stop().has_value());
+    CUE_EMBEDDED_CHECK(wait([&] { return client->state() == cue::PlayState::Stopped; }));
+    return 0;
+}
+
 /// @brief 不正 Snapshot / 未要求応答が親の状態へ公開されないことを検証する
 int test_protocol(const cue::Path &a_fixture)
 {
@@ -330,6 +397,7 @@ int test_protocol(const cue::Path &a_fixture)
           std::pair{"bad-view-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-id-count.dll", "Play.view_protocol"},
           std::pair{"bad-view-material.dll", "Play.view_protocol"},
+          std::pair{"bad-view-texture.dll", "Play.view_protocol"},
           std::pair{"bad-view-light-range.dll", "Play.view_protocol"},
           std::pair{"bad-view-point-shadow.dll", "Play.view_protocol"},
           std::pair{"bad-view-directional-direction.dll", "Play.view_protocol"},
@@ -381,6 +449,29 @@ int main(int a_count, char **a_arguments)
         CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value() && root.has_value());
         return test_effect_play(*executable.try_value(), *module.try_value(), *root.try_value());
     }
+    if (!useHardware && std::string_view{a_arguments[3]} == "--memory-play")
+    {
+        CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value());
+        // 正常系の検証は同一 Host で Play を 2 回開始・停止し、別 Process の姿勢を受け取る
+        if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), 6.0, false))
+        {
+            return failed;
+        }
+        for (std::size_t index = 0; index < static_cast<std::size_t>(cue::CpuMemoryUse::Count); ++index)
+        {
+            const auto use = static_cast<cue::CpuMemoryUse>(index);
+            const auto stats = cue::cpu_memory_statistics(use);
+            const auto name = cue::cpu_memory_name(use);
+            std::fprintf(stderr, "%.*s peak=%zu outstanding=%zu retained=%zu\n", static_cast<int>(name.size()),
+                         name.data(), stats.peakAllocatedBytes, stats.allocatedBytes, stats.retainedBytes);
+            CUE_EMBEDDED_CHECK(stats.pendingBytes == 0 && stats.allocatedBytes == stats.retainedBytes);
+            cue::trim_cpu_memory(use);
+            const auto released = cue::cpu_memory_statistics(use);
+            CUE_EMBEDDED_CHECK(released.allocatedBytes == 0 && released.allocationCount == released.releaseCount);
+        }
+        CUE_EMBEDDED_CHECK(cue::cpu_memory_statistics(cue::CpuMemoryUse::Render).peakAllocatedBytes > 0);
+        return 0;
+    }
     if (!useHardware && std::string_view{a_arguments[3]} == "--decal-play")
     {
         CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value());
@@ -390,6 +481,10 @@ int main(int a_count, char **a_arguments)
     CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value() && protocol.has_value());
     if (const auto failed = test_protocol(*protocol.try_value()))
         return failed;
+    if (const auto failed = test_texture_play(*executable.try_value(), *module.try_value()))
+    {
+        return failed;
+    }
     for (const double mode : {6, 4, 5, 7})
     {
         std::fprintf(stderr, "Embedded Play mode %.0f\n", mode);

@@ -112,11 +112,14 @@ struct EditorUiState
     std::vector<ModelLodLevel> modelLodLevels;
     std::array<float, 4> materialBaseColor{};
     MetallicRoughness materialMetallicRoughness;
+    std::optional<std::string> baseColorTexture;
     std::optional<std::string> metallicRoughnessTexture;
     std::optional<MaterialAlpha> materialAlphaOverride;
     MaterialSurface materialSurface;
     bool isEditingPbrMaterial = false;
     Path editingAudioClip;
+    std::uint64_t audioFrameCount = 0;
+    std::string audioFrameError;
     std::uint64_t audioLoopStartFrame = 0;
     std::uint64_t audioLoopEndFrame = 0;
     /// @brief 保存済み Asset と試し再生を分け、Play World の入力を消費しない
@@ -241,6 +244,22 @@ struct EditorUiState
     bool hasInvalidRotationInput = false;
     bool isBuildPanelVisible = false;
     bool shouldFocusBuildPanel = false;
+    /// @brief 収録予定の検索条件と結果。Host の一覧は保持せず、同じ世代に限って行番号を再利用する
+    struct AssetPackageInput
+    {
+        bool isVisible = false;
+        bool shouldFocus = false;
+        std::array<char, 256> search{};
+        int filter = 0;
+        bool hasResults = false;
+        std::uint64_t revision = 0;
+        EditorLanguage language = EditorLanguage::English;
+        std::size_t entryCount = 0;
+        std::size_t includedCount = 0;
+        std::vector<std::size_t> matches;
+        std::string selectedId;
+        std::optional<std::size_t> selectedIndex;
+    } assetPackage;
     /// @brief 保存済みの設定と独立した、ビルドパネルでの入力
     struct AppSettingsInput
     {
@@ -405,6 +424,9 @@ void draw_editor_status(const SceneDocument *a_document, const EditorUiContext &
 void draw_editor_log(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 /// @brief 対応対象の選択と Build 結果を表示し、Host が実行する所有値の要求を返す
 void draw_build_panel(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
+/// @brief 保存済みの収録予定と参照元を表示し、明示指定の変更を Host に要求する
+void draw_asset_package_panel(const EditorUiContext &a_context, EditorUiState &a_state,
+                              std::vector<EditorAction> &a_actions);
 /// @brief 独立した Window で Folder とその直下の Asset を表示する
 void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 
