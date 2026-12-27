@@ -15,6 +15,7 @@ public sealed class SceneDriver : Behaviour
     private MaterialRef paint;
     private int visualStage;
     private SceneRequest ticket;
+    private GameObject previousInstance;
     private int stage;
     private float elapsed;
 
@@ -78,6 +79,17 @@ public sealed class SceneDriver : Behaviour
         }
         if (elapsed == 0f)
         {
+            // 同じ Room を読み直しても旧世代を再利用しない。所属 Scene を省いた検索では解決させない
+            var name = stage == 0 ? "Marker" : "Cube";
+            var id = stage == 0 ? "00333000-3333-4033-a333-000003333001" : "9a00d731-7759-424c-9ade-fd086d624551";
+            var loaded = FindByName(ticket, name);
+            if (!IsAlive(loaded) || IsAlive(FindByName(name)) || !SameObject(FindById(ticket, id), loaded) ||
+                !TryGetComponent<MeshRendererComponent>(loaded).Found || SameObject(previousInstance, loaded) ||
+                IsAlive(previousInstance) || IsAlive(Resolve(ticket, target)))
+            {
+                throw new System.Exception("Scene or Prefab instance isolation");
+            }
+            previousInstance = loaded;
             Report(0, stage == 0 ? "M26 Prefab ready" : "M26 Room ready");
         }
         elapsed += DeltaTime;

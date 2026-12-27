@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
 #include <utility>
 
 #include <Foundation/BuiltinAssetId.h>
@@ -46,6 +50,61 @@ void draw_property_migration(ScriptPropertyCompatibility a_compatibility, const 
     }
 }
 
+/// @brief 移行対象の ID・保存型・値を確認できる表示へ変換する
+std::string migration_value(const ScriptPropertyValue &a_value)
+{
+    std::string label = a_value.propertyId + " (" + std::string(script_property_format(a_value.kind).tag) + ") ";
+    char text[64]{};
+    if (a_value.kind == ScriptPropertyKind::Number)
+    {
+        std::snprintf(text, sizeof(text), "%.17g", a_value.number);
+        return label + text;
+    }
+    if (a_value.kind == ScriptPropertyKind::Boolean)
+        return label + (a_value.boolean ? "true" : "false");
+    for (std::size_t index = 0; index < script_vector_size(a_value.kind); ++index)
+    {
+        std::snprintf(text, sizeof(text), "%s%.9g", index ? ", " : "", a_value.vector[index]);
+        label += text;
+    }
+    return label + a_value.text;
+}
+
+/// @brief 再割当で Instance を作り直さず、明示確認後にだけ元の設定を置き換える
+void draw_migration_preview(const ScriptDescriptor &a_script, const ScriptTypeDescriptor &a_type,
+                            const std::string &a_objectId, const EditorUiContext &a_context,
+                            std::vector<EditorAction> &a_actions)
+{
+    if (!ImGui::CollapsingHeader(a_context.text("Preview migration###Migration", "移行内容を確認###Migration")))
+        return;
+    auto preview = preview_script_migration(a_script, a_type);
+    if (!preview.has_value() || preview.try_value()->changes.empty())
+        return;
+    auto &plan = *preview.try_value();
+    for (const auto &change : plan.changes)
+    {
+        const auto before = std::ranges::find(a_script.properties, change.savedId, &ScriptPropertyValue::propertyId);
+        const auto &values = plan.candidate.properties;
+        const auto after = std::ranges::find(values, change.currentId, &ScriptPropertyValue::propertyId);
+        const auto *reason = change.keepsValue       ? a_context.text("Rename", "改名して引き継ぐ")
+                             : after == values.end() ? a_context.text("Remove", "削除")
+                                                     : a_context.text("Use default", "既定値に戻す");
+        ImGui::TextWrapped("%s  %s", reason, migration_value(*before).c_str());
+        if (after != values.end())
+            ImGui::TextWrapped("  → %s", migration_value(*after).c_str());
+    }
+    if (ImGui::Button(a_context.text("Apply migration###ApplyMigration", "移行を適用###ApplyMigration")))
+    {
+        EditorAction action;
+        action.kind = EditorActionKind::MigrateScript;
+        action.objectId = a_objectId;
+        action.scriptTypeId = a_script.typeId;
+        action.scriptInstanceId = a_script.instanceId;
+        action.scriptValues = std::move(plan.candidate.properties);
+        a_actions.push_back(std::move(action));
+    }
+}
+
 /// @brief Enum の表示名と保存 ID の対応を使い、宣言された選択肢だけを編集する
 bool draw_enum_choices(ScriptPropertyValue &a_value, const ScriptPropertyDescriptor *a_metadata)
 {
@@ -80,6 +139,14 @@ bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescr
     switch (script_property_format(a_value.kind).valueKind)
     {
     case PropertyValueKind::Number:
+        if (a_metadata && a_metadata->range.isInteger && a_metadata->range.contains(a_value.number))
+        {
+            auto value = static_cast<ImS64>(a_value.number);
+            if (!ImGui::InputScalar("##Value", ImGuiDataType_S64, &value, nullptr, nullptr, "%lld", k_confirm))
+                return false;
+            a_value.number = static_cast<double>(value);
+            return true;
+        }
         return ImGui::InputDouble("##Value", &a_value.number, 0, 0, "%.3f", k_confirm);
     case PropertyValueKind::Boolean:
         return ImGui::Checkbox("##Value", &a_value.boolean);
@@ -282,6 +349,22 @@ void draw_script_type_choices(const SceneObjectDescriptor &a_object, const Edito
             a_actions.push_back(std::move(action));
         }
     }
+    for (const auto &source : a_context.scriptSources)
+    {
+        if (source.isMissing || std::ranges::find(a_context.scriptTypes, source.scriptTypeId,
+                                                 &ScriptTypeDescriptor::typeId) != a_context.scriptTypes.end())
+            continue;
+        EditorIdScope typeId(source.scriptTypeId.c_str());
+        const auto label = source.name + a_context.text(" (build required)", "（ビルド待ち）");
+        if (ImGui::Selectable(label.c_str()))
+        {
+            EditorAction action;
+            action.kind = EditorActionKind::AddScript;
+            action.objectId = a_object.objectId;
+            action.scriptTypeId = source.scriptTypeId;
+            a_actions.push_back(std::move(action));
+        }
+    }
 }
 
 EditorValueOperation draw_inspector_value_menu(const EditorUiContext &a_context, bool a_canEdit, bool a_canPaste)
@@ -455,10 +538,17 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
                 a_actions.push_back(std::move(action));
             }
         }
-        if (!type)
+        const bool pending = !type && std::ranges::find(a_context.scriptSources, script.typeId,
+                                                        &EditorAsset::scriptTypeId) != a_context.scriptSources.end();
+        if (pending)
+        {
+            ImGui::TextWrapped("%s", a_context.text("Attached. Build Scripts to edit properties.",
+                                                    "割り当て済みです。ビルド後に項目を編集できます。"));
+        }
+        else if (!type)
         {
             ImGui::TextWrapped("%s", a_context.text("Script type unavailable. Saved settings are preserved.",
-                                                   "スクリプト型を読み込めません。保存済みの設定は保持されます。"));
+                                                    "スクリプト型を読み込めません。保存済みの設定は保持されます。"));
         }
         else if (script.schemaVersion > type->schemaVersion)
         {
@@ -469,8 +559,10 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
         {
             ImGui::TextWrapped("%s", a_context.text("Saved settings require migration. The original values are preserved.",
                                                    "設定の移行が必要です。元の保存値は保持されます。"));
+            if (a_canEditValues && !a_context.isPlaying && !a_context.isPlayBusy)
+                draw_migration_preview(script, *type, object->objectId, a_context, a_actions);
         }
-        if (!isCompatible)
+        if (!isCompatible && !pending)
         {
             ImGui::TextWrapped("%s", resolved.try_error()->operation.c_str());
         }
@@ -480,8 +572,26 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
         {
             const auto &property = properties[index];
             const auto *metadata = type ? type->find_property(property.propertyId) : nullptr;
+            if (metadata && metadata->presentation.isHidden)
+                continue;
             EditorIdScope propertyId(property.propertyId.c_str());
+            if (metadata && !metadata->presentation.heading.empty() && metadata->presentation.elementIndex == 0)
+                ImGui::SeparatorText(metadata->presentation.heading.c_str());
             draw_inspector_field_label(metadata ? metadata->displayName : property.propertyId);
+            if (metadata && !metadata->presentation.description.empty())
+                ImGui::TextWrapped("%s", metadata->presentation.description.c_str());
+            if (metadata && metadata->kind == ScriptPropertyKind::Number)
+            {
+                const auto &range = metadata->range;
+                constexpr ScriptPropertyRange k_floatRange{(std::numeric_limits<float>::lowest)(),
+                                                           (std::numeric_limits<float>::max)()};
+                if (range.isInteger)
+                    ImGui::TextDisabled("%s [%.0f, %.0f]", a_context.text("Integer", "整数"), std::ceil(range.minimum),
+                                        std::floor(range.maximum));
+                else if (range != ScriptPropertyRange{} && range != k_floatRange)
+                    ImGui::TextDisabled("%s [%.8g, %.8g]", a_context.text("Range", "範囲"), range.minimum,
+                                        range.maximum);
+            }
             auto value = property;
             bool changed = false;
             {
@@ -493,7 +603,12 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
             // 新しい Schema の未知 ID は追加された項目の可能性があるため、削除とは判定しない
             if (!isCompatible && type && script.schemaVersion <= type->schemaVersion)
             {
-                draw_property_migration(check_saved_script_property(metadata, property.kind), a_context);
+                const bool isAlias =
+                    !metadata &&
+                    std::ranges::any_of(type->properties, [&](const auto &a_field)
+                                        { return a_field.presentation.previousId == property.propertyId; });
+                if (!isAlias)
+                    draw_property_migration(check_saved_script_property(metadata, property.kind), a_context);
             }
             if (changed && is_valid_script_property_value(value))
             {
@@ -518,7 +633,7 @@ void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<cons
             draw_script_type_choices(*object, a_context, a_actions);
         }
     }
-    if (a_context.scriptTypes.empty())
+    if (a_context.scriptTypes.empty() && a_context.scriptSources.empty())
         ImGui::TextWrapped(a_context.text(
             "No script types loaded. Use Script > Reload Script Types.",
             "スクリプト型がありません。「スクリプト」→「スクリプト型を再読み込み」を実行してください。"));

@@ -29,6 +29,7 @@
 #include <Editor/EditorApplication.h>
 #include <EditorHost/ImGuiPass.h>
 #include <EditorIde/ScriptCreation.h>
+#include <EditorIde/ScriptSource.h>
 #include <EditorUi/EditorUi.h>
 #include <EngineInstallation/EngineVersion.h>
 #include <Foundation/BuiltinAssetId.h>
@@ -1053,9 +1054,35 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
     {
         EditorScriptCallbacks callbacks;
         callbacks.configuration = [this]() { return game_configuration(); };
+        callbacks.invalidate = [this]()
+        {
+            if (!m_project || !m_editing || m_scriptModule)
+                return;
+            m_editing->staleBranchBuilds[m_project->file().utf8()][static_cast<std::size_t>(game_configuration())] =
+                true;
+            m_editing->isGameBuildRequired = true;
+            auto &play = m_editing->play;
+            if (play && (play->state() == PlayState::Stopped || play->state() == PlayState::Failed))
+                play.reset();
+        };
         callbacks.play = [this]() { return m_editing ? m_editing->play.get() : nullptr; };
+        callbacks.onHotReload = [this]()
+        {
+            record_git_script_build();
+            m_editing->isGameBuildRequired = false;
+            m_editing->error.clear();
+        };
         callbacks.reload = [this]() -> Result<void>
         {
+            if (m_editing->play && m_editing->play->state() == PlayState::Running)
+            {
+                // 元の構成、登録表、ソースと成果物を再検証した後、現在の Session にだけ要求を送る
+                auto verified = resolve_editor_play_config(*m_windows.file_system(), m_project ? &*m_project : nullptr,
+                                                           m_playExecutable, m_scriptModule, game_configuration());
+                if (!verified.has_value())
+                    return Result<void>::failure(*verified.try_error());
+                return m_editing->play->reload_module(verified.try_value()->module);
+            }
             record_git_script_build();
             auto prepared = prepare_play();
             return prepared.has_value() ? m_editing->play->describe() : std::move(prepared);
@@ -1182,6 +1209,7 @@ Result<void> EditorHost::apply_project_change()
     editing.assetTrash.clear();
     editing.materials.clear();
     editing.scriptReferences.clear();
+    editing.scriptSources.clear();
     editing.dataTables.clear();
     editing.audioClips.clear();
     editing.textures.clear();
@@ -1893,6 +1921,7 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.assetTrash = m_editing->assetTrash;
             }
             context.scriptReferences = m_editing->scriptReferences;
+            context.scriptSources = m_editing->scriptSources;
             context.dataTables = m_editing->dataTables;
             context.audioClips = m_editing->audioClips;
             context.audioFrameCount = [this](const AudioAsset &a_asset)
@@ -1982,14 +2011,16 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             if (m_editing->play)
             {
                 const auto state = m_editing->play->state();
-                if (state != PlayState::Failed && state != PlayState::Describing)
+                if (state != PlayState::Failed && state != PlayState::Describing &&
+                    (state == PlayState::Running || !needs_git_script_build()))
                 {
                     context.scriptTypes = m_editing->play->types();
                 }
                 context.isPlaying = state == PlayState::Starting || state == PlayState::Running ||
                                     state == PlayState::Stopping || state == PlayState::WaitingForDebugger;
-                context.isPlayBusy = state == PlayState::Describing || state == PlayState::Starting ||
-                                     state == PlayState::Stopping || state == PlayState::WaitingForDebugger;
+                context.isPlayBusy = m_editing->play->is_reloading() || state == PlayState::Describing ||
+                                     state == PlayState::Starting || state == PlayState::Stopping ||
+                                     state == PlayState::WaitingForDebugger;
                 context.canStop = state == PlayState::Starting || state == PlayState::Running ||
                                   state == PlayState::WaitingForDebugger;
                 context.script.isWaitingForDebugger = state == PlayState::WaitingForDebugger;
@@ -2138,12 +2169,14 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 const bool isBusy = m_editing->scripts->status().isBusy;
                 const bool isBuilding = context.build.isBuilding;
                 context.script.isBusy = isBusy;
+                context.script.diagnostics = m_editing->scripts->diagnostics();
                 context.script.canOpenIde = !isBusy && !context.build.isApplicationRunning &&
                                             (!isBuilding || m_editing->scripts->can_join_workspace());
                 context.script.canEditSource = context.script.canOpenIde;
-                context.script.canBuild = context.script.canOpenIde && !context.isPlaying && !context.isPlayBusy;
-                context.script.canDebugPlay = context.script.canBuild && !context.isEditingPrefab;
-                context.script.canCancel = isBusy;
+                context.script.canBuild = context.script.canOpenIde && !context.isPlayBusy &&
+                                          (!context.isPlaying || !m_editing->play->is_debugging());
+                context.script.canDebugPlay = context.script.canBuild && !context.isPlaying && !context.isEditingPrefab;
+                context.script.canCancel = isBusy && (!m_editing->play || !m_editing->play->is_reloading());
                 context.build.canBuild = context.build.canBuild && !isBusy;
                 context.build.canRun = context.build.canRun && !isBusy;
                 context.canPlay = context.canPlay && !isBusy;
@@ -3151,7 +3184,7 @@ Result<void> EditorHost::open_ide()
     return m_editing->scripts->open_folder();
 }
 
-Result<void> EditorHost::edit_script(std::string_view a_typeId)
+Result<void> EditorHost::edit_script(std::string_view a_typeId, std::uint32_t a_line)
 {
     if (std::this_thread::get_id() != m_ownerId)
     {
@@ -3162,7 +3195,7 @@ Result<void> EditorHost::edit_script(std::string_view a_typeId)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.ide.unavailable"});
     }
-    return m_editing->scripts->open_script(a_typeId);
+    return m_editing->scripts->open_script(a_typeId, a_line);
 }
 
 Result<void> EditorHost::build_scripts()
@@ -3223,6 +3256,9 @@ void EditorHost::poll_script_operations()
         return;
     }
     auto progressed = m_editing->scripts->poll();
+    if (progressed.has_value() && !m_editing->isGitReloadPending && !m_editing->pendingChange && !m_pendingProject &&
+        !m_editing->scriptRemoval && !m_scriptModule && m_editing->application)
+        progressed = m_editing->scripts->build_if_changed();
     if (!progressed.has_value())
     {
         m_editing->error = progressed.try_error()->operation;
@@ -3556,6 +3592,8 @@ Result<void> EditorHost::import_table_csv(const Path &a_csv, std::string_view a_
 Result<void> EditorHost::refresh_editor_assets()
 {
     m_editing->needsAssetRefresh = false;
+    if (m_editing->scripts && !m_scriptModule)
+        m_editing->scripts->observe_inputs(m_editing->isGameBuildRequired || needs_git_script_build());
     auto &files = *m_windows.file_system();
     auto assets = scan_editor_assets(files, *m_project);
     if (!assets.has_value())
@@ -3564,6 +3602,20 @@ Result<void> EditorHost::refresh_editor_assets()
     }
     // 登録に失敗した場合も Assets から入力ファイルを確認できるようにする
     m_editing->assetFolders = assets.take_value();
+    // ビルド前は検証済みの対応表と実在する Source の組だけを割当候補にする
+    m_editing->scriptSources.clear();
+    const auto collect = [&](const auto &a_self, const EditorAssetFolder &a_folder) -> void
+    {
+        for (const auto &asset : a_folder.assets)
+            if (asset.kind == EditorAssetKind::Script && !asset.isMissing &&
+                is_valid_script_id(asset.scriptTypeId, true))
+                m_editing->scriptSources.push_back(asset);
+        for (const auto &child : a_folder.folders)
+            a_self(a_self, child);
+    };
+    for (const auto &folder : m_editing->assetFolders)
+        if (folder.path.utf8() == m_project->source_directory().utf8())
+            collect(collect, folder);
     auto trash = scan_asset_trash(files, *m_project);
     if (!trash.has_value())
     {
@@ -3824,7 +3876,7 @@ Result<void> EditorHost::request_script_creation(std::string_view a_name)
                                        "スクリプトを保存しました。CMake の構成は利用できません。");
         return Result<void>::success();
     }
-    // Script 用 Workspace を再生成し、Inspector へ型を反映する DLL Build は既存操作へ委ねる
+    // Workspace を先に準備し、Assets 更新が変更を検出したら DLL Build を続ける
     auto configured = prepare_script_workspace();
     if (!configured.has_value())
     {
@@ -3876,6 +3928,7 @@ Result<void> EditorHost::request_game_configuration(GameBuildConfiguration a_con
         return saved;
     }
     m_editing->gameConfiguration = a_configuration;
+    m_editing->needsAssetRefresh = true;
     m_editing->error.clear();
     m_editing->ui->reset();
     // 他構成の Metadata / DLL を再利用せず、未 Build ではその構成の Build Scripts を案内する
@@ -4069,7 +4122,14 @@ Result<void> EditorHost::prepare_play()
                                                  m_scriptModule, m_editing->gameConfiguration);
         if (!config.has_value())
         {
-            return Result<void>::failure(*config.try_error());
+            auto error = *config.try_error();
+            if (is_game_script_build_required(error))
+            {
+                const auto *message = editor_text(m_editing->language, "Rebuild scripts with Script > Build Scripts. ",
+                                                  "「スクリプト」→「スクリプトをビルド」で再ビルドしてください。");
+                error.operation.insert(0, message);
+            }
+            return Result<void>::failure(std::move(error));
         }
         auto created = PlayClient::create(config.take_value());
         if (!created.has_value())
@@ -4240,7 +4300,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 action.kind != EditorActionKind::PickSceneObject &&
                 action.kind != EditorActionKind::ToggleDiagnostics && action.kind != EditorActionKind::Exit &&
                 action.kind != EditorActionKind::OpenIde && action.kind != EditorActionKind::OpenScriptSource &&
-                action.kind != EditorActionKind::CancelScriptOperation &&
+                action.kind != EditorActionKind::CancelScriptOperation && action.kind != EditorActionKind::BuildScripts &&
                 action.kind != EditorActionKind::RefreshAssets && action.kind != EditorActionKind::SetLanguage &&
                 !isConfirmation)
             {
@@ -4986,7 +5046,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::OpenIde:
                 return open_ide();
             case EditorActionKind::OpenScriptSource:
-                return edit_script(action.scriptTypeId);
+                return edit_script(action.scriptTypeId, action.scriptLine);
             case EditorActionKind::BuildScripts:
                 return build_scripts();
             case EditorActionKind::DebugPlay:
@@ -5107,7 +5167,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::ResetScriptValues:
             case EditorActionKind::PasteScriptValues:
             {
-                if (!editing.play)
+                if (!editing.play || needs_git_script_build() || editing.play->state() == PlayState::Failed)
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.script.types"});
                 }
@@ -5152,6 +5212,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                                               std::span<const ScriptPropertyValue>(action.scriptValues));
             }
             case EditorActionKind::AddScript:
+            case EditorActionKind::MigrateScript:
             case EditorActionKind::RemoveScript:
             case EditorActionKind::MoveScriptUp:
             case EditorActionKind::MoveScriptDown:
@@ -5180,25 +5241,37 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 auto scripts = object->scripts;
                 if (action.kind == EditorActionKind::AddScript)
                 {
-                    if (!editing.play)
+                    const ScriptTypeDescriptor *type = nullptr;
+                    if (editing.play && !needs_git_script_build() && editing.play->state() == PlayState::Stopped)
                     {
-                        return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.script.types"});
+                        const auto &types = editing.play->types();
+                        const auto found = std::ranges::find(types, action.scriptTypeId, &ScriptTypeDescriptor::typeId);
+                        if (found != types.end())
+                            type = &*found;
                     }
-                    const auto &types = editing.play->types();
-                    const auto type = std::find_if(types.begin(), types.end(), [&](const auto &a_type)
-                                                   { return a_type.typeId == action.scriptTypeId; });
-                    if (type == types.end())
+                    if (!type)
                     {
-                        return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
+                        if (!m_project || !m_windows.file_system() ||
+                            std::ranges::find(editing.scriptSources, action.scriptTypeId, &EditorAsset::scriptTypeId) ==
+                                editing.scriptSources.end())
+                            return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
+                        auto source = resolve_script_source(*m_windows.file_system(), *m_project, action.scriptTypeId);
+                        if (!source.has_value())
+                            return Result<void>::failure(*source.try_error());
                     }
                     auto id = create_windows_uuid();
                     if (!id.has_value())
                     {
                         return Result<void>::failure(*id.try_error());
                     }
-                    // 保存対象の既定値だけを新規割当に入れる。実行専用の値は Play 開始時に生成する
+                    if (!type)
+                    {
+                        // 未ビルド時は設定を推測しない。初回の型照合で宣言済みの既定値を補完する
+                        scripts.push_back({id.take_value(), action.scriptTypeId, 1, true, {}});
+                        return app->set_scripts(action.objectId, std::move(scripts));
+                    }
                     ScriptDescriptor script{id.take_value(), type->typeId, type->schemaVersion, true, {}};
-                    auto saved = resolve_script_descriptor(script, &*type, ScriptPropertyScope::Persistent);
+                    auto saved = resolve_script_descriptor(script, type, ScriptPropertyScope::Persistent);
                     if (!saved.has_value())
                     {
                         return Result<void>::failure(*saved.try_error());
@@ -5234,7 +5307,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                     }
                     else
                     {
-                        if (!editing.play)
+                        if (!editing.play || needs_git_script_build() || editing.play->state() != PlayState::Stopped)
                         {
                             return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.script.types"});
                         }
@@ -5246,8 +5319,34 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                         {
                             return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.script.type"});
                         }
-                        auto valid = validate_script_reference(action.property, type->find_property(action.property.propertyId),
-                                                               objects, editing.scriptReferences);
+                        if (action.kind == EditorActionKind::MigrateScript)
+                        {
+                            auto plan = preview_script_migration(*script, *type);
+                            if (!plan.has_value())
+                                return Result<void>::failure(*plan.try_error());
+                            if (type->typeId != action.scriptTypeId || plan.try_value()->changes.empty() ||
+                                plan.try_value()->candidate.properties != action.scriptValues)
+                                return Result<void>::failure(
+                                    {ErrorCategory::InvalidState, "EditorHost.script.migration_changed"});
+                            // 移行対象の参照だけを照合し、無関係な未解決値はそのまま残す
+                            for (const auto &change : plan.try_value()->changes)
+                            {
+                                const auto &properties = plan.try_value()->candidate.properties;
+                                const auto value =
+                                    std::ranges::find(properties, change.currentId, &ScriptPropertyValue::propertyId);
+                                if (value == properties.end())
+                                    continue;
+                                auto valid = validate_script_reference(*value, type->find_property(value->propertyId),
+                                                                       objects, editing.scriptReferences);
+                                if (!valid.has_value())
+                                    return valid;
+                            }
+                            *script = std::move(plan.try_value()->candidate);
+                            return app->set_scripts(action.objectId, std::move(scripts));
+                        }
+                        auto valid =
+                            validate_script_reference(action.property, type->find_property(action.property.propertyId),
+                                                      objects, editing.scriptReferences);
                         if (!valid.has_value())
                         {
                             return valid;

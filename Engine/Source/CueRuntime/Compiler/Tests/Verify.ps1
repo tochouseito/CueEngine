@@ -15,7 +15,7 @@ function Assert-CompilerRejects([string]$Body, [string]$Expected, [string]$Regis
     } catch {
         $diagnostic = $_.Exception.GetBaseException().Message
         if ($diagnostic -notmatch $Expected -or $diagnostic -notmatch '動作確認\.cs\(\d+,\d+\): error') {
-            throw "Unexpected diagnostic $diagnostic"
+            throw "Unexpected diagnostic $diagnostic at $($MyInvocation.ScriptLineNumber)"
         }
     }
     if ([IO.File]::ReadAllText($generated) -cne $before) {
@@ -36,6 +36,39 @@ try {
     }
     if ($result.Contains('ManagedState') -or $result.Contains('ManagedHeap')) {
         throw 'Unexpected heap for value-only scripts'
+    }
+    $lifecycle = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Lifecycle.cs'))
+    foreach ($body in $lifecycle, $lifecycle.Replace('private int step', 'protected override void Update() {} private int step')) {
+        [IO.File]::WriteAllText($source, $body)
+        [CueRuntime.Compiler]::Compile($source, $generated, 'test.Lifecycle', 'Lifecycle', $contract)
+        $callbacks = [IO.File]::ReadAllText($generated)
+        foreach ($fragment in 'void awake()', 'void fixed_update()', 'void late_update()', 'void on_destroy()',
+                              'void on_application_focus(bool a_focused)', 'void on_application_pause(bool a_paused)',
+                              'void OnTriggerEnter(', 'void OnTriggerStay(', 'void OnTriggerExit(',
+                              'CUE_SCRIPT_FIXED_UPDATE', 'CUE_SCRIPT_LATE_UPDATE', 'CUE_SCRIPT_COLLISION') {
+            if (!$callbacks.Contains($fragment)) {
+                throw "Missing lifecycle callback $fragment"
+            }
+        }
+        if ($callbacks.Contains('CUE_SCRIPT_UPDATE')) {
+            throw 'Empty or omitted Update must not be scheduled'
+        }
+    }
+    [CueRuntime.Compiler]::Compile((Join-Path $PSScriptRoot 'Inventory.cs'), $generated, 'test.Inventory', 'Inventory', $contract)
+    $inventory = [IO.File]::ReadAllText($generated)
+    foreach ($fragment in 'ManagedObjectHeap<', 'ManagedList<', 'ManagedArray<', 'ManagedDictionary<',
+                          'm_cueObjects.scope(', 'trace_managed(a_mark, m_slots)', '.cursor()', '.try_get_value(') {
+        if (!$inventory.Contains($fragment)) {
+            throw "Missing collection operation $fragment"
+        }
+    }
+    [CueRuntime.Compiler]::Compile((Join-Path $PSScriptRoot 'ScriptDiagnostic.cs'), $generated, 'test.Diagnostic', 'ScriptDiagnostic', $contract)
+    $diagnostic = [IO.File]::ReadAllText($generated)
+    foreach ($fragment in 'test.Diagnostic.Read', 'test.Diagnostic.Apply', 'test.Diagnostic.Update', 'GC.test.Diagnostic',
+                          'cueCallFrame.at(12)', 'cueCallFrame.at(17)', 'cueCallFrame.rethrow()') {
+        if (!$diagnostic.Contains($fragment)) {
+            throw "Missing diagnostic source or callback $fragment"
+        }
     }
     [CueRuntime.Compiler]::Compile((Join-Path $PSScriptRoot 'References.cs'), $generated, 'test.References', 'References', $contract)
     $references = [IO.File]::ReadAllText($generated)
@@ -85,12 +118,35 @@ public sealed class TestBehaviour : Behaviour
     Assert-CompilerRejects ($valid.Replace('0.5f;', '2f;')) 'CUE281'
     Assert-CompilerRejects ($valid.Replace('game.Test', 'game.Other')) 'CUE281'
     Assert-CompilerRejects $valid 'CUE281' Other
-    Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'while (true) {}')) 'CUE281'
+    Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'do {} while (false);')) 'CUE281'
     Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'System.GC.Collect();')) 'CUE281'
     Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'Transform.Rotate.Z = weight;')) 'CUE281'
+    # 未対応の数値変換や checked 式を C++ の暗黙変換へ流さず元の行・列で診断する
+    Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'int n = (int)weight;')) 'CUE281'
+    Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'int n = 1; n = checked(n + 1);')) 'CUE281'
+    Assert-CompilerRejects ($valid.Replace('Transform.Scale.Y *= weight;', 'long n = 1L; int m = n;')) 'CS0266'
     Assert-CompilerRejects ($valid.Replace('private float weight', '[Property("weight", "two")] private float weight')) 'CS0579'
     Assert-CompilerRejects ($valid.Replace('protected override void Start', '[Property("weight", "two")] private float other = 1f; protected override void Start')) 'CUE281'
     Assert-CompilerRejects ("#line 10 'source'" + [Environment]::NewLine + $valid) 'CUE281'
+    # 表示、永続 ID、整数範囲、配列要素の生成と登録衝突を検証する
+    $fields = @'
+    [Property("amount", "Amount", 0, 10, Heading = "Stats", Description = "Item count", Formerly = "count")]
+    private int amount = 2;
+    [Property("points", "Points", 1, 3, ReadOnly = true)] private int[] points = {1, 2, 3};
+    [Property("internalFlag", "Flag", Hidden = true)] private bool flag = true;
+'@
+    $inspector = $valid.Replace('protected override void Start', $fields + [Environment]::NewLine + '    protected override void Start')
+    [IO.File]::WriteAllText($source, $inspector)
+    [CueRuntime.Compiler]::Compile($source, $generated, 'game.Test', 'TestBehaviour', $contract)
+    $settings = [IO.File]::ReadAllText($generated)
+    foreach ($fragment in 'CUE_PROPERTY("amount"', '"Stats", "Item count", "count"', 'register_script_array(',
+                          'std::array<std::int32_t, 3>', '"", "", "", true') {
+        if (!$settings.Contains($fragment)) { throw "Missing property registration $fragment" }
+    }
+    Assert-CompilerRejects ($inspector.Replace('Formerly = "count"', 'Formerly = "weight"')) 'CUE281'
+    Assert-CompilerRejects ($inspector.Replace('amount = 2', 'amount = 11')) 'CUE281'
+    Assert-CompilerRejects ($inspector.Replace('{1, 2, 3}', '{1, 2, 4}')) 'CUE281'
+    Assert-CompilerRejects ($inspector.Replace('"internalFlag"', '"points_1"')) 'CUE281'
     $native = @'
 using Cue;
 [Script("game.Test", "Native fixture", 2)]
@@ -122,7 +178,7 @@ public sealed class TestBehaviour : Behaviour
     Assert-CompilerRejects ($native.Replace('[NativeBase("Native/Counter.h", "game::CounterState")]', '')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('private extern', 'private static extern')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('SceneRef', 'TableRef<int>')) 'CUE281'
-    Assert-CompilerRejects ($native.Replace('SceneRef', 'int')) 'CUE281'
+    Assert-CompilerRejects ($native.Replace('SceneRef', 'decimal')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('SceneRef', 'State')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('[Property("scene", "Scene")]', '').Replace('SceneRef', 'State')) 'CUE281'
     # 実行中だけの要求を保存対象から外し、ロードと生成で型を取り違えない
@@ -190,7 +246,7 @@ public sealed class TestBehaviour : Behaviour
     if ([IO.File]::ReadAllText($generated) -cne 'hand written') {
         throw 'Manual source changed'
     }
-    Write-Output 'PASS CueRuntime.Compiler (7 valid, 27 diagnostics, overwrite refusal)'
+    Write-Output 'PASS CueRuntime.Compiler (code generation, diagnostics, overwrite refusal)'
 } finally {
     foreach ($file in $generated, $source) {
         if ([IO.File]::Exists($file)) {

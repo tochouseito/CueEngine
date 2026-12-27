@@ -24,7 +24,8 @@ struct PlayCommand final
         SetTransform,
         Input,
         Display,
-        Hardware
+        Hardware,
+        Reload
     };
     Kind kind = Kind::Stop;
     std::uint64_t requestId = 0;
@@ -64,7 +65,10 @@ class PlayServer final
     /// @brief 到着済み Command を所有値で返す。切断・不正入力では失敗する
     [[nodiscard]] Result<std::vector<PlayCommand>> poll();
     /// @brief DLL の Metadata を所有 Message に複写して送信予約する
-    [[nodiscard]] Result<void> send_types(const std::vector<ScriptTypeDescriptor> &a_types);
+    [[nodiscard]] Result<void> send_types(const std::vector<ScriptTypeDescriptor> &a_types,
+                                          std::uint64_t a_reloadRequest = 0);
+    /// @brief 旧 DLL で実行を継続できる交換失敗だけを返す
+    [[nodiscard]] Result<void> reject_reload(std::uint64_t a_request, std::string_view a_error);
     /// @brief World と表示の初期化完了を通知する
     [[nodiscard]] Result<void> send_ready();
     /// @brief DLL をまだ読まず接続待機に入ったことを親へ通知する。Debug 接続で一度だけ呼ぶ

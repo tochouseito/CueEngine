@@ -2,7 +2,6 @@ using System;
 using Cue;
 
 [Script("game.DungeonEnemy", "Dungeon Guard", 1)]
-[NativeBase("Native/DungeonEnemy.h", "game::DungeonEnemy")]
 public sealed class DungeonEnemy : Behaviour
 {
     [Property("player", "Player")] private ObjectRef player;
@@ -12,6 +11,7 @@ public sealed class DungeonEnemy : Behaviour
     [Property("experience", "Experience reward")] private double experience = 10.0;
     [Property("requiresGate", "Wait for the gate")] private bool requiresGate;
 
+    private Float3 spawn;
     private uint attempt;
     private uint lastAttack;
     private int hp;
@@ -21,50 +21,51 @@ public sealed class DungeonEnemy : Behaviour
     protected override void Start()
     {
         RequireObject(visual);
-        SaveSpawn();
+        spawn = Transform.Position;
     }
 
     protected override void Update()
     {
-        var current = ReadCombatState(player);
+        var run = GetScript<DungeonRun>(player);
+        var current = run.Attempt();
         if (current != attempt)
         {
             attempt = current;
-            lastAttack = StrikeSequence();
-            hp = EnemyHp();
+            lastAttack = run.StrikeSequence();
+            hp = run.EnemyHp();
             cooldown = 0.45f;
             windingUp = false;
-            RestoreSpawn();
-            SetVisible(visual, true);
+            Transform.Position = spawn;
+            SetActive(Resolve(visual), true);
             return;
         }
-        if (hp <= 0 || !CanFight())
+        if (hp <= 0 || !run.CanFight())
         {
             return;
         }
-        if (requiresGate && !GateOpen())
+        if (requiresGate && !run.GateOpen())
         {
-            lastAttack = StrikeSequence();
+            lastAttack = run.StrikeSequence();
             return;
         }
 
-        var target = TargetPosition(player);
-        var here = CurrentPosition();
+        var target = WorldPosition(Resolve(player));
+        var here = WorldPosition(Self());
         var dx = target.X - here.X;
         var dz = target.Z - here.Z;
         var range = MathF.Sqrt(dx * dx + dz * dz);
         // 同じ一振りを番人一体につき一度だけ消費する
-        if (lastAttack != StrikeSequence())
+        if (lastAttack != run.StrikeSequence())
         {
-            lastAttack = StrikeSequence();
-            if (target.Z <= roomLimitZ && range <= StrikeRange())
+            lastAttack = run.StrikeSequence();
+            if (target.Z <= roomLimitZ && range <= run.StrikeRange())
             {
-                hp -= StrikeDamage();
-                StrikeHit(player);
+                hp -= run.StrikeDamage();
+                run.StrikeHit();
                 if (hp <= 0)
                 {
-                    SetVisible(visual, false);
-                    GuardDefeated(player, experience);
+                    SetActive(Resolve(visual), false);
+                    run.GuardDefeated(ClampToInt(experience, 0, 1000000));
                     return;
                 }
             }
@@ -78,10 +79,10 @@ public sealed class DungeonEnemy : Behaviour
             if (cooldown == 0f)
             {
                 windingUp = false;
-                cooldown = AttackInterval();
+                cooldown = run.AttackInterval();
                 if (target.Z <= roomLimitZ && range <= meleeRange + 0.15f)
                 {
-                    AttackPlayer(player);
+                    run.AttackPlayer();
                 }
             }
             return;
@@ -106,32 +107,13 @@ public sealed class DungeonEnemy : Behaviour
             {
                 windingUp = true;
                 cooldown = attackWindup;
-                WarnAttack(player);
+                run.WarnAttack();
             }
             else
             {
-                cooldown = AttackInterval();
-                AttackPlayer(player);
+                cooldown = run.AttackInterval();
+                run.AttackPlayer();
             }
         }
     }
-
-    [NativeCall("require_object")] private extern void RequireObject(ObjectRef target);
-    [NativeCall("save_spawn")] private extern void SaveSpawn();
-    [NativeCall("read_combat_state")] private extern uint ReadCombatState(ObjectRef target);
-    [NativeCall("strike_sequence")] private extern uint StrikeSequence();
-    [NativeCall("enemy_hp")] private extern int EnemyHp();
-    [NativeCall("restore_spawn")] private extern void RestoreSpawn();
-    [NativeCall("set_visible")] private extern void SetVisible(ObjectRef target, bool visible);
-    [NativeCall("can_fight")] private extern bool CanFight();
-    [NativeCall("gate_open")] private extern bool GateOpen();
-    [NativeCall("target_position")] private extern Float3 TargetPosition(ObjectRef target);
-    [NativeCall("current_position")] private extern Float3 CurrentPosition();
-    [NativeCall("strike_range")] private extern float StrikeRange();
-    [NativeCall("strike_damage")] private extern int StrikeDamage();
-    [NativeCall("strike_hit")] private extern void StrikeHit(ObjectRef target);
-    [NativeCall("guard_defeated")] private extern void GuardDefeated(ObjectRef target, double reward);
-    [NativeCall("attack_interval")] private extern float AttackInterval();
-    [NativeCall("attack_player")] private extern void AttackPlayer(ObjectRef target);
-    [NativeCall("warn_attack")] private extern void WarnAttack(ObjectRef target);
 }

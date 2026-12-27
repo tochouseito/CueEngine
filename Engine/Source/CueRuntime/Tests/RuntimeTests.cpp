@@ -12,6 +12,8 @@
 #include <Memory/MemoryAllocator.h>
 #include <Memory/MemoryBudget.h>
 
+#include "ManagedCollectionTests.h"
+
 namespace
 {
 struct Node final
@@ -427,6 +429,10 @@ int main()
     if (!test_pending_pages(*allocator) || allocator->statistics().allocatedBytes != 0)
     {
         return 11;
+    }
+    if (!test_managed_collections())
+    {
+        return 12;
     }
     return 0;
 }

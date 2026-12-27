@@ -41,9 +41,12 @@ def record(args, folder, count):
     trace = folder / "cpu.tracy"
     log = folder / "probe.log"
 
+    options = ["--sparse"] if args.layout == "sparse" else []
+    if args.rebuild:
+        options.append("--rebuild")
     with log.open("wb") as output:
         probe = subprocess.Popen(
-            [args.probe, args.module, args.scene, scene, str(count)],
+            [args.probe, args.module, args.scene, scene, str(count), *options],
             stdout=output,
             stderr=subprocess.STDOUT,
             env=env,
@@ -85,7 +88,14 @@ def record(args, folder, count):
         expected = TICKS * count if zone == "Script.UpdateCallback" else TICKS
         if len(samples) != expected or min(samples) < 0:
             raise RuntimeError(f"{zone}: expected {expected} complete events, found {len(samples)} in {trace}")
-    return values, sha256(scene)
+    # Script 用 PMR の確保と再構築回数。プロセス全体の常駐量とは別に集計する
+    memory = {}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        if line.startswith("schedule_builds="):
+            memory = {field.split("=")[0]: int(field.split("=")[1]) for field in line.split()}
+    if (args.layout or args.rebuild) and memory.get("schedule_builds") != (TICKS if args.rebuild else 0):
+        raise RuntimeError(f"Missing or invalid schedule statistics in {log}")
+    return values, sha256(scene), memory
 
 
 def summarize(count, repeat, zone, samples):
@@ -108,16 +118,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("probe", "module", "scene", "capture", "export", "output"):
         parser.add_argument(f"--{name}", required=True, type=lambda value: Path(value).resolve())
+    parser.add_argument("--layout", choices=("sparse", "dense"), help="100 or 1000 scripts on 1000 cubes")
+    parser.add_argument("--rebuild", action="store_true", help="Force a schedule rebuild on every tick")
     args = parser.parse_args()
+    counts = {"sparse": (100,), "dense": (1000,)}.get(args.layout, COUNTS)
     args.output.mkdir(parents=True)
     hashes = {}
     results = []
-    for count in COUNTS:
+    memory_runs = []
+    for count in counts:
         pooled = {zone: [] for zone in ZONES}
         for repeat in range(1, REPEATS + 1):
             folder = args.output / f"scripts-{count}-run-{repeat}"
             print(f"Capturing {count} scripts, run {repeat}/{REPEATS}", flush=True)
-            values, scene_hash = record(args, folder, count)
+            values, scene_hash, memory = record(args, folder, count)
+            memory_runs.append({"scripts": count, "run": repeat, **memory})
             if hashes.setdefault(count, scene_hash) != scene_hash:
                 raise RuntimeError(f"Scene changed between runs for {count} scripts")
             for zone, samples in values.items():
@@ -132,7 +147,10 @@ def main():
     manifest = {
         "input_sha256": {name: sha256(getattr(args, name)) for name in ("probe", "module", "scene", "capture", "export")},
         "generated_scene_sha256": hashes,
-        "scripts": COUNTS,
+        "scripts": counts,
+        "layout": args.layout or "original",
+        "force_rebuild": args.rebuild,
+        "script_memory": memory_runs,
         "warmup_ticks": 120,
         "measured_ticks_per_run": TICKS,
         "delta_time_ns": 16666667,

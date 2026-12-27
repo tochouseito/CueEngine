@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][string]$EngineBuild,
     [Parameter(Mandatory)][string]$LegacyEngineRoot,
     [string]$MigratedProject,
+    [string]$WorkRoot,
+    [ValidateSet('Debug', 'Development', 'Release')][string]$AppConfig = 'Release',
     [ValidateSet('Debug', 'Development', 'Release')][string]$HostConfig = 'Development',
     [switch]$SkipApp
 )
@@ -14,7 +16,9 @@ $engine = Resolve-RealPath (Join-Path $PSScriptRoot '../../..')
 # 旧 DLL は比較用の互換 SDK に限定し、現行の Project 検証に例外を設けない
 $legacySdk = Resolve-RealPath $LegacyEngineRoot
 $hostBuild = Resolve-RealPath $EngineBuild
-$work = Join-Path $engine ('out/CueDungeonCheck-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$parent = if ($WorkRoot) { Resolve-RealPath $WorkRoot } else { Join-Path $engine 'out' }
+$work = Join-Path $parent ('CueDungeonCheck-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$usesSlots = $false
 $generator = @('-G', 'Visual Studio 18 2026', '-A', 'x64')
 $probeConfig = if ($HostConfig -eq 'Debug') { 'Debug' } else { 'Release' }
 $probes = Join-Path $work "Probe/$probeConfig"
@@ -160,11 +164,11 @@ function Invoke-DungeonProcess([string]$Program, [string[]]$Parameters, [string]
     }
 }
 
-function Test-DungeonSaves([string]$NextId, [bool]$HasMigration) {
+function Test-DungeonSaves([string]$NextId, [bool]$HasNativeMigration) {
     $sandbox = (New-Item -ItemType Directory -Path "$work/Saves").FullName
     [IO.File]::WriteAllText("$sandbox/test-profile", 'isolated')
     $old = "$probes/OriginalStorage.exe"
-    $new = if ($HasMigration) { "$probes/MigratedStorage.exe" } else { $old }
+    $new = if ($HasNativeMigration) { "$probes/MigratedStorage.exe" } else { $old }
     # 旧版で保存した進行・音量を移行版で読み、所持金を更新して旧版に戻して読む
     Invoke-DungeonProcess $old @($sandbox, 'seed', $NextId) $sandbox 'Seed'
     $save = Join-Path $sandbox 'Dungeon/campaign.txt'
@@ -175,28 +179,47 @@ function Test-DungeonSaves([string]$NextId, [bool]$HasMigration) {
         $row = if ($case -eq 'legacy') { '1 2 25 1 1 0' } else { '1 2 25 1 0 1' }
         [IO.File]::WriteAllText($save, $row + [char]10, $encoding)
         Invoke-DungeonProcess $old @($sandbox, $case, $NextId) $sandbox "Original-$case"
-        if ($HasMigration) {
+        if ($HasNativeMigration) {
             Invoke-DungeonProcess $new @($sandbox, $case, $NextId) $sandbox "Migrated-$case"
         }
     }
-    Write-Host 'PASS saves - version 2, audio settings, legacy save and invalid equipment'
+    Write-Host "PASS native storage (migration=$HasNativeMigration) - v2, audio settings, legacy and invalid equipment"
 }
 
 function Test-DungeonApp($Project, [string]$Label, [switch]$NoSave) {
     # App の保存先と実行フォルダを分離し、起動時のログやキャッシュで既存の配布物を汚さない
-    $origin = Resolve-RealPath "$($Project.Root)/Build/Windows/x64/Release/App"
+    $config = if ($Label -eq 'Original') { 'Release' } else { $AppConfig }
+    $origin = Resolve-RealPath "$($Project.Root)/Build/Windows/x64/$config/App"
     $folder = (New-Item -ItemType Directory -Path "$work/$Label-App").FullName
     Copy-ProjectEntries $origin $folder @(Get-ProjectEntries $origin $origin $false)
     $startup = Read-CueSettings "$folder/GameStartup.cueapp"
     if ($startup.projectId -cne $Project.Settings.projectId -or $startup.startupSceneAssetId -cne $Project.StartupId -or
-        $startup.configuration -cne 'Release' -or $startup.gameTarget -cne $Project.Settings.gameTarget) {
+        $startup.configuration -cne $config -or $startup.gameTarget -cne $Project.Settings.gameTarget) {
         throw "Unexpected installed project or startup scene: $Label"
     }
     $sandbox = (New-Item -ItemType Directory -Path "$work/$Label-Profile").FullName
-    [void][IO.Directory]::CreateDirectory("$sandbox/Dungeon")
-    Copy-Item -LiteralPath "$work/Seed/audio.txt" -Destination "$sandbox/Dungeon"
+    $progress = "$sandbox/Dungeon/campaign.txt"
+    $audio = "$sandbox/Dungeon/audio.txt"
+    if ($usesSlots -and $Label -ne 'Original') {
+        # --frames は通常の製品 App と同じ保存領域を使う。既知フォルダー内に試験専用 ID を発行する
+        $id = [guid]::NewGuid().ToString('D')
+        foreach ($name in 'GameStartup.cueapp', 'GamePackage.cuepackage') {
+            $metadata = Join-Path $folder $name
+            $text = [IO.File]::ReadAllText($metadata, $encoding)
+            $original = "projectId=$($startup.projectId)"
+            if (!$text.Contains($original)) { throw "Mismatched project ID in $name" }
+            [IO.File]::WriteAllText($metadata, $text.Replace($original, "projectId=$id"), $encoding)
+        }
+        $slots = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "CueSaves/$id"
+        $null = New-Item -ItemType Directory -Path $slots
+        $progress = "$slots/0.cuesave"
+        $audio = "$slots/1.cuesave"
+    } else {
+        [void][IO.Directory]::CreateDirectory("$sandbox/Dungeon")
+    }
+    [IO.File]::Copy("$work/Seed/audio.txt", $audio)
     if (!$NoSave) {
-        Copy-Item -LiteralPath "$work/Seed/campaign.txt" -Destination "$sandbox/Dungeon"
+        [IO.File]::Copy("$work/Seed/campaign.txt", $progress)
     }
     $report = Join-Path $work "$Label-App.txt"
     $options = @('--frames', '48', '--validation-report', $report)
@@ -211,12 +234,17 @@ function Test-DungeonApp($Project, [string]$Label, [switch]$NoSave) {
         [int]$metrics.completedSimulationTicks -lt 1 -or [int]$metrics.meshCount -lt 1) {
         throw "App failed to simulate or draw: $report"
     }
-    if (($NoSave -and (Test-Path -LiteralPath "$sandbox/Dungeon/campaign.txt")) -or
+    if (($NoSave -and (Test-Path -LiteralPath $progress)) -or
         (!$NoSave -and (Get-FileHash -LiteralPath "$work/Seed/campaign.txt").Hash -cne
-            (Get-FileHash -LiteralPath "$sandbox/Dungeon/campaign.txt").Hash)) {
+            (Get-FileHash -LiteralPath $progress).Hash)) {
         throw "Startup changed saved progress: $Label"
     }
-    Write-Host "$Label - Release $($metrics.completedRenders) renders / $($metrics.completedSimulationTicks) ticks / $($metrics.meshCount) meshes"
+    if ($usesSlots -and $Label -ne 'Original') {
+        if (!$NoSave) { [IO.File]::Move($progress, "$sandbox/0.cuesave") }
+        [IO.File]::Move($audio, "$sandbox/1.cuesave")
+        [IO.Directory]::Delete($slots, $false)
+    }
+    Write-Host "$Label - $config $($metrics.completedRenders) renders / $($metrics.completedSimulationTicks) ticks / $($metrics.meshCount) meshes"
     return $metrics
 }
 
@@ -267,7 +295,15 @@ if ($MigratedProject) {
         (Compare-Object $original.Documents $migrated.Documents -Property Path, Hash -CaseSensitive)) {
         throw 'Project identity, registration order or Scene/Prefab bytes changed'
     }
-    $probeOptions += "-DmigratedSource=$($migrated.Source)/Native"
+    $usesSlots = !(Test-Path -LiteralPath "$($migrated.Source)/Native/DungeonStorage.cpp")
+    if (!$usesSlots) {
+        $probeOptions += "-DmigratedSource=$($migrated.Source)/Native"
+    } else {
+        if (Select-String -Path "$($migrated.Source)/*.cs" -Pattern '\bNative(Base|Call)\b' -Quiet) {
+            throw 'A game-specific native binding remains in the migrated project'
+        }
+        Write-Host 'Run VerifyCampaign.ps1 for slot compatibility and full campaign playback.'
+    }
 }
 
 [void](New-Item -ItemType Directory -Path $work)
@@ -284,7 +320,7 @@ if ($MigratedProject) {
         throw 'DLL registration, property metadata or instance order changed'
     }
 }
-Test-DungeonSaves $original.NextId ([bool]$MigratedProject)
+Test-DungeonSaves $original.NextId ([bool]$MigratedProject -and !$usesSlots)
 if (!$SkipApp) {
     $before = Test-DungeonApp $original 'Original'
     if ($MigratedProject) {

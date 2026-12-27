@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <CueRuntime/ManagedState.h>
+#include <Jobs/JobSystem.h>
 #include <Math/Quaternion.h>
 #include <Math/VectorOperations.h>
 #include <Foundation/CpuMemory.h>
@@ -35,6 +36,7 @@
 #include <Script/Module.h>
 #include <Script/Require.h>
 #include <Script/ScriptEvent.h>
+#include <ScriptRuntime/ScriptJobs.h>
 
 #if defined(_WIN32)
 #include <Assets/ResourceManager.h>
@@ -182,7 +184,12 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26
+    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28
+                              ? offsetof(CueScriptEngineApi, report_instance) + sizeof(CueScriptEngineApi::report_instance)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_27
+                              ? offsetof(CueScriptEngineApi, set_animation_parameter) +
+                                    sizeof(CueScriptEngineApi::set_animation_parameter)
+                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26
                               ? offsetof(CueScriptEngineApi, visual_asset) + sizeof(CueScriptEngineApi::visual_asset)
                           : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_24
                               ? offsetof(CueScriptEngineApi, read_pointer)
@@ -248,9 +255,17 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     {
         g_checkedLegacyPrefix = a_api->get_hardware_status != nullptr;
     }
-    if (g_checkedLegacyPrefix && g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26)
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_26)
     {
         g_checkedLegacyPrefix = a_api->visual_asset && a_api->set_animation_speed;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_27)
+    {
+        g_checkedLegacyPrefix = a_api->set_animation_parameter && a_api->report;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28)
+    {
+        g_checkedLegacyPrefix = a_api->report_instance != nullptr;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -353,7 +368,9 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         {
             a_api->effect_event = nullptr;
         }
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_26 ? sizeof(CueScriptModuleApi)
+        a_api->callback_mask = nullptr;
+        a_api->phase = nullptr;
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_26 ? offsetof(CueScriptModuleApi, callback_mask)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_25 ? offsetof(CueScriptModuleApi, effect_event)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_23 ? offsetof(CueScriptModuleApi, begin_update)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_15 ? offsetof(CueScriptModuleApi, animation_event)
@@ -426,14 +443,14 @@ struct Fixture final
 cue::Result<Fixture> prepare(std::vector<cue::ScriptDescriptor> a_scripts, cue::scriptDiagnosticCallback a_report = {},
                             cue::ResourceManager *a_assets = nullptr, cue::InputActionMap a_inputActions = {},
                             cue::ScriptSceneServices a_scenes = {}, cue::ScriptAudioServices a_audio = {},
-                            cue::ScriptDisplayState *a_display = nullptr)
+                            cue::ScriptDisplayState *a_display = nullptr, cue::JobSystem *a_bindingJobs = nullptr)
 {
     using namespace cue;
     auto module = RuntimeGameModule::from_static(entry);
     if (!module.has_value())
         return Result<Fixture>::failure(*module.try_error());
     auto system = ScriptSystem::create(module.take_value(), std::move(a_report), a_assets, std::move(a_scenes),
-                                       std::move(a_inputActions), std::move(a_audio), a_display);
+                                       std::move(a_inputActions), std::move(a_audio), a_display, {}, a_bindingJobs);
     auto created = World::create();
     if (!system.has_value() || !created.has_value())
         return Result<Fixture>::failure({ErrorCategory::Fatal, "Fixture.prepare"});
@@ -719,7 +736,7 @@ int test_multiple_and_instances()
 }
 
 /// @brief 同じ型の割当順を逆転すると start と update の実行順も逆転することを確認する
-int test_script_order()
+int verify_script_order(cue::JobSystem *a_bindingJobs)
 {
     using namespace cue;
     using namespace std::chrono_literals;
@@ -730,7 +747,7 @@ int test_script_order()
     for (const auto &order : {std::vector{first, second}, std::vector{second, first}})
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
-        auto prepared = prepare(order);
+        auto prepared = prepare(order, {}, nullptr, {}, {}, {}, nullptr, a_bindingJobs);
         CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
         auto fixture = prepared.take_value();
         const double lastSpeed = order.back().properties.front().number;
@@ -738,8 +755,110 @@ int test_script_order()
         CUE_RUNTIME_SCRIPT_CHECK(g_counters.started == 2 && g_counters.lastStartedSpeed == lastSpeed);
         CUE_RUNTIME_SCRIPT_CHECK(fixture.world->update(1s).has_value());
         CUE_RUNTIME_SCRIPT_CHECK(g_counters.updated == 2 && g_counters.lastUpdatedSpeed == lastSpeed);
+        fixture.scripts->invalidate_schedule();
+        CUE_RUNTIME_SCRIPT_CHECK(fixture.world->update(1s).has_value() && fixture.scripts->schedule_builds() == 2);
+        CUE_RUNTIME_SCRIPT_CHECK(g_counters.started == 2 && g_counters.updated == 4 &&
+                                 g_counters.lastUpdatedSpeed == lastSpeed);
+        // 設定の所有元とスロットが同じでも、世代の変化だけで旧 Instance を回収する
+        auto &world = *fixture.world;
+        auto component = world.get_component<ScriptComponent>(fixture.entity);
+        CUE_RUNTIME_SCRIPT_CHECK(component.has_value());
+        const auto retained = **component.try_value();
+        auto duplicate = world.create_entity(fixture.instance, "59b9559f-4b65-458d-9cde-00a57296e077", "Cube");
+        CUE_RUNTIME_SCRIPT_CHECK(duplicate.has_value());
+        auto ambiguous = world.find_by_name(fixture.instance, "Cube");
+        CUE_RUNTIME_SCRIPT_CHECK(!ambiguous.has_value() && ambiguous.try_error()->operation == "World.find.ambiguous_name");
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1s).has_value() && fixture.scripts->schedule_builds() == 2);
+        CUE_RUNTIME_SCRIPT_CHECK(world.destroy_entity(fixture.entity).has_value());
+        auto replacement = world.create_entity(fixture.instance, k_objectId, "Cube");
+        CUE_RUNTIME_SCRIPT_CHECK(replacement.has_value() && replacement.try_value()->index == fixture.entity.index &&
+                                 replacement.try_value()->generation != fixture.entity.generation);
+        CUE_RUNTIME_SCRIPT_CHECK(world.add_component<TransformComponent>(*replacement.try_value()).has_value());
+        auto restored = world.add_component<ScriptComponent>(*replacement.try_value());
+        CUE_RUNTIME_SCRIPT_CHECK(restored.has_value());
+        **restored.try_value() = retained;
+        CUE_RUNTIME_SCRIPT_CHECK(world.destroy_entity(*duplicate.try_value()).has_value());
+        auto current = world.find_by_name(fixture.instance, "Cube");
+        CUE_RUNTIME_SCRIPT_CHECK(current.has_value() && *current.try_value() == *replacement.try_value());
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1s).has_value() && fixture.scripts->schedule_builds() == 3);
+        CUE_RUNTIME_SCRIPT_CHECK(g_counters.started == 4 && g_counters.updated == 8 && g_counters.stopped == 2 &&
+                                 g_counters.destroyed == 2 && g_counters.lastUpdatedSpeed == lastSpeed);
         CUE_RUNTIME_SCRIPT_CHECK(fixture.world->shutdown().has_value());
     }
+    return 0;
+}
+
+/// @brief 逐次実行と実 Worker の割当順を照合し、依存、競合、部分投入失敗時の回収を検証する
+int test_script_order()
+{
+    using namespace cue;
+    CUE_RUNTIME_SCRIPT_CHECK(verify_script_order(nullptr) == 0);
+#if defined(_WIN32)
+    auto services = create_windows_thread_services();
+    CUE_RUNTIME_SCRIPT_CHECK(services.has_value());
+    auto &threads = *services.try_value();
+    auto jobs = JobSystem::create({2}, *threads.threadFactory, *threads.waiter);
+    CUE_RUNTIME_SCRIPT_CHECK(jobs.has_value());
+    auto *pool = jobs.try_value()->get();
+    CUE_RUNTIME_SCRIPT_CHECK(verify_script_order(pool) == 0);
+
+    ScriptTypeDescriptor type{"test.move", "Move", 1, {{"speed", "Speed", ScriptPropertyKind::Number, 2, false}}};
+    const auto first = assignment();
+    auto second = assignment(k_secondScriptId);
+    second.properties.push_back({"speed", ScriptPropertyKind::Number, 7, false});
+    // 二つの範囲が同じ入力を読んでも、出力先は共有しない。最後は先行二件の成功後に実行する
+    const std::array<ScriptBindingInput, 3> inputs{{{&first, &type}, {&second, &type}, {&first, &type}}};
+    constexpr std::array<std::size_t, 2> dependencies{0, 1};
+    const std::array<ScriptBindingJob, 3> plan{{{0, 2, 1}, {0, 1, 1}, {1, 0, 1, dependencies}}};
+    auto sequential = resolve_script_bindings(inputs, plan);
+    auto parallel = resolve_script_bindings(inputs, plan, pool);
+    CUE_RUNTIME_SCRIPT_CHECK(sequential.has_value() && parallel.has_value() &&
+                             *sequential.try_value() == *parallel.try_value());
+    CUE_RUNTIME_SCRIPT_CHECK(parallel.try_value()->at(0).properties.at(0).number == 7 &&
+                             parallel.try_value()->at(1).properties.at(0).number == 2 &&
+                             parallel.try_value()->at(2).instanceId == k_firstScriptId && first.properties.empty());
+    auto invalid = plan;
+    invalid[1].writeBegin = 2;
+    auto conflict = resolve_script_bindings(inputs, invalid, pool);
+    CUE_RUNTIME_SCRIPT_CHECK(!conflict.has_value() && conflict.try_error()->operation == "ScriptBinding.conflict");
+    invalid = plan;
+    invalid[0].dependencies = dependencies;
+    auto cycle = resolve_script_bindings(inputs, invalid, pool);
+    CUE_RUNTIME_SCRIPT_CHECK(!cycle.has_value() && cycle.try_error()->operation == "ScriptBinding.dependency");
+    invalid = plan;
+    invalid[2].readBegin = (std::numeric_limits<std::size_t>::max)();
+    CUE_RUNTIME_SCRIPT_CHECK(!resolve_script_bindings(inputs, invalid, pool).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(!resolve_script_bindings(inputs, std::span(plan).first(2), pool).has_value());
+    auto unknown = inputs;
+    unknown[0].type = nullptr;
+    auto failed = resolve_script_bindings(unknown, plan, pool);
+    auto expected = resolve_script_bindings(unknown, plan);
+    CUE_RUNTIME_SCRIPT_CHECK(!failed.has_value() && !expected.has_value() &&
+                             failed.try_error()->operation == expected.try_error()->operation);
+    auto nested = pool->submit([&](std::stop_token)
+    {
+        auto result = resolve_script_bindings(inputs, plan, pool);
+        return !result.has_value() && result.try_error()->operation == "ScriptBinding.reentry"
+                   ? Result<void>::success()
+                   : Result<void>::failure({ErrorCategory::InvalidState, "ScriptBindingTest.reentry"});
+    });
+    CUE_RUNTIME_SCRIPT_CHECK(nested.has_value() && pool->wait(*nested.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(pool->shutdown().has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(!resolve_script_bindings(inputs, plan, pool).has_value());
+
+    // Worker なしで投入を一つに制限すると、二件目は確実に満杯になる。回収後は再び一件実行できる
+    auto limitedServices = create_windows_thread_services();
+    CUE_RUNTIME_SCRIPT_CHECK(limitedServices.has_value());
+    auto &limitedThreads = *limitedServices.try_value();
+    auto limited = JobSystem::create({0, 1}, *limitedThreads.threadFactory, *limitedThreads.waiter);
+    CUE_RUNTIME_SCRIPT_CHECK(limited.has_value());
+    auto *inlinePool = limited.try_value()->get();
+    auto full = resolve_script_bindings(inputs, plan, inlinePool);
+    CUE_RUNTIME_SCRIPT_CHECK(!full.has_value() && full.try_error()->operation == "JobSystem.submit.full");
+    const std::array<ScriptBindingJob, 1> single{{{0, 0, inputs.size()}}};
+    CUE_RUNTIME_SCRIPT_CHECK(resolve_script_bindings(inputs, single, inlinePool).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(inlinePool->shutdown().has_value());
+#endif
     return 0;
 }
 
@@ -1389,6 +1508,8 @@ int test_invalid_module_tables()
         invalid_module_table<&CueScriptModuleApi::collision, nullptr>,
         invalid_module_table<&CueScriptModuleApi::begin_update, nullptr>,
         invalid_module_table<&CueScriptModuleApi::effect_event, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::callback_mask, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::phase, nullptr>,
         invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
     int unloads = 0;
     int attempted = 0;
@@ -1444,12 +1565,13 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 26〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 28〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_26, CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24,
+         {CUE_SCRIPT_ABI_VERSION_28, CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_26,
+          CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24,
           CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
           CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19,
           CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
@@ -1876,9 +1998,18 @@ int test_script_communication()
 
 struct HookProbe final
 {
+    enum class ListenerChange
+    {
+        None,
+        Disable,
+        Destroy
+    };
+
     std::string steps;
     std::weak_ptr<int> subscription;
     unsigned received = 0;
+    ListenerChange listenerChange = ListenerChange::None;
+    bool shouldReport = false;
     bool shouldFailEnable = false;
     bool shouldFailDisable = false;
 };
@@ -1898,12 +2029,27 @@ class HookPublisher final : public cue::Behaviour
     void update() override
     {
         g_hooks.steps += 'y';
+        const auto change = std::exchange(g_hooks.listenerChange, HookProbe::ListenerChange::None);
+        if (change != HookProbe::ListenerChange::None)
+        {
+            const auto listener = cue::script::require(find_by_name("Cube"));
+            cue::script::require(change == HookProbe::ListenerChange::Disable ? listener.set_active(false)
+                                                                             : listener.destroy());
+        }
         m_event.publish(1);
+        if (g_hooks.shouldReport)
+        {
+            report(0, "published");
+        }
     }
     /// @brief 発行側がまだ on_enable を迎えていなくても購読できる
     [[nodiscard]] cue::Result<void> subscribe(cue::Behaviour &a_subscriber,
                                                cue::ScriptEvent<int>::callbackType a_callback)
     {
+        if (g_hooks.shouldReport)
+        {
+            report(0, "subscribe");
+        }
         return m_event.subscribe(a_subscriber, std::move(a_callback));
     }
 
@@ -1923,10 +2069,14 @@ class HookListener final : public cue::Behaviour
         const auto publisher = find_script_by_name<HookPublisher>("Publisher");
         auto capture = std::make_shared<int>(0);
         g_hooks.subscription = capture;
-        publisher.subscribe(*this, [capture = std::move(capture)](const int &a_value)
+        publisher.subscribe(*this, [this, capture = std::move(capture)](const int &a_value)
         {
             *capture += a_value;
             g_hooks.received += static_cast<unsigned>(a_value);
+            if (g_hooks.shouldReport)
+            {
+                report(0, "received");
+            }
             return cue::Result<void>::success();
         });
         if (g_hooks.shouldFailEnable)
@@ -1954,10 +2104,11 @@ class HookListener final : public cue::Behaviour
 };
 
 /// @brief Scene の前方に購読者、後方に発行者を配置する。実行中追加の場合は空の World を先に開始する
-cue::Result<Fixture> prepare_hooks(bool a_addWhileRunning)
+cue::Result<Fixture> prepare_hooks(bool a_addWhileRunning, cue::scriptDiagnosticCallback a_report = {})
 {
     using namespace cue;
     g_hooks = {};
+    g_hooks.shouldReport = static_cast<bool>(a_report);
     auto module = ScriptModule::create(
         {make_script_registration<HookListener>({"test.hookListener", "Listener", 1, {}}),
          make_script_registration<HookPublisher>({"test.hookPublisher", "Publisher", 1, {}})});
@@ -1966,7 +2117,7 @@ cue::Result<Fixture> prepare_hooks(bool a_addWhileRunning)
         return Result<Fixture>::failure(*module.try_error());
     }
     g_module = module.take_value();
-    auto prepared = prepare({});
+    auto prepared = prepare({}, std::move(a_report));
     if (!prepared.has_value())
     {
         return prepared;
@@ -2037,6 +2188,52 @@ int test_enable_lifecycle()
                                  g_hooks.received == 3 && g_hooks.subscription.expired());
         CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
     }
+    return 0;
+}
+
+/// @brief 購読先の無効化や破棄予約と同じ Update で発行した通知は配送せず、再有効化後は一度だけ届ける
+int test_event_after_entity_change()
+{
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto prepared = prepare_hooks(false);
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.received == 1);
+    g_hooks.listenerChange = HookProbe::ListenerChange::Disable;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.received == 1 && g_hooks.subscription.expired());
+    CUE_RUNTIME_SCRIPT_CHECK(world.set_active(fixture.entity, true).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.received == 2 && !g_hooks.subscription.expired());
+    g_hooks.listenerChange = HookProbe::ListenerChange::Destroy;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.received == 2 && g_hooks.subscription.expired());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_hooks.received == 2);
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    return 0;
+}
+
+/// @brief 同期呼出とイベント購読先の発信元を記録し、配送後は発行者に戻ることを確認する
+int test_event_diagnostic_sender()
+{
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    std::vector<std::array<std::string, 3>> reports;
+    auto prepared = prepare_hooks(false, [&](const cue::ScriptDiagnostic &a_diagnostic)
+    {
+        reports.push_back({std::string(a_diagnostic.text), std::string(a_diagnostic.typeId),
+                           std::string(a_diagnostic.instanceId)});
+    });
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && world.update(1ms).has_value());
+    const decltype(reports) expected{
+        {"subscribe", "test.hookPublisher", k_secondScriptId},
+        {"received", "test.hookListener", k_firstScriptId},
+        {"published", "test.hookPublisher", k_secondScriptId}};
+    CUE_RUNTIME_SCRIPT_CHECK(reports == expected);
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
     return 0;
 }
 
@@ -2556,14 +2753,108 @@ class CollisionDispatchFixture final : public cue::WorldSystem
     /// @brief Test が与えた 1 件の接触を通常の通知入口へ送る
     cue::Result<void> update(cue::World &a_world, const cue::WorldUpdateContext &) override
     {
-        return m_scripts.dispatch_collision_events(a_world, std::span(&event, 1));
+        auto result = m_scripts.dispatch_collision_events(a_world, std::span(&event, 1));
+        if (!result.has_value() || !includeLate)
+        {
+            return result;
+        }
+        return m_scripts.dispatch_late_update(a_world);
     }
 
     cue::CollisionEvent event{};
+    bool includeLate = false;
 
   private:
     cue::ScriptSystem &m_scripts;
 };
+
+std::string g_phaseTrace;
+
+class PhaseProbe final : public cue::Behaviour
+{
+  public:
+    /// @brief 通常 Update だけを省略した生成型と同じ実行リストを要求する
+    [[nodiscard]] std::uint32_t callback_mask() const noexcept override
+    {
+        return CUE_SCRIPT_ALL_CALLBACKS & ~static_cast<std::uint32_t>(CUE_SCRIPT_UPDATE);
+    }
+    /// @brief 初回の準備を記録する
+    void awake() override { g_phaseTrace += 'A'; }
+    /// @brief 一度だけ開始したことを記録する
+    void start() override { g_phaseTrace += 'S'; }
+    /// @brief 再有効化を含めて記録する
+    void on_enable() override { g_phaseTrace += 'E'; }
+    /// @brief 無効化通知を記録する
+    void on_disable() override { g_phaseTrace += 'D'; }
+    /// @brief 再有効化では呼ばれない破棄を記録する
+    void on_destroy() override { g_phaseTrace += 'X'; }
+    /// @brief 休止の開始と終了を区別する
+    void on_application_pause(bool a_paused) override { g_phaseTrace += a_paused ? 'P' : 'p'; }
+    /// @brief 入力捕捉の変化を区別する
+    void on_application_focus(bool a_focused) override { g_phaseTrace += a_focused ? 'F' : 'f'; }
+    /// @brief 接触の前に固定更新を記録する
+    void fixed_update() override { g_phaseTrace += 'U'; }
+    /// @brief 購読を省いた更新への誤配送を検知する
+    void update() override { g_phaseTrace += '!'; }
+    /// @brief 接触通知の後に後処理を記録する
+    void late_update() override { g_phaseTrace += 'L'; }
+    /// @brief Trigger が Collision と二重配送されないことを確認する
+    void OnCollisionEnter(const cue::ScriptCollision &) override { g_phaseTrace += 'C'; }
+    /// @brief Trigger との重複開始を記録する
+    void OnTriggerEnter(const cue::ScriptCollision &) override { g_phaseTrace += 'T'; }
+    /// @brief Trigger との重複継続を記録する
+    void OnTriggerStay(const cue::ScriptCollision &) override { g_phaseTrace += 't'; }
+    /// @brief Trigger との重複終了を記録する
+    void OnTriggerExit(const cue::ScriptCollision &) override { g_phaseTrace += 'x'; }
+};
+
+/// @brief 初期化・入力切替・固定更新・接触・後処理・再開・停止の順序と実行リストの寿命を検証する
+int test_phase_schedule()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    g_phaseTrace.clear();
+    auto module = ScriptModule::create({make_script_registration<PhaseProbe>({"test.phase", "Phase", 1, {}})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.phase";
+    auto prepared = prepare({script});
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    auto other = world.create_entity(fixture.instance, "59b9559f-4b65-458d-9cde-00a57296e077", "Other");
+    CUE_RUNTIME_SCRIPT_CHECK(other.has_value());
+    auto dispatch = std::make_unique<CollisionDispatchFixture>(*fixture.scripts);
+    auto *events = dispatch.get();
+    events->includeLate = true;
+    events->event = {fixture.entity, *other.try_value(), CollisionPhase::Enter, true};
+    CUE_RUNTIME_SCRIPT_CHECK(world.add_system(std::move(dispatch)).has_value() && world.initialize().has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_phaseTrace == "ASE" && fixture.scripts->schedule_builds() == 1);
+    GameInputFrame captured{};
+    captured.isCaptured = true;
+    fixture.scripts->set_input_frame(captured);
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value() && g_phaseTrace == "ASEUTL");
+    CUE_RUNTIME_SCRIPT_CHECK(!fixture.scripts->dispatch_late_update(world).has_value());
+    events->event.phase = CollisionPhase::Stay;
+    fixture.scripts->set_input_frame({});
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value() && g_phaseTrace == "ASEUTLfPUtL");
+    events->event.phase = CollisionPhase::Exit;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value() && g_phaseTrace == "ASEUTLfPUtLUxL");
+    events->event.phase = CollisionPhase::Enter;
+    events->event.isTrigger = false;
+    fixture.scripts->set_input_frame(captured);
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(2ms).has_value() && g_phaseTrace == "ASEUTLfPUtLUxLpFUCL");
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.scripts->schedule_builds() == 1);
+    g_phaseTrace.clear();
+    CUE_RUNTIME_SCRIPT_CHECK(world.set_active(fixture.entity, false).has_value() && world.update(2ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_phaseTrace == "D" && fixture.scripts->schedule_builds() == 2);
+    CUE_RUNTIME_SCRIPT_CHECK(world.set_active(fixture.entity, true).has_value() && world.update(2ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_phaseTrace == "DEUCL" && fixture.scripts->schedule_builds() == 3);
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value() && g_phaseTrace == "DEUCLDX");
+    return 0;
+}
 
 /// @brief 接触通知が両者の有効な Script に届き、破棄済み参照と例外を安全に処理する
 int test_collision_dispatch()
@@ -2636,7 +2927,8 @@ int main()
           test_audio_api, test_animation_controller_inputs,
           test_hardware_api, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
-          test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,
+          test_input_callback, test_script_communication, test_enable_lifecycle, test_event_after_entity_change,
+          test_event_diagnostic_sender, test_enable_failures, test_phase_schedule,
           test_transform_commands, test_async_deactivation, test_object_references, test_collision_dispatch})
     {
         const int result = test();

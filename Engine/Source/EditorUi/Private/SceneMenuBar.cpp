@@ -679,6 +679,16 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                                 a_context.canPlay && !a_context.isPlayBusy && !a_context.isPlaying &&
                                     !a_context.script.isBusy))
                 request(EditorActionKind::ReloadScripts);
+            for (const auto &diagnostic : a_context.script.diagnostics)
+            {
+                const auto label = diagnostic.typeId + diagnostic.message;
+                if (ImGui::MenuItem(label.c_str(), nullptr, false, a_context.script.canEditSource))
+                {
+                    request(EditorActionKind::OpenScriptSource);
+                    a_actions.back().scriptTypeId = diagnostic.typeId;
+                    a_actions.back().scriptLine = diagnostic.line;
+                }
+            }
             if (!a_context.script.statusText.empty())
             {
                 ImGui::Separator();

@@ -31,6 +31,33 @@ namespace cue
 {
 namespace
 {
+/// @brief 同じ World の ScriptSystem を借用し、物理と接触通知を終えてから LateUpdate を送る
+class LateScriptSystem final : public WorldSystem
+{
+  public:
+    /// @brief 先に登録された ScriptSystem はこの System の停止まで World が所有する
+    explicit LateScriptSystem(ScriptSystem &a_scripts) : m_scripts(a_scripts) {}
+
+    /// @brief 物理の書き戻しより後に実行する
+    [[nodiscard]] WorldSystemDesc describe() const override
+    {
+        WorldSystemDesc desc;
+        desc.id = "cue.script.late";
+        desc.phase = WorldSystemPhase::PostUpdate;
+        desc.after = {"cue.physics"};
+        return desc;
+    }
+
+    /// @brief 同一の固定 Tick に一度だけ配送する
+    [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &) override
+    {
+        return m_scripts.dispatch_late_update(a_world);
+    }
+
+  private:
+    ScriptSystem &m_scripts;
+};
+
 /// @brief セーブを使わないゲームでは保存先を作らず、作成失敗もゲーム起動を妨げない
 class SessionSaves final : public IScriptSaveStorage
 {
@@ -128,6 +155,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
     {
         std::unique_ptr<SceneStreaming> scenes;
         auto *jobs = a_scenes.jobs;
+        auto *bindingJobs = a_scenes.parallelScriptBindings ? jobs : nullptr;
         auto physicsSettings = a_scenes.physics;
         const auto workers = a_scenes.jobs ? a_scenes.jobs->worker_count() : 0u;
         const auto threads = std::thread::hardware_concurrency();
@@ -210,7 +238,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         auto createdSystem = ScriptSystem::create(std::move(a_module), a_report, a_assets,
                                                   scenes ? scenes->services() : ScriptSceneServices{},
                                                   std::move(a_inputActions), std::move(audioServices), a_display,
-                                                  std::move(saves));
+                                                  std::move(saves), bindingJobs);
         if (!createdSystem.has_value())
         {
             return SessionResult::failure(*createdSystem.try_error());
@@ -263,6 +291,11 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         if (!addedPhysics.has_value())
         {
             return SessionResult::failure(*addedPhysics.try_error());
+        }
+        auto addedLate = world->add_system(std::make_unique<LateScriptSystem>(*scripts));
+        if (!addedLate.has_value())
+        {
+            return SessionResult::failure(*addedLate.try_error());
         }
         auto initialized = world->initialize();
         if (!initialized.has_value())
@@ -505,6 +538,15 @@ Result<void> GameSession::set_property(std::string_view a_objectId, std::string_
         m_failure = *changed.try_error();
     }
     return changed;
+}
+
+Result<void> GameSession::reload_scripts(std::unique_ptr<RuntimeGameModule> a_module)
+{
+    auto access = check_running();
+    if (!access.has_value())
+        return access;
+    ScopedFlag busy(m_isBusy);
+    return m_scripts->reload(*m_world, std::move(a_module));
 }
 
 Result<void> GameSession::shutdown()

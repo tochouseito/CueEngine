@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -107,7 +108,38 @@ template <typename... Args> class ScriptEvent final
         });
     }
 
+    /// @brief 生成した C# の同一メソッドを一度だけ接続する。キーは Module 内のリテラルを借用する
+    template <typename Callback>
+    void connect(Behaviour &a_subscriber, std::string_view a_method, Callback &&a_callback)
+    {
+        for (const auto &entry : m_listeners)
+        {
+            if (auto listener = entry.lock(); listener && listener->isConnected &&
+                listener->subscriber == &a_subscriber && listener->method == a_method)
+            {
+                return;
+            }
+        }
+        subscribe(a_subscriber, std::forward<Callback>(a_callback));
+        m_listeners.back().lock()->method = a_method;
+    }
+
+    /// @brief 発行中に解除した場合は次の呼び出しから除外する。実行中の関数を破棄しない
+    void disconnect(Behaviour &a_subscriber, std::string_view a_method)
+    {
+        for (const auto &entry : m_listeners)
+        {
+            if (auto listener = entry.lock(); listener && listener->subscriber == &a_subscriber &&
+                listener->method == a_method)
+            {
+                listener->isConnected = false;
+            }
+        }
+        std::erase_if(a_subscriber.m_eventSubscriptions, [](const auto &a_entry) { return !a_entry->isConnected; });
+    }
+
     /// @brief 生存中の購読者を登録順に呼び、最初の失敗を Script の実行境界へ伝える
+    /// 同じ Tick で先に無効化・破棄予約された Entity への配送は on_disable より前でも省く
     void publish(const Args &...a_args)
     {
         script::require(try_publish(a_args...));
@@ -141,6 +173,7 @@ template <typename... Args> class ScriptEvent final
   private:
     struct Listener final : Behaviour::EventSubscription
     {
+        std::string_view method;
         Behaviour *subscriber = nullptr;
         callbackType callback;
     };

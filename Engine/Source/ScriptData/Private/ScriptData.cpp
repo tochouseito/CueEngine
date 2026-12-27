@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <new>
 #include <utility>
 
@@ -25,7 +26,24 @@ Result<void> invalid(const char *a_operation)
 {
     return Result<void>::failure({ErrorCategory::InvalidArgument, a_operation});
 }
+
+/// @brief Inspector と Runtime が同じ項目名、入力値、許容範囲を示す
+Result<void> invalid_number(const ScriptPropertyDescriptor &a_property, double a_value)
+{
+    char message[384]{};
+    const auto &range = a_property.range;
+    std::snprintf(message, sizeof(message), "Script.property_number_range: %s = %.17g is outside %s[%.17g, %.17g]",
+                  a_property.propertyId.c_str(), a_value, range.isInteger ? "integers " : "", range.minimum,
+                  range.maximum);
+    return invalid(message);
+}
 } // namespace
+
+bool ScriptPropertyRange::contains(double a_value) const noexcept
+{
+    return std::isfinite(a_value) && a_value >= minimum && a_value <= maximum &&
+           (!isInteger || (std::abs(a_value) <= k_maxInteger && std::trunc(a_value) == a_value));
+}
 
 bool is_valid_script_id(std::string_view a_id, bool a_isType) noexcept
 {
@@ -77,6 +95,7 @@ bool script_property_accepts(const ScriptPropertyDescriptor &a_property, const S
 {
     return a_property.propertyId == a_value.propertyId && a_property.kind == a_value.kind &&
            is_valid_script_property_value(a_value) &&
+           (a_value.kind != ScriptPropertyKind::Number || a_property.range.contains(a_value.number)) &&
            (a_value.kind != ScriptPropertyKind::Asset || a_property.assetKind == ScriptAssetKind::Any ||
             a_property.assetKind == ScriptAssetKind::Model || !is_builtin_mesh_id(a_value.text)) &&
            (a_value.kind != ScriptPropertyKind::Enum ||
@@ -110,6 +129,18 @@ Result<void> validate_script_type(const ScriptTypeDescriptor &a_type)
     {
         const auto &property = a_type.properties[index];
         const auto field = property.metadata();
+        const auto &info = property.presentation;
+        const auto &range = property.range;
+        if ((!info.heading.empty() && !valid_label(info.heading)) ||
+            (!info.description.empty() && !valid_label(info.description)) ||
+            (!info.previousId.empty() && (!is_valid_script_id(info.previousId) || a_type.find_property(info.previousId))) ||
+            info.elementCount > k_maxScriptProperties ||
+            (info.elementCount == 0 ? info.elementIndex != 0 : info.elementIndex >= info.elementCount) ||
+            !std::isfinite(range.minimum) || !std::isfinite(range.maximum) ||
+            (property.kind != ScriptPropertyKind::Number && range != ScriptPropertyRange{}))
+        {
+            return invalid("Script.type_property_metadata");
+        }
         if (!is_valid_script_id(field.id) || !valid_label(property.displayName) ||
             field.kind == PropertyValueKind::Invalid || !script_property_accepts(property, property.default_value()) ||
             (property.kind != ScriptPropertyKind::Enum && !property.options.empty()) ||
@@ -135,7 +166,8 @@ Result<void> validate_script_type(const ScriptTypeDescriptor &a_type)
             }
         }
         for (std::size_t previous = 0; previous < index; ++previous)
-            if (a_type.properties[previous].propertyId == property.propertyId)
+            if (a_type.properties[previous].propertyId == property.propertyId ||
+                (!info.previousId.empty() && a_type.properties[previous].presentation.previousId == info.previousId))
                 return invalid("Script.type_property_duplicate");
     }
     return Result<void>::success();
@@ -197,6 +229,10 @@ Result<void> validate_script_binding(const ScriptDescriptor &a_script, const Scr
         case ScriptPropertyCompatibility::Compatible:
             if (!script_property_accepts(*metadata, property))
             {
+                if (property.kind == ScriptPropertyKind::Number)
+                {
+                    return invalid_number(*metadata, property.number);
+                }
                 if (property.kind == ScriptPropertyKind::Asset)
                 {
                     return Result<void>::failure({ErrorCategory::InvalidArgument,
@@ -209,6 +245,64 @@ Result<void> validate_script_binding(const ScriptDescriptor &a_script, const Scr
         }
     }
     return Result<void>::success();
+}
+
+Result<ScriptMigration> preview_script_migration(const ScriptDescriptor &a_saved, const ScriptTypeDescriptor &a_type)
+{
+    using migrationResult = Result<ScriptMigration>;
+    try
+    {
+        auto valid = validate_script(a_saved);
+        if (!valid.has_value())
+            return migrationResult::failure(*valid.try_error());
+        valid = validate_script_type(a_type);
+        if (!valid.has_value())
+            return migrationResult::failure(*valid.try_error());
+        if (!a_type.metadata().accepts({a_saved.typeId, a_saved.schemaVersion}))
+            return migrationResult::failure({ErrorCategory::InvalidArgument, "Script.migration_schema"});
+
+        ScriptMigration plan;
+        plan.candidate = {a_saved.instanceId, a_saved.typeId, a_type.schemaVersion, a_saved.isEnabled, {}};
+        for (const auto &saved : a_saved.properties)
+        {
+            const auto *field = a_type.find_property(saved.propertyId);
+            if (!field)
+            {
+                const auto alias =
+                    std::ranges::find_if(a_type.properties, [&](const auto &a_field)
+                                         { return a_field.presentation.previousId == saved.propertyId; });
+                // 新旧 ID が同時に存在するときは、正規 ID の値が優先されることを削除行で示す
+                if (alias != a_type.properties.end() &&
+                    std::ranges::find(a_saved.properties, alias->propertyId, &ScriptPropertyValue::propertyId) ==
+                        a_saved.properties.end())
+                {
+                    field = &*alias;
+                }
+            }
+            const auto reason = check_saved_script_property(field, saved.kind);
+            const auto target = field && field->access.isPersistent ? field->propertyId : std::string{};
+            auto value = saved;
+            value.propertyId = target;
+            const bool keep = !target.empty() && script_property_accepts(*field, value);
+            if (!keep || saved.propertyId != target)
+            {
+                plan.changes.push_back({saved.propertyId, target, reason, keep});
+            }
+            if (keep)
+            {
+                plan.candidate.properties.push_back(std::move(value));
+            }
+        }
+        auto resolved = resolve_script_descriptor(plan.candidate, &a_type, ScriptPropertyScope::Persistent);
+        if (!resolved.has_value())
+            return migrationResult::failure(*resolved.try_error());
+        plan.candidate = resolved.take_value();
+        return migrationResult::success(std::move(plan));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return migrationResult::failure({ErrorCategory::PlatformFailure, "Script.migration_allocation"});
+    }
 }
 
 Result<ScriptDescriptor> resolve_script_descriptor(const ScriptDescriptor &a_saved, const ScriptTypeDescriptor *a_type,
@@ -234,7 +328,7 @@ Result<ScriptDescriptor> resolve_script_descriptor(const ScriptDescriptor &a_sav
         {
             const auto metadata = property.metadata();
             if ((a_scope == ScriptPropertyScope::Persistent && !metadata.access.isPersistent) ||
-                (a_scope == ScriptPropertyScope::Editable && !metadata.access.can_edit_saved_value()))
+                (a_scope == ScriptPropertyScope::Editable && !property.can_edit()))
             {
                 continue;
             }
@@ -260,6 +354,11 @@ Result<void> validate_script_property_edit(const ScriptDescriptor &a_script, con
         return compatible;
     }
     const auto *found = a_type.find_property(a_value.propertyId);
+    if (found && found->kind == ScriptPropertyKind::Number && a_value.kind == found->kind &&
+        !found->range.contains(a_value.number))
+    {
+        return invalid_number(*found, a_value.number);
+    }
     if (!found || !script_property_accepts(*found, a_value))
     {
         return invalid("Script.property_mismatch");

@@ -20,12 +20,14 @@
 #include <variant>
 
 #include <Profiler/CpuZone.h>
+#include <Profiler/ScriptTrace.h>
 
 #include <Assets/DataTable.h>
 #include <Assets/ResourceManager.h>
 #include <Foundation/CpuMemory.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
+#include <Jobs/JobSystem.h>
 #include <RenderData/AnimationController.h>
 #include <Runtime/Components/AudioSourceComponent.h>
 #include <Runtime/Components/CameraComponent.h>
@@ -35,6 +37,7 @@
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
+#include <ScriptRuntime/ScriptJobs.h>
 
 #include "ScriptEffect.h"
 #include "ScriptVisual.h"
@@ -106,14 +109,28 @@ CueScriptString text(std::string_view a_value) noexcept
 
 /// @brief 旧 ABI の数値・真偽値と、Version 9 から追加した値の Setter を振り分ける
 Result<void> set_module_property(const CueScriptModuleApi &a_api, CueScriptInstance a_instance,
-                                 const ScriptPropertyValue &a_value)
+                                 const ScriptPropertyValue &a_value, bool *a_startedSetter = nullptr)
 {
     const auto kind = static_cast<std::uint32_t>(a_value.kind);
     const auto id = text(a_value.propertyId);
     if (a_value.kind == ScriptPropertyKind::Number || a_value.kind == ScriptPropertyKind::Boolean)
     {
-        return checked(a_api.set_property(a_api.context, a_instance, id,
-                                          {kind, a_value.number, a_value.boolean ? 1u : 0u}));
+        const auto result =
+            a_api.set_property(a_api.context, a_instance, id, {kind, a_value.number, a_value.boolean ? 1u : 0u});
+        // 旧 Module や任意の Setter の入力エラーから、副作用の有無を推測しない
+        if (a_api.abiVersion > CUE_SCRIPT_ABI_VERSION_27 && a_value.kind == ScriptPropertyKind::Number &&
+            result.code == CUE_SCRIPT_PROPERTY_RANGE_REJECTED)
+        {
+            if (a_startedSetter)
+            {
+                *a_startedSetter = false;
+            }
+            const auto end = std::find(std::begin(result.message), std::end(result.message), '\0');
+            return Result<void>::failure({ErrorCategory::InvalidArgument,
+                                          "Script.property_number_range: " + std::string(result.message, end),
+                                          result.code});
+        }
+        return checked(result);
     }
     if (a_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_8 || !a_api.set_extended_property)
     {
@@ -137,7 +154,54 @@ struct ScriptSystem::State final
         bool hasStopped = false;
         bool isReady = false;
         bool isActive = false;
+        // 旧 Module は従来の入口だけを実行し、新しい phase へ入らない
+        std::uint32_t callbacks = CUE_SCRIPT_UPDATE | CUE_SCRIPT_COLLISION | CUE_SCRIPT_ANIMATION | CUE_SCRIPT_EFFECT;
     };
+    struct Binding final
+    {
+        EntityHandle entity;
+        bool isActive;
+        std::shared_ptr<const std::vector<ScriptDescriptor>> scripts;
+    };
+
+    /// @brief 元の C# の履歴に、実行中の Object と同一型の複数割当を区別する情報を付ける
+    [[nodiscard]] Result<void> checked_callback(CueScriptStatus a_status) const
+    {
+        auto result = checked(a_status);
+        auto *error = result.try_error();
+        if (error && callbackWorld && callbackRecord && error->operation.find("\n  at ") != std::string::npos)
+        {
+            const auto &record = *callbackRecord;
+            auto id = callbackWorld->object_id(record.entity);
+            error->operation += "\n  Object=";
+            error->operation += id.has_value() ? *id.try_value() : std::string_view{"<destroyed>"};
+            error->operation += " Type=" + record.descriptor.typeId + " Instance=" + record.descriptor.instanceId;
+        }
+        return result;
+    }
+
+#if defined(CUE_PROFILE_ZONES)
+    /// @brief 関数呼出中だけ Script 側の区間を借用する。再入時は実際の割当の Token で照合する
+    static void CUE_SCRIPT_CALL profile(void *a_context, CueScriptProfileZone *a_zone, std::uint32_t a_begin) noexcept
+    {
+        auto *state = static_cast<State *>(a_context);
+        if (!state || !a_zone || !state->callbackRecord)
+        {
+            return;
+        }
+        const auto *record = state->callbackRecord;
+        if (a_begin && a_zone->instance != record->token)
+        {
+            const auto found = std::ranges::find(state->records, a_zone->instance, &Record::token);
+            if (found == state->records.end())
+            {
+                return;
+            }
+            record = &*found;
+        }
+        profile_script_zone(*a_zone, a_begin != 0, record->descriptor.instanceId);
+    }
+#endif
     struct Desired final
     {
         EntityHandle entity;
@@ -157,8 +221,17 @@ struct ScriptSystem::State final
 
     // Module は最初に宣言し、全 Token と Callback の保持値より後に破棄する
     std::unique_ptr<RuntimeGameModule> module;
+    JobSystem *bindingJobs = nullptr;
     // DLL の Token は従来どおり ScriptSystem が所有する。Engine 側の配列だけを用途別に集計する
     std::pmr::vector<Record> records{cpu_memory_resource(CpuMemoryUse::Script)};
+    std::pmr::vector<Binding> bindings{cpu_memory_resource(CpuMemoryUse::Script)};
+    // records の確保・削除は再構築中だけ。ここでは実体を所有せず Scene の割当順で借用する
+    std::pmr::vector<const Record *> schedule{cpu_memory_resource(CpuMemoryUse::Script)};
+    std::uint32_t scheduledCallbacks = 0;
+    std::uint64_t scheduleBuilds = 0;
+    std::uint64_t lastLateTick = 0;
+    std::optional<bool> previousFocus;
+    bool needsSchedule = true;
     scriptDiagnosticCallback reportCallback;
     ScriptSceneServices sceneServices;
     ScriptAudioServices audioServices;
@@ -169,6 +242,9 @@ struct ScriptSystem::State final
     ScriptPhysicsServices physicsServices;
     World *world = nullptr;
     World *callbackWorld = nullptr;
+    // 候補の作成・破棄中は検索と参照だけを許し、稼働中の World への書き込みを遮断する
+    const State *restoringFrom = nullptr;
+    bool blockedReloadCall = false;
     const Record *callbackRecord = nullptr;
     bool isRunning = false;
     bool isBusy = false;
@@ -264,11 +340,16 @@ struct ScriptSystem::State final
     };
 
     /// @brief 失効した Context と誤 Thread を ABI の入口で検証する
-    static World *callback_world(void *a_context) noexcept
+    static World *callback_world(void *a_context, bool a_readOnly = false) noexcept
     {
         auto *state = static_cast<State *>(a_context);
         if (!state || !state->callbackWorld)
         {
+            return nullptr;
+        }
+        if (state->restoringFrom && !a_readOnly)
+        {
+            state->blockedReloadCall = true;
             return nullptr;
         }
         return state->callbackWorld;
@@ -616,7 +697,7 @@ struct ScriptSystem::State final
                                                                   CueScriptAssetRequest a_request, bool a_releasing = false)
     {
         using scopeResult = Result<SceneAssetRequests *>;
-        auto *world = callback_world(a_context);
+        auto *world = callback_world(a_context, a_releasing);
         if (!world)
         {
             return scopeResult::failure({ErrorCategory::InvalidState, "Script.callback_context"});
@@ -815,7 +896,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_alive)
             {
                 return status(1, "Script.callback_context");
@@ -839,7 +920,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_value)
             {
                 return status(1, "Script.callback_context");
@@ -867,7 +948,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_value)
             {
                 return status(1, "Script.callback_context");
@@ -893,7 +974,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_value)
             {
                 return status(1, "Script.callback_context");
@@ -924,7 +1005,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_scene)
             {
                 return status(1, "Script.callback_context");
@@ -951,7 +1032,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_token || !a_type.data || !a_type.size || a_type.size > 128 ||
                 (a_instance.size && (!a_instance.data || a_instance.size != 36)))
             {
@@ -1093,7 +1174,7 @@ struct ScriptSystem::State final
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, true);
             if (!world || !a_entity || !a_name.data || a_name.size == 0 || a_name.size > 1024)
             {
                 return status(1, "Script.find.arguments");
@@ -1113,12 +1194,12 @@ struct ScriptSystem::State final
         }
     }
     /// @brief 例外を ABI 内で止め、Scope 外の World 操作を拒否する
-    template <typename Callback>
+    template <bool ReadOnly = false, typename Callback>
     static CueScriptStatus world_call(void *a_context, Callback a_callback) noexcept
     {
         try
         {
-            auto *world = callback_world(a_context);
+            auto *world = callback_world(a_context, ReadOnly);
             if (!world)
             {
                 return status(1, "Script.callback_context");
@@ -1136,7 +1217,7 @@ struct ScriptSystem::State final
     static CueScriptStatus CUE_SCRIPT_CALL find_by_id(void *a_context, CueScriptSceneInstance a_scene,
                                                      CueScriptString a_id, CueScriptEntity *a_output) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        return world_call<true>(a_context, [&](World &a_world, State &) -> Result<void>
         {
             if (!a_output || !a_id.data || a_id.size == 0 || a_id.size > 1024)
             {
@@ -1162,7 +1243,7 @@ struct ScriptSystem::State final
     /// @brief 現在の選択だけを返し、未選択のときに別の Camera を探索しない
     static CueScriptStatus CUE_SCRIPT_CALL get_main_camera(void *a_context, CueScriptEntity *a_output) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        return world_call<true>(a_context, [&](World &a_world, State &) -> Result<void>
         {
             if (!a_output)
             {
@@ -1214,7 +1295,7 @@ struct ScriptSystem::State final
     static CueScriptStatus CUE_SCRIPT_CALL get_active(void *a_context, CueScriptEntity a_target,
                                                      std::uint32_t *a_active) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        return world_call<true>(a_context, [&](World &a_world, State &) -> Result<void>
         {
             if (!a_active)
             {
@@ -1227,6 +1308,93 @@ struct ScriptSystem::State final
             }
             *a_active = active.take_value() ? 1u : 0u;
             return Result<void>::success();
+        });
+    }
+
+    /// @brief 呼出元の所属 Scene に Transform 付き Entity を予約し、文字列の借用を ABI 内で終える
+    static CueScriptStatus CUE_SCRIPT_CALL create_object(void *a_context, CueScriptEntity a_owner,
+                                                         CueScriptString a_id, CueScriptString a_name) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            auto scene = a_world.scene_instance(entity(a_owner));
+            if (!scene.has_value())
+            {
+                return Result<void>::failure(*scene.try_error());
+            }
+            if (!a_id.data || !a_id.size || a_id.size > 1024 || !a_name.data || !a_name.size || a_name.size > 1024)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.create_object.arguments"});
+            }
+            std::string id(a_id.data, a_id.size);
+            std::string name(a_name.data, a_name.size);
+            if (!is_valid_utf8_text(name) || std::any_of(name.begin(), name.end(),
+                [](unsigned char a_byte) { return a_byte < 0x20 || a_byte == 0x7f; }))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.create_object.name"});
+            }
+            auto existing = a_world.find_by_id(*scene.try_value(), id);
+            if (existing.has_value() || existing.try_error()->operation != "World.find.not_found")
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.create_object.id"});
+            }
+            // 同じ境界で競合した ID は最初の予約を残す。Scene の破棄後に別世代へ生成しない
+            return a_world.defer([instance = scene.take_value(), id = std::move(id), name = std::move(name)]
+                                 (World &a_target) -> Result<void>
+            {
+                auto alive = a_target.is_alive(instance);
+                if (!alive.has_value())
+                {
+                    return Result<void>::failure(*alive.try_error());
+                }
+                if (!*alive.try_value() || a_target.find_by_id(instance, id).has_value())
+                {
+                    return Result<void>::success();
+                }
+                auto created = a_target.create_entity(instance, id, name);
+                if (!created.has_value())
+                {
+                    return Result<void>::failure(*created.try_error());
+                }
+                auto transform = a_target.add_component<TransformComponent>(*created.try_value());
+                return transform.has_value() ? Result<void>::success() : Result<void>::failure(*transform.try_error());
+            });
+        });
+    }
+
+    /// @brief 対象の世代を予約時と確定時の両方で検証し、削除済み Entity を変更しない
+    static CueScriptStatus CUE_SCRIPT_CALL change_component(void *a_context, CueScriptEntity a_target,
+                                                            std::uint32_t a_kind, std::uint32_t a_add) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            const auto target = entity(a_target);
+            auto alive = a_world.is_alive(target);
+            if (!alive.has_value())
+            {
+                return Result<void>::failure(*alive.try_error());
+            }
+            if (!*alive.try_value() || a_add > 1)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.change_component.arguments"});
+            }
+            WorldCommandBuffer commands;
+            const auto record = [&]<typename T>() -> Result<void>
+            {
+                auto queued = a_add ? commands.add_component<T>(target) : commands.remove_component<T>(target);
+                return queued.has_value() ? a_world.defer_commands(commands) : std::move(queued);
+            };
+            switch (a_kind)
+            {
+            case CUE_SCRIPT_COMPONENT_TRANSFORM:
+                return record.template operator()<TransformComponent>();
+            case CUE_SCRIPT_COMPONENT_CAMERA:
+                return record.template operator()<CameraComponent>();
+            case CUE_SCRIPT_COMPONENT_MESH_RENDERER:
+                return record.template operator()<MeshRendererComponent>();
+            default:
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.change_component.kind"});
+            }
         });
     }
 
@@ -1253,7 +1421,7 @@ struct ScriptSystem::State final
     static CueScriptStatus CUE_SCRIPT_CALL get_parent(void *a_context, CueScriptEntity a_target,
                                                       CueScriptEntity *a_output) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        return world_call<true>(a_context, [&](World &a_world, State &) -> Result<void>
         {
             if (!a_output)
             {
@@ -1273,7 +1441,7 @@ struct ScriptSystem::State final
     static CueScriptStatus CUE_SCRIPT_CALL get_world_transform(void *a_context, CueScriptEntity a_target,
                                                               CueScriptTransform *a_output) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        return world_call<true>(a_context, [&](World &a_world, State &) -> Result<void>
         {
             if (!a_output)
             {
@@ -1396,7 +1564,7 @@ struct ScriptSystem::State final
     static CueScriptStatus CUE_SCRIPT_CALL scene_load_status(void *a_context, CueScriptEntity a_owner,
                                                             CueScriptSceneRequest a_request, std::uint32_t *a_value) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        return world_call<true>(a_context, [&](World &a_world, State &a_state) -> Result<void>
         {
             if (!a_value || !a_state.sceneServices.status || !valid_scene_request(a_world, a_state, a_owner, a_request))
             {
@@ -1437,7 +1605,8 @@ struct ScriptSystem::State final
     static CueScriptStatus CUE_SCRIPT_CALL cancel_scene_load(void *a_context, CueScriptEntity a_owner,
                                                             CueScriptSceneRequest a_request) noexcept
     {
-        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        // 交換確定後の旧世代に限り、未公開の読み込み要求の取消先を引き継ぐ
+        return world_call<true>(a_context, [&](World &a_world, State &a_state) -> Result<void>
         {
             if (!a_state.sceneServices.cancel || !valid_scene_request(a_world, a_state, a_owner, a_request))
             {
@@ -2154,13 +2323,29 @@ struct ScriptSystem::State final
         }
     }
 
-    /// @brief 明示要求の診断だけを Host の配送先へ送る。File / Platform 出力を直接決めない
+    /// @brief 旧 ABI と Engine 自身の通知には、Host が呼び出した Script の識別子を使う
     static CueScriptStatus CUE_SCRIPT_CALL report(void *a_context, std::uint32_t a_severity,
                                                   CueScriptString a_message) noexcept
     {
+        return deliver_report(a_context, std::nullopt, a_severity, a_message);
+    }
+
+    /// @brief ABI 28 の発信元 Token を同じ Module の割当と照合する
+    static CueScriptStatus CUE_SCRIPT_CALL report_instance(void *a_context, CueScriptInstance a_token,
+                                                           std::uint32_t a_severity, CueScriptString a_message) noexcept
+    {
+        return deliver_report(a_context, a_token, a_severity, a_message);
+    }
+
+    /// @brief 明示要求の診断だけを Host の配送先へ送る。File / Platform 出力を直接決めない
+    static CueScriptStatus deliver_report(void *a_context, std::optional<CueScriptInstance> a_token,
+                                          std::uint32_t a_severity, CueScriptString a_message) noexcept
+    {
         try
         {
-            if (!callback_world(a_context) || !a_message.data || a_message.size > 4096 || a_severity > 3)
+            const auto *state = static_cast<State *>(a_context);
+            if (!state || state->ownerThread != std::this_thread::get_id() || !state->callbackRecord ||
+                !a_message.data || a_message.size > 4096 || a_severity > 3)
             {
                 return status(1, "Script.report.arguments");
             }
@@ -2169,19 +2354,22 @@ struct ScriptSystem::State final
             {
                 return status(1, "Script.report.text");
             }
-            auto &state = *static_cast<State *>(a_context);
-            if (!state.reportCallback)
+            if (!state->reportCallback)
             {
                 return status(1, "Script.report.not_configured");
             }
-            // 購読イベントでは呼び出し元でなく、現在実行している Script の識別子を渡す
-            ScriptDiagnostic diagnostic{a_severity, message};
-            if (state.callbackRecord)
+            // Host から直接呼んだ場合は検索を省き、Module 内で実行先が変わった場合だけ照合する
+            const auto *sender = state->callbackRecord;
+            if (a_token && *a_token != sender->token)
             {
-                diagnostic.typeId = state.callbackRecord->descriptor.typeId;
-                diagnostic.instanceId = state.callbackRecord->descriptor.instanceId;
+                const auto found = std::ranges::find(state->records, *a_token, &Record::token);
+                if (!*a_token || found == state->records.end() || !found->isReady || found->hasStopped)
+                {
+                    return status(1, "Script.report.instance");
+                }
+                sender = &*found;
             }
-            state.reportCallback(diagnostic);
+            state->reportCallback({a_severity, message, sender->descriptor.typeId, sender->descriptor.instanceId});
             return status(0);
         }
         catch (...)
@@ -2220,7 +2408,7 @@ struct ScriptSystem::State final
         a_record.isActive = a_isActive;
         CallbackScope scope(*this, a_world, a_record);
         const auto transition = a_isActive ? api.enable : api.disable;
-        return checked(transition(api.context, a_record.token, &engine, entity(a_record.entity)));
+        return checked_callback(transition(api.context, a_record.token, &engine, entity(a_record.entity)));
     }
 
     /// @brief 破棄予約と無効化のどちらでも、以後の Script 更新を止める
@@ -2246,6 +2434,8 @@ struct ScriptSystem::State final
             return Result<void>::success();
         }
         CUE_PROFILE_ZONE(disableChanged, "ScriptSystem.DeactivateChanged");
+        // 次の Tick までに元の有効状態へ戻る場合も on_enable を省略しない
+        needsSchedule = true;
         // Disable の実行中に別の Entity を無効化した場合も、同じ更新内で処理する
         while (std::exchange(didChangeEntities, false))
         {
@@ -2290,7 +2480,7 @@ struct ScriptSystem::State final
         if (a_record.hasStarted && !a_record.hasStopped)
         {
             a_record.hasStopped = true;
-            auto stopped = checked(api.stop(api.context, a_record.token, &engine, entity(a_record.entity)));
+            auto stopped = checked_callback(api.stop(api.context, a_record.token, &engine, entity(a_record.entity)));
             if (!stopped.has_value() && !failure)
             {
                 failure = std::move(*stopped.try_error());
@@ -2314,28 +2504,76 @@ struct ScriptSystem::State final
         }
         return failure ? Result<void>::failure(*failure) : Result<void>::success();
     }
+    /// @brief 構造変更、世代、設定の差し替え、有効状態だけを比較し、通常 Tick は型・設定の再解決を省く
+    Result<bool> schedule_changed(World &a_world) const
+    {
+        CUE_PROFILE_ZONE(compare, "ScriptSystem.CheckSchedule");
+        std::size_t index = 0;
+        bool changed = false;
+        auto checkedBindings = a_world.for_each_present<const ScriptComponent>(
+            [&](EntityHandle a_entity, const ScriptComponent &a_component) -> Result<void>
+            {
+                if (changed || a_component.scripts().empty())
+                {
+                    return Result<void>::success();
+                }
+                if (index == bindings.size() || bindings[index].entity != a_entity ||
+                    bindings[index].scripts != a_component.m_scripts)
+                {
+                    changed = true;
+                    return Result<void>::success();
+                }
+                auto active = a_world.is_active(a_entity);
+                if (!active.has_value())
+                {
+                    return Result<void>::failure(*active.try_error());
+                }
+                changed = bindings[index++].isActive != (*active.try_value() && a_component.is_active());
+                return Result<void>::success();
+            });
+        if (!checkedBindings.has_value())
+        {
+            return Result<bool>::failure(*checkedBindings.try_error());
+        }
+        return Result<bool>::success(changed || index != bindings.size());
+    }
+
     /// @brief Component の借用を終えてから Game を呼ぶため、所有 Snapshot を先に構築する
     Result<std::pmr::vector<Desired>> desired(World &a_world)
     try
     {
         std::pmr::vector<Desired> result(cpu_memory_resource(CpuMemoryUse::Script));
         result.reserve(records.size());
-        auto collected = a_world.for_each_present<ScriptComponent>(
+        std::vector<ScriptBindingInput> inputs;
+        const auto workers = bindingJobs ? bindingJobs->worker_count() : 0u;
+        auto collected = a_world.for_each_present<const ScriptComponent>(
             [&](EntityHandle a_handle, const ScriptComponent &a_component) -> Result<void>
             {
+                if (a_component.scripts().empty())
+                {
+                    return Result<void>::success();
+                }
                 auto active = a_world.is_active(a_handle);
                 if (!active.has_value())
                 {
                     return Result<void>::failure(*active.try_error());
                 }
+                bindings.push_back({a_handle, *active.try_value() && a_component.is_active(), a_component.m_scripts});
                 for (const auto &script : a_component.scripts())
                 {
+                    const bool enabled = bindings.back().isActive && script.isEnabled;
+                    if (workers)
+                    {
+                        // bindings が不変の保存値を、module が型定義を全 Job の回収まで所有する
+                        inputs.push_back({&script, find_type(script.typeId)});
+                        result.push_back({a_handle, {}, enabled});
+                        continue;
+                    }
                     auto resolved = resolve(script);
                     if (!resolved.has_value())
                     {
                         return Result<void>::failure(*resolved.try_error());
                     }
-                    const bool enabled = *active.try_value() && a_component.is_active() && script.isEnabled;
                     result.push_back({a_handle, resolved.take_value(), enabled});
                 }
                 return Result<void>::success();
@@ -2344,12 +2582,79 @@ struct ScriptSystem::State final
         {
             return Result<std::pmr::vector<Desired>>::failure(*collected.try_error());
         }
+        if (!inputs.empty())
+        {
+            // ECS の走査が終了したので独立した範囲を投入できる。反映と DLL 呼出しは Owner 上の割当順を保つ
+            std::vector<ScriptBindingJob> plan;
+            const auto count = 1 + (inputs.size() - 1) / workers;
+            for (std::size_t first = 0; first < inputs.size(); first += count)
+            {
+                plan.push_back({first, first, (std::min)(count, inputs.size() - first), {}});
+            }
+            auto resolved = resolve_script_bindings(inputs, plan, bindingJobs);
+            if (!resolved.has_value())
+            {
+                return Result<std::pmr::vector<Desired>>::failure(std::move(*resolved.try_error()));
+            }
+            for (std::size_t index = 0; index < result.size(); ++index)
+            {
+                result[index].descriptor = std::move((*resolved.try_value())[index]);
+            }
+        }
         return Result<std::pmr::vector<Desired>>::success(std::move(result));
     }
     catch (const std::bad_alloc &)
     {
         return Result<std::pmr::vector<Desired>>::failure({ErrorCategory::PlatformFailure, "ScriptSystem.snapshot"});
     }
+    /// @brief 旧 Instance の現在値を DLL 境界で直ちに複写する。非永続項目や新規割当には触れない
+    Result<void> restore_properties(const Record &a_record) const
+    {
+        const auto previous =
+            std::ranges::find_if(restoringFrom->records,
+                                 [&](const auto &a_previous)
+                                 {
+                                     return a_previous.entity == a_record.entity &&
+                                            a_previous.descriptor.instanceId == a_record.descriptor.instanceId &&
+                                            a_previous.descriptor.typeId == a_record.descriptor.typeId;
+                                 });
+        if (previous == restoringFrom->records.end())
+            return Result<void>::success();
+        const auto *type = find_type(a_record.descriptor.typeId);
+        const auto *oldType = restoringFrom->find_type(a_record.descriptor.typeId);
+        const auto &source = restoringFrom->module->api();
+        for (std::uint32_t i = 0; i < oldType->properties.size(); ++i)
+        {
+            const auto &field = oldType->properties[i];
+            if (!field.access.isPersistent)
+                continue;
+            const auto *target = type->find_property(field.propertyId);
+            if (!source.read_property || !target || !target->access.isPersistent || target->kind != field.kind ||
+                target->assetKind != field.assetKind)
+                return Result<void>::failure(
+                    {ErrorCategory::InvalidState, "Script.reload.incompatible:" + field.propertyId});
+            CueScriptPropertyValue scalar{};
+            CueScriptPropertyData data{};
+            auto read = checked(source.read_property(source.context, previous->token, i, &scalar, &data));
+            if (!read.has_value())
+                return read;
+            if (scalar.kind != static_cast<std::uint32_t>(field.kind) || scalar.boolean > 1 ||
+                data.text.size > k_maxScriptPropertyTextBytes || (data.text.size && !data.text.data))
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.reload.property"});
+            ScriptPropertyValue value{field.propertyId, field.kind, scalar.number, scalar.boolean != 0};
+            if (data.text.size)
+                value.text.assign(data.text.data, data.text.size);
+            std::copy(std::begin(data.vector), std::end(data.vector), value.vector.begin());
+            if (!script_property_accepts(*target, value))
+                return Result<void>::failure(
+                    {ErrorCategory::InvalidArgument, "Script.reload.value:" + field.propertyId});
+            auto restored = set_module_property(module->api(), a_record.token, value);
+            if (!restored.has_value())
+                return restored;
+        }
+        return Result<void>::success();
+    }
+
     /// @brief 割当を照合し、全 Instance の Start 成功を確定してから有効化 Callback を呼ぶ
     Result<void> reconcile(World &a_world, std::pmr::vector<Desired> &a_desired)
     {
@@ -2455,6 +2760,18 @@ struct ScriptSystem::State final
                 }
                 records.push_back(std::move(candidate));
                 record = &records.back();
+                if (api.abiVersion > CUE_SCRIPT_ABI_VERSION_28)
+                {
+                    auto queried = checked(api.callback_mask(api.context, record->token, &record->callbacks));
+                    if (!queried.has_value())
+                    {
+                        return queried;
+                    }
+                    if ((record->callbacks & ~static_cast<std::uint32_t>(CUE_SCRIPT_ALL_CALLBACKS)) != 0)
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.callback_mask.value"});
+                    }
+                }
             }
             desired.record = record;
             if (isNew || record->descriptor.properties != desired.descriptor.properties)
@@ -2483,6 +2800,12 @@ struct ScriptSystem::State final
                 }
                 record->descriptor = desired.descriptor;
             }
+            if (restoringFrom && isNew)
+            {
+                auto restored = restore_properties(*record);
+                if (!restored.has_value())
+                    return restored;
+            }
             if (desired.isActive && !record->hasStarted)
             {
                 if (!hasLifecycleHooks && !record->isActive)
@@ -2495,7 +2818,7 @@ struct ScriptSystem::State final
                 }
                 record->hasStarted = true;
                 CallbackScope scope(*this, a_world, *record);
-                auto started = checked(api.start(api.context, record->token, &engine, entity(record->entity)));
+                auto started = checked_callback(api.start(api.context, record->token, &engine, entity(record->entity)));
                 if (!started.has_value())
                 {
                     return started;
@@ -2548,6 +2871,102 @@ struct ScriptSystem::State final
         }
         return Result<void>::success();
     }
+
+    /// @brief 通常更新では同じ実行リストを使い、構成変更時だけ設定の解決と寿命の照合を行う
+    Result<void> refresh_schedule(World &a_world)
+    try
+    {
+        if (!needsSchedule)
+        {
+            auto changed = schedule_changed(a_world);
+            if (!changed.has_value())
+            {
+                return Result<void>::failure(*changed.try_error());
+            }
+            if (!*changed.try_value())
+            {
+                return Result<void>::success();
+            }
+        }
+        CUE_PROFILE_ZONE(rebuild, "ScriptSystem.RebuildSchedule");
+        needsSchedule = true;
+        bindings.clear();
+        schedule.clear();
+        scheduledCallbacks = 0;
+        auto entries = desired(a_world);
+        if (!entries.has_value())
+        {
+            return Result<void>::failure(*entries.try_error());
+        }
+        schedule.reserve(entries.try_value()->size());
+        auto reconciled = reconcile(a_world, *entries.try_value());
+        if (!reconciled.has_value())
+        {
+            return reconciled;
+        }
+        for (const auto &entry : *entries.try_value())
+        {
+            if (entry.isActive && entry.record->isActive && entry.record->callbacks)
+            {
+                schedule.push_back(entry.record);
+                scheduledCallbacks |= entry.record->callbacks;
+            }
+        }
+        needsSchedule = false;
+        ++scheduleBuilds;
+        return Result<void>::success();
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "ScriptSystem.schedule"});
+    }
+
+    /// @brief 同じ Tick 内の無効化・破棄予約を後続の処理へ反映する
+    Result<void> dispatch_phase(World &a_world, std::uint32_t a_phase, bool a_value = false)
+    {
+        if (!(scheduledCallbacks & a_phase))
+        {
+            return Result<void>::success();
+        }
+        const auto &api = module->api();
+        for (const auto *record : schedule)
+        {
+            if (!record->isActive || !(record->callbacks & a_phase))
+            {
+                continue;
+            }
+            // 物理や他の System が変更した Entity も LateUpdate の前に再検証する
+            if (didChangeEntities || a_phase == CUE_SCRIPT_LATE_UPDATE)
+            {
+                auto active = can_update_entity(a_world, record->entity);
+                if (!active.has_value())
+                {
+                    return Result<void>::failure(*active.try_error());
+                }
+                if (!*active.try_value())
+                {
+                    continue;
+                }
+            }
+            CallbackScope scope(*this, a_world, *record, true);
+            const auto invoked = [&]
+            {
+                if (a_phase == CUE_SCRIPT_UPDATE)
+                {
+                    CUE_PROFILE_ZONE(updateCallback, "Script.UpdateCallback");
+                    return api.update(api.context, record->token, &engine, entity(record->entity), lastUpdate);
+                }
+                return api.phase(api.context, record->token, &engine, entity(record->entity), lastUpdate, a_phase,
+                                 a_value ? 1u : 0u);
+            }();
+            auto result = checked_callback(invoked);
+            if (!result.has_value())
+            {
+                return result;
+            }
+        }
+        return Result<void>::success();
+    }
 };
 
 ScriptSystem::ScriptSystem(CreateToken, std::unique_ptr<State> a_state) noexcept : m_state(std::move(a_state))
@@ -2574,7 +2993,8 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                                                           ResourceManager *a_assets, ScriptSceneServices a_scenes,
                                                           InputActionMap a_inputActions, ScriptAudioServices a_audio,
                                                           ScriptDisplayState *a_display,
-                                                          std::unique_ptr<IScriptSaveStorage> a_saves)
+                                                          std::unique_ptr<IScriptSaveStorage> a_saves,
+                                                          JobSystem *a_bindingJobs)
 {
     using SystemResult = Result<std::unique_ptr<ScriptSystem>>;
     try
@@ -2590,6 +3010,7 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         }
         auto state = std::make_unique<State>();
         state->module = std::move(a_module);
+        state->bindingJobs = a_bindingJobs;
         state->reportCallback = std::move(a_report);
         state->assets = a_assets;
         state->sceneServices = std::move(a_scenes);
@@ -2679,6 +3100,14 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
             // 26 の DLL は visual_asset までの関数テーブルを要求する
             apiSize = offsetof(CueScriptEngineApi, set_animation_parameter);
         }
+        else if (version == CUE_SCRIPT_ABI_VERSION_27)
+        {
+            apiSize = offsetof(CueScriptEngineApi, report_instance);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_28)
+        {
+            apiSize = offsetof(CueScriptEngineApi, create_object);
+        }
         state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
                          State::get_transform, State::set_transform, State::find_by_name, State::report,
                          State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
@@ -2697,7 +3126,11 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::control_effect, State::list_save_slots, State::load_slot, State::save_slot,
                          State::remove_slot, State::read_pointer, State::input_profile, State::set_ui_text,
                          State::navigation, State::control_audio_source, State::set_visual, State::visual_asset,
-                         State::set_animation_parameter};
+                         State::set_animation_parameter, State::report_instance, State::create_object,
+                         State::change_component, nullptr};
+#if defined(CUE_PROFILE_ZONES)
+        state->engine.script_profile = State::profile;
+#endif
         return SystemResult::success(std::make_unique<ScriptSystem>(CreateToken{}, std::move(state)));
     }
     catch (...)
@@ -2726,6 +3159,90 @@ Result<void> ScriptSystem::validate_scene(const Scene &a_scene) const
     return Result<void>::success();
 }
 
+Result<void> ScriptSystem::reload(World &a_world, std::unique_ptr<RuntimeGameModule> a_module)
+{
+    auto owner = m_state->module->check_owner();
+    if (!owner.has_value())
+        return owner;
+    if (!a_module || !a_module->check_owner().has_value() || m_state->world != &a_world || !m_state->isRunning ||
+        m_state->isBusy || m_state->module->api().abiVersion <= CUE_SCRIPT_ABI_VERSION_28 ||
+        a_module->api().abiVersion != m_state->module->api().abiVersion ||
+        m_state->module->api().context == a_module->api().context)
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.reload.lifecycle"});
+
+    ScopedFlag busy(m_state->isBusy);
+    auto created = create(
+        std::move(a_module), [](const ScriptDiagnostic &) {}, nullptr, {}, {}, {}, nullptr, {}, m_state->bindingJobs);
+    if (!created.has_value())
+        return Result<void>::failure(*created.try_error());
+    auto candidate = created.take_value();
+    auto &next = *candidate->m_state;
+    next.restoringFrom = m_state.get();
+    // 失敗時は候補、成功時は交換済みの旧 Instance を停止してから DLL を解放する
+    struct Cleanup final
+    {
+        ScriptSystem &system;
+        ScriptSystem &host;
+        World &world;
+        /// @brief 一度でも開始した候補は破棄前に必ず停止し、購読を解放する
+        ~Cleanup() noexcept
+        {
+            try
+            {
+                auto stopped = system.shutdown(world);
+                if (!stopped.has_value())
+                    host.warn(stopped.try_error()->operation);
+            }
+            catch (...)
+            {
+                host.warn("Script.reload.cleanup_exception");
+            }
+        }
+    } cleanup{*candidate, *this, a_world};
+    try
+    {
+        auto initialized = candidate->initialize(a_world);
+        if (next.blockedReloadCall)
+        {
+            // エラーを Script 自身が無視しても、一部しか初期化できなかった候補を採用しない
+            std::string reason = "Script.reload.initialization_api_unavailable: Stop Play before rebuilding.";
+            if (!initialized.has_value())
+                reason += " " + initialized.try_error()->operation;
+            return Result<void>::failure({ErrorCategory::InvalidState, std::move(reason)});
+        }
+        if (!initialized.has_value())
+            return initialized;
+        // 購読の再構築中に Start / OnEnable が変更した永続値も元の現在値に戻す
+        for (const auto &record : next.records)
+        {
+            if (!record.hasStarted)
+                continue;
+            auto restored = next.restore_properties(record);
+            if (!restored.has_value())
+                return restored;
+        }
+        // 旧世代が持つ未完了要求だけを返却する。公開済み Scene の再読込や破棄は行わない
+        next.sceneServices.status = m_state->sceneServices.status;
+        next.sceneServices.cancel = m_state->sceneServices.cancel;
+        next.assetScopes.swap(m_state->assetScopes);
+        // レコードを指す実行リストも一緒に交換する。Host の入力、保存先、Job 設定はそのまま使う
+        m_state->module.swap(next.module);
+        m_state->records.swap(next.records);
+        m_state->schedule.swap(next.schedule);
+        m_state->bindings.swap(next.bindings);
+        std::swap(m_state->scheduledCallbacks, next.scheduledCallbacks);
+        m_state->needsSchedule = next.needsSchedule;
+        ++m_state->scheduleBuilds;
+        m_state->pressedGameUi.reset();
+        m_state->gameUi.clear();
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Script.reload.exception"});
+    }
+}
+
 Result<void> ScriptSystem::initialize(World &a_world)
 {
     auto owner = m_state->module->check_owner();
@@ -2740,12 +3257,7 @@ Result<void> ScriptSystem::initialize(World &a_world)
     ScopedFlag busy(m_state->isBusy);
     m_state->world = &a_world;
     m_state->isRunning = true;
-    auto desired = m_state->desired(a_world);
-    if (!desired.has_value())
-    {
-        return Result<void>::failure(*desired.try_error());
-    }
-    auto reconciled = m_state->reconcile(a_world, *desired.try_value());
+    auto reconciled = m_state->refresh_schedule(a_world);
     return reconciled.has_value() ? m_state->deactivate_changed_entities(a_world) : std::move(reconciled);
 }
 void ScriptSystem::set_input_frame(const GameInputFrame &a_input, bool a_sceneUiConsumedLeft) noexcept
@@ -2819,50 +3331,65 @@ Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_co
     {
         return Result<void>::failure(*released.try_error());
     }
-    auto desired = m_state->desired(a_world);
-    if (!desired.has_value())
-    {
-        return Result<void>::failure(*desired.try_error());
-    }
-    auto reconciled = m_state->reconcile(a_world, *desired.try_value());
+    auto reconciled = m_state->refresh_schedule(a_world);
     if (!reconciled.has_value())
     {
         return reconciled;
     }
-    CUE_PROFILE_ZONE(dispatchUpdates, "ScriptSystem.DispatchUpdates");
-    for (const auto &item : *desired.try_value())
+    // 初回の入力は基準値。捕捉解除時は Focus(false) → Pause(true)、復帰時は逆順で通知する
+    const bool focused = m_state->input.isCaptured;
+    if (m_state->previousFocus && *m_state->previousFocus != focused)
     {
-        if (!item.isActive)
+        auto first = m_state->dispatch_phase(a_world, focused ? CUE_SCRIPT_APPLICATION_PAUSE
+                                                             : CUE_SCRIPT_APPLICATION_FOCUS, false);
+        if (!first.has_value())
         {
-            continue;
+            return first;
         }
-        // 先行 Script の命令で無効化・破棄された Entity を同じ Tick の後続 Script で更新しない
-        if (m_state->didChangeEntities)
+        auto second = m_state->dispatch_phase(a_world, focused ? CUE_SCRIPT_APPLICATION_FOCUS
+                                                              : CUE_SCRIPT_APPLICATION_PAUSE, true);
+        if (!second.has_value())
         {
-            auto active = State::can_update_entity(a_world, item.entity);
-            if (!active.has_value())
-            {
-                return Result<void>::failure(*active.try_error());
-            }
-            if (!*active.try_value())
-            {
-                continue;
-            }
-        }
-        const auto *record = item.record;
-        State::CallbackScope scope(*m_state, a_world, *record, true);
-        const auto callback = [&]
-        {
-            CUE_PROFILE_ZONE(zoneUpdateCallback, "Script.UpdateCallback");
-            return api.update(api.context, record->token, &m_state->engine, entity(item.entity), m_state->lastUpdate);
-        }();
-        auto result = checked(callback);
-        if (!result.has_value())
-        {
-            return result;
+            return second;
         }
     }
-    return m_state->deactivate_changed_entities(a_world);
+    m_state->previousFocus = focused;
+    auto fixed = m_state->dispatch_phase(a_world, CUE_SCRIPT_FIXED_UPDATE);
+    if (!fixed.has_value())
+    {
+        return fixed;
+    }
+    CUE_PROFILE_ZONE(dispatchUpdates, "ScriptSystem.DispatchUpdates");
+    auto result = m_state->dispatch_phase(a_world, CUE_SCRIPT_UPDATE);
+    return result.has_value() ? m_state->deactivate_changed_entities(a_world) : std::move(result);
+}
+
+std::uint64_t ScriptSystem::schedule_builds() const noexcept
+{
+    return m_state->scheduleBuilds;
+}
+
+void ScriptSystem::invalidate_schedule() noexcept
+{
+    m_state->needsSchedule = true;
+}
+
+Result<void> ScriptSystem::dispatch_late_update(World &a_world)
+{
+    auto owner = m_state->module->check_owner();
+    if (!owner.has_value())
+    {
+        return owner;
+    }
+    if (m_state->world != &a_world || !m_state->isRunning || m_state->isBusy ||
+        m_state->lastLateTick == m_state->lastUpdate.tick)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.late_update.lifecycle"});
+    }
+    ScopedFlag busy(m_state->isBusy);
+    m_state->lastLateTick = m_state->lastUpdate.tick;
+    auto result = m_state->dispatch_phase(a_world, CUE_SCRIPT_LATE_UPDATE);
+    return result.has_value() ? m_state->deactivate_changed_entities(a_world) : std::move(result);
 }
 
 Result<void> ScriptSystem::dispatch_animation_event(World &a_world, EntityHandle a_receiver,
@@ -2897,7 +3424,8 @@ Result<void> ScriptSystem::dispatch_playback_event(World &a_world, EntityHandle 
     ScopedFlag busy(m_state->isBusy);
     for (const auto &record : m_state->records)
     {
-        if (record.entity != a_receiver || !record.isActive || !record.isReady)
+        if (record.entity != a_receiver || !record.isActive || !record.isReady ||
+            !(record.callbacks & (a_isEffect ? CUE_SCRIPT_EFFECT : CUE_SCRIPT_ANIMATION)))
         {
             continue;
         }
@@ -2911,7 +3439,7 @@ Result<void> ScriptSystem::dispatch_playback_event(World &a_world, EntityHandle 
             break;
         }
         State::CallbackScope scope(*m_state, a_world, record, true);
-        auto notified = checked(a_isEffect ?
+        auto notified = m_state->checked_callback(a_isEffect ?
             api.effect_event(api.context, record.token, &m_state->engine, entity(a_receiver),
                              m_state->lastUpdate, a_eventId) :
             api.animation_event(api.context, record.token, &m_state->engine, entity(a_receiver),
@@ -2937,7 +3465,8 @@ Result<void> ScriptSystem::dispatch_collision_events(World &a_world, std::span<c
         return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.collision.lifecycle"});
     }
     const auto &api = m_state->module->api();
-    if (a_events.empty() || m_state->records.empty() || api.abiVersion <= CUE_SCRIPT_ABI_VERSION_14)
+    if (a_events.empty() || !(m_state->scheduledCallbacks & CUE_SCRIPT_COLLISION) ||
+        api.abiVersion <= CUE_SCRIPT_ABI_VERSION_14)
     {
         return Result<void>::success();
     }
@@ -2953,7 +3482,7 @@ Result<void> ScriptSystem::dispatch_collision_events(World &a_world, std::span<c
     for (const auto &record : m_state->records)
     {
         const auto receiver = receivers.find(record.entity.index);
-        if (receiver != receivers.end() && record.isActive && record.isReady)
+        if (receiver != receivers.end() && record.isActive && record.isReady && (record.callbacks & CUE_SCRIPT_COLLISION))
         {
             receiver->second.push_back(&record);
         }
@@ -2981,7 +3510,7 @@ Result<void> ScriptSystem::dispatch_collision_events(World &a_world, std::span<c
             State::CallbackScope scope(*m_state, a_world, *record, true);
             const CueScriptCollisionEvent collision{entity(a_other), static_cast<std::uint32_t>(a_event.phase),
                                                     a_event.isTrigger ? 1u : 0u};
-            auto notified = checked(api.collision(api.context, record->token, &m_state->engine, entity(a_receiver),
+            auto notified = m_state->checked_callback(api.collision(api.context, record->token, &m_state->engine, entity(a_receiver),
                                                   m_state->lastUpdate, collision));
             if (!notified.has_value())
             {
@@ -3028,6 +3557,8 @@ Result<void> ScriptSystem::shutdown(World &a_world)
             failure = *released.try_error();
         }
     }
+    m_state->schedule.clear();
+    m_state->bindings.clear();
     m_state->records.clear();
     m_state->assetScopes.clear();
     return failure ? Result<void>::failure(*failure) : Result<void>::success();
@@ -3085,12 +3616,12 @@ Result<void> ScriptSystem::set_property(World &a_world, EntityHandle a_entity, s
         return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.property.not_instantiated"});
     }
     const auto &api = m_state->module->api();
-    // DLL に渡した後は失敗時に部分変更の有無を判定できない
+    // DLL が明示する Setter 前の拒否以外は、失敗時に部分変更の可能性が残る
     if (a_startedSetter)
     {
         *a_startedSetter = true;
     }
-    auto changed = set_module_property(api, record->token, a_value);
+    auto changed = set_module_property(api, record->token, a_value, a_startedSetter);
     if (!changed.has_value())
     {
         return changed;

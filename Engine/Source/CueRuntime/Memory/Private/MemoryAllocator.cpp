@@ -41,6 +41,7 @@ struct MemoryState final
     const std::shared_ptr<MemoryBudget> budget;
     std::mutex mutex;
     MemoryStatistics statistics;
+    std::size_t totalAllocatedBytes = 0;
     std::size_t pendingBytes = 0;
     bool isStopped = false;
 };
@@ -238,6 +239,7 @@ Result<MemoryBuffer> MemoryAllocator::allocate(std::size_t a_size, std::size_t a
         }
         auto &stats = m_state->statistics;
         stats.allocatedBytes += a_size;
+        m_state->totalAllocatedBytes += a_size;
         stats.peakAllocatedBytes = (std::max)(stats.peakAllocatedBytes, stats.allocatedBytes);
         ++stats.allocationCount;
         allocated.get_deleter().owner = m_state;
@@ -284,6 +286,12 @@ MemoryStatistics MemoryAllocator::statistics() const noexcept
 {
     std::lock_guard lock(m_state->mutex);
     return m_state->statistics;
+}
+
+std::size_t MemoryAllocator::total_allocated_bytes() const noexcept
+{
+    std::lock_guard lock(m_state->mutex);
+    return m_state->totalAllocatedBytes;
 }
 
 void MemoryAllocator::shutdown() noexcept

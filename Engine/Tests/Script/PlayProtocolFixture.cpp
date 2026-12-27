@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -156,6 +157,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
                 text(payload, std::string(240, 'P'));
                 append(payload, property == 31 ? 0 : 1, 4);
                 append(payload, property == 30 ? 0 : 1, 4);
+                // 範囲、整数・非表示、配列位置、見出し・説明・旧 ID の既定値
+                append(payload, std::bit_cast<std::uint64_t>((std::numeric_limits<double>::lowest)()), 8);
+                append(payload, std::bit_cast<std::uint64_t>((std::numeric_limits<double>::max)()), 8);
+                for (unsigned field = 0; field < 7; ++field)
+                    append(payload, 0, 4);
             }
         }
         message(bytes, 101, static_cast<std::uint32_t>(payload.size()), session);

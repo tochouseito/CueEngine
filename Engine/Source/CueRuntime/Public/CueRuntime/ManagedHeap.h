@@ -200,6 +200,21 @@ template <typename T> class ManagedHeap final
     /// trace は例外を投げず、受け取った関数を呼出中だけ利用する。循環参照でも再帰や追加確保はしない
     [[nodiscard]] std::size_t collect(std::span<const ManagedRef> a_roots, bool a_advanceIdle = true) noexcept
     {
+        return collect_traced(
+            [a_roots](const auto &a_mark) noexcept
+            {
+                for (const auto &root : a_roots)
+                {
+                    a_mark(root);
+                }
+            },
+            a_advanceIdle);
+    }
+
+    /// @brief 配列以外のルートもフィールドから直接列挙する。マーク用の一時配列を作らない
+    template <typename Roots>
+    [[nodiscard]] std::size_t collect_traced(const Roots &a_roots, bool a_advanceIdle = true) noexcept
+    {
         // 一本の参照鎖では次の値を直接辿り、同時に見つかった二つ目以降の枝だけを Page に積む
         Slot *next = nullptr;
         std::size_t pending = k_end;
@@ -230,10 +245,8 @@ template <typename T> class ManagedHeap final
             }
         };
         static_assert(noexcept(std::declval<const T &>().trace(mark)));
-        for (const auto &root : a_roots)
-        {
-            mark(root);
-        }
+        static_assert(noexcept(a_roots(mark)));
+        a_roots(mark);
         while (next || pending != k_end)
         {
             if (next)

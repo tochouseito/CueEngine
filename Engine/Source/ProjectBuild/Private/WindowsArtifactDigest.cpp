@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -39,7 +40,70 @@ struct HashOwner final
     }
 };
 
+/// @brief File と登録表の双方で同じ SHA-256 Provider を用いる
+Result<void> initialize_hash(HashOwner &a_owner)
+{
+    auto native = BCryptOpenAlgorithmProvider(&a_owner.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    ULONG workspaceBytes = 0;
+    ULONG returned = 0;
+    if (native >= 0)
+        native = BCryptGetProperty(a_owner.algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&workspaceBytes),
+                                   sizeof(workspaceBytes), &returned, 0);
+    if (native >= 0)
+    {
+        a_owner.workspace.resize(workspaceBytes);
+        native =
+            BCryptCreateHash(a_owner.algorithm, &a_owner.hash, a_owner.workspace.data(), workspaceBytes, nullptr, 0, 0);
+    }
+    if (native < 0)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "GameBuild.sha256_initialize", native});
+    }
+    return Result<void>::success();
+}
+
+/// @brief 連結時も境界が一定になるよう小文字 64 桁で返す
+Result<std::string> finish_hash(HashOwner &a_owner)
+{
+    std::array<unsigned char, 32> digest{};
+    const auto native = BCryptFinishHash(a_owner.hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
+    if (native < 0)
+    {
+        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "GameBuild.sha256_finish", native});
+    }
+    std::string value;
+    value.reserve(digest.size() * 2);
+    constexpr char digits[] = "0123456789abcdef";
+    for (auto byte : digest)
+    {
+        value += digits[byte >> 4];
+        value += digits[byte & 15];
+    }
+    return Result<std::string>::success(std::move(value));
+}
 } // namespace
+
+Result<std::string> text_digest(std::string_view a_text)
+{
+    if (a_text.size() > std::numeric_limits<ULONG>::max())
+    {
+        return Result<std::string>::failure({ErrorCategory::InvalidArgument, "GameBuild.text_size"});
+    }
+    HashOwner owner;
+    auto initialized = initialize_hash(owner);
+    if (!initialized.has_value())
+    {
+        return Result<std::string>::failure(*initialized.try_error());
+    }
+    // CNG は入力専用の引数にも変更可能な Pointer を要求する
+    auto *bytes = reinterpret_cast<PUCHAR>(const_cast<char *>(a_text.data()));
+    const auto native = BCryptHashData(owner.hash, bytes, static_cast<ULONG>(a_text.size()), 0);
+    if (native < 0)
+    {
+        return Result<std::string>::failure({ErrorCategory::PlatformFailure, "GameBuild.sha256_update", native});
+    }
+    return finish_hash(owner);
+}
 
 /// @brief 大容量の成果物を全量確保せず読み、CMake の SHA-256 と照合する
 Result<std::string> artifact_digest(IFileSystem &a_files, const Path &a_file)
@@ -61,20 +125,10 @@ Result<std::string> artifact_digest(IFileSystem &a_files, const Path &a_file)
         return HashResult::failure(Error{ErrorCategory::InvalidArgument, "GameBuild.artifact_size:" + a_file.utf8()});
     }
     HashOwner owner;
-    auto native = BCryptOpenAlgorithmProvider(&owner.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
-    ULONG workspaceBytes = 0;
-    ULONG returned = 0;
-    if (native >= 0)
-        native = BCryptGetProperty(owner.algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&workspaceBytes),
-                                   sizeof(workspaceBytes), &returned, 0);
-    if (native >= 0)
+    auto initialized = initialize_hash(owner);
+    if (!initialized.has_value())
     {
-        owner.workspace.resize(workspaceBytes);
-        native = BCryptCreateHash(owner.algorithm, &owner.hash, owner.workspace.data(), workspaceBytes, nullptr, 0, 0);
-    }
-    if (native < 0)
-    {
-        return HashResult::failure({ErrorCategory::PlatformFailure, "GameBuild.sha256_initialize", native});
+        return HashResult::failure(*initialized.try_error());
     }
     std::array<std::byte, 64 * 1024> buffer{};
     std::uint64_t total = 0;
@@ -94,8 +148,8 @@ Result<std::string> artifact_digest(IFileSystem &a_files, const Path &a_file)
         {
             return HashResult::failure(Error{ErrorCategory::InvalidArgument, "GameBuild.artifact_changed:" + a_file.utf8()});
         }
-        native = BCryptHashData(owner.hash, reinterpret_cast<PUCHAR>(buffer.data()),
-                                static_cast<ULONG>(*read.try_value()), 0);
+        const auto native = BCryptHashData(owner.hash, reinterpret_cast<PUCHAR>(buffer.data()),
+                                           static_cast<ULONG>(*read.try_value()), 0);
         if (native < 0)
         {
             return HashResult::failure({ErrorCategory::PlatformFailure, "GameBuild.sha256_update", native});
@@ -110,25 +164,11 @@ Result<std::string> artifact_digest(IFileSystem &a_files, const Path &a_file)
     {
         return HashResult::failure(Error{ErrorCategory::InvalidArgument, "GameBuild.artifact_changed:" + a_file.utf8()});
     }
-    std::array<unsigned char, 32> digest{};
-    native = BCryptFinishHash(owner.hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
-    if (native < 0)
-    {
-        return HashResult::failure({ErrorCategory::PlatformFailure, "GameBuild.sha256_finish", native});
-    }
     auto closed = file->close();
     if (!closed.has_value())
     {
         return HashResult::failure(*closed.try_error());
     }
-    std::string value;
-    value.reserve(digest.size() * 2);
-    constexpr char digits[] = "0123456789abcdef";
-    for (auto byte : digest)
-    {
-        value += digits[byte >> 4];
-        value += digits[byte & 15];
-    }
-    return HashResult::success(std::move(value));
+    return finish_hash(owner);
 }
 } // namespace cue::detail

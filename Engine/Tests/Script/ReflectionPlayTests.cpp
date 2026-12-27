@@ -1,6 +1,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <thread>
@@ -53,7 +54,7 @@ int main(int a_count, char **a_arguments)
     {
         return 2;
     }
-    auto created = PlayClient::create({host.take_value(), module.take_value(), true, 0, true});
+    auto created = PlayClient::create({host.take_value(), *module.try_value(), true, 0, true});
     if (!created.has_value())
     {
         return 3;
@@ -66,7 +67,11 @@ int main(int a_count, char **a_arguments)
     const auto type = client->types().front();
     if (type.typeId != "test.ReflectionProbe" || type.schemaVersion != 2 || type.properties.size() != 5 ||
         type.properties[2].metadata().reference != PropertyReferenceKind::Object ||
-        type.properties[3].assetKind != ScriptAssetKind::Model || type.properties[4].access.isPersistent)
+        type.properties[3].assetKind != ScriptAssetKind::Model || type.properties[4].access.isPersistent ||
+        type.properties[0].presentation.heading != "Motion" ||
+        type.properties[0].presentation.description != "Degrees per second" ||
+        type.properties[0].presentation.previousId != "velocity" || !type.properties[4].presentation.isHidden ||
+        type.properties[0].range != ScriptPropertyRange{0, 30, true})
     {
         return 5;
     }
@@ -103,6 +108,15 @@ int main(int a_count, char **a_arguments)
     {
         return 9;
     }
+    for (const auto speed : {0.5, 31.0})
+    {
+        auto invalid = edits;
+        invalid[0].number = speed;
+        if (editor->set_script_values(k_cubeId, original.instanceId, type,
+                                      std::span<const ScriptPropertyValue>(invalid)).has_value() ||
+            editor_object(*editor, k_cubeId).scripts.front() != saved)
+            return 15;
+    }
 
     auto text = editor->document().scene().serialize();
     if (!text.has_value())
@@ -120,11 +134,64 @@ int main(int a_count, char **a_arguments)
         return 12;
     }
     const auto expected = "[Info] [" + type.typeId + " / " + original.instanceId + "] ReflectionProbe.ready";
-    if (client->log_history().front() != expected || !client->stop().has_value() ||
-        !wait_for(*client, PlayState::Stopped))
+    const auto pid = client->process_id();
+    const auto session = client->session_id();
+    const auto loaded = [&](unsigned a_generation)
+    {
+        auto file = module.try_value()->utf8() + ".cue-play-" + std::to_string(pid) + "-" +
+                    std::to_string(a_generation) + ".dll";
+        return std::filesystem::exists(std::filesystem::path(std::u8string(file.begin(), file.end())));
+    };
+    const auto advance = [&](const auto &a_finished)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (!client->poll().has_value() || client->state() != PlayState::Running ||
+                client->session_id() != session || client->process_id() != pid)
+                return false;
+            if (a_finished())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    if (client->log_history().front() != expected ||
+        !advance([&]() { return client->log_history().back().ends_with("ReflectionProbe.edited"); }) || !loaded(1))
+        return 16;
+    // 既存の子と World を継続し、Script 内で更新した整数、Enum、参照、購読を一緒に復元する
+    const auto reload = [&]()
+    {
+        return client->reload_module(*module.try_value()).has_value() &&
+               !client->reload_module(*module.try_value()).has_value() &&
+               advance([&]() { return !client->is_reloading(); });
+    };
+    if (!reload() || !client->reload_error().empty() || loaded(1) || !loaded(2) ||
+        !advance([&]() { return client->log_history().back().ends_with("ReflectionProbe.restored"); }))
+        return 17;
+    const auto change = [&](double a_speed)
+    {
+        const auto sent =
+            client->set_property(k_cubeId, original.instanceId, {"speed", ScriptPropertyKind::Number, a_speed});
+        return sent.has_value() && advance(
+                                       [&]()
+                                       {
+                                           const auto ack = client->take_acknowledgements();
+                                           return ack.size() == 1 && ack.front().requestId == *sent.try_value() &&
+                                                  ack.front().isAccepted;
+                                       });
+    };
+    // 設定の範囲内でも候補の Start が拒否する。旧 DLL の Setter が動作し、次の交換が成功する
+    if (!change(29) || !reload() || !client->reload_error().starts_with("Script.reload.initialization_api_unavailable") ||
+        !loaded(2) || loaded(3) || !change(26) ||
+        !reload() || !client->reload_error().empty() || loaded(2) || !loaded(4))
+        return 18;
+    if (!client->stop().has_value() || !wait_for(*client, PlayState::Stopped))
     {
         return 13;
     }
+    if (loaded(4))
+        return 19;
     const auto after = editor->document().scene().serialize();
     return after.has_value() && *text.try_value() == *after.try_value() ? 0 : 14;
 }

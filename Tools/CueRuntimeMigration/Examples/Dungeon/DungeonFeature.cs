@@ -2,7 +2,6 @@ using System;
 using Cue;
 
 [Script("game.DungeonFeature", "Dungeon Gate or Trap", 1)]
-[NativeBase("Native/DungeonFeature.h", "game::DungeonFeature")]
 public sealed class DungeonFeature : Behaviour
 {
     private enum Kind
@@ -33,17 +32,18 @@ public sealed class DungeonFeature : Behaviour
 
     protected override void Update()
     {
-        var current = ReadCombatState(player);
+        var run = GetScript<DungeonRun>(player);
+        var current = run.Attempt();
         if (current != attempt)
         {
             attempt = current;
             remaining = 0f;
             if (kind == Kind.Gate)
             {
-                SetVisible(barrier, true);
+                SetActive(Resolve(barrier), true);
             }
         }
-        if (CanFight() && kind == Kind.Trap)
+        if (run.CanFight() && kind == Kind.Trap)
         {
             remaining = MathF.Max(0f, remaining - DeltaTime);
         }
@@ -66,27 +66,23 @@ public sealed class DungeonFeature : Behaviour
             return;
         }
 
+        var run = GetScript<DungeonRun>(player);
         if (kind == Kind.Gate)
         {
-            if (UnlockGate(player))
+            if (run.UnlockGate())
             {
                 // 見た目と衝突形状を一緒に無効化し、開いたときだけ効果音を鳴らす
-                SetVisible(barrier, false);
-                PlayOpenSound(openSound);
+                SetActive(Resolve(barrier), false);
+                if (openSound.Id != "")
+                {
+                    PlaySound(openSound);
+                }
             }
         }
-        else if (remaining == 0f && ApplyTrap(player, damage))
+        else if (remaining == 0f && run.ApplyTrap(ClampToInt(damage, 1, 100)))
         {
             // ポーズ中の接触を消費せず、実際にダメージが発生した時点から数える
             remaining = interval;
         }
     }
-
-    [NativeCall("require_object")] private extern void RequireObject(ObjectRef target);
-    [NativeCall("read_combat_state")] private extern uint ReadCombatState(ObjectRef target);
-    [NativeCall("set_visible")] private extern void SetVisible(ObjectRef target, bool visible);
-    [NativeCall("can_fight")] private extern bool CanFight();
-    [NativeCall("unlock_gate")] private extern bool UnlockGate(ObjectRef target);
-    [NativeCall("play_open_sound")] private extern void PlayOpenSound(AudioRef clip);
-    [NativeCall("apply_trap")] private extern bool ApplyTrap(ObjectRef target, double amount);
 }

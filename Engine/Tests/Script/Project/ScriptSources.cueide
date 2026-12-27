@@ -1,0 +1,5 @@
+formatVersion=2
+script.test.Battle=Battle.cs
+registration.test.Battle=Battle
+script.test.Observer=Observer.cs
+registration.test.Observer=Observer

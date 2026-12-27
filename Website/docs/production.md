@@ -9,12 +9,16 @@ sidebar_position: 3
 
 インストールした SDK の **Samples** を開き、試したいフォルダを丸ごと作業用フォルダにコピーします。CueHub の「追加」でコピー先の .cueproj を選び、コピー元と同じ SDK を指定します。インストール先で直接編集すると、SDK の削除時に制作内容も失われるおそれがあります。
 
+最初に Editor がコピー先で CMake の設定を生成します。**Script → Build Scripts** が完了してから **Play** を押します。入力を試すときは Game View をクリックします。
+
 | フォルダ | 操作と結果 |
 |---|---|
 | RotateCube | Build Scripts 後に Play すると Cube の回転を確認できます。 |
 | GameUI | UI Editor で HUD をドラッグします。保存して開き直し、Game View の比率を変更してからボタンやスライダーを操作します。 |
 | TriggerCrossing | 左右の Trigger を横切ると Player が右の目印と同じ高さになります。First の通過検出を無効化すると高さが変わります。 |
 | Navigation | Agent が壁を避けてゴールへ進みます。到着後に A キーで出発地点を指定します。 |
+| NavigationLinks | 別のシーンにある扉の開閉で経路が変わる様子と、ジャンプや梯子で段差を越える様子を確認します。 |
+| AnimationController | 同じ Controller を使う 2 体で、2D ブレンド、割り込み、個別の再生状態を比較します。 |
 | SpatialAudio | WASD で音源、矢印キーで聴取位置を変えます。Q で向きを反転すると左右が入れ替わります。 |
 | Locomotion | モデルのアニメーション編集を開き、速度とブレンドの境界を動かしてからプレビューして保存します。 |
 

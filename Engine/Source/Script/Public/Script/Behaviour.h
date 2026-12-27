@@ -17,6 +17,7 @@
 #include <Foundation/Hardware.h>
 #include <Foundation/Result.h>
 #include <Script/AsyncRequests.h>
+#include <Script/CallFrame.h>
 #include <Script/DataTable.h>
 #include <Script/GameObject.h>
 #include <Script/GameObjectRef.h>
@@ -49,6 +50,10 @@ class Behaviour
     Behaviour &operator=(const Behaviour &) = delete;
     /// @brief Game Module 側で派生 Instance を破棄する
     virtual ~Behaviour() = default;
+    /// @brief 生成時に一度だけ照会する。Native では非同期要求の進行を含む全入口を既定で有効にする
+    [[nodiscard]] virtual std::uint32_t callback_mask() const noexcept { return CUE_SCRIPT_ALL_CALLBACKS; }
+    /// @brief 既定値と個別設定を受け取った後、最初の start の直前に一度だけ呼ぶ
+    virtual void awake() {}
     /// @brief 最初の更新より前に初期化する。失敗後は stop で部分初期化を回収する
     virtual void start()
     {
@@ -62,12 +67,18 @@ class Behaviour
     virtual void on_disable()
     {
     }
-    /// @brief 所属 Entity と時間を基底クラスから取得して更新する。未実装は Module 境界で失敗にする
-    /// C++ 例外と暗黙 Transform 操作の失敗は Module が回収し、Session へ通知する
-    virtual void update()
-    {
-        throw Error{ErrorCategory::InvalidState, "Behaviour.update_missing"};
-    }
+    /// @brief シミュレーションの各固定 Tick で通常の更新より前に呼ぶ
+    virtual void fixed_update() {}
+    /// @brief 所属 Entity と時間を基底クラスから取得して更新する。イベントのみの型では省略できる
+    virtual void update() {}
+    /// @brief 物理および接触通知を終えた固定 Tick の末尾で呼ぶ
+    virtual void late_update() {}
+    /// @brief ゲームへの入力捕捉の変化を受け取る
+    virtual void on_application_focus(bool /*a_hasFocus*/) {}
+    /// @brief 入力を手放したときと復帰したときに通知する。シミュレーション自体の進行は Host が決める
+    virtual void on_application_pause(bool /*a_isPaused*/) {}
+    /// @brief 開始済みの Instance の停止時、終了処理の後に一度だけ呼ぶ
+    virtual void on_destroy() {}
     /// @brief 同じ Object の再生中の Clip がイベントを通過した順に受け取る
     virtual void on_animation_event(std::uint32_t /*a_clip*/, std::uint32_t /*a_eventId*/)
     {
@@ -88,6 +99,12 @@ class Behaviour
     virtual void OnCollisionExit(const ScriptCollision &)
     {
     }
+    /// @brief Trigger 専用入口がない従来の型は Collision 入口で重複を受け取る
+    virtual void OnTriggerEnter(const ScriptCollision &a_event) { OnCollisionEnter(a_event); }
+    /// @brief Trigger との重複が続いた Tick の通知を受け取る
+    virtual void OnTriggerStay(const ScriptCollision &a_event) { OnCollisionStay(a_event); }
+    /// @brief Trigger との重複が終わった通知を受け取る
+    virtual void OnTriggerExit(const ScriptCollision &a_event) { OnCollisionExit(a_event); }
     /// @brief 開始した Instance を一度だけ停止する。部分初期化の回収も担当する
     [[nodiscard]] virtual Result<void> stop(GameObject &)
     {
@@ -99,6 +116,13 @@ class Behaviour
         return Result<void>::failure({ErrorCategory::InvalidArgument, "Behaviour.property_missing"});
     }
   protected:
+    /// @brief Script の実行中にだけ Engine の任意計測フックを渡す。単体実行でも例外位置を記録する
+    [[nodiscard]] ScriptCallFrame script_frame(std::string_view a_name, std::string_view a_path,
+                                               std::uint32_t a_line) const noexcept
+    {
+        return ScriptCallFrame(m_callback ? &m_callback->object.m_api : nullptr, m_instanceToken, a_name, a_path, a_line);
+    }
+
     /// @brief 生成した OnDisable が Module 所有の返却キューを借用する。直接生成した場合は同期で返す
     [[nodiscard]] ManagedPageQueue *managed_page_queue() const noexcept
     {
@@ -721,10 +745,15 @@ class Behaviour
             return Result<void>::failure({ErrorCategory::InvalidState, "ScriptEvent.callback_context"});
         }
         const GameObject object(caller->object.m_api, m_entity, m_scriptAccess);
-        GameObject::CallScope depth(*m_scriptAccess->callDepth);
-        GameObject::CallbackScope callback(*this, object, caller->update);
         try
         {
+            // 同じ Tick の先行処理が無効化・破棄を要求してから on_disable に入るまでの配送も止める
+            if (!script::require(object.is_alive()) || !script::require(object.is_active()))
+            {
+                return Result<void>::success();
+            }
+            GameObject::CallScope depth(*m_scriptAccess->callDepth);
+            GameObject::CallbackScope callback(*this, object, caller->update);
             return callback.finish(a_callback());
         }
         catch (const Error &error)
@@ -745,6 +774,7 @@ class Behaviour
     ManagedPageQueue *m_managedPages = nullptr;
     GameObject::ScriptAccess *m_scriptAccess = nullptr;
     GameObject::CallbackScope *m_callback = nullptr;
+    CueScriptInstance m_instanceToken = 0;
     CueScriptEntity m_entity{};
     bool m_acceptsSubscriptions = false;
     bool m_isRegisteringForActivation = false;

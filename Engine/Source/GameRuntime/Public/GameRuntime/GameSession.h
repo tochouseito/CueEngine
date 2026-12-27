@@ -82,6 +82,8 @@ struct SceneLoadingConfig final
     bool hasPlayInspector = false;
     std::vector<std::shared_ptr<const EffectResource>> startupEffects;
     PhysicsSettings physics;
+    // jobs を Session の停止まで借用し、Script 割当の設定解決だけを並列化する。既定は逐次実行
+    bool parallelScriptBindings = false;
 };
 
 /// @brief 追加 Scene の公開中だけ有効な要求番号と不変な編集用定義。World の寿命は延長しない
@@ -143,6 +145,8 @@ class GameSession final
     [[nodiscard]] Result<math::floatTransform> read_transform(std::string_view a_objectId) const;
     /// @brief Owner Thread の更新境界で Local Transform を変更する。無効な入力で実行状態を変更しない
     [[nodiscard]] Result<void> set_transform(std::string_view a_objectId, const math::floatTransform &a_value);
+    /// @brief 更新と更新の間で Script だけを交換する。候補を拒否しても現在の Session は継続する
+    [[nodiscard]] Result<void> reload_scripts(std::unique_ptr<RuntimeGameModule> a_module);
     /// @brief Owner Thread で Session が次の操作を受け付けられるか返す
     [[nodiscard]] bool is_running() const noexcept;
 

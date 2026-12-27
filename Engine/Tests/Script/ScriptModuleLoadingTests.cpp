@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 #include <Runtime/Components/TransformComponent.h>
@@ -71,6 +72,15 @@ int verify(std::unique_ptr<cue::RuntimeGameModule> a_module)
     const auto halfAngle = std::acos(-1.0f) / 8.0f;
     CHECK(std::abs(rotation.y - std::sin(halfAngle)) < 0.0001f &&
           std::abs(rotation.w - std::cos(halfAngle)) < 0.0001f);
+    // DLL と静的登録の両方で、範囲外の編集は Schema と回転速度を変えずに拒否する
+    bool startedSetter = true;
+    auto rejected = scriptSystem->set_property(**world.try_value(), *cube.try_value(), assignment,
+                                               {"speed", cue::ScriptPropertyKind::Number, -36001}, &startedSetter);
+    CHECK(!rejected.has_value() && !startedSetter &&
+          rejected.try_error()->category == cue::ErrorCategory::InvalidArgument);
+    CHECK(rejected.try_error()->operation.find("speed = -36001 is outside [-36000, 36000]") != std::string::npos);
+    CHECK((*component.try_value())->scripts()[0].schemaVersion == 1 &&
+          (*component.try_value())->scripts()[0].properties[0].number == 45);
     auto changed = scriptSystem->set_property(**world.try_value(), *cube.try_value(), assignment,
                                               {"reverse", cue::ScriptPropertyKind::Boolean, 0, true});
     CHECK(changed.has_value());

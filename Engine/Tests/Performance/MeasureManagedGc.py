@@ -44,7 +44,7 @@ def creation_batches(rows):
     return output
 
 
-def record(probe, folder, capture, export):
+def capture_csv(probe, folder, capture, export):
     folder.mkdir()
     port = unused_port()
     trace = folder / "cpu.tracy"
@@ -72,6 +72,11 @@ def record(probe, folder, capture, export):
     data = folder / "samples.csv"
     with data.open("wb") as out:
         subprocess.run([export, "-u", "-p", trace], stdout=out, check=True, timeout=60)
+    return data, log
+
+
+def record(probe, folder, capture, export):
+    data, log = capture_csv(probe, folder, capture, export)
     zones, plots = {}, {}
     with data.open(encoding="utf-8", newline="") as source:
         # テンプレートの各インスタンスは同じ名前でも別々の位置として出力される

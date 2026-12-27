@@ -325,7 +325,8 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             return 0;
         }
     }
-    auto module = cue::load_windows_game_module(a_options.module, a_options.moduleConfiguration);
+    const bool reloadable = !a_options.isDebug && !a_options.isDescribe;
+    auto module = cue::load_windows_game_module(a_options.module, a_options.moduleConfiguration, reloadable);
     if (!module.has_value())
     {
         return fail(a_server, *module.try_error());
@@ -510,6 +511,20 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                     return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "Play.view.request"});
                 }
                 pendingView = command.requestId;
+                continue;
+            }
+            if (command.kind == cue::PlayCommand::Kind::Reload)
+            {
+                // 更新前の境界でのみ交換する。候補を破棄しても旧 Session の Tick は進められる
+                auto candidate = cue::load_windows_game_module(a_options.module, a_options.moduleConfiguration, true);
+                auto *next = candidate.has_value() ? candidate.try_value()->get() : nullptr;
+                auto changed = next ? session->reload_scripts(candidate.take_value())
+                                    : cue::Result<void>::failure(*candidate.try_error());
+                auto sent = changed.has_value()
+                                ? a_server.send_types(next->types(), command.requestId)
+                                : a_server.reject_reload(command.requestId, changed.try_error()->operation);
+                if (!sent.has_value())
+                    return sent;
                 continue;
             }
             if (command.kind == cue::PlayCommand::Kind::Hardware)

@@ -81,6 +81,61 @@ int main()
     const auto reloadedObject = std::ranges::find(objects, objectId, &SceneObjectDescriptor::objectId);
     CUE_EDITOR_SCRIPT_CHECK(reloadedObject != objects.end() && reloadedObject->scripts == reversedOrder);
 
+    // ビルド前は ID だけを保存し、型情報を取得したあとに Inspector と実行側で同じ初期値を使う
+    ScriptDescriptor pending{script.instanceId, "game.NewScript", 1, true, {}};
+    CUE_EDITOR_SCRIPT_CHECK(app->set_scripts(objectId, {pending}).has_value());
+    const auto restored = Scene::parse(editor_value(app->document().scene().serialize()));
+    CUE_EDITOR_SCRIPT_CHECK(restored.has_value());
+    const auto &pendingObjects = restored.try_value()->descriptor().objects;
+    const auto found = std::ranges::find(pendingObjects, objectId, &SceneObjectDescriptor::objectId);
+    CUE_EDITOR_SCRIPT_CHECK(found != pendingObjects.end() && found->scripts.front() == pending);
+    ScriptTypeDescriptor current{pending.typeId, "New Script", 2,
+                                 {{"amount", "Count", ScriptPropertyKind::Number, 2},
+                                  {"mode", "Mode", ScriptPropertyKind::Boolean, 0, true},
+                                  {"keep", "Keep", ScriptPropertyKind::Number, 10},
+                                  {"step", "Step", ScriptPropertyKind::Number, 1}}};
+    current.properties[0].range = {0, 10, true};
+    current.properties[0].presentation.previousId = "count";
+    current.properties[1].presentation.isHidden = true;
+    current.properties[2].access.isEditable = false;
+    current.properties[3].range = {0, 3};
+    auto resolved = resolve_script_descriptor(pending, &current, ScriptPropertyScope::All);
+    CUE_EDITOR_SCRIPT_CHECK(resolved.has_value() && resolved.try_value()->properties.front().number == 2);
+    auto editable = resolve_script_descriptor(pending, &current, ScriptPropertyScope::Editable);
+    CUE_EDITOR_SCRIPT_CHECK(editable.has_value() && editable.try_value()->properties.size() == 2);
+    for (const auto number : {-1.0, 0.5, 11.0})
+    {
+        auto edit = apply_script_property_edit(pending, current, {"amount", ScriptPropertyKind::Number, number});
+        CUE_EDITOR_SCRIPT_CHECK(!edit.has_value() && pending.properties.empty() && pending.schemaVersion == 1);
+    }
+    CUE_EDITOR_SCRIPT_CHECK(!apply_script_property_edit(pending, current, current.properties[1].default_value()).has_value());
+    CUE_EDITOR_SCRIPT_CHECK(!apply_script_property_edit(pending, current, current.properties[2].default_value()).has_value());
+
+    // 改名、型変更、削除、範囲の縮小を同時に確認し、明示適用前と Undo 後は元の保存値を維持する
+    auto old = pending;
+    old.properties = {{"count", ScriptPropertyKind::Number, 7}, {"mode", ScriptPropertyKind::Number, 1},
+                      {"keep", ScriptPropertyKind::Number, 41}, {"step", ScriptPropertyKind::Number, 5},
+                      {"removed", ScriptPropertyKind::Boolean}};
+    CUE_EDITOR_SCRIPT_CHECK(app->set_scripts(objectId, {old}).has_value());
+    CUE_EDITOR_SCRIPT_CHECK(!validate_script_binding(old, current).has_value());
+    auto preview = preview_script_migration(old, current);
+    CUE_EDITOR_SCRIPT_CHECK(preview.has_value() && preview.try_value()->changes.size() == 4);
+    const auto &changes = preview.try_value()->changes;
+    CUE_EDITOR_SCRIPT_CHECK(changes[0].keepsValue && changes[0].currentId == "amount" &&
+                            changes[1].compatibility == ScriptPropertyCompatibility::KindChanged &&
+                            !changes[2].keepsValue && changes[3].currentId.empty());
+    const auto &candidate = preview.try_value()->candidate;
+    CUE_EDITOR_SCRIPT_CHECK(editor_object(*app, objectId).scripts.front() == old &&
+                            candidate.instanceId == old.instanceId && candidate.schemaVersion == 2 &&
+                            candidate.properties.size() == 4 && candidate.properties[0].number == 7 &&
+                            candidate.properties[1].boolean && candidate.properties[2].number == 41 &&
+                            candidate.properties[3].number == 1 && validate_script_binding(candidate, current).has_value());
+    CUE_EDITOR_SCRIPT_CHECK(app->set_scripts(objectId, {candidate}).has_value() && app->undo().has_value() &&
+                            editor_object(*app, objectId).scripts.front() == old && app->redo().has_value() &&
+                            editor_object(*app, objectId).scripts.front() == candidate);
+    current.properties[2].presentation.previousId = "count";
+    CUE_EDITOR_SCRIPT_CHECK(!preview_script_migration(old, current).has_value());
+
     script.instanceId = "invalid";
     CUE_EDITOR_SCRIPT_CHECK(!app->set_scripts(objectId, {script}).has_value());
     CUE_EDITOR_SCRIPT_CHECK(app->begin_transform_edit(objectId).has_value());

@@ -82,9 +82,14 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         const bool supportsAnimationEvent = version > CUE_SCRIPT_ABI_VERSION_22;
         const bool supportsPageReturn = version > CUE_SCRIPT_ABI_VERSION_24;
         const bool supportsEffectEvent = version > CUE_SCRIPT_ABI_VERSION_25;
-        if (supportsEffectEvent)
+        const bool supportsPhases = version > CUE_SCRIPT_ABI_VERSION_28;
+        if (supportsPhases)
         {
             apiSize = sizeof(CueScriptModuleApi);
+        }
+        else if (supportsEffectEvent)
+        {
+            apiSize = offsetof(CueScriptModuleApi, callback_mask);
         }
         else if (supportsPageReturn)
         {
@@ -113,7 +118,7 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
             (supportsExtendedProperties && (!api.set_extended_property || !api.property_option)) ||
             (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision) ||
             (supportsAnimationEvent && !api.animation_event) || (supportsPageReturn && !api.begin_update) ||
-            (supportsEffectEvent && !api.effect_event))
+            (supportsEffectEvent && !api.effect_event) || (supportsPhases && (!api.callback_mask || !api.phase)))
             return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.abi_mismatch"});
         const auto count = api.type_count(api.context);
         if (count > k_maxScriptTypes)
@@ -151,9 +156,38 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
                     }
                     access = {property.isEditable != 0, property.isPersistent != 0};
                 }
-                ScriptPropertyDescriptor descriptor{propertyId.take_value(), propertyName.take_value(),
-                    static_cast<ScriptPropertyKind>(property.defaultValue.kind), property.defaultValue.number,
-                    property.defaultValue.boolean != 0, access};
+                ScriptPropertyDescriptor descriptor{propertyId.take_value(),
+                                                    propertyName.take_value(),
+                                                    static_cast<ScriptPropertyKind>(property.defaultValue.kind),
+                                                    property.defaultValue.number,
+                                                    property.defaultValue.boolean != 0,
+                                                    access};
+                if (version > CUE_SCRIPT_ABI_VERSION_28)
+                {
+                    // 旧 DLL の短い構造体では末尾を参照せず、従来の制約なしの定義を維持する
+                    const auto copyOptional = [](CueScriptString a_source, std::string &a_target)
+                    {
+                        if (a_source.size == 0)
+                            return true;
+                        auto value = copy_text(a_source);
+                        if (!value.has_value())
+                            return false;
+                        a_target = value.take_value();
+                        return true;
+                    };
+                    auto &presentation = descriptor.presentation;
+                    if (property.isInteger > 1 || property.isHidden > 1 ||
+                        !copyOptional(property.heading, presentation.heading) ||
+                        !copyOptional(property.description, presentation.description) ||
+                        !copyOptional(property.previousId, presentation.previousId))
+                    {
+                        return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_hints"});
+                    }
+                    descriptor.range = {property.minimum, property.maximum, property.isInteger != 0};
+                    presentation.isHidden = property.isHidden != 0;
+                    presentation.elementIndex = property.elementIndex;
+                    presentation.elementCount = property.elementCount;
+                }
                 if (version > CUE_SCRIPT_ABI_VERSION_12)
                 {
                     descriptor.assetKind = static_cast<ScriptAssetKind>(property.assetKind);

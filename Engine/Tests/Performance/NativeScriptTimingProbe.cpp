@@ -14,6 +14,7 @@
 
 #include <tracy/Tracy.hpp>
 
+#include <Foundation/CpuMemory.h>
 #include <Foundation/Windows/UtfConversion.h>
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Runtime/Components/TransformComponent.h>
@@ -52,7 +53,7 @@ std::string cube_id(unsigned a_index, bool a_isScript = false)
 
 /// @brief 既存の RotateCube の設定を維持して Script 数だけを変え、比較に使う Scene を保存する
 cue::Result<cue::Scene> make_scene(cue::IFileSystem &a_files, const cue::Path &a_source,
-                                  const cue::Path &a_output, unsigned a_count)
+                                  const cue::Path &a_output, unsigned a_count, bool a_sparse)
 {
     using SceneResult = cue::Result<cue::Scene>;
     auto original = cue::Scene::load(a_files, a_source);
@@ -73,13 +74,21 @@ cue::Result<cue::Scene> make_scene(cue::IFileSystem &a_files, const cue::Path &a
     const auto view = *camera;
     descriptor.name = "RotateCube CPU Baseline";
     descriptor.objects.clear();
-    descriptor.objects.reserve(a_count + 1);
-    for (unsigned index = 1; index <= a_count; ++index)
+    const unsigned population = a_sparse ? 1000u : a_count;
+    descriptor.objects.reserve(population + 1);
+    for (unsigned index = 1; index <= population; ++index)
     {
         auto object = prototype;
         object.objectId = cube_id(index);
         object.name = "Cube " + std::to_string(index);
-        object.scripts.front().instanceId = cube_id(index, true);
+        if (index <= a_count)
+        {
+            object.scripts.front().instanceId = cube_id(index, true);
+        }
+        else
+        {
+            object.scripts.clear();
+        }
         descriptor.objects.push_back(std::move(object));
     }
     descriptor.objects.push_back(view);
@@ -98,7 +107,8 @@ cue::Result<cue::Scene> make_scene(cue::IFileSystem &a_files, const cue::Path &a
 }
 
 /// @brief World を実 Game DLL で更新し、TracyX 接続前の Warmup と採取区間を分ける
-int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_count)
+int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_count,
+            cue::ScriptSystem &a_scripts, bool a_rebuild)
 {
     if (!succeeded(a_world.initialize()))
     {
@@ -106,6 +116,10 @@ int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_co
     }
     for (unsigned tick = 0; tick < k_warmupTicks; ++tick)
     {
+        if (a_rebuild)
+        {
+            a_scripts.invalidate_schedule();
+        }
         if (!succeeded(a_world.update(k_delta)))
         {
             return 1;
@@ -129,6 +143,8 @@ int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_co
     {
         std::this_thread::sleep_for(5ms);
     }
+    const auto memoryBefore = cue::cpu_memory_statistics(cue::CpuMemoryUse::Script);
+    const auto buildsBefore = a_scripts.schedule_builds();
     for (unsigned tick = 0; tick < k_sampleTicks; ++tick)
     {
         if (!TracyIsConnected)
@@ -136,11 +152,25 @@ int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_co
             std::fputs("TracyX disconnected or capture did not start\n", stderr);
             return 1;
         }
+        if (a_rebuild)
+        {
+            a_scripts.invalidate_schedule();
+        }
         ZoneScopedN("ScriptProbe.WorldUpdate");
         if (!succeeded(a_world.update(k_delta)))
         {
             return 1;
         }
+    }
+    const auto memoryAfter = cue::cpu_memory_statistics(cue::CpuMemoryUse::Script);
+    const auto builds = a_scripts.schedule_builds() - buildsBefore;
+    std::printf("schedule_builds=%llu script_pmr_allocations=%zu script_pmr_live_bytes=%zu script_pmr_peak_bytes=%zu\n",
+                static_cast<unsigned long long>(builds), memoryAfter.allocationCount - memoryBefore.allocationCount,
+                memoryAfter.allocatedBytes, memoryAfter.peakAllocatedBytes);
+    if (builds != (a_rebuild ? k_sampleTicks : 0u))
+    {
+        std::fputs("Script schedule rebuild count mismatch\n", stderr);
+        return 1;
     }
     const auto after = a_world.get_component<cue::TransformComponent>(*entity.try_value());
     if (!succeeded(after))
@@ -173,10 +203,29 @@ int measure(cue::World &a_world, cue::SceneInstanceHandle a_scene, unsigned a_co
 int wmain(int a_count, wchar_t **a_arguments)
 {
 #if defined(CUE_SCRIPT_CPU_PROBE)
-    if (a_count != 5)
+    if (a_count < 5 || a_count > 7)
     {
-        std::fputs("Usage: CueNativeScriptTimingProbe <dll> <RotateCube.cuescene> <scene-output> <count>\n", stderr);
+        std::fputs("Usage: CueNativeScriptTimingProbe <dll> <RotateCube.cuescene> <scene-output> <count> "
+                   "[--sparse] [--rebuild]\n", stderr);
         return 1;
+    }
+    bool sparse = false;
+    bool rebuild = false;
+    for (int index = 5; index < a_count; ++index)
+    {
+        const std::wstring_view option(a_arguments[index]);
+        if (option == L"--sparse")
+        {
+            sparse = true;
+        }
+        else if (option == L"--rebuild")
+        {
+            rebuild = true;
+        }
+        else
+        {
+            return 1;
+        }
     }
     auto modulePath = cue::utf16_to_utf8(a_arguments[1]);
     auto sourcePath = cue::utf16_to_utf8(a_arguments[2]);
@@ -209,7 +258,7 @@ int wmain(int a_count, wchar_t **a_arguments)
     }
     // 計測前に実際にロードした DLL の ABI を記録し、旧 SDK と現行 SDK の取り違えを検出する
     std::printf("script_abi=%u\n", (*module.try_value())->api().abiVersion);
-    auto scene = make_scene(**files.try_value(), *source.try_value(), *output.try_value(), count);
+    auto scene = make_scene(**files.try_value(), *source.try_value(), *output.try_value(), count, sparse);
     auto scripts = cue::ScriptSystem::create(module.take_value());
     auto world = cue::World::create();
     if (!succeeded(scene) || !succeeded(scripts) || !succeeded(world))
@@ -217,13 +266,14 @@ int wmain(int a_count, wchar_t **a_arguments)
         return 1;
     }
     auto &owner = **world.try_value();
+    auto &system = **scripts.try_value();
     auto instance = cue::instantiate_scene(*scene.try_value(), owner);
     if (!succeeded(instance) || !succeeded(cue::attach_scene_scripts(*scene.try_value(), owner, *instance.try_value())) ||
         !succeeded(owner.add_system(scripts.take_value())))
     {
         return 1;
     }
-    return measure(owner, *instance.try_value(), count);
+    return measure(owner, *instance.try_value(), count, system, rebuild);
 #else
     (void)a_count;
     (void)a_arguments;

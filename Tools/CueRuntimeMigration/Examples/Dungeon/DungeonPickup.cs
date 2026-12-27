@@ -1,7 +1,6 @@
 using Cue;
 
 [Script("game.DungeonPickup", "Dungeon Pickup", 1)]
-[NativeBase("Native/DungeonPickup.h", "game::DungeonPickup")]
 public sealed class DungeonPickup : Behaviour
 {
     private enum Item
@@ -20,12 +19,13 @@ public sealed class DungeonPickup : Behaviour
 
     protected override void Update()
     {
-        var current = ReadCombatState(player);
+        var run = GetScript<DungeonRun>(player);
+        var current = run.Attempt();
         if (current != attempt)
         {
             attempt = current;
             collected = false;
-            SetVisible(visual, true);
+            SetActive(Resolve(visual), true);
         }
     }
 
@@ -46,27 +46,22 @@ public sealed class DungeonPickup : Behaviour
         {
             return;
         }
+        var run = GetScript<DungeonRun>(player);
         if (item == Item.Salvage)
         {
-            collected = CollectSalvage(player);
+            collected = run.CollectSalvage();
         }
         else if (item == Item.Key)
         {
-            collected = CollectKey(player);
+            collected = run.CollectKey();
         }
         else
         {
-            collected = CollectPotion(player);
+            collected = run.CollectPotion();
         }
         if (collected)
         {
-            SetVisible(visual, false);
+            SetActive(Resolve(visual), false);
         }
     }
-
-    [NativeCall("read_combat_state")] private extern uint ReadCombatState(ObjectRef target);
-    [NativeCall("set_visible")] private extern void SetVisible(ObjectRef target, bool visible);
-    [NativeCall("collect_salvage")] private extern bool CollectSalvage(ObjectRef target);
-    [NativeCall("collect_key")] private extern bool CollectKey(ObjectRef target);
-    [NativeCall("collect_potion")] private extern bool CollectPotion(ObjectRef target);
 }

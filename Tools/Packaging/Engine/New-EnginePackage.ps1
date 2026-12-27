@@ -136,6 +136,16 @@ try
     {
         [IO.File]::Copy((Join-Path $engineRoot "Tools/CueRuntimeMigration/$name"), (Join-Path $migration $name), $false)
     }
+    # 旧 Native の比較用処理を除き、C# 移行例と共有テンプレートを SDK に収録する
+    $dungeon = Join-Path $migration 'Examples/Dungeon'
+    $exampleRoot = Join-Path $engineRoot 'Tools/CueRuntimeMigration/Examples/Dungeon'
+    [void][IO.Directory]::CreateDirectory($dungeon)
+    foreach ($source in Get-ChildItem -LiteralPath $exampleRoot -File) {
+        if ($source.Extension -eq '.cs' -or $source.Name -in 'README.md','ImportSave.ps1') {
+            [IO.File]::Copy((Assert-CuePlainPath $source.FullName), (Join-Path $dungeon $source.Name), $false)
+        }
+    }
+    Copy-CuePackageTree (Join-Path $exampleRoot 'Shared') (Join-Path $dungeon 'Shared')
     [IO.File]::Copy((Join-Path $engineRoot 'Engine/Version.json'), (Join-Path $payload 'Engine/Version.json'), $false)
     Copy-CuePackageTree (Join-Path $engineRoot 'ThirdParty/Licenses') (Join-Path $payload 'ThirdParty/Licenses')
     Copy-CuePackageTree (Join-Path $engineRoot 'ThirdParty/Licenses') (Join-Path $payload 'Licenses')

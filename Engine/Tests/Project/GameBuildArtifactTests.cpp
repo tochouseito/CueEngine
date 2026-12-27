@@ -19,12 +19,14 @@ namespace
 constexpr std::string_view k_projectText =
     "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\n"
     "name=Artifact Fixture\napplicationName=Example\nsourceRoot=Source\ncontentRoot=Content\n";
+constexpr std::string_view k_scriptMap = "formatVersion=2\nscript.game.Move=Move.cs\nregistration.game.Move=Move\n";
 constexpr std::string_view k_manifestText =
-    "formatVersion=1\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\n"
+    "formatVersion=2\nprojectId=7f533c49-d416-47ea-98c1-026822b1e6ed\n"
     "gameTarget=ExampleGame\nconfiguration=Debug\nplatform=Windows\narchitecture=x64\nabiVersion=1\n"
     "module=Runtime/ExampleGame.dll\nstaticLibrary=Libraries/ExampleGameStatic.lib\n"
     "moduleSha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
-    "staticLibrarySha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\n";
+    "staticLibrarySha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\n"
+    "scriptInputsSha256=6a16cd7bf130fd469838ce593fe89807510cd29ae4bec06b4dd846e6f5d5855b\n";
 
 #define CHECK(...)                                                                                                     \
     do                                                                                                                 \
@@ -131,7 +133,10 @@ bool prepare(cue::tests::TemporaryFiles &a_files, FixturePaths &a_paths)
     a_paths.library = path(directory.join("Libraries/ExampleGameStatic.lib"));
     return a_files.files->create_directories(path(a_paths.root.join("Content"))).has_value() &&
            write(*a_files.files, path(a_paths.root.join("Source/CMakeLists.txt")), "# Fixture\n") &&
-           write(*a_files.files, a_paths.projectFile, std::string(k_projectText) + "gameTarget=ExampleGame\n") &&
+           write(*a_files.files, path(a_paths.root.join("Source/ScriptSources.cueide")), k_scriptMap) &&
+           write(*a_files.files, path(a_paths.root.join("Source/Move.cs")), "abc") &&
+           write(*a_files.files, a_paths.projectFile,
+                 std::string(k_projectText) + "scriptMode=cue-runtime\ngameTarget=ExampleGame\n") &&
            write(*a_files.files, a_paths.manifest, k_manifestText) && write(*a_files.files, a_paths.module, "abc") &&
            write(*a_files.files, a_paths.library, "hello");
 }
@@ -183,7 +188,7 @@ int test_manifest(cue::IFileSystem &a_files, const FixturePaths &a_paths, const 
 {
     const std::array bad{
         std::string{},
-        manifest_with("formatVersion=1", "formatVersion=2"),
+        manifest_with("formatVersion=2", "formatVersion=3"),
         manifest_with("projectId=7f533c49-d416-47ea-98c1-026822b1e6ed",
                       "projectId=5f533c49-d416-47ea-98c1-026822b1e6ed"),
         manifest_with("gameTarget=ExampleGame", "gameTarget=DifferentGame"),
@@ -198,7 +203,9 @@ int test_manifest(cue::IFileSystem &a_files, const FixturePaths &a_paths, const 
         manifest_with("moduleSha256=ba7816bf", "moduleSha256=Ba7816bf"),
         manifest_with("moduleSha256=ba7816bf", "moduleSha256=za7816bf"),
         manifest_with("staticLibrarySha256=2cf24dba", "staticLibrarySha256=cf24dba"),
-        manifest_with("formatVersion=1\n", ""),
+        manifest_with("scriptInputsSha256=6a16cd7b", "scriptInputsSha256=6a16cd7"),
+        manifest_with("formatVersion=2\n", ""),
+        std::string(k_manifestText.substr(0, k_manifestText.find("scriptInputsSha256="))),
         std::string(k_manifestText) + "gameTarget=ExampleGame\n",
         std::string(k_manifestText) + "unknown=1\n",
         std::string(k_manifestText) + std::string("bad=\0x", 7),
@@ -218,6 +225,42 @@ int test_manifest(cue::IFileSystem &a_files, const FixturePaths &a_paths, const 
     CHECK(write(a_files, a_paths.manifest, atLimit));
     CHECK(cue::load_game_build_artifacts(a_files, a_project, cue::GameBuildConfiguration::Debug).has_value());
     CHECK(write(a_files, a_paths.manifest, k_manifestText));
+    return 0;
+}
+
+/// @brief IDE での同じ長さの編集、登録変更と旧 Manifest を検出し、再 Build 後だけ新規型を許可する
+int test_script_inputs(cue::IFileSystem &a_files, const FixturePaths &a_paths, const cue::Project &a_project)
+{
+    const auto source = path(a_paths.root.join("Source/Move.cs"));
+    const auto map = path(a_paths.root.join("Source/ScriptSources.cueide"));
+    const auto load = [&]()
+    { return cue::load_game_build_artifacts(a_files, a_project, cue::GameBuildConfiguration::Debug); };
+    const auto requiresBuild = [&]()
+    {
+        const auto result = load();
+        return !result.has_value() && cue::is_game_script_build_required(*result.try_error()) &&
+               !cue::is_game_build_manifest_missing(*result.try_error());
+    };
+
+    auto legacy = manifest_with("formatVersion=2", "formatVersion=1");
+    legacy.erase(legacy.find("scriptInputsSha256="));
+    CHECK(write(a_files, a_paths.manifest, legacy) && requiresBuild());
+    CHECK(write(a_files, a_paths.manifest, k_manifestText));
+    CHECK(write(a_files, source, "abd") && requiresBuild());
+    CHECK(a_files.remove(source).has_value() && requiresBuild());
+    CHECK(write(a_files, source, "abc") && load().has_value());
+
+    // 未登録ファイルは Build 入力に含めず、登録関数だけの編集も見落とさない
+    CHECK(write(a_files, path(a_paths.root.join("Source/Turn.cs")), "new") && load().has_value());
+    CHECK(write(a_files, map, "formatVersion=2\nscript.game.Move=Move.cs\nregistration.game.Move=Walk\n") &&
+          requiresBuild());
+    CHECK(write(a_files, map, std::string(k_scriptMap) + "script.game.Turn=Turn.cs\nregistration.game.Turn=Turn\n") &&
+          requiresBuild());
+    const auto rebuilt = manifest_with("6a16cd7bf130fd469838ce593fe89807510cd29ae4bec06b4dd846e6f5d5855b",
+                                       "6ecd1632abc3bd124a239c225b2cbeba3df9d4d6947e32a30737a91fdae30f86");
+    CHECK(write(a_files, a_paths.manifest, rebuilt) && load().has_value());
+    CHECK(write(a_files, map, k_scriptMap) && requiresBuild());
+    CHECK(write(a_files, a_paths.manifest, k_manifestText) && load().has_value());
     return 0;
 }
 
@@ -247,7 +290,8 @@ int test_changed_artifacts(cue::IFileSystem &a_files, const FixturePaths &a_path
 int test_io(cue::IFileSystem &a_files, const FixturePaths &a_paths, const cue::Project &a_project)
 {
     ArtifactProbe probe(a_files);
-    for (const auto *name : {"GameModule.cuebuild", "ExampleGame.dll", "ExampleGameStatic.lib", "Runtime", "Build"})
+    for (const auto *name : {"GameModule.cuebuild", "ExampleGame.dll", "ExampleGameStatic.lib", "Runtime", "Build",
+                             "Source", "ScriptSources.cueide", "Move.cs"})
     {
         probe.linkedName = name;
         CHECK(!cue::load_game_build_artifacts(probe, a_project, cue::GameBuildConfiguration::Debug).has_value());
@@ -459,6 +503,8 @@ int wmain(int a_count, wchar_t **a_arguments)
     int result = test_success(files, paths, *project.try_value());
     if (!result)
         result = test_manifest(*files.files, paths, *project.try_value());
+    if (!result)
+        result = test_script_inputs(*files.files, paths, *project.try_value());
     if (!result)
         result = test_changed_artifacts(*files.files, paths, *project.try_value());
     if (!result)

@@ -41,7 +41,7 @@ Play 中も Inspector で Transform と Script の設定を変更できます。
 
 編集中の Scene View では、右マウスボタンを押しながら **WASD / QE** で移動、右ドラッグで向きを変更、ホイールで前後移動できます。**Scene camera** で Scene の Camera 表示へ戻ります。この操作で Scene に保存した Camera は変更されません。
 
-ゲーム入力に対応した SDK では、Play 中の Game View の画像をクリックすると、マウスとキーボードの入力がゲーム側へ届きます。`Input.IsDown(GameKey.W)` でキーの状態を取得できます。リポジトリの `Samples/RotateCube` は、WASD で移動し、Space でシーンに保存した位置へ戻ります。製品Appではウィンドウにフォーカスがある間、同じ操作が使えます。
+Play 中の Game View の画像をクリックすると、マウスとキーボードの入力がゲーム側へ届きます。`Input.IsDown(GameKey.W)` でキーの状態を取得できます。入力の実例は [SDK 付属のサンプル](./production.md) の `Samples/RotateCube` で試せます。WASD で移動し、Space でシーンに保存した位置へ戻ります。製品Appではウィンドウにフォーカスがある間、同じ操作が使えます。
 
 :::note 起動シーン
 

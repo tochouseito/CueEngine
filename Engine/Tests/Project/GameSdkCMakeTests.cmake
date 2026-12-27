@@ -109,6 +109,31 @@ foreach(taskOutput IN ITEMS Runtime/SdkGameModule.dll Runtime/SdkGameModule.pdb 
     endif()
 endforeach()
 
+# 対応表の原文と登録順の C# が実際に公開された構成の Manifest と一致することを確認する
+function(check_script_inputs)
+    file(SHA256 "${taskGame}/Source/ScriptSources.cueide" taskInputs)
+    foreach(taskName IN LISTS ARGN)
+        file(SHA256 "${taskGame}/Source/${taskName}" taskFileHash)
+        string(APPEND taskInputs "${taskFileHash}")
+    endforeach()
+    string(SHA256 taskExpected "${taskInputs}")
+    file(READ "${taskGame}/Build/Windows/x64/${CUE_CONFIGURATION}/GameModule.cuebuild" taskPublished)
+    if(NOT taskPublished MATCHES "^formatVersion=2\n" OR
+       NOT taskPublished MATCHES "\nscriptInputsSha256=${taskExpected}\n")
+        message(FATAL_ERROR "The published module does not match its script inputs: ${ARGN}")
+    endif()
+endfunction()
+check_script_inputs(EmptyBehaviour.cs)
+
+# 登録表を変えず IDE から保存した場合も、明示 Build で新しい入力を公開する
+file(APPEND "${taskGame}/Source/EmptyBehaviour.cs" "\n// External edit\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskTree}" --config "${CUE_CONFIGURATION}"
+    --target Cue.GameProjectBuild RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+if(NOT taskResult EQUAL 0)
+    message(FATAL_ERROR "Rebuilding edited scripts failed: ${taskOutput}\n${taskError}")
+endif()
+check_script_inputs(EmptyBehaviour.cs)
+
 # 同名の公開 API がある型も C# から生成し、DLL と Static の双方で登録を確認する
 file(WRITE "${taskGame}/Source/CueScriptApi.cs" [=[
 using Cue;
@@ -128,6 +153,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskTree}" --config "${CUE
 if(NOT taskResult EQUAL 0)
     message(FATAL_ERROR "Adding a second script did not regenerate its module: ${taskOutput}\n${taskError}")
 endif()
+check_script_inputs(EmptyBehaviour.cs CueScriptApi.cs)
 foreach(taskMode IN ITEMS static dll)
     set(taskProbe "${taskTree}/${CUE_CONFIGURATION}/ModuleMetadataProbe.exe")
     set(taskArguments 2)
@@ -159,6 +185,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskTree}" --config "${CUE
 if(NOT taskResult EQUAL 0)
     message(FATAL_ERROR "Deleting the last script did not regenerate an empty module: ${taskOutput}\n${taskError}")
 endif()
+check_script_inputs()
 execute_process(COMMAND "${taskProbe}" 0 RESULT_VARIABLE taskStaticResult TIMEOUT 10)
 execute_process(COMMAND "${taskProbe}" 0
     "${taskGame}/Build/Windows/x64/${CUE_CONFIGURATION}/Runtime/SdkGameModule.dll"

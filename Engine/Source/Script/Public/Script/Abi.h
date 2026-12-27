@@ -10,7 +10,9 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 27u
+#define CUE_SCRIPT_ABI_VERSION 29u
+#define CUE_SCRIPT_ABI_VERSION_28 28u
+#define CUE_SCRIPT_ABI_VERSION_27 27u
 #define CUE_SCRIPT_ABI_VERSION_26 26u
 #define CUE_SCRIPT_ABI_VERSION_25 25u
 #define CUE_SCRIPT_ABI_VERSION_24 24u
@@ -94,12 +96,25 @@ extern "C"
         CueScriptString text;
     } CueScriptUiWidget;
 
-    // code は 0=成功、1=入力、2=Platform、3=Fatal。文字列は必ず終端する
+    // ABI 28 以降の数値 set_property 専用。Setter を呼ばず、Instance を変えずに拒否した場合だけ返す
+    enum
+    {
+        CUE_SCRIPT_PROPERTY_RANGE_REJECTED = 4
+    };
+
+    // code は 0=成功、1=入力、2=Platform、3=Fatal、4=数値範囲の事前拒否。文字列は必ず終端する
     typedef struct CueScriptStatus
     {
         uint32_t code;
         char message[384];
     } CueScriptStatus;
+
+    enum
+    {
+        CUE_SCRIPT_COMPONENT_TRANSFORM = 1,
+        CUE_SCRIPT_COMPONENT_CAMERA = 2,
+        CUE_SCRIPT_COMPONENT_MESH_RENDERER = 3
+    };
 
     typedef struct CueScriptEntity
     {
@@ -399,6 +414,16 @@ extern "C"
         uint32_t optionCount;
         // ABI 13 で追加する。Asset の候補を絞る種別で、3 は汎用の Asset 参照
         uint32_t assetKind;
+        // ABI 29。文字列の借用期間は propertyId と同じ。要素数 0 は単一項目を表す
+        double minimum;
+        double maximum;
+        uint32_t isInteger;
+        uint32_t isHidden;
+        uint32_t elementIndex;
+        uint32_t elementCount;
+        CueScriptString heading;
+        CueScriptString description;
+        CueScriptString previousId;
     } CueScriptPropertyInfo;
 
     typedef uint64_t CueScriptInstance;
@@ -415,6 +440,19 @@ extern "C"
     {
         uint32_t isSupported, isAvailable, isRequested, isEnabled, reason;
     } CueScriptHardwareStatus;
+
+    // ABI 29。名前とソースは呼出中だけ借用する。計測先は開始と終了で同じ値を受け渡す
+    typedef struct CueScriptProfileZone
+    {
+        CueScriptInstance instance;
+        CueScriptString name;
+        CueScriptString file;
+        uint32_t line;
+        uint32_t zoneId;
+        uint64_t connection;
+        uint64_t value;
+        uint32_t active;
+    } CueScriptProfileZone;
 
     // World や Component の Pointer は公開せず、世代付き Handle と所有値で操作する
     typedef struct CueScriptEngineApi
@@ -518,7 +556,28 @@ extern "C"
         // ABI 27。名前は呼び出し中だけ借用する。Int32 の精度を失わないよう値は double で渡す
         CueScriptStatus(CUE_SCRIPT_CALL *set_animation_parameter)(void *, CueScriptEntity, CueScriptString, uint32_t,
                                                                   double);
+        // ABI 28。同期呼出やイベント購読で実行中の Instance を診断の発信元として渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *report_instance)(void *, CueScriptInstance, uint32_t, CueScriptString);
+        // ABI 29。Object ID と名前を複写し、構造変更を次の World 確定境界へ予約する
+        CueScriptStatus(CUE_SCRIPT_CALL *create_object)(void *, CueScriptEntity, CueScriptString, CueScriptString);
+        CueScriptStatus(CUE_SCRIPT_CALL *change_component)(void *, CueScriptEntity, uint32_t, uint32_t);
+        // 計測しない場合は null。開始 1 / 終了 0。同じ Thread で対を閉じる
+        void(CUE_SCRIPT_CALL *script_profile)(void *, CueScriptProfileZone *, uint32_t);
     } CueScriptEngineApi;
+
+    // ABI 29。更新とイベントの購読を生成時に決定する。phase には先頭の四種類のうち一つだけを渡す
+    enum
+    {
+        CUE_SCRIPT_FIXED_UPDATE = 1u << 0,
+        CUE_SCRIPT_LATE_UPDATE = 1u << 1,
+        CUE_SCRIPT_APPLICATION_FOCUS = 1u << 2,
+        CUE_SCRIPT_APPLICATION_PAUSE = 1u << 3,
+        CUE_SCRIPT_UPDATE = 1u << 4,
+        CUE_SCRIPT_COLLISION = 1u << 5,
+        CUE_SCRIPT_ANIMATION = 1u << 6,
+        CUE_SCRIPT_EFFECT = 1u << 7,
+        CUE_SCRIPT_ALL_CALLBACKS = (1u << 8) - 1
+    };
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
     typedef struct CueScriptModuleApi
@@ -558,6 +617,13 @@ extern "C"
         // ABI 26 の通知は対象 Entity の有効な Script にだけ発生順で渡す
         CueScriptStatus(CUE_SCRIPT_CALL *effect_event)(void *, CueScriptInstance, const CueScriptEngineApi *,
                                                       CueScriptEntity, CueScriptUpdateContext, uint32_t);
+        // ABI 29。生成済みの Instance から購読一覧を一度だけ取得し、該当する処理だけを呼ぶ
+        CueScriptStatus(CUE_SCRIPT_CALL *callback_mask)(void *, CueScriptInstance, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *phase)(void *, CueScriptInstance, const CueScriptEngineApi *, CueScriptEntity,
+                                                CueScriptUpdateContext, uint32_t, uint32_t);
+        // ABI 29。Hot Reload 時だけ使用し、文字列は次の呼出しまでに Host が複写する
+        CueScriptStatus(CUE_SCRIPT_CALL *read_property)(void *, CueScriptInstance, uint32_t, CueScriptPropertyValue *,
+                                                        CueScriptPropertyData *);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

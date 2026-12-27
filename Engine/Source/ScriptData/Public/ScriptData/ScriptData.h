@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -204,6 +205,30 @@ struct ScriptDescriptor final
 /// @brief Inspector からの編集と Scene への保存をそれぞれ許可する
 using ScriptPropertyAccess = PropertyAccess;
 
+/// @brief 既存 Scene の double に整数として往復できる範囲を含め、丸める前に検査する
+struct ScriptPropertyRange final
+{
+    static constexpr double k_maxInteger = 9007199254740991.0;
+    double minimum = (std::numeric_limits<double>::lowest)();
+    double maximum = (std::numeric_limits<double>::max)();
+    bool isInteger = false;
+
+    /// @brief 整数への暗黙の切り捨て、非有限値、両端を越える値を拒否する
+    [[nodiscard]] bool contains(double a_value) const noexcept;
+    [[nodiscard]] bool operator==(const ScriptPropertyRange &) const = default;
+};
+
+/// @brief DLL から借用せず、Inspector と移行プレビューが保持する表示情報
+struct ScriptPropertyPresentation final
+{
+    std::string heading;
+    std::string description;
+    std::string previousId;
+    bool isHidden = false;
+    std::uint32_t elementIndex = 0;
+    std::uint32_t elementCount = 0;
+};
+
 /// @brief Game Module から複写する公開 Property の不変 Metadata
 struct ScriptPropertyDescriptor final
 {
@@ -217,6 +242,8 @@ struct ScriptPropertyDescriptor final
     std::array<float, 4> defaultVector{};
     std::vector<ScriptPropertyOption> options;
     ScriptAssetKind assetKind = ScriptAssetKind::Any;
+    ScriptPropertyRange range;
+    ScriptPropertyPresentation presentation;
 
     /// @brief C++ Script の保存形式・ABI 値から共通 Metadata へ対応付ける
     [[nodiscard]] PropertyMetadata metadata() const noexcept
@@ -228,7 +255,7 @@ struct ScriptPropertyDescriptor final
     /// @brief 保存する設定だけを Inspector の編集対象として扱う
     [[nodiscard]] bool can_edit() const noexcept
     {
-        return metadata().access.can_edit_saved_value();
+        return !presentation.isHidden && metadata().access.can_edit_saved_value();
     }
 
     /// @brief Editor と Runtime で同じ既定値を使う
@@ -265,6 +292,22 @@ enum class ScriptPropertyCompatibility
     NoLongerPersistent
 };
 
+/// @brief 移行適用前に確認する保存値の行。新しい ID が空の場合は削除対象
+struct ScriptMigrationChange final
+{
+    std::string savedId;
+    std::string currentId;
+    ScriptPropertyCompatibility compatibility = ScriptPropertyCompatibility::Compatible;
+    bool keepsValue = false;
+};
+
+/// @brief 元の Scene から独立した移行候補。適用は Editor の一つの Undo 操作で行う
+struct ScriptMigration final
+{
+    ScriptDescriptor candidate;
+    std::vector<ScriptMigrationChange> changes;
+};
+
 inline constexpr std::size_t k_maxScriptsPerObject = 32;
 inline constexpr std::size_t k_maxScriptProperties = 32;
 inline constexpr std::size_t k_maxScriptTypes = 256;
@@ -288,6 +331,9 @@ inline constexpr std::size_t k_maxScriptPropertyOptions = 32;
 /// @brief 同じ型の過去 Schema も、保存値が全て適用できれば受理する
 [[nodiscard]] Result<void> validate_script_binding(const ScriptDescriptor &a_script,
                                                    const ScriptTypeDescriptor &a_type);
+/// @brief 呼出中だけ借用し、旧 ID の照合と非互換項目の初期化候補を返す。失敗時も元の値は保持する
+[[nodiscard]] Result<ScriptMigration> preview_script_migration(const ScriptDescriptor &a_saved,
+                                                              const ScriptTypeDescriptor &a_type);
 /// @brief 生成先が必要とする値を明示する。実行時は非保存項目も既定値で初期化する
 enum class ScriptPropertyScope
 {

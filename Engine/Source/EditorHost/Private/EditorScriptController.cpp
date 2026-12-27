@@ -42,10 +42,13 @@ Result<void> EditorScriptController::check_start(Request a_request) const
         return Result<void>::failure({ErrorCategory::WrongThread, "EditorScript.owner"});
     const auto &build = m_build.status();
     const bool isIdeRequest = a_request == Request::OpenFolder || a_request == Request::OpenSource;
+    const auto *play = m_callbacks.play ? m_callbacks.play() : nullptr;
+    const bool canReload = a_request == Request::BuildScripts && play && play->state() == PlayState::Running &&
+                           !play->is_debugging() && !play->is_reloading();
     if (m_status.isBusy || m_ide.status().state == IdeState::Running ||
         (build.state == GameBuildState::Configuring && !can_join_workspace()) ||
         build.state == GameBuildState::Building || build.isApplicationRunning ||
-        (!isIdeRequest && play_is_busy(m_callbacks.play ? m_callbacks.play() : nullptr)))
+        (!isIdeRequest && !canReload && play_is_busy(play)))
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorScript.busy"});
     if (!m_project.descriptor().gameTarget)
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorScript.no_game_target"});
@@ -88,7 +91,17 @@ Result<void> EditorScriptController::start(Request a_request)
         }
     }
     m_ownsBuild = true;
+    if (purpose == GameBuildPurpose::ScriptModule)
+    {
+        // 手動要求と自動要求を統合し、進行中の再編集だけを次の Build に残す
+        observe_inputs(false);
+        m_pendingBuild = false;
+        m_diagnostics.clear();
+        if (m_callbacks.invalidate)
+            m_callbacks.invalidate();
+    }
     m_request = a_request;
+    m_reloadSession = 0;
     m_status.error.reset();
     m_status.processId = 0;
     if (isJoining && purpose == GameBuildPurpose::ScriptModule)
@@ -112,16 +125,64 @@ Result<void> EditorScriptController::open_folder()
     return start(Request::OpenFolder);
 }
 
-Result<void> EditorScriptController::open_script(std::string_view a_typeId)
+Result<void> EditorScriptController::open_script(std::string_view a_typeId, std::uint32_t a_line)
 {
     auto access = check_start(Request::OpenSource);
     if (!access.has_value())
         return access;
+    if (a_line == 0 || a_line > 0x7fffffffU)
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorScript.source_line"});
     auto source = resolve_script_source(m_files, m_project, a_typeId);
     if (!source.has_value())
         return Result<void>::failure(*source.try_error());
     m_source = source.take_value();
+    m_sourceLine = a_line;
     return start(Request::OpenSource);
+}
+
+void EditorScriptController::observe_inputs(bool a_requiresBuild)
+{
+    if (std::this_thread::get_id() != m_owner || !m_project.descriptor().gameTarget)
+        return;
+    auto inputs = game_script_inputs(m_files, m_project);
+    if (!inputs.has_value())
+    {
+        // 保存途中の欠落では Build しない。復旧した入力は同じ内容でも再照合する
+        if (m_observedInputs)
+        {
+            m_observedInputs.reset();
+            m_diagnostics.clear();
+            if (m_callbacks.invalidate)
+                m_callbacks.invalidate();
+        }
+        m_pendingBuild = false;
+        return;
+    }
+    const auto configuration = m_callbacks.configuration ? m_callbacks.configuration() : GameBuildConfiguration::Debug;
+    const bool changed = m_observedInputs && *m_observedInputs != *inputs.try_value();
+    if (m_observedInputs && !changed && configuration == m_observedConfiguration)
+        return;
+    m_diagnostics.clear();
+    m_pendingBuild = a_requiresBuild || changed;
+    if (changed && m_callbacks.invalidate)
+        m_callbacks.invalidate();
+    m_observedInputs = inputs.take_value();
+    m_observedConfiguration = configuration;
+}
+
+Result<void> EditorScriptController::build_if_changed()
+{
+    if (std::this_thread::get_id() != m_owner)
+        return Result<void>::failure({ErrorCategory::WrongThread, "EditorScript.owner"});
+    if (!m_pendingBuild || m_build.is_analyzing_assets() || !check_start(Request::BuildScripts).has_value())
+        return Result<void>::success();
+    m_pendingBuild = false;
+    return build_scripts();
+}
+
+std::span<const GameScriptDiagnostic> EditorScriptController::diagnostics() const noexcept
+{
+    return m_diagnostics;
 }
 
 Result<void> EditorScriptController::build_scripts()
@@ -248,7 +309,11 @@ Result<void> EditorScriptController::poll()
     {
         const auto &build = m_build.status();
         if (build.state == GameBuildState::Failed)
+        {
+            if (m_request == Request::BuildScripts || m_request == Request::DebugPlay)
+                m_diagnostics = game_script_diagnostics(m_files, m_project, build.log);
             return fail(build.error.value_or(Error{ErrorCategory::PlatformFailure, "EditorScript.build_failed"}));
+        }
         if (build.state == GameBuildState::Cancelled)
             return cancel();
         if (build.state != GameBuildState::Succeeded)
@@ -279,11 +344,14 @@ Result<void> EditorScriptController::poll()
                                  : Result<void>::failure({ErrorCategory::InvalidState, "EditorScript.reload"});
             if (!refreshed.has_value())
                 return fail(*refreshed.try_error());
+            const auto *play = m_callbacks.play ? m_callbacks.play() : nullptr;
+            if (play && play->is_reloading())
+                m_reloadSession = play->session_id();
             transition(EditorScriptState::ReloadingScripts, "Reloading script types", "スクリプト型を再読み込み中",
                        true);
             return Result<void>::success();
         }
-        auto opened = m_request == Request::OpenSource ? m_ide.open_source(m_workspace, m_source, 1)
+        auto opened = m_request == Request::OpenSource ? m_ide.open_source(m_workspace, m_source, m_sourceLine)
                                                        : m_ide.open_folder(m_workspace);
         if (!opened.has_value())
             return fail(*opened.try_error());
@@ -319,7 +387,20 @@ Result<void> EditorScriptController::poll()
         if (!play || play->state() == PlayState::Failed)
             return fail(
                 {ErrorCategory::PlatformFailure, play ? std::string(play->error()) : "EditorScript.play_missing"});
-        if (m_status.state == EditorScriptState::ReloadingScripts && play->state() == PlayState::Stopped)
+        if (m_status.state == EditorScriptState::ReloadingScripts && m_reloadSession)
+        {
+            if (play->session_id() != m_reloadSession || play->state() != PlayState::Running)
+                return fail({ErrorCategory::InvalidState, "EditorScript.reload_interrupted"});
+            if (play->is_reloading())
+                return Result<void>::success();
+            if (!play->reload_error().empty())
+                return fail({ErrorCategory::InvalidState, std::string(play->reload_error())});
+            if (m_callbacks.onHotReload)
+                m_callbacks.onHotReload();
+            transition(EditorScriptState::Succeeded, "Scripts reloaded during Play", "再生中にスクリプトを更新しました",
+                       false);
+        }
+        else if (m_status.state == EditorScriptState::ReloadingScripts && play->state() == PlayState::Stopped)
             transition(EditorScriptState::Succeeded, "Game DLL built and script types reloaded",
                        "ゲーム DLL のビルドとスクリプト型の再読み込みが完了しました", false);
         else if (play->state() == PlayState::WaitingForDebugger && m_status.state == EditorScriptState::StartingDebug)

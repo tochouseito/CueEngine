@@ -2,12 +2,16 @@
 
 #include <functional>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <EditorHost/ScriptStatus.h>
 #include <EditorIde/IdeService.h>
 #include <Project/Project.h>
+#include <ProjectBuild/GameBuild.h>
 #include <ProjectBuild/GameBuildService.h>
 #include <Scene/Scene.h>
 #include <ScriptPlay/PlayClient.h>
@@ -25,6 +29,9 @@ struct EditorScriptCallbacks final
     Path playExecutable;
     // 要求開始時だけ採取し、非同期 Build 中は採用した構成を変えない
     std::function<GameBuildConfiguration()> configuration;
+    // 選択中の成果物を無効化し、成功して検証できるまで Play から参照させない
+    std::function<void()> invalidate;
+    std::function<void()> onHotReload;
 };
 /// @brief Build / Play / IDE の順序だけを管理する。全操作と破棄は生成 Thread で直列化する
 /// 借用 Service と Project / FileSystem は Controller より長く保持する。Runtime World は所有しない
@@ -40,7 +47,13 @@ class EditorScriptController final
     /// @brief 専用 Workspace を再生成して Visual Studio へ開く
     [[nodiscard]] Result<void> open_folder();
     /// @brief Editor 専用 Source Map から解決し、対応 Source を開く
-    [[nodiscard]] Result<void> open_script(std::string_view a_typeId);
+    [[nodiscard]] Result<void> open_script(std::string_view a_typeId, std::uint32_t a_line = 1);
+    /// @brief Assets 更新時だけ内容を比較し、変更をひとまとめにして次の空き時間へ予約する
+    void observe_inputs(bool a_requiresBuild);
+    /// @brief 予約を非待機で開始する。失敗と取消は同じ内容で自動再試行しない
+    [[nodiscard]] Result<void> build_if_changed();
+    /// @brief 直近の Script Build で得た登録済みファイルへの位置を次の要求まで借用する
+    [[nodiscard]] std::span<const GameScriptDiagnostic> diagnostics() const noexcept;
     /// @brief 選択 Game 構成の DLL を Build し、成功後だけ型情報を再読込する
     [[nodiscard]] Result<void> build_scripts();
     /// @brief 要求時の所有 Scene を保持し、Build / 子待機 / Attach / 開始の順に進める
@@ -87,6 +100,12 @@ class EditorScriptController final
     Request m_request = Request::OpenFolder;
     Path m_workspace;
     Path m_source;
+    std::uint32_t m_sourceLine = 1;
+    std::vector<GameScriptDiagnostic> m_diagnostics;
+    std::optional<std::string> m_observedInputs;
+    GameBuildConfiguration m_observedConfiguration = GameBuildConfiguration::Debug;
+    bool m_pendingBuild = false;
+    std::uint64_t m_reloadSession = 0;
     // Workspace の Configure 中に要求された Build は、この時点で選んだ構成を保持する
     std::optional<GameBuildTarget> m_queuedBuildTarget;
     std::optional<Scene> m_scene;

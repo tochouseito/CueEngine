@@ -1,5 +1,7 @@
 #include <ScriptRuntime/Windows/WindowsGameModule.h>
 
+#include <atomic>
+#include <string>
 #include <utility>
 
 #define WIN32_LEAN_AND_MEAN
@@ -21,11 +23,24 @@ class WindowsGameModuleLibrary final : public IGameModuleLibrary
     {
         if (m_library)
             FreeLibrary(m_library);
+        if (!m_copy.empty())
+            DeleteFileW(m_copy.c_str());
     }
 
     /// @brief 明示 DLL の親と標準 Directory だけを検索し、CWD から依存 DLL を読み込まない
-    [[nodiscard]] Result<void> load(const wchar_t *a_path)
+    [[nodiscard]] Result<void> load(const wchar_t *a_path, bool a_reloadable)
     {
+        if (a_reloadable)
+        {
+            // 元の DLL を Linker が更新できるようにし、同名パスのロード参照の再利用も避ける
+            static std::atomic_uint64_t generation{1};
+            auto path = std::wstring(a_path) + L".cue-play-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                        std::to_wstring(generation.fetch_add(1)) + L".dll";
+            if (!CopyFileW(a_path, path.c_str(), TRUE))
+                return Result<void>::failure({ErrorCategory::PlatformFailure, "GameModule.copy", GetLastError()});
+            m_copy = std::move(path);
+            a_path = m_copy.c_str();
+        }
         m_library = LoadLibraryExW(a_path, nullptr,
                                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!m_library)
@@ -47,11 +62,12 @@ class WindowsGameModuleLibrary final : public IGameModuleLibrary
 
   private:
     HMODULE m_library = nullptr;
+    std::wstring m_copy;
 };
 } // namespace
 
 Result<std::unique_ptr<RuntimeGameModule>> load_windows_game_module(
-    const Path &a_file, std::optional<ScriptConfiguration> a_configuration)
+    const Path &a_file, std::optional<ScriptConfiguration> a_configuration, bool a_reloadable)
 {
     using ModuleResult = Result<std::unique_ptr<RuntimeGameModule>>;
     if (a_configuration && !is_valid_script_configuration(*a_configuration))
@@ -64,7 +80,7 @@ Result<std::unique_ptr<RuntimeGameModule>> load_windows_game_module(
         if (!wide.has_value())
             return ModuleResult::failure(*wide.try_error());
         auto library = std::make_unique<WindowsGameModuleLibrary>();
-        auto loaded = library->load(wide.try_value()->c_str());
+        auto loaded = library->load(wide.try_value()->c_str(), a_reloadable);
         if (!loaded.has_value())
             return ModuleResult::failure(*loaded.try_error());
         const auto entry = library->entry();

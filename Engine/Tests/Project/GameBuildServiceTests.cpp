@@ -188,6 +188,7 @@ int wmain(int a_count, wchar_t **a_arguments)
     CHECK(write(files, path(engine.join("Templates/GameWorkspace/CMakePresets.json")), "{}\n"));
     CHECK(write(files, toolchain, "# fixture\n"));
     CHECK(write(files, path(root.join("Source/CMakeLists.txt")), "# fixture\n"));
+    CHECK(write(files, path(root.join("Source/ScriptSources.cueide")), "formatVersion=2\n"));
     auto sceneFile = path(root.join("Content/Scenes/Start.cuescene"));
     CHECK(write(files, sceneFile, "formatVersion=1\nsceneId=8d94c2b1-9b6a-435c-ade7-c01f473c3951\nname=Fixture\n"));
     auto projectFile = path(root.join("Fixture.cueproj"));

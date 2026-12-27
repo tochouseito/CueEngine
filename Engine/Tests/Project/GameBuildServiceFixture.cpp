@@ -211,13 +211,14 @@ void module(const std::filesystem::path &a_project, std::string_view a_config, s
     else
         std::filesystem::remove(output / L"Runtime" / L"FixtureGame.pdb");
     const auto configuration = a_mode == "module-wrong-config" ? "Development" : std::string(a_config);
-    std::string manifest = "formatVersion=1\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\ngameTarget=FixtureGame\n"
+    std::string manifest = "formatVersion=2\nprojectId=8f533c49-d416-47ea-98c1-026822b1e6ed\ngameTarget=FixtureGame\n"
                            "configuration=" +
                            configuration +
                            "\nplatform=Windows\narchitecture=x64\nabiVersion=1\n"
                            "module=Runtime/FixtureGame.dll\nstaticLibrary=Libraries/FixtureGameStatic.lib\n"
                            "moduleSha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
-                           "staticLibrarySha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\n";
+                           "staticLibrarySha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\n"
+                           "scriptInputsSha256=562f24f3eb0ba138dc11e79c4b103d2e29d69745dbf07444e6e637ee32bb4cbb\n";
     write(output / L"GameModule.cuebuild", manifest);
     if (a_mode == "module-bad-hash")
         write(output / L"Runtime" / L"FixtureGame.dll", "changed");

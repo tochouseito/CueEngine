@@ -361,6 +361,30 @@ int main()
     auto disabledSource = frame(*ui, app->document(), display);
     CUE_SCRIPT_UI_CHECK(disabledSource.has_value() && disabledSource.try_value()->empty());
 
+    // ビルド前の登録済み Script はアタッチ可能で、型が届くまでは既存の値も書き換えない
+    const std::array sources{cue::EditorAsset{{}, "Current", cue::EditorAssetKind::Script, script.typeId},
+                             cue::EditorAsset{{}, "NewScript", cue::EditorAssetKind::Script, "game.NewScript"}};
+    display.scriptSources = sources;
+    ImGui::NewFrame();
+    ImGui::LogToBuffer();
+    const auto pendingDraw = ui->draw(app->document(), display);
+    const std::string_view pendingLog = ImGui::GetCurrentContext()->LogBuffer.c_str();
+    const bool showsPending = pendingLog.find("Attached. Build Scripts") != std::string_view::npos;
+    ImGui::LogFinish();
+    ImGui::Render();
+    CUE_SCRIPT_UI_CHECK(pendingDraw.has_value() && pendingDraw.try_value()->empty() && showsPending);
+    ImGui::ActivateItemByID(ImHashStr("##AddScript", 0, authoringSeed));
+    CUE_SCRIPT_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    auto *sourceCombo = ImGui::FindWindowByName("##Combo_00");
+    CUE_SCRIPT_UI_CHECK(sourceCombo && sourceCombo->Active);
+    const auto sourceSeed = ImHashStr("game.NewScript", 0, sourceCombo->ID);
+    ImGui::ActivateItemByID(ImHashStr("NewScript (build required)", 0, sourceSeed));
+    const auto attached = frame(*ui, app->document(), display);
+    CUE_SCRIPT_UI_CHECK(attached.has_value() && attached.try_value()->size() == 1);
+    CUE_SCRIPT_UI_CHECK(attached.try_value()->front().kind == cue::EditorActionKind::AddScript &&
+                        attached.try_value()->front().scriptTypeId == "game.NewScript");
+    display.scriptSources = {};
+
     cue::ScriptTypeDescriptor type;
     type.typeId = script.typeId;
     type.displayName = "Rotate Cube";

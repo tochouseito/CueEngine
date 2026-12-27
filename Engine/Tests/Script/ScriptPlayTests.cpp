@@ -120,10 +120,16 @@ int test_play(const cue::Path &a_executable, const cue::Path &a_module)
     auto busy = client->start(*scene.try_value());
     if (busy.has_value() || client->state() != cue::PlayState::Running)
         return __LINE__;
-    cue::ScriptPropertyValue value{"speed", cue::ScriptPropertyKind::Number, 180, false};
+    // float では上限と同じ値に丸められる入力を拒否し、同じ Session の次の変更は受け付ける
+    const cue::ScriptPropertyValue outside{"speed", cue::ScriptPropertyKind::Number, std::nextafter(36000.0, 36001.0)};
+    auto rejected = client->set_property(k_objectId, k_scriptId, outside);
+    if (!rejected.has_value())
+        return __LINE__;
+    cue::ScriptPropertyValue value{"speed", cue::ScriptPropertyKind::Number, 36000, false};
     auto requested = client->set_property(k_objectId, k_scriptId, value);
     if (!requested.has_value())
         return __LINE__;
+    bool hasRejection = false;
     bool hasAck = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!hasAck && std::chrono::steady_clock::now() < deadline)
@@ -133,8 +139,15 @@ int test_play(const cue::Path &a_executable, const cue::Path &a_module)
             return __LINE__;
         for (const auto &ack : client->take_acknowledgements())
         {
-            if (ack.requestId != *requested.try_value() || !ack.isAccepted || ack.objectId != k_objectId ||
-                ack.scriptInstanceId != k_scriptId || ack.value != value)
+            if (ack.objectId != k_objectId || ack.scriptInstanceId != k_scriptId)
+                return __LINE__;
+            if (ack.requestId == *rejected.try_value() && !hasRejection && !ack.isAccepted && ack.value == outside &&
+                ack.error.find("speed") != std::string::npos)
+            {
+                hasRejection = true;
+                continue;
+            }
+            if (!hasRejection || ack.requestId != *requested.try_value() || !ack.isAccepted || ack.value != value)
                 return __LINE__;
             hasAck = true;
         }

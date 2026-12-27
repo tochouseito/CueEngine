@@ -25,6 +25,7 @@
 
 namespace cue
 {
+class JobSystem;
 class ResourceManager;
 class Scene;
 class World;
@@ -112,7 +113,9 @@ class ScriptComponent final : public ecs::IComponentTag
     [[nodiscard]] const std::vector<ScriptDescriptor> &scripts() const noexcept;
 
   private:
-    std::vector<ScriptDescriptor> m_scripts;
+    friend class ScriptSystem;
+    // 実行リストも同じ設定を所有し、Component の移動や再生成を越えて同一性を比較する
+    std::shared_ptr<const std::vector<ScriptDescriptor>> m_scripts;
 };
 
 /// @brief World Owner Thread で Script Instance を生成・更新・停止してから Game DLL を解放する
@@ -131,6 +134,7 @@ class ScriptSystem final : public WorldSystem
     ~ScriptSystem() override;
     /// @brief Module を一意所有する System を作る。World::add_system へ渡して使う
     /// Asset Manager が指定された場合は System の停止と破棄まで借用する
+    /// JobSystem を指定すると停止まで借用し、再構築時に不変な Script 設定の解決だけを並列化する
     [[nodiscard]] static Result<std::unique_ptr<ScriptSystem>> create(std::unique_ptr<RuntimeGameModule> a_module,
                                                                       scriptDiagnosticCallback a_report = {},
                                                                       ResourceManager *a_assets = nullptr,
@@ -138,14 +142,23 @@ class ScriptSystem final : public WorldSystem
                                                                       InputActionMap a_inputActions = {},
                                                                       ScriptAudioServices a_audio = {},
                                                                       ScriptDisplayState *a_display = nullptr,
-                                                                      std::unique_ptr<IScriptSaveStorage> a_saves = {});
+                                                                      std::unique_ptr<IScriptSaveStorage> a_saves = {},
+                                                                      JobSystem *a_bindingJobs = nullptr);
     /// @brief 全割当を検証・生成し、対象の start を終えてから on_enable を呼ぶ
     /// 非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
     /// @brief 追加 Scene の Script 設定を現在の Module と照合する。失敗時は World を変更しない
     [[nodiscard]] Result<void> validate_scene(const Scene &a_scene) const;
+    /// @brief World 更新間に保存項目と購読を候補で復元し、成功時だけ旧 DLL の所有を手放す
+    [[nodiscard]] Result<void> reload(World &a_world, std::unique_ptr<RuntimeGameModule> a_module);
     /// @brief 追加・削除を照合し、有効な Script を登録順で更新する
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
+    /// @brief 物理更新と接触通知を終えた同じ World の PostUpdate から一度だけ呼ぶ
+    [[nodiscard]] Result<void> dispatch_late_update(World &a_world);
+    /// @brief Owner Thread で更新境界の再構築回数を返す。計測用で、初期化時の構築も含む
+    [[nodiscard]] std::uint64_t schedule_builds() const noexcept;
+    /// @brief Owner Thread で次の更新の再構築を要求する。比較計測でも同一の設定を使える
+    void invalidate_schedule() noexcept;
     /// @brief 1 回の通過を同じ Entity の有効な Script だけへ登録順に届ける
     [[nodiscard]] Result<void> dispatch_animation_event(World &a_world, EntityHandle a_receiver,
                                                        std::uint32_t a_clip, std::uint32_t a_eventId);

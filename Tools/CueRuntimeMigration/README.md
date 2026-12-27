@@ -4,7 +4,7 @@
 
 開発用チェックアウトと配布 SDK は CueRuntime のみで新規作成・実行する。旧プロジェクトは元の SDK で開くか、この手順で複製して移行する。
 旧 C++ の入力は `Tests/Fixtures/Legacy` に隔離した。比較用 DLL は元のゲームをビルドでき、現行の Loader が Script ABI をサポートする旧 SDK で作成する。旧版と移行版の ABI はそれぞれの SDK と照合する。
-配布 SDK では `engine.cueengine` のあるフォルダから以下の手順を実行する。サンプル、Dungeon の例、検証スクリプトはソースリポジトリにのみ含まれる。
+配布 SDK では `engine.cueengine` のあるフォルダから以下の手順を実行する。SDK には Samples と Dungeon の C# 移行例を同梱している。移行元の Dungeon プロジェクトとそのアセットは別途用意する。自動検証スクリプトはソースリポジトリにのみ含まれる。
 
 ## 1. 調査
 
@@ -21,7 +21,7 @@ $project = Read-Host '移行元の .cueproj のフルパス（引用符なし）
 - `supplied` は `-Scripts` の下に対応する手動移植済み C# があるもの。たとえば `Player/Move.cpp` には `Player/Move.cs` を用意する。登録名、型 ID、プロパティ ID、スキーマ、単位、既定値を合わせる。`-Scripts` は既知の移植例より優先する。実際の変換と型検査は移行時に実行する。
 - `OtherNativeFiles` は登録されていない C++ とヘッダー。別ファイルの関数、CMake の `target_sources`、ファイル名に依存する処理を個別に確認する。
 
-[C# 対応範囲](../../Engine/Source/CueRuntime/Compiler/README.md) を参照。Dungeon 8 型の移植例はソースリポジトリの `Tools/CueRuntimeMigration/Examples/Dungeon/README.md` にある。
+[C# 対応範囲](../../Engine/Source/CueRuntime/Compiler/README.md) と [Dungeon 8 型の移植例](Examples/Dungeon/README.md) を参照。
 
 手動移植した C# と補助コードをまとめて使う場合は、移植元と別のフォルダに登録型の .cs と
 `Native/` を置き、`-Scripts` で指定する。`-ReplaceNativeSources` を明示した場合に限り、

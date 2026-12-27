@@ -7,7 +7,8 @@ add_library(Cue.ProjectBuild STATIC
     Private/WindowsBuildPlatform.cpp
 )
 target_include_directories(Cue.ProjectBuild PUBLIC Public)
-target_link_libraries(Cue.ProjectBuild PUBLIC Cue.Foundation Cue.RenderData PRIVATE Cue.Project Cue.Platform)
+# 登録表の解釈は Source 作成 / IDE と共有し、Windows の IDE 操作や UI は取り込まない
+target_link_libraries(Cue.ProjectBuild PUBLIC Cue.Foundation Cue.RenderData PRIVATE Cue.Project Cue.Platform Cue.EditorIde)
 target_compile_features(Cue.ProjectBuild PUBLIC cxx_std_20)
 target_compile_definitions(Cue.ProjectBuild PRIVATE
     $<$<CONFIG:Debug>:CUE_GAME_BUILD_DEBUG=1>

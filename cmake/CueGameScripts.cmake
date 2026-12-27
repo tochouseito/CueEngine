@@ -131,6 +131,20 @@ function(cue_add_game_scripts a_target)
     set(taskGeneratedDir "${CMAKE_CURRENT_BINARY_DIR}/Generated")
     cue_validate_generated_directory("${taskGeneratedDir}")
     file(MAKE_DIRECTORY "${taskGeneratedDir}")
+    # 登録表と登録順の C# を Configure 時に固定する。Link 後の再読込で未変換の編集を承認しない
+    file(SHA256 "${taskMap}" taskMapHash)
+    set(taskInputs "${taskMapHash}")
+    file(GLOB taskCompilerFiles CONFIGURE_DEPENDS "${taskCompiler}/Compiler*.cs" "${taskCompiler}/Contract*.cs")
+    list(APPEND taskCompilerFiles "${taskCompiler}/Compile.ps1")
+    set(taskCSharpSources)
+    set(taskCompilerInputs "")
+    if(taskCount GREATER 0)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${taskCompilerFiles})
+        foreach(taskFile IN LISTS taskCompilerFiles)
+            file(SHA256 "${taskFile}" taskFileHash)
+            string(APPEND taskCompilerInputs "${taskFileHash}")
+        endforeach()
+    endif()
     foreach(taskType IN LISTS taskTypes)
         if(NOT taskType IN_LIST taskRegistrationTypes)
             message(FATAL_ERROR "Cue script source has no registration")
@@ -138,15 +152,13 @@ function(cue_add_game_scripts a_target)
         string(SHA256 taskHash "${taskType}")
         set(taskSymbol "${taskRegistration_${taskHash}}")
         set(taskSource "${taskSource_${taskHash}}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${taskSource}")
+        file(SHA256 "${taskSource}" taskSourceHash)
+        string(APPEND taskInputs "${taskSourceHash}")
         # 生成先をソース外に固定し、DLL と静的ライブラリの両方で一度だけ変換する
         set(taskCpp "${taskGeneratedDir}/Script_${taskSymbol}.cpp")
         cue_validate_real_path("${taskCpp}")
-        add_custom_command(OUTPUT "${taskCpp}"
-            COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File "${taskCompiler}/Compile.ps1"
-                -Source "${taskSource}" -Output "${taskCpp}" -TypeId "${taskType}" -Registration "${taskSymbol}"
-            DEPENDS "${taskSource}" "${taskMap}" "${taskCompiler}/Compile.ps1"
-                "${taskCompiler}/Compiler.cs" "${taskCompiler}/Contract.cs"
-            VERBATIM)
+        list(APPEND taskCSharpSources "${taskSource}")
         list(APPEND taskSources "${taskCpp}")
         string(APPEND taskEntry "::cue::ScriptRegistration CueScriptRegister_${taskSymbol}();\n")
         list(APPEND taskCalls "CueScriptRegister_${taskSymbol}()")
@@ -157,8 +169,24 @@ function(cue_add_game_scripts a_target)
     cue_validate_generated_directory("${CMAKE_CURRENT_BINARY_DIR}/Generated")
     cue_validate_real_path("${taskGenerated}")
     file(CONFIGURE OUTPUT "${taskGenerated}" CONTENT "${taskEntry}" @ONLY)
-    add_custom_target("${a_target}.CueRuntime" DEPENDS ${taskSources})
+    if(taskCount GREATER 0)
+        # 全型をまとめて解決し、内容が同じ cpp の日時を維持する。変換の成功だけを stamp へ記録する
+        set(taskStamp "${taskGeneratedDir}/Scripts.stamp")
+        cue_validate_real_path("${taskStamp}")
+        cue_validate_real_path("${taskStamp}.inputs")
+        file(CONFIGURE OUTPUT "${taskStamp}.inputs" CONTENT "${taskInputs}${taskCompilerInputs}" @ONLY)
+        add_custom_command(OUTPUT "${taskStamp}" BYPRODUCTS ${taskSources}
+            COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File "${taskCompiler}/Compile.ps1"
+                -SourceMap "${taskMap}" -Output "${taskGeneratedDir}" -Stamp
+            DEPENDS "${taskMap}" "${taskStamp}.inputs" ${taskCompilerFiles} ${taskCSharpSources}
+            VERBATIM)
+        add_custom_target("${a_target}.CueRuntime" DEPENDS "${taskStamp}")
+    else()
+        add_custom_target("${a_target}.CueRuntime")
+    endif()
     _cue_link_runtime_module("${a_target}" SOURCES ${taskSources} "${taskGenerated}")
+    string(SHA256 taskInputsHash "${taskInputs}")
+    set_property(TARGET "${a_target}" PROPERTY CUE_SCRIPT_INPUTS_SHA256 "${taskInputsHash}")
     # 両構成で同じ生成結果を共有し、NativeBase はゲーム側の Source から解決する
     foreach(taskTarget IN ITEMS "${a_target}" "${a_target}.Static")
         add_dependencies("${taskTarget}" "${a_target}.CueRuntime")

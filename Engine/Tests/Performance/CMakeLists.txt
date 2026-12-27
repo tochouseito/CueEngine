@@ -44,7 +44,16 @@ if(WIN32)
         # 実際の Script と同じ回収境界を計測し、TracyX への依存はプローブ内に限定する
         add_executable(CueManagedGcProbe EXCLUDE_FROM_ALL ManagedGcProbe.cpp)
         target_link_libraries(CueManagedGcProbe PRIVATE Cue.Memory Cue.TracyXClient)
-        list(APPEND taskPerformanceTargets CueManagedGcProbe)
+        # 同じ試験コードをユーザー定義型でも実行して、確保・参照追跡・ページ返却を比較する
+        add_executable(CueManagedObjectProbe EXCLUDE_FROM_ALL ManagedGcProbe.cpp)
+        target_compile_definitions(CueManagedObjectProbe PRIVATE CUE_MANAGED_OBJECT_PROBE)
+        target_link_libraries(CueManagedObjectProbe PRIVATE Cue.Memory Cue.TracyXClient)
+        list(APPEND taskPerformanceTargets CueManagedGcProbe CueManagedObjectProbe)
+        # 生成された Script の計測境界を接続・切断し、同じ負荷で比較する
+        add_executable(CueScriptProfileProbe EXCLUDE_FROM_ALL ScriptProfileProbe.cpp)
+        target_link_libraries(CueScriptProfileProbe PRIVATE Cue.Memory Cue.Script Cue.Profiler.Zones Cue.TracyXClient)
+        target_compile_definitions(CueScriptProfileProbe PRIVATE CUE_PROFILE_ZONES=1)
+        list(APPEND taskPerformanceTargets CueScriptProfileProbe)
 
         add_executable(CueCpuBudgetTimingProbe EXCLUDE_FROM_ALL CpuBudgetTimingProbe.cpp)
         target_link_libraries(CueCpuBudgetTimingProbe PRIVATE Cue.Runtime Cue.Jobs Cue.Platform.Windows

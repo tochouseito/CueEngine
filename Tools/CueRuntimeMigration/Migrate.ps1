@@ -6,6 +6,7 @@ param(
     [string]$Backup,
     [string]$Scripts,
     [switch]$ReplaceNativeSources,
+    [switch]$ScriptOnly,
     [string]$TargetEngineVersion
 )
 
@@ -64,7 +65,12 @@ function Find-ManualApis([string]$Text) {
 
 # 完全移行時だけ新しい Source 一式を構成する。既存の CMake や未登録の .cpp はバックアップに残す
 $nativeFiles = @()
-if ($ReplaceNativeSources) {
+if ($ScriptOnly) {
+    if ($ReplaceNativeSources -or !$Scripts -or $config.gameTarget -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+        throw 'Script-only migration requires -Scripts without -ReplaceNativeSources'
+    }
+    $ReplaceNativeSources = $true
+} elseif ($ReplaceNativeSources) {
     if (!$Scripts -or $config.gameTarget -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
         throw 'Full migration requires -Scripts and a valid gameTarget'
     }
@@ -167,18 +173,42 @@ if (!$Destination) {
 }
 $check = [IO.Directory]::CreateTempSubdirectory('CueMigration-').FullName
 try {
+    $validation = @('formatVersion=2')
     foreach ($item in $work) {
-        $item | Add-Member -NotePropertyName Hash -NotePropertyValue (Get-FileHash -LiteralPath $item.Path).Hash
-        $cpp = Join-Path $check ($item.Registration + '.cpp')
-        & pwsh -NoProfile -NonInteractive -File (Join-Path $compiler 'Compile.ps1') -Source $item.Path -Output $cpp -TypeId $item.TypeId -Registration $item.Registration
+        $script = [IO.File]::ReadAllText($item.Path, $encoding)
+        if ($ScriptOnly) {
+            # 手動移植例の共通メンバーを組み込み、出力先には単独で編集できる C# だけを渡す
+            $script = [regex]::Replace($script, '(?m)^[ \t]*// cue-include ([A-Za-z][A-Za-z0-9_]*\.cs\.inc)[ \t]*\r?$', {
+                param($marker)
+                $fragment = Resolve-RealPath (Join-ProjectPath $Scripts ('Shared/' + $marker.Groups[1].Value))
+                return [IO.File]::ReadAllText($fragment, $encoding)
+            })
+        }
+        $staged = Join-Path $check ($item.Registration + '.cs')
+        if ($ScriptOnly) {
+            [IO.File]::WriteAllText($staged, $script, $encoding)
+        } else {
+            [IO.File]::Copy($item.Path, $staged)
+        }
+        $item | Add-Member -NotePropertyName Bytes -NotePropertyValue ([IO.File]::ReadAllBytes($staged))
+        $item | Add-Member -NotePropertyName Hash -NotePropertyValue (Get-FileHash -LiteralPath $staged).Hash
+        $validation += "script.$($item.TypeId)=$($item.Registration).cs"
+        $validation += "registration.$($item.TypeId)=$($item.Registration)"
+    }
+    if ($work.Count) {
+        $mapFile = Join-Path $check 'ScriptSources.cueide'
+        [IO.File]::WriteAllLines($mapFile, [string[]]$validation, $encoding)
+        & pwsh -NoProfile -NonInteractive -File (Join-Path $compiler 'Compile.ps1') -SourceMap $mapFile -Output $check
         if ($LASTEXITCODE -ne 0) {
-            throw "C# validation failed: $($item.TypeId)"
+            throw 'C# validation failed: project'
         }
     }
 } finally {
     foreach ($item in $work) {
-        [IO.File]::Delete((Join-Path $check ($item.Registration + '.cpp')))
+        [IO.File]::Delete((Join-Path $check ($item.Registration + '.cs')))
+        [IO.File]::Delete((Join-Path $check ('Script_' + $item.Registration + '.cpp')))
     }
+    [IO.File]::Delete((Join-Path $check 'ScriptSources.cueide'))
     [IO.Directory]::Delete($check)
 }
 
@@ -211,7 +241,9 @@ Publish-ProjectCopy $Destination {
     Copy-ProjectEntries (Join-Path $Backup 'Project') $staging $selected
     $copiedSource = Join-ProjectPath $staging $config.sourceRoot
     if ($ReplaceNativeSources) {
-        Copy-ProjectEntries $nativeRoot (Join-Path $copiedSource 'Native') $nativeFiles
+        if (!$ScriptOnly) {
+            Copy-ProjectEntries $nativeRoot (Join-Path $copiedSource 'Native') $nativeFiles
+        }
         $cmake = @("cue_add_game_scripts($($config.gameTarget))")
         foreach ($file in $nativeFiles) {
             if ($file.Hash -and $file.Path.EndsWith('.cpp', [StringComparison]::Ordinal)) {
@@ -227,7 +259,7 @@ Publish-ProjectCopy $Destination {
     foreach ($item in $work) {
         $file = Join-ProjectPath $copiedSource $item.Target
         if (![IO.File]::Exists($file)) {
-            [IO.File]::Copy($item.Path, $file, $false)
+            [IO.File]::WriteAllBytes($file, $item.Bytes)
         }
         if ((Get-FileHash -LiteralPath $file).Hash -cne $item.Hash) {
             throw "C# source changed during migration: $($item.Target)"

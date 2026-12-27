@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include <DX12/DX12Backend.h>
@@ -90,6 +91,14 @@ int main(int a_count, char **a_arguments)
     CUE_PLAY_CONFIG_CHECK(resolved.has_value());
     CUE_PLAY_CONFIG_CHECK(resolved.try_value()->module.utf8() == module.utf8());
     CUE_PLAY_CONFIG_CHECK(resolved.try_value()->executable.utf8() == executable.try_value()->utf8());
+    // 登録表を検証できない間は Play / Reload の共通入口で旧 DLL を拒否し、明示指定の契約は保つ
+    probe.failedFilename = "ScriptSources.cueide";
+    auto stale = cue::resolve_editor_play_config(probe, &*project.try_value(), {}, {});
+    CUE_PLAY_CONFIG_CHECK(!stale.has_value() && cue::is_game_script_build_required(*stale.try_error()));
+    CUE_PLAY_CONFIG_CHECK(cue::resolve_editor_play_config(probe, &*project.try_value(), *executable.try_value(), module)
+                              .has_value());
+    probe.failedFilename.clear();
+    CUE_PLAY_CONFIG_CHECK(cue::resolve_editor_play_config(probe, &*project.try_value(), {}, {}).has_value());
     for (const auto configuration : {cue::GameBuildConfiguration::Debug, cue::GameBuildConfiguration::Development,
                                      cue::GameBuildConfiguration::Release})
     {
@@ -147,6 +156,11 @@ int main(int a_count, char **a_arguments)
         CUE_PLAY_CONFIG_CHECK(host.step().has_value());
     CUE_PLAY_CONFIG_CHECK(observed->manifestReads == startupReads);
     CUE_PLAY_CONFIG_CHECK(host.has_preview() && host.scene());
+    observed->isManifestMissing = false;
+    observed->failedFilename = "ScriptSources.cueide";
+    auto blocked = host.start_play();
+    CUE_PLAY_CONFIG_CHECK(!blocked.has_value() && host.play_state() == cue::PlayState::Idle);
+    CUE_PLAY_CONFIG_CHECK(blocked.try_error()->operation.find("build_scripts_required") != std::string::npos);
     CUE_PLAY_CONFIG_CHECK(host.shutdown().has_value());
     return 0;
 }

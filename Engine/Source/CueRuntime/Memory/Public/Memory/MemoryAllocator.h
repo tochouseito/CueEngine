@@ -115,6 +115,8 @@ class MemoryAllocator final : private std::pmr::memory_resource
     [[nodiscard]] std::pmr::memory_resource *resource() noexcept;
     /// @brief 確保済み領域の使用量を複写する。停止後も返却を反映する
     [[nodiscard]] MemoryStatistics statistics() const noexcept;
+    /// @brief 成功した確保の累計バイト数を返す。同一更新内で再び解放された確保も含む
+    [[nodiscard]] std::size_t total_allocated_bytes() const noexcept;
     /// @brief 共有予算の所有権を複写する。未指定の場合は空。任意 Thread で照会できる
     [[nodiscard]] std::shared_ptr<MemoryBudget> budget() const noexcept;
     /// @brief 新規確保を停止する。確保済み領域はそれぞれの所有者が返却する

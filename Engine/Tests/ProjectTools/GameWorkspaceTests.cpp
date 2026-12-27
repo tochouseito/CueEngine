@@ -56,6 +56,9 @@ int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_eng
     CHECK(files.create_directories(path(workspace.join("Source"))).has_value());
     CHECK(files.create_directories(path(workspace.join("Content"))).has_value());
     CHECK(write(files, path(workspace.join("Source/CMakeLists.txt")), "# Workspace fixture game module\n"));
+    const auto map = path(workspace.join("Source/ScriptSources.cueide"));
+    CHECK(write(files, map, "formatVersion=2\nscript.game.Run=Run.cs\nregistration.game.Run=Run\n"));
+    CHECK(write(files, path(workspace.join("Source/Run.cs")), "// fixture\n"));
     const auto projectFile = path(root.join("Game.cueproj"));
     CHECK(write(files, projectFile,
                 std::string("formatVersion=1\nprojectId=11111111-1111-4111-8111-111111111111\nname=Game\n"
@@ -79,7 +82,8 @@ int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_eng
     cue::tests::FileSystemProbe probe(files);
     probe.failedFilename = "CMakeUserPresets.json";
     CHECK(!prepare(probe, a_engineRoot).has_value());
-    for (const auto &file : {entry, shared, user})
+    const auto hints = path(workspace.join("CueScripts.csproj"));
+    for (const auto &file : {entry, shared, user, hints})
     {
         auto exists = files.exists(file);
         CHECK(exists.has_value() && !*exists.try_value());
@@ -95,6 +99,13 @@ int test_workspace(cue::tests::TemporaryFiles &a_fixture, const cue::Path &a_eng
     CHECK(originalUser.find("\"CUE_GAME_BUILD_APP\": true") != std::string::npos);
     CHECK(originalUser.find("\"CUE_GAME_BUILD_APP\": false") != std::string::npos);
     CHECK(originalUser.find("\"cue-app\"") != std::string::npos);
+    // 補完用 Project を登録表から更新し、同名の手書きファイルには触れない
+    CHECK(read(files, hints).find("Compiler/Contract*.cs") != std::string::npos);
+    CHECK(read(files, hints).find("Source/Run.cs") != std::string::npos);
+    CHECK(write(files, map, "formatVersion=2\n") && prepare(files, a_engineRoot).has_value());
+    CHECK(read(files, hints).find("Run.cs") == std::string::npos);
+    CHECK(write(files, hints, "<Project />") && prepare(files, a_engineRoot).has_value());
+    CHECK(read(files, hints) == "<Project />");
 
     // VS の同じ生成先を開くとき、子 Directory の依存変更も再構成を要求する
     const auto cmake = path(root.join("cmake.exe"));

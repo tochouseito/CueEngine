@@ -3,6 +3,7 @@ add_library(Cue.ScriptRuntime STATIC
     Private/ScriptComponent.cpp
     Private/ScriptEffect.cpp
     Private/ScriptEffect.h
+    Private/ScriptJobs.cpp
     Private/ScriptModule.cpp
     Private/ScriptSystem.cpp
     Private/ScriptVisual.cpp
@@ -10,7 +11,7 @@ add_library(Cue.ScriptRuntime STATIC
 target_include_directories(Cue.ScriptRuntime PUBLIC Public)
 target_link_libraries(Cue.ScriptRuntime
     PUBLIC Cue.ECS Cue.Foundation Cue.Runtime Cue.ScriptData Cue.Script Cue.RenderData
-    PRIVATE Cue.Scene Cue.Assets Cue.CpuMemory
+    PRIVATE Cue.Scene Cue.Assets Cue.CpuMemory Cue.Jobs
 )
 target_compile_features(Cue.ScriptRuntime PUBLIC cxx_std_20)
 target_link_libraries(Cue.ScriptRuntime PRIVATE Cue.Profiler.Zones)

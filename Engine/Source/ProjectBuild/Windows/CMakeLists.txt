@@ -5,6 +5,7 @@ target_include_directories(Cue.ProjectBuild.Windows PUBLIC Public)
 target_link_libraries(Cue.ProjectBuild.Windows
     PUBLIC Cue.Foundation Cue.ProjectBuild
     PRIVATE Cue.Assets Cue.Platform Cue.Project Cue.Scene Cue.Platform.Windows Cue.Foundation.Windows Cue.GameRuntime
+        Cue.EditorIde
         Cue.EngineInstallation Cue.EngineVersion
 )
 target_compile_features(Cue.ProjectBuild.Windows PUBLIC cxx_std_20)

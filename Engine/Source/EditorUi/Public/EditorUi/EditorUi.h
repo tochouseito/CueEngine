@@ -24,6 +24,7 @@
 #include <Math/Vector2.h>
 #include <ProjectBuild/BuildTarget.h>
 #include <ProjectBuild/GameAppSettings.h>
+#include <ProjectBuild/GameBuild.h>
 #include <RenderData/EffectParticleSettings.h>
 #include <RenderData/SceneDisplay.h>
 #include <RenderData/SkeletalAnimationData.h>
@@ -68,6 +69,7 @@ enum class EditorActionKind
     Play,
     Stop,
     AddScript,
+    MigrateScript,
     RemoveScript,
     MoveScriptUp,
     MoveScriptDown,
@@ -151,6 +153,7 @@ struct EditorAction final
     std::string objectId;
     math::floatTransform transform;
     std::string scriptTypeId;
+    std::uint32_t scriptLine = 1;
     std::string scriptInstanceId;
     ScriptPropertyValue property;
     bool isEnabled = true;
@@ -249,6 +252,7 @@ struct EditorScriptContext final
     bool isBusy = false;
     bool isWaitingForDebugger = false;
     bool isDebuggerAttached = false;
+    std::span<const GameScriptDiagnostic> diagnostics;
     std::uint32_t processId = 0;
     std::string_view statusText;
     std::span<const std::string> logHistory;
@@ -372,6 +376,7 @@ struct EditorUiContext final
     bool hasUnsavedEffectChanges = false;
     // Metadata は別 Process から受け取った所有値を draw 中だけ借用する
     std::span<const ScriptTypeDescriptor> scriptTypes;
+    std::span<const EditorAsset> scriptSources;
     bool canPlay = false;
     bool isPlaying = false;
     bool isPlayBusy = false;

@@ -54,12 +54,19 @@ Configure だけでは完成 Manifest を生成しない。
 
 ## 完成 Manifest
 
-`GameModule.cuebuild` は機械生成の 11 Key で、未知・重複・欠損 Key を受け付けない。
+`GameModule.cuebuild` は機械生成の v2 形式で 12 Key を持つ。未知・重複・欠損 Key を受け付けない。
 
 - formatVersion、projectId、gameTarget、configuration
 - platform、architecture、abiVersion
 - module、staticLibrary（構成 Directory からの固定相対 Path）
 - moduleSha256、staticLibrarySha256
+- scriptInputsSha256
+
+`scriptInputsSha256` は `ScriptSources.cueide` の原文、続いて各 `script.*` 行が指す C# の原文を登録順にそれぞれ
+SHA-256 で小文字 64 桁にし、区切りなしで連結した ASCII 列の SHA-256 とする。
+改行や BOM を含む File の Byte 列を使い、絶対 Path、更新日時、未登録 File は含めない。
+Configure 時に入力を記録し、DLL / Static の Link 完了まで完成 Manifest は更新しない。
+v1 には Script の入力記録がないため、選択中の構成で Build Scripts をやり直す。
 
 両成果物を Hash 計算後、同じ Directory の一意な一時 File から Rename で公開する。
 出力先がゲーム CMake で契約外へ上書きされていた場合は公開しない。
@@ -67,7 +74,8 @@ Configure だけでは完成 Manifest を生成しない。
 
 ## Editor の接続
 
-- ProjectBuild Module は Manifest の識別・構成・ABI・固定 Path・通常 File・SHA-256 を検証する
+- ProjectBuild Module は Manifest の識別・構成・ABI・固定 Path・通常 File・SHA-256 を検証する。
+  登録表は EditorIde と同じ規則で解決し、現在の入力が一致しない場合は再 Build を案内する
 - DLL を Editor に Load しない。型情報取得と実行は引き続き別 Process
 - 初期化後、Script Types の Reload、Play 開始前だけ成果物を読む。毎 Frame の読込 / Hash は追加しない
 - 未 Build / 成果物不一致でも Editor は継続し、操作時に理由を表示する。Build 完了後の Reload / Play で再試行できる
@@ -87,4 +95,4 @@ Hash 検証中のサイズ変化と Manifest 再公開は検出するが、検�
 
 今回の契約はゲーム DLL / 静的 Library の Build と Project からの Play 接続まで。
 独立製品 exe、配布 Data / Shader の Package、Editor の Build 進捗・取消・起動 UI は次の段階で実装する。
-Source の変更後に自動 Build したり、既存 Source との差を Manifest だけで判定したりはしない。
+変更後の自動 Build は行わない。Script 以外の Native 補助ファイルなどの変更検出はこの照合の対象外とする。

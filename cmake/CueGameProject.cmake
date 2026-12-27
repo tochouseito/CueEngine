@@ -317,8 +317,16 @@ function(cue_add_game_project a_file)
     if(NOT taskDynamicType STREQUAL "SHARED_LIBRARY" OR NOT taskStaticType STREQUAL "STATIC_LIBRARY")
         message(FATAL_ERROR "Cue gameTarget must provide a shared module and a static library")
     endif()
-    set(taskManifest
-        "formatVersion=1\nprojectId=${task_projectId}\ngameTarget=${task_gameTarget}\nconfiguration=$<CONFIG>\nplatform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\nabiVersion=1\nmodule=Runtime/${task_gameTarget}${_CUE_GAME_MODULE_SUFFIX}\nstaticLibrary=Libraries/${task_gameTarget}Static${_CUE_GAME_STATIC_SUFFIX}\n")
+    get_target_property(taskScriptInputs "${task_gameTarget}" CUE_SCRIPT_INPUTS_SHA256)
+    if(NOT taskScriptInputs)
+        message(FATAL_ERROR "Cue game target is missing its script input digest")
+    endif()
+    string(CONCAT taskManifest
+        "formatVersion=2\nprojectId=${task_projectId}\ngameTarget=${task_gameTarget}\nconfiguration=$<CONFIG>\n"
+        "platform=${_CUE_GAME_PLATFORM}\narchitecture=${_CUE_GAME_ARCHITECTURE}\nabiVersion=1\n"
+        "module=Runtime/${task_gameTarget}${_CUE_GAME_MODULE_SUFFIX}\n"
+        "staticLibrary=Libraries/${task_gameTarget}Static${_CUE_GAME_STATIC_SUFFIX}\n"
+        "scriptInputsSha256=${taskScriptInputs}\n")
     file(GENERATE OUTPUT "${taskBinary}/Manifest/$<CONFIG>/GameModule.cuebuild" CONTENT "${taskManifest}")
     # 両方の Link 成功後だけ、Hash 付き Manifest を原子的に公開する
     add_custom_target(Cue.GameProjectBuild ALL

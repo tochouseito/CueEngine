@@ -158,6 +158,19 @@ class GameObject final
     [[nodiscard]] Result<void> set_active(bool a_active) const;
     /// @brief World が保持する Entity 自身の有効状態を読み取る
     [[nodiscard]] Result<bool> is_active() const;
+    /// @brief 同じ Scene に Transform 付き Object を予約する。構造確定後に ID から再取得する
+    [[nodiscard]] Result<void> create_object(std::string_view a_id, std::string_view a_name) const;
+    /// @brief Component の追加・削除を予約する。既存の借用値を Callback 中に失効させない
+    template <typename T>
+        requires(std::same_as<T, math::floatTransform> || std::same_as<T, ScriptCamera> ||
+                 std::same_as<T, ScriptMeshRenderer>)
+    [[nodiscard]] Result<void> change_component(bool a_add) const
+    {
+        constexpr auto k_kind = std::same_as<T, math::floatTransform> ? CUE_SCRIPT_COMPONENT_TRANSFORM
+                               : std::same_as<T, ScriptCamera>        ? CUE_SCRIPT_COMPONENT_CAMERA
+                                                                      : CUE_SCRIPT_COMPONENT_MESH_RENDERER;
+        return change_component_by_kind(k_kind, a_add);
+    }
     /// @brief 更新の確定境界で Entity を削除する。この呼出以降の検索対象からは外れる
     [[nodiscard]] Result<void> destroy() const;
     /// @brief 同じ Instance 内の親へ変更する。未指定ならルートに戻し、Local Transform を保つ
@@ -304,7 +317,7 @@ class GameObject final
     [[nodiscard]] Result<void> cancel_scene_load(CueScriptSceneRequest a_request) const;
     /// @brief 指定 Instance を更新境界で World から外す。別 Instance の参照は保つ
     [[nodiscard]] Result<void> unload_scene(CueScriptSceneInstance a_instance) const;
-    /// @brief Host の診断窓口へ通知する。ファイル出力先を Script 側で決めない
+    /// @brief Host の診断窓口へ通知する。ABI 28 以降は同期呼出の最も内側の Script が発信元になる
     [[nodiscard]] Result<void> report(std::uint32_t a_severity, std::string_view a_text) const;
 
     /// @brief World Owner の Callback で現在の Project の保存済み番号を昇順で取得する
@@ -396,6 +409,8 @@ class GameObject final
         void remember(Result<void> a_result);
         /// @brief 入れ子の呼出を含め、この Thread 上の最も内側の Callback を返す
         [[nodiscard]] static CallbackScope *current() noexcept { return s_current; }
+        /// @brief 同じ Entity の複数の Script を区別するため、実行中の割当の Token を返す
+        [[nodiscard]] CueScriptInstance instance_token() const noexcept;
         /// @brief 明示的な失敗を優先し、成功時には記録された失敗も確認する
         template <typename T> [[nodiscard]] Result<T> finish(Result<T> a_result)
         {
@@ -444,6 +459,8 @@ class GameObject final
     GameObject(const CueScriptEngineApi &a_api, CueScriptEntity a_entity, ScriptAccess *a_access) noexcept;
     /// @brief World が所有する値へ一度の ABI 呼出で変更を適用する
     [[nodiscard]] Result<void> change_transform(const CueScriptTransformChange &a_change) const;
+    /// @brief 旧 Engine API の Table を読み越さず、型を固定幅の番号で渡す
+    [[nodiscard]] Result<void> change_component_by_kind(std::uint32_t a_kind, bool a_add) const;
     /// @brief Component の投影設定を値へ変換する
     [[nodiscard]] Result<ScriptCamera> camera() const;
     /// @brief Component の Asset ID を値へ変換する

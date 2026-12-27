@@ -188,7 +188,7 @@ class EditorHost final
     /// @brief IDE Workspace の準備と起動を非待機で要求する。Owner Thread、初期化後専用
     [[nodiscard]] Result<void> open_ide();
     /// @brief Script の型 ID を Authoring Source へ解決して開く。Scene は変更しない
-    [[nodiscard]] Result<void> edit_script(std::string_view a_typeId);
+    [[nodiscard]] Result<void> edit_script(std::string_view a_typeId, std::uint32_t a_line = 1);
     /// @brief Native 構成のゲーム DLL を Build し、完了後だけ型情報を再読込する
     [[nodiscard]] Result<void> build_scripts();
     /// @brief 現在の Scene の所有 Snapshot で Debug Play を予約する。通常 Play と同時実行しない

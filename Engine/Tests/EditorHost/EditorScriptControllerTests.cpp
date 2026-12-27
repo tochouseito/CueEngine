@@ -342,6 +342,43 @@ int main()
         CHECK(build.current.target.configuration == configuration);
         CHECK(controller.cancel().has_value());
     }
+    // 同じ内容での再保存、Build 失敗後の再フォーカス、取消では自動再実行しない
+    const auto map = path(workspace.join("Source/ScriptSources.cueide"));
+    const auto cs = path(workspace.join("Source/RotateCube.cs"));
+    CHECK(write(files, map,
+                "formatVersion=2\nscript.sample.RotateCube=RotateCube.cs\n"
+                "registration.sample.RotateCube=RotateCube\n"));
+    const auto beforeChanges = build.starts;
+    controller.observe_inputs(false);
+    CHECK(write(files, cs, "// script fixture\n"));
+    controller.observe_inputs(false);
+    CHECK(controller.build_if_changed().has_value() && build.starts == beforeChanges);
+    CHECK(write(files, cs, "// first edit\n"));
+    controller.observe_inputs(false);
+    CHECK(write(files, cs, "// second edit\n"));
+    controller.observe_inputs(false);
+    CHECK(controller.build_if_changed().has_value() && build.starts == beforeChanges + 1);
+    build.current.state = cue::GameBuildState::Failed;
+    build.current.log = "C:/Other/RotateCube.cs(3,4): error CS1234: unrelated\n  " + cs.utf8() +
+                        "(17,5): error CUE281: unsupported statement\n" + cs.utf8() + "(0,3): error CS1000: invalid\n";
+    CHECK(!controller.poll().has_value());
+    controller.observe_inputs(true);
+    CHECK(controller.build_if_changed().has_value() && build.starts == beforeChanges + 1);
+    const auto diagnostics = controller.diagnostics();
+    CHECK(diagnostics.size() == 1 && diagnostics.front().line == 17 &&
+          diagnostics.front().typeId == "sample.RotateCube");
+    CHECK(!controller.open_script(diagnostics.front().typeId, 0).has_value());
+    CHECK(controller.open_script(diagnostics.front().typeId, diagnostics.front().line).has_value());
+    build.succeed(workspace);
+    CHECK(controller.poll().has_value() && ide.current.sourceLine == 17 && ide.current.source.utf8() == cs.utf8());
+    ide.current.state = cue::IdeState::Succeeded;
+    CHECK(controller.poll().has_value());
+    CHECK(write(files, map, "formatVersion=2\n"));
+    controller.observe_inputs(false);
+    CHECK(controller.build_if_changed().has_value() && build.starts == beforeChanges + 3);
+    CHECK(controller.cancel().has_value());
+    controller.observe_inputs(true);
+    CHECK(controller.build_if_changed().has_value() && build.starts == beforeChanges + 3);
     selectedConfiguration = static_cast<cue::GameBuildConfiguration>(99);
     const auto beforeInvalid = build.starts;
     CHECK(!controller.build_scripts().has_value() && build.starts == beforeInvalid && !controller.status().isBusy);

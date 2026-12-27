@@ -685,6 +685,11 @@ GameObject::CallbackScope::~CallbackScope()
     s_current = m_previousOnThread;
 }
 
+CueScriptInstance GameObject::CallbackScope::instance_token() const noexcept
+{
+    return m_script.m_instanceToken;
+}
+
 void GameObject::CallbackScope::remember(Result<void> a_result)
 {
     if (!a_result.has_value() && !m_error)
@@ -824,6 +829,15 @@ Result<void> GameObject::report(std::uint32_t a_severity, std::string_view a_tex
 {
     if (!m_api.report || a_text.size() > (std::numeric_limits<std::uint32_t>::max)())
         return Result<void>::failure({ErrorCategory::InvalidArgument, "GameObject.report.arguments"});
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, report_instance) +
+                                sizeof(CueScriptEngineApi::report_instance);
+    const auto *callback = CallbackScope::current();
+    if (m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_27 && m_api.structSize >= k_fieldEnd && m_api.report_instance &&
+        callback && &callback->object.m_api == &m_api)
+    {
+        const auto token = callback->instance_token();
+        return script_result(m_api.report_instance(m_api.context, token, a_severity, borrow(a_text)));
+    }
     return script_result(m_api.report(m_api.context, a_severity, borrow(a_text)));
 }
 

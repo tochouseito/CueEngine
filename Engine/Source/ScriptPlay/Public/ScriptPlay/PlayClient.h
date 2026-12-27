@@ -157,6 +157,12 @@ class PlayClient final
     [[nodiscard]] Result<void> poll();
     /// @brief 終了を予約する。完了確認まで poll を継続する。停止済みでは何もしない
     [[nodiscard]] Result<void> stop();
+    /// @brief 現在の DLL と同じ Path を子が再読込する。Editor から別の Path を送信しない
+    [[nodiscard]] Result<void> reload_module(const Path &a_verifiedModule);
+    /// @brief 同じ Session で交換の成否と型情報の応答を待っているか返す
+    [[nodiscard]] bool is_reloading() const noexcept;
+    /// @brief 直近の交換拒否を次の要求まで借用する。実行継続中の失敗を Play の終了と分ける
+    [[nodiscard]] std::string_view reload_error() const noexcept;
     /// @brief Session 付きの型付き変更要求を予約する。成功値は応答照合用 ID
     [[nodiscard]] Result<std::uint64_t> set_property(std::string_view a_objectId, std::string_view a_scriptInstanceId,
                                                      const ScriptPropertyValue &a_value);

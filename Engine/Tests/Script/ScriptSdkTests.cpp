@@ -1,11 +1,15 @@
 #include <Script/ModuleEntry.h>
 #include <Script/ScriptEvent.h>
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace
 {
@@ -175,6 +179,7 @@ class MacroProperties final : public cue::Behaviour
     cue::math::float2 offset;
     cue::ScriptSceneRef scene;
     Axis axis = Axis::Y;
+    std::array<std::int32_t, 2> points{};
 
     /// @brief 保存 ID、既定値、表示名を登録する
     [[nodiscard]] static cue::ScriptRegistration registration();
@@ -187,6 +192,8 @@ CUE_BEGIN_SCRIPT_PROPERTIES(MacroProperties, "test.macro_properties", "Macro Pro
     CUE_PROPERTY("moveOffset", offset, {1.6f, 1.0f});
     CUE_PROPERTY("nextScene", scene, {});
     CUE_ENUM_PROPERTY("spinAxis", axis, Axis::X, {{"x", "X", Axis::X}, {"y", "Y", Axis::Y}}, "Spin axis");
+    cue::detail::register_script_array(cueRegistration, "points", &cueScriptType::points, std::array<std::int32_t, 2>{2, 3},
+                                       "Points", {0, 4}, {"Stats", "Count", "scores", false}, false);
 CUE_END_SCRIPT_PROPERTIES()
 
 /// @brief Macro が ID と型を保ち、範囲の比較が float への丸めより先に行われることを確認する
@@ -195,7 +202,7 @@ int test_property_macros()
     const auto registration = MacroProperties::registration();
     const auto &type = registration.descriptor;
     CUE_SCRIPT_CHECK(type.typeId == "test.macro_properties" && type.schemaVersion == 2);
-    CUE_SCRIPT_CHECK(type.properties.size() == 6 && registration.setters.size() == 6);
+    CUE_SCRIPT_CHECK(type.properties.size() == 8 && registration.setters.size() == 8 && registration.getters.size() == 8);
     CUE_SCRIPT_CHECK(cue::validate_script_type(type).has_value());
     CUE_SCRIPT_CHECK(type.properties[1].propertyId == "rotating" && type.properties[1].displayName == "Rotate");
     CUE_SCRIPT_CHECK(type.properties[3].propertyId == "moveOffset" && type.properties[3].displayName == "Move Offset");
@@ -209,11 +216,63 @@ int test_property_macros()
     CUE_SCRIPT_CHECK(instance.speed == 60.0f && instance.isRotating && instance.title == "Example");
     CUE_SCRIPT_CHECK(instance.offset.x == 1.6f && instance.offset.y == 1.0f && instance.scene.id.empty());
     CUE_SCRIPT_CHECK(instance.axis == MacroProperties::Axis::X);
+    const auto &last = type.properties.back();
+    CUE_SCRIPT_CHECK(last.propertyId == "points_1" && last.presentation.previousId == "scores_1" &&
+                     last.presentation.elementCount == 2 && last.presentation.elementIndex == 1 &&
+                     last.range.isInteger);
+    CUE_SCRIPT_CHECK(instance.points[0] == 2 && instance.points[1] == 3);
+    auto count = last.default_value();
+    count.number = 3.5;
+    CUE_SCRIPT_CHECK(!registration.setters.back()(instance, count).has_value() && instance.points[1] == 3);
+    count.number = 4;
+    CUE_SCRIPT_CHECK(registration.setters.back()(instance, count).has_value() && instance.points[1] == 4);
     auto endpoint = type.properties.front().default_value();
     endpoint.number = 720.0;
     CUE_SCRIPT_CHECK(registration.setters.front()(instance, endpoint).has_value() && instance.speed == 720.0f);
     endpoint.number = std::nextafter(720.0, 721.0);
     CUE_SCRIPT_CHECK(!registration.setters.front()(instance, endpoint).has_value() && instance.speed == 720.0f);
+
+    // 既定値の適用後、境界外の入力は Setter に到達せず、同じ Token で両端を設定できる
+    unsigned writes = 0;
+    auto probe = registration;
+    probe.setters.front() = [&writes](cue::Behaviour &, const cue::ScriptPropertyValue &a_value)
+    {
+        ++writes;
+        if (a_value.number == 0)
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidArgument, "Test.setter_failed"});
+        }
+        return cue::Result<void>::success();
+    };
+    auto module = cue::ScriptModule::create({std::move(probe)});
+    CUE_SCRIPT_CHECK(module.has_value());
+    CueScriptModuleApi api{};
+    CUE_SCRIPT_CHECK((*module.try_value())->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0);
+    CueScriptInstance token{};
+    CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0 && writes == 1);
+    // Hot Reload は登録時の既定値ではなく、配列や文字列の現在値を受け取る
+    CueScriptPropertyValue scalar{};
+    CueScriptPropertyData data{};
+    CUE_SCRIPT_CHECK(api.read_property && api.read_property(api.context, token, 8, &scalar, &data).code != 0);
+    CUE_SCRIPT_CHECK(api.read_property(api.context, token, 2, &scalar, &data).code == 0 &&
+                     std::string_view(data.text.data, data.text.size) == "Example");
+    CUE_SCRIPT_CHECK(api.set_property(api.context, token, {"points_1", 8},
+                                      {static_cast<std::uint32_t>(cue::ScriptPropertyKind::Number), 4, 0})
+                         .code == 0);
+    CUE_SCRIPT_CHECK(api.read_property(api.context, token, 7, &scalar, &data).code == 0 && scalar.number == 4);
+    const auto change = [&](double a_value)
+    {
+        constexpr auto k_number = static_cast<std::uint32_t>(cue::ScriptPropertyKind::Number);
+        return api.set_property(api.context, token, {"speed", 5}, {k_number, a_value, 0});
+    };
+    const auto rejected = change(endpoint.number);
+    CUE_SCRIPT_CHECK(rejected.code == CUE_SCRIPT_PROPERTY_RANGE_REJECTED && writes == 1 &&
+                     std::string_view(rejected.message).find("[-720, 720]") != std::string_view::npos);
+    CUE_SCRIPT_CHECK(change(-720.0).code == 0 && change(720.0).code == 0 && writes == 3);
+    // Setter に入った後の入力エラーでは、部分変更の可能性があるため再試行を許可しない
+    CUE_SCRIPT_CHECK(change(0.0).code == 1 && writes == 4);
+    CUE_SCRIPT_CHECK(change(1.0).code != 0 && writes == 4);
+    CUE_SCRIPT_CHECK(api.destroy(api.context, token).code == 0);
     return 0;
 }
 
@@ -306,7 +365,12 @@ int test_lifecycle()
     CUE_SCRIPT_CHECK(module->get_api(CUE_SCRIPT_ABI_VERSION, api).code == 0 && api.enable && api.disable);
     g_lifecycle = {};
     Engine engine;
-    const auto engineApi = engine.api();
+    auto engineApi = engine.api();
+    engineApi.get_active = [](void *, CueScriptEntity, std::uint32_t *a_active)
+    {
+        *a_active = 1;
+        return CueScriptStatus{};
+    };
     const CueScriptEntity entity{11, 2, 0x100000001ULL};
     CueScriptInstance token{};
     CUE_SCRIPT_CHECK(api.create(api.context, 0, &token).code == 0 && token != 0);
@@ -515,7 +579,7 @@ int test_module()
     return 0;
 }
 
-/// @brief void の開始失敗と未実装の更新を Status に変換し、失敗後の再実行を拒否する
+/// @brief 開始失敗後の再実行は拒否し、更新を実装しない型の呼び出しは成功させる
 int test_void_callbacks()
 {
     auto created = cue::ScriptModule::create(
@@ -538,9 +602,8 @@ int test_void_callbacks()
 
     CUE_SCRIPT_CHECK(api.create(api.context, 1, &instance).code == 0);
     CUE_SCRIPT_CHECK(api.start(api.context, instance, &engineApi, entity).code == 0);
-    const auto missingUpdate = api.update(api.context, instance, &engineApi, entity, {1, 1});
-    CUE_SCRIPT_CHECK(missingUpdate.code == 1 && std::string_view(missingUpdate.message) == "Behaviour.update_missing");
-    CUE_SCRIPT_CHECK(api.update(api.context, instance, &engineApi, entity, {1, 2}).code != 0);
+    CUE_SCRIPT_CHECK(api.update(api.context, instance, &engineApi, entity, {1, 1}).code == 0);
+    CUE_SCRIPT_CHECK(api.update(api.context, instance, &engineApi, entity, {1, 2}).code == 0);
     CUE_SCRIPT_CHECK(api.stop(api.context, instance, &engineApi, entity).code == 0);
     CUE_SCRIPT_CHECK(api.destroy(api.context, instance).code == 0);
     return 0;
@@ -579,6 +642,13 @@ int test_module_entry()
     shouldThrowRegistration = false;
     CUE_SCRIPT_CHECK(CueScriptGetModule(CUE_SCRIPT_ABI_VERSION + 1, &api).code == 1);
     CUE_SCRIPT_CHECK(api.context == nullptr && registrationCalls == 2);
+    // 旧 Host が新しい Module を旧版として実行しない
+    for (const auto version : {CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_28})
+    {
+        const auto legacy = CueScriptGetModule(version, &api);
+        CUE_SCRIPT_CHECK(legacy.code == 1 && std::string_view(legacy.message) == "ScriptModule.abi_version" &&
+                         api.context == nullptr);
+    }
     CUE_SCRIPT_CHECK(CueScriptGetModule(CUE_SCRIPT_ABI_VERSION, &api).code == 0);
     CUE_SCRIPT_CHECK(api.type_count(api.context) == 2);
     CueScriptTypeInfo type{};

@@ -152,11 +152,15 @@ int verify_module(const cue::Path &a_host, const cue::Path &a_module, cue::Scrip
     {
         int mode;
         std::string_view diagnostic;
+        std::string_view location;
     };
-    constexpr FailureCase failures[]{{3, "Failure.update"},
-                                     {8, "Script.unhandled_exception"},
-                                     {9, "Failure.start"},
-                                     {10, "Math.Transform.to_matrix.non_finite"}};
+    // 暗黙の Transform 書き込みはコールバックを抜けた後に検証される場合もある
+    constexpr auto update = "at test.Failure.Update ConfigurationProbe.cs(30)";
+    constexpr FailureCase failures[]{{3, "Failure.update", update},
+                                     {8, "Failure.fixture_exception", update},
+                                     {9, "Failure.start", "at test.Failure.Start ConfigurationProbe.cs(18)"},
+                                     {10, "Math.Transform.to_matrix.non_finite", {}},
+                                     {11, "Script.unhandled_exception", update}};
     for (const auto &failure : failures)
     {
         auto failedScene = make_scene(failure.mode);
@@ -164,7 +168,16 @@ int verify_module(const cue::Path &a_host, const cue::Path &a_module, cue::Scrip
         CUE_CONFIGURATION_CHECK(client->start(*failedScene.try_value()).has_value());
         CUE_CONFIGURATION_CHECK(
             wait_until(*client, [&] { return client->state() == cue::PlayState::Failed; }, cue::PlayState::Failed));
-        CUE_CONFIGURATION_CHECK(client->error().find(failure.diagnostic) != std::string_view::npos);
+        // 例外の種類と C# の発生位置を区別して、構成ごとに実際の診断を残す
+        const std::string_view message = client->error();
+        if (message.find(failure.diagnostic) == std::string_view::npos ||
+            (!failure.location.empty() && message.find(failure.location) == std::string_view::npos))
+        {
+            std::fprintf(stderr, "Mode %d expected %.*s, received %.*s\n", failure.mode,
+                         static_cast<int>(failure.diagnostic.size()), failure.diagnostic.data(),
+                         static_cast<int>(message.size()), message.empty() ? "" : message.data());
+            return __LINE__;
+        }
         CUE_CONFIGURATION_CHECK(!client->view_snapshot());
     }
     // 失敗した DLL の Instance / Process が次の正常 Session に持ち越されない

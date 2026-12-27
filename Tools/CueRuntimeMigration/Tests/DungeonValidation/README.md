@@ -3,7 +3,7 @@
 対象は Windows x64 のローカルにある、信頼できる Dungeon のプロジェクトと移行済みコピー。PowerShell 7.4 以降、Visual Studio 2026、CMake 4.2 以降を使用する。ゲーム用 Script DLL をロードし、製品 App を別プロセスで実行する。
 
 1. 検証用ツールにリンクする CueEngine の `Cue.Scene` と `Cue.ScriptRuntime.Windows` をあらかじめ同じ構成でビルドする。以下の例では Development を使う。
-2. 元プロジェクトには公開時の `Build/Windows/x64/Release/App/Dungeon.exe` を残しておく。移行版には `Development/Runtime/CueGame_Dungeon.dll` と `Release/App/Dungeon.exe` を用意する。移行版の保存処理は `Assets/Source/Native/DungeonStorage.cpp` を使用する。
+2. 元プロジェクトには公開時の `Build/Windows/x64/Release/App/Dungeon.exe` を残しておく。移行版には `Development/Runtime/CueGame_Dungeon.dll` と `Release/App/Dungeon.exe` を用意する。M27 の移行先ではセーブに共通のスロット API を使う。
 3. 参照 DLL の再ビルドには旧方式で Dungeon をビルドできる SDK を用意する。現行の Loader がサポートする旧 ABI も使える。参照 DLL と移行 DLL が実際に返す ABI はそれぞれの SDK の `Engine/Source/Script/Public/Script/Abi.h` と一致する必要がある。
 4. リポジトリのルートから次を実行する。パスは各自の検証先に合わせる。
 
@@ -16,17 +16,88 @@ pwsh -NoProfile -File Tools/CueRuntimeMigration/Tests/VerifyDungeon.ps1 `
 ```
 
 `-MigratedProject` を省略すると旧版単独の基準確認を行う。`-SkipApp` を付けると製品 App を起動しない。この場合は画面と実機起動を未確認とする。
-`-HostConfig` は検証ツールがリンクする Engine 用の構成で、ゲーム DLL は常に Development、製品 App は Release。
-各回のログ、両 DLL のメタデータと Script の割り当て順、セーブ、App の検証レポートと移行版の画像は、新規の `out/CueDungeonCheck-xxxxxxxx` に保存する。
+`-HostConfig` は検証ツールがリンクする Engine 用の構成で、ゲーム DLL は常に Development。元の製品 App は Release、移行版は `-AppConfig` で選択できる。
+各回のログ、両 DLL のメタデータと Script の割り当て順、セーブ、App の検証レポートと移行版の画像は、新規の `out/CueDungeonCheck-xxxxxxxx` に保存する。別ドライブを使う場合は既存の親ディレクトリを `-WorkRoot` に指定する。
 
 ## 比較の範囲
 
 - 既存の元版 DLL は過去のソースで作られている可能性がある。参照用に元の Source と起動 Scene を新規領域へ複製し、`.cueproj` の `engineVersion` だけを指定した旧 SDK に合わせ、Development DLL をビルドする。既存のゲーム、Engine、Editor のビルド先には書き込まない。
 - Play と同じ Game Module Loader で DLL を開き、各型の生成・破棄を試す。実ファイル、登録順、ABI、型 ID、Schema、プロパティ ID、型・既定値・列挙選択肢・Asset 種別、編集可能かを照合する。Scene／Prefab は相対パスと SHA-256 の一致を求め、両版で実際の `parse → serialize → parse` を行う。Object ID、Script インスタンス ID、値、有効状態、順序、Prefab 参照を検査し、全 Script を DLL の登録に照合する。
-- 実際の `DungeonStorage.cpp` をそれぞれビルドし、子プロセスの `LOCALAPPDATA` を検証先に限定する。旧版で作った第 2 章へのセーブと音量設定を移行版で読んで所持金を 57 → 67 に更新し、旧版で読み返す。旧セーブ形式と装備の矛盾も確認する。
+- 旧方式の `DungeonStorage.cpp` でバージョン 2 のセーブと音量設定を作り、旧セーブ形式と装備の矛盾を確認する。M26 以前の移行例が比較先の場合は両側のネイティブ実装を照合する。M27 の C# の読み書きは次の全章試験で確認する。
 - 元の配布物および移行版の複製をそれぞれ 48 フレーム動かす。静的登録、カメラ、シミュレーション、タイトルのメッシュ数、正常終了、進行の非破壊を確認する。移行版では、音量設定が同じでセーブがある場合とない場合の FinalColor をそれぞれ PPM に書き出し、続行と進行状況の欄に画素差があるか確認する。元の配布物では画像取得引数を使用できない。
 
-`VerifyDungeon.ps1` はここまでを自動化する。以下の全章の操作試験は別途実施した。
+## M27 の全章試験
+
+M26 で移行済みのプロジェクトを比較元に使う。旧ゲームの DLL と新ゲームの DLL はともに Development、
+新しい Debug Play のみ Debug DLL を用意する。実行時のアセットは両者で同一にする。
+次の例では Debug ビルドした PlayHost とそのライブラリを使用する。
+
+```powershell
+$work = 'D:/CueEngineArchive/M27Dungeon'
+$tests = 'Tools/CueRuntimeMigration/Tests'
+$build = (Resolve-Path out/build/windows-vs2026).Path
+cmake -S "$tests/DungeonValidation" -B "$work/Probes" -G 'Visual Studio 18 2026' -A x64 `
+    "-DengineBuild=$build" -DhostConfig=Debug "-DoriginalSource=$((Resolve-Path ../Dungeon/Assets/Source).Path)"
+cmake --build "$work/Probes" --config Debug --target PlayCampaign
+pwsh -NoProfile -File "$tests/VerifyCampaign.ps1" -Before out/r281/After -After "$work/After" `
+    -Probe "$work/Probes/Debug/PlayCampaign.exe" -Editor "$build/bin/Debug" -Output "$work/Compare"
+python -B "$tests/DungeonValidation/PlayApp.py" "$work/After/Build/Windows/x64/Debug/App" `
+    "$work/Product" "$work/Compare/Before" ([Environment]::GetFolderPath('LocalApplicationData'))
+python -B "$tests/DungeonValidation/PlayApp.py" "$work/After/Build/Windows/x64/Debug/App" `
+    "$work/ProductResume" "$work/Compare/Before" ([Environment]::GetFolderPath('LocalApplicationData')) --resume
+```
+
+- 比較先と出力先のパスは手元の配置に合わせる。Compare、Product、ProductResume は毎回新しいフォルダーにする。
+- 旧方式は子の `LOCALAPPDATA` を分離する。共通スロット API は Windows の既知のフォルダーを使うため、
+  PlayHost へ渡す Project ID を毎回新規に発行する。製品 App は複製し、複製先の
+  `GameStartup.cueapp` と `GamePackage.cuepackage` の Project ID を合わせて変更する。
+  試験では旧形式の campaign.txt 相当を 0.cuesave、audio.txt 相当を 1.cuesave として読む。
+- Play は PlayClient 経由のキーボード・ポインター入力で操作する。Debug Play は自分で起動した子だけに
+  デバッガーを接続してから実行する。製品 App の試験は Windows 上で子ウィンドウへ入力を送り、
+  進行ログの順序と全章のセーブを旧方式と照合する。負荷によって時間指定の移動に誤差が生じる。
+- `wallMsPerTick` はタイトル表示からタイトル復帰までの経過時間を確定 Tick 数で割った値。
+  フレーム制御、IPC、ポーリングも含む。ピークワーキングセットは終了要求前の PlayHost 子プロセスの値。
+  Script 単体の CPU 時間や GPU の描画時間は測定していない。
+
+### M27 での比較結果
+
+同一の Windows x64 Debug PlayHost で、M26 移行版（ゲーム固有の C++ を含む）と
+M27 移行版（C# と共通 API）を各 1 回実行した。記録先は検証機の `M27Dungeon/Compare03`。
+同時に別のテストも実行していたため、実行環境の揺らぎを含む。速度やメモリの傾向を判断できる反復数ではない。
+
+| 経路 | 更新回数 | 経過時間（ms） | 1 更新あたりの経過時間（ms） | ピークワーキングセット（バイト） |
+|---|---:|---:|---:|---:|
+| M26 Play、Development DLL | 2,134 | 35,973.4 | 16.8573 | 194,863,104 |
+| M27 Play、Development DLL | 2,135 | 35,822.9 | 16.7789 | 200,237,056 |
+| M27 Debug Play、Debug DLL | 2,114 | 35,641.6 | 16.8598 | 198,213,632 |
+
+3 経路とも、タイトル開始からエンディング後のタイトル復帰までゲームが報告した 25 件のイベントの順序が一致した。
+報告したスクリプトの ID は比較から除いた。公開関数内の Report は実行中の DungeonRun を発信元として記録する。
+各章のセーブもバイト単位で一致した。第 1 章のバージョン 2 からの再開、バージョン 1 の第 3 章からの再開を確認した。
+未所持の剣を装備済みとした旧形式は拒否し、続行ボタンを表示しない。音量の読込後、音楽の音量を
+42% から 32% に変更すると、ほかの 2 項目を保持したまま音量スロットに保存された。
+
+Windows x64 Debug 製品 App の通常起動でも、全章を通した 25 件のイベントと 3 件のセーブが一致した。
+エンディング後のタイトルで続行操作をしても再び章が始まらず、終了時にセーブが変化しないことを確認した。
+検証中の更新は静的登録のゲームコードを使用した。記録先は `M27Dungeon/Product03`。
+別の起動で M26 Play の第 1 章クリア時のセーブを読み込ませると、続行操作で第 2 章から再開し、
+起動と終了でセーブのバイト列が変わらなかった。記録先は `M27Dungeon/ProductResume`。
+
+別に、元の Preview 52 の DLL（ABI 17）と移行先（ABI 29）を比較し、8 型、42 項目、29 割当、
+113 保存値が一致した。旧 Release 製品 App と新 Debug 製品 App の起動時メッシュはともに 11。
+移行先の 48 フレーム目でセーブの有無を変えると、続行欄で 2,975 画素、進行状況欄で 19,637 画素の差が出た。
+この検証は `CueDungeonCheck-136f7d87` に記録した。初回起動結果には 2 通りの構成が含まれるため、
+製品 App 同士の実行時間は比較しない。
+
+### 配布 SDK での再現と制約
+
+[移行と復元](../../Examples/Dungeon/README.md) の手順で、対象 SDK のルートから
+`Migrate.ps1 -ScriptOnly` を使い、出力プロジェクトを同じ SDK の Editor で開く。
+ゲームのアセットと M26 との比較用 DLL は別途用意する。共有ソースは移行時に組み込まれるため、
+移行後の編集は出力先の `Assets/Source/*.cs` で行う。M26 のセーブは既存スロットと自動同期されない。
+公式配布版の特定の SDK での動作確認には、対応する変換器・SDK・PlayHost を揃えたビルドが必要になる。
+今回の比較はローカルのソースから生成したもので、Editor の画面操作や Visual Studio のブレークポイント、
+個々のコールバックの実行順、音声波形、GPU の描画時間はこの全章試験では照合していない。
 
 ## 初回の確認結果（ABI 24）
 

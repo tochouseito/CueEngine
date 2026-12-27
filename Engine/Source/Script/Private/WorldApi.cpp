@@ -127,6 +127,22 @@ Result<bool> GameObject::is_active() const
     return Result<bool>::success(active != 0u);
 }
 
+Result<void> GameObject::create_object(std::string_view a_id, std::string_view a_name) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, create_object) + sizeof(CueScriptEngineApi::create_object);
+    return command<&CueScriptEngineApi::create_object>(m_api, m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_28 &&
+                                                                 m_api.structSize >= k_end,
+                                                       m_entity, object_id(a_id), object_id(a_name));
+}
+
+Result<void> GameObject::change_component_by_kind(std::uint32_t a_kind, bool a_add) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, change_component) + sizeof(CueScriptEngineApi::change_component);
+    return command<&CueScriptEngineApi::change_component>(
+        m_api, m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_28 && m_api.structSize >= k_end, m_entity, a_kind,
+        a_add ? 1u : 0u);
+}
+
 Result<void> GameObject::destroy() const
 {
     return command<&CueScriptEngineApi::destroy_entity>(m_api, has_world_api(), m_entity);

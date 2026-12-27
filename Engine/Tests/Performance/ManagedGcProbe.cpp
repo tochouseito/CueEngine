@@ -15,13 +15,64 @@
 
 #include <tracy/Tracy.hpp>
 
+#include <CueRuntime/ManagedObjects.h>
 #include <CueRuntime/ManagedState.h>
 #include <Memory/MemoryBudget.h>
 
 namespace
 {
 using namespace std::chrono_literals;
-using scope = cue::ManagedStateHeap::Scope;
+#if defined(CUE_MANAGED_OBJECT_PROBE)
+// 生成コードのクラスと同じ構造で M26 の State と同数の参照を保持する
+struct Record final
+{
+    double value{};
+    cue::ManagedHandle<Record> next;
+    cue::ManagedHandle<Record> other;
+
+    /// @brief 循環の両方の枝を調べる
+    void trace(const auto &a_mark) const noexcept
+    {
+        cue::trace_managed(a_mark, next);
+        cue::trace_managed(a_mark, other);
+    }
+};
+using reference = cue::ManagedHandle<Record>;
+using heapType = cue::ManagedObjectHeap<Record>;
+
+struct Roots final
+{
+    const std::array<reference, 1> &values;
+
+    /// @brief コールバックより長く生存するフィールドを借用する
+    Roots(const std::array<reference, 1> &a_values) noexcept : values(a_values)
+    {
+    }
+
+    /// @brief 回収時にフィールドの最終値を読む
+    void operator()(const auto &a_mark) const noexcept
+    {
+        cue::trace_managed(a_mark, values.front());
+    }
+};
+using scope = heapType::Callback<Roots>;
+
+/// @brief 型付き参照を生成する
+reference create_record(heapType &a_heap, double a_value = 0.0)
+{
+    return a_heap.create<Record>(Record{a_value});
+}
+#else
+using reference = cue::ManagedRef;
+using heapType = cue::ManagedStateHeap;
+using scope = heapType::Scope;
+
+/// @brief 同一負荷を M26 の State で生成する
+reference create_record(heapType &a_heap, double a_value = 0.0)
+{
+    return a_heap.create(a_value);
+}
+#endif
 
 struct Scenario final
 {
@@ -54,18 +105,18 @@ struct Script final
         : heap(cue::MemoryAllocatorDesc{.budget = a_budget})
     {
     }
-    cue::ManagedStateHeap heap;
-    std::array<cue::ManagedRef, 1> roots;
+    heapType heap;
+    std::array<reference, 1> roots;
     std::optional<scope> callback;
 };
 
 /// @brief 互いを参照する二つの値を作り、コールバックから抜けた時点で到達不能にする
-void make_cycles(cue::ManagedStateHeap &a_heap, std::size_t a_count)
+void make_cycles(heapType &a_heap, std::size_t a_count)
 {
     for (std::size_t i = 0; i < a_count; i += 2)
     {
-        const auto first = a_heap.create();
-        const auto second = a_heap.create();
+        const auto first = create_record(a_heap);
+        const auto second = create_record(a_heap);
         a_heap.get(first).next = second;
         a_heap.get(second).next = first;
     }
@@ -78,11 +129,11 @@ void prepare(Script &a_script, const Scenario &a_case)
     if (a_case.survivors != 0)
     {
         auto &root = a_script.roots.front();
-        root = a_script.heap.create(1.0);
+        root = create_record(a_script.heap, 1.0);
         auto tail = root;
         for (std::size_t i = 1; i < a_case.survivors; ++i)
         {
-            auto next = a_script.heap.create();
+            auto next = create_record(a_script.heap);
             a_script.heap.get(tail).next = next;
             tail = std::move(next);
         }
@@ -100,10 +151,10 @@ template <bool Reuse> void measure_creation()
     {
         auto &script = *scripts.emplace_back(std::make_unique<Script>(nullptr));
         scope initial(script.heap, script.roots);
-        script.roots.front() = script.heap.create(42.0);
+        script.roots.front() = create_record(script.heap, 42.0);
     }
     cue::ManagedPageQueue queue;
-    std::array<cue::ManagedRef, k_temporaries> refs{};
+    std::array<reference, k_temporaries> refs{};
     for (int tick = -1; tick < 12; ++tick)
     {
         ZoneNamedN(batch, Reuse ? "State.Reuse" : "State.Cold", tick >= 0);
@@ -117,7 +168,7 @@ template <bool Reuse> void measure_creation()
                 ZoneNamedN(create, "State.Create", tick >= 0);
                 for (auto &ref : refs)
                 {
-                    ref = heap.create();
+                    ref = create_record(heap);
                 }
             }
             {

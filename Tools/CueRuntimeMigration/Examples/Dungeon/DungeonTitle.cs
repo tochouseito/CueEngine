@@ -1,7 +1,6 @@
 using Cue;
 
 [Script("game.DungeonTitle", "Dungeon Title", 1)]
-[NativeBase("Native/DungeonTitle.h", "game::DungeonTitle")]
 public sealed class DungeonTitle : Behaviour
 {
     [Property("firstDungeon", "First dungeon")] private SceneRef firstDungeon;
@@ -17,7 +16,12 @@ public sealed class DungeonTitle : Behaviour
         if (!IsExhibition())
         {
             // 展示モードでは前の参加者の進行を引き継がない
-            ReadCheckpoint(legacySecond, legacyThird);
+            ReadCheckpoint();
+            if (cpReady)
+            {
+                // 旧セーブは章数から参照を復元し、新形式は保存された ID で再開する
+                continueScene = cpLegacy ? (cpCleared == 1 ? legacySecond : legacyThird) : SceneById(cpNextScene);
+            }
         }
         Report(0, "DungeonTitle.started");
     }
@@ -35,14 +39,14 @@ public sealed class DungeonTitle : Behaviour
         }
         if (settingsOpen)
         {
-            var close = DrawSettings();
-            if (close || Input.ButtonPressed("ReturnToTitle") || Input.ButtonPressed("Settings"))
+            var action = DrawOptions(RunAction.Close);
+            if (action == RunAction.Close || Input.ButtonPressed("ReturnToTitle") || Input.ButtonPressed("Settings"))
             {
                 settingsOpen = false;
             }
             else
             {
-                ApplySettings();
+                ApplyPreference(action);
             }
             return;
         }
@@ -69,7 +73,7 @@ public sealed class DungeonTitle : Behaviour
             Label(0.28f, 0.432f, 0.44f, 0.084f, CheckpointMessage());
         }
         var options = Button(0.28f, 0.534f, 0.44f, 0.084f, "設定 [Tab]");
-        if (HasCheckpoint())
+        if (cpReady)
         {
             Label(0.28f, 0.64f, 0.44f, 0.065f, ProgressSummary());
         }
@@ -80,7 +84,7 @@ public sealed class DungeonTitle : Behaviour
 
         if (newGame || Input.ButtonPressed("NewCampaign"))
         {
-            if (HasCheckpoint())
+            if (cpReady)
             {
                 confirmNew = true;
             }
@@ -91,7 +95,7 @@ public sealed class DungeonTitle : Behaviour
         }
         else if (CanContinue() && (resume || Input.ButtonPressed("ContinueCampaign")))
         {
-            SwitchScene(ContinueScene());
+            SwitchScene(continueScene);
         }
         else if (options || Input.ButtonPressed("Settings"))
         {
@@ -125,17 +129,24 @@ public sealed class DungeonTitle : Behaviour
         }
     }
 
-    [NativeCall("load_preferences")] private extern void LoadPreferences();
-    [NativeCall("is_exhibition")] private extern bool IsExhibition();
-    [NativeCall("read_checkpoint")] private extern void ReadCheckpoint(SceneRef second, SceneRef third);
-    [NativeCall("draw_scene_transition")] private extern bool DrawSceneTransition();
-    [NativeCall("draw_settings")] private extern bool DrawSettings();
-    [NativeCall("apply_settings")] private extern void ApplySettings();
-    [NativeCall("can_continue")] private extern bool CanContinue();
-    [NativeCall("checkpoint_message")] private extern string CheckpointMessage();
-    [NativeCall("has_checkpoint")] private extern bool HasCheckpoint();
-    [NativeCall("progress_summary")] private extern string ProgressSummary();
-    [NativeCall("did_scene_transition_fail")] private extern bool DidSceneTransitionFail();
-    [NativeCall("switch_scene")] private extern void SwitchScene(SceneRef target);
-    [NativeCall("continue_scene")] private extern SceneRef ContinueScene();
+    private SceneRef continueScene;
+
+    private bool CanContinue() => continueScene.Id != "";
+
+    private string ProgressSummary()
+    {
+        return "踏破数 " + cpCleared.ToString() + "  /  所持金 " + cpGold.ToString() + " 金貨";
+    }
+
+    private string CheckpointMessage()
+    {
+        if (cpReady)
+        {
+            return "キャンペーン踏破済み";
+        }
+        return cpInvalid ? "セーブデータを読み込めません" : "セーブデータがありません";
+    }
+
+    // cue-include Storage.cs.inc
+    // cue-include Options.cs.inc
 }

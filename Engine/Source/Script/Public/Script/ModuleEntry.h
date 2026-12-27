@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
@@ -13,19 +14,6 @@
 
 namespace cue::detail
 {
-/// @brief 数値 Property の両端を含む範囲。保存された double に適用する
-struct ScriptPropertyRange final
-{
-    double minimum;
-    double maximum;
-
-    /// @brief 両端を有効な値として扱い、NaN は拒否する
-    [[nodiscard]] bool contains(double a_value) const noexcept
-    {
-        return a_value >= minimum && a_value <= maximum;
-    }
-};
-
 /// @brief メンバー型から既定値の型を決め、指定された ID で保存する
 template <std::derived_from<Behaviour> T, typename V>
 void register_script_property(ScriptRegistration &a_registration, std::string a_id, V T::*a_member,
@@ -38,18 +26,65 @@ void register_script_property(ScriptRegistration &a_registration, std::string a_
 
 /// @brief 範囲と既定値を登録時に検証し、以降の書込みも同じ範囲で検証する
 template <std::derived_from<Behaviour> T, typename V>
-    requires(std::same_as<V, float> || std::same_as<V, double>)
+    requires(ScriptScalar<V> && !std::same_as<V, bool>)
 void register_script_property(ScriptRegistration &a_registration, std::string a_id, V T::*a_member,
                               std::type_identity_t<V> a_default, std::string a_label, ScriptPropertyRange a_range)
 {
-    if (!std::isfinite(a_range.minimum) || !std::isfinite(a_range.maximum) || !a_range.contains(a_default))
+    if (!std::isfinite(a_range.minimum) || !std::isfinite(a_range.maximum) ||
+        !a_range.contains(static_cast<double>(a_default)))
     {
         throw Error{ErrorCategory::InvalidArgument, "Script.property_range"};
     }
     auto label = script_property_label(a_id, std::move(a_label));
     append_script_property(a_registration, bind_scalar_script_property(
                                                std::move(a_id), std::move(label), a_member, a_default,
-                                               [a_range](double a_value) { return a_range.contains(a_value); }, {}));
+                                               [](double) { return true; }, {}, a_range));
+}
+
+/// @brief 固定長配列を安定した要素 ID に展開し、通常の数値と同じ検証・保存経路を使う
+template <std::derived_from<Behaviour> T, ScriptScalar V, std::size_t N>
+void register_script_array(ScriptRegistration &a_registration, const std::string &a_id,
+                           std::array<V, N> T::*a_member, const std::array<V, N> &a_defaults,
+                           const std::string &a_label, ScriptPropertyRange a_range,
+                           const ScriptPropertyPresentation &a_info, bool a_readOnly)
+{
+    static_assert(N > 0 && N <= k_maxScriptProperties);
+    for (std::uint32_t i = 0; i < N; ++i)
+    {
+        const auto index = std::to_string(i);
+        ScriptPropertyDescriptor field{a_id + "_" + index, a_label + "[" + index + "]"};
+        set_scalar_metadata(field, a_defaults[i], a_range);
+        field.access.isEditable = !a_readOnly;
+        field.presentation = a_info;
+        field.presentation.elementIndex = i;
+        field.presentation.elementCount = static_cast<std::uint32_t>(N);
+        if (!field.presentation.previousId.empty())
+            field.presentation.previousId += "_" + index;
+        const auto range = field.range;
+        append_script_property<T>(a_registration, {std::move(field), [a_member, i, range](
+            Behaviour &a_instance, const ScriptPropertyValue &a_value)
+        {
+            auto &element = (static_cast<T &>(a_instance).*a_member)[i];
+            if constexpr (std::same_as<V, bool>)
+            {
+                element = a_value.boolean;
+            }
+            else
+            {
+                if (!range.contains(a_value.number))
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.property_number_range"});
+                element = static_cast<V>(a_value.number);
+            }
+            return Result<void>::success();
+        }, [a_member, i](const Behaviour &a_instance, ScriptPropertyValue &a_value)
+        {
+            const auto value = (static_cast<const T &>(a_instance).*a_member)[i];
+            if constexpr (std::same_as<V, bool>)
+                a_value.boolean = value;
+            else
+                a_value.number = static_cast<double>(value);
+        }});
+    }
 }
 
 /// @brief Enum の選択肢を保存 ID と対応付け、C++ の列挙値だけをメンバーへ書き込む

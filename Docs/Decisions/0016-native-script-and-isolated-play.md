@@ -46,9 +46,13 @@ Source 登録だけの変更では型 ID、所有権、Instance の破棄手順�
 ScriptComponent の削除 / Entity 削除は次の更新で照合するため、stop の GameObject は既に無効な場合がある。
 後始末は保存した所有資源を回収し、World 操作が必要なら先に is_alive を確認する。
 Native Code の例外は ABI 内で Status に変換する。Setter / Lifecycle の失敗後は実行を継続しない。
+ABI 28 以降は数値の範囲外入力を Setter の前に拒否し、`CUE_SCRIPT_PROPERTY_RANGE_REJECTED` を返す。
+このとき Play 中の Inspector は以前の値を保持し、同じ Instance に再入力できる。旧 ABI と実行後の失敗には適用しない。
 destroy が失敗した DLL は Unload せず、失敗した Play プロセスの終了で OS に回収させる。
 SDK の利用者は Callback 内の GameObject / Engine API の参照や Component 借用を保存しない。
 診断は ScriptSystem に Host が注入する Callback へ同期配送する。Runtime 自身は File 出力先や Native Logger を所有しない。
+ABI 28 の `report_instance` は同期呼出やイベント購読中の Instance Token を Host で照合し、実行中の型 ID と Instance ID を記録する。
+旧 DLL は当時の Table サイズと `report` を使い、Host が直接呼び出した Script に帰属する。
 Setter の成功は要求された設定値を受理したことを表す。ゲーム内部の可変状態を自動で読み戻す Reflection ではない。
 
 ## Component と Script 間の通信
@@ -56,7 +60,7 @@ Setter の成功は要求された設定値を受理したことを表す。ゲ�
 - `GameObject::get_component<T>()` は `math::floatTransform`、`ScriptCamera`、`ScriptMeshRenderer` の所有値を返す。`set_transform()` は Transform を World へ反映する。Camera と Mesh Renderer の公開値は読み取り専用とする。
 - `find_by_name(name)` は呼出元と同じ Scene Instance を検索する。型付き `with_script<T>()` は起動済みで有効な割当を解決して同期実行する。同じ型の割当が複数ある場合は `instanceId` を指定する。参照を Callback の外に保持しない。
 - `with_script<T>()` の型は `make_script_registration<T>()` で一つの型 ID に登録する。Script の `start` 順序へ依存する接続は、最初の `update` で行う。対象を操作する Callback は、必要なら第 2 引数で対象の `GameObject&` を受け取る。
-- `ScriptEvent<T...>` は同じ Game Module 内で有効な購読者へ同期通知する。無効化中は配送を止め、再有効化後に再開する。購読者の停止・失敗または発行者の破棄で購読を解除する。Callback に `GameObject` の借用を保持しない。
+- `ScriptEvent<T...>` は同じ Game Module 内で有効な購読者へ同期通知する。同じ Tick で既に無効化・破棄予約された Entity への配送を止め、再有効化後に再開する。購読者の停止・失敗または発行者の破棄で購読を解除する。Callback に `GameObject` の借用を保持しない。
 - Script の開始と更新の入口は、引数なしの `void start()` / `void update()` に統一する。自分の Entity は `self()` で現在の Callback 中だけ借用し、Component と Transform は `get_component<T>()` と `transform` を使える。同期呼出とイベントは、対象の Entity と呼出元の更新時間・更新番号を呼出中だけ設定する。
 - `start` / `update` の正常復帰後に暗黙 Transform 操作の失敗を回収し、C++ 例外は Module 内で捕捉して従来どおり ABI の Status へ変換する。明示的な API の `Result` 失敗は利用側で判定し、継続不能なら `Error` を投げて現在の Callback を中断する。`stop` と Property Setter の戻り値は `Result<void>` を維持する。自動 Rollback や Script 単位の継続方針は追加しない。
 - C ABI の Lifecycle 関数は引き続き Status を返し、既存の Game DLL の呼出契約は変更しない。新 SDK へ移行するゲームコードは宣言と実装を更新し、静的 Library を含めて再ビルドする。

@@ -787,7 +787,7 @@ target_link_libraries(CueInputActionMapTests PRIVATE Cue.Script)
 add_test(NAME Cue.Script.InputActions COMMAND CueInputActionMapTests)
 
 add_executable(CueScriptRuntimeTests Script/ScriptRuntimeTests.cpp)
-target_link_libraries(CueScriptRuntimeTests PRIVATE Cue.ScriptRuntime Cue.SceneRuntime Cue.CpuMemory Threads::Threads)
+target_link_libraries(CueScriptRuntimeTests PRIVATE Cue.ScriptRuntime Cue.SceneRuntime Cue.CpuMemory Cue.Jobs Threads::Threads)
 if(WIN32)
     target_link_libraries(CueScriptRuntimeTests PRIVATE Cue.Assets Cue.Platform.Windows)
 endif()
@@ -915,15 +915,84 @@ if(WIN32)
     add_executable(CueGameSessionTests Runtime/GameSessionTests.cpp)
     target_link_libraries(CueGameSessionTests PRIVATE Cue.GameRuntime Cue.EffectAudio Threads::Threads)
     add_test(NAME Cue.Runtime.GameSession COMMAND CueGameSessionTests)
+    # 同じ Script を Play 用 DLL と製品用の静的登録として実行し、物理通知と各更新の順序を照合する
+    add_library(CueLifecycleGame SHARED Script/LifecycleGame.cpp)
+    target_link_libraries(CueLifecycleGame PRIVATE Cue.Script)
+    add_executable(CueLifecycleSessionTests Script/LifecycleSessionTests.cpp Script/LifecycleGame.cpp)
+    target_link_libraries(CueLifecycleSessionTests PRIVATE Cue.GameRuntime Cue.ScriptRuntime.Windows Threads::Threads)
+    add_dependencies(CueLifecycleSessionTests CueLifecycleGame)
+    add_test(NAME Cue.Script.LifecycleSession COMMAND CueLifecycleSessionTests $<TARGET_FILE:CueLifecycleGame>)
+    if(MSVC)
+        target_compile_options(CueLifecycleGame PRIVATE /utf-8)
+        target_compile_options(CueLifecycleSessionTests PRIVATE /utf-8)
+    endif()
     # 実際のサンプルを CueRuntime で変換し、Play と製品の共通 Session で入力と表示を確認する
     set(taskHudCompiler "${PROJECT_SOURCE_DIR}/Engine/Source/CueRuntime/Compiler")
+    # 同じ固定の C# を .NET と生成 C++ で実行し、整数演算・例外・評価順の差を検出する
+    file(GLOB taskCompilerInputs CONFIGURE_DEPENDS "${taskHudCompiler}/Compiler*.cs" "${taskHudCompiler}/Contract*.cs")
+    # SDK と同じ変換を通して実行試験に結合する。登録名ごとに生成物を分離する
+    function(cue_add_script_test_source a_target a_registration a_typeId)
+        set(taskSource "${CMAKE_CURRENT_SOURCE_DIR}/Script/${a_registration}.cs")
+        set(taskOutput "${CMAKE_CURRENT_BINARY_DIR}/${a_target}_${a_registration}.cpp")
+        add_custom_command(OUTPUT "${taskOutput}"
+            COMMAND pwsh -NoProfile -NonInteractive -File "${taskHudCompiler}/Compile.ps1"
+                -Source "${taskSource}" -Output "${taskOutput}" -Registration "${a_registration}" -TypeId "${a_typeId}"
+            DEPENDS "${taskSource}" "${taskHudCompiler}/Compile.ps1" ${taskCompilerInputs}
+            VERBATIM)
+        target_sources("${a_target}" PRIVATE "${taskOutput}")
+        target_link_libraries("${a_target}" PRIVATE Cue.Script Cue.Memory)
+    endfunction()
+    # 別ファイルへの参照は製品と同じ登録表で解析し、生成した実体を同時にリンクする
+    set(taskProjectMap "${CMAKE_CURRENT_SOURCE_DIR}/Script/Project")
+    set(taskProjectCpp "${CMAKE_CURRENT_BINARY_DIR}/ScriptProject")
+    add_custom_command(OUTPUT "${taskProjectCpp}/Script_Battle.cpp" "${taskProjectCpp}/Script_Observer.cpp"
+        COMMAND pwsh -NoProfile -NonInteractive -File "${taskHudCompiler}/Compile.ps1"
+            -SourceMap "${taskProjectMap}/ScriptSources.cueide" -Output "${taskProjectCpp}"
+        DEPENDS "${taskProjectMap}/ScriptSources.cueide" "${taskProjectMap}/Battle.cs" "${taskProjectMap}/Observer.cs"
+            "${taskHudCompiler}/Compile.ps1" ${taskCompilerInputs}
+        VERBATIM)
+    add_executable(CueScriptProjectTests Script/Project/ProjectTests.cpp
+        "${taskProjectCpp}/Script_Battle.cpp" "${taskProjectCpp}/Script_Observer.cpp")
+    target_link_libraries(CueScriptProjectTests PRIVATE Cue.GameRuntime Cue.Script Cue.Memory Threads::Threads)
+    add_custom_command(OUTPUT "${taskProjectCpp}/Inventory.cpp"
+        COMMAND pwsh -NoProfile -NonInteractive -File "${taskHudCompiler}/Compile.ps1"
+            -Source "${taskHudCompiler}/Tests/Inventory.cs" -TypeId test.Inventory -Registration Inventory
+            -Output "${taskProjectCpp}/Inventory.cpp"
+        DEPENDS "${taskHudCompiler}/Tests/Inventory.cs" "${taskHudCompiler}/Compile.ps1" ${taskCompilerInputs}
+        VERBATIM)
+    target_sources(CueScriptProjectTests PRIVATE "${taskProjectCpp}/Inventory.cpp")
+    add_test(NAME Cue.Script.Project COMMAND CueScriptProjectTests)
+    add_test(NAME Cue.Script.ProjectCompiler COMMAND pwsh -NoProfile -NonInteractive
+        -File "${taskHudCompiler}/Tests/VerifyProject.ps1")
+    add_executable(CueScriptEngineApiTests Script/EngineApiTests.cpp)
+    cue_add_script_test_source(CueScriptEngineApiTests EngineApiProbe test.EngineApiProbe)
+    cue_add_script_test_source(CueScriptEngineApiTests EngineApiSurface test.EngineApiSurface)
+    target_link_libraries(CueScriptEngineApiTests PRIVATE
+        Cue.GameRuntime Cue.Platform.Windows Cue.Foundation.Windows Threads::Threads)
+    add_test(NAME Cue.Script.EngineApi COMMAND CueScriptEngineApiTests)
+    add_test(NAME Cue.Script.EngineApiCompiler COMMAND pwsh -NoProfile -NonInteractive
+        -File "${taskHudCompiler}/Tests/VerifyEngineApi.ps1")
+    set(taskArithmeticSource "${CMAKE_CURRENT_SOURCE_DIR}/Script/ScriptArithmetic.cs")
+    set(taskArithmeticCpp "${CMAKE_CURRENT_BINARY_DIR}/ScriptArithmetic.cpp")
+    add_custom_command(OUTPUT "${taskArithmeticCpp}"
+        COMMAND pwsh -NoProfile -NonInteractive -File "${taskHudCompiler}/Compile.ps1"
+            -Source "${taskArithmeticSource}" -Output "${taskArithmeticCpp}"
+            -Registration ScriptArithmetic -TypeId test.Arithmetic
+        DEPENDS "${taskArithmeticSource}" "${taskHudCompiler}/Compile.ps1"
+            ${taskCompilerInputs}
+        VERBATIM)
+    add_executable(CueScriptArithmeticTests Script/ScriptArithmeticTests.cpp "${taskArithmeticCpp}")
+    target_link_libraries(CueScriptArithmeticTests PRIVATE Cue.Script Cue.Memory)
+    add_test(NAME Cue.Script.Arithmetic COMMAND pwsh -NoProfile -NonInteractive
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/Script/CompareScriptArithmetic.ps1"
+        -Native "$<TARGET_FILE:CueScriptArithmeticTests>")
     set(taskHudSource "${PROJECT_SOURCE_DIR}/Samples/GameUI/Source/Hud.cs")
     set(taskHudCpp "${CMAKE_CURRENT_BINARY_DIR}/GameUiHud.cpp")
     add_custom_command(OUTPUT "${taskHudCpp}"
         COMMAND pwsh -NoProfile -NonInteractive -File "${taskHudCompiler}/Compile.ps1"
             -Source "${taskHudSource}" -Output "${taskHudCpp}" -Registration Hud -TypeId sample.Hud
         DEPENDS "${taskHudSource}" "${taskHudCompiler}/Compile.ps1"
-            "${taskHudCompiler}/Compiler.cs" "${taskHudCompiler}/Contract.cs"
+            ${taskCompilerInputs}
         VERBATIM)
     add_executable(CueGameUiSessionTests GameRuntime/GameUiSessionTests.cpp "${taskHudCpp}")
     target_link_libraries(CueGameUiSessionTests PRIVATE Cue.GameRuntime Cue.Project Cue.Platform.Windows

@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <EditorIde/ScriptSource.h>
 #include <Foundation/JsonString.h>
 #include <Foundation/Utf8.h>
 #include <Platform/FileSystem.h>
@@ -168,6 +169,57 @@ std::string user_presets(const Project &a_project, const Path &a_engineRoot, con
     }
     return text + "\n    ]\n}\n";
 }
+
+/// @brief MSBuild の項目式と XML 属性の両方で Path を文字列として扱う
+std::string project_path(std::string_view a_text)
+{
+    constexpr std::string_view digits = "0123456789ABCDEF";
+    std::string result;
+    for (const unsigned char c : a_text)
+    {
+        if (c == '&')
+            result += "&amp;";
+        else if (c == '"')
+            result += "&quot;";
+        else if (c == '<')
+            result += "&lt;";
+        else if (c == '>')
+            result += "&gt;";
+        else if (std::string_view("%$@();'*?").find(c) != std::string_view::npos)
+        {
+            result += '%';
+            result += digits[c >> 4];
+            result += digits[c & 15];
+        }
+        else
+            result += static_cast<char>(c);
+    }
+    return result;
+}
+
+/// @brief 登録済み Source と同じ SDK の契約だけを Visual Studio の補完用 Project にリンクする
+std::string script_project(const Project &a_project, const Path &a_engineRoot, const ScriptSourceMap &a_catalog)
+{
+    auto text = "<!-- CueEngine IntelliSense " + a_project.descriptor().projectId + " -->\n";
+    text += "<Project ToolsVersion=\"Current\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+            "  <PropertyGroup>\n";
+    text += "    <ProjectGuid>{" + a_project.descriptor().projectId +
+            "}</ProjectGuid>\n"
+            "    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>\n"
+            "    <LangVersion>10.0</LangVersion>\n"
+            "    <OutputType>Library</OutputType>\n"
+            "    <AssemblyName>CueScripts</AssemblyName>\n"
+            "    <OutputPath>obj/CueScripts/</OutputPath>\n"
+            "  </PropertyGroup>\n"
+            "  <ItemGroup>\n"
+            "    <Reference Include=\"System\" />\n"
+            "    <Reference Include=\"System.Core\" />\n";
+    text += "    <Compile Include=\"" + project_path(a_engineRoot.utf8()) +
+            "/Engine/Source/CueRuntime/Compiler/Contract*.cs\"><Link>Cue/%(Filename)%(Extension)</Link></Compile>\n";
+    for (const auto &entry : a_catalog.entries)
+        text += "    <Compile Include=\"" + project_path(entry.source.utf8()) + "\" />\n";
+    return text + "  </ItemGroup>\n  <Import Project=\"$(MSBuildToolsPath)/Microsoft.CSharp.targets\" />\n</Project>\n";
+}
 } // namespace
 
 Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_project, const Path &a_workspace,
@@ -270,6 +322,35 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
         {
             pending.push_back({*userFile.try_value(), std::move(presets)});
         }
+        std::optional<PendingFile> updateProject;
+        std::string oldProject;
+        if (a_workspace.utf8() == a_project.ide_workspace().utf8())
+        {
+            auto catalog = load_script_source_map(a_files, a_project);
+            if (catalog.has_value() && catalog.try_value()->version == 2)
+            {
+                auto projectFile = a_workspace.join("CueScripts.csproj");
+                if (!projectFile.has_value())
+                    return Result<void>::failure(*projectFile.try_error());
+                auto info = a_files.stat(*projectFile.try_value());
+                if (!info.has_value())
+                    return Result<void>::failure(*info.try_error());
+                auto contents = script_project(a_project, a_engineRoot, *catalog.try_value());
+                if (!*info.try_value())
+                    pending.push_back({projectFile.take_value(), std::move(contents)});
+                else
+                {
+                    // 手書きの Project は上書きしない。補完が利用できなくてもゲームの Build は維持する
+                    auto old = read_text(a_files, *projectFile.try_value());
+                    if (old.has_value() && *old.try_value() != contents &&
+                        old.try_value()->starts_with(contents.substr(0, contents.find('\n') + 1)))
+                    {
+                        oldProject = old.take_value();
+                        updateProject = PendingFile{projectFile.take_value(), std::move(contents)};
+                    }
+                }
+            }
+        }
         for (auto &item : pending)
         {
             auto written = write_new(a_files, item.path, item.text, item.isCreated);
@@ -296,6 +377,17 @@ Result<void> prepare_game_workspace(IFileSystem &a_files, const Project &a_proje
             {
                 return fail(*saved.try_error());
             }
+        }
+        if (updateProject)
+        {
+            auto latest = read_text(a_files, updateProject->path);
+            if (!latest.has_value() || *latest.try_value() != oldProject)
+                return fail({ErrorCategory::InvalidState, "GameWorkspace.script_project_changed"});
+            const auto &contents = updateProject->text;
+            auto saved =
+                a_files.replace_file(updateProject->path, std::as_bytes(std::span(contents.data(), contents.size())));
+            if (!saved.has_value())
+                return fail(*saved.try_error());
         }
         return Result<void>::success();
     }

@@ -1,0 +1,70 @@
+# C# から使える Engine API
+
+[Behaviour の型宣言](Contract.cs) と [追加 API の宣言](Contract.EngineApi.cs) が型検査の対象になる。
+呼出先は [変換規則](Compiler.EngineApi.cs) と [SDK の補助処理](../../Script/Public/Script/EngineApi.h) を参照。
+引数は位置順に指定する。戻り値のない API が失敗した場合と、取得を必須にした API で対象がない場合は
+Script の診断に元のエラーが渡る。例外をゲーム側で捕捉する前提にせず、任意の参照は利用前に検査する。
+
+## オブジェクトとコンポーネント
+
+| C# | SDK | 所有と失敗時の扱い |
+|---|---|---|
+| `Self()`、`Resolve(ObjectRef)`、`FindById`、`FindByName` | `GameObject::handle/find_by_id/find_by_name` | 呼出元 Scene 内を検索する。対象なし、名前の重複は無効な GameObject。別 Scene の検索は先頭引数に Ready の SceneRequest を指定する |
+| `IsAlive`、`SameObject`、`Exists`、`RequireObject`、`IsOther` | `GameObject::resolve`、`Behaviour::find_object/same_other` | World・Index・世代で照合。SameObject は同じハンドルかだけを判定し、生存判定は IsAlive で行う。RequireObject は ObjectRef が必須のときに使う |
+| `CreateObject(id,name)`、`Destroy`、`IsActive`、`SetActive` | `GameObject::create_object/destroy/is_active/set_active` | 新規作成は呼出元と同じ Scene に予約し、構造変更の確定後に検索できる。ID はその Scene 内で一意にする。破棄予約後は同じ更新中でも無効になる。Active と生存は別判定 |
+| `GetParent`、`SetParent`、`ClearParent`、`WorldPosition`、`SetPosition`、`SetScale` | `parent/set_parent/world_transform/transform/set_transform` | 親がなければ無効ハンドル。親子変更は確定後に反映する。位置とスケールの設定値はローカル座標 |
+| `GetComponent<T>`、`TryGetComponent<T>` | `GameObject::get_component<T>` | 現時点の値を複写する。Try は未装着・失効時に Found が false。未取得の Value はエラー |
+| `AddComponent<T>`、`RemoveComponent<T>` | `GameObject::change_component<T>` | 構造変更を予約する。確定時に破棄済みの対象へ適用しない |
+| `GetScript<T>(ObjectRef または GameObject, instanceId)` | `ScriptHandle<T>::invoke`、`GameObject::with_script` | 公開メソッド呼出時に対象を再確認。同型が複数ある場合は割当 ID が必要 |
+
+対象 T は TransformComponent（Position、Scale）、CameraComponent（VerticalFovRadians、NearClip、FarClip）、
+MeshRendererComponent（AssetId）。GameObject、ComponentResult、各種要求は実行中だけ保持し、
+Inspector や Scene に永続化する参照には ObjectRef、SceneRef、PrefabRef などを使う。
+
+## ゲーム機能の対応表
+
+| 分野 | C# | SDK と結果の扱い |
+|---|---|---|
+| 物理・接触 | AddForce、AddImpulse、Raycast、SphereCast、CapsuleCast、OverlapBox、ObjectAt、OnCollision 系、OnTrigger 系 | `Behaviour::add_force/add_impulse/raycast/sphere_cast/capsule_cast/overlap_box`。Hit は HasHit の後に Object、Position、Normal、Distance を読む。複数結果は Count と添字で取得 |
+| 移動 | NavigateTo、StopNavigation、NavigationStatus、HasArrived、IsUnreachable | `navigate_to/stop_navigation/navigation_status`。到着と到達不能を区別する |
+| Camera | GetMainCamera、SetMainCamera、TrySetMainCamera、ClearMainCamera、SetCamera | `GameObject::main_camera/set_main_camera/set_camera`。画角は垂直方向のラジアン。名前で見つからないとき Try は変更しない |
+| 描画 | SetBaseColor、ClearBaseColor、SetMaterial、ClearMaterial、SetPointLight、SetDirectionalLight、SetSpotLight、SetLine | `GameObject::set_base_color/set_material`、光源・線の設定。色は線形 RGB とアルファ。スポット半角は度 |
+| モデル・材質の差替え | ReplaceModel、ModelStatus、CancelModelChange、SetMaterialSlot、ClearMaterialSlot、MaterialSlotStatus、CancelMaterialSlotChange | モデル・スロット別の変更要求。1 読込、2 CPU 準備完了、3 転送待ち、4 描画反映、5 失敗、6 取消 |
+| 音声 | PlaySound、PlayAudioSource、StopAudioSource、SetAudioSourceVolume、SetMasterVolume、SetBgmVolume、SetSfxVolume | `play_sound/play_audio_source/stop_audio_source/set_audio_source_volume/set_audio_volume`。任意の AudioRef は Id が空なら再生しない |
+| アニメーション | PlayAnimation、SetAnimationPlaying、SeekAnimation、SetAnimationSpeed、SetAnimationFloat/Int/Bool/Trigger、ResetAnimationTrigger | `play_animation/set_animation_playing/seek_animation` と Controller 入力。Clip 番号は 0～65535、時間は秒。入力名・型は Controller の定義に合わせる |
+| Effect | PlayEffect、StopEffect、PauseEffect、ResumeEffect、ReplaceEffect、CancelEffectChange、SeekEffect、SetEffectSpeed、SetEffectSeed、SetEffectParameter、ClearEffectParameter | `Behaviour` の Effect 操作。OnEffectEvent は完了、停止、差替え、Scene 破棄、取消、失敗、再開を区別する |
+| Scene・Prefab | SceneRef.Id、SceneById、LoadScene、SpawnPrefab、SceneStatus、CancelSceneLoad、UnloadScene、UnloadCurrentScene | `load_scene/spawn_prefab/scene_status`。要求ごとに Loading、Ready、Failed、Cancelled を確認。公開前に取消し、Ready 後はアンロードを予約する。SceneById は ID を格納するだけで存在確認は読込時 |
+| Asset | RequestAsset、PrefetchAsset、AssetStatus、CancelAsset、ReleaseAsset | `GameObject::request_asset/prefetch_asset/asset_status/cancel_asset/release_asset`。ModelRef と MaterialRef を受け付ける。状態は SceneLoadState と共通。利用終了後に解放し、失効後は使わない |
+| UI | Label、Button、Bar、UiLine、UiValue、UiPressed、SetUiText、SetUiValue | `ui_label/ui_button/ui_bar` は正規化矩形で提出。UiLine は改行を空白に変え、3 以上の指定バイト数に収める。ObjectRef の UI 値は UiPressed が 0.5 以上で true |
+| 表 | HasRow、GetRow | `open_table().find/get`。行名が任意なら HasRow を先に使う。ItemRow は NameKey、Price、Attack、EnemyRow は NameKey、Hp、Attack、AttackIntervalMs、ItemNameRow は Ja、En（省略時は空文字） |
+| 表示・時刻・診断 | DisplayWidth、DisplayHeight、MaxFps、VSync、SetDisplay、DeltaTime、DeltaNanoseconds、UpdateTick、Report | `display_settings/set_display_settings/delta_time/update_tick/report`。秒とナノ秒を区別する。VSync 有効時は Tearing を無効化。Report は重大度とメッセージを渡す |
+
+## 保存と読込
+
+保存先は `GameSession` の Project ID と用途で分かれる。製品は `CueSaves`、Play は `CuePlaySaves`、
+検証実行は `CueValidationSaves` の下に `<Project ID>/<slot>.cuesave` を作る。スロット番号は uint。
+ゲームから任意のファイルパスは指定しない。
+
+| 操作 | SDK と結果 |
+|---|---|
+| ListSaveSlots、SlotAt | `list_save_slots` が返した番号順のスナップショット。Count 件から選択し、範囲外の添字はエラー |
+| HasSave、LoadText、LoadBytes | `load_slot`。未保存時は空文字または長さ 0。保存済み空データと区別する場合は HasSave を使う。LoadText は NUL や不正な UTF-8 を拒否 |
+| SaveText、SaveBytes | `save_slot`。文字列は UTF-8、終端 NUL なし。置換が公開されたら true、通常の書込失敗は false。致命的な失敗は診断になる |
+| SaveTextWithResult、SaveBytesWithResult | 同じ 1 回の書込で SaveOutcome を返す。Published は公開成功、DurabilityConfirmed は電源断への耐性も確認されたかを示す。公開成功時に後者が false でも、再試行で同じ報酬を二度加算しない |
+| RemoveSave | `remove_slot`。削除したら true、未保存なら false |
+| EmptySave、AppendByte、AppendInt、AppendFloat | SaveData は所有値。追加後の値を返し、元の値を変えない。Byte は 0～255、Int と Float は 4 バイトのリトルエンディアン。既定上限 64 MiB |
+| ReadByte、ReadInt、ReadFloat | 先頭からのバイト位置で読む。Length を確認し、未知の形式や短いデータは読み出す前に拒否する |
+| TextRecord.Count、Field、Number、IsKey、IsId | [行形式の検査](../../Script/Public/Script/TextRecord.h)。末尾 LF の 1 行を空白で区切る。壊れた行は Count が 0、範囲外は Field が空、数値の変換失敗は Number が指定した代替値を返す |
+| LaunchFlag | 英大文字と数字、アンダースコアからなる末尾 `_EXHIBITION` の起動フラグを確認する。値が 1 の場合に限り true。環境変数の内容は返さない |
+
+```csharp
+var data = AppendInt(AppendByte(EmptySave(), 1), gold);
+if (!SaveBytes(5u, data)) Report(1u, "保存先への反映を確認できませんでした。");
+var saved = LoadBytes(5u);
+if (saved.Length == 5 && ReadByte(saved, 0) == 1) gold = ReadInt(saved, 1);
+```
+
+[生成試験](Tests/VerifyEngineApi.ps1) は不正な型・引数の拒否と以前の生成物の保全も確認する。
+CTest の `Cue.Script.EngineApi` は [共通の 5 更新](../../../Tests/Script/EngineApiProbe.cs) を Play 用・製品用に分けた
+GameSession で実行する。[EngineApiSurface.cs](../../../Tests/Script/EngineApiSurface.cs) は
+アセットや物理シーンが必要な呼び出しの型と C++ の接続をビルド時に確認する。

@@ -75,6 +75,7 @@ enum class Message : std::uint32_t
     Input = 7,
     Display = 8,
     Hardware = 9,
+    Reload = 10,
     Types = 101,
     Ready = 102,
     Ack = 103,
@@ -82,7 +83,8 @@ enum class Message : std::uint32_t
     DebugWaiting = 105,
     View = 106,
     TransformAck = 107,
-    ScriptLog = 108
+    ScriptLog = 108,
+    ReloadRejected = 109
 };
 
 /// @brief Win32 Handle の一意所有。所有 Job の Close は子 Process の回収にもなる
@@ -742,6 +744,21 @@ Result<std::vector<ScriptTypeDescriptor>> read_types(Reader &a_reader)
             }
             ScriptPropertyDescriptor descriptor{std::move(value.propertyId), std::move(name), value.kind, value.number,
                 value.boolean, {editable != 0, persistent != 0}, std::move(value.text), value.vector};
+            descriptor.range.minimum = std::bit_cast<double>(a_reader.u64());
+            descriptor.range.maximum = std::bit_cast<double>(a_reader.u64());
+            const auto integer = a_reader.u32();
+            const auto hidden = a_reader.u32();
+            if (integer > 1 || hidden > 1)
+                return Result<std::vector<ScriptTypeDescriptor>>::failure(
+                    {ErrorCategory::InvalidArgument, "Play.property_hints"});
+            descriptor.range.isInteger = integer != 0;
+            auto &info = descriptor.presentation;
+            info.isHidden = hidden != 0;
+            info.elementIndex = a_reader.u32();
+            info.elementCount = a_reader.u32();
+            info.heading = a_reader.text(256);
+            info.description = a_reader.text(256);
+            info.previousId = a_reader.text(128);
             if (descriptor.kind == ScriptPropertyKind::Asset)
             {
                 descriptor.assetKind = static_cast<ScriptAssetKind>(a_reader.u32());
@@ -1509,6 +1526,8 @@ struct PlayClient::State final
     Handle process;
     std::uint64_t deadline = 0;
     std::uint64_t nextRequest = 1;
+    std::uint64_t reloadRequest = 0;
+    std::string reloadError;
     std::vector<ScriptTypeDescriptor> types;
     std::vector<PlayPropertyAck> acks;
     std::unordered_map<std::uint64_t, PlayPropertyAck> pending;
@@ -1662,6 +1681,8 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     state.endpoint.isParent = true;
     state.endpoint.session = g_nextSession.fetch_add(1);
     state.nextRequest = 1;
+    state.reloadRequest = 0;
+    state.reloadError.clear();
     state.acks.clear();
     state.pending.clear();
     state.transformAcks.clear();
@@ -1986,20 +2007,34 @@ Result<void> PlayClient::poll()
                         state.deadline = GetTickCount64() + k_debugWaitTimeoutMs;
                     }
                 }
-                else if (packet.kind == Message::Types && packet.request == 0 &&
-                         (!state.isDebug || state.hasDebugContinued))
+                else if (packet.kind == Message::Types && (!state.isDebug || state.hasDebugContinued) &&
+                         ((!state.hasMetadata && !packet.request) ||
+                          (state.reloadRequest && packet.request == state.reloadRequest)))
                 {
                     auto types = read_types(reader);
-                    if (!types.has_value() || state.hasMetadata)
+                    if (!types.has_value())
                     {
                         state.fail("Play.metadata_protocol");
                         return Result<void>::success();
                     }
                     state.types = types.take_value();
                     state.hasMetadata = true;
+                    state.reloadRequest = 0;
                 }
-                else if (packet.kind == Message::Ready && packet.request == 0 &&
-                         !state.isDescribe && state.hasMetadata && !state.hasReady)
+                else if (packet.kind == Message::ReloadRejected && state.reloadRequest &&
+                         packet.request == state.reloadRequest)
+                {
+                    auto error = reader.text();
+                    if (error.empty() || !reader.complete())
+                    {
+                        state.fail("Play.reload_protocol");
+                        return Result<void>::success();
+                    }
+                    state.reloadError = std::move(error);
+                    state.reloadRequest = 0;
+                }
+                else if (packet.kind == Message::Ready && packet.request == 0 && !state.isDescribe &&
+                         state.hasMetadata && !state.hasReady)
                 {
                     if (state.config.isEmbedded && !reader.complete())
                     {
@@ -2270,6 +2305,34 @@ Result<void> PlayClient::stop()
     }
 }
 
+Result<void> PlayClient::reload_module(const Path &a_verifiedModule)
+{
+    auto &state = *m_state;
+    if (std::this_thread::get_id() != state.owner)
+        return Result<void>::failure({ErrorCategory::WrongThread, "Play.reload"});
+    if (state.state != PlayState::Running || state.isDebug || state.reloadRequest || !state.nextRequest ||
+        a_verifiedModule.utf8() != state.config.module.utf8())
+        return Result<void>::failure({ErrorCategory::InvalidState, "Play.reload"});
+    auto queued = state.endpoint.queue(Message::Reload, state.nextRequest, {});
+    if (queued.has_value())
+    {
+        state.reloadRequest = state.nextRequest++;
+        state.reloadError.clear();
+    }
+    return queued;
+}
+
+bool PlayClient::is_reloading() const noexcept
+{
+    return std::this_thread::get_id() == m_state->owner && m_state->reloadRequest &&
+           m_state->state == PlayState::Running;
+}
+
+std::string_view PlayClient::reload_error() const noexcept
+{
+    return std::this_thread::get_id() == m_state->owner ? std::string_view(m_state->reloadError) : std::string_view{};
+}
+
 Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std::string_view a_scriptInstanceId,
                                                const ScriptPropertyValue &a_value)
 {
@@ -2278,7 +2341,7 @@ Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std:
     {
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_property"});
     }
-    if (state.state != PlayState::Running || !parse_scene_object_key(a_objectId) ||
+    if (state.state != PlayState::Running || state.reloadRequest || !parse_scene_object_key(a_objectId) ||
         !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_property_value(a_value) ||
         state.pending.size() + state.pendingTransforms.size() >= 256 || !state.nextRequest)
         return Result<std::uint64_t>::failure({ErrorCategory::InvalidArgument, "Play.set_property"});
@@ -2670,6 +2733,10 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 command.kind = PlayCommand::Kind::ContinueDebug;
                 m_state->hasDebugContinued = true;
             }
+            else if (packet.kind == Message::Reload && packet.request && m_state->hasReady && !m_state->isDebug)
+            {
+                command.kind = PlayCommand::Kind::Reload;
+            }
             else if (packet.kind == Message::SetProperty && m_state->hasStart && packet.request != 0)
             {
                 command.kind = PlayCommand::Kind::SetProperty;
@@ -2735,7 +2802,16 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
     }
 }
 
-Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_types)
+Result<void> PlayServer::reject_reload(std::uint64_t a_request, std::string_view a_error)
+{
+    if (std::this_thread::get_id() != m_state->owner || !a_request || !m_state->hasReady)
+        return Result<void>::failure({ErrorCategory::InvalidState, "PlayServer.reject_reload"});
+    Writer payload;
+    payload.text(a_error.empty() || a_error.size() > 4096 ? std::string_view("Play.reload_rejected") : a_error);
+    return m_state->endpoint.queue(Message::ReloadRejected, a_request, payload);
+}
+
+Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_types, std::uint64_t a_reloadRequest)
 {
     if (std::this_thread::get_id() != m_state->owner)
     {
@@ -2767,6 +2843,16 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
             payload.text(property.displayName);
             payload.u32(property.access.isEditable ? 1u : 0u);
             payload.u32(property.access.isPersistent ? 1u : 0u);
+            payload.u64(std::bit_cast<std::uint64_t>(property.range.minimum));
+            payload.u64(std::bit_cast<std::uint64_t>(property.range.maximum));
+            payload.u32(property.range.isInteger ? 1u : 0u);
+            const auto &info = property.presentation;
+            payload.u32(info.isHidden ? 1u : 0u);
+            payload.u32(info.elementIndex);
+            payload.u32(info.elementCount);
+            payload.text(info.heading);
+            payload.text(info.description);
+            payload.text(info.previousId);
             if (property.kind == ScriptPropertyKind::Asset)
             {
                 payload.u32(static_cast<std::uint32_t>(property.assetKind));
@@ -2782,7 +2868,7 @@ Result<void> PlayServer::send_types(const std::vector<ScriptTypeDescriptor> &a_t
             }
         }
     }
-    return m_state->endpoint.queue(Message::Types, 0, payload);
+    return m_state->endpoint.queue(Message::Types, a_reloadRequest, payload);
 }
 
 Result<void> PlayServer::send_ready()

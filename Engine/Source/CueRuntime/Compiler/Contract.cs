@@ -27,6 +27,11 @@ namespace Cue
     {
         public PropertyAttribute(string id, string label) {}
         public PropertyAttribute(string id, string label, double minimum, double maximum) {}
+        public string Heading { get; set; }
+        public string Description { get; set; }
+        public string Formerly { get; set; }
+        public bool ReadOnly { get; set; }
+        public bool Hidden { get; set; }
     }
 
     [AttributeUsage(AttributeTargets.Field)]
@@ -37,18 +42,18 @@ namespace Cue
 
     // 保存先は Scene の Object ID。実行時の Entity 参照を保持しない
     public struct ObjectRef {}
-    public struct AudioRef {}
+    public partial struct AudioRef {}
     public struct EffectRef {}
     public struct ModelRef {}
     public struct MaterialRef {}
-    public struct SceneRef {}
+    public partial struct SceneRef {}
     public struct PrefabRef {}
     // 要求は World 内の寿命を持つ。Scene の保存データには含めない
     public struct SceneRequest {}
     public enum SceneLoadState { Loading, Ready, Failed, Cancelled }
-    public struct ItemRow {}
-    public struct ItemNameRow {}
-    public struct EnemyRow {}
+    public partial struct ItemRow {}
+    public partial struct ItemNameRow {}
+    public partial struct EnemyRow {}
     public struct TableRef<Row> where Row : struct {}
 
     // 同じ Behaviour 内で共有できる参照。コールバックを越えて残す参照はフィールドに保持する
@@ -59,19 +64,19 @@ namespace Cue
         public State Next, Other;
     }
 
-    public struct Float2
+    public partial struct Float2
     {
         public float X, Y;
         public Float2(float x, float y) { X = x; Y = y; }
     }
 
-    public struct Float3
+    public partial struct Float3
     {
         public float X, Y, Z;
         public Float3(float x, float y, float z) { X = x; Y = y; Z = z; }
     }
 
-    public sealed class LocalTransform
+    public sealed partial class LocalTransform
     {
         private LocalTransform() {}
         public Float3 Position, Scale, Rotate;
@@ -125,7 +130,7 @@ namespace Cue
         public bool IsTrigger { get; }
     }
 
-    public abstract class Behaviour
+    public abstract partial class Behaviour
     {
         protected float DeltaTime => default;
         protected ulong StateCount => default;
@@ -187,12 +192,21 @@ namespace Cue
         protected void SetUiValue(ObjectRef target, float value) {}
         protected void SetUiText(ObjectRef target, string text) {}
         protected void Report(uint severity, string message) {}
+        protected virtual void Awake() {}
         protected virtual void Start() {}
         protected virtual void OnEnable() {}
         protected virtual void OnDisable() {}
         protected virtual void OnCollisionEnter(Collision collision) {}
         protected virtual void OnCollisionStay(Collision collision) {}
         protected virtual void OnCollisionExit(Collision collision) {}
-        protected abstract void Update();
+        protected virtual void OnTriggerEnter(Collision collision) {}
+        protected virtual void OnTriggerStay(Collision collision) {}
+        protected virtual void OnTriggerExit(Collision collision) {}
+        protected virtual void OnApplicationPause(bool paused) {}
+        protected virtual void OnApplicationFocus(bool focused) {}
+        protected virtual void FixedUpdate() {}
+        protected virtual void Update() {}
+        protected virtual void LateUpdate() {}
+        protected virtual void OnDestroy() {}
     }
 }

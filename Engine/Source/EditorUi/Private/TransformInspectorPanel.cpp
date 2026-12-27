@@ -1244,13 +1244,14 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
             }
         }
     }
+    const bool hasScripts = !a_context.scriptTypes.empty() || !a_context.scriptSources.empty();
     if (ImGui::BeginMenu(a_context.text("Script", "スクリプト"),
-                         !a_context.scriptTypes.empty() && a_object.scripts.size() < k_maxScriptsPerObject))
+                         hasScripts && a_object.scripts.size() < k_maxScriptsPerObject))
     {
         const MenuScope menu;
         draw_script_type_choices(a_object, a_context, a_actions);
     }
-    if (a_context.scriptTypes.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    if (!hasScripts && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
         ImGui::SetTooltip("%s", a_context.text("Use Script > Build Scripts to load script types.",
                                                "「スクリプト」→「スクリプトをビルド」で型を読み込みます。"));

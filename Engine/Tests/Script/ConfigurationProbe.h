@@ -32,6 +32,14 @@ class ConfigurationProbe : public cue::Behaviour
         {
             transform.position.x += std::numeric_limits<float>::infinity();
         }
+        if (a_mode == 11)
+        {
+            // what() のない例外は共通の診断名で記録する
+            struct UnknownFailure final
+            {
+            };
+            throw UnknownFailure{};
+        }
     }
 };
 } // namespace validation

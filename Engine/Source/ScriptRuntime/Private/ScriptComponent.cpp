@@ -1,5 +1,7 @@
 #include <ScriptRuntime/ScriptSystem.h>
 
+#include <memory>
+#include <new>
 #include <utility>
 
 #include <Runtime/World.h>
@@ -28,13 +30,25 @@ Result<void> ScriptComponent::set_scripts(std::vector<ScriptDescriptor> a_script
             }
         }
     }
-    m_scripts = std::move(a_scripts);
+    if (a_scripts == scripts())
+    {
+        return Result<void>::success();
+    }
+    try
+    {
+        m_scripts = std::make_shared<const std::vector<ScriptDescriptor>>(std::move(a_scripts));
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "ScriptComponent.snapshot"});
+    }
     return Result<void>::success();
 }
 
 const std::vector<ScriptDescriptor> &ScriptComponent::scripts() const noexcept
 {
-    return m_scripts;
+    static const std::vector<ScriptDescriptor> empty;
+    return m_scripts ? *m_scripts : empty;
 }
 
 Result<void> attach_scene_scripts(const Scene &a_scene, World &a_world, SceneInstanceHandle a_instance)
