@@ -13,5 +13,9 @@ if(MSVC)
     target_link_options(CuePlayHost PRIVATE $<$<CONFIG:Development>:/DEBUG>)
 endif()
 cue_copy_shader_runtime(CuePlayHost)
+# Editor と同じ出力先の PlayHost に組版ライブラリを揃える
+add_custom_command(TARGET CuePlayHost POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:Cue.Text.freetype>"
+        "$<TARGET_FILE:Cue.Text.harfbuzz>" "$<TARGET_FILE_DIR:CuePlayHost>" VERBATIM)
 # 同じ出力先にある Cook 用 Tool と音声 DLL の配置を共有する
 add_dependencies(CuePlayHost CueHostAudioRuntime)

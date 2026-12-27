@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=0ea770e5-92bd-4921-a0d7-fec68e9b6b18
+name=Navigation
+applicationName=Navigation
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Navigation.cuescene
+gameTarget=NavigationGame
+scriptMode=cue-runtime

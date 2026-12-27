@@ -193,6 +193,22 @@ DX12Backend::~DX12Backend()
     }
 }
 
+/// @brief 描画や Fence の待機がない間も Device 喪失を検出する
+Result<void> DX12Backend::device_status() const
+{
+    if (!m_device || !m_device->device())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "DX12Backend.device_status"});
+    }
+    const HRESULT reason = m_device->device()->GetDeviceRemovedReason();
+    if (FAILED(reason))
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "ID3D12Device.GetDeviceRemovedReason",
+                                      static_cast<std::int64_t>(reason)});
+    }
+    return Result<void>::success();
+}
+
 /// @brief 新規貸出を止め、借用中の Queue の寿命を Lease に引き継ぐ
 Result<void> DX12Backend::shutdown()
 {
@@ -246,6 +262,15 @@ Result<void> DX12Backend::shutdown()
     // 借用が残る失敗経路では Pool の共有状態が GPU 完了まで Heap を保持する
     m_pipelineManager.reset();
     m_descriptors.reset();
+    // 各 Pool の後始末ができても Device 喪失は成功に置き換えない
+    if (hasOwnedDevice)
+    {
+        auto status = device_status();
+        if (!status.has_value())
+        {
+            stopResult = std::move(status);
+        }
+    }
     m_device.reset();
 
     // 借用中の Object が残る失敗経路では誤検出を避け、正常停止した最初の一回だけ報告する

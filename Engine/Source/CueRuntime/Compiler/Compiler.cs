@@ -137,7 +137,14 @@ public sealed class Compiler
         "Cue.Float3" => "cue::math::float3",
         "Cue.ObjectRef" => "cue::ScriptObjectRef",
         "Cue.AudioRef" => "cue::AudioRef",
+        "Cue.EffectRef" => "cue::EffectRef",
+        "Cue.ModelRef" => "cue::ModelRef",
+        "Cue.MaterialRef" => "cue::MaterialRef",
+        "Cue.EffectEvent" => "cue::EffectEvent",
         "Cue.SceneRef" => "cue::ScriptSceneRef",
+        "Cue.PrefabRef" => "cue::ScriptPrefabRef",
+        "Cue.SceneRequest" => "CueScriptSceneRequest",
+        "Cue.SceneLoadState" => "cue::ScriptAssetStatus",
         "Cue.TableRef<Cue.ItemRow>" => "cue::TableRef<cue::ItemRow>",
         "Cue.TableRef<Cue.ItemNameRow>" => "cue::TableRef<cue::ItemNameRow>",
         "Cue.TableRef<Cue.EnemyRow>" => "cue::TableRef<cue::EnemyRow>",
@@ -439,6 +446,10 @@ public sealed class Compiler
             return;
         }
         var id = (string)meta[0];
+        if (type is "CueScriptSceneRequest" or "cue::ScriptAssetStatus" or "cue::EffectEvent")
+        {
+            throw Error(field, "実行中の要求や通知は Inspector に保存できません");
+        }
         if (type is "std::int32_t" or "std::uint32_t" or "std::uint64_t")
         {
             throw Error(field, "Inspector の数値は float または double を使用してください");
@@ -507,9 +518,10 @@ public sealed class Compiler
             target is "start" or "update" or "on_enable" or "on_disable" or "stop" or "OnCollisionEnter" or
                 "OnCollisionStay" or "OnCollisionExit" or "registration" ||
             signature.Parameters.Any(p => p.RefKind != RefKind.None || p.IsParams || p.IsOptional ||
-                p.Type.TypeKind == TypeKind.Enum || p.Type.ToDisplayString() == "Cue.State" ||
+                p.Type.TypeKind == TypeKind.Enum || p.Type.ToDisplayString() is "Cue.State" or "Cue.SceneRequest" ||
                 p.GetAttributes().Length != 0) ||
-            signature.ReturnType.TypeKind == TypeKind.Enum || signature.ReturnType.ToDisplayString() == "Cue.State")
+            signature.ReturnType.TypeKind == TypeKind.Enum ||
+            signature.ReturnType.ToDisplayString() is "Cue.State" or "Cue.SceneRequest")
         {
             throw Error(method, "NativeBase のメソッドを [NativeCall] private extern で宣言してください");
         }
@@ -561,18 +573,21 @@ public sealed class Compiler
             "Update" => "update",
             "OnEnable" => "on_enable",
             "OnDisable" => "on_disable",
+            "OnEffectEvent" => "on_effect_event",
             "OnCollisionEnter" or "OnCollisionStay" or "OnCollisionExit" => method.Identifier.Text,
             _ => throw Error(method, "未対応のコールバックです")
         };
         var args = method.ParameterList.Parameters.Count == 0 ? "" :
-            "const cue::ScriptCollision &a_" + Identifier(method.ParameterList.Parameters.Single().Identifier);
+            (name == "on_effect_event" ? "cue::EffectEvent a_" : "const cue::ScriptCollision &a_") +
+            Identifier(method.ParameterList.Parameters.Single().Identifier);
         output.AppendLine("    /// @brief 対応する C# のコールバックを実行する");
         Line(method);
         output.AppendLine($"    void {name}({args})" + (isCallback ? " override" : ""));
         var usesInput = method.Body.DescendantNodes().OfType<InvocationExpressionSyntax>().Any(call =>
             model.GetSymbolInfo(call).Symbol is IMethodSymbol symbol &&
             symbol.ContainingType.ToDisplayString() == "Cue.Input" &&
-            symbol.Name is "IsDown" or "WasPressed" or "WasReleased");
+            symbol.Name is "IsDown" or "WasPressed" or "WasReleased" or "HasPointer" or "HasPointerPress" or
+                "Pointer" or "PointerPress" or "WasReset");
         Block(method.Body, "    ", usesInput, isCallback && usesState, name == "on_disable");
     }
 
@@ -764,6 +779,8 @@ public sealed class Compiler
                 {
                     "Cue.GameKey" => "cue::GameKey",
                     "Cue.MouseButton" => "cue::GameMouseButton",
+                    "Cue.EffectEvent" => "cue::EffectEvent",
+                    "Cue.SceneLoadState" => "cue::ScriptAssetStatus",
                     _ when enumOptions.ContainsKey(type.Name) => "Enum_" + type.Name,
                     _ => throw Error(access, "未対応の列挙型です")
                 };
@@ -864,9 +881,84 @@ public sealed class Compiler
             return "ui_" + method.Name.ToLowerInvariant() + "(cue::GameUiRect{" + rect + "}, " +
                    Expression(args[4].Expression) + ")";
         }
+        // Object の永続 ID は呼び出す瞬間の Scene Instance と Entity 世代で解決する
+        var visual = qualified switch
+        {
+            "Cue.Behaviour.SetPointLight" => "set_point_light",
+            "Cue.Behaviour.SetDirectionalLight" => "set_directional_light",
+            "Cue.Behaviour.SetSpotLight" => "set_spot_light",
+            "Cue.Behaviour.SetLine" => "set_line",
+            "Cue.Behaviour.ReplaceModel" => "replace_model",
+            "Cue.Behaviour.ModelStatus" => "model_status",
+            "Cue.Behaviour.CancelModelChange" => "cancel_model_change",
+            "Cue.Behaviour.SetMaterialSlot" => "set_material_slot",
+            "Cue.Behaviour.ClearMaterialSlot" => "clear_material_slot",
+            "Cue.Behaviour.MaterialSlotStatus" => "material_slot_status",
+            "Cue.Behaviour.CancelMaterialSlotChange" => "cancel_material_slot_change",
+            _ => null
+        };
+        if (visual != null)
+        {
+            var args = call.ArgumentList.Arguments;
+            if (args.Any(arg => arg.NameColon != null))
+            {
+                throw Error(call, "位置引数を指定してください");
+            }
+            var target = "cue::script::require(find_object(" + Expression(args[0].Expression) + ").try_object())";
+            var values = string.Join(", ", args.Skip(1).Select(arg => Expression(arg.Expression)));
+            var cast = call.Parent is ExpressionStatementSyntax && !method.ReturnsVoid ? "(void)" : "";
+            return cast + "cue::script::require(" + target + "." + visual + "(" + values + "))";
+        }
+        if (qualified is "Cue.Behaviour.UiValue" or "Cue.Behaviour.UiPressed" or
+            "Cue.Behaviour.SetUiValue" or "Cue.Behaviour.SetUiText")
+        {
+            var args = call.ArgumentList.Arguments;
+            if (args.Any(arg => arg.NameColon != null))
+            {
+                throw Error(call, "位置引数を指定してください");
+            }
+            var target = "cue::script::require(find_object(" + Expression(args[0].Expression) + ").try_object())";
+            var operation = method.Name switch
+            {
+                "SetUiText" => ".set_ui_text(" + Expression(args[1].Expression) + ")",
+                "SetUiValue" => ".set_ui_value(" + Expression(args[1].Expression) + ")",
+                _ => ".ui_value()"
+            };
+            var result = "cue::script::require(" + target + operation + ")";
+            return method.Name == "UiPressed" ? "(" + result + " >= 0.5f)" : result;
+        }
+        if (qualified == "Cue.Input.Rebind")
+        {
+            return "try_rebind_input(" + Arguments(call.ArgumentList) + ").has_value()";
+        }
+        if (qualified is "Cue.Input.LoadBindings" or "Cue.Input.SaveBindings" or "Cue.Input.ResetBindings")
+        {
+            var operation = method.Name.Replace("Bindings", "");
+            return "apply_input_profile(cue::InputProfileOperation::" + operation + ", " +
+                   Arguments(call.ArgumentList) + ")";
+        }
+        if (qualified is "Cue.Input.HasPointer" or "Cue.Input.HasPointerPress" or "Cue.Input.WasReset" or
+            "Cue.Input.Pointer" or "Cue.Input.PointerPress")
+        {
+            return method.Name switch
+            {
+                "HasPointer" => "readInput().hasPointer",
+                "HasPointerPress" => "readInput().hasPointerPress",
+                "WasReset" => "readInput().didReset",
+                "Pointer" => "cue::math::float2{readInput().pointerX, readInput().pointerY}",
+                _ => "cue::math::float2{readInput().pointerPressX, readInput().pointerPressY}"
+            };
+        }
         if (qualified == "Cue.Behaviour.Exists")
         {
             return "static_cast<bool>(find_object(" + Arguments(call.ArgumentList) + "))";
+        }
+        if (qualified == "Cue.Behaviour.HasArrived") return "(navigation_status() == 3)";
+        if (qualified == "Cue.Behaviour.IsUnreachable") return "(navigation_status() == 4)";
+        if (qualified is "Cue.Behaviour.SetMasterVolume" or "Cue.Behaviour.SetBgmVolume" or "Cue.Behaviour.SetSfxVolume")
+        {
+            var bus = method.Name switch { "SetMasterVolume" => "Master", "SetBgmVolume" => "Bgm", _ => "Sfx" };
+            return "set_audio_volume(cue::ScriptAudioBus::" + bus + ", " + Arguments(call.ArgumentList) + ")";
         }
         if (qualified == "Cue.Behaviour.SetMainCamera")
         {
@@ -876,7 +968,32 @@ public sealed class Compiler
         }
         var callee = qualified switch
         {
+            "Cue.Behaviour.NavigateTo" => "navigate_to",
+            "Cue.Behaviour.StopNavigation" => "stop_navigation",
+            "Cue.Behaviour.NavigationStatus" => "navigation_status",
             "Cue.Behaviour.Report" => "report",
+            "Cue.Behaviour.LoadScene" => "load_scene",
+            "Cue.Behaviour.SpawnPrefab" => "spawn_prefab",
+            "Cue.Behaviour.SceneStatus" => "scene_status",
+            "Cue.Behaviour.CancelSceneLoad" => "cancel_scene_load",
+            "Cue.Behaviour.UnloadScene" => "unload_scene",
+            "Cue.Behaviour.UnloadCurrentScene" => "unload_current_scene",
+            "Cue.Behaviour.PlaySound" => "play_sound",
+            "Cue.Behaviour.PlayEffect" => "play_effect",
+            "Cue.Behaviour.PauseEffect" => "pause_effect",
+            "Cue.Behaviour.ResumeEffect" => "resume_effect",
+            "Cue.Behaviour.StopEffect" => "stop_effect",
+            "Cue.Behaviour.ReplaceEffect" => "replace_effect",
+            "Cue.Behaviour.CancelEffectChange" => "cancel_effect_change",
+            "Cue.Behaviour.PlayAudioSource" => "play_audio_source",
+            "Cue.Behaviour.StopAudioSource" => "stop_audio_source",
+            "Cue.Behaviour.SetAudioSourceVolume" => "set_audio_source_volume",
+            "Cue.Behaviour.SetAnimationSpeed" => "set_animation_speed",
+            "Cue.Behaviour.SetAnimationFloat" => "set_animation_float",
+            "Cue.Behaviour.SetAnimationInt" => "set_animation_int",
+            "Cue.Behaviour.SetAnimationBool" => "set_animation_bool",
+            "Cue.Behaviour.SetAnimationTrigger" => "set_animation_trigger",
+            "Cue.Behaviour.ResetAnimationTrigger" => "reset_animation_trigger",
             "Cue.Behaviour.IsOther" => "same_other",
             "Cue.LocalTransform.Translate" => "transform.translate",
             "Cue.Input.IsDown" => "readInput().is_down",

@@ -155,6 +155,10 @@ class EditorHost final
     [[nodiscard]] Result<void> stop_play();
     /// @brief 所有 Play の現在状態を返す。Owner 以外・未接続では Idle
     [[nodiscard]] PlayState play_state() const noexcept;
+    /// @brief Owner Thread で停止時刻と失敗理由を取得する。理由の参照は次の更新まで有効
+    [[nodiscard]] PlayStopTrace play_stop_trace() const noexcept;
+    /// @brief Play が未作成の場合と Owner Thread 以外では空の理由を返す
+    [[nodiscard]] std::string_view play_error() const noexcept;
     /// @brief 最新の実行描画値を Owner に借用する。次の step / 停止 / Project 切替で失効する
     [[nodiscard]] const PlayViewSnapshot *play_view_snapshot() const noexcept;
     /// @brief ログパネルと検証から今回の Play の通知を借りる。次の更新で失効する

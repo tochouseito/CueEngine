@@ -357,6 +357,48 @@ bool verify_locomotion_schema()
     CHECK(player.animation()->motion.runWeight == 1.0f && player.animation()->motion.actionSeconds == 0.25);
     player.advance_animation(0.25, {}, onInterval, 0.5f);
     CHECK(!player.action_clip() && exits == 1 && player.animation()->elapsedSeconds == 0.75);
+
+    // 追加ノード・往復しきい値・重み・個別遷移時間を Scene と Prefab の両方で保持する
+    auto graph = synced;
+    graph.blendWeights = {1.0f, 3.0f};
+    graph.exitRatios = {0.5f, 0.75f};
+    graph.transitions = {0.0f, 0.125f, 0.25f};
+    graph.extraStates[0] = {4, 5.0f, 0.8f, 0.5f};
+    graph.extraCount = 1;
+    auto extended = scene.try_value()->descriptor();
+    extended.objects[0].mesh->locomotion = graph;
+    auto extendedScene = cue::Scene::create(extended);
+    auto extendedPrefab = cue::Prefab::create(extended);
+    CHECK(extendedScene.has_value() && extendedPrefab.has_value());
+    auto sceneData = extendedScene.try_value()->serialize();
+    auto prefabData = extendedPrefab.try_value()->serialize();
+    CHECK(sceneData.has_value() && sceneData.try_value()->starts_with("formatVersion=24\n"));
+    CHECK(prefabData.has_value() && prefabData.try_value()->starts_with("prefabVersion=17\n"));
+    const auto loadScene = cue::Scene::parse(*sceneData.try_value());
+    const auto loadPrefab = cue::Prefab::parse(*prefabData.try_value());
+    CHECK(loadScene.has_value() && loadScene.try_value()->descriptor().objects[0].mesh->locomotion == graph);
+    CHECK(loadPrefab.has_value() && loadPrefab.try_value()->objects().descriptor().objects[0].mesh->locomotion == graph);
+    CHECK(player.configure_locomotion(*loadScene.try_value()->descriptor().objects[0].mesh->locomotion).has_value());
+    CHECK(player.set_animation_speed(1.75f).has_value());
+    player.advance_animation(0.125);
+    CHECK(player.locomotion_state() == 1 && player.animation()->motion.runWeight == 0.75f);
+    CHECK(player.animation()->playback.transitionSeconds == 0.125f);
+    CHECK(player.set_animation_speed(5.0f).has_value());
+    player.advance_animation(0.5);
+    CHECK(player.locomotion_state() == 3 && player.animation()->playback.clip == 4);
+    CHECK(player.set_animation_speed(4.1f).has_value());
+    player.advance_animation(0.5);
+    CHECK(player.locomotion_state() == 3);
+    CHECK(player.set_animation_speed(3.9f).has_value());
+    player.advance_animation(0.25);
+    CHECK(player.locomotion_state() == 2 && player.animation()->motion.runWeight == 1.0f);
+    CHECK(player.set_animation_speed(0.0f).has_value());
+    player.advance_animation(0.01);
+    CHECK(player.locomotion_state() == 0 && player.animation()->playback.clip == 0);
+    graph.extraStates[0].enterSpeed = 1;
+    CHECK(!player.configure_locomotion(graph).has_value());
+    graph.extraCount = graph.extraStates.size() + 1;
+    CHECK(!cue::is_valid_animation_locomotion(graph));
     CHECK(world->shutdown().has_value());
     return true;
 }
@@ -770,6 +812,51 @@ bool verify_audio_source_schema()
     (*prefabText.try_value())[std::string_view("prefabVersion=").size()] = '4';
     CHECK(!cue::Prefab::parse(*prefabText.try_value()).has_value());
 
+    // Trigger の通過検出とレイヤーマスクを Scene / Prefab 両方で保存する
+    auto sensor = descriptor;
+    auto &collider = sensor.objects.front().collider.emplace();
+    collider.isTrigger = true;
+    collider.continuousTrigger = true;
+    collider.triggerLayers = 0x80000001u;
+    auto crossing = cue::Scene::create(sensor);
+    CHECK(crossing.has_value());
+    auto crossingText = crossing.try_value()->serialize();
+    CHECK(crossingText.has_value() && crossingText.try_value()->starts_with("formatVersion=24\n"));
+    auto restoredCrossing = cue::Scene::parse(*crossingText.try_value());
+    CHECK(restoredCrossing.has_value() && restoredCrossing.try_value()->descriptor().objects.front().collider == collider);
+    auto sensorPrefab = cue::Prefab::create(sensor);
+    CHECK(sensorPrefab.has_value());
+    auto sensorText = sensorPrefab.try_value()->serialize();
+    CHECK(sensorText.has_value() && sensorText.try_value()->starts_with("prefabVersion=17\n"));
+    auto restoredSensor = cue::Prefab::parse(*sensorText.try_value());
+    CHECK(restoredSensor.has_value() &&
+          restoredSensor.try_value()->objects().descriptor().objects.front().collider == collider);
+
+    // 既定値から変更したときだけ拡張形式に移る。Mixer は Scene、空間の設定は Prefab にも保持する
+    auto spatial = descriptor;
+    auto &settings = spatial.objects.front().audioSource->settings;
+    settings = {cue::AudioBus::Sfx, true, true, 2.0f, 40.0f, 0.5f, 2.0f};
+    auto spatialPrefab = cue::Prefab::create(spatial);
+    CHECK(spatialPrefab.has_value());
+    auto encoded = spatialPrefab.try_value()->serialize();
+    CHECK(encoded.has_value() && encoded.try_value()->starts_with("prefabVersion=17\n"));
+    auto decoded = cue::Prefab::parse(*encoded.try_value());
+    CHECK(decoded.has_value() &&
+          decoded.try_value()->objects().descriptor().objects.front().audioSource->settings == settings);
+    spatial.audioMixer = {{0.4f, 0.6f, 0.8f}, {false, false, true}, false, true};
+    auto mixed = cue::Scene::create(spatial);
+    CHECK(mixed.has_value());
+    auto mixedText = mixed.try_value()->serialize();
+    CHECK(mixedText.has_value() && mixedText.try_value()->starts_with("formatVersion=24\n"));
+    auto roundTrip = cue::Scene::parse(*mixedText.try_value());
+    CHECK(roundTrip.has_value() && roundTrip.try_value()->descriptor().audioMixer == spatial.audioMixer &&
+          roundTrip.try_value()->descriptor().objects.front().audioSource->settings == settings);
+    spatial.audioMixer.bgmToSfx = true;
+    CHECK(!cue::Scene::create(spatial).has_value());
+    spatial.audioMixer.bgmToSfx = false;
+    settings.maxDistance = settings.minDistance;
+    CHECK(!cue::Scene::create(spatial).has_value());
+
     // Editor で音源の取り込み前に空の Component を保存できるようにする
     descriptor.objects.front().audioSource.emplace();
     auto withEmpty = cue::Scene::create(std::move(descriptor));
@@ -988,6 +1075,32 @@ bool verify_authored_game_ui()
           std::abs((*widgets.try_value())[1].fraction - 0.75f) < 0.0001f);
     CHECK((*widgets.try_value())[2].kind == cue::GameUiKind::Image &&
           (*widgets.try_value())[2].textureAssetId == textureId);
+    // マウスを離して Tab でチェックボックスへ。決定、スライダー変更、逆順移動もゲーム操作へ漏らさない
+    cue::GameUiFocus focus;
+    const auto key = [&](cue::GameKey a_key, bool a_reverse = false)
+    {
+        input = {};
+        input.isCaptured = true;
+        input.keys[static_cast<std::size_t>(a_key)] = cue::k_inputPressed | cue::k_inputReleased;
+        if (a_reverse)
+        {
+            input.keys[static_cast<std::size_t>(cue::GameKey::LeftShift)] = cue::k_inputDown;
+        }
+        auto result = cue::update_game_ui(*world, input, capture, nullptr, &focus);
+        focus.filter(input);
+        return result.has_value() && !*result.try_value() && !input.was_pressed(a_key) && !input.was_released(a_key);
+    };
+    CHECK(key(cue::GameKey::Tab) && key(cue::GameKey::Space));
+    widgets = cue::extract_game_ui(*world);
+    CHECK(widgets.has_value() && (*widgets.try_value())[0].fraction == 0.0f);
+    CHECK(key(cue::GameKey::Tab) && key(cue::GameKey::Right));
+    widgets = cue::extract_game_ui(*world);
+    CHECK(widgets.has_value() && std::abs((*widgets.try_value())[1].fraction - 0.8f) < 0.0001f);
+    CHECK(key(cue::GameKey::Tab, true) && key(cue::GameKey::Enter));
+    input.didReset = true;
+    CHECK(cue::update_game_ui(*world, input, capture, nullptr, &focus).has_value() && !focus.selected);
+    widgets = cue::extract_game_ui(*world);
+    CHECK(widgets.has_value() && (*widgets.try_value())[0].fraction == 1.0f);
     CHECK(world->shutdown().has_value());
     return true;
 }

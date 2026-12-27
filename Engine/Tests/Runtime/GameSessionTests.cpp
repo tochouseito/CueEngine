@@ -53,6 +53,7 @@ constexpr const char *k_sfx = "2753689a-ef75-4afb-9909-e12c89a75516";
 
 struct AudioCalls final
 {
+    cue::AudioScene frame;
     std::vector<float> volumes;
     std::size_t bgmPlays = 0;
     std::size_t sfxPlays = 0;
@@ -69,6 +70,24 @@ class TestAudio final : public cue::IAudioSystem
     ~TestAudio() override
     {
         m_calls.scriptStopsAtDestruction = g_stops;
+    }
+    /// @brief 既存の再生順チェックに加え、同じ音源の移動では二重再生しない
+    cue::Result<void> submit_scene(const cue::AudioScene &a_scene) override
+    {
+        for (const auto &source : a_scene.emitters)
+        {
+            if (std::ranges::find(m_calls.frame.emitters, source.id, &cue::AudioEmitter::id) ==
+                m_calls.frame.emitters.end())
+            {
+                auto played = play(source.clipId, source.settings.bus, source.isLooping, source.gain);
+                if (!played.has_value())
+                {
+                    return played;
+                }
+            }
+        }
+        m_calls.frame = a_scene;
+        return cue::Result<void>::success();
     }
     cue::Result<void> set_volume(cue::AudioBus a_bus, float a_gain) override
     {
@@ -232,6 +251,7 @@ cue::Result<cue::Scene> scene()
     camera.transform->position = {0, 0, 3};
     camera.camera = cue::SceneCameraDescriptor{};
     camera.audioSource = cue::SceneAudioSourceDescriptor{k_bgm, 0.5f, true, true};
+    camera.audioSource->settings.isSpatial = true;
     descriptor.objects.push_back(std::move(camera));
     cue::SceneObjectDescriptor muted;
     muted.objectId = "f80c345d-a697-4e11-9490-3b3923b926c0";
@@ -785,6 +805,70 @@ int test_effect_controls()
     return 0;
 }
 
+/// @brief 同じ定義を共有する二体の入力・時計を分離し、優先度・割込み・Exit Time を確認する
+int test_animation_controller()
+{
+    using kind = cue::AnimationParameterKind;
+    using comparison = cue::AnimationComparison;
+    cue::AnimationController data;
+    data.id = k_script;
+    data.name = "Player";
+    data.parameters = {{"Direction"}, {"Speed"}, {"Mode", kind::Int}, {"Ready", kind::Bool}, {"Jump", kind::Trigger}};
+    data.states = {{"Idle"}, {"Move", 1, 1.0f, true, 0, 1, {{1, 0, 0}, {2, 1, 0}, {3, 0, 1}}},
+                   {"Jump", 4, 2.0f, false}};
+    data.transitions = {
+        {0, 2, 0.25f, 0, true, -1, {{3, comparison::Equal, 1}}},
+        {0, 1, 0.5f, 2, true, -1,
+         {{0, comparison::Greater, 0}, {2, comparison::Equal, 5}, {3, comparison::Equal, 1}}},
+        {1, 0, 0.1f, 1, true, -1, {}},
+        {1, 2, 0.25f, 3, false, -1, {{4, comparison::Equal, 1}}},
+        {2, 0, 0.0f, 5, true, 0.25f, {}}};
+    const auto definition = std::make_shared<const cue::AnimationController>(data);
+    cue::MeshRendererComponent first;
+    cue::MeshRendererComponent second;
+    CHECK(first.set_mesh_id(k_cube).has_value() && second.set_mesh_id(k_cube).has_value());
+    CHECK(first.configure_controller(definition).has_value() && second.configure_controller(definition).has_value());
+    CHECK(!first.set_animation_parameter("Mode", kind::Int, 5.5).has_value());
+    CHECK(!first.set_animation_parameter("Mode", kind::Bool, 1).has_value());
+    CHECK(!first.set_animation_parameter("Missing", kind::Float, 1).has_value());
+    CHECK(first.set_animation_parameter("Direction", kind::Float, 0.5).has_value());
+    CHECK(first.set_animation_parameter("Mode", kind::Int, 5).has_value());
+    CHECK(first.set_animation_parameter("Ready", kind::Bool, 1).has_value());
+    CHECK(first.advance_animation(0.125).has_value() && first.controller_state() == 1);
+    CHECK(second.advance_animation(0.01).has_value() && second.controller_state() == 0);
+    CHECK(second.animation_parameter(0) == 0.0 && second.animation()->elapsedSeconds == 0.01);
+    const auto firstPose = first.animation()->motion.blend;
+    CHECK(firstPose && *firstPose == cue::AnimationBlendSamples{{1, 0.5f}, {2, 0.5f}});
+    CHECK(first.advance_animation(0.125).has_value() && first.controller_state() == 1);
+    CHECK(first.animation()->motion.blend == firstPose);
+    CHECK(first.set_animation_parameter("Direction", kind::Float, 0).has_value());
+    CHECK(first.set_animation_parameter("Speed", kind::Float, 1).has_value());
+    CHECK(first.advance_animation(0.125).has_value());
+    const auto moved = first.animation()->motion.blend;
+    CHECK(moved && *moved == cue::AnimationBlendSamples{{3, 1.0f}} && moved != firstPose);
+    CHECK(first.set_animation_parameter("Jump", kind::Trigger, 1).has_value());
+    CHECK(first.advance_animation(0.125).has_value() && first.controller_state() == 2);
+    CHECK(first.animation_parameter(4) == 0.0 && first.needs_animation_duration());
+    const auto interrupted = first.animation()->interruptedPose;
+    CHECK(interrupted && interrupted->size() == 2 && interrupted->back().blend == moved);
+    CHECK(first.advance_animation(0.125, 1.0f).has_value() && first.controller_state() == 2);
+    CHECK(first.advance_animation(0.125).has_value() && first.controller_state() == 2);
+    CHECK(first.advance_animation(0.125, 4.0f).has_value() && first.controller_state() == 2);
+    CHECK(first.advance_animation(0.125, 4.0f).has_value() && first.controller_state() == 0);
+    CHECK(!first.animation()->motion.blend && !first.animation()->motion.fromBlend);
+    CHECK(second.controller_state() == 0 && !second.animation()->motion.blend);
+    data.states[1].points[0] = data.states[1].points[1];
+    CHECK(!cue::is_valid_animation_controller(data));
+    data = *definition;
+    data.transitions.back().conditions.push_back({42});
+    CHECK(!cue::is_valid_animation_controller(data));
+    data = *definition;
+    data.states[0].name = "Move";
+    CHECK(!first.configure_controller(std::make_shared<const cue::AnimationController>(data)).has_value());
+    CHECK(first.animation_parameter(2) == 5.0);
+    return 0;
+}
+
 /// @brief 保存データから Session を起動し、Script API から描画の Clip が切り替わることを確認する
 int test_locomotion_session()
 {
@@ -1010,10 +1094,16 @@ int main()
     auto session = created.take_value();
     CHECK(g_starts == 1 && session->completed_ticks() == 0);
     CHECK(audio.bgmPlays == 1 && audio.sfxPlays == 0);
+    CHECK(audio.frame.emitters.size() == 1 && audio.frame.emitters[0].pose.position[2] == 3.0f);
+    CHECK(audio.frame.listener.position[2] == 3.0f);
     auto initial = session->snapshot();
     CHECK(initial.has_value() && initial.try_value()->camera && initial.try_value()->objects.size() == 1);
     CHECK(initial.try_value()->gameUi.empty());
     CHECK(initial.try_value()->objects.front().world.values[3][0] == 0);
+    // 再生中にカメラを移動しても追従するリスナーと音源が同じ位置を読み、ループを再発音しない
+    cue::math::floatTransform movedCamera;
+    movedCamera.position = {1.0f, 0.0f, 3.0f};
+    CHECK(session->set_transform("35f6ad62-88f0-49dc-b067-f318c116eb61", movedCamera).has_value());
     bool rejectedThread = false;
     std::thread wrong(
         [&]()
@@ -1031,6 +1121,8 @@ int main()
     CHECK(session->update(std::chrono::seconds(1), input).has_value());
     auto snapshot = session->snapshot();
     CHECK(snapshot.has_value() && snapshot.try_value()->objects.front().world.values[3][0] == 1);
+    CHECK(audio.frame.emitters.size() == 1 && audio.frame.emitters[0].pose.position[0] == 1.0f);
+    CHECK(audio.frame.listener.position[0] == 1.0f && audio.bgmPlays == 1);
     const auto &ui = snapshot.try_value()->gameUi;
     CHECK(ui.size() == 3 && ui[0].text == "HP 12 / 20" && ui[1].kind == cue::GameUiKind::Bar &&
           ui[1].fraction == 0.6f && ui[2].isHovered && g_uiClicks == 0);
@@ -1153,6 +1245,11 @@ int main()
     if (preview != 0)
     {
         return preview;
+    }
+    const int controllerTest = test_animation_controller();
+    if (controllerTest != 0)
+    {
+        return controllerTest;
     }
     const int locomotion = test_locomotion_session();
     return locomotion != 0 ? locomotion : test_rig_session();

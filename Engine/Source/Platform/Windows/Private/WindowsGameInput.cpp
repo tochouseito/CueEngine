@@ -9,6 +9,7 @@
 #include <windowsx.h>
 #include <xinput.h>
 
+#include <Foundation/GamePointer.h>
 #include <Platform/Windows/WindowsPlatform.h>
 
 #include "WindowsDeviceInput.h"
@@ -267,9 +268,11 @@ void WindowsGameInput::handle(const WindowsMessage &a_message) noexcept
             const auto x = static_cast<float>(GET_X_LPARAM(a_message.lParam) - client.left);
             const auto y = static_cast<float>(GET_Y_LPARAM(a_message.lParam) - client.top);
             const auto rect = display_viewport(m_display, client.right - client.left, client.bottom - client.top);
-            if (x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height)
+            if (const auto point = game_pointer(x, y,
+                                                {static_cast<float>(rect.x), static_cast<float>(rect.y),
+                                                 static_cast<float>(rect.width), static_cast<float>(rect.height)}))
             {
-                m_state.set_pointer((x - rect.x) / rect.width, (y - rect.y) / rect.height);
+                m_state.set_pointer((*point)[0], (*point)[1]);
             }
             else
             {

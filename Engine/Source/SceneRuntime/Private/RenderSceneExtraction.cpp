@@ -17,6 +17,7 @@
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
+#include <Scene/SceneObjectKey.h>
 #include <SceneRuntime/GameUiLayout.h>
 
 namespace cue
@@ -56,7 +57,8 @@ std::optional<RenderEffectEmitter> sample_effect_emitter(const EffectEmitterDesc
 Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeObjectIds, SceneCameraSource a_camera,
                                                 std::optional<SceneInstanceHandle> a_selectionInstance,
                                                 std::optional<EntityHandle> a_selectedCamera,
-                                                const effectEmitterResolver &a_resolveEffect)
+                                                const effectEmitterResolver &a_resolveEffect,
+                                                const std::function<std::uint64_t(SceneInstanceHandle)> &a_instanceTicket)
 {
     try
     {
@@ -147,6 +149,20 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                                     object.materialSlotOverrides.push_back({slot.slotId, slot.materialAssetId});
                                 }
                             }
+                            // 制作時の割当を保持し、実行中の差し替えがある Slot だけ上書きする
+                            for (const auto &slot : a_mesh.live_slots())
+                            {
+                                auto found = std::ranges::find_if(object.materialSlotOverrides, [&](const auto &a_value)
+                                { return a_value.slotId == slot.slotId; });
+                                if (found != object.materialSlotOverrides.end())
+                                {
+                                    found->materialAssetId = slot.materialAssetId;
+                                }
+                                else
+                                {
+                                    object.materialSlotOverrides.push_back({slot.slotId, slot.materialAssetId});
+                                }
+                            }
                             if (const auto overrideId = a_mesh.material_override(); !overrideId.empty())
                             {
                                 object.materialId.emplace(overrideId);
@@ -162,7 +178,10 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                                     validationError = *owner.try_error();
                                     return Result<void>::success();
                                 }
-                                if (!a_selectionInstance || *a_selectionInstance == *owner.try_value())
+                                const bool isStartup = !a_selectionInstance || *a_selectionInstance == *owner.try_value();
+                                const auto ticket = !isStartup && a_instanceTicket
+                                                        ? a_instanceTicket(*owner.try_value()) : 0;
+                                if (isStartup || ticket)
                                 {
                                     auto id = a_world.object_id(a_entity);
                                     if (!id.has_value())
@@ -170,7 +189,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                                         validationError = *id.try_error();
                                         return Result<void>::success();
                                     }
-                                    snapshot.objectIds.emplace_back(*id.try_value());
+                                    snapshot.objectIds.emplace_back(make_scene_object_key(ticket, *id.try_value()));
                                 }
                                 else
                                 {

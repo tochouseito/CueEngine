@@ -1087,7 +1087,8 @@ std::uint64_t required_buffer_size(const SceneRendererState &a_scene, Buffer a_b
     }
     else if (a_buffer == Lights)
     {
-        records = light_record_count(frame.snapshot) + decal_record_count(frame.snapshot);
+        // 時刻を使う材質には Decal が無い場合もヘッダーを 1 件確保できるようにする
+        records = light_record_count(frame.snapshot) + (std::max)(std::size_t{1}, decal_record_count(frame.snapshot));
         if (uses_diffuse_ibl(frame.views))
         {
             records += k_diffuseIblRecords;
@@ -2345,9 +2346,9 @@ struct ParticleGraph final
 [[nodiscard]] LightingConstants lighting_for_view(const MeshFrame &a_frame, const RenderCameraData &a_camera,
                                                   const dx12::ClusterLightParameters &a_clusters)
 {
-    auto lighting = (a_frame.lighting.localLightCount != 0 || a_frame.lighting.directionalLightCount != 0 ||
-                     a_frame.specularIbl[2] > 0.0f) &&
-        a_frame.materials->hasMetallicRoughness
+    auto lighting = !a_frame.materials->programData.empty() ||
+        ((a_frame.lighting.localLightCount != 0 || a_frame.lighting.directionalLightCount != 0 ||
+          a_frame.specularIbl[2] > 0.0f) && a_frame.materials->hasMetallicRoughness)
         ? make_view_lighting(a_frame.lighting, a_camera.view) : a_frame.lighting;
     if (a_clusters.logDepthScale > 0.0f)
     {
@@ -3331,7 +3332,11 @@ class MeshUploadPass final : public FrameGraphPass
         {
             return Result<void>::success();
         }
-        if (!snapshot.decals.empty())
+        if (frame.materials && !frame.materials->programData.empty())
+        {
+            frame.lighting.flags |= k_screenBasis;
+        }
+        if (!snapshot.decals.empty() || (frame.materials && frame.materials->usesMaterialTime))
         {
             frame.lighting.flags |= k_decalsEnabled;
         }
@@ -3556,9 +3561,12 @@ class MeshUploadPass final : public FrameGraphPass
                               {std::cos(views.skyboxRotationRadians), std::sin(views.skyboxRotationRadians),
                                views.diffuseIblIntensity}, 0.0f});
         }
-        if (!snapshot.decals.empty())
+        if ((frame.lighting.flags & k_decalsEnabled) != 0)
         {
-            lights.push_back({{}, static_cast<float>(snapshot.decals.size()), {}, 0.0f});
+            // 時刻は全材質・両 View で共通。命令や既存の静的テーブルを再転送しない
+            const float time = frame.materials && frame.materials->usesMaterialTime
+                ? static_cast<float>(views.animationTimeSeconds) : 0.0f;
+            lights.push_back({{}, static_cast<float>(snapshot.decals.size()), {}, time});
             for (const auto &decal : snapshot.decals)
             {
                 append_decal(lights, decal, frame.materials->ids.find(decal.materialId)->second);
@@ -5157,7 +5165,9 @@ class SceneShadowPass final : public FrameGraphPass
         }
 
         // 同じ Frame の光源・SH の直後に追記し、全ての記録が成功してから照明へ公開する
-        const auto offset = light_record_count(snapshot) + decal_record_count(snapshot) +
+        const auto headerRecords = (frame.lighting.flags & k_decalsEnabled) != 0
+            ? 1 + snapshot.decals.size() * k_decalRecords : 0;
+        const auto offset = light_record_count(snapshot) + headerRecords +
                             (uses_diffuse_ibl(views) ? k_diffuseIblRecords : 0u);
         auto uploaded = upload_shadow_records(native, shadow, records, offset * sizeof(LightRecord));
         if (!uploaded.has_value())
@@ -13562,6 +13572,11 @@ class SceneRenderer final : public ISceneRenderer
         m_state->meshAssets.reset();
         m_state->materials.reset();
         m_state->texturePool.publish(nullptr);
+        // Device 喪失後は Mesh の再利用を止め、参照の最終解放と原因の通知を Backend に委ねる
+        if (dx12::is_device_removed(m_state->resources->device.device()))
+        {
+            return Result<void>::success();
+        }
         auto collected = m_state->meshes->collect();
         if (failure)
         {

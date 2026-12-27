@@ -437,6 +437,26 @@ struct ScriptModule::State final
         const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
         std::uint32_t a_clip, std::uint32_t a_eventId) noexcept
     {
+        return playback_event(a_context, a_token, a_api, a_entity, a_update, a_clip, a_eventId, false);
+    }
+
+    /// @brief 再生通知の型は境界で検証し、ゲームコードには列挙値として渡す
+    static CueScriptStatus CUE_SCRIPT_CALL effect_event(void *a_context, CueScriptInstance a_token,
+        const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
+        std::uint32_t a_reason) noexcept
+    {
+        if (a_reason == 0 || a_reason > static_cast<std::uint32_t>(EffectEvent::Restarted))
+        {
+            return invalid_status("Script.effect_event.arguments");
+        }
+        return playback_event(a_context, a_token, a_api, a_entity, a_update, 0, a_reason, true);
+    }
+
+    /// @brief Animation と Effect の通知に同じ有効期間・例外境界を適用する
+    static CueScriptStatus playback_event(void *a_context, CueScriptInstance a_token,
+        const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
+        std::uint32_t a_clip, std::uint32_t a_eventId, bool a_isEffect) noexcept
+    {
         if (!a_context || !valid_engine(a_api) || a_update.deltaNanoseconds < 0 || a_eventId == 0)
         {
             return invalid_status("Script.animation_event.arguments");
@@ -454,7 +474,14 @@ struct ScriptModule::State final
         {
             auto &script = *found->second.behaviour;
             GameObject::CallbackScope callback(script, object, context);
-            script.on_animation_event(a_clip, a_eventId);
+            if (a_isEffect)
+            {
+                script.on_effect_event(static_cast<EffectEvent>(a_eventId));
+            }
+            else
+            {
+                script.on_animation_event(a_clip, a_eventId);
+            }
             return callback.finish(Result<void>::success());
         }, &object);
     }
@@ -718,7 +745,7 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::property_option,
              State::enable,
              State::disable,
-             State::collision, State::animation_event, State::begin_update};
+             State::collision, State::animation_event, State::begin_update, State::effect_event};
     return {};
 }
 } // namespace cue

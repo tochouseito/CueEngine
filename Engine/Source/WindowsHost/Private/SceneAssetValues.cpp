@@ -15,7 +15,7 @@ SceneMaterialDesc make_scene_material_desc(const MaterialResource &a_resource)
     return {material.assetId, material.baseColor, a_resource.texture, material.metallicRoughness,
             a_resource.metallicRoughnessTexture, effective_material_alpha(material), a_resource.normalTexture,
             a_resource.emissiveTexture, a_resource.occlusionTexture, material.surface.layers,
-            a_resource.anisotropyTexture, a_resource.coatNormalTexture};
+            a_resource.anisotropyTexture, a_resource.coatNormalTexture, a_resource.program};
 }
 } // namespace cue
 

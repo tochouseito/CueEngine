@@ -31,7 +31,9 @@
 
 namespace cue
 {
+struct AnimationController;
 struct AssetPackagePlan;
+struct ModelResource;
 
 /// @brief UI が要求する操作。Native Dialog / World / FileSystem の実行は Host と Editor が担当する
 enum class EditorActionKind
@@ -44,6 +46,7 @@ enum class EditorActionKind
     RestoreSceneRecovery,
     DiscardSceneRecovery,
     AddCube,
+    AddGameUi,
     AddBuiltinMesh,
     DeleteObject,
     RenameObject,
@@ -103,6 +106,8 @@ enum class EditorActionKind
     ImportModelScene,
     ImportStaticFbxScene,
     ImportFbxNodeHierarchy,
+    PreviewMaterial,
+    EndMaterialPreview,
     SetMaterialProperties,
     AddAssetModel,
     AddComponent,
@@ -112,6 +117,7 @@ enum class EditorActionKind
     PasteScriptValues,
     PickSceneObject,
     SetSceneAmbientLight,
+    SetAudioMixer,
     ImportAudio,
     SetAudioLoop,
     SetModelLodLevels,
@@ -124,6 +130,9 @@ enum class EditorActionKind
     RefreshAssetPlan,
     SetPackageInclusion,
     CreateMaterial,
+    SetAnimationController,
+    BakeNavigation,
+    ClearNavigationBake,
 };
 
 /// @brief 転送元の Model 本体を保持せず、Inspector の対応編集に必要な骨名だけを公開する
@@ -168,6 +177,7 @@ struct EditorAction final
     // 左下 (-1, -1)・右上 (1, 1) を基準とする Scene View 画像の押下位置
     math::float2 scenePickNdc;
     std::optional<SceneAmbientLightDescriptor> ambientLight;
+    AudioMixerSettings audioMixer;
     std::uint64_t loopStartFrame = 0;
     TextureColorSpace textureColorSpace = TextureColorSpace::Srgb;
     std::array<float, 4> materialBaseColor{};
@@ -187,6 +197,8 @@ struct EditorAction final
     std::optional<AnimationRetarget> retarget;
     std::string packageAssetId;
     bool includeInPackage = false;
+    // null は選択 Object からの解除、空の ID は Host で新規発行、同一 ID は共有定義の更新
+    std::shared_ptr<const AnimationController> animationController;
 };
 
 /// @brief Scene View で最後にクリックした三角形のワールド座標と幾何法線
@@ -319,6 +331,15 @@ struct EffectModuleLibrary final
     std::function<Result<std::vector<EffectModule>>(std::string_view)> load;
 };
 
+/// @brief Play の表示専用配列で一つの Scene 実体が占める範囲。先頭の Scene が環境を提供する
+struct EditorPlayGroup final
+{
+    std::uint64_t ticket;
+    std::string name;
+    std::size_t first;
+    std::size_t count;
+};
+
 /// @brief Host が UI の構築中だけ渡す表示値。Texture ID は Native Descriptor ではなく論理参照
 struct EditorUiContext final
 {
@@ -358,6 +379,11 @@ struct EditorUiContext final
     std::uint64_t playSessionId = 0;
     // Play の設定表示は編集正本と分離し、確認済みの変更だけを反映する
     const SceneDescriptor *playScene = nullptr;
+    std::span<const EditorPlayGroup> playGroups;
+    std::span<const std::optional<std::size_t>> playParents;
+    std::optional<std::string_view> playSelection;
+    bool isMainCameraMissing = false;
+    bool hasUnavailableIbl = false;
     EditorBuildContext build;
     // 保存済み File の Build は編集正本を破棄しないため、通常の Discard と文言を分ける
     bool isBuildConfirmationRequested = false;
@@ -375,9 +401,12 @@ struct EditorUiContext final
     // Asset Catalog と同じ Asset ID 順で保持する
     std::span<const TextureAsset> textures;
     std::span<const MaterialAsset> materialAssets;
+    bool isPreviewingMaterial = false;
     std::span<const EditorMaterialChoice> materials;
     std::span<const ModelAsset> models;
     std::span<const AnimationClipDesc> selectedModelClips;
+    // draw 中だけ Play の実際の Pose を参照する。UI の試験入力は Play に送らない
+    const SceneRenderSnapshot *playRender = nullptr;
     std::span<const SkeletalJointDesc> selectedModelJoints;
     std::shared_ptr<const EditorRetargetData> retarget;
     std::span<const EditorScriptReferenceChoice> scriptReferences;
@@ -396,6 +425,10 @@ struct EditorUiContext final
     GameDisplayPreview *gameDisplay = nullptr;
     // Project の入出力と編集中の設定は Host が所有する
     std::function<void()> drawInputPreferences;
+    // 別の Scene で作成した Controller も選択できるよう、Host が走査した一覧を描画中だけ借用する
+    std::span<const std::shared_ptr<const AnimationController>> animationControllers;
+    // シーンの変更または再生成時だけ呼ぶ。Host の一覧への参照は描画を越えて保持しない
+    std::function<Result<std::shared_ptr<const ModelResource>>(std::string_view)> navigationModel;
 
     /// @brief 表示言語だけを切り替える。ImGui の ID 付き Label には共通の ID を指定する
     [[nodiscard]] const char *text(const char *a_english, const char *a_japanese) const noexcept
@@ -446,6 +479,10 @@ class EditorUi final
     [[nodiscard]] EditorViewVisibility view_visibility() const noexcept;
     /// @brief 表示中の Effect Editor のプレビューを Main Thread で借用する。寿命は次の draw または reset まで
     [[nodiscard]] const EditorEffectPreview *effect_preview() const noexcept;
+    /// @brief Preview に Object ID の収集が必要なフレームだけ true を返す
+    [[nodiscard]] bool has_animation_preview() const noexcept;
+    /// @brief Preview World を変更せず、編集中の描画結果の姿勢だけを置き換える
+    void apply_animation_preview(SceneRenderSnapshot &a_snapshot) const noexcept;
     /// @brief 非表示の Effect を含め、最後に保存した値と異なる下書きの有無を返す
     [[nodiscard]] bool has_unsaved_effect() const noexcept;
     /// @brief Main Thread で保存候補を複製し、元の入力を保持する

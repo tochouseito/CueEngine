@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -131,6 +132,23 @@ int test_sampling()
     CHECK(walker.sample(0, 0.5f, matrices, {}, layers, 0.5, motion).has_value());
     CHECK(std::abs(matrices[2].values[3][0] - 4.0f) < 0.001f &&
           std::abs(matrices[2].values[3][1] - 6.0f) < 0.001f);
+    // 2D Blend Tree は異なる周期を位相同期し、マスクした単発 Layer は合成後の子にのみ適用する
+    motion.runWeight = 0.0f;
+    motion.blend = std::make_shared<const cue::AnimationBlendSamples>(cue::AnimationBlendSamples{{0, 0.25f}, {1, 0.75f}});
+    CHECK(walker.sample(0, 0.5f, matrices, {}, layers, 0.5, motion).has_value());
+    CHECK(std::abs(matrices[2].values[3][0] - 5.0f) < 0.001f &&
+          std::abs(matrices[2].values[3][1] - 6.0f) < 0.001f);
+    const std::array frozen{cue::AnimationPoseStep{0, 0.5, true, 1.0f, motion.blend}};
+    CHECK(walker.sample(0, 0.0f, matrices, cue::AnimationTransitionSample{0, 0.0f, 0.5f, frozen}).has_value());
+    CHECK(std::abs(matrices[2].values[3][0] - 2.5f) < 0.001f);
+    motion.actionLayer.reset();
+    motion.fromBlend = std::move(motion.blend);
+    CHECK(walker.sample(0, 0.0f, matrices, transition, {}, 0.0, motion).has_value());
+    CHECK(std::abs(matrices[2].values[3][0] - 2.5f) < 0.001f);
+    motion.blend = std::make_shared<const cue::AnimationBlendSamples>(cue::AnimationBlendSamples{{0, 0.25f}});
+    CHECK(!walker.sample(0, 0.5f, matrices, {}, {}, 0.0, motion).has_value());
+    motion.blend = std::make_shared<const cue::AnimationBlendSamples>(cue::AnimationBlendSamples{{3, 1.0f}});
+    CHECK(!walker.sample(0, 0.5f, matrices, {}, {}, 0.0, motion).has_value());
     layers[0].isTriggered = false;
     layers[0].clip = 1;
     layers[0].mask.pop_back();
@@ -252,6 +270,11 @@ int test_motion_and_feet()
     auto blended = cue::root_motion_delta(skin, fading, 0.0, 1.0);
     CHECK(blended.has_value() && std::abs(blended.try_value()->position.x - 1.5f) < 0.001f);
     CHECK(std::abs(blended.try_value()->rotation.y - 0.38268343f) < 0.001f);
+    auto tree = frame;
+    tree.motion.blend = std::make_shared<const cue::AnimationBlendSamples>(cue::AnimationBlendSamples{{0, 0.5f}, {1, 0.5f}});
+    auto combined = cue::root_motion_delta(skin, tree, 0.0, 1.0);
+    CHECK(combined.has_value() && std::abs(combined.try_value()->position.x - 1.5f) < 0.001f);
+    CHECK(std::abs(combined.try_value()->rotation.y - 0.38268343f) < 0.001f);
     auto animation = cue::SkeletalAnimation::create(skin.joints, skin.clips);
     CHECK(animation.has_value());
     auto &sampler = **animation.try_value();
@@ -309,6 +332,9 @@ int test_animation_curves()
     }
     auto loaded = cue::read_model_asset(files, *model.try_value());
     CHECK(loaded.has_value() && cue::model_asset_format_version(loaded.try_value()->asset) == 6);
+    // Cook が Geometry を展開せず取得した個数も、実際に読み込んだアニメーションと一致する
+    const auto header = cue::read_model_asset_header(files, *model.try_value(), true);
+    CHECK(header.has_value() && header.try_value()->clipCount == loaded.try_value()->mesh.skin()->clips.size());
     const auto bytes = cue::encode_model_asset(loaded.try_value()->asset, loaded.try_value()->mesh);
     CHECK(bytes.has_value());
     auto cooked = cue::decode_model_asset(*bytes.try_value());

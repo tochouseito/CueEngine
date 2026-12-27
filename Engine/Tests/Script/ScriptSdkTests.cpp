@@ -1105,11 +1105,47 @@ int test_tables()
     CUE_SCRIPT_CHECK(api.destroy(api.context, instance).code == 0);
     return 0;
 }
+/// @brief 旧 ABI と途中で切れた Table を拒否し、DLL 越しにも 32 bit 整数が欠けないことを検証する
+int test_animation_parameters()
+{
+    Engine engine;
+    auto api = engine.api();
+    const cue::GameObject object(api, {11, 2, 0x100000001ULL});
+    const auto submit = [&]
+    { return object.set_animation_parameter("Weapon", CUE_SCRIPT_ANIMATION_INT, 2147483647.0); };
+    CUE_SCRIPT_CHECK(!submit().has_value());
+    api.set_animation_parameter = [](void *a_context, CueScriptEntity a_entity, CueScriptString a_name,
+                                     std::uint32_t a_kind, double a_value) -> CueScriptStatus
+    {
+        ++static_cast<Engine *>(a_context)->reports;
+        if (a_entity.world != 11 || a_entity.index != 2 || a_entity.generation != 0x100000001ULL ||
+            std::string_view(a_name.data, a_name.size) != "Weapon" || a_kind != CUE_SCRIPT_ANIMATION_INT ||
+            a_value != 2147483647.0)
+        {
+            return {1, "Fixture.animation_parameter"};
+        }
+        return {};
+    };
+    api.abiVersion = CUE_SCRIPT_ABI_VERSION_26;
+    CUE_SCRIPT_CHECK(!submit().has_value());
+    api.abiVersion = CUE_SCRIPT_ABI_VERSION;
+    api.structSize = offsetof(CueScriptEngineApi, set_animation_parameter);
+    CUE_SCRIPT_CHECK(!submit().has_value());
+    api.structSize = sizeof(CueScriptEngineApi);
+    CUE_SCRIPT_CHECK(!object.set_animation_parameter({}, CUE_SCRIPT_ANIMATION_INT, 0.0).has_value());
+    CUE_SCRIPT_CHECK(engine.reports == 0 && submit().has_value() && engine.reports == 1);
+    CUE_SCRIPT_CHECK(!object.set_animation_parameter("Weapon", CUE_SCRIPT_ANIMATION_BOOL, 1.0).has_value());
+    return 0;
+}
 } // namespace
 
 /// @brief Engine / GPU を起動せず SDK の ABI と所有権契約を検証する
 int main()
 {
+    if (const int animation = test_animation_parameters(); animation != 0)
+    {
+        return animation;
+    }
     const auto macros = test_property_macros();
     if (macros != 0)
     {

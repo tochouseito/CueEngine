@@ -6,6 +6,7 @@
 
 #include <Foundation/Result.h>
 #include <RenderData/GameUi.h>
+#include <Runtime/GameUiFocus.h>
 #include <Runtime/WorldHandle.h>
 
 namespace cue
@@ -19,5 +20,5 @@ class World;
 /// Slider の入力を押下から解放まで同じ Entity に送るため、Owner が Capture Handle を保持する
 [[nodiscard]] Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input,
                                           std::optional<EntityHandle> &a_capture,
-                                          std::size_t *a_requestedWidgets = nullptr);
+                                          std::size_t *a_requestedWidgets = nullptr, GameUiFocus *a_focus = nullptr);
 } // namespace cue

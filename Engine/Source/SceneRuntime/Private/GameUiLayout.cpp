@@ -6,6 +6,7 @@
 #include <utility>
 
 #include <Foundation/GameInput.h>
+#include <RenderData/GameUiPlacement.h>
 #include <Runtime/Components/GameUiComponent.h>
 #include <Runtime/World.h>
 
@@ -13,8 +14,7 @@ namespace cue
 {
 namespace
 {
-using uiRect = std::array<float, 4>;
-constexpr uiRect k_screen{0, 0, 1, 1};
+using uiRect = gameUiBounds;
 
 /// @brief World の更新と描画が共有する解決済み Element。ECS の参照を保持しない
 struct UiNode final
@@ -26,58 +26,6 @@ struct UiNode final
     std::optional<std::size_t> parent;
     std::optional<uiRect> rect;
 };
-
-/// @brief 丸めで右端・下端を超えない画面座標に収める
-[[nodiscard]] uiRect bound_to_screen(uiRect a_rect)
-{
-    a_rect[0] = std::clamp(a_rect[0], 0.0f, 1.0f);
-    a_rect[1] = std::clamp(a_rect[1], 0.0f, 1.0f);
-    a_rect[2] = std::clamp(a_rect[2], 0.0f, 1.0f - a_rect[0]);
-    a_rect[3] = std::clamp(a_rect[3], 0.0f, 1.0f - a_rect[1]);
-    return a_rect;
-}
-
-/// @brief 親の矩形を先に求め、子の Anchor または Canvas 配列を画面座標にする
-[[nodiscard]] uiRect arrange(std::vector<UiNode> &a_nodes, std::size_t a_index)
-{
-    auto &node = a_nodes[a_index];
-    if (node.rect)
-    {
-        return *node.rect;
-    }
-    const auto parent = node.parent ? arrange(a_nodes, *node.parent) : k_screen;
-    const auto &element = node.element;
-    const auto layout = node.parent ? a_nodes[*node.parent].element.childLayout : GameUiChildLayout::Free;
-    uiRect result = parent;
-    if (layout == GameUiChildLayout::Free)
-    {
-        result = {parent[0] + (element.anchor[0] * (1 - element.size[0]) + element.offset[0]) * parent[2],
-                  parent[1] + (element.anchor[1] * (1 - element.size[1]) + element.offset[1]) * parent[3],
-                  parent[2] * element.size[0], parent[3] * element.size[1]};
-    }
-    else
-    {
-        std::size_t count = 0;
-        std::size_t before = 0;
-        for (std::size_t sibling = 0; sibling < a_nodes.size(); ++sibling)
-        {
-            if (a_nodes[sibling].parent == node.parent)
-            {
-                ++count;
-                before += sibling < a_index ? 1u : 0u;
-            }
-        }
-        const std::size_t axis = layout == GameUiChildLayout::Horizontal ? 0u : 1u;
-        const float spacing = a_nodes[*node.parent].element.spacing;
-        const float gap = count > 1 ? parent[axis + 2] * spacing / static_cast<float>(count - 1) : 0.0f;
-        const float slot = count > 1 ? parent[axis + 2] * (1.0f - spacing) / static_cast<float>(count)
-                                     : parent[axis + 2];
-        result[axis] += (slot + gap) * static_cast<float>(before);
-        result[axis + 2] = slot;
-    }
-    node.rect = bound_to_screen(result);
-    return *node.rect;
-}
 
 /// @brief Active な Element を集め、最も近い UI 親と確定した矩形を保持する
 [[nodiscard]] Result<std::vector<UiNode>> arrange_ui(World &a_world, std::size_t *a_requestedWidgets = nullptr)
@@ -130,7 +78,7 @@ struct UiNode final
         }
         for (std::size_t index = 0; index < nodes.size(); ++index)
         {
-            (void)arrange(nodes, index);
+            (void)arrange_game_ui(nodes, index);
         }
         if (a_requestedWidgets)
         {
@@ -196,7 +144,7 @@ Result<std::vector<GameUiWidget>> extract_game_ui(World &a_world)
 }
 
 Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::optional<EntityHandle> &a_capture,
-                            std::size_t *a_requestedWidgets)
+                            std::size_t *a_requestedWidgets, GameUiFocus *a_focus)
 {
     auto layout = arrange_ui(a_world, a_requestedWidgets);
     if (!layout.has_value())
@@ -225,6 +173,55 @@ Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::
     const auto pressed = a_input.isCaptured && !a_input.didReset && a_input.hasPointerPress &&
                          a_input.was_pressed(GameMouseButton::Left)
         ? find(a_input.pointerPressX, a_input.pointerPressY) : std::nullopt;
+    // フォーカスは表示中かつ操作できる Entity に限定する。Scene の破棄後に古い世代を残さない
+    auto pressed_key = [&](GameKey a_key)
+    {
+        if (!a_focus || !a_input.isCaptured || a_input.didReset || !a_input.was_pressed(a_key))
+        {
+            return false;
+        }
+        a_focus->captured[static_cast<std::size_t>(a_key)] = true;
+        return true;
+    };
+    if (a_focus)
+    {
+        if (!a_input.isCaptured || a_input.didReset)
+        {
+            *a_focus = {};
+        }
+        else
+        {
+            if (a_input.was_pressed(GameMouseButton::Left))
+            {
+                a_focus->selected = pressed;
+            }
+            std::array<EntityHandle, k_maxGameUiWidgets> controls{};
+            std::size_t count = 0;
+            for (const auto &node : nodes)
+            {
+                if (is_interactive(node.element.kind) && valid_game_ui_rect(*node.rect))
+                {
+                    controls[count++] = node.entity;
+                }
+            }
+            std::size_t index = 0;
+            while (index < count && controls[index] != a_focus->selected)
+            {
+                ++index;
+            }
+            if (index == count)
+            {
+                a_focus->selected.reset();
+            }
+            if (count && pressed_key(GameKey::Tab))
+            {
+                const auto reverse = a_input.is_down(GameKey::LeftShift) || a_input.is_down(GameKey::RightShift);
+                const auto previous = index == 0 ? count - 1 : index - 1;
+                const auto next = index + 1 >= count ? 0 : index + 1;
+                a_focus->selected = controls[reverse ? previous : next];
+            }
+        }
+    }
     bool consumed = false;
     for (const auto &node : nodes)
     {
@@ -234,19 +231,25 @@ Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::
             return Result<bool>::failure(*component.try_error());
         }
         auto &ui = **component.try_value();
-        ui.isHovered = hovered == node.entity;
+        const bool focused = a_focus && a_focus->selected == node.entity;
+        ui.isHovered = hovered == node.entity || focused;
         const bool isPressed = pressed == node.entity;
+        // 同時押しでも両方の入力を UI 側で消費する
+        const bool canActivate = focused && node.element.kind != GameUiElementKind::Slider;
+        const bool enter = canActivate && pressed_key(GameKey::Enter);
+        const bool space = canActivate && pressed_key(GameKey::Space);
+        const bool activate = enter || space;
         switch (node.element.kind)
         {
         case GameUiElementKind::Button:
-            ui.value = isPressed ? 1.0f : 0.0f;
+            ui.value = (isPressed || activate) ? 1.0f : 0.0f;
             consumed = consumed || isPressed;
             break;
         case GameUiElementKind::Checkbox:
-            if (isPressed)
+            if (isPressed || activate)
             {
                 ui.value = ui.value >= 0.5f ? 0.0f : 1.0f;
-                consumed = true;
+                consumed = consumed || isPressed;
             }
             break;
         case GameUiElementKind::Slider:
@@ -254,11 +257,18 @@ Result<bool> update_game_ui(World &a_world, const GameInputFrame &a_input, std::
             {
                 a_capture = node.entity;
             }
-            if ((isPressed || a_capture == node.entity) && (*node.rect)[2] > 0)
+            if ((isPressed || (a_capture == node.entity && a_input.hasPointer)) && (*node.rect)[2] > 0)
             {
                 const auto x = isPressed ? a_input.pointerPressX : a_input.pointerX;
                 ui.value = std::clamp((x - (*node.rect)[0]) / (*node.rect)[2], 0.0f, 1.0f);
                 consumed = true;
+            }
+            else if (focused)
+            {
+                constexpr float k_step = 0.05f;
+                const float positive = pressed_key(GameKey::Right) ? k_step : 0.0f;
+                const float negative = pressed_key(GameKey::Left) ? k_step : 0.0f;
+                ui.value = std::clamp(ui.value + positive - negative, 0.0f, 1.0f);
             }
             break;
         default:

@@ -46,7 +46,6 @@ namespace
 constexpr std::size_t k_maxModelSourceBytes = 64 * 1024 * 1024;
 constexpr std::size_t k_maxTextureSourceBytes = 64 * 1024 * 1024;
 constexpr std::size_t k_maxMtlBytes = 1024 * 1024;
-constexpr std::size_t k_maxMaterialBytes = 4096;
 constexpr std::size_t k_maxVertices = 1'000'000;
 constexpr std::size_t k_maxIndices = 3'000'000;
 constexpr std::size_t k_maxSceneMaterials = 4096;
@@ -1558,7 +1557,7 @@ Result<ModelMaterialSlot> plan_material(
     std::optional<std::vector<std::byte>> original;
     if (registered)
     {
-        auto bytes = a_files.read_all(registered->source, k_maxMaterialBytes);
+        auto bytes = a_files.read_all(registered->source, k_maxMaterialAssetBytes);
         if (!bytes.has_value())
         {
             return SlotResult::failure(*bytes.try_error());

@@ -57,7 +57,10 @@
 #include "EditorAssetBrowser.h"
 #include "EditorAssetWorkspace.h"
 #include "EditorDiagnostics.h"
+#include "EditorControllerFiles.h"
 #include "EditorEditingState.h"
+#include "EditorNavigationModels.h"
+#include "PlayVisuals.h"
 #include "EditorGameSettings.h"
 #include "EditorGitHead.h"
 #include "EditorInputSettings.h"
@@ -1073,6 +1076,8 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
             auto started = m_editing->play->start_debug(a_scene, m_editing->gameDisplay.active, hardware_status());
             if (started.has_value())
             {
+                m_editing->end_material_preview();
+                m_editing->playHierarchy.begin(candidate, m_editing->application->document().selected_object_id());
                 m_editing->playScene = std::move(candidate);
                 m_editing->playParents = std::move(playParents);
             }
@@ -1180,6 +1185,9 @@ Result<void> EditorHost::apply_project_change()
     editing.dataTables.clear();
     editing.audioClips.clear();
     editing.textures.clear();
+    editing.animationControllers.clear();
+    editing.changedControllers.clear();
+    editing.previewMaterial.reset();
     editing.materialAssets.clear();
     editing.models.clear();
     editing.meshBounds = std::move(m_pendingProject->meshBounds);
@@ -1619,7 +1627,7 @@ Result<void> EditorHost::shutdown()
         m_editing->previewAudio.reset();
     }
     auto windows = m_windows.shutdown();
-    if (!windows.has_value())
+    if (!windows.has_value() && m_windows.has_pending_shutdown())
     {
         return windows;
     }
@@ -1628,7 +1636,15 @@ Result<void> EditorHost::shutdown()
     {
         auto stopped = m_editing->application ? m_editing->application->shutdown() : Result<void>::success();
         m_editing.reset();
-        return !stopped.has_value() ? std::move(stopped) : !build.has_value() ? std::move(build) : std::move(ide);
+        if (windows.has_value() && !stopped.has_value())
+        {
+            return stopped;
+        }
+    }
+    // GPU 喪失の診断は Preview World の解放後にも呼び出し元へ返す
+    if (!windows.has_value())
+    {
+        return windows;
     }
     return !build.has_value() ? std::move(build) : std::move(ide);
 }
@@ -1884,7 +1900,13 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 return audio_frame_count(*m_windows.file_system(), a_asset);
             };
             context.textures = m_editing->textures;
+            context.animationControllers = m_editing->animationControllers;
+            if (auto *navigationFiles = m_windows.file_system())
+            {
+                context.navigationModel = make_navigation_model_lookup(*m_editing, *navigationFiles);
+            }
             context.materialAssets = m_editing->materialAssets;
+            context.isPreviewingMaterial = m_editing->previewMaterial.has_value();
             if (m_editing->assetCatalog)
             {
                 context.effects = m_editing->assetCatalog->effects();
@@ -1977,6 +1999,23 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.script.droppedLogs = m_editing->play->dropped_logs();
                 context.playSessionId = m_editing->play->session_id();
                 context.playScene = m_editing->playScene ? &*m_editing->playScene : nullptr;
+                if (context.isPlaying && context.playScene)
+                {
+                    context.playSelection = m_editing->playHierarchy.selection;
+                    context.playGroups = m_editing->playHierarchy.groups;
+                    context.playParents = m_editing->playParents;
+                    if (const auto *snapshot = m_editing->play->view_snapshot())
+                    {
+                        context.isMainCameraMissing = !snapshot->render.camera;
+                        context.playRender = &snapshot->render;
+                    }
+                    if (const auto &sky = context.playScene->skybox;
+                        sky && sky->textureAssetId == m_editing->skyboxTextureId)
+                    {
+                        context.hasUnavailableIbl = (sky->isDiffuseIblEnabled && !m_editing->skyboxDiffuseIbl) ||
+                                                    (sky->isSpecularIblEnabled && !m_editing->skyboxSpecularIbl);
+                    }
+                }
             }
             if (m_editing->sceneViewCamera)
             {
@@ -2032,7 +2071,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 {
                     const auto parents = context.isPlaying
                         ? std::span<const std::optional<std::size_t>>(m_editing->playParents) : document.scene().parents();
-                    auto selected = scene_view_selected_object(*scene, parents, document.selected_object_id());
+                    auto selected = scene_view_selected_object(*scene, parents,
+                        context.playSelection.value_or(document.selected_object_id()));
                     if (selected)
                     {
                         context.sceneViewSelection = selected->selection;
@@ -2283,7 +2323,8 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             // 編集中は天候だけを進め、スキンやゲームの再生時刻から切り離す
             views.weatherTimeSeconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - m_editing->weatherStart).count();
-            const bool includeObjectIds = views.postProcess.needs_motion() ||
+            const bool includeObjectIds = (m_editing->ui && m_editing->ui->has_animation_preview()) ||
+                views.postProcess.needs_motion() ||
                 viewVisibility.sceneDisplay == SceneDisplay::Motion || viewVisibility.sceneDisplay == SceneDisplay::EntityId ||
                 (viewVisibility.isSceneVisible &&
                 (viewVisibility.showSceneGizmos || viewVisibility.showSceneBones || scenePick.has_value() ||
@@ -2300,6 +2341,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 return Result<void>::failure(*snapshot.try_error());
             }
             frameScene = snapshot.take_value();
+            if (m_editing->ui)
+            {
+                m_editing->ui->apply_animation_preview(frameScene);
+            }
             hasFrameScene = true;
         }
         if (m_hasSceneView && views.isPrimaryVisible && m_editing)
@@ -2345,6 +2390,11 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 if (!refreshed.has_value())
                 {
                     m_editing->error = refreshed.try_error()->operation;
+                }
+                if (isPlayActive && m_editing->playScene)
+                {
+                    resolve_play_visuals(*m_editing->playScene, m_editing->playObjectIndices, frameScene,
+                        [&](const auto &a_object) { return m_editing->registeredRenderAssets.contains(a_object); });
                 }
                 // 制作中に参照先が消えても、未登録の資源を GPU に渡さず既定の形状・色で編集を維持する
                 for (auto *emitters : {&frameScene.effectEmitters, &views.effectPreviewEmitters})
@@ -2475,6 +2525,14 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             auto &app = *m_editing->application;
             const auto applyPick = [&](std::string_view a_id, bool a_toggle)
             {
+                if (isPlayActive)
+                {
+                    if (a_id.empty() || m_editing->playObjectIndices.contains(std::string(a_id)))
+                    {
+                        m_editing->playHierarchy.selection = a_id;
+                    }
+                    return;
+                }
                 if (!a_id.empty() || !a_toggle)
                 {
                     const auto mode = a_toggle ? EditorSelectionMode::Toggle : EditorSelectionMode::Replace;
@@ -2552,8 +2610,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                                                  : &document.scene().descriptor();
                 const auto parents = isPlayActive
                     ? std::span<const std::optional<std::size_t>>(m_editing->playParents) : document.scene().parents();
-                const SceneViewDebugScene debugScene{scene, parents, document.selected_object_id(),
-                                                     document.secondary_selection()};
+                const SceneViewDebugScene debugScene{
+                    scene, parents,
+                    isPlayActive ? std::string_view(m_editing->playHierarchy.selection) : document.selected_object_id(),
+                    isPlayActive ? std::span<const std::string>{} : document.secondary_selection()};
                 if (viewVisibility.showSceneGizmos)
                 {
                     auto debug = build_scene_view_debug(views, frameScene, debugScene, m_editing->meshBounds,
@@ -2743,12 +2803,24 @@ Result<bool> EditorHost::save_editor_scene(bool a_chooseFile, bool a_confirmed)
     {
         return Result<bool>::failure({ErrorCategory::InvalidState, "EditorGit.reload_pending"});
     }
+    // 入力中の値は Scene の Undo と一緒に扱い、明示保存で共有用のファイルに出力する
+    if (m_project && !editing.changedControllers.empty())
+    {
+        auto stored = controller_files::save(*m_windows.file_system(), m_project->content_directory(),
+                                             app.document().scene().descriptor(), editing.changedControllers,
+                                             editing.animationControllers);
+        if (!stored.has_value())
+        {
+            return Result<bool>::failure(*stored.try_error());
+        }
+    }
     // 保存 Dialog は FOS_OVERWRITEPROMPT で既存 File の置換を確認済み
     auto saved = app.save_scene(*m_windows.file_system(), *destination, useFileDialog || (needsConfirmation && a_confirmed));
     if (!saved.has_value())
     {
         return Result<bool>::failure(*saved.try_error());
     }
+    editing.changedControllers.clear();
     clear_owned_scene_recovery();
     // 通常の保存成否は公開成功で判定し、電源断耐性の保証と混同しない
     editing.notice = app.document().is_prefab()
@@ -3022,6 +3094,7 @@ Result<void> EditorHost::execute_document_change(DocumentChangeKind a_kind, cons
     if (changed.has_value())
     {
         clear_owned_scene_recovery();
+        editing.changedControllers.clear();
         editing.needsRenderAssetRefresh = true;
         editing.sceneViewCamera.reset();
         editing.lastSurface.reset();
@@ -3524,10 +3597,20 @@ Result<void> EditorHost::refresh_editor_assets()
         m_editing->dataTables.assign(catalog.try_value()->tables().begin(), catalog.try_value()->tables().end());
         const auto audioClips = catalog.try_value()->audio_clips();
         m_editing->audioClips.assign(audioClips.begin(), audioClips.end());
+        if (m_editing->changedControllers.empty())
+        {
+            auto definitions = controller_files::load(files, m_project->content_directory());
+            if (!definitions.has_value())
+            {
+                return Result<void>::failure(*definitions.try_error());
+            }
+            m_editing->animationControllers = definitions.take_value();
+        }
         const auto textures = catalog.try_value()->textures();
         m_editing->textures.assign(textures.begin(), textures.end());
         const auto materialAssets = catalog.try_value()->materials();
         m_editing->materialAssets.assign(materialAssets.begin(), materialAssets.end());
+        m_editing->previewMaterial.reset();
         m_editing->models = std::move(models);
         m_editing->needsRenderAssetRefresh |= m_editing->assetCatalog != nullptr;
         m_editing->previewAudio.reset();
@@ -3612,7 +3695,7 @@ Result<void> EditorHost::refresh_render_assets(std::span<const RenderObjectData>
         editing.requestedRenderAssets = requested_asset_ids(a_objects, a_decals, a_effects);
         auto cache = editing.textureCache;
         auto decoded = load_project_assets(*m_windows.file_system(), *editing.assetCatalog, &cache, {}, a_objects,
-                                           a_effects, a_decals);
+                                           a_effects, a_decals, editing.previewMaterial ? &*editing.previewMaterial : nullptr);
         if (!decoded.has_value())
         {
             return Result<void>::failure(*decoded.try_error());
@@ -3851,6 +3934,8 @@ Result<void> EditorHost::start_play()
     auto started = m_editing->play->start(scene, m_editing->gameDisplay.active, hardware_status());
     if (started.has_value())
     {
+        m_editing->end_material_preview();
+        m_editing->playHierarchy.begin(candidate, m_editing->application->document().selected_object_id());
         m_editing->playScene = std::move(candidate);
         m_editing->playParents = std::move(playParents);
         if (m_editing->scripts)
@@ -3876,6 +3961,18 @@ PlayState EditorHost::play_state() const noexcept
 {
     return std::this_thread::get_id() == m_ownerId && m_editing && m_editing->play ? m_editing->play->state()
                                                                                    : PlayState::Idle;
+}
+
+PlayStopTrace EditorHost::play_stop_trace() const noexcept
+{
+    return std::this_thread::get_id() == m_ownerId && m_editing && m_editing->play ? m_editing->play->stop_trace()
+                                                                                   : PlayStopTrace{};
+}
+
+std::string_view EditorHost::play_error() const noexcept
+{
+    return std::this_thread::get_id() == m_ownerId && m_editing && m_editing->play ? m_editing->play->error()
+                                                                                   : std::string_view{};
 }
 
 std::span<const std::string> EditorHost::play_log_history() const noexcept
@@ -4052,6 +4149,7 @@ void EditorHost::poll_play()
     // Pose の表示値を実行側から更新する。SceneDocument / Preview World / 保存 Data は変更しない
     if (const auto *view = play.view_snapshot(); view && editing.playScene && editing.appliedViewTick != view->tick)
     {
+        editing.playHierarchy.synchronize(*view, *editing.playScene, editing.playParents, editing.playObjectIndices);
         if (editing.playObjectIndices.empty())
         {
             const auto &objects = editing.playScene->objects;
@@ -4081,6 +4179,7 @@ void EditorHost::poll_play()
     {
         editing.needsRenderAssetRefresh = true;
         editing.playScene.reset();
+        editing.playHierarchy = {};
         editing.playTextures.clear();
         editing.playObjectIndices.clear();
         editing.appliedViewTick.reset();
@@ -4536,6 +4635,28 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 editing.needsAssetRefresh = true;
                 return Result<void>::success();
             }
+            case EditorActionKind::EndMaterialPreview:
+                editing.end_material_preview();
+                return Result<void>::success();
+            case EditorActionKind::PreviewMaterial:
+            {
+                const auto found = std::ranges::find(editing.materialAssets, action.assetPath.utf8(),
+                    [](const MaterialAsset &a_material) { return a_material.source.utf8(); });
+                if (!can_open_project() || found == editing.materialAssets.end())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.preview_unavailable"});
+                }
+                auto preview = *found;
+                preview.baseColor = action.materialBaseColor;
+                preview.baseColorTexture = action.baseColorTexture;
+                preview.metallicRoughness = action.materialMetallicRoughness;
+                preview.metallicRoughnessTexture = action.metallicRoughnessTexture;
+                preview.alphaOverride = action.materialAlphaOverride;
+                preview.surface = action.materialSurface;
+                editing.previewMaterial = std::move(preview);
+                editing.needsRenderAssetRefresh = true;
+                return Result<void>::success();
+            }
             case EditorActionKind::CreateMaterial:
             case EditorActionKind::SetMaterialProperties:
             {
@@ -4693,6 +4814,13 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 }
                 return app->set_component_values(action.objectId, action.componentValues);
             }
+            case EditorActionKind::SetAudioMixer:
+                if (editing.play && editing.play->state() != PlayState::Idle &&
+                    editing.play->state() != PlayState::Stopped && editing.play->state() != PlayState::Failed)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.edit_locked"});
+                }
+                return app->set_audio_mixer(action.audioMixer);
             case EditorActionKind::SetSceneAmbientLight:
             {
                 if (editing.play && editing.play->state() == PlayState::Describing)
@@ -5285,6 +5413,54 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 return action.kind == EditorActionKind::AddComponent
                            ? app->add_component(action.objectId, action.component)
                            : app->remove_component(action.objectId, action.component);
+            case EditorActionKind::AddGameUi:
+            {
+                const auto *element = std::get_if<GameUiElement>(&action.componentValues);
+                if (!element)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.add_game_ui.type"});
+                }
+                auto added = app->add_game_ui(action.objectName, *element, action.parentObjectId);
+                return added.has_value() ? Result<void>::success() : Result<void>::failure(*added.try_error());
+            }
+            case EditorActionKind::ClearNavigationBake:
+                return app->set_navigation_bake({});
+            case EditorActionKind::BakeNavigation:
+            {
+                if (!m_windows.file_system() || app->document().is_prefab())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "Editor.navigation.scene"});
+                }
+                // 旧 Bake は生成・検査がすべて成功した後だけ置き換える
+                auto baked = bake_scene_navigation(app->document().scene().descriptor(),
+                                                   make_navigation_model_lookup(editing, *m_windows.file_system()));
+                if (!baked.has_value())
+                {
+                    return Result<void>::failure(*baked.try_error());
+                }
+                return app->set_navigation_bake(*baked.try_value());
+            }
+            case EditorActionKind::SetAnimationController:
+            {
+                const auto &before = app->document().scene().descriptor().objects;
+                const auto it = std::ranges::find(before, action.objectId, &SceneObjectDescriptor::objectId);
+                const bool publish = action.animationController &&
+                    (action.animationController->id.empty() ||
+                     (it != before.end() && it->mesh && it->mesh->controller &&
+                      it->mesh->controller->id == action.animationController->id));
+                auto result = app->set_animation_controller(action.objectId, action.animationController);
+                if (result.has_value() && publish)
+                {
+                    const auto &objects = app->document().scene().descriptor().objects;
+                    const auto changed = std::ranges::find(objects, action.objectId, &SceneObjectDescriptor::objectId);
+                    const auto &id = changed->mesh->controller->id;
+                    if (std::ranges::find(editing.changedControllers, id) == editing.changedControllers.end())
+                    {
+                        editing.changedControllers.push_back(id);
+                    }
+                }
+                return result;
+            }
             case EditorActionKind::AddCube:
             {
                 auto added = app->add_cube();
@@ -5308,6 +5484,16 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::SelectObject:
                 editing.pendingPick.reset();
                 editing.lastSurface.reset();
+                if (isPlaying)
+                {
+                    // Play の選択を編集 Document へ渡すと同名・同一 UUID の起動 Object を選んでしまう
+                    if (!action.objectId.empty() && !editing.playObjectIndices.contains(action.objectId))
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.scene_expired"});
+                    }
+                    editing.playHierarchy.selection = action.objectId;
+                    return Result<void>::success();
+                }
                 return app->select_object(action.objectId, action.selectionMode);
             case EditorActionKind::PickSceneObject:
                 // Camera ID も受け取り、描画 Mesh に当たらないクリックだけに使う

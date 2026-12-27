@@ -1,0 +1,3 @@
+formatVersion=2
+script.sample.Motion=Motion.cs
+registration.sample.Motion=MotionBehaviour

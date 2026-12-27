@@ -11,6 +11,7 @@
 
 #include <ECS/ECSManager.h>
 #include <Foundation/DisplaySettings.h>
+#include <Foundation/EffectEvent.h>
 #include <Foundation/GameInput.h>
 #include <Foundation/Hardware.h>
 #include <RenderData/GameUi.h>
@@ -43,6 +44,10 @@ struct ScriptSceneServices final
     std::function<Result<void>(SceneInstanceHandle, std::shared_ptr<const struct MaterialResource>)> retainMaterial;
     // 起動時と追加 Scene の双方で、実際に描画する Effect 定義から入力名を照合する
     std::function<Result<void>(std::string_view, std::string_view)> validateEffectParameter;
+    // 空 ID は取消。戻り値は以前の未完了要求を取り消したかどうか
+    std::function<Result<bool>(EntityHandle, SceneInstanceHandle, std::string_view)> replaceEffect;
+    // Model と Slot の交換要求を対象 Entity に紐付ける。借用文字列は呼び出し中のみ有効
+    std::function<Result<std::uint32_t>(EntityHandle, SceneInstanceHandle, std::int32_t, std::uint32_t, std::string_view)> visualAsset;
 };
 
 /// @brief Host が Session 終了まで所有する。World Owner の更新と更新の間でのみ Host が読み戻す
@@ -76,6 +81,12 @@ class IScriptSaveStorage
     [[nodiscard]] virtual Result<bool> save(std::uint32_t a_slot, std::span<const std::byte> a_data) = 0;
     /// @brief 未保存なら false を返す
     [[nodiscard]] virtual Result<bool> remove(std::uint32_t a_slot) = 0;
+    /// @brief Project の既定値を保ち Session の操作割当だけを差し替える
+    [[nodiscard]] virtual Result<void> input_profile(InputProfileOperation, std::uint32_t,
+                                                      const InputActionMap &, InputActionMap &)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.input_profile.unavailable"});
+    }
 };
 
 /// @brief Session が所有する物理機能を同じ World の Callback 中だけ借りる
@@ -138,6 +149,8 @@ class ScriptSystem final : public WorldSystem
     /// @brief 1 回の通過を同じ Entity の有効な Script だけへ登録順に届ける
     [[nodiscard]] Result<void> dispatch_animation_event(World &a_world, EntityHandle a_receiver,
                                                        std::uint32_t a_clip, std::uint32_t a_eventId);
+    /// @brief Effect と同じ実体で実行中の Script へ再生の結果を通知する
+    [[nodiscard]] Result<void> dispatch_effect_event(World &a_world, EntityHandle a_receiver, EffectEvent a_reason);
     /// @brief 更新後の接触を有効な双方の Script に通知する。World Owner 上の同じ固定 Tick から呼ぶ
     /// 借用する Event は呼出中だけ参照し、失敗は World の回収に委ねる
     [[nodiscard]] Result<void> dispatch_collision_events(World &a_world, std::span<const CollisionEvent> a_events);
@@ -163,6 +176,9 @@ class ScriptSystem final : public WorldSystem
                                             const ScriptPropertyValue &a_value, bool *a_startedSetter = nullptr);
 
   private:
+    /// @brief 共有する実行文脈で有効な購読先だけに通知する
+    [[nodiscard]] Result<void> dispatch_playback_event(World &a_world, EntityHandle a_receiver,
+                                                      std::uint32_t a_clip, std::uint32_t a_eventId, bool a_isEffect);
     std::unique_ptr<State> m_state;
 };
 

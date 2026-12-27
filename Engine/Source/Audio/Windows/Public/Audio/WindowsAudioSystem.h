@@ -10,6 +10,10 @@
 
 namespace cue
 {
+/// @brief 実デバイスを開かず、点音源を左右のスピーカーへ分配する係数を値で返す
+[[nodiscard]] Result<std::array<float, 2>> preview_windows_stereo(const AudioPose &a_listener,
+                                                                  const AudioEmitter &a_source);
+
 using AudioClipLoader = std::function<Result<AudioClip>(std::string_view, std::stop_token)>;
 using AudioDiagnostic = std::function<void(const Error &)>;
 

@@ -26,14 +26,18 @@
 #include <Foundation/CpuMemory.h>
 #include <Foundation/Utf8.h>
 #include <Foundation/Uuid.h>
+#include <RenderData/AnimationController.h>
+#include <Runtime/Components/AudioSourceComponent.h>
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/GameUiComponent.h>
+#include <Runtime/Components/NavigationComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
 
 #include "ScriptEffect.h"
+#include "ScriptVisual.h"
 
 namespace cue
 {
@@ -44,6 +48,10 @@ static_assert(static_cast<std::uint32_t>(CollisionPhase::Exit) == CUE_SCRIPT_COL
 static_assert(static_cast<std::uint32_t>(ScriptAudioBus::Master) == CUE_SCRIPT_AUDIO_MASTER);
 static_assert(static_cast<std::uint32_t>(ScriptAudioBus::Bgm) == CUE_SCRIPT_AUDIO_BGM);
 static_assert(static_cast<std::uint32_t>(ScriptAudioBus::Sfx) == CUE_SCRIPT_AUDIO_SFX);
+static_assert(static_cast<std::uint32_t>(AnimationParameterKind::Float) == CUE_SCRIPT_ANIMATION_FLOAT);
+static_assert(static_cast<std::uint32_t>(AnimationParameterKind::Int) == CUE_SCRIPT_ANIMATION_INT);
+static_assert(static_cast<std::uint32_t>(AnimationParameterKind::Bool) == CUE_SCRIPT_ANIMATION_BOOL);
+static_assert(static_cast<std::uint32_t>(AnimationParameterKind::Trigger) == CUE_SCRIPT_ANIMATION_TRIGGER);
 
 namespace
 {
@@ -172,6 +180,7 @@ struct ScriptSystem::State final
     std::uint64_t nextAssetRequest = 1;
     GameInputFrame input;
     InputActionMap inputActions;
+    InputActionMap defaultInputActions;
     bool sceneUiConsumedLeft = false;
     bool isLeftHeldByUi = false;
     std::vector<GameUiWidget> gameUi;
@@ -363,6 +372,38 @@ struct ScriptSystem::State final
         a_output->isCaptured = input.isCaptured ? 1u : 0u;
         return status(0);
     }
+    /// @brief Game View の外側やフォーカス喪失時は無効値を返し、古い座標を再利用しない
+    static CueScriptStatus CUE_SCRIPT_CALL read_pointer(void *a_context, CueScriptPointer *a_output) noexcept
+    {
+        if (!callback_world(a_context) || !a_output)
+        {
+            return status(1, "Script.pointer.arguments");
+        }
+        *a_output = {};
+        const auto &state = *static_cast<State *>(a_context);
+        const auto &input = state.input;
+        if (state.isUpdateCallback)
+        {
+            a_output->didReset = input.didReset ? 1u : 0u;
+            if (input.isCaptured && !input.didReset)
+            {
+                if (input.hasPointer)
+                {
+                    a_output->hasPointer = 1;
+                    a_output->x = input.pointerX;
+                    a_output->y = input.pointerY;
+                }
+                if (input.hasPointerPress && input.was_pressed(GameMouseButton::Left))
+                {
+                    a_output->hasPress = 1;
+                    a_output->pressX = input.pointerPressX;
+                    a_output->pressY = input.pointerPressY;
+                }
+            }
+        }
+        return status(0);
+    }
+
     /// @brief v18 以降の Script へ入力 Frame 内の Controller だけを固定幅で返す
     static CueScriptStatus CUE_SCRIPT_CALL read_gamepads(void *a_context, CueScriptGamepadInput *a_output,
                                                         std::uint32_t a_capacity) noexcept
@@ -1655,6 +1696,115 @@ struct ScriptSystem::State final
         });
     }
 
+    /// @brief 共有クリップの実体を触らず、World 更新後の音声同期で対象の変更だけを届ける
+    static CueScriptStatus CUE_SCRIPT_CALL control_audio_source(void *a_context, CueScriptEntity a_entity,
+                                                                std::uint32_t a_operation, float a_gain) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            auto found = a_world.get_component<AudioSourceComponent>(entity(a_entity));
+            if (!found.has_value())
+            {
+                return Result<void>::failure(*found.try_error());
+            }
+            auto &source = **found.try_value();
+            if (a_operation == 1 && !source.clipId.empty())
+            {
+                ++source.playGeneration;
+                source.isPlaying = true;
+            }
+            else if (a_operation == 2)
+            {
+                source.isPlaying = false;
+            }
+            else if (a_operation == 3 && a_gain >= 0.0f && a_gain <= 1.0f)
+            {
+                source.gain = a_gain;
+            }
+            else
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.audio_source.arguments"});
+            }
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 借用した構造体は同期呼出中に消費し、Component の値だけを変更する
+    static CueScriptStatus CUE_SCRIPT_CALL set_visual(void *a_context, CueScriptEntity a_entity,
+                                                      const CueScriptVisual *a_value) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            if (!a_value)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.visual.missing"});
+            }
+            return apply_visual(a_world, entity(a_entity), *a_value);
+        });
+    }
+
+    /// @brief 公開前の描画資源を Scene の所有者へ託し、GPU 完了まで旧描画を保持する
+    static CueScriptStatus CUE_SCRIPT_CALL visual_asset(void *a_context, CueScriptEntity a_entity,
+        std::int32_t a_slot, std::uint32_t a_operation, CueScriptString a_id, std::uint32_t *a_status) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        {
+            auto owner = a_world.scene_instance(entity(a_entity));
+            auto mesh = a_world.get_component<MeshRendererComponent>(entity(a_entity));
+            if (!a_status || (a_id.size && !a_id.data) || !owner.has_value() || !mesh.has_value() ||
+                !*mesh.try_value() || !a_state.sceneServices.visualAsset)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.visual.asset"});
+            }
+            auto result = a_state.sceneServices.visualAsset(entity(a_entity), *owner.try_value(), a_slot, a_operation,
+                a_id.size ? std::string_view(a_id.data, a_id.size) : std::string_view{});
+            if (!result.has_value())
+            {
+                return Result<void>::failure(*result.try_error());
+            }
+            *a_status = *result.try_value();
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 移動要求は Agent が属する Entity の現在の世代で受け付け、NavMesh 生成後に結果を確定する
+    static CueScriptStatus CUE_SCRIPT_CALL navigation(void *a_context, CueScriptEntity a_entity,
+        std::uint32_t a_operation, const float *a_goal, std::uint32_t *a_status) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            auto result = a_world.get_component<NavigationComponent>(entity(a_entity));
+            if (!result.has_value())
+            {
+                return Result<void>::failure(*result.try_error());
+            }
+            auto *component = *result.try_value();
+            if (!component || component->settings.role != NavigationRole::Agent || !a_status || a_operation > 2)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.navigation.agent"});
+            }
+            if (a_operation == 1)
+            {
+                if (!a_goal || !math::is_finite(math::float3{a_goal[0], a_goal[1], a_goal[2]}))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.navigation.goal"});
+                }
+                const math::float3 goal{a_goal[0], a_goal[1], a_goal[2]};
+                if (component->destination != goal || component->status != NavigationStatus::Moving)
+                {
+                    component->destination = goal;
+                    component->status = NavigationStatus::Pending;
+                }
+            }
+            else if (a_operation == 2)
+            {
+                component->status = NavigationStatus::Idle;
+            }
+            *a_status = static_cast<std::uint32_t>(component->status);
+            return Result<void>::success();
+        });
+    }
+
     /// @brief Dynamic Body の力を物理シミュレーションへ予約する
     static CueScriptStatus CUE_SCRIPT_CALL add_force(void *a_context, CueScriptEntity a_entity,
                                                      const float *a_value) noexcept
@@ -1739,6 +1889,48 @@ struct ScriptSystem::State final
                 a_state.display->settings = value;
                 ++a_state.display->revision;
             }
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 保存先と既定割当は Session 所有とし、ゲームコードからのパス指定を受け付けない
+    static CueScriptStatus CUE_SCRIPT_CALL input_profile(void *a_context, std::uint32_t a_operation,
+                                                         std::uint32_t a_player) noexcept
+    {
+        return save_call(a_context, [&](IScriptSaveStorage &a_saves)
+        {
+            auto &state = *static_cast<State *>(a_context);
+            return a_saves.input_profile(static_cast<InputProfileOperation>(a_operation), a_player,
+                                         state.defaultInputActions, state.inputActions);
+        });
+    }
+
+    /// @brief 表示値だけを World に移し、Scene の既定文言と Editor の履歴を変更しない
+    static CueScriptStatus CUE_SCRIPT_CALL set_ui_text(void *a_context, CueScriptEntity a_entity,
+                                                       CueScriptString a_text) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            if (a_text.size > k_maxGameUiTextBytes || (a_text.size && !a_text.data))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.set_ui_text.arguments"});
+            }
+            const std::string_view value(a_text.data ? a_text.data : "", a_text.size);
+            if (!is_valid_utf8_text(value) || value.find_first_of("\r\n") != std::string_view::npos)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.set_ui_text.utf8"});
+            }
+            auto component = a_world.get_component<GameUiComponent>(entity(a_entity));
+            if (!component.has_value())
+            {
+                return Result<void>::failure(*component.try_error());
+            }
+            auto &element = (*component.try_value())->element;
+            if (element.kind == GameUiElementKind::Canvas || element.kind == GameUiElementKind::Image)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.set_ui_text.kind"});
+            }
+            element.text.assign(value);
             return Result<void>::success();
         });
     }
@@ -1837,6 +2029,22 @@ struct ScriptSystem::State final
         return animation_call(a_context, a_target, [&](MeshRendererComponent &a_mesh, double)
         {
             return a_mesh.set_animation_speed(a_speed);
+        });
+    }
+
+    /// @brief 生の ABI 入力を縮小変換前に検査し、対象の Controller にだけ反映する
+    static CueScriptStatus CUE_SCRIPT_CALL set_animation_parameter(void *a_context, CueScriptEntity a_target,
+        CueScriptString a_name, std::uint32_t a_kind, double a_value) noexcept
+    {
+        if (!a_name.data || a_name.size == 0 || a_name.size > k_maxAnimationNameBytes ||
+            a_kind > CUE_SCRIPT_ANIMATION_TRIGGER)
+        {
+            return status(1, "Script.set_animation_parameter.arguments");
+        }
+        const std::string_view name(a_name.data, a_name.size);
+        return animation_call(a_context, a_target, [&](MeshRendererComponent &a_mesh, double)
+        {
+            return a_mesh.set_animation_parameter(name, static_cast<AnimationParameterKind>(a_kind), a_value);
         });
     }
 
@@ -2385,6 +2593,7 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         state->reportCallback = std::move(a_report);
         state->assets = a_assets;
         state->sceneServices = std::move(a_scenes);
+        state->defaultInputActions = a_inputActions;
         state->inputActions = std::move(a_inputActions);
         state->audioServices = std::move(a_audio);
         state->display = a_display;
@@ -2460,6 +2669,16 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
             // ABI 23 の変更は Module 側だけで、Engine 側の長さは 22 と同じ
             apiSize = offsetof(CueScriptEngineApi, list_save_slots);
         }
+        else if (version <= CUE_SCRIPT_ABI_VERSION_25)
+        {
+            // ABI 24 と 25 の末尾は同じ。新しい操作を後方に追加しても旧 DLL が要求する長さを保つ
+            apiSize = offsetof(CueScriptEngineApi, remove_slot) + sizeof(CueScriptEngineApi::remove_slot);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_26)
+        {
+            // 26 の DLL は visual_asset までの関数テーブルを要求する
+            apiSize = offsetof(CueScriptEngineApi, set_animation_parameter);
+        }
         state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
                          State::get_transform, State::set_transform, State::find_by_name, State::report,
                          State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
@@ -2476,7 +2695,9 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::set_animation_speed, State::physics_cast, State::overlap_box,
                          State::get_display_settings, State::set_display_settings, State::get_hardware_status,
                          State::control_effect, State::list_save_slots, State::load_slot, State::save_slot,
-                         State::remove_slot};
+                         State::remove_slot, State::read_pointer, State::input_profile, State::set_ui_text,
+                         State::navigation, State::control_audio_source, State::set_visual, State::visual_asset,
+                         State::set_animation_parameter};
         return SystemResult::success(std::make_unique<ScriptSystem>(CreateToken{}, std::move(state)));
     }
     catch (...)
@@ -2647,6 +2868,17 @@ Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_co
 Result<void> ScriptSystem::dispatch_animation_event(World &a_world, EntityHandle a_receiver,
                                                      std::uint32_t a_clip, std::uint32_t a_eventId)
 {
+    return dispatch_playback_event(a_world, a_receiver, a_clip, a_eventId, false);
+}
+
+Result<void> ScriptSystem::dispatch_effect_event(World &a_world, EntityHandle a_receiver, EffectEvent a_reason)
+{
+    return dispatch_playback_event(a_world, a_receiver, 0, static_cast<std::uint32_t>(a_reason), true);
+}
+
+Result<void> ScriptSystem::dispatch_playback_event(World &a_world, EntityHandle a_receiver, std::uint32_t a_clip,
+                                                  std::uint32_t a_eventId, bool a_isEffect)
+{
     auto owner = m_state->module->check_owner();
     if (!owner.has_value())
     {
@@ -2654,10 +2886,11 @@ Result<void> ScriptSystem::dispatch_animation_event(World &a_world, EntityHandle
     }
     if (m_state->world != &a_world || !m_state->isRunning || m_state->isBusy)
     {
-        return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.animation_event.lifecycle"});
+        return Result<void>::failure({ErrorCategory::InvalidState,
+            a_isEffect ? "ScriptSystem.effect_event.lifecycle" : "ScriptSystem.animation_event.lifecycle"});
     }
     const auto &api = m_state->module->api();
-    if (api.abiVersion <= CUE_SCRIPT_ABI_VERSION_22)
+    if (api.abiVersion <= (a_isEffect ? CUE_SCRIPT_ABI_VERSION_25 : CUE_SCRIPT_ABI_VERSION_22))
     {
         return Result<void>::success();
     }
@@ -2678,8 +2911,11 @@ Result<void> ScriptSystem::dispatch_animation_event(World &a_world, EntityHandle
             break;
         }
         State::CallbackScope scope(*m_state, a_world, record, true);
-        auto notified = checked(api.animation_event(api.context, record.token, &m_state->engine, entity(a_receiver),
-                                                   m_state->lastUpdate, a_clip, a_eventId));
+        auto notified = checked(a_isEffect ?
+            api.effect_event(api.context, record.token, &m_state->engine, entity(a_receiver),
+                             m_state->lastUpdate, a_eventId) :
+            api.animation_event(api.context, record.token, &m_state->engine, entity(a_receiver),
+                                m_state->lastUpdate, a_clip, a_eventId));
         if (!notified.has_value())
         {
             return notified;

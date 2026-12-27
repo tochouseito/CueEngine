@@ -14,6 +14,12 @@ namespace cue::dx12
 {
 class DX12FrameGraphCache;
 
+/// @brief 所有元の Device が喪失を確定した場合だけ、停止時に未完了の GPU 資源を破棄できる
+[[nodiscard]] inline bool is_device_removed(ID3D12Device *a_device) noexcept
+{
+    return a_device && FAILED(a_device->GetDeviceRemovedReason());
+}
+
 /// @brief Device 作成時に優先する Adapter の種類
 enum class AdapterSelection
 {

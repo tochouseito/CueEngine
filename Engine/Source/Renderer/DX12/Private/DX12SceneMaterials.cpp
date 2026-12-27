@@ -1,6 +1,7 @@
 #include "DX12SceneMaterials.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <initializer_list>
@@ -98,6 +99,30 @@ void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D
     a_list.ResourceBarrier(1, &barrier);
 }
 
+/// @brief Mip 数の上位 24 bit に命令ヘッダーの絶対位置を記録する。0 は固定入力のみ
+[[nodiscard]] Result<void> append_material_program(SceneMaterialSet &a_set, const MaterialProgram &a_program,
+                                                   std::size_t a_recordCount)
+{
+    using R = Result<void>;
+    constexpr std::size_t k_registersPerRecord = sizeof(SceneMaterialRecord) / 16;
+    const std::uint64_t first = a_recordCount * k_registersPerRecord + a_set.programData.size();
+    if (first > 0x00ffffffu)
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.program_offset"});
+    }
+    auto &record = a_set.values.back();
+    record.textureLevels |= static_cast<std::uint32_t>(first << 8);
+    a_set.programData.push_back({a_program.count, 0, 0, 0});
+    a_set.programData.push_back(a_program.outputs);
+    for (const auto &op : std::span(a_program.instructions).first(a_program.count))
+    {
+        a_set.usesMaterialTime |= op.op == MaterialOperation::Time;
+        a_set.programData.push_back({static_cast<std::uint32_t>(op.op), op.a, op.b, op.c});
+        a_set.programData.push_back(std::bit_cast<std::array<std::uint32_t, 4>>(op.value));
+    }
+    return R::success();
+}
+
 /// @brief Material レコードの新しい世代を転送可能な状態にする
 [[nodiscard]] Result<void> prepare_records(ID3D12Device &a_device, SceneMaterialSet &a_materials,
                                           SceneMaterialTransfer &a_transfer)
@@ -105,16 +130,26 @@ void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D
     using R = Result<void>;
     // Root SRV が読む連続レコード用に、新しい Default Buffer と転送元の Upload Buffer を用意する
     const auto bytes = std::as_bytes(std::span{a_materials.values});
-    auto destination = DX12GpuResource::create_buffer(a_device, {bytes.size()}, L"CueEngine Material Table");
+    const auto program = std::as_bytes(std::span{a_materials.programData});
+    const auto size = bytes.size() + program.size();
+    auto destination = DX12GpuResource::create_buffer(a_device, {size}, L"CueEngine Material Table");
     if (!destination.has_value())
         return R::failure(*destination.try_error());
-    auto staging = DX12GpuResource::create_buffer(a_device, {bytes.size(), GpuMemoryUsage::Upload},
+    auto staging = DX12GpuResource::create_buffer(a_device, {size, GpuMemoryUsage::Upload},
                                                   L"CueEngine Material Table Upload");
     if (!staging.has_value())
         return R::failure(*staging.try_error());
     auto written = (*staging.try_value())->write(0, bytes);
     if (!written.has_value())
         return written;
+    if (!program.empty())
+    {
+        auto appended = (*staging.try_value())->write(bytes.size(), program);
+        if (!appended.has_value())
+        {
+            return appended;
+        }
+    }
     a_materials.records = destination.take_value();
     a_transfer.staging = staging.take_value();
     return R::success();
@@ -245,6 +280,10 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
             {
                 return R::failure({ErrorCategory::InvalidState, "SceneMaterials.prepare.cancelled"});
             }
+            if (material.program && !is_valid_material_program(*material.program))
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "SceneMaterials.program:" + material.assetId});
+            }
             if (material.assetId.empty() || !std::ranges::all_of(material.baseColor, [](float a_value)
                 { return std::isfinite(a_value) && a_value >= 0.0f && a_value <= 1.0f; }) ||
                  (material.metallicRoughness && !is_valid_metallic_roughness(*material.metallicRoughness)) ||
@@ -299,7 +338,9 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
         materials->values.push_back({{1, 1, 1, 1}, 0});
         for (const auto &material : a_materials)
         {
-            const bool hasMetallicRoughness = material.metallicRoughness.has_value() ||
+            const bool hasPbrOutput = material.program &&
+                (material.program->outputs[1] != k_noMaterialInput || material.program->outputs[2] != k_noMaterialInput);
+            const bool hasMetallicRoughness = hasPbrOutput || material.metallicRoughness.has_value() ||
                 material.layers.anisotropy != 0.0f || material.layers.clearCoat > 0.0f || material.layers.sheen > 0.0f;
             const auto binding = hasMetallicRoughness
                 ? 1 + texture_index(*materials->textures, material.metallicRoughnessTexture) : 0;
@@ -316,11 +357,20 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
                                           texture_index(*materials->textures, material.anisotropyTexture),
                                           texture_index(*materials->textures, material.coatNormalTexture),
                                           extent, texture ? texture->mipCount : 0u});
+            if (material.program && material.program->count)
+            {
+                auto appended = append_material_program(*materials, *material.program, a_materials.size() + 1);
+                if (!appended.has_value())
+                {
+                    return R::failure(*appended.try_error());
+                }
+            }
             materials->hasMetallicRoughness |= hasMetallicRoughness;
             materials->hasMasked |= material.alpha.mode == MaterialAlphaMode::Masked;
         }
 
-        const bool recordsChanged = !a_previous || a_previous->values != materials->values;
+        const bool recordsChanged = !a_previous || a_previous->values != materials->values ||
+                                    a_previous->programData != materials->programData;
         if (!recordsChanged)
         {
             if (a_previous->textures == materials->textures && a_previous->ids == materials->ids)
@@ -338,7 +388,8 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
             if (recordsChanged)
             {
                 auto reservation = SceneUploadReservation::create(a_budget,
-                    materials->values.size() * sizeof(SceneMaterialRecord));
+                    materials->values.size() * sizeof(SceneMaterialRecord) +
+                    std::as_bytes(std::span{materials->programData}).size());
                 if (!reservation.has_value())
                 {
                     return R::failure(std::move(*reservation.try_error()));

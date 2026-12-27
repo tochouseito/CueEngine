@@ -199,6 +199,17 @@ Result<void> GameObject::play_sound(std::string_view a_clipId, float a_gain) con
     return script_result(m_api.play_sound(m_api.context, borrow(a_clipId), a_gain));
 }
 
+Result<void> GameObject::control_audio_source(std::uint32_t a_operation, float a_gain) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, control_audio_source) +
+                          sizeof(CueScriptEngineApi::control_audio_source);
+    if (m_api.structSize < k_end || !m_api.control_audio_source)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.audio_source.unavailable"});
+    }
+    return script_result(m_api.control_audio_source(m_api.context, m_entity, a_operation, a_gain));
+}
+
 Result<void> GameObject::set_audio_volume(ScriptAudioBus a_bus, float a_volume) const
 {
     constexpr auto k_fieldEnd =
@@ -316,6 +327,24 @@ Result<void> GameObject::set_animation_speed(float a_speed) const
     return script_result(m_api.set_animation_speed(m_api.context, m_entity, a_speed));
 }
 
+Result<void> GameObject::set_animation_parameter(std::string_view a_name, CueScriptAnimationParameterKind a_kind,
+                                                 double a_value) const
+{
+    constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, set_animation_parameter) +
+                                sizeof(CueScriptEngineApi::set_animation_parameter);
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_26 || m_api.structSize < k_fieldEnd ||
+        !m_api.set_animation_parameter)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.set_animation_parameter.unavailable"});
+    }
+    if (a_name.empty() || a_name.size() > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.set_animation_parameter.name"});
+    }
+    return script_result(m_api.set_animation_parameter(m_api.context, m_entity, borrow(a_name),
+                                                        static_cast<std::uint32_t>(a_kind), a_value));
+}
+
 Result<void> GameObject::set_animation_playing(bool a_playing) const
 {
     constexpr auto k_fieldEnd = offsetof(CueScriptEngineApi, set_animation_playing) +
@@ -424,6 +453,104 @@ Result<float> GameObject::ui_value() const
     float output = 0.0f;
     auto read = script_result(m_api.get_ui_value(m_api.context, m_entity, &output));
     return read.has_value() ? Result<float>::success(output) : Result<float>::failure(*read.try_error());
+}
+
+Result<void> GameObject::set_visual(const CueScriptVisual &a_visual) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, set_visual) + sizeof(CueScriptEngineApi::set_visual);
+    if (m_api.structSize < k_end || !m_api.set_visual)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.set_visual.unavailable"});
+    }
+    return script_result(m_api.set_visual(m_api.context, m_entity, &a_visual));
+}
+
+Result<void> GameObject::set_point_light(math::float3 a_color, float a_intensity, float a_range) const
+{
+    return set_visual({CUE_VISUAL_POINT, {a_color.x, a_color.y, a_color.z}, {}, {}, a_intensity, a_range});
+}
+
+Result<void> GameObject::set_directional_light(math::float3 a_color, float a_intensity) const
+{
+    return set_visual({CUE_VISUAL_DIRECTIONAL, {a_color.x, a_color.y, a_color.z}, {}, {}, a_intensity});
+}
+
+Result<void> GameObject::set_spot_light(math::float3 a_color, float a_intensity, float a_range,
+                                        float a_inner, float a_outer) const
+{
+    return set_visual({CUE_VISUAL_SPOT, {a_color.x, a_color.y, a_color.z}, {}, {}, a_intensity, a_range,
+                       a_inner, a_outer});
+}
+
+Result<void> GameObject::set_line(math::float3 a_start, math::float3 a_end, math::float3 a_color, float a_alpha) const
+{
+    return set_visual({CUE_VISUAL_LINE, {a_color.x, a_color.y, a_color.z, a_alpha}, {a_start.x, a_start.y, a_start.z},
+                       {a_end.x, a_end.y, a_end.z}});
+}
+
+Result<int> GameObject::visual_asset(int a_slot, CueScriptReplacement a_operation, std::string_view a_id) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, visual_asset) + sizeof(CueScriptEngineApi::visual_asset);
+    if (m_api.structSize < k_end || !m_api.visual_asset)
+    {
+        return Result<int>::failure({ErrorCategory::InvalidState, "Script.visual_asset.unavailable"});
+    }
+    if (a_slot < -1 || a_id.size() > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return Result<int>::failure({ErrorCategory::InvalidArgument, "Script.visual_asset.arguments"});
+    }
+    std::uint32_t value = 0;
+    auto call = script_result(m_api.visual_asset(m_api.context, m_entity, a_slot, a_operation, borrow(a_id), &value));
+    return call.has_value() ? Result<int>::success(static_cast<int>(value)) : Result<int>::failure(*call.try_error());
+}
+
+Result<int> GameObject::replace_model(const ModelRef &a_model) const
+{
+    return visual_asset(-1, CUE_VISUAL_REPLACE, a_model.id);
+}
+
+Result<int> GameObject::model_status() const
+{
+    return visual_asset(-1, CUE_VISUAL_STATUS);
+}
+
+Result<int> GameObject::cancel_model_change() const
+{
+    return visual_asset(-1, CUE_VISUAL_CANCEL);
+}
+
+Result<int> GameObject::set_material_slot(int a_slot, const MaterialRef &a_material) const
+{
+    return visual_asset(a_slot < 0 ? -2 : a_slot, CUE_VISUAL_REPLACE, a_material.id);
+}
+
+Result<int> GameObject::clear_material_slot(int a_slot) const
+{
+    return visual_asset(a_slot < 0 ? -2 : a_slot, CUE_VISUAL_CLEAR);
+}
+
+Result<int> GameObject::material_slot_status(int a_slot) const
+{
+    return visual_asset(a_slot < 0 ? -2 : a_slot, CUE_VISUAL_STATUS);
+}
+
+Result<int> GameObject::cancel_material_slot_change(int a_slot) const
+{
+    return visual_asset(a_slot < 0 ? -2 : a_slot, CUE_VISUAL_CANCEL);
+}
+
+Result<std::uint32_t> GameObject::navigation(std::uint32_t a_operation, float a_x, float a_y, float a_z) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, navigation) + sizeof(CueScriptEngineApi::navigation);
+    if (m_api.structSize < k_end || !m_api.navigation)
+    {
+        return Result<std::uint32_t>::failure({ErrorCategory::InvalidState, "Script.navigation.unavailable"});
+    }
+    const float target[]{a_x, a_y, a_z};
+    std::uint32_t status = 0;
+    auto called = script_result(m_api.navigation(m_api.context, m_entity, a_operation, target, &status));
+    return called.has_value() ? Result<std::uint32_t>::success(status)
+                              : Result<std::uint32_t>::failure(*called.try_error());
 }
 
 Result<void> GameObject::set_ui_value(float a_value) const
@@ -700,6 +827,33 @@ Result<void> GameObject::report(std::uint32_t a_severity, std::string_view a_tex
     return script_result(m_api.report(m_api.context, a_severity, borrow(a_text)));
 }
 
+/// @brief 旧 ABI の場合は未対応とし、異なる長さのテーブルを参照しない
+Result<void> GameObject::set_ui_text(std::string_view a_text) const
+{
+    if (a_text.size() > (std::numeric_limits<std::uint32_t>::max)())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.set_ui_text.size"});
+    }
+    constexpr auto k_end = offsetof(CueScriptEngineApi, set_ui_text) + sizeof(CueScriptEngineApi::set_ui_text);
+    if (m_api.structSize < k_end || !m_api.set_ui_text)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.set_ui_text.unavailable"});
+    }
+    return script_result(m_api.set_ui_text(m_api.context, m_entity, borrow(a_text)));
+}
+
+/// @brief ファイルの扱いをゲーム側に公開せず、失敗したときは元の入力を保つ
+Result<void> GameObject::input_profile(InputProfileOperation a_operation, std::uint32_t a_player) const
+{
+    constexpr auto k_end = offsetof(CueScriptEngineApi, input_profile) + sizeof(CueScriptEngineApi::input_profile);
+    if (m_api.structSize < k_end || !m_api.input_profile)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.input_profile.unavailable"});
+    }
+    return script_result(m_api.input_profile(m_api.context, static_cast<std::uint32_t>(a_operation), a_player));
+}
+
+/// @brief 現在の更新に属する入力を旧 ABI との互換性を保ちながら取得する
 Result<GameInputFrame> GameObject::input() const
 {
     using inputResult = Result<GameInputFrame>;
@@ -724,6 +878,23 @@ Result<GameInputFrame> GameObject::input() const
     result.wheelX = data.wheelX;
     result.wheelY = data.wheelY;
     result.isCaptured = data.isCaptured != 0;
+    constexpr auto k_pointerFields = offsetof(CueScriptEngineApi, read_pointer) + sizeof(CueScriptEngineApi::read_pointer);
+    if (m_api.structSize >= k_pointerFields && m_api.read_pointer)
+    {
+        CueScriptPointer pointer{};
+        auto received = script_result(m_api.read_pointer(m_api.context, &pointer));
+        if (!received.has_value())
+        {
+            return inputResult::failure(*received.try_error());
+        }
+        result.hasPointer = pointer.hasPointer != 0;
+        result.pointerX = pointer.x;
+        result.pointerY = pointer.y;
+        result.hasPointerPress = pointer.hasPress != 0;
+        result.pointerPressX = pointer.pressX;
+        result.pointerPressY = pointer.pressY;
+        result.didReset = pointer.didReset != 0;
+    }
     constexpr auto k_gamepadFields = offsetof(CueScriptEngineApi, read_gamepads) + sizeof(CueScriptEngineApi::read_gamepads);
     if (m_api.structSize >= k_gamepadFields && m_api.read_gamepads)
     {

@@ -21,6 +21,8 @@
 #include <Assets/AudioDecode.h>
 #include <Foundation/Windows/UtfConversion.h>
 
+#include "SpatialAudio.h"
+
 namespace cue
 {
 namespace
@@ -211,6 +213,8 @@ struct Playback final
 
     std::string clipId;
     AudioBus bus;
+    std::optional<AudioSourceId> source;
+    std::uint32_t channels = 0;
     std::shared_ptr<const audio::WaveData> wave;
     std::atomic<bool> hasWaveEnded{false};
     std::unique_ptr<StreamPlayback> stream;
@@ -225,7 +229,15 @@ struct PlayRequest final
     AudioBus bus;
     bool isLooping;
     float gain;
+    std::optional<AudioSourceId> source;
 };
+
+/// @brief 一度停止した Voice は古い Entity や再生世代に戻さない
+[[nodiscard]] const AudioEmitter *find_source(const AudioScene &a_scene, AudioSourceId a_id)
+{
+    const auto found = std::ranges::find(a_scene.emitters, a_id, &AudioEmitter::id);
+    return found == a_scene.emitters.end() ? nullptr : &*found;
+}
 
 struct CachedWave final
 {
@@ -279,6 +291,9 @@ class Output final
         master.reset(masteringVoice);
         XAUDIO2_VOICE_DETAILS details{};
         master->GetVoiceDetails(&details);
+        DWORD mask = 0;
+        const auto queried = master->GetChannelMask(&mask);
+        spatialStatus = FAILED(queried) ? queried : spatial.initialize(mask, details.InputChannels);
         status = create_submix(details, bgm);
         if (SUCCEEDED(status))
         {
@@ -331,6 +346,7 @@ class Output final
             return Result<void>::failure(audio_error("Audio.CreateSourceVoice", status));
         }
         a_playback.voice.reset(source);
+        a_playback.channels = a_format.nChannels;
         status = source->SetVolume(a_gain);
         if (FAILED(status))
         {
@@ -339,6 +355,48 @@ class Output final
         return Result<void>::success();
     }
 
+    /// @brief 盤面の最新姿勢を反映する。非空間音は元のステレオ配置のまま再生する
+    [[nodiscard]] Result<void> apply_source(Playback &a_voice, const AudioScene &a_scene,
+                                            const AudioEmitter &a_source)
+    {
+        auto status = a_voice.voice->SetVolume(a_source.gain);
+        if (FAILED(status))
+        {
+            return Result<void>::failure(audio_error("Audio.Source.SetVolume", status));
+        }
+        if (!a_source.settings.isSpatial || FAILED(spatialStatus))
+        {
+            return Result<void>::success();
+        }
+        std::array<float, XAUDIO2_MAX_AUDIO_CHANNELS * 2> matrix{};
+        const auto channels = spatial.channels();
+        if (channels > XAUDIO2_MAX_AUDIO_CHANNELS || (a_voice.channels != 1 && a_voice.channels != 2) ||
+            !spatial.calculate(a_scene.listener, a_source, std::span(matrix).first(channels)))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Audio.Source.spatial"});
+        }
+        // ステレオ素材も点音源として扱えるよう、左右を平均してから各出力へ分配する
+        if (a_voice.channels == 2)
+        {
+            for (std::size_t i = channels; i > 0; --i)
+            {
+                const float gain = matrix[i - 1] * 0.5f;
+                matrix[(i - 1) * 2] = gain;
+                matrix[(i - 1) * 2 + 1] = gain;
+            }
+        }
+        auto *sendTo = a_voice.bus == AudioBus::Bgm ? bgm.get() : sfx.get();
+        status = a_voice.voice->SetOutputMatrix(sendTo, a_voice.channels, channels, matrix.data());
+        if (FAILED(status))
+        {
+            return Result<void>::failure(audio_error("Audio.Source.SetOutputMatrix", status));
+        }
+        return Result<void>::success();
+    }
+
+    audio::SpatialAudio spatial;
+    HRESULT spatialStatus = E_FAIL;
+    std::shared_ptr<const AudioScene> scene;
     EngineCallback callback;
     Microsoft::WRL::ComPtr<IXAudio2> engine;
     voiceOwner<IXAudio2MasteringVoice> master;
@@ -499,9 +557,64 @@ class WindowsAudioSystem final : public IAudioSystem
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "Audio.play.queue_full"});
         }
-        m_requests.push_back({std::string(a_clipId), a_bus, a_isLooping, a_gain});
+        m_requests.push_back({std::string(a_clipId), a_bus, a_isLooping, a_gain, std::nullopt});
         SetEvent(m_wake.get());
         return Result<void>::success();
+    }
+
+    /// @brief 位置更新で曲を先頭から再生しないよう、新しい ID だけを読み込みキューに追加する
+    [[nodiscard]] Result<void> submit_scene(const AudioScene &a_scene) override
+    {
+        if (!a_scene.mixer.valid() || std::ranges::any_of(a_scene.emitters, [](const AudioEmitter &a_source)
+            { return a_source.clipId.empty() || !a_source.settings.valid() || !is_valid_gain(a_source.gain); }))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Audio.scene.arguments"});
+        }
+        try
+        {
+            std::scoped_lock lock(m_mutex);
+            if (!has_output() || (m_scene && *m_scene == a_scene))
+            {
+                return Result<void>::success();
+            }
+            auto next = std::make_shared<const AudioScene>(a_scene);
+            bool overflow = false;
+            const bool changed = !m_scene || !std::ranges::equal(m_scene->emitters, next->emitters,
+                std::ranges::equal_to{}, &AudioEmitter::id, &AudioEmitter::id);
+            if (changed)
+            {
+                // 失敗時に前のキューを保つ。読み込み中の音源は再生直前にも所有者を検証する
+                auto pending = m_requests;
+                std::erase_if(pending, [&](const PlayRequest &a_request)
+                    { return a_request.source && !find_source(*next, *a_request.source); });
+                for (const auto &source : next->emitters)
+                {
+                    if (!m_scene || !find_source(*m_scene, source.id))
+                    {
+                        if (pending.size() == k_pendingLimit)
+                        {
+                            // 過負荷で新規音源を落とす場合も、退場済みのループ音を残さない
+                            overflow = true;
+                            break;
+                        }
+                        pending.push_back({source.clipId, source.settings.bus, source.isLooping, source.gain, source.id});
+                    }
+                }
+                m_requests.swap(pending);
+            }
+            m_hasGains |= !m_scene || m_scene->mixer != next->mixer;
+            m_scene = std::move(next);
+            SetEvent(m_wake.get());
+            if (overflow)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidState, "Audio.scene.queue_full"});
+            }
+            return Result<void>::success();
+        }
+        catch (...)
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "Audio.scene.allocate"});
+        }
     }
 
     /// @brief 出力交換は音声 Thread 上で行い、成功または失敗が確定してから復帰する
@@ -711,6 +824,25 @@ class WindowsAudioSystem final : public IAudioSystem
         {
             return prepared;
         }
+        if (a_request.source)
+        {
+            std::shared_ptr<const AudioScene> scene;
+            {
+                std::scoped_lock lock(m_mutex);
+                scene = m_scene;
+            }
+            const auto *source = scene ? find_source(*scene, *a_request.source) : nullptr;
+            if (!source)
+            {
+                return Result<void>::success();
+            }
+            playback->source = a_request.source;
+            auto applied = a_output.apply_source(*playback, *scene, *source);
+            if (!applied.has_value())
+            {
+                return applied;
+            }
+        }
         const auto status = playback->voice->Start();
         if (FAILED(status))
         {
@@ -721,12 +853,14 @@ class WindowsAudioSystem final : public IAudioSystem
     }
 
     /// @brief キューのロックを I/O・デコード・XAudio2 呼び出しへ持ち越さずに要求を受け取る
-    void take_requests(std::optional<PlayRequest> &a_play, std::optional<std::array<float, k_busCount>> &a_gains)
+    void take_requests(std::optional<PlayRequest> &a_play, std::optional<std::array<float, k_busCount>> &a_gains,
+                       std::shared_ptr<const AudioScene> &a_scene)
     {
         std::scoped_lock lock(m_mutex);
+        a_scene = m_scene;
         if (m_hasGains)
         {
-            a_gains = m_gains;
+            a_gains = m_scene ? m_scene->mixer.gains(m_gains) : m_gains;
             m_hasGains = false;
         }
         if (!m_requests.empty())
@@ -748,7 +882,7 @@ class WindowsAudioSystem final : public IAudioSystem
             {
                 return;
             }
-            gains = m_gains;
+            gains = m_scene ? m_scene->mixer.gains(m_gains) : m_gains;
         }
         auto next = std::make_unique<Output>(m_wake.get());
         auto init = next->initialize(request->id.empty() ? nullptr : request->id.c_str());
@@ -786,7 +920,32 @@ class WindowsAudioSystem final : public IAudioSystem
             }
             std::optional<PlayRequest> play;
             std::optional<std::array<float, k_busCount>> gains;
-            take_requests(play, gains);
+            std::shared_ptr<const AudioScene> scene;
+            take_requests(play, gains, scene);
+            if (scene && output.scene != scene)
+            {
+                // Scene から消えた音源だけを回収する。Script と Effect の単発 Voice は独立している
+                std::erase_if(output.voices, [&](const auto &a_playback)
+                {
+                    if (!a_playback->source)
+                    {
+                        return false;
+                    }
+                    const auto *source = find_source(*scene, *a_playback->source);
+                    if (!source)
+                    {
+                        return true;
+                    }
+                    auto applied = output.apply_source(*a_playback, *scene, *source);
+                    if (auto *error = applied.try_error())
+                    {
+                        diagnose_clip(*error, source->clipId);
+                        return true;
+                    }
+                    return false;
+                });
+                output.scene = std::move(scene);
+            }
             if (gains)
             {
                 auto result = output.apply_gains(*gains);
@@ -832,6 +991,10 @@ class WindowsAudioSystem final : public IAudioSystem
             a_ready.set_value(std::move(init));
             if (initialized)
             {
+                if (FAILED(output->spatialStatus))
+                {
+                    diagnose(audio_error("Audio.X3DAudioInitialize.fallback_2d", output->spatialStatus));
+                }
                 process(output, a_stop);
             }
             m_isReady.store(false, std::memory_order_release);
@@ -863,6 +1026,7 @@ class WindowsAudioSystem final : public IAudioSystem
     std::size_t m_nextWave = 0;
     std::mutex m_mutex;
     std::deque<PlayRequest> m_requests;
+    std::shared_ptr<const AudioScene> m_scene;
     std::array<float, k_busCount> m_gains{1.0f, 1.0f, 1.0f};
     bool m_hasGains = false;
     std::atomic<bool> m_isReady{false};

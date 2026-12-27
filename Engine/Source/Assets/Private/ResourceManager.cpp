@@ -723,6 +723,16 @@ Result<std::shared_ptr<const MaterialResource>> ResourceManager::load_material_i
                     std::string("ResourceManager.") + layer.name + reason + a_id.text()});
             }
         }
+        // グラフの展開と接続検証を読み込み要求の完了前に行い、描画スレッドには確定値を渡す
+        if (!material.surface.graph.nodes.empty())
+        {
+            auto program = compile_material_graph(material.surface.graph);
+            if (!program.has_value())
+            {
+                return materialResult::failure(*program.try_error());
+            }
+            resource->program = std::make_shared<const MaterialProgram>(program.take_value());
+        }
         resource->material = std::move(material);
         return materialResult::success(std::move(resource));
     });

@@ -5,6 +5,14 @@
     "dependencies": [
         "assimp",
         {
+            "name": "freetype",
+            "default-features": false
+        },
+        {
+            "name": "harfbuzz",
+            "default-features": false
+        },
+        {
             "name": "imgui",
             "features": [
                 "docking-experimental",
@@ -15,7 +23,12 @@
         "imguizmo",
         "joltphysics",
         "libvorbis",
-        "meshoptimizer"
+        "meshoptimizer",
+        "recastnavigation",
+        {
+            "name": "sqlite3",
+            "default-features": false
+        }
     ],
     "overrides": [
         {

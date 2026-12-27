@@ -45,6 +45,7 @@ enum class EditorComponentKind
     Effect,
     LineRenderer,
     GameUi,
+    Navigation,
 };
 
 // Material の空 ID は既定の描画設定を表す
@@ -52,7 +53,7 @@ using editorComponentValues = std::variant<math::floatTransform, SceneMeshDescri
                                             SceneMaterialDescriptor, SceneColliderDescriptor, SceneRigidBodyDescriptor,
                                             ScenePointLightDescriptor, SceneAudioSourceDescriptor,
                                             SceneDirectionalLightDescriptor, SceneSpotLightDescriptor,
-                                            SceneEffectDescriptor, RenderLine, GameUiElement>;
+                                            SceneEffectDescriptor, RenderLine, GameUiElement, NavigationSettings>;
 
 /// @brief 配置時だけ借用する Mesh 名と登録済み Asset ID
 struct EditorMeshGroupPart final
@@ -156,6 +157,9 @@ class EditorApplication final
     [[nodiscard]] Result<void> place_prefab(IFileSystem &a_files, const Path &a_file);
     /// @brief UUID を発行して Cube を追加・選択し、作成した ID を返す
     [[nodiscard]] Result<std::string> add_cube();
+    /// @brief UI 専用 Object と任意の親を一つの Undo 単位として追加する
+    [[nodiscard]] Result<std::string> add_game_ui(std::string_view a_name, const GameUiElement &a_element,
+                                                 std::string_view a_parent = {});
     /// @brief 登録済み Mesh と既定 Material を持つ Object を一回の Undo 操作で追加する
     [[nodiscard]] Result<std::string> add_mesh_object(std::string_view a_name, std::string_view a_meshId,
                                                      std::string_view a_materialId = {});
@@ -180,10 +184,18 @@ class EditorApplication final
     /// @brief Component を一回の Undo 操作で外す。Mesh の Material と Collider の RigidBody は同時に外す
     /// Owner Thread 専用。候補の検証・Preview 生成失敗時は正本と履歴を維持する
     [[nodiscard]] Result<void> remove_component(std::string_view a_objectId, EditorComponentKind a_kind);
+    /// @brief Controller の割り当て・解除と共有定義の更新をひとつの履歴に記録する
+    /// Owner Thread 専用。ID 未発行の定義には新しい ID を割り当て、失敗時は編集中の Scene を維持する
+    [[nodiscard]] Result<void> set_animation_controller(std::string_view a_objectId,
+                                                       std::shared_ptr<const AnimationController> a_controller);
     /// @brief 一つの Component の設定を既存 Object に適用し、一回の Undo 操作として確定する
     [[nodiscard]] Result<void> set_component_values(std::string_view a_objectId, const editorComponentValues &a_values);
     /// @brief Scene の環境光を履歴に記録する。失敗では正本を維持し、Prefab では変更を受け付けない
     [[nodiscard]] Result<void> set_ambient_light(std::optional<SceneAmbientLightDescriptor> a_ambientLight);
+    /// @brief 起動 Scene で使う Mixer を一括検証し、成功時だけ履歴に積む
+    [[nodiscard]] Result<void> set_audio_mixer(const AudioMixerSettings &a_mixer);
+    /// @brief Scene の Bake 結果を所有し一回の Undo で復元する。Owner Thread 専用
+    [[nodiscard]] Result<void> set_navigation_bake(std::string_view a_bake);
     /// @brief 背景の Cubemap 設定を一回の Undo として確定する。Owner Thread 専用で Prefab は対象外
     /// nullopt で割り当てを解除し、検証とプレビュー準備に失敗した場合は正本・履歴を維持する
     [[nodiscard]] Result<void> set_skybox(std::optional<SceneSkyboxDescriptor> a_skybox);
@@ -224,6 +236,10 @@ class EditorApplication final
 
   private:
     struct PreparedPreview;
+    /// @brief 生成 ID・同名回避・選択と履歴の確定は UI と Mesh で共有する
+    [[nodiscard]] Result<std::string> add_named_object(std::string_view a_name, std::string_view a_meshId,
+                                                       std::string_view a_materialId, const GameUiElement *a_ui,
+                                                       std::string_view a_parent);
     /// @brief Owner / 停止 / 再入と Revision の前提を検証する
     [[nodiscard]] Result<void> check_access() const;
     /// @brief Snapshot 抽出前に Preview の Transform Cache を同期する

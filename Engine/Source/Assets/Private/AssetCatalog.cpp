@@ -13,6 +13,7 @@
 #include <Platform/FileSystem.h>
 
 #include "EffectDependencies.h"
+#include "MaterialGraphFormat.h"
 #include "ModelAssetFormat.h"
 
 namespace cue
@@ -23,7 +24,7 @@ constexpr std::size_t k_maxDefinitionBytes = 4096;
 constexpr std::string_view k_metaExtension = ".cuemeta";
 constexpr std::array<std::string_view, 5> k_textureKeys{"version", "assetId", "type", "colorSpace",
                                                       "includeInPackage"};
-constexpr std::array<std::string_view, 32> k_materialKeys{"version", "assetId", "type", "baseColor",
+constexpr std::array<std::string_view, 33> k_materialKeys{"version", "assetId", "type", "baseColor",
                                                         "baseColorTexture", "metallic", "roughness",
                                                         "metallicRoughnessTexture", "alphaMode", "alphaCutoff",
                                                         "alphaModeOverride", "alphaCutoffOverride",
@@ -32,9 +33,9 @@ constexpr std::array<std::string_view, 32> k_materialKeys{"version", "assetId", 
                                                         "occlusionStrength", "anisotropy", "clearCoat",
                                                         "coatRoughness", "sheen", "anisotropyTexture",
                                                         "anisotropyRotationDegrees", "coatNormalTexture", "coatNormalScale",
-                                                        "sheenR", "sheenG", "sheenB", "sheenRoughness"};
+                                                        "sheenR", "sheenG", "sheenB", "sheenRoughness", "graph"};
 constexpr std::array<std::string_view, 1> k_legacyVersions{"1"};
-constexpr std::array<std::string_view, 6> k_materialVersions{"1", "2", "3", "4", "5", "6"};
+constexpr std::array<std::string_view, 7> k_materialVersions{"1", "2", "3", "4", "5", "6", "7"};
 constexpr std::array<std::string_view, 5> k_audioKeys{"formatVersion", "assetId", "source",
                                                     "loopStartFrame", "loopEndFrame"};
 constexpr std::array<std::string_view, 4> k_effectKeys{"formatVersion", "assetId", "type", "emitterCount"};
@@ -111,11 +112,12 @@ std::string_view *find_field(std::string_view a_key, const std::array<std::strin
 template <std::size_t Size>
 Result<std::array<std::string_view, Size>> read_fields(std::string_view a_text,
                                                        const std::array<std::string_view, Size> &a_keys,
-                                                       std::span<const std::string_view> a_versions = k_legacyVersions)
+                                                       std::span<const std::string_view> a_versions = k_legacyVersions,
+                                                       std::size_t a_maxBytes = k_maxDefinitionBytes)
 {
     using FieldsResult = Result<std::array<std::string_view, Size>>;
     std::array<std::string_view, Size> fields{};
-    const auto read = read_definition_fields(a_text, k_maxDefinitionBytes, [&](std::string_view a_key)
+    const auto read = read_definition_fields(a_text, a_maxBytes, [&](std::string_view a_key)
     { return find_field(a_key, a_keys, fields); });
     if (!read.has_value())
     {
@@ -689,7 +691,8 @@ Result<CatalogEntries> scan_catalog(IFileSystem &a_files, const Path &a_root)
             {
                 continue;
             }
-            auto bytes = a_files.read_all(path, isEffect ? k_maxEffectAssetBytes : k_maxDefinitionBytes);
+            const auto limit = isMeta ? k_maxDefinitionBytes : isEffect ? k_maxEffectAssetBytes : k_maxMaterialAssetBytes;
+            auto bytes = a_files.read_all(path, limit);
             if (!bytes.has_value())
             {
                 return Result<CatalogEntries>::failure(*bytes.try_error());
@@ -1460,12 +1463,26 @@ std::string serialize_effect_asset(const EffectAsset &a_effect)
     return text;
 }
 
+namespace
+{
+/// @brief Editor と Pack 内の定義で同じ Texture スロットの未割当を拒否する
+Result<void> verify_graph_maps(const MaterialAsset &a_material)
+{
+    const auto &surface = a_material.surface;
+    return validate_material_graph_maps(
+        surface.graph, {a_material.baseColorTexture.has_value(), a_material.metallicRoughnessTexture.has_value(),
+                        surface.normalTexture.has_value(), surface.occlusionTexture.has_value(),
+                        surface.emissiveTexture.has_value(), surface.anisotropyTexture.has_value(),
+                        surface.coatNormalTexture.has_value()});
+}
+} // namespace
+
 /// @brief UTF-8 定義から描画用の色・係数・型付き参照を所有する
 Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_source)
 {
     try
     {
-        auto fields = read_fields(a_text, k_materialKeys, k_materialVersions);
+        auto fields = read_fields(a_text, k_materialKeys, k_materialVersions, k_maxMaterialAssetBytes);
         if (!fields.has_value())
         {
             return Result<MaterialAsset>::failure(*fields.try_error());
@@ -1473,10 +1490,15 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         const auto &[version, id, type, baseColor, textureId, metallic, roughness, surfaceMapId,
                      alphaMode, alphaCutoff, overrideMode, overrideCutoff, normalMap, emissiveMap, occlusionMap,
                      red, green, blue, scale, strength, anisotropy, coat, coatRoughness, sheen,
-                     directionMap, rotation, coatMap, coatScale, sheenR, sheenG, sheenB, sheenRoughness] =
+                     directionMap, rotation, coatMap, coatScale, sheenR, sheenG, sheenB, sheenRoughness, graphText] =
             *fields.try_value();
-        const bool hasAlpha = version == "4" || version == "5" || version == "6";
+        const bool hasLayers = version == "6" || version == "7";
+        const bool hasAlpha = version == "4" || version == "5" || hasLayers;
         MaterialAsset material;
+        if ((version == "7") != !graphText.empty() || (version != "7" && a_text.size() > k_maxDefinitionBytes))
+        {
+            return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_graph"});
+        }
         if (type != "Material" || !read_base_color(baseColor, material.baseColor) ||
             (!textureId.empty() && !is_valid_asset_id(textureId)))
         {
@@ -1537,7 +1559,7 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
         {
             return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
         }
-        if (version == "5" || version == "6")
+        if (version == "5" || hasLayers)
         {
             auto &surface = material.surface;
             auto &layers = surface.layers;
@@ -1554,7 +1576,7 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
                 a_reference.emplace(a_id);
                 return true;
             };
-            if (version == "6" &&
+            if (hasLayers &&
                 (!reference(directionMap, surface.anisotropyTexture) || !reference(coatMap, surface.coatNormalTexture) ||
                  !read_definition_number(rotation, layers.anisotropyRotationDegrees) ||
                  !read_definition_number(coatScale, layers.coatNormalScale) ||
@@ -1577,11 +1599,25 @@ Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_sourc
                 return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_surface"});
             }
         }
-        if (version != "6" &&
+        if (!hasLayers &&
             std::ranges::any_of(std::span(*fields.try_value()).subspan(version == "5" ? 24 : 12), [](auto a_field)
                  { return !a_field.empty(); }))
         {
             return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "AssetCatalog.material_fields"});
+        }
+        if (version == "7")
+        {
+            auto graph = detail::parse_material_graph(graphText);
+            if (!graph.has_value())
+            {
+                return Result<MaterialAsset>::failure(*graph.try_error());
+            }
+            material.surface.graph = graph.take_value();
+            const auto verified = verify_graph_maps(material);
+            if (!verified.has_value())
+            {
+                return Result<MaterialAsset>::failure(*verified.try_error());
+            }
         }
         return Result<MaterialAsset>::success(std::move(material));
     }
@@ -1668,6 +1704,10 @@ std::string serialize_material_asset(const MaterialAsset &a_material)
             writeNumber("sheenG=", layers.sheenColor.y);
             writeNumber("sheenB=", layers.sheenColor.z);
             writeNumber("sheenRoughness=", layers.sheenRoughness);
+            if (version >= 7u)
+            {
+                text += "graph=" + detail::serialize_material_graph(surface.graph) + '\n';
+            }
         }
     }
     return text;
@@ -2226,6 +2266,17 @@ Result<void> update_material(IFileSystem &a_files, const Path &a_contentRoot, co
         }
         auto updated = *material;
         a_update(updated);
+        // 既存の定義を置換する前に、未接続や不正な演算、Texture の割り当て解除を検出する
+        const auto program = compile_material_graph(updated.surface.graph);
+        if (!program.has_value())
+        {
+            return Result<void>::failure(*program.try_error());
+        }
+        auto verified = verify_graph_maps(updated);
+        if (!verified.has_value())
+        {
+            return verified;
+        }
         const bool hasNewBaseColor = updated.baseColorTexture != material->baseColorTexture;
         auto map = verify_material_surface(*catalog.try_value(), updated, hasNewBaseColor);
         if (!map.has_value())

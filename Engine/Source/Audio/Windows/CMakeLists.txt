@@ -1,5 +1,6 @@
 add_library(Cue.Audio.Windows STATIC
     Private/WindowsAudioSystem.cpp
+    Private/SpatialAudio.cpp
 )
 target_include_directories(Cue.Audio.Windows PUBLIC Public)
 target_link_libraries(Cue.Audio.Windows PUBLIC Cue.Audio Cue.Assets)

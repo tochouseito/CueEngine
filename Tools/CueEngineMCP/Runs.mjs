@@ -27,7 +27,23 @@ function publish(directory, state)
 {
     const temporary = join(directory, "next.json");
     writeFileSync(temporary, JSON.stringify(state));
-    renameSync(temporary, join(directory, "status.json"));
+    // Windows で読み取り中の短い共有違反が起きても、プロセスの出力の回収を中断しない
+    for (let attempt = 0; ; ++attempt)
+    {
+        try
+        {
+            renameSync(temporary, join(directory, "status.json"));
+            return;
+        }
+        catch (failure)
+        {
+            if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(failure.code) || attempt >= 6)
+            {
+                throw failure;
+            }
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * 2 ** attempt);
+        }
+    }
 }
 
 export function observe_line(state, line)

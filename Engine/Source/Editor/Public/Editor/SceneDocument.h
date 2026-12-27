@@ -75,6 +75,8 @@ class SceneDocument final
         Scripts,
         Material,
         AmbientLight,
+        AudioMixer,
+        NavigationBake,
         Skybox,
     };
     struct Command final
@@ -92,6 +94,10 @@ class SceneDocument final
         std::optional<SceneMaterialDescriptor> materialAfter;
         std::optional<SceneAmbientLightDescriptor> ambientLightBefore;
         std::optional<SceneAmbientLightDescriptor> ambientLightAfter;
+        AudioMixerSettings mixerBefore;
+        AudioMixerSettings mixerAfter;
+        std::string bakeBefore;
+        std::string bakeAfter;
         std::optional<SceneSkyboxDescriptor> skyboxBefore;
         std::optional<SceneSkyboxDescriptor> skyboxAfter;
         std::uint32_t formatBefore = 1;

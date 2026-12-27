@@ -395,6 +395,81 @@ int verify_queries_and_shapes()
     return 0;
 }
 
+/// @brief 1 Tick で二つの Sensor を横断し、次の Tick、マスク、無効化、壁の裏に誤通知しない
+int verify_crossings()
+{
+    auto created = cue::World::create();
+    CUE_PHYSICS_CHECK(created.has_value());
+    auto world = created.take_value();
+    auto scene = world->create_scene_instance("sweep");
+    CUE_PHYSICS_CHECK(scene.has_value());
+    const auto instance = *scene.try_value();
+    auto mover = place(*world, instance, "moving", {0, 0, 0});
+    auto farGate = place(*world, instance, "second", {6,0,0}, true);
+    auto nearGate = place(*world, instance, "first", {2,0,0}, true);
+    auto legacy = place(*world, instance, "legacy", {4,0,0}, true);
+    auto wall = place(*world, instance, "block", {12,0,0});
+    auto hidden = place(*world, instance, "behind", {14,0,0}, true);
+    CUE_PHYSICS_CHECK(mover.has_value() && farGate.has_value() && nearGate.has_value() && legacy.has_value() && wall.has_value() && hidden.has_value());
+    const auto entity = *mover.try_value();
+    const auto first = *nearGate.try_value();
+    const auto second = *farGate.try_value();
+    auto body = world->add_component<cue::RigidBodyComponent>(entity);
+    CUE_PHYSICS_CHECK(body.has_value());
+    (*body.try_value())->motion = cue::RigidBodyMotion::Kinematic;
+    for (auto sensor : {first, second, *hidden.try_value()})
+    {
+        auto value = world->get_component<cue::ColliderComponent>(sensor);
+        CUE_PHYSICS_CHECK(value.has_value());
+        (*value.try_value())->continuousTrigger = true;
+        (*value.try_value())->triggerLayers = 1u << 9;
+    }
+    auto layer = world->get_component<cue::ColliderComponent>(entity);
+    CUE_PHYSICS_CHECK(layer.has_value());
+    (*layer.try_value())->layer = 9;
+    std::vector<cue::CollisionEvent> events;
+    auto physics = cue::create_physics_system([&](cue::World &, std::span<const cue::CollisionEvent> a_batch)
+    {
+        for (auto event : a_batch)
+        {
+            if (event.isTrigger) { events.push_back(event); }
+        }
+        return cue::Result<void>::success();
+    });
+    CUE_PHYSICS_CHECK(physics.has_value() && world->add_system(physics.take_value()).has_value());
+    CUE_PHYSICS_CHECK(world->initialize().has_value() && world->update(k_tick).has_value());
+    const auto move = [&](float a_x)
+    {
+        events.clear();
+        auto transform = world->get_component<cue::TransformComponent>(entity);
+        if (!transform.has_value()) { return false; }
+        auto local = (*transform.try_value())->local();
+        local.position.x = a_x;
+        return (*transform.try_value())->set_local(local).has_value() && world->update(k_tick).has_value();
+    };
+    using cue::CollisionPhase;
+    CUE_PHYSICS_CHECK(move(18) && events.size() == 4);
+    const std::span<const cue::CollisionEvent> pairs(events);
+    CUE_PHYSICS_CHECK(count(pairs.first(1), entity, first, CollisionPhase::Enter, true) == 1);
+    CUE_PHYSICS_CHECK(count(pairs.subspan(1,1), entity, first, CollisionPhase::Exit, true) == 1);
+    CUE_PHYSICS_CHECK(count(pairs.subspan(2,1), entity, second, CollisionPhase::Enter, true) == 1);
+    CUE_PHYSICS_CHECK(count(pairs.last(1), entity, second, CollisionPhase::Exit, true) == 1);
+    CUE_PHYSICS_CHECK(move(10) && events.empty());
+    CUE_PHYSICS_CHECK(world->set_active(second, false).has_value());
+    CUE_PHYSICS_CHECK(move(0) && events.size() == 2);
+    auto masked = world->get_component<cue::ColliderComponent>(entity);
+    CUE_PHYSICS_CHECK(masked.has_value());
+    (*masked.try_value())->layer = 8;
+    CUE_PHYSICS_CHECK(move(10) && events.empty());
+    (*masked.try_value())->layer = 9;
+    CUE_PHYSICS_CHECK(move(2) && count(events,entity,first,CollisionPhase::Enter,true) == 1 &&
+                      count(events,entity,first,CollisionPhase::Exit,true) == 0);
+    CUE_PHYSICS_CHECK(move(2) && count(events,entity,first,CollisionPhase::Stay,true) == 1);
+    CUE_PHYSICS_CHECK(move(0) && count(events,entity,first,CollisionPhase::Exit,true) == 1);
+    CUE_PHYSICS_CHECK(world->shutdown().has_value());
+    return 0;
+}
+
 /// @brief 物理反応・固定 Tick の通知・Sensor を通過する運動を本物の Jolt World で確認する
 int run()
 {
@@ -504,6 +579,7 @@ int main()
     CUE_PHYSICS_CHECK(verify_first_move(MoveCase::AddedScene) == 0);
     CUE_PHYSICS_CHECK(verify_first_move(MoveCase::DeferredPrefab) == 0);
     CUE_PHYSICS_CHECK(verify_first_move(MoveCase::Resized) == 0);
+    CUE_PHYSICS_CHECK(verify_crossings() == 0);
     CUE_PHYSICS_CHECK(verify_runtime_dimensions() == 0);
     const int existing = run();
     return existing != 0 ? existing : verify_queries_and_shapes();

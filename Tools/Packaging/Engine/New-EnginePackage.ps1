@@ -84,6 +84,41 @@ try
     {
         Copy-CuePackageTree (Join-Path $engineRoot $name) (Join-Path $payload $name)
     }
+    # サンプルは利用者が書き込み可能な場所に複製する。中間生成物や個人設定は配布しない
+    foreach ($sample in 'RotateCube', 'Navigation', 'GameUI', 'SpatialAudio', 'TriggerCrossing', 'Locomotion', 'AnimationController', 'NavigationLinks')
+    {
+        $sourceRoot = Join-Path $engineRoot "Samples/$sample"
+        $destination = Join-Path $payload "Samples/$sample"
+        foreach ($folder in 'Content', 'Source')
+        {
+            $from = Assert-CuePlainPath (Join-Path $sourceRoot $folder)
+            $folders = [Collections.Generic.Stack[string]]::new()
+            $folders.Push($from)
+            while ($folders.Count -gt 0)
+            {
+                foreach ($item in Get-ChildItem -LiteralPath ($folders.Pop()))
+                {
+                    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Unexpected link in $sample" }
+                    if ($item.PSIsContainer)
+                    {
+                        if ($item.Name -notin @('Build','Intermediate','bin','obj')) { $folders.Push($item.FullName) }
+                        continue
+                    }
+                    if ($item.Name -ne 'CMakeLists.txt' -and $item.Extension -notin @(
+                        '.md','.cueide','.cs','.cuemodel','.cuemat','.cueanimcontroller','.cuescene','.cuefx','.cuefxmodule','.wav','.cuesound','.cueinput')) { continue }
+                    $file = Join-Path $destination ([IO.Path]::GetRelativePath($sourceRoot, $item.FullName))
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+                    [IO.File]::Copy($item.FullName, $file, $false)
+                }
+            }
+        }
+        foreach ($name in @("$sample.cueproj", 'README.md'))
+        {
+            $file = Join-Path $sourceRoot $name
+            if ([IO.File]::Exists($file)) { [IO.File]::Copy((Assert-CuePlainPath $file), (Join-Path $destination $name)) }
+        }
+    }
+    [IO.File]::Copy((Join-Path $engineRoot 'Samples/README.md'), (Join-Path $payload 'Samples/README.md'))
     # 開発環境の bin / obj や個人設定を SDK に含めず、再ビルドに必要な入力だけを配布する
     $bridge = Join-Path $payload 'Tools/VisualStudioBridge'
     [void][IO.Directory]::CreateDirectory($bridge)
@@ -113,9 +148,14 @@ try
 
     # SDK で再ビルドする Editor と Runtime の依存 File を vcpkg の所有リストから選ぶ
     # Assimp は配布 Editor に静的リンクし、Game SDK に Library や Header を持ち込まない
-    $dependencies = Join-Path $engineRoot 'ThirdParty/vcpkg_installed'
+    # この SDK をリンクしたツリーの依存物と所有リストを組で使う
+    $dependencies = Read-CueCache 'VCPKG_INSTALLED_DIR'
+    if (![IO.Path]::IsPathFullyQualified($dependencies) -or !(Test-Path -LiteralPath $dependencies -PathType Container)) {
+        throw 'Package dependency root is not an installed vcpkg tree'
+    }
     $portMetadata = '(copyright|usage|vcpkg_abi_info\.txt|vcpkg\.spdx\.json|vcpkg-spdx-resources\.json)'
-    foreach ($portName in @('imgui', 'imguizmo', 'joltphysics', 'libogg', 'libvorbis', 'meshoptimizer'))
+    foreach ($portName in @('imgui', 'imguizmo', 'joltphysics', 'libogg', 'libvorbis', 'meshoptimizer',
+                            'freetype', 'harfbuzz', 'sqlite3', 'recastnavigation'))
     {
         $fileLists = @(Get-ChildItem -LiteralPath (Join-Path $dependencies 'vcpkg/info') `
             -Filter "${portName}_*_x64-windows.list" -File)
@@ -125,6 +165,14 @@ try
         if ($files.Count -eq 0) { throw "Installed $portName file list is empty" }
         $allowedPath = '^x64-windows/(include|lib|debug/lib|share/' + [regex]::Escape($portName) +
             ')/(?!\.\.?$)[a-zA-Z0-9_.-]+$'
+        if ($portName -cin @('freetype','harfbuzz','recastnavigation','sqlite3'))
+        {
+            # 製品や SDK で使うヘッダーとライブラリだけを対象にする。任意の DLL や補助ツールは収録しない
+            $allowedPath = '^x64-windows/(include/((freetype|harfbuzz|recastnavigation)/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.hh?|(ft2build|sqlite3(ext|-vcpkg-config)?)\.h)|' +
+                '(debug/)?(lib/((Recast|Detour(Crowd|TileCache)?|DebugUtils)(-d)?|freetyped?|harfbuzz|sqlite3)\.lib|bin/(freetyped?|harfbuzz|sqlite3)\.dll)|' +
+                'share/' + $portName + '/(' + $portMetadata + '|[a-zA-Z0-9_-]+\.cmake)|share/unofficial-sqlite3/unofficial-sqlite3[a-z-]*\.cmake)$'
+            $files = @($files | Where-Object { $_ -cnotmatch '\.(pdb|pc)$|/(lib|bin)/harfbuzz-(gpu|raster|subset|vector)\.' })
+        }
         if ($portName -ceq 'joltphysics')
         {
             # 階層付き Header と CMake Target、両構成の静的 Library を同じ配置で配布する
@@ -177,7 +225,7 @@ try
     [IO.Directory]::CreateDirectory($toolDirectory) | Out-Null
     $binaries = Join-Path $buildRoot 'bin/Development'
     foreach ($name in @('CueEditorHost.exe', 'CuePlayHost.exe', 'VisualStudioBridge.exe', 'VisualStudioBridge.exe.config',
-        'dxcompiler.dll', 'dxil.dll', 'WinPixEventRuntime.dll', 'ogg.dll', 'vorbis.dll', 'vorbisfile.dll'))
+        'dxcompiler.dll', 'dxil.dll', 'WinPixEventRuntime.dll', 'harfbuzz.dll', 'freetype.dll', 'ogg.dll', 'vorbis.dll', 'vorbisfile.dll'))
     {
         [IO.File]::Copy((Join-Path $binaries $name), (Join-Path $editorDirectory $name), $false)
     }
@@ -188,7 +236,7 @@ try
     }
     Copy-CuePackageTree (Join-Path $binaries 'EngineResources') (Join-Path $editorDirectory 'EngineResources')
     # 音源検査でも再生と同じ Vorbis Decoder を使う
-    foreach ($name in @('ogg.dll', 'vorbis.dll', 'vorbisfile.dll'))
+    foreach ($name in @('ogg.dll', 'vorbis.dll', 'vorbisfile.dll', 'sqlite3.dll'))
     {
         [IO.File]::Copy((Join-Path $binaries $name), (Join-Path $toolDirectory $name), $false)
     }

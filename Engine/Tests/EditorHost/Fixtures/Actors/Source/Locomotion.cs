@@ -6,10 +6,11 @@ public sealed class LocomotionTest : Behaviour
 {
     // 観測ログやフレーム境界の検査にはテスト専用のネイティブ処理を使う
     [NativeCall("observe")]
-    private extern void Observe();
+    private extern float Observe();
 
     protected override void Update()
     {
-        Observe();
+        // 速度から状態と重みを決めるのは Scene のグラフに任せる
+        SetAnimationSpeed(Observe());
     }
 }

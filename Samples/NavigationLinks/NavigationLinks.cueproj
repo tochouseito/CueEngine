@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=5c0fd400-d678-4db4-af10-009921222003
+name=NavigationLinks
+applicationName=NavigationLinks
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Bridge.cuescene
+gameTarget=NavigationLinksGame
+scriptMode=cue-runtime

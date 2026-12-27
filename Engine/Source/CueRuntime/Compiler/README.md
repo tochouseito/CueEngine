@@ -22,8 +22,11 @@ pwsh -NoProfile -File Compiler/Tests/Verify.ps1
 | 制御と演算 | if／else、return、基本的な四則・比較・論理・三項演算、代入。MathF の Sin、Cos、Sqrt、Abs、Min、Max。定数式は Roslyn で評価する |
 | ライフサイクル | ブロック形式の Start、Update（必須）、OnEnable、OnDisable、OnCollisionEnter／Stay／Exit。接触相手の IsTrigger を照会できる |
 | Transform | Position と Scale の取得・設定、各成分への操作、Rotate.X／Y／Z への度数の加減、Translate。Rotate は相対回転専用 |
+| アニメーション | 速度 1 軸の設定には従来の SetAnimationSpeed を使う。Controller の入力には SetAnimationFloat、SetAnimationInt、SetAnimationBool、SetAnimationTrigger、ResetAnimationTrigger を使う。名前と型は Controller の宣言に合わせる。値は同じ Controller を参照する他の Object に伝播しない。[C# の入力例](Tests/AnimationInputs.cs) |
 | 入力 | GameKey、MouseButton の押下・保持・解放。初回だけ入力フレームを読み同じコールバックの後続照会で再利用する。InputManager の Vector、Axis、ButtonDown、ButtonPressed、ButtonReleased |
 | 参照・UI | Exists で ObjectRef を現在の Scene Instance で解決し、IsOther で接触相手と World・Index・世代まで照合する。Label、Button、Bar は画面内の正規化矩形で指定する |
+| 追加 Scene・Prefab | Inspector では SceneRef と PrefabRef を割り当てる。LoadScene と SpawnPrefab は一つの実体ごとに SceneRequest を返す。SceneStatus の結果は SceneLoadState.Loading、Ready、Failed、Cancelled。公開前は CancelSceneLoad、Ready 後は UnloadScene で破棄を予約する。UnloadCurrentScene は呼び出した Script の所属実体を破棄する。要求は現在の World 内だけで使用し、保存や NativeCall の対象にしない |
+| Effect | Inspector の EffectRef を ReplaceEffect で読み込み、未完了の差し替えを CancelEffectChange で取り消す。PlayEffect、PauseEffect、ResumeEffect、StopEffect で再生を制御する。OnEffectEvent(EffectEvent reason) で自然終了、停止、差し替え、再開、失敗、取消、Scene 破棄を区別する |
 | その他 | DeltaTime は秒。SetMainCamera() は自身、SetMainCamera(名前) は対象未検出を失敗とし、TrySetMainCamera(名前) は検索失敗時に変更しない。Report、throw new System.Exception(メッセージ) |
 
 各 C# 文の前に元ファイルと行番号の `#line` を出力する。Roslyn のエラーは CS 番号、対応外の構文・識別子不一致などは CUE281 と行・列を報告する。明示的な例外には元のファイル名と行番号を含め、既存のゲームモジュールのエラー境界へ渡す。デバッグシンボルの生成と Visual Studio 側のブレークポイント解決は個別に検証する必要がある。

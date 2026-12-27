@@ -727,7 +727,7 @@ struct DX12CommandPool::State
                 report_log_error("DX12CommandPool.State", *result.try_error(),
                              hasUnknownSubmission ? LogLevel::Fatal : LogLevel::Error);
                 // 完了を証明できない Allocator を破棄する前に停止する
-                if (has_pending_gpu_work())
+                if (has_pending_gpu_work() && !is_device_removed(device.Get()))
                 {
                     std::terminate();
                 }
@@ -1079,7 +1079,7 @@ Result<commandCompletion> DX12CommandPool::submit(IQueueContext& a_queue, IComma
             error.category = ErrorCategory::Fatal;
             // 実行済みの可能性がある失敗では GPU を待って資源を保護する
             auto idleResult = queue->wait_idle();
-            if (!idleResult.has_value())
+            if (!idleResult.has_value() && !is_device_removed(state->device.Get()))
             {
                 report_log_error("DX12CommandPool.submit", *idleResult.try_error(), LogLevel::Fatal);
                 // Queue の Lease と Allocator が生きている間に停止する

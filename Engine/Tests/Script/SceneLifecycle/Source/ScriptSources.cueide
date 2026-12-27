@@ -1,0 +1,5 @@
+formatVersion=2
+script.check.SceneDriver=SceneDriver.cs
+registration.check.SceneDriver=SceneDriver
+script.check.EffectWatch=EffectWatch.cs
+registration.check.EffectWatch=EffectWatch

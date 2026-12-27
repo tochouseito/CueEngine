@@ -28,7 +28,9 @@
 #include <Foundation/Windows/UtfConversion.h>
 #include <Math/Projection.h>
 #include <Math/Vector2.h>
+#include <RenderData/AnimationController.h>
 #include <Scene/Scene.h>
+#include <Scene/SceneObjectKey.h>
 
 #include "PlayProtocol.h"
 
@@ -37,6 +39,8 @@ namespace cue
 namespace
 {
 constexpr std::uint32_t k_inputSchema = 1;
+constexpr std::uint32_t k_animationBlendFlag = 16u;
+constexpr std::uint32_t k_animationStateFlag = 32u;
 // 1 回の通知を Pipe の送信予算より小さくし、停止や View の応答を優先する
 constexpr std::size_t k_logBatchLimit = 16;
 constexpr std::size_t k_logHistoryLimit = 128;
@@ -518,6 +522,49 @@ struct Endpoint final
         return Result<void>::success();
     }
 
+    /// @brief 停止要求も通常の送信順序を守り、未接続と残りのデータは次の pump に任せる
+    Result<void> flush_output()
+    {
+        if (!isConnected)
+        {
+            return Result<void>::success();
+        }
+        // PIPE_NOWAIT の Write は空き容量ぶんだけ進む。UI Thread で Pipe 排出を待たない
+        for (std::size_t budget = 0; !isClosed && !isWriteClosed && sent < outgoing.size() && budget < 256 * 1024;)
+        {
+            DWORD written = 0;
+            const auto count = static_cast<DWORD>(std::min<std::size_t>(outgoing.size() - sent, 65536));
+            if (!WriteFile(pipe.value, outgoing.data() + sent, count, &written, nullptr))
+            {
+                const auto error = GetLastError();
+                if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA)
+                {
+                    // 書込不能でも、反対方向の応答は EOF まで回収する
+                    isWriteClosed = true;
+                    break;
+                }
+                if (error == ERROR_PIPE_BUSY)
+                {
+                    break;
+                }
+                return Result<void>::failure(transport_error("Play.write"));
+            }
+            if (written == 0)
+            {
+                break;
+            }
+            sent += written;
+            bytesWritten += written;
+            budget += written;
+        }
+        if (sent == outgoing.size())
+        {
+            outgoing.clear();
+            sent = 0;
+        }
+        return Result<void>::success();
+    }
+
     /// @brief 到着済み Message だけを回収する。一回の呼出しで無制限に CPU を占有しない
     Result<std::vector<Packet>> pump()
     {
@@ -551,38 +598,10 @@ struct Endpoint final
         {
             return Result<std::vector<Packet>>::success({});
         }
-        // PIPE_NOWAIT の Write は空き容量ぶんだけ進む。UI Thread で Pipe 排出を待たない
-        for (std::size_t budget = 0; !isClosed && !isWriteClosed && sent < outgoing.size() && budget < 256 * 1024;)
+        auto flushed = flush_output();
+        if (!flushed.has_value())
         {
-            DWORD written = 0;
-            const auto count = static_cast<DWORD>(std::min<std::size_t>(outgoing.size() - sent, 65536));
-            if (!WriteFile(pipe.value, outgoing.data() + sent, count, &written, nullptr))
-            {
-                const auto error = GetLastError();
-                if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA)
-                {
-                    // 書込不能でも、反対方向の応答は EOF まで回収する
-                    isWriteClosed = true;
-                    break;
-                }
-                if (error == ERROR_PIPE_BUSY)
-                {
-                    break;
-                }
-                return Result<std::vector<Packet>>::failure(transport_error("Play.write"));
-            }
-            if (written == 0)
-            {
-                break;
-            }
-            sent += written;
-            bytesWritten += written;
-            budget += written;
-        }
-        if (sent == outgoing.size())
-        {
-            outgoing.clear();
-            sent = 0;
+            return Result<std::vector<Packet>>::failure(*flushed.try_error());
         }
         const auto buffered = incoming.size();
         for (std::size_t budget = 0; !isClosed && budget < 256 * 1024;)
@@ -821,7 +840,7 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
     }
     const auto &renderIds = a_snapshot.render.objectIds;
     if ((!renderIds.empty() && renderIds.size() != a_snapshot.render.objects.size()) ||
-        !std::ranges::all_of(renderIds, [](const std::string &a_id) { return a_id.empty() || is_valid_uuid_text(a_id); }))
+        !std::ranges::all_of(renderIds, [](const std::string &a_id) { return a_id.empty() || parse_scene_object_key(a_id); }))
     {
         return false;
     }
@@ -902,16 +921,34 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
             return false;
         }
     }
+    // 要求番号は Session 内で単調増加し、同じ Scene 定義の再読込でも別の番号を使う
+    std::uint64_t lastTicket = 0;
+    for (const auto &scene : a_snapshot.loadedScenes)
+    {
+        if (scene.ticket <= lastTicket || !scene.definition)
+        {
+            return false;
+        }
+        lastTicket = scene.ticket;
+    }
     std::unordered_set<std::string> ids;
     for (const auto &object : a_snapshot.transforms)
-        if (!is_valid_uuid_text(object.objectId) || !ids.insert(object.objectId).second ||
+    {
+        const auto key = parse_scene_object_key(object.objectId);
+        if (!key || (key->ticket == 0 && !a_snapshot.hasStartupScene) ||
+            (key->ticket && !std::ranges::binary_search(a_snapshot.loadedScenes, key->ticket,
+                                                       {}, &PlaySceneInstance::ticket)) ||
+            !ids.insert(object.objectId).second ||
             !object.transform.to_matrix().has_value())
+        {
             return false;
+        }
+    }
     return true;
 }
 
 /// @brief 描画値と Local Transform を所有 Payload から読み、部分 Snapshot は返さない
-Result<PlayViewSnapshot> read_view(Reader &a_reader)
+Result<PlayViewSnapshot> read_view(Reader &a_reader, const PlayViewSnapshot *a_previous)
 {
     PlayViewSnapshot snapshot;
     snapshot.tick = a_reader.u64();
@@ -1011,7 +1048,7 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
             const auto fromSpeed = a_reader.real();
             constexpr auto k_clipMax = (std::numeric_limits<std::uint16_t>::max)();
             constexpr auto k_noTransition = (std::numeric_limits<std::uint32_t>::max)();
-            if (clip > k_clipMax || flags > 15u || (from > k_clipMax && from != k_noTransition))
+            if (clip > k_clipMax || flags > 63u || (from > k_clipMax && from != k_noTransition))
             {
                 a_reader.valid = false;
             }
@@ -1020,10 +1057,57 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
                 {static_cast<std::uint16_t>(clip), start, speed, (flags & 1u) != 0, (flags & 2u) != 0, fromClip, transition},
                 elapsed, fromStart, fromSpeed, (flags & 4u) != 0, (flags & 8u) != 0};
             object.animation->layerOffsetSeconds = std::bit_cast<double>(a_reader.u64());
+            if ((flags & k_animationStateFlag) != 0)
+            {
+                const auto stateIndex = a_reader.u32();
+                if (stateIndex >= k_maxAnimationStates)
+                {
+                    a_reader.valid = false;
+                }
+                object.animation->controllerState = static_cast<std::uint16_t>(stateIndex);
+            }
             auto &motion = object.animation->motion;
             const auto walkClip = a_reader.u32();
             const auto runClip = a_reader.u32();
             motion.runWeight = a_reader.real();
+            // Blend Tree のある Object のみ拡張領域を読む。件数と重みを検査してから描画へ公開する
+            const auto readBlend = [&]() -> std::shared_ptr<const AnimationBlendSamples>
+            {
+                if ((flags & k_animationBlendFlag) == 0 || !a_reader.valid)
+                {
+                    return {};
+                }
+                const auto count = a_reader.u32();
+                if (count == 0)
+                {
+                    return {};
+                }
+                if (count > k_maxAnimationBlendPoints)
+                {
+                    a_reader.valid = false;
+                    return {};
+                }
+                auto samples = std::make_shared<AnimationBlendSamples>(count);
+                for (auto &sample : *samples)
+                {
+                    const auto sampleClipIndex = a_reader.u32();
+                    if (sampleClipIndex > k_clipMax)
+                    {
+                        a_reader.valid = false;
+                        return {};
+                    }
+                    sample.clip = static_cast<std::uint16_t>(sampleClipIndex);
+                    sample.weight = a_reader.real();
+                }
+                if (!is_valid_animation_blend(samples))
+                {
+                    a_reader.valid = false;
+                    return {};
+                }
+                return samples;
+            };
+            motion.blend = readBlend();
+            motion.fromBlend = readBlend();
             const auto actionLayer = a_reader.u32();
             motion.actionSeconds = std::bit_cast<double>(a_reader.u64());
             const auto rootMotion = a_reader.u32();
@@ -1090,6 +1174,7 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
                     step.isLooping = looping != 0;
                     step.seconds = std::bit_cast<double>(a_reader.u64());
                     step.weight = a_reader.real();
+                    step.blend = readBlend();
                 }
                 object.animation->interruptedPose = std::move(steps);
             }
@@ -1141,7 +1226,7 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
     }
     for (std::uint32_t index = 0; index < objectIds && a_reader.valid; ++index)
     {
-        snapshot.render.objectIds.push_back(a_reader.text(36));
+        snapshot.render.objectIds.push_back(a_reader.text(128));
     }
     const auto transforms = a_reader.u32();
     if (transforms > (a_reader.size - a_reader.offset) / k_minViewTransformBytes)
@@ -1366,6 +1451,43 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
         snapshot.render.lines.push_back({a_reader.vector3(), a_reader.vector3(),
             {a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()}});
     }
+    const auto hasStartup = a_reader.u32();
+    const auto sceneCount = a_reader.u32();
+    if (!a_reader.valid || hasStartup > 1 || sceneCount > (a_reader.size - a_reader.offset) / 12)
+    {
+        return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view.scene_count"});
+    }
+    snapshot.hasStartupScene = hasStartup != 0;
+    for (std::uint32_t index = 0; index < sceneCount && a_reader.valid; ++index)
+    {
+        const auto ticket = a_reader.u64();
+        const auto text = a_reader.text(Scene::k_maxFileBytes);
+        std::shared_ptr<const Scene> scene;
+        if (a_previous)
+        {
+            const auto &previous = a_previous->loadedScenes;
+            const auto found = std::ranges::lower_bound(previous, ticket, {}, &PlaySceneInstance::ticket);
+            if (found != previous.end() && found->ticket == ticket)
+            {
+                scene = found->definition;
+            }
+        }
+        // 再送では同じ定義を使い、未知の番号を空本文で登録したり既存の番号を上書きしたりしない
+        if (!a_reader.valid || text.empty() != static_cast<bool>(scene))
+        {
+            return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view.scene_reference"});
+        }
+        if (!scene)
+        {
+            auto parsed = Scene::parse(text);
+            if (!parsed.has_value())
+            {
+                return Result<PlayViewSnapshot>::failure(*parsed.try_error());
+            }
+            scene = std::make_shared<const Scene>(parsed.take_value());
+        }
+        snapshot.loadedScenes.push_back({ticket, std::move(scene)});
+    }
     if (!a_reader.complete() || !is_valid_view(snapshot))
     {
         return Result<PlayViewSnapshot>::failure({ErrorCategory::InvalidArgument, "Play.view_payload"});
@@ -1377,6 +1499,8 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader)
 struct PlayClient::State final
 {
     PlayClientConfig config;
+    PlayStopTrace stopTrace;
+    std::uint64_t stopWriteEnd = 0;
     std::thread::id owner = std::this_thread::get_id();
     PlayState state = PlayState::Idle;
     Endpoint endpoint;
@@ -1465,6 +1589,7 @@ struct PlayClient::State final
         job.reset();
         endpoint.pipe.reset();
         process.reset();
+        stopTrace.released = GetTickCount64();
     }
 };
 
@@ -1552,6 +1677,8 @@ Result<void> PlayClient::launch(bool a_describe, bool a_isDebug)
     state.hasMetadata = false;
     state.hasReady = false;
     state.wasStopRequested = false;
+    state.stopTrace = {};
+    state.stopWriteEnd = 0;
     state.isDebug = a_isDebug;
     state.hasDebugWaiting = false;
     state.hasDebugContinued = false;
@@ -1802,6 +1929,25 @@ Result<void> PlayClient::poll()
         {
             GetExitCodeProcess(state.process.value, &exitCode);
         }
+        const auto observed = GetTickCount64();
+        auto &trace = state.stopTrace;
+        if (!trace.sent && state.stopWriteEnd && state.endpoint.bytesWritten >= state.stopWriteEnd)
+        {
+            trace.sent = observed;
+            // 開始 Scene の分割送信中に取り消した場合も、送信完了から子の終了を待つ
+            state.deadline = observed + k_stopTimeoutMs;
+        }
+        if (state.endpoint.isClosed && !trace.pipeClosed)
+        {
+            trace.pipeClosed = observed;
+        }
+        if (hasExited && !trace.exited)
+        {
+            trace.exited = observed;
+            // 最後の応答が pump の直後に到着することがある。終了確認後は一度だけ排出期限を設定する
+            state.state = PlayState::Stopping;
+            state.deadline = observed + k_stopTimeoutMs;
+        }
         // 接続を外して継続した場合も、Breakpoint 中の経過時間を通常の起動期限へ持ち越さない
         if (state.state == PlayState::Starting && state.isDebug && is_debugger_attached())
         {
@@ -1896,7 +2042,7 @@ Result<void> PlayClient::poll()
                 else if (packet.kind == Message::View && state.config.isEmbedded && state.hasReady &&
                          !state.isDescribe && packet.request != 0 && packet.request == state.viewRequest)
                 {
-                    auto snapshot = read_view(reader);
+                    auto snapshot = read_view(reader, state.view ? &*state.view : nullptr);
                     if (!snapshot.has_value() || (state.view && snapshot.try_value()->tick < state.view->tick))
                     {
                         state.fail("Play.view_protocol");
@@ -2009,6 +2155,7 @@ Result<void> PlayClient::poll()
                 state.process.reset();
                 state.endpoint.pipe.reset();
                 state.job.reset();
+                trace.released = GetTickCount64();
             }
         }
         else if ((state.state == PlayState::Starting || state.state == PlayState::Describing ||
@@ -2092,10 +2239,29 @@ Result<void> PlayClient::stop()
         auto queued = state.endpoint.queue(Message::Stop, 0, {});
         // Queue が満杯でも停止期限を設定し、操作不能な子を必ず Job から回収する
         state.state = PlayState::Stopping;
-        state.view.reset();
+        // Stop 直前の要求への返信は Scene 本文を省略できる。終了確認までは復号用の前回値を維持し、
+        // view_snapshot() の Running 判定で親の描画・Inspector からは即時に隠す
         state.wasStopRequested = true;
-        state.deadline = GetTickCount64() + k_stopTimeoutMs;
-        return queued;
+        state.stopTrace.requested = GetTickCount64();
+        state.deadline = *state.stopTrace.requested + k_stopTimeoutMs;
+        if (!queued.has_value())
+        {
+            return queued;
+        }
+        // 次の Editor 更新が重くても、停止要求そのものは今のフレームで届ける
+        state.stopWriteEnd = state.endpoint.bytesWritten + state.endpoint.outgoing.size() - state.endpoint.sent;
+        auto flushed = state.endpoint.flush_output();
+        if (!flushed.has_value())
+        {
+            state.fail(flushed.try_error()->operation);
+            return flushed;
+        }
+        if (state.endpoint.bytesWritten >= state.stopWriteEnd)
+        {
+            state.stopTrace.sent = GetTickCount64();
+            state.deadline = *state.stopTrace.sent + k_stopTimeoutMs;
+        }
+        return Result<void>::success();
     }
     catch (...)
     {
@@ -2112,7 +2278,7 @@ Result<std::uint64_t> PlayClient::set_property(std::string_view a_objectId, std:
     {
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_property"});
     }
-    if (state.state != PlayState::Running || !is_valid_uuid_text(a_objectId) ||
+    if (state.state != PlayState::Running || !parse_scene_object_key(a_objectId) ||
         !is_valid_uuid_text(a_scriptInstanceId) || !is_valid_script_property_value(a_value) ||
         state.pending.size() + state.pendingTransforms.size() >= 256 || !state.nextRequest)
         return Result<std::uint64_t>::failure({ErrorCategory::InvalidArgument, "Play.set_property"});
@@ -2152,7 +2318,7 @@ Result<std::uint64_t> PlayClient::set_transform(std::string_view a_objectId, con
     {
         return Result<std::uint64_t>::failure({ErrorCategory::WrongThread, "Play.set_transform"});
     }
-    if (state.state != PlayState::Running || !state.config.isEmbedded || !is_valid_uuid_text(a_objectId) ||
+    if (state.state != PlayState::Running || !state.config.isEmbedded || !parse_scene_object_key(a_objectId) ||
         !a_transform.to_matrix().has_value() || state.pending.size() + state.pendingTransforms.size() >= 256 ||
         !state.nextRequest)
         return Result<std::uint64_t>::failure({ErrorCategory::InvalidArgument, "Play.set_transform"});
@@ -2294,6 +2460,11 @@ const std::vector<ScriptTypeDescriptor> &PlayClient::types() const noexcept
 {
     return m_state->types;
 }
+PlayStopTrace PlayClient::stop_trace() const noexcept
+{
+    return m_state->stopTrace;
+}
+
 std::string_view PlayClient::error() const noexcept
 {
     return m_state->error;
@@ -2349,6 +2520,7 @@ std::uint64_t PlayClient::dropped_logs() const noexcept
 struct PlayServer::State final
 {
     Endpoint endpoint;
+    std::vector<std::uint64_t> sentScenes;
     // Script からは所有するデータだけを積み、Pipe への書き込みは Owner だけが行う
     std::mutex logMutex;
     Writer logEntries;
@@ -2504,7 +2676,7 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 command.objectId = reader.text(128);
                 command.scriptInstanceId = reader.text(128);
                 command.value = reader.property();
-                if (!is_valid_uuid_text(command.objectId) || !is_valid_uuid_text(command.scriptInstanceId))
+                if (!parse_scene_object_key(command.objectId) || !is_valid_uuid_text(command.scriptInstanceId))
                 {
                     reader.valid = false;
                 }
@@ -2520,7 +2692,7 @@ Result<std::vector<PlayCommand>> PlayServer::poll()
                 command.kind = PlayCommand::Kind::SetTransform;
                 command.objectId = reader.text(128);
                 command.transform = reader.transform();
-                if (!is_valid_uuid_text(command.objectId))
+                if (!parse_scene_object_key(command.objectId))
                 {
                     reader.valid = false;
                 }
@@ -2729,9 +2901,15 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             if (const auto &animation = object.animation)
             {
                 const auto &playback = animation->playback;
+                const auto &steps = animation->interruptedPose;
+                const auto &motion = animation->motion;
+                const bool hasBlend = motion.blend || motion.fromBlend ||
+                    (steps && std::ranges::any_of(*steps, [](const auto &a_step) { return a_step.blend != nullptr; }));
                 payload.u32(playback.clip);
                 payload.u32((playback.isPlaying ? 1u : 0u) | (playback.isLooping ? 2u : 0u) |
-                            (animation->hasRuntimeTransition ? 4u : 0u) | (animation->fromLoops ? 8u : 0u));
+                            (animation->hasRuntimeTransition ? 4u : 0u) | (animation->fromLoops ? 8u : 0u) |
+                            (hasBlend ? k_animationBlendFlag : 0u) |
+                            (animation->controllerState ? k_animationStateFlag : 0u));
                 payload.u32(playback.fromClip ? *playback.fromClip : (std::numeric_limits<std::uint32_t>::max)());
                 payload.real(playback.startSeconds);
                 payload.real(playback.speed);
@@ -2740,10 +2918,32 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                 payload.u64(std::bit_cast<std::uint64_t>(animation->fromStartSeconds));
                 payload.real(animation->fromSpeed);
                 payload.u64(std::bit_cast<std::uint64_t>(animation->layerOffsetSeconds));
-                const auto &motion = animation->motion;
+                if (animation->controllerState)
+                {
+                    payload.u32(*animation->controllerState);
+                }
                 payload.u32(motion.walkClip);
                 payload.u32(motion.runClip);
                 payload.real(motion.runWeight);
+                // 再生側で決定済みの重みを送る。パラメーターや遷移条件を Editor 側で再評価しない
+                const auto writeBlend = [&](const std::shared_ptr<const AnimationBlendSamples> &a_blend)
+                {
+                    if (!hasBlend)
+                    {
+                        return;
+                    }
+                    payload.u32(a_blend ? static_cast<std::uint32_t>(a_blend->size()) : 0u);
+                    if (a_blend)
+                    {
+                        for (const auto &sample : *a_blend)
+                        {
+                            payload.u32(sample.clip);
+                            payload.real(sample.weight);
+                        }
+                    }
+                };
+                writeBlend(motion.blend);
+                writeBlend(motion.fromBlend);
                 payload.u32(motion.actionLayer ? *motion.actionLayer + 1u : 0u);
                 payload.u64(std::bit_cast<std::uint64_t>(motion.actionSeconds));
                 payload.u32(motion.extractedRoot ? *motion.extractedRoot + 1u : 0u);
@@ -2764,7 +2964,6 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                         }
                     }
                 }
-                const auto &steps = animation->interruptedPose;
                 payload.u32(steps ? static_cast<std::uint32_t>(steps->size()) : 0u);
                 if (steps)
                 {
@@ -2774,6 +2973,7 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                         payload.u32(step.isLooping ? 1u : 0u);
                         payload.u64(std::bit_cast<std::uint64_t>(step.seconds));
                         payload.real(step.weight);
+                        writeBlend(step.blend);
                     }
                 }
                 payload.u32(playback.layers ? static_cast<std::uint32_t>(playback.layers->size()) : 0u);
@@ -2975,9 +3175,35 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.real(line.color.z);
             payload.real(line.color.w);
         }
+        // 前の応答を受け取るまで次の要求は来ない。変更のない定義の再送と再解析を避ける
+        std::vector<std::uint64_t> sent;
+        payload.u32(a_snapshot.hasStartupScene ? 1u : 0u);
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.loadedScenes.size()));
+        for (const auto &scene : a_snapshot.loadedScenes)
+        {
+            sent.push_back(scene.ticket);
+            payload.u64(scene.ticket);
+            if (std::ranges::binary_search(m_state->sentScenes, scene.ticket))
+            {
+                payload.text("");
+                continue;
+            }
+            auto source = scene.definition->serialize();
+            if (!source.has_value())
+            {
+                return Result<void>::failure(*source.try_error());
+            }
+            if (source.try_value()->size() > k_maxMessageBytes ||
+                payload.bytes.size() > k_maxMessageBytes - source.try_value()->size())
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.view_size"});
+            }
+            payload.text(*source.try_value());
+        }
         auto queued = m_state->endpoint.queue(Message::View, a_requestId, payload);
         if (queued.has_value())
         {
+            m_state->sentScenes = std::move(sent);
             m_state->viewRequest = 0;
         }
         return queued;
@@ -2994,7 +3220,7 @@ Result<void> PlayServer::send_transform_ack(const PlayTransformAck &a_ack)
     {
         return Result<void>::failure({ErrorCategory::WrongThread, "PlayServer.send_transform_ack"});
     }
-    if (!a_ack.requestId || !is_valid_uuid_text(a_ack.objectId) || !a_ack.transform.to_matrix().has_value() ||
+    if (!a_ack.requestId || !parse_scene_object_key(a_ack.objectId) || !a_ack.transform.to_matrix().has_value() ||
         a_ack.error.size() > 4096 || (!a_ack.error.empty() && !is_valid_utf8_text(a_ack.error)))
         return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.transform_ack"});
     try

@@ -11,6 +11,9 @@
 #include <span>
 #include <vector>
 
+#include <RenderData/AnimationBlend.h>
+#include <RenderData/AnimationLocomotion.h>
+
 namespace cue
 {
 /// @brief Clip 上の通過通知。0 は未設定として使わず、同じ時刻は定義順に通知する
@@ -147,26 +150,6 @@ struct AnimationPlayback final
                                std::ranges::all_of(*a_value.layers, is_valid_animation_layer)));
 }
 
-/// @brief 移動速度で Idle・Walk・Run を選ぶ Object 固有の設定
-struct AnimationLocomotion final
-{
-    std::array<std::uint16_t, 3> clips{0, 1, 2};
-    float walkSpeed = 0.1f;
-    float runSpeed = 3.0f;
-    float blendSeconds = 0.2f;
-    bool synchronizeStride = false;
-
-    /// @brief 同値の編集を Undo 履歴に追加しない
-    [[nodiscard]] bool operator==(const AnimationLocomotion &) const noexcept = default;
-};
-
-/// @brief 入力がちょうどしきい値と等しいときは速い方の状態へ移る
-[[nodiscard]] inline bool is_valid_animation_locomotion(const AnimationLocomotion &a_value) noexcept
-{
-    return a_value.walkSpeed > 0.0f && a_value.runSpeed > a_value.walkSpeed &&
-           std::isfinite(a_value.runSpeed) && std::isfinite(a_value.blendSeconds) && a_value.blendSeconds >= 0.0f;
-}
-
 /// @brief 割込み直前の姿勢を再現するためのサンプル。最初の Clip に残りを順番に混ぜる
 struct AnimationPoseStep final
 {
@@ -174,6 +157,7 @@ struct AnimationPoseStep final
     double seconds;
     bool isLooping;
     float weight;
+    std::shared_ptr<const AnimationBlendSamples> blend;
 };
 
 using AnimationPoseSequence = std::vector<AnimationPoseStep>;
@@ -186,7 +170,7 @@ inline constexpr std::size_t k_maxAnimationPoseSteps = 32;
            std::ranges::all_of(a_steps, [](const AnimationPoseStep &a_step)
            {
                return std::isfinite(a_step.seconds) && a_step.seconds >= 0.0 &&
-                      a_step.weight >= 0.0f && a_step.weight <= 1.0f;
+                      a_step.weight >= 0.0f && a_step.weight <= 1.0f && is_valid_animation_blend(a_step.blend);
            });
 }
 
@@ -200,6 +184,9 @@ struct AnimationMotion final
     double actionSeconds = 0.0;
     std::optional<std::uint16_t> extractedRoot;
     std::shared_ptr<const AnimationFeet> feet;
+    // 遷移先と遷移元で同じ基準 Clip を使う場合でも、それぞれの入力から決まった姿勢を保持する
+    std::shared_ptr<const AnimationBlendSamples> blend;
+    std::shared_ptr<const AnimationBlendSamples> fromBlend;
 
     /// @brief 同じ時刻・Layer・移動比率の Palette だけを共有する
     [[nodiscard]] auto operator<=>(const AnimationMotion &) const noexcept = default;
@@ -219,6 +206,8 @@ struct AnimationPlaybackFrame final
     double layerOffsetSeconds = 0.0;
     std::shared_ptr<const AnimationPoseSequence> interruptedPose;
     AnimationMotion motion;
+    // 同じ Clip を共有する複数状態も Editor の Play 表示で区別する。姿勢キャッシュの比較には含めない
+    std::optional<std::uint16_t> controllerState;
 };
 
 /// @brief Frame 変換時の非有限値や、再生速度との乗算での Overflow を防ぐ
@@ -236,7 +225,8 @@ struct AnimationPlaybackFrame final
             }
         }
     }
-    return is_valid_animation_playback(a_frame.playback) &&
+    return is_valid_animation_playback(a_frame.playback) && is_valid_animation_blend(a_frame.motion.blend) &&
+           is_valid_animation_blend(a_frame.motion.fromBlend) &&
            (!a_frame.motion.extractedRoot || *a_frame.motion.extractedRoot < k_maxAnimationMaskJoints) &&
            a_frame.motion.runWeight >= 0.0f && a_frame.motion.runWeight <= 1.0f &&
            a_frame.motion.actionSeconds >= 0.0 && std::isfinite(a_frame.motion.actionSeconds) &&

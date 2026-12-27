@@ -1,4 +1,5 @@
 #include "EditorUiPanels.h"
+#include "GameUiLabels.h"
 
 #include <algorithm>
 #include <array>
@@ -847,10 +848,14 @@ void draw_animation_retarget(const SceneObjectDescriptor &a_object, const Editor
 }
 
 /// @brief Scene View の姿勢を見ながら、Play 開始時の Object 固有の再生条件を設定する
-void draw_animation_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
-                              EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+void draw_animation_inspector(const SceneDescriptor &a_scene, const SceneObjectDescriptor &a_object,
+                              const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
 {
     draw_animation_retarget(a_object, a_context, a_state, a_actions);
+    if (!a_context.selectedModelClips.empty() || a_object.mesh->controller)
+    {
+        draw_controller_reference(a_scene, a_object, a_context, a_state, a_actions);
+    }
     if (a_context.selectedModelClips.empty())
     {
         return;
@@ -858,11 +863,20 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
     auto mesh = *a_object.mesh;
     auto animation = mesh.animation.value_or(AnimationPlayback{});
     ImGui::Separator();
-    auto useLocomotion = mesh.locomotion.has_value();
-    draw_inspector_field_label(a_context.text("Locomotion", "移動アニメーション"));
-    bool locomotionChanged = ImGui::Checkbox("##Locomotion", &useLocomotion);
+    auto useLocomotion = mesh.locomotion.has_value() && !mesh.controller;
+    bool locomotionChanged = false;
+    if (!mesh.controller)
+    {
+        draw_inspector_field_label(a_context.text("Locomotion", "移動アニメーション"));
+        locomotionChanged = ImGui::Checkbox("##Locomotion", &useLocomotion);
+    }
     if (useLocomotion)
     {
+        if (ImGui::Button(a_context.text("Animation Editor...", "アニメーションエディター...")))
+        {
+            a_state.isAnimationEditorVisible = true;
+            ImGui::SetWindowFocus("Animation Editor###AnimationEditor");
+        }
         auto locomotion = mesh.locomotion.value_or(AnimationLocomotion{});
         const auto clips = a_context.selectedModelClips;
         const std::array labels{a_context.text("Idle", "待機"), a_context.text("Walk", "歩行"),
@@ -897,7 +911,16 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
                             "%.3f", ImGuiSliderFlags_AlwaysClamp) || locomotionChanged;
         locomotionChanged = ImGui::Checkbox(a_context.text("Sync walk/run phase", "歩行・走行の位相を同期"),
                                              &locomotion.synchronizeStride) || locomotionChanged;
-        mesh.locomotion = locomotion;
+        if (is_valid_animation_locomotion(locomotion))
+        {
+            mesh.locomotion = locomotion;
+        }
+        else
+        {
+            locomotionChanged = false;
+            ImGui::TextUnformatted(a_context.text("Check speed order in Animation Editor.",
+                                                  "アニメーションエディターで速度の順序を確認してください。"));
+        }
     }
     else
     {
@@ -908,7 +931,7 @@ void draw_animation_inspector(const SceneObjectDescriptor &a_object, const Edito
         emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
         a_actions.back().componentValues = mesh;
     }
-    if (useLocomotion)
+    if (useLocomotion || mesh.controller)
     {
         const bool layersChanged = draw_animation_layers(a_context, a_state, animation);
         const bool rigChanged = draw_animation_rig(a_context, a_state, animation);
@@ -992,7 +1015,8 @@ void request_material_slot(std::vector<EditorAction> &a_actions, std::string_vie
 }
 
 /// @brief Slot の差し替えとモデルの既定値から、実際に使う Material の編集を開く
-void draw_material_edit_button(const EditorUiContext &a_context, EditorUiState &a_state, std::string_view a_id)
+void draw_material_edit_button(const EditorUiContext &a_context, EditorUiState &a_state, std::string_view a_id,
+                               std::vector<EditorAction> &a_actions)
 {
     if (a_id.empty())
     {
@@ -1002,7 +1026,7 @@ void draw_material_edit_button(const EditorUiContext &a_context, EditorUiState &
     if (material != a_context.materialAssets.end() &&
         ImGui::SmallButton(a_context.text("Edit Material###EditMaterial", "マテリアルを編集###EditMaterial")))
     {
-        begin_material_edit(a_context, a_state, *material);
+        begin_material_edit(a_context, a_state, *material, a_actions);
     }
 }
 
@@ -1051,7 +1075,7 @@ void draw_material_slot_inspector(const SceneObjectDescriptor &a_object, const M
             const std::string_view effective = value.text.empty()
                 ? (slot.materialAssetId ? std::string_view(*slot.materialAssetId) : std::string_view{})
                 : std::string_view(value.text);
-            draw_material_edit_button(a_context, a_state, effective);
+            draw_material_edit_button(a_context, a_state, effective, a_actions);
         }
     }
     for (const auto &slot : overrides)
@@ -1105,7 +1129,7 @@ void draw_material_inspector(const SceneObjectDescriptor &a_object, const Editor
     {
         request_material(a_actions, a_object.objectId, value.text, !a_object.mesh);
     }
-    draw_material_edit_button(a_context, a_state, value.text);
+    draw_material_edit_button(a_context, a_state, value.text, a_actions);
 }
 
 /// @brief 選択 Object の Component 候補を表示し、Host に編集要求だけを渡す
@@ -1186,6 +1210,10 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
     if (!a_object.line && ImGui::MenuItem(a_context.text("Line Renderer", "ラインレンダラー")))
     {
         request(EditorComponentKind::LineRenderer);
+    }
+    if (!a_object.navigation && ImGui::MenuItem(a_context.text("Navigation", "ナビゲーション")))
+    {
+        request(EditorComponentKind::Navigation);
     }
     if (!a_object.gameUi && ImGui::MenuItem(a_context.text("Game UI", "ゲーム UI")))
     {
@@ -1278,10 +1306,7 @@ void draw_game_ui_inspector(const SceneObjectDescriptor &a_object, const EditorU
     const EditorDisabledScope disabled(!a_canEdit);
     const EditorIdScope objectId(a_object.objectId.c_str());
     auto ui = *a_object.gameUi;
-    const std::array kinds{a_context.text("Canvas", "キャンバス"), a_context.text("Label", "ラベル"),
-                           a_context.text("Button", "ボタン"), a_context.text("Bar", "バー"),
-                           a_context.text("Checkbox", "チェックボックス"), a_context.text("Slider", "スライダー"),
-                           a_context.text("Image", "画像")};
+    const auto kinds = game_ui_kind_labels(a_context);
     int kind = static_cast<int>(ui.kind);
     draw_inspector_field_label(a_context.text("Type", "種類"));
     ImGui::SetNextItemWidth(-1.0f);
@@ -1425,6 +1450,8 @@ void draw_collider_inspector(const SceneObjectDescriptor &a_object, const Editor
                 if (shape == SceneColliderShape::Mesh)
                 {
                     value.isTrigger = false;
+                    value.continuousTrigger = false;
+                    value.triggerLayers = ~std::uint32_t{0};
                 }
                 changed = true;
             }
@@ -1450,6 +1477,19 @@ void draw_collider_inspector(const SceneObjectDescriptor &a_object, const Editor
     {
         draw_inspector_field_label(a_context.text("Is Trigger", "トリガー"));
         changed = ImGui::Checkbox("##ColliderTrigger", &value.isTrigger) || changed;
+        if (value.isTrigger)
+        {
+            draw_inspector_field_label(a_context.text("Detect crossings", "高速通過を検出"));
+            changed = ImGui::Checkbox("##ColliderContinuous", &value.continuousTrigger) || changed;
+            draw_inspector_field_label(a_context.text("Trigger layer mask", "対象レイヤーマスク"));
+            changed = ImGui::InputScalar("##ColliderTriggerLayers", ImGuiDataType_U32, &value.triggerLayers,
+                                         nullptr, nullptr, "%08X", ImGuiInputTextFlags_CharsHexadecimal) || changed;
+        }
+        else
+        {
+            value.continuousTrigger = false;
+            value.triggerLayers = ~std::uint32_t{0};
+        }
     }
     int layer = value.layer;
     draw_inspector_field_label(a_context.text("Collision Layer", "衝突レイヤー"));
@@ -1629,6 +1669,39 @@ void draw_audio_source_inspector(const SceneObjectDescriptor &a_object, const Ed
     changed = ImGui::Checkbox("##AudioPlayOnStart", &audio.playOnStart) || changed;
     draw_inspector_field_label(a_context.text("Loop", "ループ"));
     changed = ImGui::Checkbox("##AudioLoop", &audio.isLooping) || changed;
+    auto &settings = audio.settings;
+    draw_inspector_field_label(a_context.text("Output", "出力先"));
+    constexpr std::array buses{"BGM", "SFX"};
+    int bus = settings.bus == AudioBus::Bgm ? 0 : 1;
+    if (ImGui::Combo("##AudioOutput", &bus, buses.data(), static_cast<int>(buses.size())))
+    {
+        settings.bus = bus == 0 ? AudioBus::Bgm : AudioBus::Sfx;
+        changed = true;
+    }
+    draw_inspector_field_label(a_context.text("Listener", "リスナー"));
+    changed |= ImGui::Checkbox("##AudioListener", &settings.isListener);
+    draw_inspector_field_label(a_context.text("Spatialize", "3D 音響"));
+    changed |= ImGui::Checkbox("##AudioSpatial", &settings.isSpatial);
+    if (settings.isSpatial)
+    {
+        draw_inspector_field_label(a_context.text("Min distance", "減衰開始距離"));
+        changed |= ImGui::DragFloat("##AudioNear", &settings.minDistance, 0.05f, 0.0f, settings.maxDistance,
+                                    "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        draw_inspector_field_label(a_context.text("Max distance", "最大距離"));
+        changed |= ImGui::DragFloat("##AudioFar", &settings.maxDistance, 0.1f, settings.minDistance,
+                                    (std::numeric_limits<float>::max)(), "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        draw_inspector_field_label(a_context.text("Rolloff", "減衰指数"));
+        changed |= ImGui::DragFloat("##AudioRolloff", &settings.rolloff, 0.01f, 0.01f, 16.0f, "%.2f",
+                                    ImGuiSliderFlags_AlwaysClamp);
+        draw_inspector_field_label(a_context.text("Directivity", "指向性"));
+        changed |= ImGui::SliderFloat("##AudioDirection", &settings.directivity, 0.0f, 1.0f, "%.2f",
+                                      ImGuiSliderFlags_AlwaysClamp);
+    }
+    if (!settings.valid())
+    {
+        ImGui::TextUnformatted(a_context.text("Max distance must exceed min distance", "最大距離を減衰開始距離より大きくしてください"));
+        return;
+    }
     if (changed)
     {
         emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
@@ -1755,7 +1828,7 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
         }
         else
         {
-            draw_animation_inspector(a_object, a_context, a_state, a_actions);
+            draw_animation_inspector(a_document.scene().descriptor(), a_object, a_context, a_state, a_actions);
         }
     }, canRemove ? &keepMesh : nullptr, [&] { return *a_object.mesh; });
     if (!keepMesh)
@@ -1842,6 +1915,18 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     {
         remove(EditorComponentKind::LineRenderer);
     }
+    bool keepNavigation = true;
+    drawSection(a_object.navigation.has_value(),
+        a_context.text("Navigation###InspectorNavigation", "ナビゲーション###InspectorNavigation"), [&]
+    {
+        const auto &scene = a_context.isPlaying && a_context.playScene ? *a_context.playScene
+                                                                       : a_document.scene().descriptor();
+        draw_navigation_inspector(a_object, scene, a_document.revision(), a_context, a_state, a_actions, canEdit);
+    }, canRemove ? &keepNavigation : nullptr, [&] { return *a_object.navigation; });
+    if (!keepNavigation)
+    {
+        remove(EditorComponentKind::Navigation);
+    }
     bool keepGameUi = true;
     drawSection(a_object.gameUi.has_value(), a_context.text("Game UI###InspectorGameUi", "ゲーム UI###InspectorGameUi"),
         [&] { draw_game_ui_inspector(a_object, a_context, a_state, a_actions, canEdit); },
@@ -1922,7 +2007,7 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
     if (descriptor)
     {
         for (const auto &candidate : descriptor->objects)
-            if (candidate.objectId == a_document.selected_object_id())
+            if (candidate.objectId == a_context.playSelection.value_or(a_document.selected_object_id()))
             {
                 object = &candidate;
                 break;

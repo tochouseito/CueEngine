@@ -43,6 +43,8 @@ struct MaterialResource final
     std::shared_ptr<const TextureResource> occlusionTexture;
     std::shared_ptr<const TextureResource> anisotropyTexture;
     std::shared_ptr<const TextureResource> coatNormalTexture;
+    // 固定入力の旧材質は命令領域を確保しない
+    std::shared_ptr<const MaterialProgram> program;
 };
 
 /// @brief Effect と参照先の全描画資源を同じ読込結果として所有する

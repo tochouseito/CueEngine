@@ -2,7 +2,7 @@ find_package(meshoptimizer CONFIG REQUIRED)
 set_property(TARGET meshoptimizer::meshoptimizer PROPERTY MAP_IMPORTED_CONFIG_DEVELOPMENT Release)
 
 # 製品 Project は SDK 同梱分を使い、vcpkg Toolchain を起動せずに依存を解決する
-set(cue_audio_packages "${PROJECT_SOURCE_DIR}/ThirdParty/vcpkg_installed/x64-windows/share")
+set(cue_audio_packages "${cueInstalledPackages}/x64-windows/share")
 find_package(Ogg CONFIG REQUIRED GLOBAL HINTS "${cue_audio_packages}/ogg")
 find_package(Vorbis CONFIG REQUIRED GLOBAL HINTS "${cue_audio_packages}/Vorbis")
 unset(cue_audio_packages)
@@ -21,6 +21,9 @@ add_library(Cue.Assets STATIC
     Private/DiffuseIbl.cpp
     Private/EffectModule.cpp
     Private/EffectGraphHlsl.cpp
+    Private/MaterialGraph.cpp
+    Private/MaterialGraphFormat.cpp
+    Private/MaterialGraphHlsl.cpp
     Private/MeshData.cpp
     Private/MeshOptimization.cpp
     Private/ModelAsset.cpp

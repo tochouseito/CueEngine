@@ -1404,6 +1404,21 @@ int test_material_map_pack()
     CHECK(packed.has_value());
     const auto coated = packed.try_value()->read_material(k_materialId, {});
     CHECK(coated.has_value() && coated.try_value()->surface == layered.surface);
+    // v7 の Texture ノードでも既存の Map を共有し、起動読込と遅延読込で同じグラフを復元する
+    auto graphMaterial = layered;
+    graphMaterial.surface.graph.nodes.push_back({cue::MaterialOperation::Texture});
+    graphMaterial.surface.graph.outputs[0] = 0;
+    const auto graphPath = fixture.root.join("Graph.cuepak");
+    const auto graphText = cue::serialize_material_asset(graphMaterial);
+    CHECK(graphText.starts_with("version=7\n"));
+    CHECK(graphPath.has_value() && files.write_all(*graphPath.try_value(), makePack(graphText, 7, true)).has_value());
+    const auto graphPack = cue::AssetPack::open(files, *graphPath.try_value());
+    CHECK(graphPack.has_value() && graphPack.try_value()->materials().size() == 1 &&
+          graphPack.try_value()->materials().front().surface == graphMaterial.surface);
+    auto graphIndex = cue::AssetPack::open_index_async(files, *graphPath.try_value(), **allocator.try_value());
+    CHECK(graphIndex.has_value());
+    const auto readGraph = graphIndex.try_value()->read_material(k_materialId, {});
+    CHECK(readGraph.has_value() && readGraph.try_value()->surface == graphMaterial.surface);
     layered.surface.layers.sheenRoughness = 1.1f;
     CHECK(!cue::parse_material_asset(cue::serialize_material_asset(layered)).has_value());
     layered.surface.layers.sheenRoughness = 0.5f;
@@ -1584,6 +1599,16 @@ int test_material_properties()
     CHECK(cue::set_material_base_color(files, root, *path.try_value(), color).has_value());
     const auto v5Catalog = cue::AssetCatalog::load(files, root);
     CHECK(v5Catalog.has_value() && v5Catalog.try_value()->materials().front().surface == layers);
+    // 既存表面をグラフ化した後、循環を含む変更を拒否して保存済みの値を維持する
+    layers.graph.nodes.push_back({cue::MaterialOperation::Time});
+    layers.graph.outputs[0] = 0;
+    CHECK(saveSurface().has_value());
+    const auto validGraph = layers.graph;
+    layers.graph.nodes[0].op = cue::MaterialOperation::Abs;
+    layers.graph.nodes[0].inputs[0] = 0;
+    CHECK(!saveSurface().has_value());
+    const auto v7Catalog = cue::AssetCatalog::load(files, root);
+    CHECK(v7Catalog.has_value() && v7Catalog.try_value()->materials().front().surface.graph == validGraph);
     return 0;
 }
 /// @brief Effect の再生・合成設定、旧形式との互換性、Pack の ID・Texture 依存を確認する

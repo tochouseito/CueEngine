@@ -1118,6 +1118,21 @@ Result<void> EditorApplication::place_prefab(IFileSystem &a_files, const Path &a
 Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, std::string_view a_meshId,
                                                        std::string_view a_materialId)
 {
+    return add_named_object(a_name, a_meshId, a_materialId, nullptr, {});
+}
+
+/// @brief Mesh や Material を要求せず、保存済みの入力値と同じ制約で UI を作る
+Result<std::string> EditorApplication::add_game_ui(std::string_view a_name, const GameUiElement &a_element,
+                                                  std::string_view a_parent)
+{
+    return add_named_object(a_name, {}, {}, &a_element, a_parent);
+}
+
+/// @brief 編集を仮 Scene で検証してから Preview と履歴へ同時に公開する
+Result<std::string> EditorApplication::add_named_object(std::string_view a_name, std::string_view a_meshId,
+                                                       std::string_view a_materialId, const GameUiElement *a_ui,
+                                                       std::string_view a_parent)
+{
     auto access = check_access();
     if (!access.has_value())
     {
@@ -1149,7 +1164,18 @@ Result<std::string> EditorApplication::add_mesh_object(std::string_view a_name, 
              ++suffix)
             object.name = std::string(a_name) + '(' + std::to_string(suffix) + ')';
         object.transform.emplace();
-        object.mesh.emplace(SceneMeshDescriptor{std::string(a_meshId)});
+        if (a_ui)
+        {
+            object.gameUi = *a_ui;
+            if (!a_parent.empty())
+            {
+                object.parentObjectId = std::string(a_parent);
+            }
+        }
+        else
+        {
+            object.mesh.emplace(SceneMeshDescriptor{std::string(a_meshId)});
+        }
         if (!a_materialId.empty())
         {
             object.material.emplace(SceneMaterialDescriptor{std::string(a_materialId)});
@@ -1342,12 +1368,36 @@ Result<void> EditorApplication::apply_added_objects(SceneDescriptor a_descriptor
     return Result<void>::success();
 }
 
+namespace
+{
+/// @brief 同じ ID の更新だけを他の Object に反映する。解除と別 ID への付け替えは単体操作
+void update_shared_controller(SceneDescriptor &a_scene, const SceneObjectDescriptor &a_before,
+                              const SceneObjectDescriptor &a_after)
+{
+    if (!a_before.mesh || !a_after.mesh || !a_before.mesh->controller || !a_after.mesh->controller ||
+        a_before.mesh->controller == a_after.mesh->controller ||
+        a_before.mesh->controller->id != a_after.mesh->controller->id)
+    {
+        return;
+    }
+    const auto replacement = a_after.mesh->controller;
+    for (auto &object : a_scene.objects)
+    {
+        if (object.mesh && object.mesh->controller && object.mesh->controller->id == replacement->id)
+        {
+            object.mesh->controller = replacement;
+        }
+    }
+}
+} // namespace
+
 Result<void> EditorApplication::apply_object_edit(SceneDescriptor a_descriptor, std::size_t a_index)
 {
     SceneDocument::Command command;
     command.kind = SceneDocument::CommandKind::EditObject;
     command.object = m_document->m_scene.descriptor().objects[a_index];
     command.objectAfter = a_descriptor.objects[a_index];
+    update_shared_controller(a_descriptor, command.object, command.objectAfter);
     command.formatBefore = a_descriptor.formatVersion;
     command.selectedBefore = m_document->m_selected;
     command.selectedAfter = m_document->m_selected;
@@ -1847,6 +1897,13 @@ Result<void> EditorApplication::add_component(std::string_view a_objectId, Edito
             }
             object.line.emplace();
             break;
+        case EditorComponentKind::Navigation:
+            if (object.navigation)
+            {
+                return duplicate();
+            }
+            object.navigation.emplace();
+            break;
         case EditorComponentKind::GameUi:
             if (object.gameUi)
             {
@@ -1964,6 +2021,13 @@ Result<void> EditorApplication::remove_component(std::string_view a_objectId, Ed
             }
             object.line.reset();
             break;
+        case EditorComponentKind::Navigation:
+            if (!object.navigation)
+            {
+                return missing();
+            }
+            object.navigation.reset();
+            break;
         case EditorComponentKind::GameUi:
             if (!object.gameUi)
             {
@@ -1990,6 +2054,47 @@ Result<void> EditorApplication::remove_component(std::string_view a_objectId, Ed
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.remove_component.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_animation_controller(std::string_view a_objectId,
+                                                        std::shared_ptr<const AnimationController> a_controller)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    try
+    {
+        const auto &scene = m_document->m_scene.descriptor();
+        const auto index = find_object(scene, a_objectId);
+        if (index == scene.objects.size() || !scene.objects[index].mesh)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Editor.controller.mesh"});
+        }
+        auto mesh = *scene.objects[index].mesh;
+        if (a_controller && a_controller->id.empty())
+        {
+            auto id = generate_id();
+            if (!id.has_value())
+            {
+                return Result<void>::failure(*id.try_error());
+            }
+            auto owned = std::make_shared<AnimationController>(*a_controller);
+            owned->id = id.take_value();
+            a_controller = std::move(owned);
+        }
+        mesh.controller = std::move(a_controller);
+        if (mesh.controller)
+        {
+            mesh.locomotion.reset();
+        }
+        return set_component_values(a_objectId, mesh);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.controller.allocation"});
     }
 }
 
@@ -2028,7 +2133,8 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
             const bool isGeometryChanged = object.mesh->assetId != mesh->assetId ||
                                            object.mesh->modelMeshIndex != mesh->modelMeshIndex;
             if (!isGeometryChanged && object.mesh->animation == mesh->animation &&
-                object.mesh->locomotion == mesh->locomotion && object.mesh->animationMarkers == mesh->animationMarkers)
+                object.mesh->locomotion == mesh->locomotion && object.mesh->controller == mesh->controller &&
+                object.mesh->animationMarkers == mesh->animationMarkers)
             {
                 return Result<void>::success();
             }
@@ -2117,6 +2223,14 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
             }
             object.line = *line;
         }
+        else if (const auto *nav = std::get_if<NavigationSettings>(&a_values); nav && object.navigation)
+        {
+            if (*object.navigation == *nav)
+            {
+                return Result<void>::success();
+            }
+            object.navigation = *nav;
+        }
         else if (const auto *ui = std::get_if<GameUiElement>(&a_values); ui && object.gameUi)
         {
             if (*object.gameUi == *ui)
@@ -2134,6 +2248,88 @@ Result<void> EditorApplication::set_component_values(std::string_view a_objectId
     catch (...)
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.component_values.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_navigation_bake(std::string_view a_bake)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit || m_document->is_prefab())
+    {
+        return Result<void>::failure(operation_error("Editor.navigation_bake.unavailable"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->scene().descriptor();
+        if (descriptor.navigationBake == a_bake)
+        {
+            return Result<void>::success();
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::NavigationBake;
+        command.bakeBefore = descriptor.navigationBake;
+        command.bakeAfter = a_bake;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = command.selectedAfter = m_document->m_selected;
+        descriptor.navigationBake = a_bake;
+        auto applied = apply_scene_structure(std::move(descriptor));
+        if (!applied.has_value())
+        {
+            return applied;
+        }
+        command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+        m_document->append_command(std::move(command));
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.navigation_bake.callback"});
+    }
+}
+
+Result<void> EditorApplication::set_audio_mixer(const AudioMixerSettings &a_mixer)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return access;
+    }
+    if (m_document->m_edit || m_document->is_prefab() || !a_mixer.valid())
+    {
+        return Result<void>::failure(operation_error("Editor.audio_mixer.unavailable"));
+    }
+    const ScopedFlag mutation(m_isMutating);
+    try
+    {
+        auto descriptor = m_document->scene().descriptor();
+        if (descriptor.audioMixer == a_mixer)
+        {
+            return Result<void>::success();
+        }
+        SceneDocument::Command command;
+        command.kind = SceneDocument::CommandKind::AudioMixer;
+        command.mixerBefore = descriptor.audioMixer;
+        command.mixerAfter = a_mixer;
+        command.formatBefore = descriptor.formatVersion;
+        command.selectedBefore = command.selectedAfter = m_document->m_selected;
+        descriptor.audioMixer = a_mixer;
+        auto applied = apply_scene_structure(std::move(descriptor));
+        if (!applied.has_value())
+        {
+            return applied;
+        }
+        command.formatAfter = m_document->m_scene.descriptor().formatVersion;
+        m_document->append_command(std::move(command));
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return Result<void>::failure({ErrorCategory::PlatformFailure, "Editor.audio_mixer.callback"});
     }
 }
 
@@ -2635,6 +2831,16 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             descriptor.ambientLight = a_isRedo ? command.ambientLightAfter : command.ambientLightBefore;
             descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
         }
+        else if (command.kind == SceneDocument::CommandKind::NavigationBake)
+        {
+            descriptor.navigationBake = a_isRedo ? command.bakeAfter : command.bakeBefore;
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
+        else if (command.kind == SceneDocument::CommandKind::AudioMixer)
+        {
+            descriptor.audioMixer = a_isRedo ? command.mixerAfter : command.mixerBefore;
+            descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
+        }
         else if (command.kind == SceneDocument::CommandKind::Skybox)
         {
             descriptor.skybox = a_isRedo ? command.skyboxAfter : command.skyboxBefore;
@@ -2676,7 +2882,9 @@ Result<void> EditorApplication::apply_history(bool a_isRedo)
             {
                 return Result<void>::failure(operation_error("Editor.history.object_missing"));
             }
-            descriptor.objects[object] = a_isRedo ? command.objectAfter : command.object;
+            const auto &restored = a_isRedo ? command.objectAfter : command.object;
+            update_shared_controller(descriptor, descriptor.objects[object], restored);
+            descriptor.objects[object] = restored;
             descriptor.formatVersion = a_isRedo ? command.formatAfter : command.formatBefore;
         }
         else if (command.kind == SceneDocument::CommandKind::Scripts ||

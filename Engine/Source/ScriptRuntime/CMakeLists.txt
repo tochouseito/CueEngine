@@ -5,6 +5,7 @@ add_library(Cue.ScriptRuntime STATIC
     Private/ScriptEffect.h
     Private/ScriptModule.cpp
     Private/ScriptSystem.cpp
+    Private/ScriptVisual.cpp
 )
 target_include_directories(Cue.ScriptRuntime PUBLIC Public)
 target_link_libraries(Cue.ScriptRuntime

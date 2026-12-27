@@ -775,11 +775,14 @@ Result<void> DX12ImGuiBackend::shutdown()
     auto &state = *m_state;
     if (state.isInitialized)
     {
-        // 公式 Backend の GPU 資源を破棄する前に Queue を完了させる
-        auto waited = state.queue->wait_idle();
-        if (!waited.has_value())
+        // Device 喪失が確定した場合も公式 Backend の Heap / Context の参照を解除する
+        if (!dx12::is_device_removed(state.device))
         {
-            return waited;
+            auto waited = state.queue->wait_idle();
+            if (!waited.has_value() && !dx12::is_device_removed(state.device))
+            {
+                return waited;
+            }
         }
         ContextScope current(state.context);
         ImGui_ImplDX12_Shutdown();

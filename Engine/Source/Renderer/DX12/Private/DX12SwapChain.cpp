@@ -675,11 +675,14 @@ Result<void> DX12SwapChain::shutdown()
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "DX12SwapChain.shutdown.queue"});
         }
-        // Queue の GPU 利用を完了してから表示資源を解放する
-        auto idleResult = queue->wait_idle();
-        if (!idleResult.has_value())
+        // 喪失が確定した Device は Queue を再使用せず、Back Buffer の参照だけを外す
+        if (!is_device_removed(queue->device()))
         {
-            return idleResult;
+            auto idleResult = queue->wait_idle();
+            if (!idleResult.has_value() && !is_device_removed(queue->device()))
+            {
+                return idleResult;
+            }
         }
     }
     auto releaseResult = release_buffers();

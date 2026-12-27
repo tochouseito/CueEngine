@@ -43,7 +43,7 @@ constexpr std::size_t k_dependencySize = 4;
 constexpr std::uint32_t k_maxEntries = 65536;
 // 起動 Scene の直接参照と Model／Material の下位参照を含め、索引の確保量を制限する
 constexpr std::uint32_t k_maxDependencies = 2 * k_maxEntries;
-constexpr std::uint64_t k_maxMaterialSize = 4096;
+constexpr std::uint64_t k_maxMaterialSize = k_maxMaterialAssetBytes;
 // Shader は起動時に選択用 Table へまとめて読込するため、単体と全体の容量を制限する
 constexpr std::size_t k_maxShaderKeySize = 4096;
 constexpr std::size_t k_minDxbcSize = 32;
@@ -600,7 +600,7 @@ Result<void> AssetPack::load_index(std::uint64_t a_fileSize)
         const bool hasVersion2 = *kind == AssetKind::Material ||
                                  (*kind == AssetKind::Model && size > detail::k_modelV2HeaderSize);
         const bool hasExtendedVersion = !isLegacy && hasVersion2;
-        const auto maxVersion = (*kind == AssetKind::Material || *kind == AssetKind::Model) ? 6u : 4u;
+        const auto maxVersion = *kind == AssetKind::Material ? 7u : *kind == AssetKind::Model ? 6u : 4u;
         if (version == 0 || version > maxVersion || (version == 2 && !hasVersion2) ||
             (version >= 3 && !hasExtendedVersion))
         {

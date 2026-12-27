@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include <Foundation/CpuMemory.h>
 #include <Physics/PhysicsSystem.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/PhysicsComponents.h>
@@ -79,7 +80,7 @@ Result<void> GameAnimation::update(World &a_world, const WorldUpdateContext &a_c
         EntityHandle entity;
         AnimationMarker marker;
     };
-    std::vector<PendingMarker> markers;
+    std::pmr::vector<PendingMarker> markers{cpu_memory_resource(CpuMemoryUse::Frame)};
     auto animated = a_world.for_each<MeshRendererComponent>([this, seconds, &markers, &a_world](EntityHandle a_entity,
                                                                                      MeshRendererComponent &a_mesh)
     {
@@ -100,7 +101,7 @@ Result<void> GameAnimation::update(World &a_world, const WorldUpdateContext &a_c
             }
             if (!duration && !m_warnedMissingDuration)
             {
-                m_scripts->warn("GameSession.animation: Clip の長さが不明なため、単発再生から移動ループへ自動復帰できません");
+                m_scripts->warn("GameSession.animation: Clip の長さが不明なため、Exit Time または単発再生の完了を判定できません");
                 m_warnedMissingDuration = true;
             }
         }
@@ -112,7 +113,7 @@ Result<void> GameAnimation::update(World &a_world, const WorldUpdateContext &a_c
         bool valid = true;
         try
         {
-            a_mesh.advance_animation(seconds, duration, [&](const AnimationPlayback &a_playback, double a_before,
+            auto advanced = a_mesh.advance_animation(seconds, duration, [&](const AnimationPlayback &a_playback, double a_before,
                                                            double a_after, bool a_includeStart)
             {
                 if (skeleton && a_playback.rig && a_playback.speed > 0.0f)
@@ -155,6 +156,10 @@ Result<void> GameAnimation::update(World &a_world, const WorldUpdateContext &a_c
                     return true;
                 });
             }, actionDuration);
+            if (!advanced.has_value())
+            {
+                return advanced;
+            }
         }
         catch (const std::bad_alloc &)
         {

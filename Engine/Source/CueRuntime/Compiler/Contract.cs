@@ -38,7 +38,14 @@ namespace Cue
     // 保存先は Scene の Object ID。実行時の Entity 参照を保持しない
     public struct ObjectRef {}
     public struct AudioRef {}
+    public struct EffectRef {}
+    public struct ModelRef {}
+    public struct MaterialRef {}
     public struct SceneRef {}
+    public struct PrefabRef {}
+    // 要求は World 内の寿命を持つ。Scene の保存データには含めない
+    public struct SceneRequest {}
+    public enum SceneLoadState { Loading, Ready, Failed, Cancelled }
     public struct ItemRow {}
     public struct ItemNameRow {}
     public struct EnemyRow {}
@@ -86,6 +93,7 @@ namespace Cue
     }
 
     public enum MouseButton { Left, Right, Middle, X1, X2 }
+    public enum EffectEvent { Completed = 1, Stopped, Replaced, SceneDestroyed, Cancelled, Failed, Restarted }
 
     public static class Input
     {
@@ -100,6 +108,16 @@ namespace Cue
         public static bool ButtonDown(string action) => default;
         public static bool ButtonPressed(string action) => default;
         public static bool ButtonReleased(string action) => default;
+        public static bool HasPointer() => default;
+        public static bool HasPointerPress() => default;
+        public static bool WasReset() => default;
+        public static Float2 Pointer() => default;
+        public static Float2 PointerPress() => default;
+        public static bool Rebind(string action, uint slot, GameKey key) => default;
+        public static bool Rebind(string action, uint slot, MouseButton button) => default;
+        public static bool LoadBindings(uint player) => default;
+        public static bool SaveBindings(uint player) => default;
+        public static bool ResetBindings(uint player) => default;
     }
 
     public struct Collision
@@ -115,11 +133,59 @@ namespace Cue
         protected void SetMainCamera() {}
         protected void SetMainCamera(string name) {}
         protected void TrySetMainCamera(string name) {}
+        protected SceneRequest LoadScene(SceneRef scene) => default;
+        protected SceneRequest SpawnPrefab(PrefabRef prefab) => default;
+        protected SceneLoadState SceneStatus(SceneRequest request) => default;
+        protected void CancelSceneLoad(SceneRequest request) {}
+        protected void UnloadScene(SceneRequest request) {}
+        protected void UnloadCurrentScene() {}
+        protected void PlaySound(AudioRef clip, float volume = 1.0f) {}
+        protected void PlayEffect() {}
+        protected void StopEffect() {}
+        protected void PauseEffect() {}
+        protected void ResumeEffect() {}
+        protected void ReplaceEffect(EffectRef asset) {}
+        protected void CancelEffectChange() {}
+        protected virtual void OnEffectEvent(EffectEvent reason) {}
+        protected void PlayAudioSource() {}
+        protected void StopAudioSource() {}
+        protected void SetAudioSourceVolume(float volume) {}
+        protected void SetAnimationSpeed(float metresPerSecond) {}
+        protected void SetAnimationFloat(string name, float value) {}
+        protected void SetAnimationInt(string name, int value) {}
+        protected void SetAnimationBool(string name, bool value) {}
+        protected void SetAnimationTrigger(string name) {}
+        protected void ResetAnimationTrigger(string name) {}
+        protected void SetMasterVolume(float volume) {}
+        protected void SetBgmVolume(float volume) {}
+        protected void SetSfxVolume(float volume) {}
+        protected void NavigateTo(float x, float y, float z) {}
+        protected void StopNavigation() {}
+        protected int NavigationStatus() => default;
+        protected bool HasArrived() => default;
+        protected bool IsUnreachable() => default;
         protected bool Exists(ObjectRef target) => default;
         protected bool IsOther(Collision collision, ObjectRef expected) => default;
         protected void Label(float x, float y, float width, float height, string text) {}
         protected bool Button(float x, float y, float width, float height, string text) => default;
         protected void Bar(float x, float y, float width, float height, float fraction) {}
+        protected float UiValue(ObjectRef target) => default;
+        protected bool UiPressed(ObjectRef target) => default;
+        // 光源の向きと位置は Transform から得る。半角は度、色は線形 RGB
+        protected void SetPointLight(ObjectRef target, Float3 color, float intensity, float range) {}
+        protected void SetDirectionalLight(ObjectRef target, Float3 color, float intensity) {}
+        protected void SetSpotLight(ObjectRef target, Float3 color, float intensity, float range, float inner, float outer) {}
+        protected void SetLine(ObjectRef target, Float3 start, Float3 end, Float3 color, float alpha) {}
+        // 1 読込、2 CPU 準備完了、3 転送待ち、4 描画データ反映、5 失敗、6 取消
+        protected int ReplaceModel(ObjectRef target, ModelRef model) => default;
+        protected int ModelStatus(ObjectRef target) => default;
+        protected int CancelModelChange(ObjectRef target) => default;
+        protected int SetMaterialSlot(ObjectRef target, int slot, MaterialRef material) => default;
+        protected int ClearMaterialSlot(ObjectRef target, int slot) => default;
+        protected int MaterialSlotStatus(ObjectRef target, int slot) => default;
+        protected int CancelMaterialSlotChange(ObjectRef target, int slot) => default;
+        protected void SetUiValue(ObjectRef target, float value) {}
+        protected void SetUiText(ObjectRef target, string text) {}
         protected void Report(uint severity, string message) {}
         protected virtual void Start() {}
         protected virtual void OnEnable() {}

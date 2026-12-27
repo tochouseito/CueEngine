@@ -24,6 +24,7 @@
 #include <Math/Quaternion.h>
 #include <Math/VectorOperations.h>
 #include <Foundation/CpuMemory.h>
+#include <RenderData/AnimationController.h>
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
@@ -181,8 +182,10 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_24
-                              ? sizeof(CueScriptEngineApi)
+    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26
+                              ? offsetof(CueScriptEngineApi, visual_asset) + sizeof(CueScriptEngineApi::visual_asset)
+                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_24
+                              ? offsetof(CueScriptEngineApi, read_pointer)
                           : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_22
                               ? offsetof(CueScriptEngineApi, list_save_slots)
                           : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_21
@@ -244,6 +247,10 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_21)
     {
         g_checkedLegacyPrefix = a_api->get_hardware_status != nullptr;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26)
+    {
+        g_checkedLegacyPrefix = a_api->visual_asset && a_api->set_animation_speed;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -338,8 +345,17 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         const auto status = g_module->get_api(CUE_SCRIPT_ABI_VERSION, *a_api);
         a_api->abiVersion = a_version;
         const bool hasLifecycle = a_version >= CUE_SCRIPT_ABI_VERSION_11;
-        a_api->begin_update = nullptr;
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_23 ? offsetof(CueScriptModuleApi, begin_update)
+        if (a_version < CUE_SCRIPT_ABI_VERSION_25)
+        {
+            a_api->begin_update = nullptr;
+        }
+        if (a_version < CUE_SCRIPT_ABI_VERSION_26)
+        {
+            a_api->effect_event = nullptr;
+        }
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_26 ? sizeof(CueScriptModuleApi)
+                            : a_version >= CUE_SCRIPT_ABI_VERSION_25 ? offsetof(CueScriptModuleApi, effect_event)
+                            : a_version >= CUE_SCRIPT_ABI_VERSION_23 ? offsetof(CueScriptModuleApi, begin_update)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_15 ? offsetof(CueScriptModuleApi, animation_event)
                             : hasLifecycle                         ? offsetof(CueScriptModuleApi, collision)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
@@ -1036,6 +1052,86 @@ int test_hardware_api()
     return 0;
 }
 
+class DriveAnimation final : public cue::Behaviour
+{
+  public:
+    /// @brief 変換した C# と同じ入口で値を渡し、不正な書き込みで有効値を失わないことも調べる
+    void update() override
+    {
+        if (m_hasTriggered)
+        {
+            reset_animation_trigger("Jump");
+            return;
+        }
+        set_animation_float("Forward", -0.25f);
+        set_animation_int("Weapon", 2147483647);
+        set_animation_bool("Running", true);
+        set_animation_trigger("Jump");
+        m_hasTriggered = true;
+        const auto object = game_object();
+        if (object.set_animation_parameter("Forward", CUE_SCRIPT_ANIMATION_FLOAT,
+                                           std::numeric_limits<double>::infinity()).has_value() ||
+            object.set_animation_parameter("Weapon", CUE_SCRIPT_ANIMATION_INT, 1.5).has_value() ||
+            object.set_animation_parameter("Running", CUE_SCRIPT_ANIMATION_BOOL, 2.0).has_value() ||
+            object.set_animation_parameter("Jump", CUE_SCRIPT_ANIMATION_BOOL, 0.0).has_value() ||
+            object.set_animation_parameter("Unknown", CUE_SCRIPT_ANIMATION_TRIGGER, 1.0).has_value())
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Fixture.invalid_parameter_accepted"};
+        }
+    }
+
+  private:
+    bool m_hasTriggered = false;
+};
+
+/// @brief 同じ Controller を二つの Mesh に割り当て、片方だけ Script から変更する
+int test_animation_controller_inputs()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create({make_script_registration<DriveAnimation>("test.drive", "Drive", 1, {})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.drive";
+    auto prepared = prepare({script});
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    auto other = world.create_entity(fixture.instance, "59b9559f-4b65-458d-9cde-00a57296e077", "Other");
+    CUE_RUNTIME_SCRIPT_CHECK(other.has_value());
+    auto controller = std::make_shared<AnimationController>();
+    controller->id = "64a983aa-18a1-4da6-9d8e-0cfc12f51201";
+    controller->name = "Test";
+    controller->states = {{"Idle"}};
+    controller->parameters = {{"Forward", AnimationParameterKind::Float}, {"Weapon", AnimationParameterKind::Int},
+                              {"Running", AnimationParameterKind::Bool}, {"Jump", AnimationParameterKind::Trigger}};
+    for (const auto entity : {fixture.entity, *other.try_value()})
+    {
+        auto mesh = world.add_component<MeshRendererComponent>(entity);
+        CUE_RUNTIME_SCRIPT_CHECK(mesh.has_value());
+        CUE_RUNTIME_SCRIPT_CHECK((*mesh.try_value())->set_mesh_id("f96eb2ab-01ef-4bab-ae29-75c51924cc47").has_value());
+        CUE_RUNTIME_SCRIPT_CHECK((*mesh.try_value())->configure_controller(controller).has_value());
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && world.update(16ms).has_value());
+    const auto parameter = [&](EntityHandle a_entity, std::size_t a_index)
+    {
+        const auto mesh = world.get_component<MeshRendererComponent>(a_entity);
+        return mesh.has_value() ? (*mesh.try_value())->animation_parameter(a_index) : std::nullopt;
+    };
+    const std::array expected{-0.25, 2147483647.0, 1.0, 1.0};
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        CUE_RUNTIME_SCRIPT_CHECK(parameter(fixture.entity, i) == expected[i]);
+        CUE_RUNTIME_SCRIPT_CHECK(parameter(*other.try_value(), i) == 0.0);
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(16ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(parameter(fixture.entity, 3) == 0.0 && parameter(fixture.entity, 2) == 1.0);
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    return 0;
+}
+
 class PlaySound final : public cue::Behaviour
 {
   public:
@@ -1292,6 +1388,7 @@ int test_invalid_module_tables()
         invalid_module_table<&CueScriptModuleApi::disable, nullptr>,
         invalid_module_table<&CueScriptModuleApi::collision, nullptr>,
         invalid_module_table<&CueScriptModuleApi::begin_update, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::effect_event, nullptr>,
         invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
     int unloads = 0;
     int attempted = 0;
@@ -1347,12 +1444,13 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 24〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 26〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_24, CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
+         {CUE_SCRIPT_ABI_VERSION_26, CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24,
+          CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
           CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19,
           CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
           CUE_SCRIPT_ABI_VERSION_16,
@@ -1411,6 +1509,14 @@ class ReadGameInput final : public cue::Behaviour
         {
             throw cue::Error{cue::ErrorCategory::InvalidState, "Test.unassigned_input"};
         }
+        const auto &inputFrame = *first.try_value();
+        if (!inputFrame.isCaptured &&
+            (!inputFrame.didReset || inputFrame.hasPointer || inputFrame.hasPointerPress ||
+             inputFrame.pointerX != 0.0f || inputFrame.pointerY != 0.0f ||
+             inputFrame.pointerPressX != 0.0f || inputFrame.pointerPressY != 0.0f))
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Test.input_focus_reset"};
+        }
         if (first.try_value()->is_down(cue::GameKey::D) && input_axis("Horizontal") == 1.0f)
         {
             transform.position.x += 1.0f;
@@ -1425,6 +1531,12 @@ class ReadGameInput final : public cue::Behaviour
             first.try_value()->was_pressed(cue::GameMouseButton::Left))
         {
             const auto pointer = input_vector("Pointer");
+            const auto &frame = *first.try_value();
+            if (!frame.hasPointer || !frame.hasPointerPress || frame.pointerX != 0.75f ||
+                frame.pointerY != 0.5f || frame.pointerPressX != 0.25f || frame.pointerPressY != 0.125f)
+            {
+                throw cue::Error{cue::ErrorCategory::InvalidState, "Test.input_pointer"};
+            }
             transform.position.y = pointer.x + pointer.y;
             rebind_input("Space", 0, cue::GameKey::Enter);
             if (input_button_pressed("Space"))
@@ -1458,10 +1570,13 @@ int test_input_callback()
     auto fixture = prepared.take_value();
     GameInputState input;
     input.set_captured(true);
+    (void)input.take_frame();
+    input.set_pointer(0.25f, 0.125f);
     input.set_key(GameKey::D, true);
     input.set_key(GameKey::Space, true);
     input.set_key(GameKey::Space, false);
     input.set_button(GameMouseButton::Left, true);
+    input.set_pointer(0.75f, 0.5f);
     input.add_motion(3, 0);
     input.add_wheel(0, 120);
     input.set_gamepad(2, true, 1u << static_cast<unsigned>(GamepadControlCode::R2), {-0.25f, 0, 0, 0, 0, 1});
@@ -2518,7 +2633,7 @@ int main()
 #endif
     for (auto test :
          {test_lifecycle, test_managed_state_lifetime, test_multiple_and_instances, test_script_order, test_diagnostics,
-          test_audio_api,
+          test_audio_api, test_animation_controller_inputs,
           test_hardware_api, test_failures,
           test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
           test_input_callback, test_script_communication, test_enable_lifecycle, test_enable_failures,

@@ -368,7 +368,7 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
                                        std::shared_ptr<const ProjectTextureCache> *a_textureCache, std::stop_token a_stop,
                                        std::optional<std::span<const RenderObjectData>> a_objects,
                                        const SceneEffectReferences &a_effects,
-                                       std::span<const RenderDecalData> a_decals)
+                                       std::span<const RenderDecalData> a_decals, const MaterialAsset *a_preview)
 {
     using AssetResult = Result<SceneAssets>;
     try
@@ -391,6 +391,11 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             },
             [&](const AssetId &a_id)
             {
+                // プレビュー中だけ読込結果を置き換え、保存済みの Catalog とファイルは変更しない
+                if (a_preview && a_preview->assetId == a_id.text())
+                {
+                    return Result<MaterialAsset>::success(*a_preview);
+                }
                 auto material = a_catalog.material(a_id.text());
                 return material.has_value() ? Result<MaterialAsset>::success(**material.try_value())
                                             : Result<MaterialAsset>::failure(*material.try_error());
@@ -450,7 +455,7 @@ Result<SceneAssets> load_project_assets(IFileSystem &a_files, const AssetCatalog
             {
                 if (materialIds.contains(material.assetId))
                 {
-                    selectedMaterials.push_back(material);
+                    selectedMaterials.push_back(a_preview && a_preview->assetId == material.assetId ? *a_preview : material);
                 }
             }
             models = selectedModels;

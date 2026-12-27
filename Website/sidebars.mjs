@@ -1,3 +1,3 @@
 export default {
-    guide: ['install', 'first-app'],
+    guide: ['install', 'first-app', 'production'],
 };

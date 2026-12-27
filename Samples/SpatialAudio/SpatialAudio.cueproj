@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=b7c08f80-3efa-49a6-a2ca-e04072a40fc9
+name=SpatialAudio
+applicationName=SpatialAudio
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/SpatialAudio.cuescene
+gameTarget=SpatialAudioGame
+scriptMode=cue-runtime

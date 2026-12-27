@@ -141,9 +141,13 @@ if(DEFINED CUE_APP_INPUTS_SOURCE)
         cue_app_validate_path("${CUE_APP_ASSET_COOKER}")
         list(APPEND taskAssetCookerArguments -AssetCooker "${CUE_APP_ASSET_COOKER}")
     endif()
+    if(DEFINED CUE_APP_DXC_EXECUTABLE)
+        cue_app_validate_path("${CUE_APP_DXC_EXECUTABLE}")
+        list(APPEND taskAssetCookerArguments -DxcExecutable "${CUE_APP_DXC_EXECUTABLE}")
+    endif()
     execute_process(COMMAND "${taskPowerShell}" -NoProfile -NonInteractive -File
         "${CMAKE_CURRENT_LIST_DIR}/CookGameAssets.ps1" -ContentRoot "${CUE_APP_CONTENT_ROOT}"
-        -OutputFile "${taskCandidateAssets}" -StartupScene "${CUE_STARTUP_SCENE}" -ToolCache "${CUE_APP_COOK_CACHE}"
+        -OutputFile "${taskCandidateAssets}" -PreviousPack "${taskStagedAssets}" -StartupScene "${CUE_STARTUP_SCENE}" -ToolCache "${CUE_APP_COOK_CACHE}"
         -TargetPlatform "${CUE_APP_PLATFORM}" -TargetArchitecture "${CUE_APP_ARCHITECTURE}" -PackStartupScene
         -ShaderManifest "${CUE_APP_SHADER_MANIFEST}" ${taskAssetCookerArguments}
         OUTPUT_VARIABLE taskSceneId OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -207,7 +211,9 @@ endif()
 function(cue_app_source_for a_relative a_output)
     if(a_relative STREQUAL CUE_APP_EXECUTABLE_NAME)
         set("${a_output}" "${CUE_APP_EXECUTABLE}" PARENT_SCOPE)
-    elseif(a_relative STREQUAL "Jolt-MIT.txt" OR a_relative STREQUAL "LibVorbis-BSD-3-Clause.txt" OR
+    elseif(a_relative STREQUAL "FreeType-FTL.txt" OR a_relative STREQUAL "HarfBuzz-MIT.txt" OR
+           a_relative STREQUAL "NotoSansJP-OFL.txt" OR a_relative STREQUAL "RecastNavigation-zlib.txt" OR
+           a_relative STREQUAL "Meshoptimizer-MIT.txt" OR a_relative STREQUAL "Jolt-MIT.txt" OR a_relative STREQUAL "LibVorbis-BSD-3-Clause.txt" OR
            a_relative STREQUAL "LibOgg-BSD-3-Clause.txt" OR a_relative STREQUAL "TracyX-BSD-3-Clause.txt" OR
            a_relative STREQUAL "TracyX-libbacktrace.txt" OR a_relative STREQUAL "OzzAnimation-MIT.txt")
         set("${a_output}" "${CMAKE_CURRENT_LIST_DIR}/../ThirdParty/Licenses/${a_relative}" PARENT_SCOPE)

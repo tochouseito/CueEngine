@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=426166bf-e59e-46c1-9b3f-19c27eb81a74
+name=AnimationController
+applicationName=AnimationController
+scriptMode=cue-runtime
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Controller.cuescene
+gameTarget=AnimationControllerGame

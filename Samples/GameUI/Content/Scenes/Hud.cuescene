@@ -1,0 +1,68 @@
+formatVersion=21
+sceneId=c28c4b62-0ae6-46e2-8433-b73b8296ab8c
+name=Hud
+
+[object 04566000-2339-4d84-91cd-612344651001]
+name=Camera
+active=true
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000
+
+[object 04566000-2339-4d84-91cd-612344651002]
+name=Canvas
+active=true
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+ui.element=0,2,0.5,0.5,0,0,0.4,0.44,0.02,0
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.typeId=sample.Hud
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.schemaVersion=1
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.enabled=true
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.label=object:04566000-2339-4d84-91cd-612344651003
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.apply=object:04566000-2339-4d84-91cd-612344651004
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.slider=object:04566000-2339-4d84-91cd-612344651005
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.bar=object:04566000-2339-4d84-91cd-612344651006
+
+[object 04566000-2339-4d84-91cd-612344651003]
+name=Status
+active=true
+parent=04566000-2339-4d84-91cd-612344651002
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+ui.element=1,0,0,0,0,0,1,0.2,0,0
+ui.text=装備なし
+
+[object 04566000-2339-4d84-91cd-612344651004]
+name=Equip
+active=true
+parent=04566000-2339-4d84-91cd-612344651002
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+ui.element=2,0,0,0,0,0,1,0.2,0,0
+ui.text=剣の装備を切り替える
+
+[object 04566000-2339-4d84-91cd-612344651005]
+name=Power
+active=true
+parent=04566000-2339-4d84-91cd-612344651002
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+ui.element=5,0,0,0,0,0,1,0.2,0,0.6
+ui.text=威力
+
+[object 04566000-2339-4d84-91cd-612344651006]
+name=Gauge
+active=true
+parent=04566000-2339-4d84-91cd-612344651002
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+ui.element=3,0,0,0,0,0,1,0.2,0,0.6

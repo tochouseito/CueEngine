@@ -570,7 +570,7 @@ struct DX12QueuePool::State
                 // すべての Queue の GPU 利用を回収してから実体を解放する
                 for (const auto& queue : queues)
                 {
-                    if (queue && queue->has_unconfirmed_work())
+                    if (queue && queue->has_unconfirmed_work() && !is_device_removed(queue->device()))
                     {
                         // GPU 完了を証明できない Queue を破棄しない
                         std::terminate();

@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -24,6 +26,8 @@
 #include <RenderData/ScenePostProcessFormat.h>
 #include <Scene/Prefab.h>
 #include <Scene/Scene.h>
+
+#include "AssetIndex.h"
 
 namespace
 {
@@ -259,6 +263,16 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
     for (const auto &material : a_catalog.materials())
     {
         append(2, material.assetId, material.source);
+        // 画像やコードの生文字列はデータから取り込まず、検証済みの演算からだけ生成する
+        if (cue::material_asset_format_version(material) >= 7u)
+        {
+            auto generated = cue::generate_material_hlsl(material.surface.graph);
+            if (!generated.has_value())
+            {
+                return cue::Result<void>::failure(*generated.try_error());
+            }
+            json += ",\"materialHlsl\":" + cue::quote_json_string(*generated.try_value());
+        }
         json += ",\"textureId\":" + cue::quote_json_string(material.baseColorTexture.value_or("")) +
                 ",\"metallicRoughnessTextureId\":" + cue::quote_json_string(material.metallicRoughnessTexture.value_or("")) +
                 ",\"normalTextureId\":" + cue::quote_json_string(material.surface.normalTexture.value_or("")) +
@@ -295,7 +309,7 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
     }
     for (const auto &model : a_catalog.models())
     {
-        const auto header = cue::read_model_asset_header(a_files, model.source);
+        const auto header = cue::read_model_asset_header(a_files, model.source, true);
         if (!header.has_value())
         {
             return cue::Result<void>::failure(*header.try_error());
@@ -321,6 +335,7 @@ cue::Result<void> respond_render_assets(cue::IFileSystem &a_files, const cue::As
             }
         }
         append(3, model.assetId, model.source);
+        json += ",\"clipCount\":" + std::to_string(value.clipCount);
         json += ",\"formatVersion\":" + std::to_string(value.formatVersion) +
                 ",\"fileSize\":" + std::to_string(value.fileSize) + ",\"materialIds\":[";
         for (const auto id : materialIds)
@@ -383,6 +398,53 @@ cue::Result<std::map<std::string, std::string>> read_arguments(int a_count, wcha
     return cue::Result<std::map<std::string, std::string>>::success(std::move(values));
 }
 
+/// @brief Scene と Prefab 共通の検証結果から、各 Controller が必要とする最小 Clip 数を返す
+int respond_controller_clips(const cue::Scene &a_scene)
+{
+    std::map<std::string_view, std::uint16_t> maximum;
+    for (const auto &object : a_scene.descriptor().objects)
+    {
+        if (!object.mesh || !object.mesh->controller)
+        {
+            continue;
+        }
+        const auto &mesh = *object.mesh;
+        auto &last = maximum[mesh.assetId];
+        for (const auto &state : mesh.controller->states)
+        {
+            last = (std::max)(last, state.clip);
+            for (const auto &point : state.points)
+            {
+                last = (std::max)(last, point.clip);
+            }
+        }
+        if (mesh.animation && mesh.animation->layers)
+        {
+            for (const auto &layer : *mesh.animation->layers)
+            {
+                last = (std::max)(last, layer.clip);
+            }
+        }
+        for (const auto &marker : mesh.animationMarkers)
+        {
+            last = (std::max)(last, marker.clip);
+        }
+    }
+    std::string json = "{\"schemaVersion\":1,\"success\":true,\"message\":\"\",\"controllerClips\":[";
+    for (const auto &[id, clip] : maximum)
+    {
+        if (json.back() != '[')
+        {
+            json += ',';
+        }
+        json += "{\"id\":" + cue::quote_json_string(id) + ",\"minimum\":" + std::to_string(clip + 1u) + '}';
+    }
+    json += "]}\n";
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    std::fflush(stdout);
+    return 0;
+}
+
 /// @brief 失敗時も stdout の一行で Cook の呼出元へ診断を返す
 int respond_status(bool a_isSuccess, std::string_view a_message)
 {
@@ -413,6 +475,13 @@ int wmain(int a_count, wchar_t **a_arguments)
         auto files = createdFiles.take_value();
         const auto &values = *arguments.try_value();
         const std::wstring_view command(a_arguments[1]);
+        if (command == L"index-assets" && values.contains("--input") && values.contains("--output") &&
+            values.size() == (values.contains("--pack") ? 3u : 2u))
+        {
+            const auto indexed = cue::index_assets(values.at("--input"),values.at("--output"),
+                                                   values.contains("--pack") ? values.at("--pack") : std::string{});
+            return indexed.has_value() ? 0 : respond_status(false, indexed.try_error()->operation);
+        }
         if (command == L"validate-audio" && values.size() == 1 && values.contains("--input"))
         {
             const auto path = cue::Path::create(values.at("--input"));
@@ -444,7 +513,7 @@ int wmain(int a_count, wchar_t **a_arguments)
             }
             return respond_status(true, "");
         }
-        if (command == L"validate-colliders" && values.size() == 1 &&
+        if ((command == L"validate-colliders" || command == L"validate-controllers") && values.size() == 1 &&
             (values.contains("--scene") || values.contains("--prefab")))
         {
             // Pack に収録する本文の複製を読み、親の Scale も含めて Editor と同じ経路で検証する
@@ -463,9 +532,17 @@ int wmain(int a_count, wchar_t **a_arguments)
             if (values.contains("--prefab"))
             {
                 const auto prefab = cue::Prefab::parse(text);
+                if (prefab.has_value() && command == L"validate-controllers")
+                {
+                    return respond_controller_clips(prefab.try_value()->objects());
+                }
                 return respond_status(prefab.has_value(), prefab.has_value() ? "" : prefab.try_error()->operation);
             }
             const auto scene = cue::Scene::parse(text);
+            if (scene.has_value() && command == L"validate-controllers")
+            {
+                return respond_controller_clips(*scene.try_value());
+            }
             return respond_status(scene.has_value(), scene.has_value() ? "" : scene.try_error()->operation);
         }
         if (command == L"catalog-render-assets" && values.size() == 1 && values.contains("--content"))

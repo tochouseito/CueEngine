@@ -5,6 +5,7 @@
 #include <utility>
 
 #include <Foundation/BuiltinAssetId.h>
+#include <Scene/SceneObjectKey.h>
 
 namespace cue
 {
@@ -135,16 +136,29 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
     };
     const auto target = script_property_format(a_value.kind).reference;
     const bool isObject = target == PropertyReferenceKind::Object;
-    const char *label = a_value.text.empty() ? a_empty : nullptr;
-    if (isObject)
+    // Script の ObjectRef は受信者の Scene 内の UUID。別 Scene の同じ UUID へ誤って解決しない
+    const auto selected = a_context.isPlaying && a_context.playSelection
+                            ? parse_scene_object_key(*a_context.playSelection) : std::nullopt;
+    const auto localId = [&](std::string_view a_id) -> std::string_view
     {
-        const auto found = std::ranges::find(a_objects, a_value.text, &SceneObjectDescriptor::objectId);
+        if (!isObject || !a_context.isPlaying)
+        {
+            return a_id;
+        }
+        const auto key = parse_scene_object_key(a_id);
+        return key && key->ticket == (selected ? selected->ticket : 0) ? key->objectId : std::string_view{};
+    };
+    const char *label = a_value.text.empty() ? a_empty : nullptr;
+    if (isObject && !a_value.text.empty())
+    {
+        const auto found = std::ranges::find_if(a_objects, [&](const auto &a_object)
+        { return localId(a_object.objectId) == a_value.text; });
         if (found != a_objects.end())
         {
             label = found->name.c_str();
         }
     }
-    else
+    else if (!isObject)
     {
         const auto found = std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
         {
@@ -190,14 +204,15 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
         const std::string_view query(a_state.referenceSearch.data());
         const auto select = [&](const std::string &a_id, const std::string &a_name)
         {
-            if (!matches_editor_name(a_name, query))
+            const auto value = localId(a_id);
+            if (value.empty() || !matches_editor_name(a_name, query))
             {
                 return false;
             }
             EditorIdScope id(a_id.c_str());
-            if (ImGui::Selectable(a_name.c_str(), a_value.text == a_id) && a_value.text != a_id)
+            if (ImGui::Selectable(a_name.c_str(), a_value.text == value) && a_value.text != value)
             {
-                a_value.text = a_id;
+                a_value.text = value;
                 return true;
             }
             return false;
@@ -223,7 +238,7 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
     if (isObject)
     {
         const auto found = std::ranges::find(a_objects, payload, &SceneObjectDescriptor::objectId);
-        if (found != a_objects.end())
+        if (found != a_objects.end() && !localId(found->objectId).empty())
         {
             id = &found->objectId;
         }
@@ -243,9 +258,9 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
         // Delivery 後に ImGui が Payload を破棄するため、End の前に結果だけを取り出す
         const bool delivered = accepted && accepted->IsDelivery();
         ImGui::EndDragDropTarget();
-        if (delivered && a_value.text != *id)
+        if (delivered && a_value.text != localId(*id))
         {
-            a_value.text = *id;
+            a_value.text = localId(*id);
             return true;
         }
     }

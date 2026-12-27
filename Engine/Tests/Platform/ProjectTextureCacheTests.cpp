@@ -220,6 +220,25 @@ int main()
 
     constexpr std::array color{0.5f, 1.0f, 1.0f, 0.6f};
     constexpr std::optional<cue::MaterialAlpha> alpha{cue::MaterialAlpha{cue::MaterialAlphaMode::Masked, 0.75f}};
+    // Editor のプレビューは対象だけを書き換える。閉じると未保存の色と透過設定を残さない
+    auto original = catalog.try_value()->material(k_materialId);
+    CHECK(original.has_value());
+    auto preview = **original.try_value();
+    preview.baseColor = color;
+    preview.alphaOverride = alpha;
+    const auto temporary = cue::load_project_assets(files, *catalog.try_value(), &cache, {}, std::nullopt, {}, {}, &preview);
+    CHECK(temporary.has_value() && temporary.try_value()->materials.size() == 2);
+    for (const auto &entry : temporary.try_value()->materials)
+    {
+        const bool active = entry.assetId == k_materialId;
+        CHECK(entry.texture == red && (entry.baseColor == color) == active && (entry.alpha == *alpha) == active);
+    }
+    const auto restored = cue::load_project_assets(files, fixture.root, &cache);
+    CHECK(restored.has_value() && restored.try_value()->materials.size() == 2);
+    for (const auto &entry : restored.try_value()->materials)
+    {
+        CHECK(entry.texture == red && entry.baseColor != color && entry.alpha != *alpha);
+    }
     CHECK(cue::set_material_properties(files, fixture.root, *material.try_value(), color, std::nullopt, std::nullopt,
                                        &alpha).has_value());
     auto recolored = cue::load_project_assets(files, fixture.root, &cache);

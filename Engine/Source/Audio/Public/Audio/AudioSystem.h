@@ -3,18 +3,11 @@
 #include <cstdint>
 #include <string_view>
 
+#include <Audio/AudioScene.h>
 #include <Foundation/Result.h>
 
 namespace cue
 {
-/// @brief Master の音量を全体に適用し、Bgm と Sfx を個別に調整する
-enum class AudioBus : std::uint32_t
-{
-    Master,
-    Bgm,
-    Sfx,
-};
-
 /// @brief Runtime が所有する音声出力
 ///
 /// API は複数 Thread から呼び出せる。破棄前に利用者の呼び出しを止める
@@ -23,6 +16,10 @@ class IAudioSystem
   public:
     /// @brief 再生を終了し、読み込み中のデータとデバイスを解放する
     virtual ~IAudioSystem() noexcept = default;
+
+    /// @brief 有効な Scene 音源を値で通知する。消えた音源は停止し、単発の効果音は影響を受けない
+    /// 引数は復帰まで借用する。待機枠が不足しても消えた音源は停止し、あふれた新規要求を報告する
+    [[nodiscard]] virtual Result<void> submit_scene(const AudioScene &a_scene) = 0;
 
     /// @brief Asset ID で Bgm または Sfx の再生を要求する
     ///

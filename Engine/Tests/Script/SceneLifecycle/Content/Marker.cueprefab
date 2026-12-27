@@ -1,0 +1,16 @@
+prefabVersion=13
+prefabId=00333000-3333-4033-a333-000003333000
+name=Marker
+
+[object 00333000-3333-4033-a333-000003333001]
+name=Marker
+transform.position=1.3,0,0
+transform.rotation=0,0,0,1
+transform.scale=0.5,0.5,0.5
+mesh.assetId=cue://engine/mesh/cube
+effect.playOnStart=false
+script.00333000-3333-4033-a333-000003333002.typeId=check.EffectWatch
+script.00333000-3333-4033-a333-000003333002.schemaVersion=1
+script.00333000-3333-4033-a333-000003333002.enabled=true
+script.00333000-3333-4033-a333-000003333002.property.burst=asset:00555000-5555-4055-a555-000005555001
+script.00333000-3333-4033-a333-000003333002.property.isRoom=boolean:false

@@ -8,7 +8,7 @@ param(
     [Parameter(Mandatory)][string]$EditorTest,
     [Parameter(Mandatory)][string]$ProjectTool,
     [Parameter(Mandatory)][string]$AppTest,
-    [string]$FixtureParent
+    [string]$FixtureParent = $env:CUE_TEST_FIXTURE_PARENT
 )
 
 $ErrorActionPreference = 'Stop'

@@ -1,0 +1,33 @@
+formatVersion=20
+sceneId=00222000-2222-4022-a222-000002222000
+name=Duplicated Room
+ambientLight.color=0,1,0
+ambientLight.intensity=0.75
+skybox.textureAssetId=00444000-4444-4044-a444-000004444000
+skybox.rotationRadians=1
+skybox.intensity=2
+skybox.diffuseIbl=true
+skybox.diffuseIblIntensity=0.5
+skybox.specularIbl=true
+skybox.specularIblIntensity=0.75
+
+[object 9a00d731-7759-424c-9ade-fd086d624551]
+name=Cube
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=2dfa128d-1459-4817-815c-ad0566bce595
+effect.playOnStart=false
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.typeId=check.EffectWatch
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.schemaVersion=1
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.enabled=true
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.property.burst=asset:00555000-5555-4055-a555-000005555001
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.property.isRoom=boolean:true
+
+[object 00222000-2222-4022-a222-000002222001]
+name=RoomCamera
+transform.position=0,0,4
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000

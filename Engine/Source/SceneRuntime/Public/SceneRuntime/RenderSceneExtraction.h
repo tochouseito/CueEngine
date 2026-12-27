@@ -61,5 +61,6 @@ enum class SceneCameraSource
     SceneCameraSource a_camera = SceneCameraSource::Preview,
     std::optional<SceneInstanceHandle> a_selectionInstance = std::nullopt,
     std::optional<EntityHandle> a_selectedCamera = std::nullopt,
-    const effectEmitterResolver &a_resolveEffect = {});
+    const effectEmitterResolver &a_resolveEffect = {},
+    const std::function<std::uint64_t(SceneInstanceHandle)> &a_instanceTicket = {});
 } // namespace cue

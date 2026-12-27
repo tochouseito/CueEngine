@@ -15,7 +15,7 @@ class AssetId;
 class ResourceManager;
 struct PrefabResource;
 
-/// @brief .cueprefab v1〜v13 の検証済み定義を所有する。実行中の Entity や World は借用しない
+/// @brief .cueprefab v1〜v18 の検証済み定義を所有する。実行中の Entity や World は借用しない
 /// Script は v2、物理は v3、点光源は v4、音源は v5、Effect は v13 以上で定義できる
 class Prefab final
 {

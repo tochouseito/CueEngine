@@ -54,6 +54,9 @@ struct SceneMaterialSet final
 {
     std::map<std::string, std::uint32_t, std::less<>> ids;
     std::vector<SceneMaterialRecord> values;
+    // 固定長テーブル直後の 16 バイト単位の命令データ。既存の Root SRV と同じ寿命を持つ
+    std::vector<std::array<std::uint32_t, 4>> programData;
+    bool usesMaterialTime = false;
     std::shared_ptr<const DX12GpuResource> records;
     std::shared_ptr<const DX12TextureTable> textures;
     bool hasMetallicRoughness = false;

@@ -208,6 +208,12 @@ class WindowsHost final
     /// 上位の停止 Callback が失敗した場合は Backend / Window を保持し、shutdown を再試行する
     [[nodiscard]] Result<void> shutdown();
 
+    /// @brief Owner Thread で停止後も再試行が必要な所有状態が残っているか確認する
+    [[nodiscard]] bool has_pending_shutdown() const noexcept
+    {
+        return m_state != nullptr;
+    }
+
   private:
     class State;
 

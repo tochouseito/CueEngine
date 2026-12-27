@@ -29,6 +29,7 @@
 #include <Profiler/TransferTrace.h>
 #include <Runtime/FrameController.h>
 #include <Scene/Scene.h>
+#include <Scene/SceneObjectKey.h>
 #include <SceneRender/SceneHardware.h>
 #include <SceneRender/SceneRenderer.h>
 #include <ScriptPlay/PlayServer.h>
@@ -217,18 +218,32 @@ cue::Result<cue::PlayViewSnapshot> capture_view(cue::GameSession &a_session, con
     cue::PlayViewSnapshot view;
     view.tick = a_session.completed_ticks();
     view.render = render.take_value();
-    // 現行の Script API が扱う開始 Scene の Object だけを識別し、削除済み Object は公開しない
-    for (const auto &object : a_scene.descriptor().objects)
+    // 追加 Scene の UUID は読込要求ごとに区別する。破棄済み Instance の値は転送しない
+    const auto collect = [&](const cue::Scene &a_source, std::uint64_t a_ticket)
     {
-        if (!object.transform)
+        for (const auto &object : a_source.descriptor().objects)
         {
-            continue;
+            if (!object.transform)
+            {
+                continue;
+            }
+            auto key = cue::make_scene_object_key(a_ticket, object.objectId);
+            auto transform = a_session.read_transform(key);
+            if (transform.has_value())
+            {
+                view.transforms.push_back({std::move(key), transform.take_value()});
+            }
         }
-        auto transform = a_session.read_transform(object.objectId);
-        if (transform.has_value())
-        {
-            view.transforms.push_back({object.objectId, transform.take_value()});
-        }
+    };
+    view.hasStartupScene = a_session.has_startup_scene();
+    if (view.hasStartupScene)
+    {
+        collect(a_scene, 0);
+    }
+    for (auto &instance : a_session.loaded_scenes())
+    {
+        collect(*instance.definition, instance.ticket);
+        view.loadedScenes.push_back({instance.ticket, std::move(instance.definition)});
     }
     return cue::Result<cue::PlayViewSnapshot>::success(std::move(view));
 }
@@ -667,6 +682,35 @@ int run(const Options &a_options, cue::PlayServer &a_server)
         cue::SceneAssets assets;
         cue::RuntimeSceneTextures textures;
         cue::SceneRenderViews views;
+        const auto setSkybox = [&](const cue::SceneSkyboxDescriptor &a_skybox,
+                                   std::shared_ptr<const cue::TextureResource> a_texture)
+        {
+            views.skybox = std::move(a_texture);
+            views.skyboxRotationRadians = a_skybox.rotationRadians;
+            views.skyboxIntensity = a_skybox.intensity;
+            if (a_skybox.isDiffuseIblEnabled)
+            {
+                auto coefficients = cue::project_diffuse_ibl(views.skybox->data);
+                if (!coefficients.has_value())
+                {
+                    return cue::Result<void>::failure(*coefficients.try_error());
+                }
+                views.diffuseIbl = coefficients.take_value();
+                views.diffuseIblIntensity = a_skybox.diffuseIblIntensity;
+            }
+            if (a_skybox.isSpecularIblEnabled)
+            {
+                auto filtered = cue::make_specular_ibl_preview(*views.skybox);
+                if (!filtered.has_value())
+                {
+                    return cue::Result<void>::failure(*filtered.try_error());
+                }
+                views.skybox = filtered.take_value();
+                views.hasPrefilteredSkybox = true;
+                views.specularIblIntensity = a_skybox.specularIblIntensity;
+            }
+            return cue::Result<void>::success();
+        };
         if (a_options.contentRoot)
         {
             auto &files = **installationFiles.try_value();
@@ -688,29 +732,10 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 {
                     return fail(a_server, *texture.try_error());
                 }
-                views.skybox = texture.take_value();
-                views.skyboxRotationRadians = skybox->rotationRadians;
-                views.skyboxIntensity = skybox->intensity;
-                if (skybox->isDiffuseIblEnabled)
+                auto applied = setSkybox(*skybox, texture.take_value());
+                if (!applied.has_value())
                 {
-                    auto coefficients = cue::project_diffuse_ibl(views.skybox->data);
-                    if (!coefficients.has_value())
-                    {
-                        return fail(a_server, *coefficients.try_error());
-                    }
-                    views.diffuseIbl = coefficients.take_value();
-                    views.diffuseIblIntensity = skybox->diffuseIblIntensity;
-                }
-                if (skybox->isSpecularIblEnabled)
-                {
-                    auto filtered = cue::make_specular_ibl_preview(*views.skybox);
-                    if (!filtered.has_value())
-                    {
-                        return fail(a_server, *filtered.try_error());
-                    }
-                    views.skybox = filtered.take_value();
-                    views.hasPrefilteredSkybox = true;
-                    views.specularIblIntensity = skybox->specularIblIntensity;
+                    return fail(a_server, *applied.try_error());
                 }
             }
         }
@@ -749,6 +774,8 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             ++ticks;
             return session->update(std::chrono::round<std::chrono::nanoseconds>(a_step.deltaTime));
         };
+        // 同じ Cubemap でも Scene によって IBL の設定が異なるため設定と元 Texture を組にして再計算する
+        cue::SceneSkyboxView lastStreamed;
         config.callbacks.prepareFrame = [&](const cue::FrameSimulationInfo &a_frame, std::stop_token)
         {
             auto snapshot = session->snapshot();
@@ -758,10 +785,25 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             }
             if (!session->has_startup_scene())
             {
-                views.skybox.reset();
-                views.diffuseIbl.reset();
-                views.hasPrefilteredSkybox = false;
-                views.specularIblIntensity = 0.0f;
+                const auto *streamed = session->active_streamed_skybox();
+                if (!streamed || !streamed->settings || !streamed->texture ||
+                    streamed->texture != lastStreamed.texture || streamed->settings != lastStreamed.settings)
+                {
+                    views.skybox.reset();
+                    views.diffuseIbl.reset();
+                    views.hasPrefilteredSkybox = false;
+                    views.specularIblIntensity = 0.0f;
+                    lastStreamed = {};
+                    if (streamed && streamed->settings && streamed->texture)
+                    {
+                        auto applied = setSkybox(*streamed->settings, streamed->texture);
+                        if (!applied.has_value())
+                        {
+                            return applied;
+                        }
+                        lastStreamed = *streamed;
+                    }
+                }
             }
             const auto rejected = textures.budget_rejections();
             auto bound = textures.prepare_frame(*renderer, assets.materials, *snapshot.try_value(), parseJobs.get(),

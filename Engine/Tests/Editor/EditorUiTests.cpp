@@ -15,11 +15,15 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
+#include <Assets/AssetCatalog.h>
+#include <Assets/MaterialGraph.h>
 #include <Editor/EditorApplication.h>
 #include <Math/Projection.h>
 #include <Math/Quaternion.h>
 #include <Math/Scalar.h>
+#include <RenderData/AnimationController.h>
 #include <RenderData/GameUi.h>
+#include <SceneRuntime/NavigationBake.h>
 
 #include "EditorTestSupport.h"
 
@@ -59,6 +63,294 @@ float transform_field_y(const ImGuiWindow &a_inspector, int a_fieldIndex)
 {
     return a_inspector.DC.CursorStartPos.y + (2 + a_fieldIndex) * ImGui::GetFrameHeightWithSpacing() +
            ImGui::GetFrameHeight() * 0.5f;
+}
+
+/// @brief 実メニューから UI エディターを開き、プレビュー上のドラッグを 1 回の編集として確定する
+int test_game_ui_editor()
+{
+    unsigned ids = 0;
+    auto app = cue::tests::editor_value(cue::EditorApplication::create(std::nullopt, cue::tests::editor_config(ids)));
+    cue::GameUiElement button;
+    button.kind = cue::GameUiElementKind::Button;
+    button.size = {0.4f, 0.25f};
+    button.anchor = {0.5f, 0.5f};
+    button.text = "Select";
+    const auto id = cue::tests::editor_value(app->add_game_ui("Select", button));
+    auto ui = cue::tests::editor_value(cue::EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    cue::EditorUiContext display;
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {display.displayWidth, display.displayHeight};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    const auto tick = [&]() { return frame(*ui, app->document(), display); };
+    CUE_EDITOR_UI_CHECK(tick().has_value() && tick().has_value());
+    auto *menu = ImGui::FindWindowByName("##MainMenuBar");
+    CUE_EDITOR_UI_CHECK(menu && menu->Active);
+    const auto &style = ImGui::GetStyle();
+    const float x = menu->Pos.x + style.FramePadding.x + style.ItemSpacing.x * 5 + ImGui::CalcTextSize("File").x +
+                    ImGui::CalcTextSize("Edit").x + ImGui::CalcTextSize("View").x * 0.5f;
+    io.AddMousePosEvent(x, menu->Pos.y + menu->Size.y * 0.5f);
+    CUE_EDITOR_UI_CHECK(tick().has_value());
+    io.AddMouseButtonEvent(0, true);
+    CUE_EDITOR_UI_CHECK(tick().has_value());
+    io.AddMouseButtonEvent(0, false);
+    CUE_EDITOR_UI_CHECK(tick().has_value());
+    CUE_EDITOR_UI_CHECK(context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("UI Editor"));
+    CUE_EDITOR_UI_CHECK(tick().has_value() && tick().has_value());
+    auto *window = ImGui::FindWindowByName("UI Editor###GameUiEditor");
+    CUE_EDITOR_UI_CHECK(window && window->Active);
+    ImGui::FocusWindow(window);
+    const auto center = window->InnerRect.GetCenter();
+    io.AddMousePosEvent(center.x, center.y);
+    CUE_EDITOR_UI_CHECK(tick().has_value());
+    io.AddMouseButtonEvent(0, true);
+    CUE_EDITOR_UI_CHECK(tick().has_value());
+    io.AddMousePosEvent(center.x + 35, center.y);
+    auto drag = tick();
+    CUE_EDITOR_UI_CHECK(drag.has_value() && drag.try_value()->empty());
+    io.AddMouseButtonEvent(0, false);
+    const auto committed = tick();
+    CUE_EDITOR_UI_CHECK(committed.has_value() && committed.try_value()->size() == 1);
+    const auto &action = committed.try_value()->front();
+    CUE_EDITOR_UI_CHECK(action.kind == cue::EditorActionKind::SetComponentValues && action.objectId == id);
+    const auto *moved = std::get_if<cue::GameUiElement>(&action.componentValues);
+    CUE_EDITOR_UI_CHECK(moved && moved->offset[0] > 0 && moved->offset[1] == 0 && moved->size == button.size);
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, *moved).has_value() && app->undo().has_value() &&
+                        cue::tests::editor_object(*app, id).gameUi == button);
+    return 0;
+}
+
+/// @brief 実際の Inspector からグラフを開く。試験再生で正本を変えず、設定変更だけが Undo 対象になる
+int test_animation_state_editor()
+{
+    unsigned ids = 0;
+    auto app = cue::tests::editor_value(cue::EditorApplication::create(std::nullopt, cue::tests::editor_config(ids)));
+    const auto id = cue::tests::editor_value(app->add_mesh_object("Actor", "21f20640-188e-4212-ba01-43431bd4fa9e"));
+    auto mesh = *cue::tests::editor_object(*app, id).mesh;
+    mesh.locomotion.emplace();
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, mesh).has_value() && app->select_object(id).has_value());
+    auto ui = cue::tests::editor_value(cue::EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    cue::EditorUiContext display;
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {display.displayWidth, display.displayHeight};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    std::array<cue::AnimationClipDesc, 3> clips{{{"Rest", 1.0f}, {"Walk", 1.0f}, {"Run", 1.0f}}};
+    display.canManageAssets = true;
+    display.selectedModelClips = clips;
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    CUE_EDITOR_UI_CHECK(inspector);
+    const auto section = ImHashStr(id.c_str(), 0, inspector->GetID("###InspectorMesh"));
+    ImGui::ActivateItemByID(ImHashStr("Animation Editor...", 0, section));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto revision = app->document().revision();
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    auto *graph = ImGui::FindWindowByName("Animation Editor###AnimationEditor");
+    CUE_EDITOR_UI_CHECK(graph && ui->has_animation_preview());
+    auto snapshot = app->preview_snapshot(true);
+    CUE_EDITOR_UI_CHECK(snapshot.has_value() && snapshot.try_value()->objects.size() == 1);
+    auto &pose = snapshot.try_value()->objects[0].animation;
+    ui->apply_animation_preview(*snapshot.try_value());
+    CUE_EDITOR_UI_CHECK(pose && pose->elapsedSeconds > 0 && app->document().revision() == revision);
+
+    // クリックによるノード追加は一度だけ発行し、Undo 後は元の 3 状態へ戻る
+    ImGui::ActivateItemByID(graph->GetID("Add faster state"));
+    auto actions = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(actions.has_value() && actions.try_value()->size() == 1);
+    const auto &action = actions.try_value()->front();
+    CUE_EDITOR_UI_CHECK(action.kind == cue::EditorActionKind::SetComponentValues && action.objectId == id);
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, action.componentValues).has_value());
+    CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, id).mesh->locomotion->extraCount == 1);
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && cue::tests::editor_object(*app, id).mesh->locomotion == mesh.locomotion);
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    ImGui::ActivateItemByID(graph->GetID("Sync Walk / Run"));
+    auto sync = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(sync.has_value() && sync.try_value()->size() == 1);
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, sync.try_value()->front().componentValues).has_value());
+    CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, id).mesh->locomotion->synchronizeStride);
+
+    // 実行中にグラフを開いても子プロセスの提出した姿勢を上書きしない
+    display.isPlaying = true;
+    display.playRender = snapshot.try_value();
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && !ui->has_animation_preview());
+    return 0;
+}
+
+/// @brief 実 UI で共有定義を作成する。適用前は試験再生だけを更新し、共有・独立コピーと削除を検証する
+int test_animation_controller_ui()
+{
+    unsigned ids = 0;
+    auto app = cue::tests::editor_value(cue::EditorApplication::create(std::nullopt, cue::tests::editor_config(ids)));
+    constexpr auto k_mesh = "21f20640-188e-4212-ba01-43431bd4fa9e";
+    const auto id = cue::tests::editor_value(app->add_mesh_object("Actor", k_mesh));
+    const auto second = cue::tests::editor_value(app->add_mesh_object("Actor 2", k_mesh));
+    CUE_EDITOR_UI_CHECK(app->select_object(id).has_value());
+    auto ui = cue::tests::editor_value(cue::EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(), &ImGui::DestroyContext);
+    cue::EditorUiContext display;
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.DisplaySize = {2000, 1450};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    const std::array<cue::AnimationClipDesc, 2> clips{{{"Idle", 1.0f}, {"Walk", 1.0f}}};
+    display.canManageAssets = true;
+    display.selectedModelClips = clips;
+    const auto tick = [&]() { return frame(*ui, app->document(), display); };
+    const auto click = [&](ImGuiID a_id)
+    {
+        ImGui::ActivateItemByID(a_id);
+        return tick();
+    };
+    const auto edit = [&](ImGuiID a_id)
+    {
+        const auto actions = click(a_id);
+        return actions.has_value() && actions.try_value()->empty();
+    };
+    const auto submit = [&](ImGuiID a_id, const std::string &a_object)
+    {
+        const auto actions = click(a_id);
+        if (!actions.has_value() || actions.try_value()->size() != 1)
+        {
+            return false;
+        }
+        const auto &action = actions.try_value()->front();
+        return action.kind == cue::EditorActionKind::SetAnimationController && action.objectId == a_object &&
+               app->set_animation_controller(a_object, action.animationController).has_value();
+    };
+    CUE_EDITOR_UI_CHECK(tick().has_value() && tick().has_value());
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    CUE_EDITOR_UI_CHECK(inspector);
+    const auto section = ImHashStr(id.c_str(), 0, inspector->GetID("###InspectorMesh"));
+    CUE_EDITOR_UI_CHECK(submit(ImHashStr("###NewController", 0, section), id));
+    CUE_EDITOR_UI_CHECK(tick().has_value() && tick().has_value() && ui->has_animation_preview());
+    auto *graph = ImGui::FindWindowByName("Animation Editor###AnimationEditor");
+    CUE_EDITOR_UI_CHECK(graph);
+    ImGui::SetWindowSize(graph, {900, 1240});
+    const auto choose = [&](ImGuiID a_combo, const char *a_label)
+    {
+        if (!edit(a_combo) || context->OpenPopupStack.Size != 1 || !context->OpenPopupStack.back().Window)
+        {
+            return false;
+        }
+        return edit(context->OpenPopupStack.back().Window->GetID(a_label)) && context->OpenPopupStack.empty();
+    };
+    const auto revision = app->document().revision();
+    for (const auto *kind : {"Float", "Int", "Bool", "Trigger"})
+    {
+        CUE_EDITOR_UI_CHECK(choose(graph->GetID("##AddParameter"), kind));
+    }
+    CUE_EDITOR_UI_CHECK(edit(graph->GetID("###AddState")) && edit(graph->GetID("###SetEntry")));
+    CUE_EDITOR_UI_CHECK(edit(graph->GetID("2D Blend Tree")));
+    CUE_EDITOR_UI_CHECK(choose(graph->GetID("##AddTransition"), "State1"));
+    const auto edge = ImHashStr("##Transition", 0, graph->GetID("Edge0"));
+    CUE_EDITOR_UI_CHECK(edit(ImHashStr("Exit Time", 0, edge)) && edit(ImHashStr("###AddCondition", 0, edge)));
+    CUE_EDITOR_UI_CHECK(app->document().revision() == revision && ui->has_animation_preview());
+    const auto apply = graph->GetID("###ApplyController");
+    CUE_EDITOR_UI_CHECK(submit(apply, id));
+    const auto asset = cue::tests::editor_object(*app, id).mesh->controller;
+    CUE_EDITOR_UI_CHECK(asset && asset->states.size() == 2 && asset->entry == 1 && asset->states[1].points.size() == 2 &&
+                        asset->parameters.size() == 5 && asset->parameters[3].kind == cue::AnimationParameterKind::Trigger &&
+                        asset->transitions.size() == 1 && asset->transitions[0].exitTime == 1.0f &&
+                        asset->transitions[0].conditions.size() == 1);
+    CUE_EDITOR_UI_CHECK(tick().has_value() && app->select_object(second).has_value() && tick().has_value());
+    const auto other = ImHashStr(second.c_str(), 0, inspector->GetID("###InspectorMesh"));
+    CUE_EDITOR_UI_CHECK(edit(ImHashStr("##AnimationController", 0, other)) &&
+                        context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    const auto choice = context->OpenPopupStack.back().Window->GetID(asset->id.c_str());
+    CUE_EDITOR_UI_CHECK(submit(ImHashStr("###UseController", 0, choice), second));
+    CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, second).mesh->controller == asset);
+    CUE_EDITOR_UI_CHECK(tick().has_value() && edit(graph->GetID("###RemoveState")) && submit(apply, second));
+    const auto updated = cue::tests::editor_object(*app, id).mesh->controller;
+    CUE_EDITOR_UI_CHECK(updated && updated->states.size() == 1 && updated->entry == 0 && updated->transitions.empty() &&
+                        cue::tests::editor_object(*app, second).mesh->controller == updated);
+    CUE_EDITOR_UI_CHECK(tick().has_value() && submit(ImHashStr("###CopyController", 0, other), second));
+    const auto independent = cue::tests::editor_object(*app, second).mesh->controller;
+    CUE_EDITOR_UI_CHECK(independent && independent->id != updated->id && independent->states == updated->states);
+    display.isPlaying = true;
+    CUE_EDITOR_UI_CHECK(tick().has_value() && !ui->has_animation_preview());
+    return 0;
+}
+
+/// @brief 実 Inspector から Bake と消去を要求し、未変更の Frame ではモデルを再取得しない
+int test_navigation_bake_ui()
+{
+    unsigned ids = 0;
+    auto app = cue::tests::editor_value(cue::EditorApplication::create(std::nullopt, cue::tests::editor_config(ids)));
+    constexpr auto k_modelId = "1b74288c-50a4-40e5-a0a2-7928a27dd2f3";
+    const auto id = cue::tests::editor_value(app->add_mesh_object("Floor", k_modelId));
+    CUE_EDITOR_UI_CHECK(app->select_object(id).has_value() &&
+                        app->add_component(id, cue::EditorComponentKind::Navigation).has_value());
+    cue::NavigationSettings settings;
+    settings.source = cue::NavigationSource::StaticMesh;
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, settings).has_value());
+    auto ui = cue::tests::editor_value(cue::EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    cue::EditorUiContext display;
+    display.canManageAssets = true;
+    unsigned loads = 0;
+    display.navigationModel = [&](std::string_view)
+    {
+        ++loads;
+        return cue::Result<std::shared_ptr<const cue::ModelResource>>::failure(
+            {cue::ErrorCategory::InvalidArgument, "Test.missing_mesh"});
+    };
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {1920, 1440};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    const auto tick = [&]() { return frame(*ui, app->document(), display); };
+    CUE_EDITOR_UI_CHECK(tick().has_value() && tick().has_value() && loads == 1);
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    CUE_EDITOR_UI_CHECK(inspector);
+    ImGui::SetWindowSize(inspector, {540, 1180});
+    const auto section = inspector->GetID("###InspectorNavigation");
+    const auto click = [&](const char *a_name)
+    {
+        ImGui::ActivateItemByID(ImHashStr(a_name, 0, section));
+        return tick();
+    };
+    CUE_EDITOR_UI_CHECK(click("###RefreshNav").has_value() && loads == 2);
+    settings.source = cue::NavigationSource::Box;
+    settings.halfExtents = {8.0f, 0.1f, 8.0f};
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, settings).has_value() && tick().has_value());
+    const auto bake = click("###BakeNav");
+    CUE_EDITOR_UI_CHECK(bake.has_value() && bake.try_value()->size() == 1 &&
+                        bake.try_value()->front().kind == cue::EditorActionKind::BakeNavigation);
+    auto tiles = cue::bake_scene_navigation(app->document().scene().descriptor());
+    CUE_EDITOR_UI_CHECK(tiles.has_value() && app->set_navigation_bake(*tiles.try_value()).has_value() && tick().has_value());
+    const auto clear = click("###ClearNavBake");
+    CUE_EDITOR_UI_CHECK(clear.has_value() && clear.try_value()->size() == 1 &&
+                        clear.try_value()->front().kind == cue::EditorActionKind::ClearNavigationBake);
+    CUE_EDITOR_UI_CHECK(app->set_navigation_bake({}).has_value() && app->undo().has_value() &&
+                        app->document().scene().descriptor().navigationBake == *tiles.try_value());
+    settings.role = cue::NavigationRole::Link;
+    settings.linkKind = cue::NavigationLinkKind::Door;
+    settings.connectionGroup = 7;
+    settings.destination = {5, 0, 3};
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, settings).has_value() && tick().has_value());
+    const auto oneWay = click("##NavBothWays");
+    CUE_EDITOR_UI_CHECK(oneWay.has_value() && oneWay.try_value()->size() == 1);
+    const auto &action = oneWay.try_value()->front();
+    const auto *link = std::get_if<cue::NavigationSettings>(&action.componentValues);
+    CUE_EDITOR_UI_CHECK(action.kind == cue::EditorActionKind::SetComponentValues && action.objectId == id &&
+                        link && !link->bidirectional && link->connectionGroup == 7 &&
+                        link->linkKind == cue::NavigationLinkKind::Door && link->destination == settings.destination);
+    display.isPlayBusy = true;
+    const auto blocked = click("###BakeNav");
+    CUE_EDITOR_UI_CHECK(blocked.has_value() && blocked.try_value()->empty());
+    return 0;
 }
 
 /// @brief Camera の数値入力を正本へ渡し、投影の検証、履歴、保存後の Game View を確認する
@@ -732,6 +1024,19 @@ int test_material_inspector_ui()
     ImGui::ActivateItemByID(apply);
     CUE_EDITOR_UI_CHECK(noAction());
     display.canManageAssets = true;
+    // 未適用のプレビューと終了では元のデータや保存用アクションを変更しない
+    ImGui::ActivateItemByID(inspector->GetID("Preview in Scene"));
+    const auto preview = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(preview.has_value() && preview.try_value()->size() == 1 &&
+                        preview.try_value()->front().kind == cue::EditorActionKind::PreviewMaterial &&
+                        !preview.try_value()->front().materialMetallicRoughness && materials[0].metallicRoughness == imported);
+    display.isPreviewingMaterial = true;
+    CUE_EDITOR_UI_CHECK(noAction());
+    ImGui::ActivateItemByID(inspector->GetID("End Preview"));
+    const auto closed = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(closed.has_value() && closed.try_value()->size() == 1 &&
+                        closed.try_value()->front().kind == cue::EditorActionKind::EndMaterialPreview);
+    display.isPreviewingMaterial = false;
     ImGui::ActivateItemByID(apply);
     const auto savedLegacy = frame(editor, document, display);
     CUE_EDITOR_UI_CHECK(savedLegacy.has_value() && savedLegacy.try_value()->size() == 1);
@@ -866,6 +1171,113 @@ int test_material_inspector_ui()
                         surface.materialSurface.normalTexture == textures[1].assetId &&
                         surface.materialSurface.emissiveTexture == textures[2].assetId &&
                         surface.materialMetallicRoughness == imported && surface.materialBaseColor == color);
+    materials[0].surface = surface.materialSurface;
+
+    // 未接続の式は保存させず、出力に接続した同じ式をプレビューと適用の両方に渡す
+    io.DisplaySize = {1920, 1440};
+    ImGui::ActivateItemByID(inspector->GetID("###SurfaceMaps"));
+    CUE_EDITOR_UI_CHECK(noAction());
+    ImGui::ActivateItemByID(inspector->GetID("###Graph"));
+    CUE_EDITOR_UI_CHECK(noAction() && noAction());
+    const auto choose = [&](ImGuiID a_combo, const char *a_label)
+    {
+        ImGui::ActivateItemByID(a_combo);
+        if (!noAction() || context->OpenPopupStack.Size != 1 || !context->OpenPopupStack.back().Window)
+        {
+            return false;
+        }
+        ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID(a_label));
+        return noAction() && context->OpenPopupStack.empty();
+    };
+    const auto addNode = inspector->GetID("##AddMaterialNode");
+    CUE_EDITOR_UI_CHECK(choose(addNode, "Time"));
+    ImGui::ActivateItemByID(apply);
+    CUE_EDITOR_UI_CHECK(noAction());
+    ImGuiWindow *canvas = nullptr;
+    const int mainGraph = -1;
+    const auto graphId = ImHashStr("##MaterialGraph", 0, ImHashData(&mainGraph, sizeof(mainGraph), inspector->ID));
+    for (auto *window : context->Windows)
+    {
+        if (window->ParentWindow == inspector && window->ChildId == graphId)
+        {
+            canvas = window;
+            break;
+        }
+    }
+    CUE_EDITOR_UI_CHECK(canvas && choose(canvas->GetID("Base RGB"), "1  Time"));
+    ImGui::ActivateItemByID(inspector->GetID("Preview in Scene"));
+    const auto graphPreview = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(graphPreview.has_value() && graphPreview.try_value()->size() == 1 &&
+                        graphPreview.try_value()->front().kind == cue::EditorActionKind::PreviewMaterial &&
+                        materials[0].surface.graph.nodes.empty());
+    ImGui::ActivateItemByID(apply);
+    const auto graphSave = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(graphSave.has_value() && graphSave.try_value()->size() == 1);
+    const auto &saved = graphSave.try_value()->front();
+    const auto &graph = saved.materialSurface.graph;
+    CUE_EDITOR_UI_CHECK(saved.kind == cue::EditorActionKind::SetMaterialProperties &&
+                        graph == graphPreview.try_value()->front().materialSurface.graph && graph.nodes.size() == 1 &&
+                        graph.nodes[0].op == cue::MaterialOperation::Time && graph.outputs[0] == 0);
+    materials[0].surface = saved.materialSurface;
+    const auto reloaded = cue::parse_material_asset(cue::serialize_material_asset(materials[0]), materials[0].source);
+    CUE_EDITOR_UI_CHECK(reloaded.has_value() && reloaded.try_value()->surface.graph == graph);
+    materials[0] = *reloaded.try_value();
+    ImGui::ActivateItemByID(apply);
+    CUE_EDITOR_UI_CHECK(noAction());
+
+    // 2 成分の UV を粗さに接続すると適用できない。ノードを削除した場合は参照も取り除く
+    CUE_EDITOR_UI_CHECK(choose(addNode, "UV") && choose(canvas->GetID("Roughness"), "2  UV"));
+    ImGui::ActivateItemByID(apply);
+    CUE_EDITOR_UI_CHECK(noAction());
+    const int second = 1;
+    ImGui::ActivateItemByID(ImHashStr("X", 0, ImHashData(&second, sizeof(second), canvas->ID)));
+    CUE_EDITOR_UI_CHECK(noAction());
+    CUE_EDITOR_UI_CHECK(choose(canvas->GetID("Emission RGB"), "1  Time"));
+    ImGui::ActivateItemByID(apply);
+    const auto rewired = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(rewired.has_value() && rewired.try_value()->size() == 1 &&
+                        rewired.try_value()->front().materialSurface.graph.nodes.size() == 1 &&
+                        rewired.try_value()->front().materialSurface.graph.outputs[2] == cue::k_noMaterialInput &&
+                        rewired.try_value()->front().materialSurface.graph.outputs[3] == 0);
+
+    // 他の Material の関数と既定値を複製し、インスタンス側でだけ上書きを有効にする
+    std::array choices{materials[0], materials[0]};
+    auto &source = choices[1];
+    source.assetId = "fb249ae4-2368-4d77-9b44-9a4511f55543";
+    source.source = cue::tests::editor_value(cue::Path::create("C:/Game/Content/Source.cuemat"));
+    auto &prototype = source.surface.graph;
+    prototype = {};
+    auto &function = prototype.functions.emplace_back();
+    function.name = "Pulse";
+    function.nodes.emplace_back().op = cue::MaterialOperation::FunctionInput;
+    auto &sine = function.nodes.emplace_back();
+    sine.op = cue::MaterialOperation::Sin;
+    sine.inputs[0] = 0;
+    function.output = 1;
+    auto &parameter = prototype.nodes.emplace_back();
+    parameter.op = cue::MaterialOperation::Parameter;
+    parameter.name = "Amount";
+    parameter.value[0] = 0.5f;
+    auto &call = prototype.nodes.emplace_back();
+    call.op = cue::MaterialOperation::FunctionCall;
+    call.inputs[0] = 0;
+    prototype.outputs[3] = 1;
+    display.materialAssets = choices;
+    ImGui::ActivateItemByID(inspector->GetID("##InstanceSource"));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    const auto sourceId = context->OpenPopupStack.back().Window->GetID(source.assetId.c_str());
+    ImGui::ActivateItemByID(ImHashStr(source.source.utf8().c_str(), 0, sourceId));
+    CUE_EDITOR_UI_CHECK(noAction() && context->OpenPopupStack.empty() && noAction());
+    ImGui::ActivateItemByID(ImHashStr("##Override", 0, inspector->GetID("Amount")));
+    CUE_EDITOR_UI_CHECK(noAction());
+    ImGui::ActivateItemByID(apply);
+    const auto copy = frame(editor, document, display);
+    CUE_EDITOR_UI_CHECK(copy.has_value() && copy.try_value()->size() == 1);
+    const auto &instance = copy.try_value()->front().materialSurface.graph;
+    CUE_EDITOR_UI_CHECK(copy.try_value()->front().assetPath.utf8() == materials[0].source.utf8() &&
+                        prototype.overrides.empty() && instance.functions == prototype.functions &&
+                        instance.nodes == prototype.nodes && instance.overrides.size() == 1 &&
+                        instance.overrides[0].name == "Amount" && instance.overrides[0].value[0] == 0.5f);
     return 0;
 }
 
@@ -1707,6 +2119,14 @@ int test_play_view_ui()
     CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
     io.AddMousePosEvent(image.GetCenter().x, image.GetCenter().y);
     CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
+    const auto *viewport = gameView->Viewport;
+    const auto pressed = ui->game_view_pointer_press(
+        {(image.GetCenter().x - viewport->Pos.x) / viewport->Size.x,
+         (image.GetCenter().y - viewport->Pos.y) / viewport->Size.y});
+    CUE_EDITOR_UI_CHECK(pressed && std::abs(pressed->x - 0.5f) < 0.001f && std::abs(pressed->y - 0.5f) < 0.001f);
+    CUE_EDITOR_UI_CHECK(!ui->game_view_pointer_press(
+        {(image.Min.x - 4 - viewport->Pos.x) / viewport->Size.x,
+         (image.GetCenter().y - viewport->Pos.y) / viewport->Size.y}));
     display.gameDisplay = nullptr;
     CUE_EDITOR_UI_CHECK(advance());
     const auto gameCenter = gameView->Rect().GetCenter();
@@ -1795,6 +2215,10 @@ int test_play_view_ui()
 int main()
 {
     CUE_EDITOR_UI_CHECK(test_camera_inspector_ui() == 0);
+    CUE_EDITOR_UI_CHECK(test_animation_state_editor() == 0);
+    CUE_EDITOR_UI_CHECK(test_animation_controller_ui() == 0);
+    CUE_EDITOR_UI_CHECK(test_navigation_bake_ui() == 0);
+    CUE_EDITOR_UI_CHECK(test_game_ui_editor() == 0);
     CUE_EDITOR_UI_CHECK(test_add_component_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_scene_gizmos() == 0);
     CUE_EDITOR_UI_CHECK(test_unselected_editor() == 0);

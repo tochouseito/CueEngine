@@ -31,7 +31,7 @@ class LocomotionTestProbe : public cue::Behaviour
     }
 
     /// @brief World 更新番号で入力速度だけを変え、描画状態の選択は Engine に任せる
-    void observe()
+    [[nodiscard]] float observe()
     {
         const auto tick = update_tick();
         float speed = 0.0f;
@@ -46,7 +46,6 @@ class LocomotionTestProbe : public cue::Behaviour
             speed = 4.0f;
             band = "Run";
         }
-        set_animation_speed(speed);
         if (tick == 25 || tick == 75)
         {
             auto other = cue::script::require(find_by_name("Independent"));
@@ -67,6 +66,7 @@ class LocomotionTestProbe : public cue::Behaviour
                            (speed == 1.5f ? "1.5" : speed == 4.0f ? "4.0" : "0.0") +
                            " m/s    Tick: " + std::to_string(tick);
         ui_label({0.04f, 0.06f, 0.70f, 0.075f}, label);
+        return speed;
     }
 };
 } // namespace validation

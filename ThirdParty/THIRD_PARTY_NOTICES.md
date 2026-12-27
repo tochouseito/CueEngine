@@ -11,6 +11,19 @@
 直接依存の原文は各ツールのインストール先の `node_modules/@modelcontextprotocol/sdk/LICENSE` と
 `node_modules/zod/LICENSE` にある。
 
+## Game UI・Asset Database・Navigation
+
+| 対象 | 採用版と出自 | 配布条件 |
+|---|---|---|
+| FreeType | [2.14.3](https://freetype.org/) | [FreeType Project License](Licenses/FreeType-FTL.txt) を選択。This software is based in part on the work of the FreeType Team. |
+| HarfBuzz | [14.5.1](https://github.com/harfbuzz/harfbuzz) | [Old MIT](Licenses/HarfBuzz-MIT.txt) の著作権と許諾文を保持する |
+| SQLite | [3.53.4](https://sqlite.org/copyright.html) | [Public domain](Licenses/SQLite-PublicDomain.txt)。Cooker 専用 |
+| Recast Navigation | [1.6.0](https://github.com/recastnavigation/recastnavigation) | [zlib](Licenses/RecastNavigation-zlib.txt)。Recast、Detour、DetourCrowd、DetourTileCache を含む |
+
+上記は vcpkg の固定レジストリから取得する。FreeType と HarfBuzz は追加機能なしでビルドし、Noto Sans JP とライセンスを製品にも同梱する。
+Recast の vcpkg Port で適用される詳細メッシュ境界の修正は Port のパッチに由来する。オリジナルのソース配布時にはライセンスを保持する。
+Windows の音響計算は Windows SDK の X3DAudio を使う。OS のシステム DLL はコピーしない。
+
 ## DirectXShaderCompiler
 
 - 出自: https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609
@@ -156,3 +169,24 @@ vcpkg Tool と Build 補助 Port は開発時に利用し、Editor Binary には
 `Cue.ECS` は同じ所有者の旧 `CueEngineLegacy` の自作実装であり、第三者 ECS Library ではない。出典 Commit は `8476b656c24e4ef6262761fefed9b37566932306`、元の MIT License は [../Engine/Source/ECS/LICENSE.txt](../Engine/Source/ECS/LICENSE.txt) に保持する。詳細は [ECS 移植記録](../Docs/Research/M11-Legacy-ECS-Migration.md) を参照する。
 
 元の Root と ECS の License は Copyright が `[year] [fullname]` だったが、2026-11-04 のユーザー明示指定により `Copyright (c) 2026 tochouseito` へ更新した。MIT の許諾本文は変更していない。第三者の Copyright は本表記で置き換えない。
+
+## FreeType
+
+- [FreeType 2.14.3](https://freetype.org/) をゲーム UI のグリフ生成に使用します。配布には [FreeType Project License](Licenses/FreeType-FTL.txt) を選択します。
+- Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.
+
+## HarfBuzz
+
+- [HarfBuzz 14.5.1](https://github.com/harfbuzz/harfbuzz) を文字の配置に使用します。[著作権表示と許諾条件](Licenses/HarfBuzz-MIT.txt) を同梱します。
+
+## SQLite
+
+- [SQLite 3.53.4](https://sqlite.org/) は制作時の依存関係と差分 Cook の管理に使用します。[Public Domain](Licenses/SQLite-PublicDomain.txt) です。
+
+## Recast Navigation
+
+- [Recast Navigation 1.6.0](https://github.com/recastnavigation/recastnavigation) の Recast、Detour、DetourCrowd、DetourTileCache を経路探索と群衆移動に使用します。[zlib License](Licenses/RecastNavigation-zlib.txt) を同梱します。
+
+## X3DAudio
+
+- Windows SDK の X3DAudio API を使用します。Windows のシステム DLL は同梱しません。

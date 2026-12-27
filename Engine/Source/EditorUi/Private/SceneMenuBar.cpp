@@ -142,6 +142,50 @@ void draw_scene_skybox(const SceneDescriptor &a_scene, const EditorUiContext &a_
     }
 }
 
+/// @brief 音量とミュートは独立して保存し、循環する出力先を選べないようにする
+void draw_audio_mixer(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+                      std::vector<EditorAction> &a_actions, bool a_canEdit)
+{
+    ImGui::SetNextWindowSize({420.0f, 330.0f}, ImGuiCond_FirstUseEver);
+    const PanelScope panel(a_context.text("Audio Mixer###AudioMixer", "オーディオミキサー###AudioMixer"),
+                           ImGuiWindowFlags_None, &a_state.isAudioMixerVisible);
+    if (!panel.is_visible())
+    {
+        return;
+    }
+    const EditorDisabledScope disabled(!a_canEdit);
+    constexpr std::array names{"Master", "BGM", "SFX"};
+    auto mixer = a_document.scene().descriptor().audioMixer;
+    bool changed = false;
+    for (std::size_t i = 0; i < names.size(); ++i)
+    {
+        const EditorIdScope busId(names[i]);
+        ImGui::SeparatorText(names[i]);
+        draw_inspector_field_label(a_context.text("Volume", "音量"));
+        changed |= ImGui::SliderFloat("##Gain", &mixer.gain[i], 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SameLine();
+        changed |= ImGui::Checkbox(a_context.text("Mute", "消音"), &mixer.muted[i]);
+        if (i != 0)
+        {
+            bool &toOther = i == 1 ? mixer.bgmToSfx : mixer.sfxToBgm;
+            const bool fromOther = i == 1 ? mixer.sfxToBgm : mixer.bgmToSfx;
+            draw_inspector_field_label(a_context.text("Output", "出力先"));
+            const std::array routes{names[0], names[3 - i]};
+            int route = toOther ? 1 : 0;
+            if (ImGui::Combo("##Output", &route, routes.data(), fromOther ? 1 : 2))
+            {
+                toOther = route != 0;
+                changed = true;
+            }
+        }
+    }
+    if (changed)
+    {
+        emit_editor_action(a_actions, EditorActionKind::SetAudioMixer);
+        a_actions.back().audioMixer = mixer;
+    }
+}
+
 /// @brief Scene の環境光を入力し、確認された値だけを Document の編集要求にする
 void draw_scene_lighting(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
                          std::vector<EditorAction> &a_actions, bool a_canEdit)
@@ -545,6 +589,13 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                 request_script_creation(a_state, a_actions);
             }
             ImGui::Separator();
+            if (ImGui::MenuItem(a_context.text("Audio Mixer...", "オーディオミキサー...###AudioMixerMenu"),
+                                nullptr, false, canEditScene && !a_document->is_prefab() && a_isInputEnabled &&
+                                    !a_context.isPlayBusy && !a_context.isBuildConfirmationRequested))
+            {
+                a_state.isAudioMixerVisible = true;
+                ImGui::SetWindowFocus("Audio Mixer###AudioMixer");
+            }
             if (ImGui::MenuItem(a_context.text("Scene Lighting...", "シーンの照明...###SceneLightingMenu"),
                                 nullptr, false, canEditScene && !a_document->is_prefab() && a_isInputEnabled &&
                                     !a_context.isPlayBusy && !a_context.isBuildConfirmationRequested))
@@ -562,6 +613,8 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
         if (ImGui::BeginMenu(a_context.text("View", "表示###View")))
         {
             MenuScope menu;
+            ImGui::MenuItem(a_context.text("UI Editor", "UI エディター###UI Editor"), nullptr,
+                            &a_state.gameUiEditor.isVisible, a_document && a_context.isProjectOpen);
             if (ImGui::MenuItem(a_context.text("Diagnostics", "診断###Diagnostics")))
             {
                 request(EditorActionKind::ToggleDiagnostics);
@@ -664,6 +717,12 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
                                 build.canRun && !isBusy))
                 request(EditorActionKind::RunGame);
         }
+    }
+    if (a_state.isAudioMixerVisible && a_document && a_context.isProjectOpen && !a_document->is_prefab())
+    {
+        const bool canEdit = a_isInputEnabled && !a_context.isPlaying && !a_context.isPlayBusy &&
+                             !a_context.isBuildConfirmationRequested && !a_document->is_transform_editing();
+        draw_audio_mixer(*a_document, a_context, a_state, a_actions, canEdit);
     }
     if (a_state.isSceneLightingVisible && a_document && a_context.isProjectOpen && !a_document->is_prefab())
     {

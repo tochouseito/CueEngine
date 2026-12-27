@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=f1856ebc-9ea6-4097-904c-e38865049b72
+name=M26SceneCheck
+applicationName=M26SceneCheck
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Start.cuescene
+gameTarget=M26SceneCheckGame
+scriptMode=cue-runtime

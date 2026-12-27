@@ -478,6 +478,7 @@ std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
     append(a_catalog.textures(), ScriptAssetKind::Texture);
     append(a_catalog.materials(), ScriptAssetKind::Material);
     append(a_catalog.models(), ScriptAssetKind::Model);
+    append(a_catalog.effects(), ScriptAssetKind::Effect);
     for (const auto &audio : a_catalog.audio_clips())
     {
         choices.push_back({ScriptPropertyKind::Asset, audio.assetId, audio.source.filename(),

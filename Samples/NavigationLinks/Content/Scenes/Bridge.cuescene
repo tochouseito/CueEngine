@@ -1,0 +1,74 @@
+formatVersion=26
+sceneId=809bd940-ef9a-438b-b544-001220220001
+name=Bridge
+
+[object 809bd940-ef9a-438b-b544-001220220015]
+name=Walker
+active=true
+transform.position=-9,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+navigation.settings=2,0.5,0.5,0.5,0.35,1.8,0.3,45,8,0,0,0,0
+navigation.options=17,0,0,1,1
+script.809bd940-ef9a-438b-b544-001220220016.typeId=sample.Traverse
+script.809bd940-ef9a-438b-b544-001220220016.schemaVersion=1
+script.809bd940-ef9a-438b-b544-001220220016.enabled=true
+script.809bd940-ef9a-438b-b544-001220220016.property.annex=scene:809bd940-ef9a-438b-b544-001220220002
+
+[object 809bd940-ef9a-438b-b544-001220220017]
+name=WalkerMesh
+active=true
+transform.position=0,0.9,0
+transform.rotation=0,0,0,1
+transform.scale=0.5,1.8,0.5
+mesh.assetId=cue://engine/mesh/cube
+parent=809bd940-ef9a-438b-b544-001220220015
+
+[object 809bd940-ef9a-438b-b544-001220220011]
+name=Departure
+active=true
+transform.position=-9,-0.1,0
+transform.rotation=0,0,0,1
+transform.scale=5,0.2,5
+mesh.assetId=cue://engine/mesh/cube
+navigation.settings=0,0.5,0.5,0.5,0.35,1.8,0.3,45,8,0,0,0,0
+navigation.options=17,0,0,1,1
+
+[object 809bd940-ef9a-438b-b544-001220220012]
+name=Landing
+active=true
+transform.position=-3,-0.1,0
+transform.rotation=0,0,0,1
+transform.scale=5,0.2,5
+mesh.assetId=cue://engine/mesh/cube
+navigation.settings=0,0.5,0.5,0.5,0.35,1.8,0.3,45,8,0,0,0,0
+navigation.options=17,0,0,1,1
+
+[object 809bd940-ef9a-438b-b544-001220220013]
+name=Jump
+active=true
+transform.position=-7.5,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+navigation.settings=3,0.5,0.5,0.5,1,1.8,0.3,45,8,0,-4.5,0,0
+navigation.options=17,0,0,1,1
+
+[object 809bd940-ef9a-438b-b544-001220220014]
+name=Ladder
+active=true
+transform.position=-1.5,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+navigation.settings=3,0.5,0.5,0.5,1,1.8,0.3,45,8,0,1.5,1.5,0
+navigation.options=17,0,1,1,1
+
+[object 809bd940-ef9a-438b-b544-001220220018]
+name=Camera
+active=true
+transform.position=0,15,8
+transform.rotation=-0.514496,0,0,0.857493
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000

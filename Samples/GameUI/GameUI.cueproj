@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=525922fd-dd88-4078-a48d-3104af282000
+name=GameUI
+applicationName=GameUI
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Hud.cuescene
+gameTarget=GameUiGame
+scriptMode=cue-runtime

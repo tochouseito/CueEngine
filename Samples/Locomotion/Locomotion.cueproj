@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=42548d0d-6ea3-4738-aa7b-debe73d7cf6a
+name=Locomotion
+applicationName=Locomotion
+scriptMode=cue-runtime
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Locomotion.cuescene
+gameTarget=LocomotionGame

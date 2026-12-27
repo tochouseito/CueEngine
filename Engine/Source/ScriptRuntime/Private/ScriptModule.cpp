@@ -81,9 +81,14 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         std::size_t apiSize = offsetof(CueScriptModuleApi, set_extended_property);
         const bool supportsAnimationEvent = version > CUE_SCRIPT_ABI_VERSION_22;
         const bool supportsPageReturn = version > CUE_SCRIPT_ABI_VERSION_24;
-        if (supportsPageReturn)
+        const bool supportsEffectEvent = version > CUE_SCRIPT_ABI_VERSION_25;
+        if (supportsEffectEvent)
         {
             apiSize = sizeof(CueScriptModuleApi);
+        }
+        else if (supportsPageReturn)
+        {
+            apiSize = offsetof(CueScriptModuleApi, effect_event);
         }
         else if (supportsAnimationEvent)
         {
@@ -107,7 +112,8 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
             !api.set_property || !api.start || !api.update || !api.stop || !api.destroy || !api.set_active ||
             (supportsExtendedProperties && (!api.set_extended_property || !api.property_option)) ||
             (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision) ||
-            (supportsAnimationEvent && !api.animation_event) || (supportsPageReturn && !api.begin_update))
+            (supportsAnimationEvent && !api.animation_event) || (supportsPageReturn && !api.begin_update) ||
+            (supportsEffectEvent && !api.effect_event))
             return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.abi_mismatch"});
         const auto count = api.type_count(api.context);
         if (count > k_maxScriptTypes)
@@ -151,7 +157,8 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
                 if (version > CUE_SCRIPT_ABI_VERSION_12)
                 {
                     descriptor.assetKind = static_cast<ScriptAssetKind>(property.assetKind);
-                    if (version <= CUE_SCRIPT_ABI_VERSION_16 && descriptor.assetKind == ScriptAssetKind::Audio)
+                    if ((version <= CUE_SCRIPT_ABI_VERSION_16 && descriptor.assetKind == ScriptAssetKind::Audio) ||
+                        (version <= CUE_SCRIPT_ABI_VERSION_25 && descriptor.assetKind == ScriptAssetKind::Effect))
                     {
                         return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.property_asset_abi"});
                     }

@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <Foundation/EffectEvent.h>
 #include <Foundation/Hardware.h>
 #include <Foundation/Result.h>
 #include <Script/AsyncRequests.h>
@@ -69,6 +70,10 @@ class Behaviour
     }
     /// @brief 同じ Object の再生中の Clip がイベントを通過した順に受け取る
     virtual void on_animation_event(std::uint32_t /*a_clip*/, std::uint32_t /*a_eventId*/)
+    {
+    }
+    /// @brief 自身の Effect の再生終了または差し替え結果を受け取る
+    virtual void on_effect_event(EffectEvent /*a_reason*/)
     {
     }
     /// @brief 形状の組が接触・重複を開始した Tick の物理更新後に受け取る
@@ -176,6 +181,36 @@ class Behaviour
         script::require(game_object().set_audio_volume(a_bus, a_volume));
     }
 
+    /// @brief 再生中でも自身の音源を先頭から再生し直す
+    void play_audio_source() const { script::require(game_object().control_audio_source(1)); }
+
+    /// @brief 自身の音源だけを停止する。同じクリップの別の音源には影響しない
+    void stop_audio_source() const { script::require(game_object().control_audio_source(2)); }
+
+    /// @brief 自身の音量を 0〜1 の範囲で設定する。バスの音量は別に適用される
+    void set_audio_source_volume(float a_gain) const
+    {
+        script::require(game_object().control_audio_source(3, a_gain));
+    }
+
+    /// @brief 自身の Agent にワールド座標で目標地点を指定する
+    void navigate_to(float a_x, float a_y, float a_z) const
+    {
+        (void)script::require(game_object().navigation(1, a_x, a_y, a_z));
+    }
+
+    /// @brief 経路の追従を中止し、現在位置で停止する
+    void stop_navigation() const
+    {
+        (void)script::require(game_object().navigation(2));
+    }
+
+    /// @brief 直前の経路更新結果を取得する。現在の Script での新規要求は Pending になる
+    [[nodiscard]] int navigation_status() const
+    {
+        return static_cast<int>(script::require(game_object().navigation(0)));
+    }
+
     /// @brief 自身を除く最も近い物理 Body のヒットを調べる
     [[nodiscard]] std::optional<ScriptRayHit> raycast(math::float3 a_origin, math::float3 a_direction,
                                                       float a_distance, bool a_includeTriggers = false) const
@@ -218,10 +253,51 @@ class Behaviour
         script::require(game_object().set_animation_speed(a_speed));
     }
 
+    /// @brief Blend の軸や遷移条件に使う実数を設定する
+    void set_animation_float(std::string_view a_name, float a_value) const
+    {
+        script::require(game_object().set_animation_parameter(a_name, CUE_SCRIPT_ANIMATION_FLOAT, a_value));
+    }
+    /// @brief 全ビットを保持したまま整数を Controller に渡す
+    void set_animation_int(std::string_view a_name, std::int32_t a_value) const
+    {
+        script::require(game_object().set_animation_parameter(a_name, CUE_SCRIPT_ANIMATION_INT, a_value));
+    }
+    /// @brief 明示的に変更するまで維持する真偽値を設定する
+    void set_animation_bool(std::string_view a_name, bool a_value) const
+    {
+        script::require(game_object().set_animation_parameter(a_name, CUE_SCRIPT_ANIMATION_BOOL, a_value ? 1.0 : 0.0));
+    }
+    /// @brief 一度だけ消費される遷移要求を立てる
+    void set_animation_trigger(std::string_view a_name) const
+    {
+        script::require(game_object().set_animation_parameter(a_name, CUE_SCRIPT_ANIMATION_TRIGGER, 1.0));
+    }
+    /// @brief 消費前の遷移要求を取り下げる
+    void reset_animation_trigger(std::string_view a_name) const
+    {
+        script::require(game_object().set_animation_parameter(a_name, CUE_SCRIPT_ANIMATION_TRIGGER, 0.0));
+    }
+
     /// @brief Effect を先頭から再生する。Seed と外部パラメーターは維持する
     void play_effect() const
     {
         script::require(game_object().play_effect());
+    }
+    /// @brief 読込が完了した更新境界で新しい再生へ切り替える
+    void replace_effect(std::string_view a_assetId) const
+    {
+        script::require(game_object().replace_effect(a_assetId));
+    }
+    /// @brief Inspector の Effect 欄で指定した永続 ID を解決する
+    void replace_effect(const EffectRef &a_asset) const
+    {
+        replace_effect(a_asset.id);
+    }
+    /// @brief 再生中の定義に触れず、準備中の要求だけを取り消す
+    void cancel_effect_change() const
+    {
+        script::require(game_object().cancel_effect_change());
     }
     /// @brief Effect の時刻を一時停止し、現在の粒子と照明を維持する
     void pause_effect() const
@@ -387,6 +463,16 @@ class Behaviour
     {
         script::require(try_rebind_input(a_name, a_slot, a_control));
     }
+    /// @brief 読込・保存エラーでは設定画面を継続し、原因をゲームと Editor のログに返す
+    bool apply_input_profile(InputProfileOperation a_operation, std::uint32_t a_player) const
+    {
+        auto applied = game_object().input_profile(a_operation, a_player);
+        if (!applied.has_value())
+        {
+            report(1, applied.try_error()->operation);
+        }
+        return applied.has_value();
+    }
     /// @brief 自分の Component を Callback 中に所有値として取得する
     template <typename T> [[nodiscard]] Result<T> get_component() const
     {
@@ -496,6 +582,38 @@ class Behaviour
         if (!m_callback)
             return Result<void>::failure({ErrorCategory::InvalidState, "Behaviour.callback_context"});
         return m_callback->object.clear_base_color_texture();
+    }
+    /// @brief 追加 Scene の公開を予約する。要求番号は実行中の World 内だけで使う
+    [[nodiscard]] CueScriptSceneRequest load_scene(const ScriptSceneRef &a_scene) const
+    {
+        return script::require(game_object().load_scene(a_scene.id));
+    }
+    /// @brief 同じ Prefab から生成した実体も要求ごとに独立して操作する
+    [[nodiscard]] CueScriptSceneRequest spawn_prefab(const ScriptPrefabRef &a_prefab) const
+    {
+        return script::require(game_object().spawn_prefab(a_prefab.id));
+    }
+    /// @brief 待機せずに Scene または Prefab の公開状態を取得する
+    [[nodiscard]] ScriptAssetStatus scene_status(CueScriptSceneRequest a_request) const
+    {
+        return script::require(game_object().scene_load_status(a_request));
+    }
+    /// @brief 公開前の要求を取り消す。Ready の実体は unload_scene で解放する
+    void cancel_scene_load(CueScriptSceneRequest a_request) const
+    {
+        script::require(game_object().cancel_scene_load(a_request));
+    }
+    /// @brief 公開済み要求から世代付きの実体を引き直して破棄を予約する
+    void unload_scene(CueScriptSceneRequest a_request) const
+    {
+        const auto object = game_object();
+        script::require(object.unload_scene(script::require(object.loaded_scene(a_request))));
+    }
+    /// @brief 自分の所属する Scene または Prefab の破棄を予約する
+    void unload_current_scene() const
+    {
+        const auto object = game_object();
+        script::require(object.unload_scene(script::require(object.scene_instance())));
     }
     /// @brief Scene の非同期準備と公開を要求し、完了をこの Script の Update で受け取る
     [[nodiscard]] ScriptSceneRequest load_scene_async(const ScriptSceneRef &a_ref, scriptSceneReady a_ready,

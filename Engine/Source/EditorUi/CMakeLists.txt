@@ -3,14 +3,19 @@ find_package(imgui CONFIG REQUIRED GLOBAL)
 find_package(imguizmo CONFIG REQUIRED GLOBAL)
 add_library(Cue.Editor.Ui STATIC
     Private/EditorUi.cpp
+    Private/AnimationStateEditor.cpp
+    Private/AnimationControllerEditor.cpp
+    Private/GameUiEditor.cpp
     Private/SceneMenuBar.cpp
     Private/ObjectListPanel.cpp
     Private/TransformInspectorPanel.cpp
+    Private/NavigationInspector.cpp
     Private/ScriptInspectorPanel.cpp
     Private/SceneViewPanel.cpp
     Private/BuildPanel.cpp
     Private/AssetPackagePanel.cpp
     Private/AssetBrowser.cpp
+    Private/MaterialGraph.cpp
     Private/EffectEditor.cpp
     Private/EffectHierarchy.cpp
     Private/EffectModules.cpp
@@ -21,7 +26,7 @@ add_library(Cue.Editor.Ui STATIC
 target_include_directories(Cue.Editor.Ui PUBLIC Public)
 target_link_libraries(Cue.Editor.Ui
     PUBLIC Cue.Assets Cue.Foundation Cue.Math Cue.RenderData Cue.ScriptData Cue.Editor Cue.ProjectBuild
-    PRIVATE Cue.Scene imgui::imgui imguizmo::imguizmo
+    PRIVATE Cue.Navigation Cue.Scene Cue.SceneRuntime imgui::imgui imguizmo::imguizmo
 )
 target_compile_features(Cue.Editor.Ui PUBLIC cxx_std_20)
 if(MSVC)

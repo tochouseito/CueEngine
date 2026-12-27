@@ -1,7 +1,7 @@
 # Jolt の設定は Physics の実装だけで利用する
 if(WIN32)
     # 配布 SDK を使うゲームには、インストール済みの vcpkg Toolchain がなくても同梱 Jolt を解決する
-    find_package(Jolt CONFIG REQUIRED HINTS "${PROJECT_SOURCE_DIR}/ThirdParty/vcpkg_installed/x64-windows/share/Jolt")
+    find_package(Jolt CONFIG REQUIRED HINTS "${cueInstalledPackages}/x64-windows/share/Jolt")
 else()
     find_package(Jolt CONFIG REQUIRED)
 endif()

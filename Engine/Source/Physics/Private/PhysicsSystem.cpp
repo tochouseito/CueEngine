@@ -276,6 +276,9 @@ struct BodySettings final
     RigidBodyMotion motion = RigidBodyMotion::Static;
     bool useGravity = false;
     bool isTrigger = false;
+    bool continuousTrigger = false;
+    std::uint32_t triggerLayers = ~std::uint32_t{0};
+    std::uint8_t layer = 0;
     std::optional<std::uint32_t> modelMeshIndex;
     std::shared_ptr<const ModelResource> model;
     std::array<JPH::Vec3, 3> meshBasis{};
@@ -579,6 +582,9 @@ struct BodyInput final
     auto &settings = input.settings;
     settings.shape = a_collider.shape;
     settings.isTrigger = a_collider.isTrigger;
+    settings.continuousTrigger = a_collider.continuousTrigger;
+    settings.layer = a_collider.layer;
+    settings.triggerLayers = a_collider.triggerLayers;
     if (a_rigidBody && a_rigidBody->is_active())
     {
         settings.motion = a_rigidBody->motion;
@@ -859,6 +865,10 @@ class PhysicsSystem final : public PhysicsSimulation
     std::map<EntityHandle, BodyRecord, EntityLess> m_bodies;
     std::unique_ptr<PhysicsWorld> m_physics;
     std::vector<BodyInput> m_inputs;
+    /// @brief 移動の各区間について壁で止まる手前までを検査する
+    void sweep_triggers(const BodyRecord &a_body, JPH::RVec3Arg a_start, JPH::Vec3Arg a_delta, JPH::QuatArg a_rotation);
+    bool m_hasSweeps = false;
+    std::vector<ContactPair> m_crossings;
     std::vector<ContactPair> m_previous;
     std::vector<CollisionEvent> m_events;
 };
@@ -924,6 +934,9 @@ Result<void> PhysicsSystem::update(World &a_world, const WorldUpdateContext &a_c
     {
         return initialized;
     }
+    m_crossings.clear();
+    m_hasSweeps = m_dispatch && std::ranges::any_of(m_inputs, [](const BodyInput &a_input)
+    { return a_input.settings.isTrigger && a_input.settings.continuousTrigger; });
     m_physics->contacts.begin();
     auto synced = sync_bodies(a_context.tick);
     if (!synced.has_value())
@@ -1363,6 +1376,10 @@ Result<void> PhysicsSystem::sync_bodies(std::uint64_t a_tick)
     for (const auto &input : m_inputs)
     {
         auto &record = m_bodies.try_emplace(input.entity).first->second;
+        // 通知のマスク変更だけでは Body を再作成せず、移動速度や接触を維持する
+        record.settings.layer = input.settings.layer;
+        record.settings.triggerLayers = input.settings.triggerLayers;
+        record.settings.continuousTrigger = input.settings.continuousTrigger;
         if (!record.id.IsInvalid() && record.settings.matches(input.settings))
         {
             continue;
@@ -1468,6 +1485,48 @@ Result<void> PhysicsSystem::sync_bodies(std::uint64_t a_tick)
     return Result<void>::success();
 }
 
+void PhysicsSystem::sweep_triggers(const BodyRecord &a_body, JPH::RVec3Arg a_start, JPH::Vec3Arg a_delta,
+                                   JPH::QuatArg a_rotation)
+{
+    if (!m_hasSweeps || a_delta.IsNearZero() || a_body.settings.isTrigger)
+    {
+        return;
+    }
+    const auto &system = m_physics->system;
+    const auto shape = system.GetBodyInterface().GetShape(a_body.id);
+    const auto transform = JPH::RMat44::sRotationTranslation(a_rotation, a_start);
+    const auto cast = JPH::RShapeCast::sFromWorldTransform(shape.GetPtr(), JPH::Vec3::sOne(), transform, a_delta);
+    const QueryFilter filter(a_body.id, true, a_body.settings.shape == ColliderShape::Box2D);
+    JPH::AllHitCollisionCollector<JPH::CastShapeCollector> hits;
+    system.GetNarrowPhaseQuery().CastShape(cast, {}, a_start, hits, {}, {}, filter);
+    hits.Sort();
+    for (const auto &hit : hits.mHits)
+    {
+        // 始点の接触は前 Tick のペアが通知を所有する
+        if (hit.mFraction <= 0.0f || hit.mFraction >= 1.0f)
+        {
+            continue;
+        }
+        const JPH::BodyLockRead lock(system.GetBodyLockInterface(), hit.mBodyID2);
+        if (!lock.Succeeded() || !lock.GetBody().IsSensor())
+        {
+            continue;
+        }
+        const auto &sensor = *reinterpret_cast<const BodyRecord *>(lock.GetBody().GetUserData());
+        if (!sensor.settings.continuousTrigger)
+        {
+            continue;
+        }
+        ContactPair pair{a_body.entity, sensor.entity, true};
+        if (EntityLess{}(pair.second, pair.first))
+        {
+            std::swap(pair.first, pair.second);
+        }
+        m_crossings.push_back(pair);
+    }
+}
+
+/// @brief 壁までの区間と、接触後に滑る区間を分けて解決する
 JPH::RVec3 PhysicsSystem::kinematic_target(const BodyInput &a_input, const BodyRecord &a_body)
 {
     const auto &bodies = m_physics->system.GetBodyInterface();
@@ -1485,10 +1544,14 @@ JPH::RVec3 PhysicsSystem::kinematic_target(const BodyInput &a_input, const BodyR
         m_physics->system.GetNarrowPhaseQuery().CastShape(cast, castSettings, position, closest, {}, {}, filter);
         if (closest.fraction == 1.0f)
         {
+            sweep_triggers(a_body, position, remaining, a_input.rotation);
             return position + remaining;
         }
 
         // Sweep で止めた直後は面に到達していない場合も、接触を開始として記録する
+        const float approach = -remaining.Dot(closest.normal);
+        const float fraction = (std::max)(0.0f, closest.fraction - k_castSkin / approach);
+        sweep_triggers(a_body, position, remaining * fraction, a_input.rotation);
         const JPH::BodyLockRead hitBody(m_physics->system.GetBodyLockInterface(), closest.body);
         if (hitBody.Succeeded())
         {
@@ -1501,8 +1564,6 @@ JPH::RVec3 PhysicsSystem::kinematic_target(const BodyInput &a_input, const BodyR
             m_physics->contacts.pairs().push_back(pair);
         }
         // 斜めに進んでも、次の Sweep の開始点を接触面の法線方向へ離す
-        const float approach = -remaining.Dot(closest.normal);
-        const float fraction = (std::max)(0.0f, closest.fraction - k_castSkin / approach);
         position += remaining * fraction;
         remaining *= 1.0f - fraction;
         const float into = (std::min)(remaining.Dot(closest.normal), 0.0f);
@@ -1526,6 +1587,29 @@ Result<void> PhysicsSystem::publish(World &a_world)
         JPH::RVec3 center;
         JPH::Quat rotation;
         bodies.GetPositionAndRotation(record.id, center, rotation);
+        if (input.settings.motion == RigidBodyMotion::Dynamic)
+        {
+            const auto count = m_crossings.size();
+            sweep_triggers(record, input.center, JPH::Vec3(center - input.center), rotation);
+            if (m_crossings.size() != count)
+            {
+                // Jolt の離散接触が次の Tick に届く場合も、終点が内部なら今回の Enter として扱う
+                OverlapBodies overlaps;
+                const auto shape = bodies.GetShape(record.id);
+                const QueryFilter filter(record.id, true, input.settings.shape == ColliderShape::Box2D);
+                m_physics->system.GetNarrowPhaseQuery().CollideShape(shape.GetPtr(), JPH::Vec3::sOne(),
+                    JPH::RMat44::sRotationTranslation(rotation, center), {}, center, overlaps, {}, {}, filter);
+                for (auto i = count; i < m_crossings.size(); ++i)
+                {
+                    const auto &pair = m_crossings[i];
+                    const auto other = pair.first == record.entity ? pair.second : pair.first;
+                    if (overlaps.bodies.contains(m_bodies.at(other).id))
+                    {
+                        m_physics->contacts.pairs().push_back(pair);
+                    }
+                }
+            }
+        }
         auto position = from_jolt(center - rotation * input.centerOffset);
         if (input.settings.shape == ColliderShape::Box2D)
         {
@@ -1593,6 +1677,19 @@ Result<void> PhysicsSystem::dispatch(World &a_world)
         return Result<void>::success();
     }
     auto &current = m_physics->contacts.pairs();
+    const auto excluded = [&](const ContactPair &a_pair)
+    {
+        if (!a_pair.isTrigger)
+        {
+            return false;
+        }
+        const auto &first = m_bodies.at(a_pair.first).settings;
+        const auto &second = m_bodies.at(a_pair.second).settings;
+        const auto &sensor = first.isTrigger ? first : second;
+        const auto layer = first.isTrigger ? second.layer : first.layer;
+        return layer >= k_physicsLayerCount || (sensor.triggerLayers & (std::uint32_t{1} << layer)) == 0;
+    };
+    std::erase_if(current, excluded);
     std::sort(current.begin(), current.end());
     current.erase(std::unique(current.begin(), current.end()), current.end());
     m_events.clear();
@@ -1614,6 +1711,17 @@ Result<void> PhysicsSystem::dispatch(World &a_world)
         {
             append(*contact++, CollisionPhase::Stay);
             ++previous;
+        }
+    }
+    // 終点と始点のどちらにも残らない通過だけを移動順に通知する。次 Tick の Stay 候補には残さない
+    std::set<ContactPair> notified;
+    for (const auto &pair : m_crossings)
+    {
+        if (!excluded(pair) && !std::binary_search(current.begin(), current.end(), pair) &&
+            !std::binary_search(m_previous.begin(), m_previous.end(), pair) && notified.insert(pair).second)
+        {
+            append(pair, CollisionPhase::Enter);
+            append(pair, CollisionPhase::Exit);
         }
     }
     m_previous.swap(current);

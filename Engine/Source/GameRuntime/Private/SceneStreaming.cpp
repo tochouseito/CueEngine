@@ -60,13 +60,88 @@ SceneStreaming::~SceneStreaming()
     }
 }
 
-std::optional<RenderAmbientLight> SceneStreaming::fallback_ambient() const noexcept
+const SceneStreaming::Request *SceneStreaming::active_request() const noexcept
 {
+    if (m_startup)
+    {
+        return nullptr;
+    }
     for (const auto &[ticket, request] : m_requests)
     {
         if (request.instance && !request.isPrefab)
         {
-            return request.ambient;
+            return &request;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<RenderAmbientLight> SceneStreaming::fallback_ambient() const noexcept
+{
+    const auto *active = active_request();
+    return active ? active->ambient : std::nullopt;
+}
+
+const SceneSkyboxView *SceneStreaming::active_skybox() const noexcept
+{
+    const auto *active = active_request();
+    return active ? &active->skybox : nullptr;
+}
+
+std::vector<LoadedSceneView> SceneStreaming::loaded_scenes() const
+{
+    std::vector<LoadedSceneView> result;
+    for (const auto &[ticket, request] : m_requests)
+    {
+        if (request.instance && request.inspectedScene)
+        {
+            result.push_back({ticket, request.inspectedScene});
+        }
+    }
+    return result;
+}
+
+std::uint64_t SceneStreaming::inspect_ticket(SceneInstanceHandle a_instance) const noexcept
+{
+    for (const auto &[ticket, request] : m_requests)
+    {
+        if (request.instance == a_instance && request.inspectedScene && !request.willUnload)
+        {
+            return ticket;
+        }
+    }
+    return 0;
+}
+
+std::optional<SceneInstanceHandle> SceneStreaming::inspect_instance(std::uint64_t a_ticket) const noexcept
+{
+    const auto found = m_requests.find(a_ticket);
+    if (found != m_requests.end() && found->second.inspectedScene && !found->second.willUnload)
+    {
+        return found->second.instance;
+    }
+    return {};
+}
+
+std::shared_ptr<const std::string> SceneStreaming::navigation_bake(SceneInstanceHandle a_instance) const noexcept
+{
+    for (const auto &[ticket, request] : m_requests)
+    {
+        if (request.instance == a_instance && !request.willUnload)
+        {
+            return request.navigationBake;
+        }
+    }
+    return {};
+}
+
+std::shared_ptr<const ModelResource> SceneStreaming::model(std::string_view a_id) const noexcept
+{
+    for (const auto &model : m_published.models)
+    {
+        if (model && model->asset.assetId == a_id && model->mesh)
+        {
+            return model;
         }
     }
     return {};
@@ -74,14 +149,8 @@ std::optional<RenderAmbientLight> SceneStreaming::fallback_ambient() const noexc
 
 std::shared_ptr<const SkinnedMeshData> SceneStreaming::skin(std::string_view a_id) const noexcept
 {
-    for (const auto &model : m_published.models)
-    {
-        if (model && model->asset.assetId == a_id && model->mesh)
-        {
-            return model->mesh->skin();
-        }
-    }
-    return {};
+    const auto resource = model(a_id);
+    return resource ? resource->mesh->skin() : nullptr;
 }
 
 std::optional<float> SceneStreaming::clip_duration(std::string_view a_id, std::uint16_t a_clip) const noexcept
@@ -119,6 +188,13 @@ const EffectResource *SceneStreaming::effect(std::string_view a_id) const noexce
         }
         return nullptr;
     };
+    for (const auto &change : m_effectChanges)
+    {
+        if (const auto *active = find(std::span(&change.active, 1)))
+        {
+            return active;
+        }
+    }
     if (const auto *effect = find(m_config.startupEffects))
     {
         return effect;
@@ -138,6 +214,19 @@ const EffectResource *SceneStreaming::effect(std::string_view a_id) const noexce
 
 std::shared_ptr<const TextureResource> SceneStreaming::sprite(std::string_view a_id) const noexcept
 {
+    for (const auto &change : m_effectChanges)
+    {
+        if (change.active)
+        {
+            for (const auto &texture : change.active->textures)
+            {
+                if (texture->assetId == a_id)
+                {
+                    return texture;
+                }
+            }
+        }
+    }
     for (const auto &[ticket, request] : m_requests)
     {
         if (request.instance)
@@ -196,6 +285,10 @@ ScriptSceneServices SceneStreaming::services()
     result.instance = [this](auto a_ticket) { return instance(a_ticket); };
     result.cancel = [this](auto a_ticket) { return cancel(a_ticket); };
     result.unload = [this](auto a_instance) { return unload(a_instance); };
+    result.visualAsset = [this](auto a_target, auto a_owner, auto a_slot, auto a_operation, auto a_id)
+    { return change_visual(a_target, a_owner, a_slot, a_operation, a_id); };
+    result.replaceEffect = [this](auto a_target, auto a_owner, auto a_id)
+    { return change_effect(a_target, a_owner, a_id); };
     result.retainMaterial = [this](auto a_owner, auto a_material)
     { return retain_material(a_owner, std::move(a_material)); };
     result.validateEffectParameter = [this](std::string_view a_id, std::string_view a_name)
@@ -245,16 +338,25 @@ Result<std::uint64_t> SceneStreaming::request(SceneInstanceHandle a_owner, std::
     {
         return ticketResult::failure(*id.try_error());
     }
-    auto queued = m_assets.request(*id.try_value());
-    if (!queued.has_value())
+    // 先に所有先を確保し、予算不足で I/O やチケットだけが残らないようにする
+    try
     {
-        return ticketResult::failure(*queued.try_error());
+        auto entry = m_requests.try_emplace(m_nextTicket).first;
+        auto queued = m_assets.request(*id.try_value());
+        if (!queued.has_value())
+        {
+            m_requests.erase(entry);
+            return ticketResult::failure(*queued.try_error());
+        }
+        entry->second.owner = a_owner;
+        entry->second.file = queued.take_value();
+        return ticketResult::success(m_nextTicket++);
     }
-    const auto ticket = m_nextTicket++;
-    auto &pending = m_requests.try_emplace(ticket).first->second;
-    pending.owner = a_owner;
-    pending.file = queued.take_value();
-    return ticketResult::success(ticket);
+    catch (const std::bad_alloc &)
+    {
+        m_requests.erase(m_nextTicket);
+        return ticketResult::failure({ErrorCategory::PlatformFailure, "SceneStreaming.request_budget"});
+    }
 }
 
 Result<std::uint32_t> SceneStreaming::status(std::uint64_t a_ticket) const
@@ -476,6 +578,15 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
             return parsed;
         }
     }
+    // 依存要求を送る前に作業領域を確保する。失敗は対象の要求に限定し、実行中の Scene を残す
+    try
+    {
+        a_request.dependencies.reserve(a_request.definition.dependencies.size());
+    }
+    catch (const std::bad_alloc &)
+    {
+        return readyResult::failure({ErrorCategory::PlatformFailure, "SceneStreaming.dependency_budget"});
+    }
     while (a_request.dependencyIndex < a_request.definition.dependencies.size())
     {
         auto dependency = m_assets.request(a_request.definition.dependencies[a_request.dependencyIndex]);
@@ -548,11 +659,23 @@ Result<bool> SceneStreaming::prepare(Request &a_request)
         }
         else if (auto *texture = std::get_if<std::shared_ptr<const TextureResource>>(&resource); texture && *texture)
         {
-            if ((*texture)->data.isCube)
+            const auto *scene = std::get_if<Scene>(&a_request.definition.value);
+            const bool isSkybox = scene && scene->descriptor().skybox &&
+                                  scene->descriptor().skybox->textureAssetId == (*texture)->assetId;
+            if (isSkybox && (*texture)->data.isCube)
             {
-                return readyResult::failure({ErrorCategory::InvalidArgument, "SceneStreaming.ui_texture"});
+                // UI の 2D Texture と区別し、Scene 公開前に Skybox と IBL の所有権も確定する
+                a_request.skybox.texture = std::move(*texture);
             }
-            a_request.sprites.push_back(std::move(*texture));
+            else if (isSkybox || (*texture)->data.isCube)
+            {
+                return readyResult::failure({ErrorCategory::InvalidArgument,
+                    isSkybox ? "SceneStreaming.skybox_not_cubemap" : "SceneStreaming.ui_texture"});
+            }
+            else
+            {
+                a_request.sprites.push_back(std::move(*texture));
+            }
         }
         else
         {
@@ -589,6 +712,23 @@ Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
         if (!ready.has_value() || !*ready.try_value())
         {
             return ready;
+        }
+    }
+    // 追加の確保は World へ公開する前に済ませ、製品 App では Inspector 用の複製を保持しない
+    if (!prefab)
+    {
+        a_request.skybox.settings = scene.descriptor().skybox;
+        if (m_config.hasPlayInspector)
+        {
+            a_request.inspectedScene = std::make_shared<const Scene>(scene);
+        }
+        if (!scene.descriptor().navigationBake.empty())
+        {
+            // Play は検査用 Scene の文字列を共有する。製品 App は Bake のみを保持する
+            a_request.navigationBake = a_request.inspectedScene
+                ? std::shared_ptr<const std::string>(a_request.inspectedScene,
+                                                     &a_request.inspectedScene->descriptor().navigationBake)
+                : std::make_shared<const std::string>(scene.descriptor().navigationBake);
         }
     }
     auto created = prefab ? instantiate_prefab(*prefab, a_world) : instantiate_scene(scene, a_world);
@@ -631,33 +771,16 @@ Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
         }
         throw;
     }
-    // 旧 IPC が起動 Scene と同じ Object ID を別 Instance へ誤配信しないよう対象を明示する
-    if (m_config.hasPlayInspector && !m_warnedInspector)
-    {
-        m_warnedInspector = true;
-        a_scripts.warn("Play.inspector.startup_only: 追加 Scene と Prefab は Play Inspector の編集対象外です");
-    }
     const auto &descriptor = scene.descriptor();
     a_request.isPrefab = prefab != nullptr;
     if (!prefab && descriptor.ambientLight)
     {
         a_request.ambient = RenderAmbientLight{descriptor.ambientLight->color, descriptor.ambientLight->intensity};
     }
-    if (descriptor.skybox && !m_warnedSkybox)
-    {
-        m_warnedSkybox = true;
-        a_scripts.warn("SceneStreaming.skybox: 追加 Scene の Skybox と IBL の切替には未対応です");
-    }
-    if (!m_warnedAudio && std::ranges::any_of(descriptor.objects, [](const auto &a_object)
-        { return a_object.audioSource && a_object.audioSource->playOnStart; }))
-    {
-        m_warnedAudio = true;
-        a_scripts.warn("SceneStreaming.audio: 追加 Scene の音源は個別停止に未対応のため自動再生しません");
-    }
     a_request.instance = instance;
     a_request.status = CUE_SCRIPT_ASSET_READY;
     a_request.definition = {};
-    a_request.dependencies = std::vector<ResourceRequest>{};
+    std::pmr::vector<ResourceRequest>{a_request.dependencies.get_allocator()}.swap(a_request.dependencies);
     return R::success(true);
 }
 
@@ -716,7 +839,60 @@ SceneStreaming::AssetSet SceneStreaming::collect_assets(const Request *a_additio
             collect(request.assets);
         }
     }
+    // 置換される旧資源は他の Entity や Scene が参照している場合のみ次世代に残す
+    const auto replacing = std::ranges::find_if(m_visualChanges, [&](const auto &a_change)
+    { return &a_change.candidate == a_addition; });
+    for (const auto &change : m_visualChanges)
+    {
+        if (a_applyUnloads && ((m_willUnloadStartup && m_startup == change.owner) ||
+            std::ranges::any_of(m_requests, [&](const auto &a_item)
+            { return a_item.second.willUnload && a_item.second.instance == change.owner; })))
+        {
+            continue;
+        }
+        if (&change.candidate == a_addition)
+        {
+            collect(change.candidate.assets);
+        }
+        else if (replacing == m_visualChanges.end() || replacing->slot >= 0 || replacing->target != change.target)
+        {
+            collect(change.active);
+        }
+    }
     AssetSet next;
+    for (const auto &change : m_effectChanges)
+    {
+        if (!change.active)
+        {
+            continue;
+        }
+        if (a_applyUnloads && ((m_willUnloadStartup && m_startup == change.owner) ||
+            std::ranges::any_of(m_requests, [&](const auto &a_item)
+            { return a_item.second.willUnload && a_item.second.instance == change.owner; })))
+        {
+            continue;
+        }
+        // 動的 Mesh と全 Material も同じ候補世代へ含める。重複 ID は上で登録済みのものを共有する
+        for (const auto &model : change.active->models)
+        {
+            models.try_emplace(model->asset.assetId, model);
+            if (model->material)
+            {
+                materials.try_emplace(model->material->material.assetId, model->material);
+            }
+            for (const auto &material : model->materials)
+            {
+                if (material)
+                {
+                    materials.try_emplace(material->material.assetId, material);
+                }
+            }
+        }
+        for (const auto &material : change.active->materials)
+        {
+            materials.try_emplace(material->material.assetId, material);
+        }
+    }
     next.models.reserve(models.size());
     next.materials.reserve(materials.size());
     for (auto &[id, value] : models)
@@ -768,7 +944,7 @@ void SceneStreaming::finish(Request &a_request, std::uint32_t a_status, std::opt
     a_request.error = std::move(a_error);
 }
 
-Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scripts)
+Result<void> SceneStreaming::advance(World &a_world, ScriptSystem &a_scripts)
 {
     try
     {
@@ -798,6 +974,11 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
             }
             if (m_willUnloadStartup)
             {
+                auto ended = end_effects(a_world, a_scripts, m_startup);
+                if (!ended.has_value())
+                {
+                    return ended;
+                }
                 auto destroyed = a_world.destroy_scene_instance(*m_startup);
                 if (!destroyed.has_value())
                 {
@@ -812,6 +993,11 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
             {
                 if (request.willUnload)
                 {
+                    auto ended = end_effects(a_world, a_scripts, request.instance);
+                    if (!ended.has_value())
+                    {
+                        return ended;
+                    }
                     auto destroyed = a_world.destroy_scene_instance(*request.instance);
                     if (!destroyed.has_value())
                     {
@@ -820,6 +1006,16 @@ Result<void> SceneStreaming::advance(World &a_world, const ScriptSystem &a_scrip
                     finish(request, CUE_SCRIPT_ASSET_CANCELLED);
                 }
             }
+        }
+        auto visual = advance_visuals(a_world);
+        if (!visual.has_value())
+        {
+            return visual;
+        }
+        auto changed = advance_effect_changes(a_world, a_scripts);
+        if (!changed.has_value())
+        {
+            return changed;
         }
         bool attemptedActivation = false;
         for (auto &[ticket, request] : m_requests)

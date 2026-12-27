@@ -133,6 +133,41 @@ int check_endpoints()
     {
         return 7;
     }
+    // 再生中の 3D 音源の移動、ミキサーの更新、Scene 退出を繰り返す。無音 WAV は機器の音量を変えない
+    // 同時 BGM 枠より多くの異なる ID を順番に渡し、旧 Voice を残すと検出できるようにする
+    for (unsigned index = 0; index < 6; ++index)
+    {
+        cue::AudioScene scene;
+        auto &source = scene.emitters.emplace_back();
+        source.id = {1, index, 1, 0};
+        source.clipId = "spatial-wave-" + std::to_string(index);
+        source.settings.isSpatial = true;
+        source.pose.position = {3, 0, 0};
+        read.store(false);
+        if (!audio->submit_scene(scene).has_value())
+        {
+            return 9;
+        }
+        for (int poll = 0; poll < 500 && !read.load(); ++poll)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!read.load() || failed.load())
+        {
+            return 10;
+        }
+        scene.listener.position = {4, 0, 0};
+        scene.mixer.gain[1] = 0.25f;
+        if (!audio->submit_scene(scene).has_value())
+        {
+            return 11;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!audio->submit_scene({}).has_value() || failed.load())
+        {
+            return 12;
+        }
+    }
     std::printf("Active output endpoints: %u\n", count);
     audio.reset();
     return failed.load() ? 8 : 0;

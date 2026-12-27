@@ -63,8 +63,32 @@ internal static class Program
                 SafePaths.regular_file(Path.Combine(Path.GetDirectoryName(engine.Editor)!, "EngineResources", "Fonts", font));
             }
             foreach (var license in new[] { "Inter-OFL.txt", "NotoSansJP-OFL.txt", "JetBrainsMono-OFL.txt",
-                "MaterialSymbols-Apache-2.0.txt", "MaterialSymbols-Notice.txt" })
+                "MaterialSymbols-Apache-2.0.txt", "MaterialSymbols-Notice.txt", "HarfBuzz-MIT.txt",
+                "FreeType-FTL.txt", "RecastNavigation-zlib.txt", "SQLite-PublicDomain.txt" })
                 SafePaths.regular_file(Path.Combine(engine.Root, "Licenses", license));
+            foreach (var library in new[] { "freetype.dll", "harfbuzz.dll" })
+            {
+                SafePaths.regular_file(Path.Combine(engine.Root, "Bin", "Editor", library));
+            }
+            SafePaths.regular_file(Path.Combine(engine.Root, "Bin", "Tools", "sqlite3.dll"));
+            foreach (var sample in new[] { "RotateCube", "GameUI", "Navigation", "TriggerCrossing", "SpatialAudio", "Locomotion",
+                                          "AnimationController", "NavigationLinks" })
+            {
+                var folder = Path.Combine(engine.Root, "Samples", sample);
+                SafePaths.regular_file(Path.Combine(folder, sample + ".cueproj"));
+                SafePaths.regular_file(Path.Combine(folder, "Source", "ScriptSources.cueide"));
+                if (Directory.Exists(Path.Combine(folder, "Build")) || Directory.Exists(Path.Combine(folder, "Intermediate")))
+                {
+                    throw new InvalidDataException($"Unexpected sample build output: {sample}");
+                }
+            }
+            // 新サンプルが Scene だけの複製になっていないことをインストール先で確認する
+            var sampleRoot = Path.Combine(engine.Root, "Samples");
+            var controllerContent = Path.Combine(sampleRoot, "AnimationController", "Content");
+            SafePaths.regular_file(Directory.EnumerateFiles(Path.Combine(controllerContent, "Animation"), "*.cueanimcontroller").Single());
+            SafePaths.regular_file(Path.Combine(controllerContent, "Materials", "Marker.cuemat"));
+            SafePaths.regular_file(Path.Combine(controllerContent, "Models", "Marker.cuemodel"));
+            SafePaths.regular_file(Path.Combine(sampleRoot, "NavigationLinks", "Content", "Scenes", "Annex.cuescene"));
             var projects = new ProjectService(store);
             var cube = await projects.create_async(engine, Path.Combine(root, "RotateCube"), "Package Cube", "PackageCube",
                 CancellationToken.None);

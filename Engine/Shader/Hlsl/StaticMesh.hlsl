@@ -104,7 +104,13 @@ struct MaterialRecord
 
 StructuredBuffer<Candidate> candidates : register(t1);
 StructuredBuffer<uint> instanceIndices : register(t2);
-StructuredBuffer<MaterialRecord> materials : register(t3);
+// 固定レコードの ABI は 128 B のまま。末尾の任意長プログラムも同じ Root SRV から読む
+ByteAddressBuffer materialData : register(t3);
+
+MaterialRecord load_material(uint a_index)
+{
+    return materialData.Load<MaterialRecord>(a_index * 128u);
+}
 #ifndef CUE_SCENE_DIRECT_HEAP
 // 既定 Variant は Tier 1 に合わせ、対応 GPU 向けの Variant は Table を拡張する
 #ifndef CUE_SCENE_TEXTURE_COUNT
@@ -1079,6 +1085,79 @@ void apply_surface_basis(inout SurfaceRecord a_surface, float2 a_uvDx, float2 a_
 }
 
 // Forward と両 GBuffer 経路が同じ Material 解決と色上書きを使う
+// MaterialProgram.h と同じ命令順。先行する命令への参照と出力先は転送前に検証済み
+void evaluate_material_program(MaterialRecord a_material, PixelInput a_input, float2 a_dx, float2 a_dy,
+                               inout SurfaceRecord a_surface)
+{
+    const uint start = (a_material.textureLevels >> 8) * 16u;
+    if (start == 0u)
+    {
+        return;
+    }
+    const uint count = min(materialData.Load(start), 16u);
+    const uint4 outputs = materialData.Load4(start + 16u);
+    const uint slots[7] = {a_material.textureIndex, max(a_material.metallicRoughnessBinding, 1u) - 1u,
+        a_material.normalTexture, a_material.occlusionTexture, a_material.emissiveTexture,
+        a_material.anisotropyTexture, a_material.coatNormalTexture};
+    float4 values[16];
+    const float3 n = a_input.worldNormal * rsqrt(max(dot(a_input.worldNormal, a_input.worldNormal), 1e-12));
+    const float3 eye = viewPosition - a_input.worldPosition;
+    const float3 v = eye * rsqrt(max(dot(eye, eye), 1e-12));
+    [loop]
+    for (uint i = 0u; i < count; ++i)
+    {
+        const uint address = start + (i + 1u) * 32u;
+        const uint4 op = materialData.Load4(address);
+        float4 result = 0;
+        switch (op.x)
+        {
+        case 0u: result = asfloat(materialData.Load4(address + 16u)); break;
+        case 1u:
+        {
+            const float2 uv = op.z == 0xffffffffu ? a_input.uv : values[op.z].xy;
+            const uint slot = slots[op.y];
+            result = slot == 0u ? 1.0 : sample_surface_texture(slot, uv, a_dx, a_dy);
+            break;
+        }
+        case 2u: result = float4(a_input.uv, 0, 0); break;
+        case 3u: result = sceneLights[decal_record_start()].intensity.xxxx; break;
+        case 4u: result = float4(a_input.worldPosition, 0); break;
+        case 5u: result = float4(n, 0); break;
+        case 6u: result = values[op.y] + values[op.z]; break;
+        case 7u: result = values[op.y] - values[op.z]; break;
+        case 8u: result = values[op.y] * values[op.z]; break;
+        case 9u: result = lerp(values[op.y], values[op.z], values[op.w]); break;
+        case 10u: result = saturate(values[op.y]); break;
+        case 11u: result = sin(values[op.y]); break;
+        case 12u: result = 1.0 - values[op.y]; break;
+        case 13u: result = abs(values[op.y]); break;
+        case 14u: result = frac(values[op.y]); break;
+        case 15u: result = dot(values[op.y].xyz, values[op.z].xyz).xxxx; break;
+        case 16u: result = values[op.y][op.z].xxxx; break;
+        case 17u: result = pow(1.0 - saturate(dot(n, v)), 5.0).xxxx; break;
+        }
+        values[i] = all(isfinite(result)) ? result : 0.0;
+    }
+
+    // Masked の輪郭は既存の Alpha と共有し、影と選択判定でも同じ境界を維持する
+    if (outputs.x < count && a_input.baseColorOverride.a < 0.0)
+    {
+        a_surface.baseColor = saturate(values[outputs.x].rgb);
+    }
+    if (outputs.y < count)
+    {
+        a_surface.metallicRoughness.x = saturate(values[outputs.y].x);
+    }
+    if (outputs.z < count)
+    {
+        a_surface.metallicRoughness.y = saturate(values[outputs.z].x);
+    }
+    if (outputs.w < count)
+    {
+        a_surface.emission = max(0.0, values[outputs.w].rgb);
+    }
+}
+
 SurfaceRecord evaluate_surface(PixelInput a_input, bool a_samplesMetallicRoughness,
                                float2 a_uvDx = 0.0, float2 a_uvDy = 0.0,
                                float3 a_positionDx = 0.0, float3 a_positionDy = 0.0)
@@ -1109,7 +1188,7 @@ SurfaceRecord evaluate_surface(PixelInput a_input, bool a_samplesMetallicRoughne
         return surface;
     }
 
-    const MaterialRecord material = materials[a_input.materialId];
+    const MaterialRecord material = load_material(a_input.materialId);
     // 同種の Texture を一つのサンプル命令にまとめ、動的な SRV 選択を画素ごとに一箇所で扱う
     const uint roughnessSlot = a_samplesMetallicRoughness && material.metallicRoughnessBinding > 1 ?
         material.metallicRoughnessBinding - 1 : 0;
@@ -1172,6 +1251,7 @@ SurfaceRecord evaluate_surface(PixelInput a_input, bool a_samplesMetallicRoughne
                             material.normalTexture != 0 ? material.normalScale : 0.0, coatSample,
                             material.coatNormalTexture != 0 ? material.coatNormalScale : -1.0, direction);
     }
+    evaluate_material_program(material, a_input, a_uvDx, a_uvDy, surface);
     return surface;
 }
 
@@ -1203,7 +1283,7 @@ void apply_decals(inout SurfaceRecord a_surface, float3 a_position, float3 a_nor
         }
 
         // Y 軸を反転してテクスチャの左上を原点にし、箱の境界でも画素の勾配を保つ
-        const MaterialRecord decal = materials[uint(z.intensity)];
+        const MaterialRecord decal = load_material(uint(z.intensity));
         const float2 uv = local.xy * float2(1, -1) + 0.5;
         const float2 dx = float2(dot(xy.positionOrDirection, a_positionDx), -dot(xy.color, a_positionDx));
         const float2 dy = float2(dot(xy.positionOrDirection, a_positionDy), -dot(xy.color, a_positionDy));
@@ -1256,15 +1336,15 @@ float3 debug_material(PixelInput a_input, float2 a_dx, float2 a_dy)
     {
         return frac(float3(0.618, 0.414, 0.732) * (a_input.materialId + 1));
     }
-    if (a_input.materialId == 0 || materials[a_input.materialId].textureIndex == 0)
+    if (a_input.materialId == 0 || load_material(a_input.materialId).textureIndex == 0)
     {
         return 0.0;
     }
     // 直接 Indexing の Heap への GetDimensions を避け、描画中の材質と同じ世代の寸法を使う
-    const MaterialRecord material = materials[a_input.materialId];
+    const MaterialRecord material = load_material(a_input.materialId);
     const float2 extent = float2(material.textureExtent & 0xffffu, material.textureExtent >> 16u);
     const float footprint = max(length(a_dx * extent), length(a_dy * extent));
-    const float lod = saturate(log2(max(footprint, 1.0)) / max(1.0, float(material.textureLevels) - 1.0));
+    const float lod = saturate(log2(max(footprint, 1.0)) / max(1.0, float(material.textureLevels & 255u) - 1.0));
     return float3(lod, 1.0 - lod, 0.3);
 }
 
@@ -1518,7 +1598,7 @@ float4 ps_overdraw(PixelInput a_input) : SV_Target0
     {
         clip(surface.alpha - surface.alphaCutoff);
     }
-    else if (a_input.materialId != 0 && materials[a_input.materialId].alphaMode == 2)
+    else if (a_input.materialId != 0 && load_material(a_input.materialId).alphaMode == 2)
     {
         clip(surface.alpha - 1.0e-6);
     }

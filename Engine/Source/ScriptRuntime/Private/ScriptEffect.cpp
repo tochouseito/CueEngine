@@ -77,8 +77,39 @@ Result<void> control_effect(World &a_world, EntityHandle a_target, std::uint32_t
     auto &effect = **found.try_value();
     switch (a_action)
     {
+    case CUE_SCRIPT_EFFECT_REPLACE:
+    case CUE_SCRIPT_EFFECT_CANCEL:
+    {
+        const bool replace = a_action == CUE_SCRIPT_EFFECT_REPLACE;
+        if (!a_scenes.replaceEffect || (replace && (!a_name.data || a_name.size == 0)))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.effect.replace"});
+        }
+        auto owner = a_world.scene_instance(a_target);
+        if (!owner.has_value())
+        {
+            return Result<void>::failure(*owner.try_error());
+        }
+        const auto id = replace ? std::string_view(a_name.data, a_name.size) : std::string_view{};
+        auto changed = a_scenes.replaceEffect(a_target, *owner.try_value(), id);
+        if (!changed.has_value())
+        {
+            // 依頼自体が失敗しても旧定義は停止しない
+            effect.pendingEvents.push_back(EffectEvent::Failed);
+        }
+        else if (*changed.try_value())
+        {
+            effect.pendingEvents.push_back(EffectEvent::Cancelled);
+        }
+        break;
+    }
     case CUE_SCRIPT_EFFECT_PLAY:
     case CUE_SCRIPT_EFFECT_STOP:
+        if (effect.playOnStart && !effect.effectAssetId.empty())
+        {
+            effect.pendingEvents.push_back(a_action == CUE_SCRIPT_EFFECT_PLAY ? EffectEvent::Restarted
+                                                                               : EffectEvent::Stopped);
+        }
         effect.playOnStart = a_action == CUE_SCRIPT_EFFECT_PLAY;
         effect.hasPendingStart = effect.playOnStart;
         effect.ageSeconds = 0;

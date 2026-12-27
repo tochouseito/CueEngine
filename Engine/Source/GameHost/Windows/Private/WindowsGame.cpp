@@ -21,6 +21,7 @@
 #include <Assets/ResourceManager.h>
 #include <Assets/ShaderData.h>
 #include <DX12/DX12Backend.h>
+#include <DX12/DX12GpuResource.h>
 #include <DX12/DX12MeshPool.h>
 #include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
@@ -635,9 +636,12 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         views.postProcess = a_startup.postProcess;
         views.dynamicScale = renderScale.load(std::memory_order_relaxed);
         views.animationTimeSeconds = snapshot.try_value()->animationTimeSeconds;
-        if (const auto &skybox = runtimeSource->startupSkybox; skybox && session->has_startup_scene())
+        // 同じ Scene の空・環境光・IBL を選ぶ。未設定の場合は別 Scene の設定を引き継がない
+        const auto *streamed = session->active_streamed_skybox();
+        const auto &skybox = streamed ? streamed->settings : runtimeSource->startupSkybox;
+        if (skybox && (streamed || session->has_startup_scene()))
         {
-            views.skybox = runtimeSource->startupAssets.skybox;
+            views.skybox = streamed ? streamed->texture : runtimeSource->startupAssets.skybox;
             views.skyboxRotationRadians = skybox->rotationRadians;
             views.skyboxIntensity = skybox->intensity;
             views.diffuseIbl = skybox->cookedDiffuseIbl;
@@ -668,7 +672,12 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     { return renderer->discard_pending(); };
     config.callbacks.shutdownWindow = [&]()
     {
-        if (a_options.image)
+        if (a_options.image && pipelines && dx12::is_device_removed(pipelines->device()))
+        {
+            // 喪失した Device の未完了 Readback は画像として保存せず、停止時の診断を優先する
+            capture.readback.reset();
+        }
+        else if (a_options.image)
         {
             // GPU の停止後、Backend の破棄前に撮影結果と Readback を回収する
             auto image = write_app_validation_image(a_files, *a_options.image, capture);

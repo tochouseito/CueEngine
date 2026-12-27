@@ -22,6 +22,7 @@
 #include <Math/Vector3.h>
 #include <Math/Vector4.h>
 #include <RenderData/EffectParticleSettings.h>
+#include <RenderData/MaterialProgram.h>
 #include <RenderData/RenderScene.h>
 #include <RenderData/SceneDisplay.h>
 #include <RenderData/SceneLightingMode.h>
@@ -381,6 +382,8 @@ struct SceneMaterialDesc final
     SurfaceLayers layers;
     std::shared_ptr<const TextureResource> anisotropyTexture;
     std::shared_ptr<const TextureResource> coatNormalTexture;
+    // 固定入力の旧材質は命令領域を確保しない
+    std::shared_ptr<const MaterialProgram> program;
 };
 
 /// @brief 現 Texture Table の枠数と GPU 資源の合計。枠数には未指定用の予約枠も含む

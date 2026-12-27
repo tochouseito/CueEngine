@@ -1,0 +1,5 @@
+formatVersion=2
+script.sample.Traverse=Traverse.cs
+registration.sample.Traverse=Traverse
+script.sample.Gate=Gate.cs
+registration.sample.Gate=Gate

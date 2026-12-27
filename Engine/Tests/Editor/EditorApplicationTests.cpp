@@ -1,8 +1,12 @@
 #include <Editor/EditorApplication.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -11,6 +15,12 @@
 #include <Assets/EffectAsset.h>
 #include <Foundation/CpuMemory.h>
 #include <Scene/Prefab.h>
+#include <SceneRuntime/NavigationBake.h>
+
+#ifdef _WIN32
+#include <Foundation/Windows/UtfConversion.h>
+#include <Platform/Windows/WindowsFileSystem.h>
+#endif
 
 #define CUE_EDITOR_CHECK(...)                                                                                          \
     do                                                                                                                 \
@@ -21,6 +31,170 @@
             return __LINE__;                                                                                           \
         }                                                                                                              \
     } while (false)
+
+/// @brief 同じ定義を二体に割り当て、共有編集と独立コピーの履歴を区別する
+static int test_shared_animation_edit()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    constexpr auto first = "b9f15a48-8fbb-473a-85c0-149de1923301";
+    constexpr auto second = "b9f15a48-8fbb-473a-85c0-149de1923302";
+    SceneDescriptor scene;
+    scene.sceneId = "b9f15a48-8fbb-473a-85c0-149de1923300";
+    scene.name = "Shared";
+    for (const auto *id : {first, second})
+    {
+        auto &object = scene.objects.emplace_back(id, "Character");
+        object.mesh.emplace();
+        object.mesh->assetId = "b9f15a48-8fbb-473a-85c0-149de1923303";
+    }
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(editor_value(Scene::create(std::move(scene))),
+                                                       editor_config(ids)));
+    auto definition = std::make_shared<AnimationController>();
+    definition->name = "Shared";
+    definition->states.push_back({"Idle"});
+    CUE_EDITOR_CHECK(app->set_animation_controller(first, definition).has_value());
+    const auto original = editor_object(*app, first).mesh->controller;
+    CUE_EDITOR_CHECK(original && !original->id.empty());
+    CUE_EDITOR_CHECK(app->set_animation_controller(second, original).has_value());
+    auto edit = std::make_shared<AnimationController>(*original);
+    edit->states[0].speed = 2.0f;
+    CUE_EDITOR_CHECK(app->set_animation_controller(first, edit).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, second).mesh->controller->states[0].speed == 2.0f);
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, second).mesh->controller->states[0].speed == 1.0f);
+    CUE_EDITOR_CHECK(app->redo().has_value());
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Shared.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, file).has_value() && app->open_scene(files, file).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, first).mesh->controller == editor_object(*app, second).mesh->controller);
+    CUE_EDITOR_CHECK(app->set_animation_controller(second, definition).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, second).mesh->controller->id != original->id);
+    CUE_EDITOR_CHECK(app->set_animation_controller(first, nullptr).has_value() && !editor_object(*app, first).mesh->controller);
+    CUE_EDITOR_CHECK(editor_object(*app, second).mesh->controller);
+    return 0;
+}
+
+/// @brief Editor の確定履歴と保存ファイルからタイルを再利用できることを確認する
+static int test_navigation_bake()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    SceneDescriptor scene;
+    scene.sceneId = "b9f15a48-8fbb-473a-85c0-149de1923200";
+    scene.name = "Bake";
+    auto &floor = scene.objects.emplace_back("b9f15a48-8fbb-473a-85c0-149de1923201", "Floor");
+    floor.navigation.emplace();
+    floor.navigation->halfExtents = {5.0f, 0.125f, 5.0f};
+    floor.navigation->connectionGroup = 4000000001u;
+    auto &door = scene.objects.emplace_back("b9f15a48-8fbb-473a-85c0-149de1923202", "Door");
+    door.navigation.emplace();
+    door.navigation->role = NavigationRole::Link;
+    door.navigation->connectionGroup = 4000000001u;
+    door.navigation->linkKind = NavigationLinkKind::Door;
+    door.navigation->destination = {3.0f, 0.25f, 0.0f};
+    door.navigation->isEnabled = false;
+    door.navigation->bidirectional = false;
+    const auto settings = door.navigation;
+    const auto profile = navigation_bake_profile(scene);
+    auto geometry = collect_navigation_geometry(scene, profile.connectionGroup);
+    auto bake = bake_scene_navigation(scene);
+    CUE_EDITOR_CHECK(geometry.has_value() && bake.has_value() && !bake.try_value()->empty());
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(editor_value(Scene::create(std::move(scene))),
+                                                       editor_config(ids)));
+    CUE_EDITOR_CHECK(app->set_navigation_bake(*bake.try_value()).has_value());
+    CUE_EDITOR_CHECK(app->undo().has_value() && app->document().scene().descriptor().navigationBake.empty());
+    CUE_EDITOR_CHECK(app->redo().has_value());
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Baked.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, file).has_value() && app->open_scene(files, file).has_value());
+    const auto &result = app->document().scene().descriptor();
+    CUE_EDITOR_CHECK(result.navigationBake == *bake.try_value() && result.objects.back().navigation == settings);
+    auto restored = Navigation::from_bake(result.navigationBake, *geometry.try_value(), profile);
+    CUE_EDITOR_CHECK(restored.has_value() && (*restored.try_value())->rebuilt_tiles() == 0);
+    CUE_EDITOR_CHECK(app->set_navigation_bake({}).has_value());
+    CUE_EDITOR_CHECK(app->document().scene().descriptor().navigationBake.empty());
+    return 0;
+}
+
+/// @brief Inspector での追加・編集・取り消しと Scene v24 への保存を検査する
+static int test_navigation_authoring()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    constexpr auto id = "b9f15a48-8fbb-473a-85c0-149de19231f9";
+    SceneDescriptor descriptor;
+    descriptor.sceneId = "b9f15a48-8fbb-473a-85c0-149de19231f8";
+    descriptor.name = "Navigation";
+    descriptor.objects.push_back({id, "Agent"});
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(editor_value(Scene::create(std::move(descriptor))),
+                                                       editor_config(ids)));
+    CUE_EDITOR_CHECK(app->add_component(id, EditorComponentKind::Navigation).has_value());
+    NavigationSettings settings;
+    settings.role = NavigationRole::Agent;
+    settings.destination = {5, 0, -1};
+    settings.moveOnStart = true;
+    settings.radius = 0.6f;
+    CUE_EDITOR_CHECK(app->set_component_values(id, settings).has_value());
+    CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, id).navigation == NavigationSettings{});
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, id).navigation == settings);
+    auto invalid = settings;
+    invalid.maxStep = settings.height;
+    CUE_EDITOR_CHECK(!app->set_component_values(id, invalid).has_value());
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Agent.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, file).has_value());
+    CUE_EDITOR_CHECK(app->open_scene(files, file).has_value());
+    CUE_EDITOR_CHECK(editor_object(*app, id).navigation == settings);
+    CUE_EDITOR_CHECK(app->remove_component(id, EditorComponentKind::Navigation).has_value());
+    CUE_EDITOR_CHECK(!editor_object(*app, id).navigation);
+    return 0;
+}
+
+/// @brief UI Editor の 1 回の配置が 1 履歴になり、親と編集値を Scene へ保存できることを確認する
+static int test_game_ui_authoring()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    SceneDescriptor descriptor;
+    descriptor.sceneId = "10000000-0000-4000-8000-000000000003";
+    descriptor.name = "HUD";
+    auto scene = Scene::create(std::move(descriptor));
+    CUE_EDITOR_CHECK(scene.has_value());
+    unsigned ids = 0;
+    auto created = EditorApplication::create(scene.take_value(), editor_config(ids));
+    CUE_EDITOR_CHECK(created.has_value());
+    auto app = created.take_value();
+
+    GameUiElement canvas;
+    canvas.kind = GameUiElementKind::Canvas;
+    canvas.size = {1, 1};
+    const auto root = app->add_game_ui("Canvas", canvas);
+    CUE_EDITOR_CHECK(root.has_value());
+    GameUiElement button;
+    button.kind = GameUiElementKind::Button;
+    button.text = "装備";
+    button.anchor = {0.5f, 0.5f};
+    button.size = {0.25f, 0.125f};
+    const auto added = app->add_game_ui("Button", button, *root.try_value());
+    CUE_EDITOR_CHECK(added.has_value());
+    CUE_EDITOR_CHECK(app->document().selected_object_id() == *added.try_value());
+    CUE_EDITOR_CHECK(app->undo().has_value() && app->document().scene().descriptor().objects.size() == 1);
+    CUE_EDITOR_CHECK(app->redo().has_value() && editor_object(*app, *added.try_value()).gameUi == button);
+    button.offset = {0.1f, -0.125f};
+    CUE_EDITOR_CHECK(app->set_component_values(*added.try_value(), button).has_value());
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Hud.cuescene"));
+    CUE_EDITOR_CHECK(app->save_scene(files, file).has_value());
+    auto loaded = Scene::load(files, file);
+    CUE_EDITOR_CHECK(loaded.has_value());
+    const auto &objects = loaded.try_value()->descriptor().objects;
+    CUE_EDITOR_CHECK(objects.size() == 2 && objects[0].gameUi == canvas && objects[1].gameUi == button &&
+                     objects[1].parentObjectId == *root.try_value());
+    return 0;
+}
 
 /// @brief Component の前提・保存・履歴・失敗時の Preview 維持を確認する
 static int test_add_components()
@@ -294,11 +468,19 @@ static int test_scene_lighting()
     CUE_EDITOR_CHECK(app->undo().has_value() && editor_object(*app, objectId).pointLight == point);
 
     EditorMemoryFiles files;
+    AudioMixerSettings mixer{{0.7f, 0.8f, 0.5f}, {false, true, false}, false, true};
+    CUE_EDITOR_CHECK(app->set_audio_mixer(mixer).has_value());
+    CUE_EDITOR_CHECK(app->undo().has_value() && app->document().scene().descriptor().audioMixer == AudioMixerSettings{});
+    CUE_EDITOR_CHECK(app->redo().has_value() && app->document().scene().descriptor().audioMixer == mixer);
+    auto invalidMixer = mixer;
+    invalidMixer.bgmToSfx = true;
+    CUE_EDITOR_CHECK(!app->set_audio_mixer(invalidMixer).has_value());
     const auto sceneFile = editor_value(Path::create("/Content/Scenes/Lighting.cuescene"));
     CUE_EDITOR_CHECK(app->save_scene(files, sceneFile).has_value());
     CUE_EDITOR_CHECK(app->open_scene(files, sceneFile).has_value() && !app->document().is_dirty());
     CUE_EDITOR_CHECK(editor_object(*app, objectId).pointLight == point);
     CUE_EDITOR_CHECK(app->document().scene().descriptor().ambientLight == ambient);
+    CUE_EDITOR_CHECK(app->document().scene().descriptor().audioMixer == mixer);
 
     // Game View の Camera が未選択でも Scene View で使う照明は取り出せる
     auto snapshot = app->preview_snapshot(false, EditorPreviewCamera::GameView);
@@ -481,6 +663,9 @@ static int test_animation_marker_edits()
     auto mesh = *editor_object(*app, objectId).mesh;
     mesh.animation.emplace();
     mesh.locomotion.emplace();
+    mesh.locomotion->synchronizeStride = true;
+    mesh.locomotion->blendWeights = {1.5f, 0.5f};
+    mesh.locomotion->transitions[1] = 0.35f;
     mesh.animationMarkers = {{1, 0.1f, 11}, {2, 0.1f, 12}, {3, 0.2f, 33}};
     CUE_EDITOR_CHECK(app->set_component_values(objectId, mesh).has_value());
     EditorMemoryFiles files;
@@ -742,11 +927,115 @@ static int test_model_scene_placement()
     return 0;
 }
 
-/// @brief Scene 操作・Preview の同一性・失敗時維持と Owner Thread を検証する
-int main()
+#ifdef _WIN32
+/// @brief 実ファイルに保存後、履歴のない新しい Document で編集結果全体を照合する
+static int save_and_reopen_sample(cue::EditorApplication &a_app, cue::IFileSystem &a_files, const cue::Path &a_path)
+{
+    const auto expected = a_app.document().scene().serialize();
+    CUE_EDITOR_CHECK(expected.has_value());
+    CUE_EDITOR_CHECK(a_app.save_scene(a_files, a_path).has_value() && !a_app.document().is_dirty());
+    CUE_EDITOR_CHECK(a_app.open_scene(a_files, a_path).has_value());
+    CUE_EDITOR_CHECK(!a_app.document().is_dirty() && !a_app.document().can_undo() && !a_app.document().can_redo());
+    const auto actual = a_app.document().scene().serialize();
+    CUE_EDITOR_CHECK(actual.has_value() && *actual.try_value() == *expected.try_value());
+    return 0;
+}
+
+/// @brief 共有定義の表示名だけを編集し、両方の Object が履歴操作と読込後も同じ定義を参照することを確認する
+static int prepare_controller_sample(cue::EditorApplication &a_app, cue::IFileSystem &a_files, const cue::Path &a_path)
 {
     using namespace cue;
+    constexpr auto first = "9c96c28a-6ba5-42ce-a486-d4011357cffd";
+    constexpr auto second = "ba52032f-9844-4fe1-9cf5-36c242db8eae";
+    const auto controller = [&](std::string_view a_id) -> std::shared_ptr<const AnimationController>
+    {
+        const auto &objects = a_app.document().scene().descriptor().objects;
+        const auto found = std::ranges::find(objects, a_id, &SceneObjectDescriptor::objectId);
+        return found != objects.end() && found->mesh ? found->mesh->controller : nullptr;
+    };
+    const auto shares = [&](const AnimationController &a_expected)
+    {
+        const auto current = controller(first);
+        return current && current == controller(second) && *current == a_expected;
+    };
+    const auto original = controller(first);
+    CUE_EDITOR_CHECK(original && shares(*original));
+    auto edit = std::make_shared<AnimationController>(*original);
+    edit->name = original->name == "Motion (Editor)" ? "Motion (Editor 2)" : "Motion (Editor)";
+    CUE_EDITOR_CHECK(a_app.set_animation_controller(first, edit).has_value());
+    CUE_EDITOR_CHECK(a_app.document().is_dirty() && shares(*edit));
+    CUE_EDITOR_CHECK(a_app.undo().has_value() && !a_app.document().is_dirty() && shares(*original));
+    CUE_EDITOR_CHECK(a_app.redo().has_value() && a_app.document().is_dirty() && shares(*edit));
+    CUE_EDITOR_CHECK(save_and_reopen_sample(a_app, a_files, a_path) == 0);
+    CUE_EDITOR_CHECK(shares(*edit));
+    return 0;
+}
+
+/// @brief Bridge の保存済みタイルが再読込した形状と一致し、追加の再構築なしで使えることを確認する
+static int prepare_bridge_sample(cue::EditorApplication &a_app, cue::IFileSystem &a_files, const cue::Path &a_path)
+{
+    using namespace cue;
+    const auto bake = bake_scene_navigation(a_app.document().scene().descriptor());
+    CUE_EDITOR_CHECK(bake.has_value() && !bake.try_value()->empty());
+    CUE_EDITOR_CHECK(a_app.set_navigation_bake(*bake.try_value()).has_value());
+    CUE_EDITOR_CHECK(save_and_reopen_sample(a_app, a_files, a_path) == 0);
+    const auto &scene = a_app.document().scene().descriptor();
+    CUE_EDITOR_CHECK(scene.navigationBake == *bake.try_value());
+    const auto profile = navigation_bake_profile(scene);
+    const auto geometry = collect_navigation_geometry(scene, profile.connectionGroup);
+    CUE_EDITOR_CHECK(geometry.has_value());
+    auto restored = Navigation::from_bake(scene.navigationBake, *geometry.try_value(), profile);
+    CUE_EDITOR_CHECK(restored.has_value() && (*restored.try_value())->rebuilt_tiles() == 0);
+    return 0;
+}
+
+/// @brief 呼出側が用意したコピーを開き、対象サンプルのファイル名と Scene ID が一致した場合だけ編集する
+static int prepare_sample(std::wstring_view a_file)
+{
+    using namespace cue;
+    const auto utf8 = utf16_to_utf8(a_file);
+    CUE_EDITOR_CHECK(utf8.has_value());
+    const auto path = Path::create(*utf8.try_value());
+    CUE_EDITOR_CHECK(path.has_value() && path.try_value()->is_absolute());
+    const auto &file = *path.try_value();
+    auto files = create_windows_file_system();
+    CUE_EDITOR_CHECK(files.has_value());
+    unsigned ids = 0;
+    auto config = tests::editor_config(ids);
+    config.contentRoot = file.parent().parent();
+    auto created = EditorApplication::create(std::nullopt, std::move(config));
+    CUE_EDITOR_CHECK(created.has_value());
+    auto app = created.take_value();
+    CUE_EDITOR_CHECK(app->open_scene(**files.try_value(), file).has_value());
+    const auto &id = app->document().scene().descriptor().sceneId;
+    if (file.filename() == "Controller.cuescene" && id == "289f302e-930a-4176-aa9c-515edfdaba1a")
+    {
+        return prepare_controller_sample(*app, **files.try_value(), file);
+    }
+    CUE_EDITOR_CHECK(file.filename() == "Bridge.cuescene" && id == "809bd940-ef9a-438b-b544-001220220001");
+    return prepare_bridge_sample(*app, **files.try_value(), file);
+}
+#endif
+
+/// @brief Scene 操作・Preview の同一性・失敗時維持と Owner Thread を検証する
+#ifdef _WIN32
+int wmain(int a_count, wchar_t **a_arguments)
+{
+    if (a_count == 3 && std::wstring_view(a_arguments[1]) == L"--prepare-sample")
+    {
+        return prepare_sample(a_arguments[2]);
+    }
+    CUE_EDITOR_CHECK(a_count == 1);
+#else
+int main()
+{
+#endif
+    using namespace cue;
     using namespace cue::tests;
+    CUE_EDITOR_CHECK(test_shared_animation_edit() == 0);
+    CUE_EDITOR_CHECK(test_navigation_bake() == 0);
+    CUE_EDITOR_CHECK(test_navigation_authoring() == 0);
+    CUE_EDITOR_CHECK(test_game_ui_authoring() == 0);
     CUE_EDITOR_CHECK(test_add_components() == 0);
     CUE_EDITOR_CHECK(test_component_values() == 0);
     CUE_EDITOR_CHECK(test_physics_components() == 0);

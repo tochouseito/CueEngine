@@ -1,0 +1,52 @@
+formatVersion=24
+sceneId=6d972dd3-6877-45b8-bcdc-d5c19c2a838e
+name=Navigation
+
+[object 753db67b-f682-4f0a-adf3-759b60a811a6]
+name=Floor
+active=true
+transform.position=0,-0.1,0
+transform.rotation=0,0,0,1
+transform.scale=24,0.2,10
+mesh.assetId=cue://engine/mesh/cube
+navigation.settings=0,0.5,0.5,0.5,0.35,1.8,0.3,45,2.5,0,0,0,0
+
+[object bc702a39-bc60-4fe3-a74b-86169b326f02]
+name=Wall
+active=true
+transform.position=0,1,0
+transform.rotation=0,0,0,1
+transform.scale=2,2,2
+mesh.assetId=cue://engine/mesh/cube
+navigation.settings=1,0.5,0.5,0.5,0.35,1.8,0.3,45,2.5,0,0,0,0
+
+[object 32503828-cc97-4f42-9c41-81722890c703]
+name=Agent
+active=true
+transform.position=-8,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+navigation.settings=2,0.5,0.5,0.5,0.35,1.8,0.3,45,3.5,0,8,0,0
+script.a1a68b3b-fdeb-41a3-a5d7-c7342b7f48ee.typeId=sample.Chase
+script.a1a68b3b-fdeb-41a3-a5d7-c7342b7f48ee.schemaVersion=1
+script.a1a68b3b-fdeb-41a3-a5d7-c7342b7f48ee.enabled=true
+
+[object 062ee867-ddaf-4405-a1ff-ba456e35bd94]
+name=AgentMesh
+active=true
+parent=32503828-cc97-4f42-9c41-81722890c703
+transform.position=0,0.9,0
+transform.rotation=0,0,0,1
+transform.scale=0.5,1.8,0.5
+mesh.assetId=cue://engine/mesh/cube
+
+[object e16066e3-2806-4cdb-94b3-497ac93bce02]
+name=Camera
+active=true
+transform.position=0,15,8
+transform.rotation=-0.514496,0,0,0.857493
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000

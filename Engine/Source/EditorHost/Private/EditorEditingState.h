@@ -30,6 +30,7 @@
 
 #include "EditorAssetBrowser.h"
 #include "EditorInputSettings.h"
+#include "EditorPlayHierarchy.h"
 #include "EditorScriptController.h"
 #include "SceneViewDebug.h"
 
@@ -153,7 +154,10 @@ struct EditorHost::EditingState final
     std::vector<EditorAssetFolder> assetFolders;
     std::vector<EditorAssetTrashEntry> assetTrash;
     std::vector<TextureAsset> textures;
+    std::vector<std::shared_ptr<const AnimationController>> animationControllers;
+    std::vector<std::string> changedControllers;
     std::vector<MaterialAsset> materialAssets;
+    std::optional<MaterialAsset> previewMaterial;
     std::vector<EditorMaterialChoice> materials;
     std::vector<EditorScriptReferenceChoice> scriptReferences;
     std::vector<DataTableAsset> dataTables;
@@ -182,10 +186,22 @@ struct EditorHost::EditingState final
     bool isScriptUsagePreview = false;
     bool needsAssetRefresh = true;
     bool needsRenderAssetRefresh = false;
+
+    /// @brief 両方の Play 開始とプレビュー終了で、保存済みのマテリアルを再登録する
+    void end_material_preview()
+    {
+        if (previewMaterial)
+        {
+            previewMaterial.reset();
+            needsRenderAssetRefresh = true;
+        }
+    }
+
     bool wasEditorForeground = false;
     std::unique_ptr<PlayClient> play;
     // Play 時点の Scene 設定を保持し、実行中の変更を編集正本へ混ぜない
     std::optional<SceneDescriptor> playScene;
+    EditorPlayHierarchy playHierarchy;
     std::vector<std::optional<std::size_t>> playParents;
     std::unordered_map<std::string, std::size_t> playObjectIndices;
     std::optional<std::uint64_t> appliedViewTick;

@@ -63,9 +63,27 @@ function(cue_add_windows_game_application a_target a_gameStatic a_runtimeDirecto
     if(TARGET Cue.Animation)
         set_property(GLOBAL APPEND PROPERTY CUE_GAME_Windows_LICENSE_FILES "OzzAnimation-MIT.txt")
     endif()
+    set(taskExtraFiles "")
+    if(TARGET Cue.Text.freetype)
+        set(taskFont "NotoSansJP-VariableFont_wght.ttf")
+        set_property(GLOBAL APPEND PROPERTY CUE_GAME_Windows_RUNTIME_FILES
+            "$<TARGET_FILE_NAME:Cue.Text.freetype>" "$<TARGET_FILE_NAME:Cue.Text.harfbuzz>"
+            "EngineResources/Fonts/${taskFont}")
+        set_property(GLOBAL APPEND PROPERTY CUE_GAME_Windows_LICENSE_FILES
+            "FreeType-FTL.txt" "HarfBuzz-MIT.txt" "NotoSansJP-OFL.txt" "RecastNavigation-zlib.txt"
+            "Meshoptimizer-MIT.txt")
+        list(APPEND taskExtraFiles
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${a_target}>/EngineResources/Fonts"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../ThirdParty/Fonts/${taskFont}"
+                "$<TARGET_FILE_DIR:${a_target}>/EngineResources/Fonts/"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:Cue.Text.freetype>" "$<TARGET_FILE:Cue.Text.harfbuzz>" "$<TARGET_FILE_DIR:${a_target}>")
+    endif()
     # 構成に応じて PIX を配置する。DXC は Cook 用 Tool として使う
     get_filename_component(taskSdkRoot "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../.." ABSOLUTE)
     add_custom_target(${a_target}.ProductRuntime
+        ${taskExtraFiles}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${a_target}>"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:Vorbis::vorbisfile>" "$<TARGET_FILE:Vorbis::vorbis>" "$<TARGET_FILE:Ogg::ogg>"

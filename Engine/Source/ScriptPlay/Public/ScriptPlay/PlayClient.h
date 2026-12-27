@@ -32,6 +32,16 @@ enum class PlayState
     WaitingForDebugger
 };
 
+/// @brief 親が停止中に各段階を観測した時刻。単位は起動後のミリ秒で未到達は空値
+struct PlayStopTrace final
+{
+    std::optional<std::uint64_t> requested;
+    std::optional<std::uint64_t> sent;
+    std::optional<std::uint64_t> pipeClosed;
+    std::optional<std::uint64_t> exited;
+    std::optional<std::uint64_t> released;
+};
+
 /// @brief 明示した実行 File と Game Module で子 Process を起動する。両 Path は絶対 Path
 struct PlayClientConfig final
 {
@@ -49,7 +59,14 @@ struct PlayClientConfig final
     std::string projectId;
 };
 
-/// @brief 実行中の Object の Local Transform。永続 ID だけを使い Runtime Handle を共有しない
+/// @brief 子で発行した要求番号と不変定義。ポインタの値は通信せず、各プロセスで別々に所有する
+struct PlaySceneInstance final
+{
+    std::uint64_t ticket = 0;
+    std::shared_ptr<const Scene> definition;
+};
+
+/// @brief 実行中の Object の Local Transform。追加分の objectId は「要求番号:UUID」で Session 内だけ有効
 struct PlayObjectTransform final
 {
     std::string objectId;
@@ -75,6 +92,8 @@ struct PlayViewSnapshot final
     bool hasAudioOutput = false;
     // 子 Process 内の CPU 参照は共有せず、画像を指定した Object だけを親で解決する
     std::vector<PlayTextureOverride> textureOverrides;
+    bool hasStartupScene = true;
+    std::vector<PlaySceneInstance> loadedScenes;
 };
 
 /// @brief 実行中 Transform の変更応答。保存用 Scene と Undo 履歴へ反映しない
@@ -157,6 +176,8 @@ class PlayClient final
     [[nodiscard]] PlayState state() const noexcept;
     /// @brief 最後に子 Process から複写した Metadata を借用する。次の poll / 破棄で失効する
     [[nodiscard]] const std::vector<ScriptTypeDescriptor> &types() const noexcept;
+    /// @brief Owner Thread で今回の停止状況を複写する。次の起動で計測を初期化する
+    [[nodiscard]] PlayStopTrace stop_trace() const noexcept;
     /// @brief 最終の Process / 通信失敗の説明を借用する
     [[nodiscard]] std::string_view error() const noexcept;
     /// @brief 次の poll まで、停止後も含めて今回の Play のログを古い順に貸す

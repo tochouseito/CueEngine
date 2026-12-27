@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -14,14 +15,23 @@
 #include <Foundation/Windows/UtfConversion.h>
 
 #include "DX12SceneMaterials.h"
+#include "GameUiText.h"
 
 namespace cue::dx12
 {
 namespace
 {
-constexpr LONG k_width = 960;
-constexpr LONG k_height = 540;
-constexpr std::size_t k_pixelCount = static_cast<std::size_t>(k_width) * k_height;
+constexpr std::size_t k_pixelCount = 960 * 540;
+
+/// @brief 縦横比を描画先に合わせる。既存のフレーム別 Upload 容量内で UI の画素密度を揃える
+std::array<std::uint32_t, 2> canvas_size(std::uint32_t a_width, std::uint32_t a_height)
+{
+    const double aspect = static_cast<double>((std::max)(1u, a_width)) / (std::max)(1u, a_height);
+    const auto width = static_cast<std::uint32_t>(std::clamp(std::sqrt(k_pixelCount * aspect), 1.0, 16384.0));
+    const auto height = (std::min)(k_pixelCount / width,
+        static_cast<std::size_t>(std::clamp(std::round(width / aspect), 1.0, 16384.0)));
+    return {width, static_cast<std::uint32_t>(height)};
+}
 constexpr std::size_t k_gpuSlots = 64;
 
 /// @brief 生成した DC と描画資源を一度の Rasterize 内だけ所有する
@@ -72,8 +82,11 @@ struct Bitmap final
 };
 
 /// @brief Windows の Unicode 文字描画で、透明な画素を 0 とする RGB Bitmap を組み立てる
-Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std::uint32_t> &a_pixels)
+Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std::uint32_t> &a_pixels, GameUiText &a_text,
+                       const std::array<std::uint32_t, 2> &a_size)
 {
+    const auto [canvasWidth, canvasHeight] = a_size;
+    const auto count = static_cast<std::size_t>(canvasWidth) * canvasHeight;
     Bitmap target;
     if (!target.dc)
     {
@@ -81,8 +94,8 @@ Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std:
     }
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = k_width;
-    info.bmiHeader.biHeight = -k_height;
+    info.bmiHeader.biWidth = canvasWidth;
+    info.bmiHeader.biHeight = -static_cast<LONG>(canvasHeight);
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
@@ -105,7 +118,7 @@ Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std:
         return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.select_bitmap", GetLastError()});
     }
     auto *pixels = static_cast<std::uint32_t *>(bits);
-    std::fill_n(pixels, k_pixelCount, 0u);
+    std::fill_n(pixels, count, 0u);
     SetBkMode(target.dc, TRANSPARENT);
     SetTextColor(target.dc, RGB(245, 249, 252));
     // 先に登録したボタンを前面に描き、重なった時の押下優先順と一致させる
@@ -117,8 +130,8 @@ Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std:
             continue;
         }
         const auto &[x, y, width, height] = widget.rect;
-        RECT rect{static_cast<LONG>(x * k_width), static_cast<LONG>(y * k_height),
-                  static_cast<LONG>((x + width) * k_width), static_cast<LONG>((y + height) * k_height)};
+        RECT rect{static_cast<LONG>(x * canvasWidth), static_cast<LONG>(y * canvasHeight),
+                  static_cast<LONG>((x + width) * canvasWidth), static_cast<LONG>((y + height) * canvasHeight)};
         if (rect.left >= rect.right || rect.top >= rect.bottom)
         {
             continue;
@@ -157,6 +170,12 @@ Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std:
             rect.right -= 8;
             if (rect.right > rect.left)
             {
+                // GDI の背景を確定してから CPU 側のグリフを重ねる。旧 SDK のフォント未配置時は従来の描画を維持する
+                if (GdiFlush() && a_text.draw({pixels, count}, canvasWidth, rect.left, rect.top, rect.right,
+                        rect.bottom, widget.text, widget.kind == GameUiKind::Button))
+                {
+                    continue;
+                }
                 const auto &label = *converted.try_value();
                 const auto alignment = widget.kind == GameUiKind::Button ? DT_CENTER : DT_LEFT;
                 if (!DrawTextW(target.dc, label.c_str(), static_cast<int>(label.size()), &rect,
@@ -172,7 +191,7 @@ Result<void> rasterize(std::span<const GameUiWidget> a_widgets, std::vector<std:
     {
         return Result<void>::failure({ErrorCategory::PlatformFailure, "GameUi.rasterize", GetLastError()});
     }
-    a_pixels.assign(pixels, pixels + k_pixelCount);
+    a_pixels.assign(pixels, pixels + count);
     return Result<void>::success();
 }
 
@@ -308,14 +327,33 @@ class GameUiPass final : public FrameGraphPass
         {
             return images;
         }
-        if (!std::ranges::equal(widgets, m_widgets))
+        const auto size = canvas_size(a_context.width(), a_context.height());
+        if (size != m_size || !std::ranges::equal(widgets, m_widgets))
         {
-            auto rendered = rasterize(widgets, m_pixels);
+            if (!m_triedFont)
+            {
+                // 製品の作業ディレクトリは起動元に依存するので exe の配置を起点にする
+                std::wstring path(32768, L'\0');
+                const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+                if (length && length < path.size())
+                {
+                    path.resize(length);
+                    const auto file = std::filesystem::path(path).parent_path() / "EngineResources" / "Fonts" /
+                                      "NotoSansJP-VariableFont_wght.ttf";
+                    if (!m_text.initialize(file, 20))
+                    {
+                        OutputDebugStringW(L"GameUi: missing Noto Sans JP, falling back to GDI.\n");
+                    }
+                }
+                m_triedFont = true;
+            }
+            auto rendered = rasterize(widgets, m_pixels, m_text, size);
             if (!rendered.has_value())
             {
                 return rendered;
             }
             m_widgets.assign(widgets.begin(), widgets.end());
+            m_size = size;
             ++m_generation;
         }
         auto *native = dynamic_cast<DX12FrameGraphContext *>(&a_context);
@@ -362,7 +400,6 @@ class GameUiPass final : public FrameGraphPass
         return native->record_external_graphics(m_format, [&](ID3D12GraphicsCommandList &a_list)
         {
             a_list.SetGraphicsRootShaderResourceView(0, frame.upload->resource()->GetGPUVirtualAddress());
-            constexpr std::array<std::uint32_t, 2> size{k_width, k_height};
             a_list.SetGraphicsRoot32BitConstants(1, static_cast<UINT>(size.size()), size.data(), 0);
             a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             a_list.DrawInstanced(3, 1, 0, 0);
@@ -450,6 +487,9 @@ class GameUiPass final : public FrameGraphPass
     PipelineStateHandle m_pipeline;
     PipelineStateHandle m_imagePipeline;
     GpuTextureFormat m_format = GpuTextureFormat::Rgba8Unorm;
+    std::array<std::uint32_t, 2> m_size{};
+    GameUiText m_text;
+    bool m_triedFont = false;
     std::vector<GameUiWidget> m_widgets;
     std::vector<std::uint32_t> m_pixels;
     std::array<Frame, k_gpuSlots> m_frames;

@@ -121,6 +121,7 @@ enum class ScriptAssetKind : std::uint32_t
     ItemNamesTable = 5,
     EnemiesTable = 6,
     Audio = 7,
+    Effect = 8,
 };
 
 /// @brief 実行中の Session における音量設定の対象
@@ -147,7 +148,8 @@ enum class ScriptAudioBus : std::uint32_t
 
 /// @brief Inspector の候補を限定する永続 ID。Scene には従来の Asset 値として保存する
 template <ScriptAssetKind Kind>
-    requires(is_loadable_script_asset_kind(Kind) || is_script_table_kind(Kind) || Kind == ScriptAssetKind::Audio)
+    requires(is_loadable_script_asset_kind(Kind) || is_script_table_kind(Kind) ||
+             Kind == ScriptAssetKind::Audio || Kind == ScriptAssetKind::Effect)
 struct AssetRef final
 {
     static constexpr ScriptAssetKind assetKind = Kind;
@@ -158,6 +160,7 @@ using TextureRef = AssetRef<ScriptAssetKind::Texture>;
 using MaterialRef = AssetRef<ScriptAssetKind::Material>;
 using ModelRef = AssetRef<ScriptAssetKind::Model>;
 using AudioRef = AssetRef<ScriptAssetKind::Audio>;
+using EffectRef = AssetRef<ScriptAssetKind::Effect>;
 
 /// @brief 所属する Scene 内の Object ID。実行時はその Scene Instance で解決する
 struct ScriptObjectRef final

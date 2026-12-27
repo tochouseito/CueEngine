@@ -1397,6 +1397,12 @@ Result<bool> WindowsHost::step()
     }
 
     ScopedFlag stepping(m_isStepping);
+    // 最小化などで描画を休止していても Device 喪失時は次の Frame を開始しない
+    auto deviceStatus = m_state->dx12Backend->device_status();
+    if (!deviceStatus.has_value())
+    {
+        return Result<bool>::failure(*deviceStatus.try_error());
+    }
     // 開始期限 / 空き枠の待機後に入力を取り直し、採取済みの UI を FPS 待機で古くしない
     bool isFrameReady = false;
     if (!m_state->isPresentationSuspended.load() && !m_pendingSettings)
@@ -2166,9 +2172,10 @@ Result<void> WindowsHost::shutdown()
     if (m_state->graph)
     {
         auto graphResult = m_state->graph->shutdown();
-        if (!graphResult.has_value() && !failure)
+        if (!graphResult.has_value())
         {
-            failure = *graphResult.try_error();
+            // GPU 完了を証明できない場合は Graph と借用先を維持し、停止を再試行できるようにする
+            return Result<void>::failure(failure ? *failure : *graphResult.try_error());
         }
         m_state->graph.reset();
     }
@@ -2180,7 +2187,11 @@ Result<void> WindowsHost::shutdown()
         {
             // 上位機能が Window / Device の借用をまだ解除できない可能性がある
             // 下位 Owner は保持し、Stopped 状態からの shutdown 再試行を許可する
-            report_log_error("WindowsHost.shutdown", failure ? *failure : *hostResult.try_error(), LogLevel::Error);
+            if (failure)
+            {
+                report_log_error("WindowsHost.shutdown", *failure, LogLevel::Error);
+            }
+            report_log_error("WindowsHost.shutdownWindow", *hostResult.try_error(), LogLevel::Error);
             return Result<void>::failure(failure ? *failure : *hostResult.try_error());
         }
         m_state->hasWindowInitializationStarted = false;

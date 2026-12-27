@@ -23,6 +23,7 @@ class ResourceManager;
 class Scene;
 class ThreadFactory;
 struct EffectResource;
+struct MaterialAsset;
 struct MaterialResource;
 struct ModelResource;
 struct ProjectTextureCache;
@@ -114,7 +115,8 @@ struct ProductSceneAssets final
                                                      std::stop_token a_stop = {},
                                                      std::optional<std::span<const RenderObjectData>> a_objects = {},
                                                      const SceneEffectReferences &a_effects = {},
-                                                     std::span<const RenderDecalData> a_decals = {});
+                                                     std::span<const RenderDecalData> a_decals = {},
+                                                     const MaterialAsset *a_preview = nullptr);
 
 /// @brief 製品用 Pack の所有権を返す。未配置の場合は共通 Loader の構築前に失敗する
 /// 開く処理の間は呼出 Thread が待機する。FileSystem と Allocator は Pack より長く維持する

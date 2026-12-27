@@ -765,7 +765,7 @@ std::vector<std::string_view> model_material_ids(const ModelAsset &a_asset)
 }
 } // namespace detail
 
-Result<ModelAssetHeader> read_model_asset_header(IFileSystem &a_files, const Path &a_source)
+Result<ModelAssetHeader> read_model_asset_header(IFileSystem &a_files, const Path &a_source, bool a_readClipCount)
 {
     using R = Result<ModelAssetHeader>;
     try
@@ -804,7 +804,34 @@ Result<ModelAssetHeader> read_model_asset_header(IFileSystem &a_files, const Pat
         if (!asset.has_value())
             return R::failure(*asset.try_error());
         const auto version = model_asset_format_version(*asset.try_value());
-        return R::success({asset.take_value(), std::move(bytes), fileSize, version});
+        // Cook の参照検証では頂点列を読み込まず、同じ File から Skin 先頭の個数だけを得る
+        std::uint32_t clipCount = 0;
+        if (a_readClipCount && asset.try_value()->isSkinned)
+        {
+            const auto start = bytes.size() + geometry_size(read_number(bytes, k_vertexCountOffset),
+                                                            read_number(bytes, k_indexCountOffset),
+                                                            read_number(bytes, k_attributesOffset),
+                                                            read_number(bytes, k_indexWidthOffset));
+            const auto seek = file->seek(static_cast<std::int64_t>(start), SeekOrigin::Begin);
+            if (!seek.has_value())
+            {
+                return R::failure(*seek.try_error());
+            }
+            std::array<std::byte, k_skinHeaderBytes> counts{};
+            const auto read = read_header_bytes(*file, counts);
+            if (!read.has_value())
+            {
+                return R::failure(*read.try_error());
+            }
+            const auto jointCount = read_number(counts, 0);
+            clipCount = read_number(counts, sizeof(std::uint32_t));
+            if (jointCount == 0 || jointCount > detail::k_maxSkinJoints ||
+                clipCount == 0 || clipCount > detail::k_maxSkinClips)
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "ModelAsset.skin_counts"});
+            }
+        }
+        return R::success({asset.take_value(), std::move(bytes), fileSize, version, clipCount});
     }
     catch (const std::bad_alloc &)
     {

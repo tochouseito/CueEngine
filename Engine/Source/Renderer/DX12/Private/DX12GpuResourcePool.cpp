@@ -162,8 +162,12 @@ struct DX12GpuResourcePool::State final
             // 未完了の GPU 利用を待ってから Slot の資源を破棄する
             for (PendingUse& use : slot.pending)
             {
+                if (is_device_removed(device.Get()))
+                {
+                    break;
+                }
                 auto result = use.completion->wait();
-                if (!result.has_value())
+                if (!result.has_value() && !is_device_removed(device.Get()))
                 {
                     report_log_error("DX12GpuResourcePool", *result.try_error(), LogLevel::Fatal);
                     std::terminate();

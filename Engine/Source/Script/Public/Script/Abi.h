@@ -10,7 +10,9 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 25u
+#define CUE_SCRIPT_ABI_VERSION 27u
+#define CUE_SCRIPT_ABI_VERSION_26 26u
+#define CUE_SCRIPT_ABI_VERSION_25 25u
 #define CUE_SCRIPT_ABI_VERSION_24 24u
 #define CUE_SCRIPT_ABI_VERSION_23 23u
 #define CUE_SCRIPT_ABI_VERSION_22 22u
@@ -61,7 +63,9 @@ extern "C"
         CUE_SCRIPT_EFFECT_SPEED = 5,
         CUE_SCRIPT_EFFECT_SEED = 6,
         CUE_SCRIPT_EFFECT_SET = 7,
-        CUE_SCRIPT_EFFECT_CLEAR = 8
+        CUE_SCRIPT_EFFECT_CLEAR = 8,
+        CUE_SCRIPT_EFFECT_REPLACE = 9,
+        CUE_SCRIPT_EFFECT_CANCEL = 10
     };
 
     enum
@@ -181,6 +185,14 @@ extern "C"
         uint32_t isCaptured;
     } CueScriptInput;
 
+    // UI 消費後の有効な位置のみを渡す。旧 DLL が確保する CueScriptInput の長さは変えない
+    typedef struct CueScriptPointer
+    {
+        float x, y;
+        float pressX, pressY;
+        uint32_t hasPointer, hasPress, didReset;
+    } CueScriptPointer;
+
     // 入力の既存 ABI を保ったまま、Controller の状態だけを v18 の末尾から取得する
     enum
     {
@@ -230,6 +242,15 @@ extern "C"
         CUE_SCRIPT_TABLE_ITEM_NAMES = 5,
         CUE_SCRIPT_TABLE_ENEMIES = 6
     };
+
+    // ABI 27。Script は Runtime や描画モジュールの型に依存せず、宣言された種別を明示する
+    typedef enum CueScriptAnimationParameterKind
+    {
+        CUE_SCRIPT_ANIMATION_FLOAT = 0,
+        CUE_SCRIPT_ANIMATION_INT = 1,
+        CUE_SCRIPT_ANIMATION_BOOL = 2,
+        CUE_SCRIPT_ANIMATION_TRIGGER = 3
+    } CueScriptAnimationParameterKind;
 
     // ABI 14 の読込結果。text は現在の Game Session から借用する。found=0 の場合、行は返さない
     typedef struct CueScriptTableRow
@@ -290,6 +311,46 @@ extern "C"
         char assetId[CUE_SCRIPT_MESH_ID_CAPACITY];
         uint32_t assetIdSize;
     } CueScriptMeshRenderer;
+
+    // ABI 26。線分は Local、RGB は線形、角度の単位は度。影や Transform は保持する
+    typedef struct CueScriptVisual
+    {
+        uint32_t component;
+        float color[4];
+        float start[3];
+        float end[3];
+        float intensity;
+        float range;
+        float inner;
+        float outer;
+    } CueScriptVisual;
+
+    enum CueScriptVisualComponent
+    {
+        CUE_VISUAL_POINT = 1,
+        CUE_VISUAL_DIRECTIONAL,
+        CUE_VISUAL_SPOT,
+        CUE_VISUAL_LINE
+    };
+
+    enum CueScriptReplacement
+    {
+        CUE_VISUAL_STATUS,
+        CUE_VISUAL_REPLACE,
+        CUE_VISUAL_CANCEL,
+        CUE_VISUAL_CLEAR
+    };
+
+    enum CueScriptReplacementState
+    {
+        CUE_VISUAL_IDLE,
+        CUE_VISUAL_LOADING,
+        CUE_VISUAL_CPU_READY,
+        CUE_VISUAL_GPU_PENDING,
+        CUE_VISUAL_APPLIED,
+        CUE_VISUAL_FAILED,
+        CUE_VISUAL_CANCELLED
+    };
 
     typedef struct CueScriptUpdateContext
     {
@@ -443,6 +504,20 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *load_slot)(void *, uint32_t, void *, CueScriptBytesCallback);
         CueScriptStatus(CUE_SCRIPT_CALL *save_slot)(void *, uint32_t, const void *, uint64_t, uint32_t *);
         CueScriptStatus(CUE_SCRIPT_CALL *remove_slot)(void *, uint32_t, uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *read_pointer)(void *, CueScriptPointer *);
+        CueScriptStatus(CUE_SCRIPT_CALL *input_profile)(void *, uint32_t, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *set_ui_text)(void *, CueScriptEntity, CueScriptString);
+        // ABI 26。0 で状態照会、1 で目的地の変更、2 で移動を停止する
+        CueScriptStatus(CUE_SCRIPT_CALL *navigation)(void *, CueScriptEntity, uint32_t, const float *, uint32_t *);
+        // ABI 26。対象 Entity の音源だけに再生・停止・音量の変更を要求する
+        CueScriptStatus(CUE_SCRIPT_CALL *control_audio_source)(void *, CueScriptEntity, uint32_t, float);
+        // 動的に変更する描画設定。slot が -1 のときは Model 全体を交換する
+        CueScriptStatus(CUE_SCRIPT_CALL *set_visual)(void *, CueScriptEntity, const CueScriptVisual *);
+        CueScriptStatus(CUE_SCRIPT_CALL *visual_asset)(void *, CueScriptEntity, int32_t, uint32_t, CueScriptString,
+                                                       uint32_t *);
+        // ABI 27。名前は呼び出し中だけ借用する。Int32 の精度を失わないよう値は double で渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *set_animation_parameter)(void *, CueScriptEntity, CueScriptString, uint32_t,
+                                                                  double);
     } CueScriptEngineApi;
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -480,6 +555,9 @@ extern "C"
                                                          CueScriptEntity, CueScriptUpdateContext, uint32_t, uint32_t);
         // ABI 25 では Script が全て停止中でも更新の先頭で返却待ちの空き Page を処理する
         void(CUE_SCRIPT_CALL *begin_update)(void *, uint32_t);
+        // ABI 26 の通知は対象 Entity の有効な Script にだけ発生順で渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *effect_event)(void *, CueScriptInstance, const CueScriptEngineApi *,
+                                                      CueScriptEntity, CueScriptUpdateContext, uint32_t);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

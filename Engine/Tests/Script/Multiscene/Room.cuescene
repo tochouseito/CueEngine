@@ -1,0 +1,20 @@
+formatVersion=20
+sceneId=00222000-2222-4022-a222-000002222000
+name=Duplicated Room
+ambientLight.color=0,1,0
+ambientLight.intensity=0.75
+skybox.textureAssetId=00444000-4444-4044-a444-000004444000
+skybox.rotationRadians=1
+skybox.intensity=2
+skybox.diffuseIbl=true
+skybox.diffuseIblIntensity=0.5
+skybox.specularIbl=true
+skybox.specularIblIntensity=0.75
+
+[object 9a00d731-7759-424c-9ade-fd086d624551]
+name=Cube
+mesh.assetId=cue://engine/mesh/cube
+effect.playOnStart=false
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.typeId=test.Failure
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.schemaVersion=1
+script.6c78eb99-aee8-4602-9fba-66fa96080f99.enabled=true

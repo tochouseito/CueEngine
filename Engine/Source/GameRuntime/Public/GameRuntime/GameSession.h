@@ -18,6 +18,7 @@
 #include <GameRuntime/SaveSlots.h>
 #include <Math/Transform.h>
 #include <RenderData/RenderScene.h>
+#include <Runtime/GameUiFocus.h>
 #include <Runtime/PhysicsSettings.h>
 #include <Runtime/WorldHandle.h>
 #include <Scene/Scene.h>
@@ -77,10 +78,24 @@ struct SceneLoadingConfig final
     JobSystem *jobs = nullptr;
     // 動的 Scene / Prefab の追加に使用する。未指定なら publishAssets で同期公開する
     SceneAssetPreparation prepareAssets;
-    // 起動 Scene だけを編集する Play IPC の制約は、対象 Host にだけ通知する
+    // Play では追加 Scene の定義を Inspector 用に保持する
     bool hasPlayInspector = false;
     std::vector<std::shared_ptr<const EffectResource>> startupEffects;
     PhysicsSettings physics;
+};
+
+/// @brief 追加 Scene の公開中だけ有効な要求番号と不変な編集用定義。World の寿命は延長しない
+struct LoadedSceneView final
+{
+    std::uint64_t ticket;
+    std::shared_ptr<const Scene> definition;
+};
+
+/// @brief 起動 Scene 破棄後の空の設定と対応する Cubemap を同じ世代で保持する
+struct SceneSkyboxView final
+{
+    std::optional<SceneSkyboxDescriptor> settings;
+    std::shared_ptr<const TextureResource> texture;
 };
 
 /// @brief Play / 製品に共通する実行 World と Script を一意所有する。Window / Renderer / IPC は持たない
@@ -133,6 +148,10 @@ class GameSession final
 
     /// @brief Owner Thread で起動 Scene の空を描画してよいか確認する
     [[nodiscard]] bool has_startup_scene() const noexcept;
+    /// @brief Owner でのみ使用する。Play の追加 Scene を要求順に取得し、アンロード後の要求番号は再利用しない
+    [[nodiscard]] std::vector<LoadedSceneView> loaded_scenes() const;
+    /// @brief Owner で次の Tick まで借用する。起動中または追加 Scene がなければ空
+    [[nodiscard]] const SceneSkyboxView *active_streamed_skybox() const noexcept;
     /// @brief Owner Thread で公開済みの追加 Scene が保持する Sprite の所有参照を取得する
     [[nodiscard]] std::shared_ptr<const TextureResource> sprite(std::string_view a_id) const noexcept;
     /// @brief Session 所有 Thread で出力先の有無を確認する。無音での継続中は false を返す
@@ -141,10 +160,14 @@ class GameSession final
   private:
     /// @brief Thread・再入・停止・終端失敗を検証する
     [[nodiscard]] Result<void> check_running() const;
-    /// @brief 実行状態と起動 Scene の ID を検証し、読み書きの間だけ Transform を借用する
+    /// @brief 起動 Scene の UUID または追加 Scene の複合キーを解決する。破棄済みの番号は拒否する
+    [[nodiscard]] Result<EntityHandle> resolve_play_entity(std::string_view a_objectId) const;
+    /// @brief 実行状態と対象 Scene の ID を検証し、読み書きの間だけ Transform を借用する
     [[nodiscard]] Result<TransformComponent *> find_transform(std::string_view a_objectId) const;
     /// @brief 前回の時刻を含めずに今回到達した発音点を処理する。先頭再生は負の開始時刻を渡す
     [[nodiscard]] Result<void> trigger_effect_audio(std::string_view a_assetId, double a_before, double a_after);
+    /// @brief 音声と同じ Tick の終端を判定し、列挙を終えてから Script に通知する
+    [[nodiscard]] Result<void> advance_effects(double a_seconds);
     std::thread::id m_owner;
     // Script の停止 Callback が終わった後に Audio Worker を停止する
     std::unique_ptr<IAudioSystem> m_audio;
@@ -157,7 +180,11 @@ class GameSession final
     std::optional<RenderAmbientLight> m_ambientLight;
     std::optional<Error> m_failure;
     std::optional<EntityHandle> m_gameUiCapture;
-    bool m_hasStartupAudio = false;
+    GameUiFocus m_gameUiFocus;
+    /// @brief World 同期後に Scene 音源を差し替え、破棄と無効化を音声スレッドへ通知する
+    void sync_audio();
+    AudioScene m_audioScene;
+    bool m_warnedAudio = false;
     GameAnimation *m_animation = nullptr;
     bool m_warnedUiCapacity = false;
     bool m_warnedEffectCapacity = false;

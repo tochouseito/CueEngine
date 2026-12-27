@@ -28,6 +28,8 @@ function(cue_add_standalone_game_project a_file)
     set(taskGameSourceRoot "${PROJECT_SOURCE_DIR}")
     set(taskGameBinaryRoot "${PROJECT_BINARY_DIR}")
     set(PROJECT_SOURCE_DIR "${taskSdkRoot}")
+    # 配布済み SDK はホストの Toolchain に依存せず、同梱されたライブラリで固定する
+    set(cueInstalledPackages "${taskSdkRoot}/ThirdParty/vcpkg_installed")
     set(PROJECT_BINARY_DIR "${CMAKE_BINARY_DIR}/EngineSdk")
     include("${taskSdkRoot}/cmake/CueGameProject.cmake")
     cue_validate_real_path("${taskSdkRoot}")
@@ -72,9 +74,9 @@ function(cue_add_standalone_game_project a_file)
         # 選択した SDK が同梱する依存を、ゲームの検索 Path より先に使う。
         set(taskGamePackagePrefixes "${CMAKE_PREFIX_PATH}")
         if(CUE_GAME_PLATFORM STREQUAL "Windows" AND CUE_GAME_ARCHITECTURE STREQUAL "x64")
-            list(PREPEND CMAKE_PREFIX_PATH "${taskSdkRoot}/ThirdParty/vcpkg_installed/x64-windows")
+            list(PREPEND CMAKE_PREFIX_PATH "${cueInstalledPackages}/x64-windows")
         endif()
-        foreach(taskModule IN ITEMS Assets Audio ECS Platform Project Jobs Scene RenderData Animation Profiler Logging
+        foreach(taskModule IN ITEMS Assets Audio ECS Platform Project Jobs Navigation Scene RenderData Animation Profiler Logging
                 Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime Physics SceneRuntime ScriptRuntime
                 Renderer/SceneRender GameRuntime Renderer/DX12 WindowsHost GameHost/Windows)
             add_subdirectory("${taskSdkRoot}/Engine/Source/${taskModule}" "${PROJECT_BINARY_DIR}/${taskModule}")

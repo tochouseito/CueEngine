@@ -33,6 +33,12 @@ class FailureBehaviour final : public cue::Behaviour
             throw cue::Error{cue::ErrorCategory::InvalidState, "Failure.start.context"};
         }
         m_hasStarted = true;
+        if (m_mode == 51)
+        {
+            auto object = cue::script::require(self());
+            m_room = cue::script::require(object.load_scene(k_roomId));
+            (void)cue::script::require(object.load_scene(k_roomId));
+        }
         if (m_mode == 13)
         {
             report(0, "開始 100%");
@@ -69,6 +75,25 @@ class FailureBehaviour final : public cue::Behaviour
         }
         m_lastTick = update_tick();
         ++m_ticks;
+        if (m_mode == 52 && !m_replaced)
+        {
+            transform.position.y = 7.0f;
+            replace_effect("00555000-5555-4055-a555-000005555001");
+            m_replaced = true;
+        }
+        if (m_mode == 53)
+        {
+            auto object = cue::script::require(self());
+            cue::script::require(object.unload_scene(cue::script::require(object.loaded_scene(m_room))));
+            m_room = cue::script::require(object.load_scene(k_roomId));
+            m_mode = 51;
+        }
+        if (m_mode == 54)
+        {
+            auto object = cue::script::require(self());
+            cue::script::require(object.unload_scene(cue::script::require(object.scene_instance())));
+            m_mode = 0;
+        }
         if (m_mode == 13 && m_ticks == 1)
         {
             report(2, "通知のみ");
@@ -181,7 +206,23 @@ class FailureBehaviour final : public cue::Behaviour
         }
     }
 
+    /// @brief 子 Process の通知を公開姿勢へ記録し、同じ実体へだけ届くことを親で確認する
+    void on_effect_event(cue::EffectEvent a_reason) override
+    {
+        if (a_reason == cue::EffectEvent::Replaced)
+        {
+            transform.position.z += 1.0f;
+        }
+        if (a_reason == cue::EffectEvent::Completed)
+        {
+            transform.position.z += 2.0f;
+        }
+    }
+
   private:
+    static constexpr auto k_roomId = "00222000-2222-4022-a222-000002222000";
+    CueScriptSceneRequest m_room{};
+    bool m_replaced = false;
     double m_mode = 0;
     std::uint64_t m_ticks = 0;
     std::uint64_t m_lastTick = 0;

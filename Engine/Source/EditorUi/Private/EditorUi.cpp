@@ -10,7 +10,9 @@
 #include <ImGuizmo.h>
 
 #include <Editor/SceneDocument.h>
+#include <Foundation/GamePointer.h>
 
+#include "AnimationStateEditor.h"
 #include "EditorUiPanels.h"
 
 namespace cue
@@ -438,6 +440,7 @@ void draw_script_creation(const EditorUiContext &a_context, EditorUiState &a_sta
 
 struct EditorUi::State final : EditorUiState
 {
+    AnimationStateEditor animationEditor;
     bool wasUnsavedConfirmationRequested = false;
     bool hasUnsavedResponse = false;
     bool shouldCloseUnsavedPopup = false;
@@ -485,11 +488,13 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             m_state->clipboardProject = context.projectFile;
             m_state->assetPackage = {};
             m_state->componentClipboard.reset();
+            m_state->navigationPreview = {};
             m_state->editingAudioClip = {};
             m_state->editingMaterial = {};
             m_state->editingModelLod = {};
             m_state->modelLodLevels.clear();
             m_state->effectEditor = {};
+            m_state->gameUiEditor = {};
         }
         if (!a_document)
         {
@@ -546,6 +551,8 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
                 // 未選択の起動 Shell は表示だけを維持し、仮 Document を編集対象として公開しない
                 EditorDisabledScope noProject(!context.isProjectOpen);
                 draw_object_list(a_document, context, *m_state, actions);
+                draw_game_ui_editor(*a_document, context, *m_state, actions);
+                m_state->animationEditor.draw(*a_document, context, m_state->isAnimationEditorVisible, actions);
                 auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
                 if (!inspector.has_value())
                 {
@@ -633,13 +640,12 @@ std::optional<math::float2> EditorUi::game_view_pointer_press(math::float2 a_cli
     {
         return std::nullopt;
     }
-    const auto &[left, top, width, height] = *m_state->gameViewClientRect;
-    const math::float2 point{(a_clientPosition.x - left) / width, (a_clientPosition.y - top) / height};
-    if (!(point.x >= 0.0f && point.x < 1.0f && point.y >= 0.0f && point.y < 1.0f))
+    const auto point = game_pointer(a_clientPosition.x, a_clientPosition.y, *m_state->gameViewClientRect);
+    if (!point)
     {
         return std::nullopt;
     }
-    return point;
+    return math::float2{(*point)[0], (*point)[1]};
 }
 
 EditorViewVisibility EditorUi::view_visibility() const noexcept
@@ -650,6 +656,19 @@ EditorViewVisibility EditorUi::view_visibility() const noexcept
 const EditorEffectPreview *EditorUi::effect_preview() const noexcept
 {
     return m_state && m_state->effectEditor.isVisible ? &m_state->effectEditor.preview : nullptr;
+}
+
+bool EditorUi::has_animation_preview() const noexcept
+{
+    return m_state && m_state->isAnimationEditorVisible && m_state->animationEditor.has_preview();
+}
+
+void EditorUi::apply_animation_preview(SceneRenderSnapshot &a_snapshot) const noexcept
+{
+    if (has_animation_preview())
+    {
+        m_state->animationEditor.apply(a_snapshot);
+    }
 }
 
 bool EditorUi::has_unsaved_effect() const noexcept
@@ -715,6 +734,7 @@ void EditorUi::reset() noexcept
     m_state->activeField = -1;
     m_state->activeInputId = 0;
     m_state->animationInputId = 0;
+    m_state->navigationPreview = {};
     m_state->needsSync = true;
     m_state->hasInvalidRotationInput = false;
     m_state->appSettingsInput = {};

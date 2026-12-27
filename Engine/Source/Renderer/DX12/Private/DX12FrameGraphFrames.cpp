@@ -1268,7 +1268,7 @@ Result<void> DX12FrameGraphFrames::shutdown()
     }
 #if defined(CUE_ENABLE_TIMING_TRACE) || defined(CUE_ENABLE_TRACYX)
     // 最後の枠も完了後に回収し、終了直前の GPU 標本を取りこぼさない
-    if (timing_trace_gpu_sink() || tracy_is_connected())
+    if ((timing_trace_gpu_sink() || tracy_is_connected()) && !(m_device && is_device_removed(m_device->device())))
     {
         // GPU へ提出済みの枠を回収してから Descriptor を返す
         for (std::uint32_t index = 0; index < m_frames.size(); ++index)
@@ -1280,6 +1280,11 @@ Result<void> DX12FrameGraphFrames::shutdown()
             auto result = begin_frame(index);
             if (!result.has_value())
             {
+                // 喪失した Device の計測値は読まず、Descriptor の返却へ進む
+                if (m_device && is_device_removed(m_device->device()))
+                {
+                    break;
+                }
                 return result;
             }
         }

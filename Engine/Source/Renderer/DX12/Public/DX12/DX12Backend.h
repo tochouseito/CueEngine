@@ -109,7 +109,10 @@ public:
   /// @brief GPU 資源の所有権を複製させない
   DX12Backend &operator=(const DX12Backend &) = delete;
 
-  /// @brief Queue を待ってから Device を解放し、停止後の再呼出しも成功する
+  /// @brief 使用中の Device が失われていれば原因の HRESULT を返す
+  [[nodiscard]] Result<void> device_status() const;
+
+  /// @brief Device 喪失時も参照を解放して原因を返す。停止後の再呼出しは成功する
   [[nodiscard]] Result<void> shutdown() override;
 
   /// @brief 稼働中だけ Device を借用し、停止後は nullptr を返す

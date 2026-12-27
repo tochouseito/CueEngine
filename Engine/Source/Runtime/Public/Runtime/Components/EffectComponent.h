@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <ECS/ECSManager.h>
+#include <Foundation/EffectEvent.h>
 
 namespace cue
 {
@@ -25,5 +26,9 @@ struct EffectComponent final : ecs::IComponentTag
     std::vector<std::pair<std::string, float>> parameters;
     // シークと再生のやり直しで、時刻が偶然つながっても以前の粒子を復元しない
     std::uint64_t playbackRevision = 0;
+    // 同じ Tick 内に複数回操作されても、Script の呼出中に再入せず順序を維持する
+    std::vector<EffectEvent> pendingEvents;
+    // 現在の定義について一度だけ計算する。Loop の終端は無限大
+    double endSeconds = -1.0;
 };
 } // namespace cue

@@ -268,8 +268,23 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
         ImGui::TextUnformatted(a_document->file()->filename().c_str());
         blankStart = ImGui::GetCursorScreenPos();
     }
-    const auto selected = a_document->selected_object_id();
-    const bool hasMultiple = !a_document->secondary_selection().empty();
+    const bool showPlay = a_context.isPlaying && a_context.playScene;
+    const auto selected = a_context.playSelection.value_or(a_document->selected_object_id());
+    const bool hasMultiple = !showPlay && !a_document->secondary_selection().empty();
+    if (showPlay && (a_context.isMainCameraMissing || a_context.hasUnavailableIbl))
+    {
+        if (a_context.isMainCameraMissing)
+        {
+            ImGui::TextWrapped("%s", a_context.text("Game View has no active main camera.",
+                                                    "有効な主カメラがないためゲームビューを描画できません。"));
+        }
+        if (a_context.hasUnavailableIbl)
+        {
+            ImGui::TextWrapped("%s", a_context.text("IBL unavailable. Check the environment map and log.",
+                                                    "IBL を使用できません。環境マップとログを確認してください。"));
+        }
+        blankStart = ImGui::GetCursorScreenPos();
+    }
     if (hasMultiple)
     {
         ImGui::Text(a_context.text("%zu selected (Inspector edits the active object)", "%zu 件選択中（主選択のみ編集）"),
@@ -280,7 +295,7 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
     constexpr auto k_rowTableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_NoSavedSettings |
                                      ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_NoPadInnerX;
     const auto &scene = a_document->scene();
-    const auto &objects = scene.descriptor().objects;
+    const auto &objects = showPlay ? a_context.playScene->objects : scene.descriptor().objects;
     std::size_t visibleRows = 0;
     bool shouldConfirmDelete = false;
     const bool hasTable = !objects.empty() && ImGui::BeginTable("HierarchyRows", 1, k_rowTableFlags);
@@ -296,7 +311,7 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
         } table;
 
         // 子と兄弟の位置を定義順に記録し、深い Scene も明示 Stack で表示する
-        const auto parents = scene.parents();
+        const auto parents = showPlay ? a_context.playParents : scene.parents();
         const auto count = objects.size();
         std::vector<std::size_t> firstChild(count + 1, count);
         std::vector<std::size_t> nextSibling(count, count);
@@ -316,10 +331,22 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
         std::vector<ImVec2> branches;
         const auto &style = ImGui::GetStyle();
         const float branchOffset = ImGui::GetTreeNodeToLabelSpacing() * 0.5f;
+        std::size_t group = 0;
         while (!pending.empty())
         {
             const auto [index, depth] = pending.back();
             pending.pop_back();
+            // 同じ定義の複数実体を Hierarchy で区別する。先頭に来る親の添字は 0 とは限らない
+            while (showPlay && group < a_context.playGroups.size() && index >= a_context.playGroups[group].first)
+            {
+                const auto &instance = a_context.playGroups[group];
+                ImGui::TableNextColumn();
+                ++visibleRows;
+                ImGui::TextDisabled("%s  #%llu%s", instance.name.c_str(),
+                                    static_cast<unsigned long long>(instance.ticket),
+                                    group == 0 ? a_context.text("  (Active)", "  (環境)") : "");
+                ++group;
+            }
             if (nextSibling[index] != count)
             {
                 pending.push_back({nextSibling[index], depth});
@@ -358,7 +385,7 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
             }
             else
             {
-                const bool wasSelected = a_document->is_selected(object.objectId);
+                const bool wasSelected = showPlay ? selected == object.objectId : a_document->is_selected(object.objectId);
                 const bool isPrimary = selected == object.objectId;
                 constexpr auto k_nodeFlags = ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_OpenOnArrow |
                                              ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_DefaultOpen;
@@ -417,7 +444,7 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
                     requestedDelete =
                         ImGui::MenuItem(a_context.text("Delete", "削除###Delete"), nullptr, false, canEdit);
                 }
-                if (!a_context.isPlayBusy && ImGui::BeginDragDropSource())
+                if ((canEdit || showPlay) && ImGui::BeginDragDropSource())
                 {
                     ImGui::SetDragDropPayload(k_hierarchyDragType, object.objectId.data(), object.objectId.size());
                     ImGui::TextUnformatted(object.name.c_str());

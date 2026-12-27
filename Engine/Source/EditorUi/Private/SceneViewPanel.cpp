@@ -16,6 +16,7 @@
 #include <imgui_internal.h>
 #include <ImGuizmo.h>
 
+#include <Foundation/GamePointer.h>
 #include <Math/Quaternion.h>
 #include <Math/Scalar.h>
 
@@ -1111,8 +1112,11 @@ bool draw_game_view(const EditorUiContext &a_context, bool a_focusOnPlay, std::o
             // Game View の余白と DPI を除き、描画画像の左上からの位置を子プロセスへ渡す
             const ImRect image{ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
             const auto mouse = ImGui::GetIO().MousePos;
-            a_pointer = math::float2{std::clamp((mouse.x - image.Min.x) / image.GetWidth(), 0.0f, 1.0f),
-                                      std::clamp((mouse.y - image.Min.y) / image.GetHeight(), 0.0f, 1.0f)};
+            if (const auto point = game_pointer(mouse.x, mouse.y,
+                                                {image.Min.x, image.Min.y, image.GetWidth(), image.GetHeight()}))
+            {
+                a_pointer = math::float2{(*point)[0], (*point)[1]};
+            }
             // OS の押下と ImGui の押下通知は異なる Frame に届くことがある。画像の Client 内矩形で合わせる
             const auto *viewport = ImGui::GetWindowViewport();
             if (viewport->Size.x > 0.0f && viewport->Size.y > 0.0f && image.GetWidth() > 0.0f && image.GetHeight() > 0.0f)

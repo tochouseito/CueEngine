@@ -1,0 +1,5 @@
+formatVersion=2
+script.sample.SoundMove=SoundMove.cs
+registration.sample.SoundMove=SoundMove
+script.sample.ListenerMove=ListenerMove.cs
+registration.sample.ListenerMove=ListenerMove

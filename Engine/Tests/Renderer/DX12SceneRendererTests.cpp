@@ -24,7 +24,10 @@
 
 #include <d3d12sdklayers.h>
 
+#include <Assets/AssetCatalog.h>
 #include <Assets/BuiltinMesh.h>
+#include <Assets/ResourceManager.h>
+#include <Assets/TextureData.h>
 #include <Assets/EffectAsset.h>
 #include <DX12/DX12Backend.h>
 #include <DX12/DX12FrameGraphContext.h>
@@ -54,6 +57,7 @@
 #include <WindowsHost/SceneAssets.h>
 
 #include "../Support/MeshOrderGeometry.h"
+#include "../Support/TemporaryFiles.h"
 #include "DX12ClusteredLights.h"
 #include "DX12SceneMaterials.h"
 
@@ -1161,6 +1165,89 @@ bool verify_forward_diffuse_models(cue::ISceneRenderer &a_renderer, const Captur
     return true;
 }
 
+/// @brief 同じ入力を未保存プレビュー、保存後の Play、Cook 済み DDS を読む製品用 Loader に通す
+bool prepare_material_comparison(const cue::TextureResource &a_checker,
+                                 std::array<cue::SceneMaterialDesc, 3> &a_variants)
+{
+    using namespace cue;
+    tests::TemporaryFiles temp;
+    CHECK(temp.isCreated && temp.files);
+    auto &files = *temp.files;
+    const auto texturePath = temp.root.join("Checker.dds");
+    const auto materialPath = temp.root.join("Cutout.cuemat");
+    CHECK(texturePath.has_value() && materialPath.has_value());
+    const auto dds = encode_texture_dds(a_checker.data);
+    CHECK(dds.has_value() && files.write_all(*texturePath.try_value(), *dds.try_value()).has_value());
+    CHECK(import_texture(files, temp.root, *texturePath.try_value(), a_checker.assetId).has_value());
+    const std::string id = "8d54237e-606a-415b-80ab-4705c21b99c2";
+    const auto source = "version=1\nassetId=" + id + "\ntype=Material\nbaseColor=1,1,1,1\n";
+    CHECK(files.write_all(*materialPath.try_value(), std::as_bytes(std::span(source))).has_value());
+    const auto catalog = AssetCatalog::load(files, temp.root);
+    CHECK(catalog.has_value());
+    const auto initial = catalog.try_value()->material(id);
+    CHECK(initial.has_value());
+    auto edited = **initial.try_value();
+    edited.baseColor = {1, 0, 0, 1};
+    edited.baseColorTexture = a_checker.assetId;
+    edited.alphaOverride = MaterialAlpha{MaterialAlphaMode::Masked, 0.5f};
+    const auto preview = load_project_assets(files, *catalog.try_value(), nullptr, {}, std::nullopt, {}, {}, &edited);
+    CHECK(preview.has_value() && preview.try_value()->materials.size() == 1);
+    a_variants[0] = preview.try_value()->materials.front();
+
+    // 保存後は別の Catalog と Texture を使用し、プレビューの参照に依存しないことを確認する
+    CHECK(set_material_properties(files, temp.root, *materialPath.try_value(), edited.baseColor, {}, {},
+                                  &edited.alphaOverride, nullptr, &edited.baseColorTexture).has_value());
+    const auto play = load_project_assets(files, temp.root, nullptr);
+    CHECK(play.has_value() && play.try_value()->materials.size() == 1);
+    a_variants[1] = play.try_value()->materials.front();
+
+    const auto saved = AssetCatalog::load(files, temp.root);
+    CHECK(saved.has_value());
+    const auto stored = saved.try_value()->material(id);
+    CHECK(stored.has_value());
+    auto cooked = cook_source_texture_dds(*dds.try_value(), TextureColorSpace::Srgb);
+    CHECK(cooked.has_value());
+    auto resources = ResourceManager::create({
+        [&](const AssetId &a_id)
+        {
+            using Loaded = Result<std::shared_ptr<const TextureResource>>;
+            auto texture = decode_texture_dds(*cooked.try_value());
+            if (!texture.has_value() || a_id.text() != a_checker.assetId)
+            {
+                return Loaded::failure({ErrorCategory::InvalidArgument, "MaterialComparison.texture"});
+            }
+            return Loaded::success(std::make_shared<TextureResource>(TextureResource{texture.take_value(), a_id.text()}));
+        },
+        [&](const AssetId &a_id)
+        {
+            if (a_id.text() != id)
+            {
+                return Result<MaterialAsset>::failure({ErrorCategory::InvalidArgument, "MaterialComparison.material"});
+            }
+            return Result<MaterialAsset>::success(**stored.try_value());
+        },
+        [](const AssetId &)
+        {
+            return Result<ModelData>::failure({ErrorCategory::InvalidArgument, "MaterialComparison.unexpected_model"});
+        }});
+    CHECK(resources.has_value());
+    SceneDescriptor scene;
+    scene.name = "Comparison";
+    scene.sceneId = "292eb827-f23b-4080-8ed5-542d355ce32b";
+    auto &object = scene.objects.emplace_back();
+    object.objectId = "b6525474-071b-45da-819b-22ce81dad194";
+    object.name = "Cutout";
+    object.transform.emplace();
+    object.mesh = SceneMeshDescriptor{std::string(k_cubeMeshId)};
+    object.material = SceneMaterialDescriptor{id};
+    auto startup = Scene::create(std::move(scene));
+    CHECK(startup.has_value());
+    auto product = load_product_assets(*startup.try_value(), **resources.try_value());
+    CHECK(product.has_value() && product.try_value()->render.materials.size() == 1);
+    a_variants[2] = product.try_value()->render.materials.front();
+    return true;
+}
+
 /// @brief Classic Forward の可視色・深度・Caster Shadow が同じ Alpha 判定を使うことを確認する
 template <typename RecordFrame>
 bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a_primary,
@@ -1220,6 +1307,57 @@ bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a
         CHECK((*hole.try_value())[2] > 180 && (*hole.try_value())[0] < 80);
         CHECK((*covered.try_value())[0] > 180 && (*covered.try_value())[2] < 80);
     }
+    // 描画データだけを置き換えて、照明・カメラ・モデルが同じ両 View の全画素を比較する
+    const auto reference = a_primary.color_pixels();
+    const auto secondaryReference = a_secondary.color_pixels();
+    CHECK(reference.has_value() && secondaryReference.has_value());
+    // 同じグラフの色パラメーターを変え、影響先の両 View と元の Masked の穴を確認する
+    auto dynamic = materials.front();
+    auto graph = std::make_shared<cue::MaterialProgram>();
+    graph->count = 3;
+    graph->instructions[0].value = {0, 1, 0, 1};
+    graph->instructions[1].op = cue::MaterialOperation::Time;
+    graph->instructions[2].op = cue::MaterialOperation::Multiply;
+    graph->instructions[2].b = 1;
+    graph->outputs[0] = 2;
+    dynamic.program = graph;
+    CHECK(a_renderer.set_materials(std::span(&dynamic, 1)).has_value());
+    views.animationTimeSeconds = 1.0;
+    CHECK(render());
+    for (const Capture *capture : {&a_primary, &a_secondary})
+    {
+        const auto hole = capture->pixel(24, 24);
+        const auto covered = capture->pixel(40, 24);
+        CHECK(hole.has_value() && covered.has_value());
+        CHECK((*hole.try_value())[2] > 180 && (*covered.try_value())[1] > 180 && (*covered.try_value())[0] < 80);
+    }
+    views.animationTimeSeconds = 0.0;
+    CHECK(render());
+    const auto dark = a_primary.pixel(40, 24);
+    CHECK(dark.has_value() && (*dark.try_value())[1] < 80);
+    auto replacement = std::make_shared<cue::MaterialProgram>(*graph);
+    replacement->instructions[0].value = {1, 0, 0, 1};
+    dynamic.program = replacement;
+    CHECK(a_renderer.set_materials(std::span(&dynamic, 1)).has_value());
+    views.animationTimeSeconds = 1.0;
+    CHECK(render());
+    const auto restored = a_primary.color_pixels();
+    CHECK(restored.has_value() && *restored.try_value() == *reference.try_value());
+    views.animationTimeSeconds = 0.0;
+    std::array<cue::SceneMaterialDesc, 3> variants{};
+    CHECK(prepare_material_comparison(*checker, variants));
+    for (const auto &variant : variants)
+    {
+        CHECK(variant.texture && variant.alpha == materials.front().alpha);
+        CHECK(a_renderer.set_materials(std::span(&variant, 1)).has_value());
+        a_snapshot.objects[0].materialId = variant.assetId;
+        CHECK(render());
+        const auto primary = a_primary.color_pixels();
+        const auto secondary = a_secondary.color_pixels();
+        CHECK(primary.has_value() && *primary.try_value() == *reference.try_value());
+        CHECK(secondary.has_value() && *secondary.try_value() == *secondaryReference.try_value());
+    }
+    CHECK(a_renderer.set_materials(materials).has_value());
     a_snapshot.objects[0].materialId = materials[1].assetId;
     CHECK(render());
     const auto clearDepth = a_primary.center_depth();

@@ -16,6 +16,7 @@
 #include <Foundation/CpuMemory.h>
 #include <WindowsHost/SceneAssets.h>
 
+#include "../../Source/EditorHost/Private/PlayVisuals.h"
 #include "../Support/RotateCubeCamera.h"
 #include "../Support/TemporaryFiles.h"
 
@@ -93,7 +94,15 @@ bool wait_editor(cue::EditorHost &a_host, const std::function<bool()> &a_ready,
             return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::fprintf(stderr, "Editor wait timeout, Play state %d\n", int(a_host.play_state()));
+    const auto trace = a_host.play_stop_trace();
+    const auto elapsed = [&](std::optional<std::uint64_t> a_time) -> long long
+    {
+        return a_time && trace.requested ? static_cast<long long>(*a_time - *trace.requested) : -1;
+    };
+    const auto cause = a_host.play_error();
+    std::fprintf(stderr, "Editor wait timeout, state %d error %.*s stop(ms) sent=%lld eof=%lld exit=%lld release=%lld\n",
+                 int(a_host.play_state()), int(cause.size()), cause.empty() ? "" : cause.data(), elapsed(trace.sent),
+                 elapsed(trace.pipeClosed), elapsed(trace.exited), elapsed(trace.released));
     return false;
 }
 
@@ -233,6 +242,39 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
     CUE_EMBEDDED_CHECK(after.has_value() && *after.try_value() == *original.try_value());
     CUE_EMBEDDED_CHECK(host.shutdown().has_value());
     return 0;
+}
+
+/// @brief 登録済みの Model と Slot のみ残し、別 Object へ移植せず最新の位置で描画する
+bool keeps_previous_play_visual()
+{
+    cue::SceneDescriptor play;
+    auto &object = play.objects.emplace_back();
+    object.objectId = k_cubeId;
+    object.mesh.emplace();
+    cue::SceneRenderSnapshot snapshot;
+    snapshot.objectIds.emplace_back(k_cubeId);
+    auto &visual = snapshot.objects.emplace_back();
+    visual.meshId = "ready";
+    visual.materialSlotOverrides.push_back({"slot", "old"});
+    const std::unordered_map<std::string, std::size_t> indices{{k_cubeId, 0}};
+    const auto registered = [](const cue::RenderObjectData &a_data)
+    {
+        return a_data.meshId == "ready" && a_data.materialSlotOverrides.size() == 1 &&
+               a_data.materialSlotOverrides.front().materialAssetId == "old";
+    };
+    cue::resolve_play_visuals(play, indices, snapshot, registered);
+    visual.world.values[3][0] = 5.0f;
+    visual.meshId = "failed";
+    visual.materialSlotOverrides.front().materialAssetId = "missing";
+    cue::resolve_play_visuals(play, indices, snapshot, registered);
+    if (!registered(visual) || visual.world.values[3][0] != 5.0f)
+    {
+        return false;
+    }
+    snapshot.objectIds[0] = "other";
+    visual.meshId = "different";
+    cue::resolve_play_visuals(play, indices, snapshot, registered);
+    return visual.meshId == "different";
 }
 
 /// @brief 実際のアセットを子で評価し、追加した GPU 用の値が Editor に到着するまで確認する
@@ -439,6 +481,7 @@ int test_protocol(const cue::Path &a_fixture)
 int main(int a_count, char **a_arguments)
 {
     const bool useHardware = a_count == 5 && std::string_view{a_arguments[4]} == "--hardware";
+    CUE_EMBEDDED_CHECK(keeps_previous_play_visual());
     const bool testEffect = a_count == 5 && std::string_view{a_arguments[3]} == "--effect-play";
     CUE_EMBEDDED_CHECK(a_count == 4 || useHardware || testEffect);
     auto executable = cue::Path::create(a_arguments[1]);

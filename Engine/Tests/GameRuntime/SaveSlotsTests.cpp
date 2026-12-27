@@ -19,6 +19,33 @@ namespace
 constexpr std::string_view k_project = "11323344-2345-6789-9876-0123456789ab";
 const std::vector k_original{std::byte{1}, std::byte{0}, std::byte{255}};
 
+/// @brief 設定ファイルは進行データから分離し、未保存時は Project の既定入力を復元する
+bool verify_profiles(cue::SaveSlots &a_slots, bool a_create)
+{
+    using namespace cue;
+    InputActionMap defaults;
+    if (!defaults.set_bindings("Jump", {{GameKey::Space}}).has_value())
+    {
+        return false;
+    }
+    auto current = defaults;
+    auto operation = [&](InputProfileOperation a_mode, unsigned a_player)
+    { return a_slots.input_profile(a_mode, a_player, defaults, current).has_value(); };
+    const auto has = [&](GameKey a_key)
+    { return current.bindings().at("Jump").front().control == inputActionControl(a_key); };
+    if (a_create)
+    {
+        if (!current.rebind("Jump", 0, GameKey::D).has_value() || !operation(InputProfileOperation::Save, 1) ||
+            !current.rebind("Jump", 0, GameKey::E).has_value() || !operation(InputProfileOperation::Save, 2))
+        {
+            return false;
+        }
+    }
+    return operation(InputProfileOperation::Load, 1) && has(GameKey::D) &&
+           operation(InputProfileOperation::Load, 2) && has(GameKey::E) &&
+           operation(InputProfileOperation::Load, 3) && has(GameKey::Space);
+}
+
 /// @brief 別プロセスから元の版とバイナリを含むデータを復元する
 int verify_restart(const wchar_t *a_root)
 {
@@ -39,6 +66,10 @@ int verify_restart(const wchar_t *a_root)
         return 3;
     }
     auto loaded = slots.try_value()->load(2);
+    if (!verify_profiles(*slots.try_value(), false))
+    {
+        return 5;
+    }
     return loaded.has_value() && *loaded.try_value() == k_original ? 0 : 4;
 }
 
@@ -98,6 +129,10 @@ int wmain(int a_count, wchar_t **a_args)
         return 3;
     }
     auto slots = created.take_value();
+    if (!verify_profiles(slots, true))
+    {
+        return 24;
+    }
     if (slots.load(0).has_value() || !slots.save(10, k_original).has_value() || !slots.save(2, k_original).has_value())
     {
         return 4;
@@ -146,6 +181,29 @@ int wmain(int a_count, wchar_t **a_args)
         return 7;
     }
     auto second = cue::SaveSlots::create(files, "22323344-2345-6789-9876-0123456789ab", fixture.root);
+    // 片方をリセットしても他の利用者が変わらず、壊れた内容で現在の割当を失わない
+    cue::InputActionMap defaults;
+    if (!defaults.set_bindings("Jump", {{cue::GameKey::Space}}).has_value())
+    {
+        return 25;
+    }
+    auto current = defaults;
+    const auto profile = [&](cue::InputProfileOperation a_mode, unsigned a_player)
+    { return slots.input_profile(a_mode, a_player, defaults, current).has_value(); };
+    if (!profile(cue::InputProfileOperation::Reset, 1) || !profile(cue::InputProfileOperation::Load, 1) ||
+        current.bindings().at("Jump")[0].control != cue::inputActionControl(cue::GameKey::Space) ||
+        !profile(cue::InputProfileOperation::Load, 2) ||
+        current.bindings().at("Jump")[0].control != cue::inputActionControl(cue::GameKey::E))
+    {
+        return 26;
+    }
+    auto invalid = fixture.root.join("CueSaves/" + std::string(k_project) + "/Player1.cueinput");
+    if (!invalid.has_value() || !files.replace_file(*invalid.try_value(), k_original).has_value() ||
+        profile(cue::InputProfileOperation::Load, 1) ||
+        current.bindings().at("Jump")[0].control != cue::inputActionControl(cue::GameKey::E))
+    {
+        return 27;
+    }
     if (!second.has_value() || second.try_value()->load(2).has_value() || !slots.save(2, replacement).has_value())
     {
         return 8;

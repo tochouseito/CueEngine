@@ -39,6 +39,9 @@ struct GamepadBinding final
 
 using inputActionControl = std::variant<GameKey, GameMouseButton, GameMouseAxis, GamepadBinding>;
 
+/// @brief ABI 26 の入力プロファイル操作。番号は保存先ごとのプレイヤーが所有する
+enum class InputProfileOperation : std::uint32_t { Load, Save, Reset };
+
 /// @brief 一つの入力と各軸への寄与を保持する。寄与は軸ごとに [-1, 1]
 /// Key / Button は保持中に寄与し、Mouse 軸では Pixel 数または Wheel の目盛数に掛ける
 struct InputActionBinding final
@@ -74,6 +77,9 @@ class InputActionMap final
     /// 同方向の Key / Button / Controller Axis は最大の寄与を使い、Mouse 差分はこれに加算する
     /// 終始保持された入力があれば Action は保持を継続する。それ以外の押下・解放は両方記録できる
     [[nodiscard]] Result<InputActionState> read(std::string_view a_action, const GameInputFrame &a_input) const;
+
+    /// @brief 設定保存時だけ既存の順序で Slot を借用する。Map の変更後は再取得する
+    [[nodiscard]] const auto &bindings() const noexcept { return m_bindings; }
 
   private:
     std::map<std::string, std::vector<InputActionBinding>, std::less<>> m_bindings;

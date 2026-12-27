@@ -6,10 +6,12 @@
 #include <utility>
 #include <vector>
 
+#include <Runtime/Components/AudioSourceComponent.h>
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/DirectionalLightComponent.h>
 #include <Runtime/Components/EffectComponent.h>
 #include <Runtime/Components/GameUiComponent.h>
+#include <Runtime/Components/NavigationComponent.h>
 #include <Runtime/Components/MaterialComponent.h>
 #include <Runtime/Components/LineRendererComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
@@ -80,6 +82,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
         const auto &descriptor = a_scene.descriptor();
         const auto parents = a_scene.parents();
         // 型容量の検証は Instance を生成する前に行い、非対応を途中で発見しない
+        bool needsAudio = false;
         bool needsCamera = false;
         bool needsMesh = false;
         bool needsMaterial = false;
@@ -91,8 +94,10 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
         bool needsEffect = false;
         bool needsLines = false;
         bool needsGameUi = false;
+        bool needsNavigation = false;
         for (const auto &object : descriptor.objects)
         {
+            needsAudio = needsAudio || object.audioSource.has_value();
             needsCamera = needsCamera || object.camera.has_value();
             needsMesh = needsMesh || object.mesh.has_value();
             needsMaterial = needsMaterial || object.material.has_value() || !object.materialSlotOverrides.empty();
@@ -104,8 +109,10 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             needsEffect = needsEffect || object.effect.has_value();
             needsLines = needsLines || object.line.has_value();
             needsGameUi = needsGameUi || object.gameUi.has_value();
+            needsNavigation = needsNavigation || object.navigation.has_value();
         }
         if ((!descriptor.objects.empty() && ecs::ComponentID<TransformComponent>() >= 256) ||
+            (needsAudio && ecs::ComponentID<AudioSourceComponent>() >= 256) ||
             (needsCamera && ecs::ComponentID<CameraComponent>() >= 256) ||
             (needsMesh && ecs::ComponentID<MeshRendererComponent>() >= 256) ||
             (needsMaterial && ecs::ComponentID<MaterialComponent>() >= 256) ||
@@ -116,6 +123,7 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             (needsSpotLight && ecs::ComponentID<SpotLightComponent>() >= 256) ||
             (needsEffect && ecs::ComponentID<EffectComponent>() >= 256) ||
             (needsLines && ecs::ComponentID<LineRendererComponent>() >= 256) ||
+            (needsNavigation && ecs::ComponentID<NavigationComponent>() >= 256) ||
             (needsGameUi && ecs::ComponentID<GameUiComponent>() >= 256))
             return Result<SceneInstanceHandle>::failure(
                 {ErrorCategory::InvalidArgument, "SceneInstantiation.component_capacity"});
@@ -175,7 +183,18 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                         return Result<SceneInstanceHandle>::failure(*assignedMarkers.try_error());
                     }
                 }
-                if (object.mesh->locomotion)
+                if (object.mesh->controller)
+                {
+                    // Controller は読み取り専用で共有し、進行時刻と条件値は各 Component に分ける
+                    auto configured = (*component.try_value())->configure_controller(
+                        object.mesh->controller, object.mesh->animation ? object.mesh->animation->layers : nullptr,
+                        object.mesh->animation ? object.mesh->animation->rig : nullptr);
+                    if (!configured.has_value())
+                    {
+                        return Result<SceneInstanceHandle>::failure(*configured.try_error());
+                    }
+                }
+                else if (object.mesh->locomotion)
                 {
                     auto configured = (*component.try_value())->configure_locomotion(
                         *object.mesh->locomotion, object.mesh->animation ? object.mesh->animation->layers : nullptr,
@@ -233,6 +252,8 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 value.halfHeight = collider->halfHeight;
                 value.isTrigger = collider->isTrigger;
                 value.layer = collider->layer;
+                value.continuousTrigger = collider->continuousTrigger;
+                value.triggerLayers = collider->triggerLayers;
             }
             if (const auto &rigidBody = object.rigidBody)
             {
@@ -286,6 +307,20 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 value.outerAngleDegrees = spotLight->outerAngleDegrees;
                 value.castsShadow = spotLight->castsShadow;
             }
+            if (const auto &source = object.audioSource)
+            {
+                auto component = a_world.add_component<AudioSourceComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto &value = **component.try_value();
+                value.clipId = source->clipAssetId;
+                value.settings = source->settings;
+                value.gain = source->volume;
+                value.isPlaying = source->playOnStart;
+                value.isLooping = source->isLooping;
+            }
             if (const auto &effect = object.effect)
             {
                 auto component = a_world.add_component<EffectComponent>(*entity.try_value());
@@ -313,6 +348,21 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                     return Result<SceneInstanceHandle>::failure(*component.try_error());
                 }
                 (*component.try_value())->local = *line;
+            }
+            if (const auto &navigation = object.navigation)
+            {
+                auto component = a_world.add_component<NavigationComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto &active = **component.try_value();
+                active.settings = *navigation;
+                active.destination = navigation->destination;
+                if (navigation->role == NavigationRole::Agent && navigation->moveOnStart)
+                {
+                    active.status = NavigationStatus::Pending;
+                }
             }
             if (const auto &element = object.gameUi)
             {

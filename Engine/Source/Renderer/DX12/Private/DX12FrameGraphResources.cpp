@@ -477,11 +477,13 @@ Result<void> DX12FrameGraphResources::shutdown()
     {
         return Result<void>::success();
     }
-    if (m_completion)
+    bool removed = m_device && is_device_removed(m_device->device());
+    if (m_completion && !removed)
     {
         // 最後の提出が終わるまで一時 Resource の所有を解除しない
         auto result = m_completion->wait();
-        if (!result.has_value())
+        removed = m_device && is_device_removed(m_device->device());
+        if (!result.has_value() && !removed)
         {
             return result;
         }
@@ -490,9 +492,9 @@ Result<void> DX12FrameGraphResources::shutdown()
     m_poolResources.clear();
     m_growingBuffers.clear();
     trim_buffers(0);
-    if (m_reuseBudget && m_device && !m_slots.empty())
+    if (!removed && m_reuseBudget && m_device && !m_slots.empty())
     {
-        // 待機に失敗した場合はここに到達せず、元の Graph が所有し続ける
+        // 喪失した Device の資源は再利用せず、未確認の待機失敗なら元の Graph が所有し続ける
         std::lock_guard lock(m_device->m_graphCacheMutex);
         auto &cache = m_device->m_graphCache;
         try

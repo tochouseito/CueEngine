@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <new>
 #include <set>
 #include <type_traits>
@@ -24,6 +25,7 @@
 #include <Math/Scalar.h>
 #include <Math/VectorOperations.h>
 #include <Platform/FileSystem.h>
+#include <Scene/AnimationControllerFormat.h>
 #include <Scene/Prefab.h>
 #include <Scene/TransformMetadata.h>
 
@@ -48,6 +50,10 @@ constexpr std::uint32_t k_specularIblSceneVersion = 20;
 constexpr std::uint32_t k_objectComponentsSceneVersion = 21;
 constexpr std::uint32_t k_animationPhysicsSceneVersion = 22;
 constexpr std::uint32_t k_decalSceneVersion = 23;
+constexpr std::uint32_t k_m26SceneVersion = 24;
+constexpr std::uint32_t k_controllerSceneVersion = 25;
+constexpr std::uint32_t k_navigationSceneVersion = 26;
+constexpr std::size_t k_maxBakeText = 4 * 1024 * 1024;
 constexpr std::uint8_t k_maxColliderLayer = 31;
 constexpr std::string_view k_pointLightPrefabVersion = "4";
 constexpr std::string_view k_audioPrefabVersion = "5";
@@ -62,6 +68,9 @@ constexpr std::string_view k_effectPrefabVersion = "13";
 constexpr std::string_view k_objectComponentsPrefabVersion = "14";
 constexpr std::string_view k_animationPhysicsPrefabVersion = "15";
 constexpr std::string_view k_decalPrefabVersion = "16";
+constexpr std::string_view k_m26PrefabVersion = "17";
+constexpr std::string_view k_controllerPrefabVersion = "18";
+constexpr std::string_view k_navigationPrefabVersion = "19";
 constexpr std::string_view k_directionalShadowKey = "directionalLight.castsShadow";
 constexpr std::string_view k_spotShadowKey = "spotLight.castsShadow";
 constexpr std::string_view k_pointShadowKey = "pointLight.castsShadow";
@@ -85,7 +94,14 @@ constexpr std::size_t k_gameUiField = k_lineRendererField + 1;
 constexpr std::size_t k_locomotionField = k_gameUiField + 3;
 constexpr std::size_t k_colliderLayerField = k_locomotionField + 1;
 constexpr std::size_t k_decalField = k_colliderLayerField + 1;
-constexpr std::array<std::string_view, k_decalField + 1> k_objectKeys{
+constexpr std::size_t k_navigationField = k_decalField + 1;
+constexpr std::size_t k_audioSettingsField = k_navigationField + 1;
+constexpr std::size_t k_continuousField = k_audioSettingsField + 1;
+constexpr std::size_t k_triggerLayersField = k_continuousField + 1;
+constexpr std::size_t k_controllerIdField = k_triggerLayersField + 1;
+constexpr std::size_t k_controllerField = k_controllerIdField + 1;
+constexpr std::size_t k_navigationOptionsField = k_controllerField + 1;
+constexpr std::array<std::string_view, k_navigationOptionsField + 1> k_objectKeys{
     "name", "active", "camera.projection", "camera.fovYRadians", "camera.near", "camera.far",
     "mesh.assetId", "material.assetId", "collider.shape", "collider.halfExtents", "collider.offset",
     "collider.radius", "collider.halfHeight", "collider.isTrigger", "rigidBody.motion", "rigidBody.mass",
@@ -95,7 +111,8 @@ constexpr std::array<std::string_view, k_decalField + 1> k_objectKeys{
     "spotLight.color", "spotLight.intensity", "spotLight.range", "spotLight.innerAngleDegrees",
     "spotLight.outerAngleDegrees", k_spotShadowKey, k_pointShadowKey, "effect.assetId", "effect.playOnStart",
     "mesh.animation", "line.renderer", "ui.element", "ui.text", "ui.textureAssetId", "mesh.locomotion", "collider.layer",
-    "material.decal"};
+    "material.decal", "navigation.settings", "audio.settings", "collider.continuousTrigger", "collider.triggerLayers",
+    "mesh.controllerId", "mesh.controller", "navigation.options"};
 constexpr std::array<std::string_view, 5> k_colliderShapes{"box", "sphere", "capsule", "mesh", "box2d"};
 constexpr std::array<std::string_view, 3> k_rigidBodyMotions{"static", "kinematic", "dynamic"};
 constexpr auto k_transformKeys = []
@@ -108,11 +125,30 @@ constexpr auto k_transformKeys = []
     return keys;
 }();
 
+/// @brief 既存の箱だけの設定は旧形式のまま保存し、新しい意味を持つ項目だけ拡張する
+[[nodiscard]] bool has_navigation_options(const SceneObjectDescriptor &a_object) noexcept
+{
+    const auto &nav = a_object.navigation;
+    return nav && (nav->role == NavigationRole::Link || nav->source != NavigationSource::Box ||
+                   nav->connectionGroup != 0 || nav->linkKind != NavigationLinkKind::Jump ||
+                   !nav->bidirectional || !nav->isEnabled);
+}
+
 /// @brief 新しい Component の保存形式を Scene と Prefab で同じ条件で要求する
 [[nodiscard]] bool uses_extended_object_components(const SceneObjectDescriptor &a_object) noexcept
 {
     return a_object.gameUi || a_object.line || (a_object.mesh && a_object.mesh->animation) || (a_object.collider &&
         (a_object.collider->shape == SceneColliderShape::Mesh || a_object.collider->shape == SceneColliderShape::Box2D));
+}
+
+/// @brief Scene と Prefab の新規設定をまとめて判定する
+[[nodiscard]] bool uses_m26_fields(const SceneObjectDescriptor &a_object) noexcept
+{
+    return (a_object.collider && (a_object.collider->continuousTrigger ||
+                                  a_object.collider->triggerLayers != ~std::uint32_t{0})) ||
+           a_object.navigation.has_value() ||
+           (a_object.mesh && a_object.mesh->locomotion && a_object.mesh->locomotion->uses_graph_settings()) ||
+           (a_object.audioSource && a_object.audioSource->settings != AudioSourceSettings{});
 }
 
 /// @brief 移動アニメーション・Layer が必要な場合にだけ保存形式を進める
@@ -742,8 +778,11 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
             tail.remove_prefix(end);
         }
     }
-    if (const auto value = a_values[k_locomotionField]; !value.empty())
+    if (const auto record = a_values[k_locomotionField]; !record.empty())
     {
+        constexpr std::string_view k_graph = "/graph:";
+        const auto start = record.find(k_graph);
+        const auto value = record.substr(0, start);
         const bool synchronized = value.ends_with("/sync");
         const auto fields = parse_numbers<6>(synchronized ? value.substr(0, value.size() - 5) : value);
         if (!object.mesh || !fields.has_value())
@@ -763,6 +802,37 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         object.mesh->locomotion = AnimationLocomotion{
             {static_cast<std::uint16_t>(idle), static_cast<std::uint16_t>(walk), static_cast<std::uint16_t>(run)},
             minWalk, minRun, blend, synchronized};
+        if (start != std::string_view::npos)
+        {
+            // 先頭 3 状態は旧フィールドを利用する。追加ノードは 1 件ずつ上限と型を検査する
+            auto &graph = *object.mesh->locomotion;
+            auto tail = record.substr(start + k_graph.size());
+            auto end = tail.find('/');
+            const auto values = parse_numbers<7>(tail.substr(0, end));
+            if (!values.has_value())
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.motion_graph"});
+            }
+            const auto &parameters = *values.try_value();
+            graph.exitRatios = {parameters[0], parameters[1]};
+            graph.blendWeights = {parameters[2], parameters[3]};
+            graph.transitions = {parameters[4], parameters[5], parameters[6]};
+            while (end != std::string_view::npos)
+            {
+                tail.remove_prefix(end + 1);
+                end = tail.find('/');
+                const auto state = parse_numbers<4>(tail.substr(0, end));
+                if (!state.has_value() || graph.extraCount >= graph.extraStates.size() ||
+                    !isClip((*state.try_value())[0]))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.motion_state"});
+                }
+                const auto &valuesForState = *state.try_value();
+                graph.extraStates[graph.extraCount++] = {
+                    static_cast<std::uint16_t>(valuesForState[0]), valuesForState[1], valuesForState[2],
+                    valuesForState[3]};
+            }
+        }
     }
     if (const auto value = a_values[k_lineRendererField]; !value.empty())
     {
@@ -799,6 +869,22 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         }
         object.collider->layer = static_cast<std::uint8_t>(layer);
     }
+    if (const auto value = a_values[k_continuousField]; !value.empty())
+    {
+        if (!object.collider || !object.collider->isTrigger || (value != "0" && value != "1"))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.continuous_trigger"});
+        }
+        object.collider->continuousTrigger = value == "1";
+    }
+    if (const auto value = a_values[k_triggerLayersField]; !value.empty())
+    {
+        if (!object.collider || !object.collider->isTrigger ||
+            !text::parse_number(value, object.collider->triggerLayers))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.trigger_layers"});
+        }
+    }
     auto rigidBody = read_rigid_body(object, values.subspan<14, 3>());
     if (!rigidBody.has_value())
     {
@@ -824,6 +910,21 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
     {
         return audio;
     }
+    if (!values[k_audioSettingsField].empty())
+    {
+        const auto fields = parse_numbers<7>(values[k_audioSettingsField]);
+        if (!object.audioSource || !fields.has_value())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.audio_settings"});
+        }
+        const auto &v = *fields.try_value();
+        if ((v[0] != 1 && v[0] != 2) || (v[1] != 0 && v[1] != 1) || (v[2] != 0 && v[2] != 1))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.audio_flags"});
+        }
+        object.audioSource->settings = {v[0] == 1 ? AudioBus::Bgm : AudioBus::Sfx, v[1] == 1, v[2] == 1,
+                                        v[3], v[4], v[5], v[6]};
+    }
     if (!values[k_effectAssetField].empty() || !values[k_effectAutoplayField].empty())
     {
         if (values[k_effectAutoplayField] != "true" && values[k_effectAutoplayField] != "false")
@@ -832,6 +933,48 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         }
         object.effect = SceneEffectDescriptor{std::string(values[k_effectAssetField]),
                                               values[k_effectAutoplayField] == "true"};
+    }
+    if (!values[k_navigationField].empty())
+    {
+        const auto fields = parse_numbers<13>(values[k_navigationField]);
+        if (!fields.has_value())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.navigation_fields"});
+        }
+        const auto &[role, x, y, z, radius, height, step, slope, speed, move, goalX, goalY, goalZ] = *fields.try_value();
+        if (!(role == 0 || role == 1 || role == 2 || role == 3) || !(move == 0 || move == 1))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.navigation_role"});
+        }
+        object.navigation = NavigationSettings{static_cast<NavigationRole>(role), {x, y, z}, radius, height,
+                                               step, slope, speed, move != 0, {goalX, goalY, goalZ}};
+    }
+    if (!values[k_navigationOptionsField].empty())
+    {
+        // グループ ID は float に変換せず、32 bit 整数のまま往復させる
+        auto data = values[k_navigationOptionsField];
+        const auto comma = data.find(',');
+        if (!object.navigation || comma == std::string_view::npos ||
+            !text::parse_number(data.substr(0, comma), object.navigation->connectionGroup))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.navigation_group"});
+        }
+        auto fields = parse_numbers<4>(data.substr(comma + 1));
+        if (!fields.has_value())
+        {
+            return Result<void>::failure(*fields.try_error());
+        }
+        const auto &[source, link, both, enabled] = *fields.try_value();
+        if (source < 0 || source > 3 || source != std::floor(source) ||
+            link < 0 || link > 2 || link != std::floor(link) ||
+            (both != 0 && both != 1) || (enabled != 0 && enabled != 1))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.navigation_options"});
+        }
+        object.navigation->source = static_cast<NavigationSource>(source);
+        object.navigation->linkKind = static_cast<NavigationLinkKind>(link);
+        object.navigation->bidirectional = both != 0;
+        object.navigation->isEnabled = enabled != 0;
     }
     if (!values[k_gameUiField].empty() || !values[k_gameUiField + 1].empty() || !values[k_gameUiField + 2].empty())
     {
@@ -958,6 +1101,10 @@ Result<void> validate_physics(const SceneObjectDescriptor &a_object, const math:
     if (a_object.collider)
     {
         const auto &collider = *a_object.collider;
+        if (!collider.isTrigger && (collider.continuousTrigger || collider.triggerLayers != ~std::uint32_t{0}))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.trigger_settings"});
+        }
         if (collider.layer > k_maxColliderLayer)
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.collider.layer:" + a_object.objectId});
@@ -1092,9 +1239,30 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 {
     try
     {
-        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_decalSceneVersion) ||
+        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_navigationSceneVersion) ||
             !is_valid_uuid_text(a_descriptor.sceneId) || !valid_name(a_descriptor.name))
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
+        if (a_descriptor.navigationBake.size() > k_maxBakeText ||
+            !std::ranges::all_of(a_descriptor.navigationBake, [](unsigned char a_byte)
+            {
+                return a_byte >= 33 && a_byte <= 126;
+            }))
+        {
+            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.navigation_bake"});
+        }
+        if (!a_descriptor.navigationBake.empty() || std::ranges::any_of(a_descriptor.objects, has_navigation_options))
+        {
+            a_descriptor.formatVersion = k_navigationSceneVersion;
+        }
+        if (!a_descriptor.audioMixer.valid())
+        {
+            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.audio_mixer"});
+        }
+        if (a_descriptor.audioMixer != AudioMixerSettings{})
+        {
+            a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_m26SceneVersion);
+        }
+        bool hasListener = false;
         if (const auto &ambientLight = a_descriptor.ambientLight)
         {
             if (!valid_light(ambientLight->color, ambientLight->intensity))
@@ -1135,6 +1303,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             physicsTransforms.reserve(a_descriptor.objects.size());
         }
         std::unordered_set<std::string_view> ids;
+        std::unordered_map<std::string_view, std::shared_ptr<const AnimationController>> controllers;
         for (auto &object : a_descriptor.objects)
         {
             if (!is_valid_uuid_text(object.objectId) || !valid_name(object.name) || !ids.insert(object.objectId).second)
@@ -1188,9 +1357,43 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             {
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_locomotion"});
             }
+            if (object.mesh && object.mesh->controller)
+            {
+                auto &controller = object.mesh->controller;
+                if (is_builtin_mesh_id(object.mesh->assetId) || object.mesh->locomotion)
+                {
+                    return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.mesh_controller"});
+                }
+                // Editor で別々に読み込んだ同一 ID の定義もまとめ、異なる内容を黙って上書きしない
+                const auto [found, inserted] = controllers.try_emplace(controller->id, controller);
+                if (inserted)
+                {
+                    if (!is_valid_animation_controller(*controller))
+                    {
+                        return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.controller_definition"});
+                    }
+                }
+                else if (controller != found->second)
+                {
+                    if (*controller != *found->second)
+                    {
+                        return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.controller_conflict"});
+                    }
+                    controller = found->second;
+                }
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_controllerSceneVersion);
+            }
             if (object.line && !is_valid_render_line(*object.line))
             {
                 return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.line"});
+            }
+            if (uses_m26_fields(object))
+            {
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_m26SceneVersion);
+            }
+            if (object.navigation && !object.navigation->valid())
+            {
+                return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.navigation"});
             }
             if (object.gameUi && (!valid_game_ui_element(*object.gameUi) ||
                 (!object.gameUi->text.empty() && !valid_name(object.gameUi->text, k_maxGameUiTextBytes)) ||
@@ -1289,10 +1492,12 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             if (const auto &audio = object.audioSource)
             {
                 if ((!audio->clipAssetId.empty() && !is_valid_uuid_text(audio->clipAssetId)) ||
-                    !std::isfinite(audio->volume) || audio->volume < 0.0f || audio->volume > 1.0f)
+                    !std::isfinite(audio->volume) || audio->volume < 0.0f || audio->volume > 1.0f ||
+                    !audio->settings.valid() || (hasListener && audio->settings.isListener))
                 {
                     return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.audio_source"});
                 }
+                hasListener = hasListener || audio->settings.isListener;
                 a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_audioSceneVersion);
             }
             if (const auto &effect = object.effect)
@@ -1407,11 +1612,15 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
         const auto &headerKeys = isPrefab ? k_prefabKeys : k_sceneKeys;
         std::array<std::string_view, k_sceneKeys.size()> header{};
         std::array<std::string_view, k_ambientLightKeys.size()> ambientLight{};
+        bool hasAudioMixer = false;
         std::array<std::string_view, k_skyboxKeys.size()> skybox{};
         std::array<std::string_view, k_objectKeys.size()> object{};
         std::array<std::string_view, k_transformKeys.size()> transform{};
         std::vector<ParsedScript> scripts;
         std::vector<SceneMaterialSlotOverride> materialSlots;
+        // 定義が後の Object にあっても解決できるよう、参照は全 Object の読込後に関連付ける
+        std::unordered_map<std::string_view, std::shared_ptr<const AnimationController>> controllers;
+        std::vector<std::pair<std::size_t, std::string_view>> controllerReferences;
         std::string_view objectId;
         std::string_view parentId;
         std::string_view prefabSourceId;
@@ -1425,6 +1634,32 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
         const auto finish = [&]
         {
             auto finished = finish_object(descriptor, objectId, object, transform, scripts);
+            if (finished.has_value() && (!object[k_controllerIdField].empty() || !object[k_controllerField].empty()))
+            {
+                const auto id = object[k_controllerIdField];
+                if (!is_valid_uuid_text(id) || objectId.empty() || !descriptor.objects.back().mesh)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.controller_id"});
+                }
+                controllerReferences.emplace_back(descriptor.objects.size() - 1, id);
+                if (const auto definition = object[k_controllerField]; !definition.empty())
+                {
+                    auto parsed = parse_animation_controller(definition);
+                    if (!parsed.has_value())
+                    {
+                        return Result<void>::failure(*parsed.try_error());
+                    }
+                    if (parsed.try_value()->id != id)
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.controller_id"});
+                    }
+                    auto controller = std::make_shared<const AnimationController>(parsed.take_value());
+                    if (!controllers.try_emplace(id, std::move(controller)).second)
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.controller_duplicate"});
+                    }
+                }
+            }
             if (finished.has_value() && !parentId.empty())
             {
                 descriptor.objects.back().parentObjectId.emplace(parentId);
@@ -1518,7 +1753,9 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                     header[0] != k_directionalShadowPrefabVersion && header[0] != k_spotLightPrefabVersion &&
                     header[0] != k_spotShadowPrefabVersion && header[0] != k_pointShadowPrefabVersion &&
                     header[0] != k_effectPrefabVersion && header[0] != k_objectComponentsPrefabVersion &&
-                    header[0] != k_animationPhysicsPrefabVersion && header[0] != k_decalPrefabVersion)
+                    header[0] != k_animationPhysicsPrefabVersion && header[0] != k_decalPrefabVersion &&
+                    header[0] != k_m26PrefabVersion && header[0] != k_controllerPrefabVersion &&
+                    header[0] != k_navigationPrefabVersion)
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
                 }
@@ -1537,6 +1774,33 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.material_slot"});
                 }
                 materialSlots.push_back({std::string(slotId), std::string(value)});
+                continue;
+            }
+            if (objectId.empty() && !isPrefab && key == "navigation.bake")
+            {
+                if (!descriptor.navigationBake.empty() || value.empty() || value.size() > k_maxBakeText)
+                {
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.navigation_bake"});
+                }
+                descriptor.navigationBake = value;
+                continue;
+            }
+            if (objectId.empty() && !isPrefab && key == "audio.mixer")
+            {
+                const auto fields = parse_numbers<8>(value);
+                if (hasAudioMixer || !fields.has_value())
+                {
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.audio_mixer"});
+                }
+                const auto &v = *fields.try_value();
+                if (!std::all_of(v.begin() + 3, v.end(), [](float a_value)
+                    { return a_value == 0.0f || a_value == 1.0f; }))
+                {
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.audio_mixer_flags"});
+                }
+                descriptor.audioMixer = {{v[0], v[1], v[2]}, {v[3] == 1, v[4] == 1, v[5] == 1},
+                                         v[6] == 1, v[7] == 1};
+                hasAudioMixer = true;
                 continue;
             }
             if (objectId.empty() && !isPrefab && std::ranges::find(k_ambientLightKeys, key) != k_ambientLightKeys.end())
@@ -1568,6 +1832,15 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
         auto finished = finish();
         if (!finished.has_value())
             return parseResult::failure(*finished.try_error());
+        for (const auto &[index, controllerId] : controllerReferences)
+        {
+            const auto found = controllers.find(controllerId);
+            if (found == controllers.end())
+            {
+                return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.controller_missing"});
+            }
+            descriptor.objects[index].mesh->controller = found->second;
+        }
         for (std::size_t index = 0; index < header.size(); ++index)
             if (header[index].empty())
                 return parseResult::failure(
@@ -1596,9 +1869,13 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
         const bool hasDecals = std::ranges::any_of(descriptor.objects, [](const auto &a_object)
                                                     { return a_object.material && a_object.material->isDecal; });
         const bool hasAnimationPhysics = std::ranges::any_of(descriptor.objects, uses_animation_physics_fields);
+        const bool hasM26 = hasAudioMixer || std::ranges::any_of(descriptor.objects, uses_m26_fields);
         if (isPrefab)
         {
-            const bool supportsDecals = header[0] == k_decalPrefabVersion;
+            const bool supportsNavigation = header[0] == k_navigationPrefabVersion;
+            const bool supportsControllers = supportsNavigation || header[0] == k_controllerPrefabVersion;
+            const bool supportsM26 = supportsControllers || header[0] == k_m26PrefabVersion;
+            const bool supportsDecals = supportsM26 || header[0] == k_decalPrefabVersion;
             const bool supportsAnimationPhysics = supportsDecals || header[0] == k_animationPhysicsPrefabVersion;
             const bool supportsNextComponents = supportsAnimationPhysics || header[0] == k_objectComponentsPrefabVersion;
             const bool supportsEffects = supportsNextComponents || header[0] == k_effectPrefabVersion;
@@ -1620,14 +1897,19 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                 (hasDirectionalShadow && !supportsDirectionalShadows) || (hasSpotLights && !supportsSpotLights) ||
                 (hasSpotShadow && !supportsSpotShadows) || (hasPointShadow && !supportsPointShadows) ||
                 (hasEffects && !supportsEffects) || (hasExtendedComponents && !supportsNextComponents) ||
-                (hasAnimationPhysics && !supportsAnimationPhysics) || (hasDecals && !supportsDecals))
+                (hasAnimationPhysics && !supportsAnimationPhysics) || (hasDecals && !supportsDecals) ||
+                (!supportsNavigation && std::ranges::any_of(descriptor.objects, has_navigation_options)) ||
+                (hasM26 && !supportsM26) || (!controllerReferences.empty() && !supportsControllers))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
             }
             descriptor.formatVersion = header[0] == "3" ? 6u : header[0] == "2" ? 5u : hasMaterials ? 3u : 1u;
             if (supportsPointLights)
             {
-                descriptor.formatVersion = supportsDecals ? k_decalSceneVersion
+                descriptor.formatVersion = supportsNavigation ? k_navigationSceneVersion
+                                         : supportsControllers ? k_controllerSceneVersion
+                                         : supportsM26 ? k_m26SceneVersion
+                                         : supportsDecals ? k_decalSceneVersion
                                          : supportsAnimationPhysics ? k_animationPhysicsSceneVersion
                     : supportsNextComponents ? k_objectComponentsSceneVersion
                     : supportsEffects ? k_effectSceneVersion
@@ -1659,7 +1941,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
             });
             std::uint32_t version = 0;
             if (!text::parse_number(header[0], version) || header[0].front() == '0' ||
-                version < 1 || version > k_decalSceneVersion)
+                version < 1 || version > k_navigationSceneVersion)
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1681,7 +1963,10 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                 (version < k_specularIblSceneVersion && (!skybox[6].empty() || !skybox[8].empty())) ||
                 (version < k_objectComponentsSceneVersion && hasExtendedComponents) ||
                 (version < k_animationPhysicsSceneVersion && hasAnimationPhysics) ||
-                (version < k_decalSceneVersion && hasDecals))
+                (version < k_decalSceneVersion && hasDecals) || (version < k_m26SceneVersion && hasM26) ||
+                (version < k_controllerSceneVersion && !controllerReferences.empty()) ||
+                (version < k_navigationSceneVersion && (!descriptor.navigationBake.empty() ||
+                    std::ranges::any_of(descriptor.objects, has_navigation_options))))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1720,7 +2005,8 @@ Result<Prefab> Prefab::parse(std::string_view a_text)
 
 Result<Prefab> Prefab::create(SceneDescriptor a_descriptor)
 {
-    if (a_descriptor.objects.empty() || a_descriptor.ambientLight || a_descriptor.skybox)
+    if (a_descriptor.objects.empty() || a_descriptor.ambientLight || a_descriptor.skybox ||
+        a_descriptor.audioMixer != AudioMixerSettings{})
     {
         return Result<Prefab>::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
     }
@@ -1836,7 +2122,7 @@ std::set<std::pair<std::string_view, AssetKind>> collect_dependencies(const Scen
 {
     std::set<std::pair<std::string_view, AssetKind>> ids;
     const bool isPack = a_usage == SceneDependencyUsage::Pack;
-    if (isPack && a_descriptor.skybox)
+    if (a_descriptor.skybox)
     {
         ids.emplace(a_descriptor.skybox->textureAssetId, AssetKind::Texture);
     }
@@ -2024,7 +2310,12 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             const bool hasAnimationPhysics = std::ranges::any_of(m_descriptor.objects, uses_animation_physics_fields);
             const bool hasDecals = std::ranges::any_of(m_descriptor.objects, [](const auto &a_object)
                                                         { return a_object.material && a_object.material->isDecal; });
-            text += hasDecals ? k_decalPrefabVersion
+            const bool hasControllers = std::ranges::any_of(m_descriptor.objects, [](const auto &a_object)
+                                                            { return a_object.mesh && a_object.mesh->controller; });
+            text += std::ranges::any_of(m_descriptor.objects, has_navigation_options) ? k_navigationPrefabVersion
+                    : hasControllers ? k_controllerPrefabVersion
+                    : std::ranges::any_of(m_descriptor.objects, uses_m26_fields) ? k_m26PrefabVersion
+                    : hasDecals ? k_decalPrefabVersion
                     : hasAnimationPhysics ? k_animationPhysicsPrefabVersion
                 : hasExtendedComponents ? k_objectComponentsPrefabVersion
                 : hasEffects ? k_effectPrefabVersion
@@ -2043,6 +2334,15 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             text = "formatVersion=" + std::to_string(m_descriptor.formatVersion) + "\nsceneId=";
         }
         text += m_descriptor.sceneId + "\nname=" + m_descriptor.name + "\n";
+        if (!a_isPrefab && !m_descriptor.navigationBake.empty())
+        {
+            text += "navigation.bake=" + m_descriptor.navigationBake + '\n';
+        }
+        if (const auto &mixer = m_descriptor.audioMixer; mixer != AudioMixerSettings{})
+        {
+            append_values(text, "audio.mixer", mixer.gain[0], mixer.gain[1], mixer.gain[2], float(mixer.muted[0]),
+                          float(mixer.muted[1]), float(mixer.muted[2]), float(mixer.bgmToSfx), float(mixer.sfxToBgm));
+        }
         if (const auto &light = m_descriptor.ambientLight)
         {
             append_values(text, k_ambientLightKeys[0], light->color.x, light->color.y, light->color.z);
@@ -2082,6 +2382,7 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 text += std::string(k_skyboxKeys[8]) + "=true\n";
             }
         }
+        std::unordered_set<std::string_view> writtenControllers;
         for (const auto &object : m_descriptor.objects)
         {
             text += "\n[object " + object.objectId + "]\nname=" + object.name +
@@ -2126,6 +2427,20 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             if (object.mesh)
             {
                 text += "mesh.assetId=" + object.mesh->assetId + '\n';
+                if (const auto &controller = object.mesh->controller)
+                {
+                    // Pack でも外部ファイルを開かず復元できるよう、最初の参照に定義を一度だけ添える
+                    text += "mesh.controllerId=" + controller->id + '\n';
+                    if (writtenControllers.insert(controller->id).second)
+                    {
+                        auto definition = serialize_animation_controller(*controller);
+                        if (!definition.has_value())
+                        {
+                            return Result<std::string>::failure(*definition.try_error());
+                        }
+                        text += "mesh.controller=" + *definition.try_value() + '\n';
+                    }
+                }
                 if (object.mesh->modelMeshIndex)
                 {
                     text += "mesh.modelMeshIndex=" + std::to_string(*object.mesh->modelMeshIndex) + '\n';
@@ -2198,6 +2513,35 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                         text.pop_back();
                         text += "/sync\n";
                     }
+                    if (locomotion->uses_graph_settings())
+                    {
+                        // 拡張設定を使用した場合だけバージョン 24 のグラフを追記する
+                        text.pop_back();
+                        text += "/graph:";
+                        const auto list = [&text](const auto &a_values)
+                        {
+                            bool first = true;
+                            for (const auto number : a_values)
+                            {
+                                if (!first)
+                                {
+                                    text += ',';
+                                }
+                                append_number(text, number);
+                                first = false;
+                            }
+                        };
+                        const auto &g = *locomotion;
+                        list(std::array{g.exitRatios[0], g.exitRatios[1], g.blendWeights[0], g.blendWeights[1],
+                                        g.transitions[0], g.transitions[1], g.transitions[2]});
+                        for (std::size_t i = 0; i < g.extraCount; ++i)
+                        {
+                            text += '/';
+                            const auto &s = g.extraStates[i];
+                            list(std::array{static_cast<float>(s.clip), s.enterSpeed, s.exitRatio, s.transitionSeconds});
+                        }
+                        text += '\n';
+                    }
                 }
             }
             if (object.material)
@@ -2224,6 +2568,14 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 append_values(text, "collider.radius", collider->radius);
                 append_values(text, "collider.halfHeight", collider->halfHeight);
                 text += collider->isTrigger ? "collider.isTrigger=true\n" : "collider.isTrigger=false\n";
+                if (collider->continuousTrigger)
+                {
+                    text += "collider.continuousTrigger=1\n";
+                }
+                if (collider->triggerLayers != ~std::uint32_t{0})
+                {
+                    text += "collider.triggerLayers=" + std::to_string(collider->triggerLayers) + '\n';
+                }
                 if (collider->layer != 0)
                 {
                     text += "collider.layer=" + std::to_string(collider->layer) + '\n';
@@ -2280,6 +2632,11 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 append_values(text, "audio.volume", audio->volume);
                 text += audio->playOnStart ? "audio.playOnStart=true\n" : "audio.playOnStart=false\n";
                 text += audio->isLooping ? "audio.loop=true\n" : "audio.loop=false\n";
+                if (const auto &s = audio->settings; s != AudioSourceSettings{})
+                {
+                    append_values(text, "audio.settings", static_cast<float>(s.bus), float(s.isSpatial),
+                                  float(s.isListener), s.minDistance, s.maxDistance, s.directivity, s.rolloff);
+                }
             }
             if (const auto &effect = object.effect)
             {
@@ -2293,6 +2650,20 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             {
                 append_values(text, "line.renderer", line->start.x, line->start.y, line->start.z, line->end.x,
                               line->end.y, line->end.z, line->color.x, line->color.y, line->color.z, line->color.w);
+            }
+            if (const auto &nav = object.navigation)
+            {
+                append_values(text, "navigation.settings", static_cast<float>(nav->role), nav->halfExtents.x,
+                              nav->halfExtents.y, nav->halfExtents.z, nav->radius, nav->height, nav->maxStep,
+                              nav->maxSlope, nav->speed, nav->moveOnStart ? 1.0f : 0.0f, nav->destination.x,
+                              nav->destination.y, nav->destination.z);
+                if (has_navigation_options(object))
+                {
+                    text += "navigation.options=" + std::to_string(nav->connectionGroup) + "," +
+                            std::to_string(static_cast<unsigned>(nav->source)) + "," +
+                            std::to_string(static_cast<unsigned>(nav->linkKind)) + "," +
+                            (nav->bidirectional ? "1," : "0,") + (nav->isEnabled ? "1\n" : "0\n");
+                }
             }
             if (const auto &ui = object.gameUi)
             {

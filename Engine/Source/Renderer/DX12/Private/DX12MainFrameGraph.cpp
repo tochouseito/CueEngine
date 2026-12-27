@@ -997,7 +997,9 @@ Result<void> DX12MainFrameGraph::shutdown()
         m_swapChain = nullptr;
         return Result<void>::success();
     }
-    for (std::size_t index = 0; index < m_poolLeases.size(); ++index)
+    // 喪失後は提出できないため、残った Lease は再利用せず停止処理で破棄する
+    const bool removed = m_pipelineManager && is_device_removed(m_pipelineManager->device());
+    for (std::size_t index = 0; !removed && index < m_poolLeases.size(); ++index)
     {
         if (m_isPrepared[index] || !m_poolLeases[index].empty())
         {
@@ -1011,9 +1013,12 @@ Result<void> DX12MainFrameGraph::shutdown()
     {
         return result;
     }
-    for (auto &diagnostics : m_diagnostics)
+    if (m_pipelineManager && !is_device_removed(m_pipelineManager->device()))
     {
-        diagnostics.collect(*m_graph->plan());
+        for (auto &diagnostics : m_diagnostics)
+        {
+            diagnostics.collect(*m_graph->plan());
+        }
     }
     m_diagnostics.clear();
     m_frames.reset();

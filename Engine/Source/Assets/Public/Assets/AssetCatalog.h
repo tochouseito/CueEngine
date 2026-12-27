@@ -14,6 +14,7 @@
 #include <Assets/AudioClip.h>
 #include <Assets/DataTable.h>
 #include <Assets/EffectAsset.h>
+#include <Assets/MaterialGraph.h>
 #include <Assets/MaterialProperties.h>
 #include <Assets/ModelAsset.h>
 #include <Assets/TextureData.h>
@@ -57,6 +58,7 @@ struct MaterialSurface final
     SurfaceLayers layers;
     std::optional<std::string> anisotropyTexture;
     std::optional<std::string> coatNormalTexture;
+    MaterialGraph graph;
 
     /// @brief 係数または参照 ID に変更があるかを判定する
     [[nodiscard]] constexpr bool operator==(const MaterialSurface &) const noexcept = default;
@@ -89,6 +91,10 @@ struct MaterialAsset final
     // 拡張値を使わない既存 Material の形式と Asset ID を維持する
     const auto &surface = a_material.surface;
     const auto &layers = surface.layers;
+    if (surface.graph != MaterialGraph{})
+    {
+        return 7u;
+    }
     if (surface.anisotropyTexture || surface.coatNormalTexture || layers.anisotropyRotationDegrees != 0 ||
         layers.coatNormalScale != 1 || layers.sheenColor != SurfaceLayers{}.sheenColor || layers.sheenRoughness != 0.5f)
     {
@@ -105,7 +111,7 @@ struct MaterialAsset final
     return a_material.metallicRoughnessTexture ? 3u : (a_material.metallicRoughness ? 2u : 1u);
 }
 
-/// @brief UTF-8 の Material v1–v6 を検証して所有値に変換する。Texture の参照整合は索引で検証する
+/// @brief UTF-8 の Material v1–v7 を検証して所有値に変換する。Texture の参照整合は索引で検証する
 [[nodiscard]] Result<MaterialAsset> parse_material_asset(std::string_view a_text, Path a_source = {});
 
 /// @brief 検証済み Material の所有値を Editor と製品 Pack に共通の UTF-8 表現へ戻す

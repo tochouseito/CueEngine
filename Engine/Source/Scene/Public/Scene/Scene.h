@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,8 +13,11 @@
 #include <Assets/BuiltinMesh.h>
 #include <Assets/DiffuseIbl.h>
 #include <Assets/SceneAssetFormat.h>
+#include <Audio/AudioScene.h>
 #include <Foundation/Path.h>
 #include <Math/Transform.h>
+#include <Navigation/NavigationSettings.h>
+#include <RenderData/AnimationController.h>
 #include <RenderData/AnimationPlayback.h>
 #include <RenderData/GameUi.h>
 #include <RenderData/RenderLine.h>
@@ -40,6 +44,8 @@ struct SceneMeshDescriptor final
     std::optional<AnimationPlayback> animation;
     std::optional<AnimationLocomotion> locomotion;
     std::vector<AnimationMarker> animationMarkers;
+    // 同じ ID の不変定義を共有する。再生位置とパラメーターの実行値は各 Object が持つ
+    std::shared_ptr<const AnimationController> controller;
 };
 
 /// @brief 保存用 Material の永続参照。描画テーブルの一時番号は含めない
@@ -77,6 +83,9 @@ struct SceneColliderDescriptor final
     float halfHeight = 0.5f;
     bool isTrigger = false;
     std::uint8_t layer = 0;
+    // 高速通過を調べる Sensor だけが追加の Sweep を要求する
+    bool continuousTrigger = false;
+    std::uint32_t triggerLayers = ~std::uint32_t{0};
 
     /// @brief Inspector が変更前と等しい値の履歴を作らないために保存項目を比較する
     [[nodiscard]] bool operator==(const SceneColliderDescriptor &) const noexcept = default;
@@ -182,13 +191,14 @@ struct SpotLightAngleCosines final
     return spot_light_angle_cosines(a_innerDegrees, a_outerDegrees).has_value();
 }
 
-/// @brief 起動時の BGM を指定する保存値。空 ID は音源未割り当てを表す
+/// @brief Scene ごとに再生・停止する音源。空 ID は音源未割り当てを表す
 struct SceneAudioSourceDescriptor final
 {
     std::string clipAssetId;
     float volume = 1.0f;
     bool playOnStart = true;
     bool isLooping = true;
+    AudioSourceSettings settings;
 
     /// @brief Editor が同じ設定を履歴に積まないよう保存値を比較する
     [[nodiscard]] bool operator==(const SceneAudioSourceDescriptor &) const noexcept = default;
@@ -230,6 +240,7 @@ struct SceneObjectDescriptor final
     // 端点は Object の Local 座標。World 座標への変換は Render Data の生成時に行う
     std::optional<RenderLine> line;
     std::optional<GameUiElement> gameUi;
+    std::optional<NavigationSettings> navigation;
 };
 
 /// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4、追加 Property 型は v5 以上で保存する
@@ -243,9 +254,12 @@ struct SceneDescriptor final
     std::vector<SceneObjectDescriptor> objects;
     std::optional<SceneAmbientLightDescriptor> ambientLight;
     std::optional<SceneSkyboxDescriptor> skybox;
+    AudioMixerSettings audioMixer;
+    // Scene の静的地形を Bake した復元データ。空のときは実行時に構築する
+    std::string navigationBake;
 };
 
-/// @brief Pack の索引は組み込み Mesh を除き、追加 Scene の描画準備は音声と Skybox を除く
+/// @brief Pack の索引は組み込み Mesh を除き、追加 Scene の描画準備には環境用 Cubemap も含める
 enum class SceneDependencyUsage
 {
     Pack,
@@ -261,7 +275,7 @@ class Scene final
 
     /// @brief 不足する Transform を補い、全 ID・名前・Component を検証する。失敗では部分 Scene を公開しない
     [[nodiscard]] static Result<Scene> create(SceneDescriptor a_descriptor);
-    /// @brief UTF-8 の .cuescene v1〜v18 を解釈し、入力から独立した所有値を返す
+    /// @brief UTF-8 の .cuescene v1〜v25 を解釈し、入力から独立した所有値を返す
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);
     /// @brief .cuescene を抽象 FileSystem から上限付きで読む。CWD を変えず、FileSystem は呼出中だけ借用する
     [[nodiscard]] static Result<Scene> load(IFileSystem &a_files, const Path &a_file);

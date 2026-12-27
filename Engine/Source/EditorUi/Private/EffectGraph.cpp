@@ -1,4 +1,5 @@
 #include "EffectPanels.h"
+#include "GraphCanvas.h"
 
 #include <algorithm>
 #include <array>
@@ -120,8 +121,7 @@ void draw_canvas(EffectModule &a_module, std::span<const char *const> a_labels, 
             const auto &source = positions[effect_graph_ui::pin(node, pin)];
             const ImVec2 p{source.x + width, source.y + socketY};
             const ImVec2 q{positions[i].x, positions[i].y + socketY + (float(pin) - 1) * 9};
-            const float tangent = (std::max)(30.0f, (q.x - p.x) * 0.45f);
-            draw->AddBezierCubic(p, {p.x + tangent, p.y}, {q.x - tangent, q.y}, q, pin ? amber : cyan, 2.0f);
+            draw_graph_link(p, q, pin ? amber : cyan);
         }
     }
     const auto widths = effect_graph_widths(graph);

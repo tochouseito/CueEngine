@@ -1,0 +1,59 @@
+formatVersion=24
+sceneId=cd35ea30-5d12-4bdd-ace9-90736ba1183d
+name=SpatialAudio
+ambientLight.color=1,1,1
+ambientLight.intensity=1
+audio.mixer=0.8,0.3,1,0,0,0,0,0
+
+[object 486495e6-c9cd-4222-af97-0137d3d896d4]
+name=Emitter
+active=true
+transform.position=3,0,0
+transform.rotation=0,0,0,1
+transform.scale=0.5,0.5,0.5
+mesh.assetId=cue://engine/mesh/cube
+audio.clipAssetId=b0a1188f-ec2f-4460-a78a-6c46cbb38289
+audio.volume=0.7
+audio.playOnStart=true
+audio.loop=true
+audio.settings=2,1,0,1,7,0,1
+script.aa635dff-280f-4076-b2b9-eb65b0d47c1a.typeId=sample.SoundMove
+script.aa635dff-280f-4076-b2b9-eb65b0d47c1a.schemaVersion=1
+script.aa635dff-280f-4076-b2b9-eb65b0d47c1a.enabled=true
+
+[object c0a5588b-ca7e-430a-9e65-55ea13f061b2]
+name=Listener
+active=true
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=0.5,1,0.25
+mesh.assetId=cue://engine/mesh/cube
+audio.volume=1
+audio.playOnStart=false
+audio.loop=false
+audio.settings=1,0,1,1,25,0,1
+script.38ae789a-e302-4dde-b209-86c751804a0a.typeId=sample.ListenerMove
+script.38ae789a-e302-4dde-b209-86c751804a0a.schemaVersion=1
+script.38ae789a-e302-4dde-b209-86c751804a0a.enabled=true
+
+[object 7f699bd6-c78b-494a-b972-53630425f0ae]
+name=Ambient noise
+active=true
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+audio.clipAssetId=e117cd4f-3d76-43b2-ac57-3a3501f3f1ad
+audio.volume=0.6
+audio.playOnStart=true
+audio.loop=true
+
+[object 415833bf-95db-4b40-a0b5-3d2f7d4584ca]
+name=Camera
+active=true
+transform.position=0,12,8
+transform.rotation=-0.4718579,0,0,0.8816746
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=100

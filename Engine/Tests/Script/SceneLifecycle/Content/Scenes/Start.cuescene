@@ -1,0 +1,35 @@
+formatVersion=24
+sceneId=00777000-7777-4077-a777-000007777000
+name=Start
+ambientLight.color=1,0.2,0.2
+ambientLight.intensity=0.25
+
+[object 00777000-7777-4077-a777-000007777001]
+name=StartCamera
+transform.position=0,0,4
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000
+script.00777000-7777-4077-a777-000007777002.typeId=check.SceneDriver
+script.00777000-7777-4077-a777-000007777002.schemaVersion=1
+script.00777000-7777-4077-a777-000007777002.enabled=true
+script.00777000-7777-4077-a777-000007777002.property.room=scene:00222000-2222-4022-a222-000002222000
+script.00777000-7777-4077-a777-000007777002.property.marker=prefab:00333000-3333-4033-a333-000003333000
+
+script.00777000-7777-4077-a777-000007777002.property.target=object:00777000-7777-4077-a777-000007777003
+script.00777000-7777-4077-a777-000007777002.property.model=asset:21f20640-188e-4212-ba01-43431bd4fa9e
+script.00777000-7777-4077-a777-000007777002.property.paint=asset:2dfa128d-1459-4817-815c-ad0566bce595
+
+[object 00777000-7777-4077-a777-000007777003]
+name=StartCube
+transform.position=-1.3,0,0
+transform.rotation=0,0,0,1
+transform.scale=0.5,0.5,0.5
+mesh.assetId=cue://engine/mesh/cube
+pointLight.color=0,1,1
+pointLight.intensity=1
+pointLight.range=3
+line.renderer=-1,1,0,1,1,0,1,0,0,1

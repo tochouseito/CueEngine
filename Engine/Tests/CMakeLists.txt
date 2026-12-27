@@ -30,6 +30,12 @@ set_tests_properties(Cue.Memory.CpuBudget PROPERTIES TIMEOUT 30)
 add_executable(CueProjectionTests Math/ProjectionTests.cpp)
 target_link_libraries(CueProjectionTests PRIVATE Cue.Math)
 add_test(NAME Cue.Math.Projection COMMAND CueProjectionTests)
+add_executable(CueNavigationTests Navigation/NavigationTests.cpp)
+target_link_libraries(CueNavigationTests PRIVATE Cue.Navigation)
+add_test(NAME Cue.Navigation.Route COMMAND CueNavigationTests)
+add_executable(CueSceneNavigationBakeTests Navigation/SceneNavigationBakeTests.cpp)
+target_link_libraries(CueSceneNavigationBakeTests PRIVATE Cue.SceneRuntime)
+add_test(NAME Cue.Navigation.SceneBake COMMAND CueSceneNavigationBakeTests)
 add_executable(CueCameraTests Runtime/CameraTests.cpp)
 target_link_libraries(CueCameraTests PRIVATE Cue.Runtime)
 add_test(NAME Cue.Runtime.Camera COMMAND CueCameraTests)
@@ -80,6 +86,25 @@ endforeach()
 add_executable(CueMeshDataTests Assets/MeshDataTests.cpp)
 target_link_libraries(CueMeshDataTests PRIVATE Cue.Assets)
 add_test(NAME Cue.Assets.MeshData COMMAND CueMeshDataTests)
+add_executable(CueMaterialGraphTests Assets/MaterialGraphTests.cpp)
+target_link_libraries(CueMaterialGraphTests PRIVATE Cue.Assets)
+if(WIN32 AND EXISTS "${taskEffectDxcDirectory}/dxc.exe")
+    add_test(NAME Cue.Assets.MaterialGraph COMMAND CueMaterialGraphTests "MaterialGraph-$<CONFIG>.hlsl")
+    add_test(NAME Cue.Assets.MaterialGraph.Dxc COMMAND "${taskEffectDxcDirectory}/dxc.exe"
+        -T ps_6_0 -E ps_main -WX -Ges -Fo "MaterialGraph-$<CONFIG>.dxil" "MaterialGraph-$<CONFIG>.hlsl")
+    set_tests_properties(Cue.Assets.MaterialGraph PROPERTIES FIXTURES_SETUP CueMaterialGraphSource)
+    set_tests_properties(Cue.Assets.MaterialGraph.Dxc PROPERTIES FIXTURES_REQUIRED CueMaterialGraphSource)
+    add_test(NAME Cue.Assets.MaterialGraph.Cook COMMAND "${CMAKE_COMMAND}"
+        "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/MaterialPack/$<CONFIG>"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
+        "-DCUE_GRAPH_TEST=$<TARGET_FILE:CueMaterialGraphTests>"
+        "-DCUE_DXC=${taskEffectDxcDirectory}/dxc.exe"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/Assets/MaterialGraphCookTests.cmake")
+    set_tests_properties(Cue.Assets.MaterialGraph.Cook PROPERTIES TIMEOUT 60)
+else()
+    add_test(NAME Cue.Assets.MaterialGraph COMMAND CueMaterialGraphTests)
+endif()
 
 # 既存の meshoptimizer で Cache と Overdraw の参考値を出し、実機試験の GPU 実測と区別する
 find_package(meshoptimizer CONFIG REQUIRED)
@@ -90,7 +115,7 @@ add_test(NAME Cue.Assets.MeshOrder COMMAND CueMeshOrderTests)
 add_executable(CueMeshHeaderCompile Assets/PublicHeaderCompile.cpp)
 target_link_libraries(CueMeshHeaderCompile PRIVATE Cue.Assets)
 add_test(NAME Cue.Assets.PublicHeaders COMMAND CueMeshHeaderCompile)
-foreach(taskAssetHeader AssetCatalog AssetId AssetPack AudioClip AudioDecode MeshData BuiltinMesh
+foreach(taskAssetHeader AssetCatalog AssetId AssetPack AudioClip AudioDecode MaterialGraph MeshData BuiltinMesh
                         ResourceManager TextureData)
     set(taskAssetHeaderSource "${CMAKE_CURRENT_BINARY_DIR}/AssetHeaders/${taskAssetHeader}.cpp")
     file(GENERATE OUTPUT "${taskAssetHeaderSource}" CONTENT "#include <Assets/${taskAssetHeader}.h>\n")
@@ -495,6 +520,10 @@ if(WIN32)
     add_test(NAME Cue.WindowsHost.SessionAudio COMMAND CueSessionAudioTests)
 
     # 物理出力のない CI と実デバイスでの切替成功を区別する
+    add_executable(CueSpatialAudioTests Platform/SpatialAudioTests.cpp)
+    target_link_libraries(CueSpatialAudioTests PRIVATE Cue.Audio.Windows)
+    add_test(NAME Cue.Audio.Spatial COMMAND CueSpatialAudioTests)
+
     add_executable(CueAudioEndpointTests Platform/AudioEndpointTests.cpp)
     target_link_libraries(CueAudioEndpointTests PRIVATE Cue.Audio.Windows Cue.Foundation.Windows ole32)
     add_test(NAME Cue.Audio.Endpoints COMMAND CueAudioEndpointTests)
@@ -527,6 +556,9 @@ if(WIN32)
     target_link_libraries(CueSceneStreamingTests PRIVATE
         Cue.GameRuntime Cue.Script Cue.Assets Cue.Jobs Cue.Platform.Windows)
     add_test(NAME Cue.GameRuntime.SceneStreaming COMMAND CueSceneStreamingTests)
+    add_executable(CueGameVisualTests GameRuntime/GameVisualTests.cpp)
+    target_link_libraries(CueGameVisualTests PRIVATE Cue.GameRuntime Cue.Script Cue.Assets Cue.Jobs Cue.Platform.Windows)
+    add_test(NAME Cue.GameRuntime.VisualChanges COMMAND CueGameVisualTests)
     set_tests_properties(Cue.GameRuntime.SceneStreaming PROPERTIES TIMEOUT 10)
     target_link_libraries(CueWindowsHostTests PRIVATE Cue.Jobs Cue.WindowsHost Cue.Platform.Windows Cue.Renderer.DX12)
     add_test(NAME Cue.WindowsHost.Lifecycle COMMAND CueWindowsHostTests --lifecycle)
@@ -641,7 +673,8 @@ if(WIN32)
     add_executable(CueEditorSceneTests Editor/EditorSceneTests.cpp)
     target_link_libraries(CueEditorSceneTests PRIVATE Cue.EditorHost Cue.Renderer.DX12)
     add_test(NAME Cue.EditorHost.Scene COMMAND CueEditorSceneTests)
-    set_tests_properties(Cue.EditorHost.Scene PROPERTIES TIMEOUT 30)
+    # WARP 喪失と再起動を同じ Process で検証するため、従来の起動 2 回分を確保する
+    set_tests_properties(Cue.EditorHost.Scene PROPERTIES TIMEOUT 60)
     target_link_libraries(CueEditorHostTests PRIVATE Cue.EditorHost)
     add_test(NAME Cue.EditorHost.Lifecycle COMMAND CueEditorHostTests)
     set_tests_properties(Cue.EditorHost.Lifecycle PROPERTIES TIMEOUT 30)
@@ -882,6 +915,25 @@ if(WIN32)
     add_executable(CueGameSessionTests Runtime/GameSessionTests.cpp)
     target_link_libraries(CueGameSessionTests PRIVATE Cue.GameRuntime Cue.EffectAudio Threads::Threads)
     add_test(NAME Cue.Runtime.GameSession COMMAND CueGameSessionTests)
+    # 実際のサンプルを CueRuntime で変換し、Play と製品の共通 Session で入力と表示を確認する
+    set(taskHudCompiler "${PROJECT_SOURCE_DIR}/Engine/Source/CueRuntime/Compiler")
+    set(taskHudSource "${PROJECT_SOURCE_DIR}/Samples/GameUI/Source/Hud.cs")
+    set(taskHudCpp "${CMAKE_CURRENT_BINARY_DIR}/GameUiHud.cpp")
+    add_custom_command(OUTPUT "${taskHudCpp}"
+        COMMAND pwsh -NoProfile -NonInteractive -File "${taskHudCompiler}/Compile.ps1"
+            -Source "${taskHudSource}" -Output "${taskHudCpp}" -Registration Hud -TypeId sample.Hud
+        DEPENDS "${taskHudSource}" "${taskHudCompiler}/Compile.ps1"
+            "${taskHudCompiler}/Compiler.cs" "${taskHudCompiler}/Contract.cs"
+        VERBATIM)
+    add_executable(CueGameUiSessionTests GameRuntime/GameUiSessionTests.cpp "${taskHudCpp}")
+    target_link_libraries(CueGameUiSessionTests PRIVATE Cue.GameRuntime Cue.Project Cue.Platform.Windows
+        Cue.Foundation.Windows Threads::Threads)
+    add_test(NAME Cue.GameUi.Session COMMAND CueGameUiSessionTests "${PROJECT_SOURCE_DIR}/Samples/GameUI/Content")
+    add_executable(CueNavigationSessionTests Navigation/NavigationSessionTests.cpp)
+    target_link_libraries(CueNavigationSessionTests PRIVATE Cue.GameRuntime Cue.Navigation Cue.SceneRuntime
+        Cue.Jobs Cue.Platform.Windows Threads::Threads)
+    add_test(NAME Cue.Navigation.Session COMMAND CueNavigationSessionTests
+        "${PROJECT_SOURCE_DIR}/Samples/Navigation/Content/Scenes/Navigation.cuescene")
 
     get_property(taskConfiguredGame GLOBAL PROPERTY CUE_CONFIGURED_GAME_TARGET)
     get_property(taskConfiguredProject GLOBAL PROPERTY CUE_CONFIGURED_GAME_PROJECT)
@@ -1051,6 +1103,10 @@ if(WIN32)
     add_executable(CueScriptPlayTests Script/ScriptPlayTests.cpp)
     target_link_libraries(CueScriptPlayTests PRIVATE Cue.ScriptPlay Cue.Scene)
     add_dependencies(CueScriptPlayTests CuePlayHost CuePlayFailureGame)
+    # 追加 Scene の同一 Object と Script を、通常起動と実際に Debugger 接続した子の双方で確認する
+    add_test(NAME Cue.Script.Multiscene COMMAND CueScriptPlayTests --multiscene
+        $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame> "${CMAKE_CURRENT_SOURCE_DIR}/Script/Multiscene")
+    set_tests_properties(Cue.Script.Multiscene PROPERTIES TIMEOUT 75)
     add_test(NAME Cue.Script.GamepadPlay COMMAND CueScriptPlayTests --gamepad
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame>)
     set_tests_properties(Cue.Script.GamepadPlay PROPERTIES TIMEOUT 30)
@@ -1109,7 +1165,10 @@ if(WIN32)
 endif()
 
 add_executable(CueEditorApplicationTests Editor/EditorApplicationTests.cpp)
-target_link_libraries(CueEditorApplicationTests PRIVATE Cue.Editor Cue.CpuMemory)
+target_link_libraries(CueEditorApplicationTests PRIVATE Cue.Editor Cue.CpuMemory Cue.SceneRuntime)
+if(WIN32)
+    target_link_libraries(CueEditorApplicationTests PRIVATE Cue.Platform.Windows Cue.Foundation.Windows)
+endif()
 add_test(NAME Cue.Editor.Application COMMAND CueEditorApplicationTests)
 add_executable(CueSceneDocumentTests Editor/SceneDocumentTests.cpp)
 target_link_libraries(CueSceneDocumentTests PRIVATE Cue.Editor)
@@ -1121,7 +1180,7 @@ add_test(NAME Cue.Math.Euler COMMAND CueMathEulerTests)
 if(WIN32)
     # Native Close の取消と Object UUID 発行を Dialog 操作なしで検証する
     add_executable(CueEditorUiTests Editor/EditorUiTests.cpp)
-    target_link_libraries(CueEditorUiTests PRIVATE Cue.Editor.Ui imgui::imgui)
+    target_link_libraries(CueEditorUiTests PRIVATE Cue.Editor.Ui Cue.SceneRuntime imgui::imgui)
     add_test(NAME Cue.Editor.Ui COMMAND CueEditorUiTests)
     add_executable(CueWindowsCloseCancellationTests Platform/WindowsCloseCancellationTests.cpp)
     target_link_libraries(CueWindowsCloseCancellationTests PRIVATE Cue.Platform.Windows)

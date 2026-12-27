@@ -36,6 +36,9 @@ struct ColliderComponent final : ecs::IComponentTag
     float halfHeight = 0.5f;
     bool isTrigger = false;
     std::uint8_t layer = 0;
+    // 高速通過を調べる Sensor だけが追加の Sweep を要求する
+    bool continuousTrigger = false;
+    std::uint32_t triggerLayers = ~std::uint32_t{0};
 };
 
 /// @brief 運動の設定。物理バックエンドの Handle は物理 System が所有する

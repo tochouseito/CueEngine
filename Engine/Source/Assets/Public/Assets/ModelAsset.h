@@ -121,6 +121,8 @@ struct ModelAssetHeader final
     std::vector<std::byte> bytes;
     std::uint64_t fileSize = 0;
     std::uint32_t formatVersion = 0;
+    // Cook で追加照会した Skin ヘッダーの Clip 数。静的 Model または未照会なら 0
+    std::uint32_t clipCount = 0;
 };
 
 /// @brief 検証済み Mesh と永続 ID を Model File のバイト列に変換する
@@ -138,7 +140,8 @@ struct ModelAssetHeader final
 [[nodiscard]] Result<ModelData> read_model_asset(IFileSystem &a_files, const Path &a_source);
 
 /// @brief Geometry を読み込まずに、Cook が同じ File の内容を照合できる Header を確認する
-[[nodiscard]] Result<ModelAssetHeader> read_model_asset_header(IFileSystem &a_files, const Path &a_source);
+[[nodiscard]] Result<ModelAssetHeader> read_model_asset_header(IFileSystem &a_files, const Path &a_source,
+                                                               bool a_readClipCount = false);
 
 /// @brief Content 内の Model の LOD 設定だけを更新し、完全な File を原子的に公開する
 /// 同じ Asset を編集する呼出しは呼出側で直列化する

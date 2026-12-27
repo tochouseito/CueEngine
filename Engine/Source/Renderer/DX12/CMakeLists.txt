@@ -53,6 +53,7 @@ add_library(Cue.Renderer.DX12 STATIC
     Private/DX12GpuDiagnostics.cpp
     Private/DX12GpuResourcePool.cpp
     Private/DX12GameUiPass.cpp
+    Private/GameUiText.cpp
     Private/DX12MainFrameGraph.cpp
     Private/DX12MeshPool.cpp
     Private/DX12SceneMaterials.cpp
@@ -79,9 +80,26 @@ add_library(Cue.Renderer.DX12 STATIC
 target_include_directories(Cue.Renderer.DX12 PUBLIC Public)
 target_include_directories(Cue.Renderer.DX12 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/Generated"
     "${CUE_SHADER_SOURCE_DIRECTORY}")
+# 配布 SDK は vcpkg を起動しないため、開発時も同じ Import Library と DLL を一対で指定する
+set(taskTextRoot "${cueInstalledPackages}/x64-windows")
+foreach(taskText IN ITEMS freetype harfbuzz)
+    set(taskSuffix "")
+    if(taskText STREQUAL "freetype")
+        set(taskSuffix "d")
+    endif()
+    add_library(Cue.Text.${taskText} SHARED IMPORTED GLOBAL)
+    set_target_properties(Cue.Text.${taskText} PROPERTIES
+        IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
+        MAP_IMPORTED_CONFIG_DEVELOPMENT Release
+        IMPORTED_IMPLIB_DEBUG "${taskTextRoot}/debug/lib/${taskText}${taskSuffix}.lib"
+        IMPORTED_IMPLIB_RELEASE "${taskTextRoot}/lib/${taskText}.lib"
+        IMPORTED_LOCATION_DEBUG "${taskTextRoot}/debug/bin/${taskText}${taskSuffix}.dll"
+        IMPORTED_LOCATION_RELEASE "${taskTextRoot}/bin/${taskText}.dll"
+        INTERFACE_INCLUDE_DIRECTORIES "${taskTextRoot}/include;${taskTextRoot}/include/harfbuzz")
+endforeach()
 target_link_libraries(Cue.Renderer.DX12
     PUBLIC Cue.Foundation Cue.Assets Cue.Platform Cue.Profiler Cue.Renderer.FrameGraph Cue.Renderer.Passes Cue.Renderer.RHI
-    PRIVATE Cue.Animation Cue.CpuMemory Cue.Foundation.Windows Cue.Jobs Cue.Math Cue.Platform.Windows Cue.RenderData
+    PRIVATE Cue.Text.freetype Cue.Text.harfbuzz Cue.Animation Cue.CpuMemory Cue.Foundation.Windows Cue.Jobs Cue.Math Cue.Platform.Windows Cue.RenderData
         Cue.Renderer.SceneRender
         "$<$<NOT:$<CONFIG:Release>>:Cue.WinPixEventRuntime>" bcrypt d3d12 dxgi dxguid gdi32 user32 version
 )

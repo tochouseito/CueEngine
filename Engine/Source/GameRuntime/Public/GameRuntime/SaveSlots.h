@@ -10,6 +10,7 @@
 #include <Foundation/Path.h>
 #include <Foundation/Result.h>
 #include <Platform/FileSystem.h>
+#include <Script/InputActionMap.h>
 
 namespace cue
 {
@@ -48,6 +49,10 @@ public:
 
     /// @brief 指定したスロットだけを削除する。未保存時は false を返す
     [[nodiscard]] Result<bool> remove(std::uint32_t a_slot);
+
+    /// @brief 進行セーブから隔離された個人の入力設定を扱う。失敗時は利用中の割当を維持する
+    [[nodiscard]] Result<void> input_profile(InputProfileOperation a_operation, std::uint32_t a_player,
+                                             const InputActionMap &a_defaults, InputActionMap &a_current);
 
 private:
     /// @brief 検証済みの保存先を所有する

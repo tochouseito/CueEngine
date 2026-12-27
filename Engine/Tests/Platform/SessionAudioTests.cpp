@@ -23,6 +23,19 @@ int main()
         return 1;
     }
 
+    cue::AudioScene scene;
+    auto &source = scene.emitters.emplace_back();
+    source.clipId = k_clip;
+    source.settings.isSpatial = true;
+    if (!audio->submit_scene(scene).has_value())
+    {
+        return 5;
+    }
+    source.settings.maxDistance = source.settings.minDistance;
+    if (!rejects_argument(audio->submit_scene(scene)))
+    {
+        return 6;
+    }
     // デバイスも読み込み元もない状態で、通常の待機キュー容量を超えて要求を送る
     if (!audio->play(k_clip, AudioBus::Bgm, true).has_value() ||
         !audio->set_volume(AudioBus::Master, 0.5f).has_value())

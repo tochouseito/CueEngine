@@ -125,6 +125,58 @@ public sealed class TestBehaviour : Behaviour
     Assert-CompilerRejects ($native.Replace('SceneRef', 'int')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('SceneRef', 'State')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('[Property("scene", "Scene")]', '').Replace('SceneRef', 'State')) 'CUE281'
+    # 実行中だけの要求を保存対象から外し、ロードと生成で型を取り違えない
+    $scenes = @'
+using Cue;
+[Script("game.Test", "Scene fixture", 1)]
+public sealed class TestBehaviour : Behaviour
+{
+    [Property("scene", "Scene")] private SceneRef room;
+    [Property("actor", "Actor")] private PrefabRef actor;
+    private SceneRequest request;
+    protected override void Start()
+    {
+        request = LoadScene(room);
+        CancelSceneLoad(request);
+        request = SpawnPrefab(actor);
+    }
+    protected override void Update()
+    {
+        if (SceneStatus(request) == SceneLoadState.Ready)
+        {
+            UnloadScene(request);
+            UnloadCurrentScene();
+        }
+    }
+}
+'@
+    [IO.File]::WriteAllText($source, $scenes)
+    [CueRuntime.Compiler]::Compile($source, $generated, 'game.Test', 'TestBehaviour', $contract)
+    $cpp = [IO.File]::ReadAllText($generated)
+    foreach ($fragment in 'cue::ScriptSceneRef m_room', 'cue::ScriptPrefabRef m_actor', 'CueScriptSceneRequest m_request',
+                          'load_scene(m_room)', 'cancel_scene_load(m_request)', 'spawn_prefab(m_actor)',
+                          'scene_status(m_request)', 'cue::ScriptAssetStatus::Ready', 'unload_scene(m_request)',
+                          'unload_current_scene()') {
+        if (!$cpp.Contains($fragment)) {
+            throw "Missing scene operation $fragment"
+        }
+    }
+    Assert-CompilerRejects ($scenes.Replace('SpawnPrefab(actor)', 'SpawnPrefab(room)')) 'CS1503'
+    Assert-CompilerRejects ($scenes.Replace('private SceneRequest', '[Property("request", "Request")] private SceneRequest')) 'CUE281'
+    Assert-CompilerRejects ($native.Replace('[Property("scene", "Scene")]', '').Replace('SceneRef', 'SceneRequest')) 'CUE281'
+    $inputs = Join-Path $PSScriptRoot 'AnimationInputs.cs'
+    [CueRuntime.Compiler]::Compile($inputs, $generated, 'test.AnimationInputs', 'AnimationInputs', $contract)
+    $cpp = [IO.File]::ReadAllText($generated)
+    foreach ($fragment in 'set_animation_float(std::string("Forward")', 'set_animation_int(std::string("Weapon"), 2)',
+                          'set_animation_bool(std::string("Running")', 'set_animation_trigger(std::string("Jump"))',
+                          'reset_animation_trigger(std::string("Jump"))') {
+        if (!$cpp.Contains($fragment)) {
+            throw "Missing animation input $fragment"
+        }
+    }
+    $invalid = [IO.File]::ReadAllText($inputs).Replace('test.AnimationInputs', 'game.Test').Replace('AnimationInputs', 'TestBehaviour')
+    Assert-CompilerRejects ($invalid.Replace('"Weapon", 2', '"Weapon", 2.5f')) 'CS1503'
+    Assert-CompilerRejects ($invalid.Replace('SetAnimationTrigger("Jump")', 'SetAnimationTrigger(1)')) 'CS1503'
     [IO.File]::WriteAllText($source, $valid)
     [IO.File]::WriteAllText($generated, 'hand written')
     try {
@@ -138,7 +190,7 @@ public sealed class TestBehaviour : Behaviour
     if ([IO.File]::ReadAllText($generated) -cne 'hand written') {
         throw 'Manual source changed'
     }
-    Write-Output 'PASS CueRuntime.Compiler (5 valid, 22 diagnostics, overwrite refusal)'
+    Write-Output 'PASS CueRuntime.Compiler (7 valid, 27 diagnostics, overwrite refusal)'
 } finally {
     foreach ($file in $generated, $source) {
         if ([IO.File]::Exists($file)) {

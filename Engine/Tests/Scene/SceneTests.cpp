@@ -1,17 +1,162 @@
 #include <Scene/Scene.h>
 
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include <Foundation/Uuid.h>
+#include <Scene/AnimationControllerFormat.h>
+#include <Scene/Prefab.h>
 #include <Scene/TransformMetadata.h>
 
 #include "SceneFixtures.h"
 
 namespace
 {
+/// @brief 記号と日本語名、全種のパラメーター、2D 点、遷移条件を含む再利用定義を用意する
+cue::AnimationController controller_fixture()
+{
+    using enum cue::AnimationParameterKind;
+    using enum cue::AnimationComparison;
+    cue::AnimationController controller{"57af5a64-931a-48ae-aaae-c7e3bc5ddaab", "移動, 基本: v1=テスト"};
+    controller.entry = 1;
+    controller.parameters = {{"横", Float, -0.25}, {"前進", Float, 0.26}, {"Index", Int, 2147483647.0},
+                             {"Active", Bool, 1.0}, {"Action", Trigger, 0.0}};
+    controller.states = {{"待機"}, {"走る", 1, 1.35f, false, 0, 1, {{1, 0, 0}, {2, 0, 1}, {3, 1, 0}}}};
+    controller.transitions = {{0, 1, 0.125f, -2, false, 0.75f,
+                               {{1, GreaterEqual, 0.5}, {2, NotEqual, -2147483648.0}, {3, Equal, 1}, {4, Equal, 1}}},
+                              {1, 0, 0.1f, 4, true, -1.0f, {{1, Less, 0.25}}}};
+    return controller;
+}
+
+/// @brief 単体形式の精度、入力制限、途中切断、参照違反を確認する
+int test_animation_controller_format()
+{
+    auto controller = controller_fixture();
+    const auto data = cue::serialize_animation_controller(controller);
+    if (!data.has_value() || data.try_value()->find('\n') != std::string::npos)
+    {
+        return __LINE__;
+    }
+    const auto &text = *data.try_value();
+    auto parsed = cue::parse_animation_controller("\xef\xbb\xbf" + text + "\r\n");
+    if (!parsed.has_value() || *parsed.try_value() != controller ||
+        cue::parse_animation_controller(text + ",").has_value() ||
+        cue::parse_animation_controller(text + "\nEXTRA").has_value() ||
+        cue::parse_animation_controller(text.substr(0, text.rfind(','))).has_value() ||
+        cue::parse_animation_controller(std::string(cue::k_maxAnimationControllerBytes + 1, 'A')).has_value())
+    {
+        return __LINE__;
+    }
+    auto detached = controller;
+    detached.transitions[0].conditions[0].parameter = 12;
+    controller.states[1].points[2] = controller.states[1].points[0];
+    if (cue::serialize_animation_controller(detached).has_value() ||
+        cue::serialize_animation_controller(controller).has_value())
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
+/// @brief 再読込後も共有定義と Object 別の再生・マーカー・Layer・IK 設定を区別する
+bool has_shared_controller(const cue::Scene &a_scene)
+{
+    const auto &objects = a_scene.descriptor().objects;
+    if (objects.size() != 2 || !objects[0].mesh || !objects[1].mesh)
+    {
+        return false;
+    }
+    const auto &first = *objects[0].mesh;
+    const auto &second = *objects[1].mesh;
+    return first.controller && first.controller == second.controller && *first.controller == controller_fixture() &&
+           first.animation && first.animation->layers && first.animation->layers->size() == 1 &&
+           first.animation->layers->front().isAdditive && first.animation->layers->front().mask.size() == 2 &&
+           first.animation->rig && first.animation->rig->rootMotion == 0 && first.animation->rig->ankles &&
+           first.animationMarkers.size() == 1 && !second.animation && second.animationMarkers.empty();
+}
+
+/// @brief 同じ内容を別々にロードしても重複して書き出さず、前方参照を解決する
+int test_shared_animation_controller()
+{
+    cue::SceneDescriptor descriptor{1, "8d94c2b1-9b6a-435c-ade7-c01f473c3951", "Controller"};
+    for (const auto id : {"9a00d731-7759-424c-9ade-fd086d624551", "4b33e706-b47f-4867-9776-0c3cca6b2fa2"})
+    {
+        auto &object = descriptor.objects.emplace_back();
+        object.objectId = id;
+        object.name = "Character";
+        auto &mesh = object.mesh.emplace();
+        mesh.assetId = "d2df3714-e31d-4b90-b779-b39c23f550cb";
+        mesh.controller = std::make_shared<const cue::AnimationController>(controller_fixture());
+    }
+    auto &first = *descriptor.objects.front().mesh;
+    auto &animation = first.animation.emplace();
+    animation.layers = std::make_shared<const cue::AnimationLayers>(
+        cue::AnimationLayers{{2, 0.25f, 1.0f, 0.75f, false, true, {0.0f, 1.0f}}});
+    cue::AnimationRig rig;
+    rig.rootMotion = 0;
+    rig.ankles = std::array<std::uint16_t, 2>{3, 6};
+    animation.rig = std::make_shared<const cue::AnimationRig>(rig);
+    first.animationMarkers = {{1, 0.5f, 4}};
+    const auto scene = cue::Scene::create(descriptor);
+    const auto prefab = cue::Prefab::create(descriptor);
+    if (!scene.has_value() || !prefab.has_value() || !has_shared_controller(*scene.try_value()))
+    {
+        return __LINE__;
+    }
+    const auto sceneFile = scene.try_value()->serialize();
+    const auto prefabFile = prefab.try_value()->serialize();
+    if (!sceneFile.has_value() || !sceneFile.try_value()->starts_with("formatVersion=25\n") ||
+        !prefabFile.has_value() || !prefabFile.try_value()->starts_with("prefabVersion=18\n"))
+    {
+        return __LINE__;
+    }
+    auto text = *sceneFile.try_value();
+    const auto offset = text.find("mesh.controller=");
+    const auto loaded = cue::Scene::parse(text);
+    const auto restored = cue::Prefab::parse(*prefabFile.try_value());
+    if (offset == std::string::npos || offset != text.rfind("mesh.controller=") ||
+        !loaded.has_value() || !has_shared_controller(*loaded.try_value()) || !restored.has_value() ||
+        !has_shared_controller(restored.try_value()->objects()))
+    {
+        return __LINE__;
+    }
+    auto legacy = text;
+    legacy.replace(legacy.find("25"), 2, "24");
+    auto legacyPrefab = *prefabFile.try_value();
+    legacyPrefab.replace(legacyPrefab.find("18"), 2, "17");
+    const auto line = text.substr(offset, text.find('\n', offset) - offset + 1);
+    if (cue::Scene::parse(legacy).has_value() || cue::Prefab::parse(legacyPrefab).has_value() ||
+        cue::Scene::parse(text + line).has_value())
+    {
+        return __LINE__;
+    }
+    text.erase(offset, line.size());
+    const auto forward = cue::Scene::parse(text + line);
+    if (cue::Scene::parse(text).has_value() || !forward.has_value() || !has_shared_controller(*forward.try_value()))
+    {
+        return __LINE__;
+    }
+    first.locomotion.emplace();
+    if (cue::Scene::create(descriptor).has_value())
+    {
+        return __LINE__;
+    }
+    first.locomotion.reset();
+    auto changed = controller_fixture();
+    changed.transitions.front().priority = 5;
+    first.controller = std::make_shared<const cue::AnimationController>(changed);
+    if (cue::Scene::create(descriptor).has_value())
+    {
+        return __LINE__;
+    }
+    return 0;
+}
+
 /// @brief 保存 Field の識別子・値の種別・既定値が定義から取得できることを確認する
 int test_transform_metadata()
 {
@@ -319,7 +464,8 @@ int test_text_boundaries()
 /// @brief Scene の形式・値・Serialize を Platform Backend なしで検証する
 int main()
 {
-    for (const auto test : {test_transform_metadata, test_values, test_physics_values, test_collider_dimensions,
+    for (const auto test : {test_animation_controller_format, test_shared_animation_controller,
+                            test_transform_metadata, test_values, test_physics_values, test_collider_dimensions,
                             test_invalid_data, test_large_scene, test_text_boundaries})
     {
         const auto result = test();

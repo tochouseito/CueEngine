@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <list>
 #include <map>
+#include <memory_resource>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -10,6 +12,7 @@
 #include <vector>
 
 #include <Assets/ResourceManager.h>
+#include <Foundation/CpuMemory.h>
 #include <GameRuntime/GameSession.h>
 #include <Jobs/JobSystem.h>
 #include <Scene/Prefab.h>
@@ -31,6 +34,18 @@ class SceneStreaming final
     [[nodiscard]] bool has_startup() const noexcept { return m_startup.has_value(); }
     /// @brief 起動 Scene の解放後、要求順で最初に残った Scene の環境光を返す
     [[nodiscard]] std::optional<RenderAmbientLight> fallback_ambient() const noexcept;
+    /// @brief 環境光と同じ所有元を選び、未設定なら他 Scene の空を継承しない
+    [[nodiscard]] const SceneSkyboxView *active_skybox() const noexcept;
+    /// @brief Play 用に保持中の追加 Scene を、次の更新で破棄しても読める所有値で返す
+    [[nodiscard]] std::vector<LoadedSceneView> loaded_scenes() const;
+    /// @brief 実体化した追加 Scene だけを解決し、破棄予約以降の操作を拒否する
+    [[nodiscard]] std::optional<SceneInstanceHandle> inspect_instance(std::uint64_t a_ticket) const noexcept;
+    /// @brief 描画 ID に対応する公開要求番号を返す。未対応の動的 Prefab は 0
+    [[nodiscard]] std::uint64_t inspect_ticket(SceneInstanceHandle a_instance) const noexcept;
+    /// @brief 現在の世代に対応する追加 Scene の Bake を返す。Worker に渡すときは所有参照を引き継ぐ
+    [[nodiscard]] std::shared_ptr<const std::string> navigation_bake(SceneInstanceHandle a_instance) const noexcept;
+    /// @brief 経路と Animation で同じ公開済み Model を使い、World 更新中にファイルを再読込しない
+    [[nodiscard]] std::shared_ptr<const ModelResource> model(std::string_view a_id) const noexcept;
     /// @brief 公開済みの骨格を共有し、移動と接地の評価中だけ所有権を保持する
     [[nodiscard]] std::shared_ptr<const SkinnedMeshData> skin(std::string_view a_id) const noexcept;
     /// @brief 公開中の Model だけから再生時間を参照し、更新スレッドではロードしない
@@ -42,7 +57,10 @@ class SceneStreaming final
     /// @brief 公開済みの Sprite に対する所有参照を返す。未読込なら空
     [[nodiscard]] std::shared_ptr<const TextureResource> sprite(std::string_view a_id) const noexcept;
     /// @brief 完了した I/O を確認し、構造公開・回収を World 更新前に確定する
-    [[nodiscard]] Result<void> advance(World &a_world, const ScriptSystem &a_scripts);
+    [[nodiscard]] Result<void> advance(World &a_world, ScriptSystem &a_scripts);
+    /// @brief Scene 破棄の直前にだけ、有効な Script へ未通知の終了を届ける
+    [[nodiscard]] static Result<void> end_effects(World &a_world, ScriptSystem &a_scripts,
+                                                  std::optional<SceneInstanceHandle> a_owner = {});
 
   private:
     struct AssetSet final
@@ -50,6 +68,20 @@ class SceneStreaming final
         std::vector<std::shared_ptr<const ModelResource>> models;
         std::vector<std::shared_ptr<const MaterialResource>> materials;
     };
+
+    /// @brief 更新対象を世代付き Handle で追跡し、公開中の定義と取消可能な新要求を独立に所有する
+    struct EffectChange final
+    {
+        EntityHandle target;
+        SceneInstanceHandle owner;
+        std::optional<ResourceRequest> pending;
+        std::shared_ptr<const EffectResource> active;
+    };
+
+    /// @brief 同じ対象の旧要求だけを取り消し、公開中の定義は成功まで変更しない
+    [[nodiscard]] Result<bool> change_effect(EntityHandle a_target, SceneInstanceHandle a_owner, std::string_view a_id);
+    /// @brief 対象の生存と依存資源の転送を確認してから Effect の時刻と上書きをリセットする
+    [[nodiscard]] Result<void> advance_effect_changes(World &a_world, const ScriptSystem &a_scripts);
 
     struct ParsedDefinition final
     {
@@ -70,7 +102,8 @@ class SceneStreaming final
         ResourceRequest file;
         ParsedDefinition definition;
         std::optional<ParseWork> parse;
-        std::vector<ResourceRequest> dependencies;
+        // 依存 I/O はフレームをまたぐ。最終参照を返すまで Asset の予算を占有する
+        std::pmr::vector<ResourceRequest> dependencies{cpu_memory_resource(CpuMemoryUse::Asset)};
         std::size_t dependencyIndex = 0;
         AssetSet assets;
         std::vector<std::shared_ptr<const EffectResource>> effects;
@@ -79,9 +112,28 @@ class SceneStreaming final
         std::optional<Error> error;
         std::uint32_t status = CUE_SCRIPT_ASSET_LOADING;
         std::optional<RenderAmbientLight> ambient;
+        SceneSkyboxView skybox;
+        std::shared_ptr<const Scene> inspectedScene;
+        std::shared_ptr<const std::string> navigationBake;
         bool isPrefab = false;
         bool willUnload = false;
     };
+
+    // 同じ対象・Slot の要求は最新の一件だけ。Owner の世代と描画中の資源は別々に保持する
+    struct VisualChange final
+    {
+        EntityHandle target;
+        SceneInstanceHandle owner;
+        std::int32_t slot = -1;
+        std::uint32_t state = CUE_VISUAL_IDLE;
+        AssetSet active;
+        Request candidate;
+        bool clearing = false;
+    };
+    [[nodiscard]] Result<std::uint32_t> change_visual(EntityHandle a_target, SceneInstanceHandle a_owner,
+        std::int32_t a_slot, std::uint32_t a_operation, std::string_view a_id);
+    [[nodiscard]] Result<void> advance_visuals(World &a_world);
+    [[nodiscard]] Result<bool> publish_visual(VisualChange &a_change, class MeshRendererComponent &a_mesh);
 
     /// @brief I/O を共有し、公開までは要求元の Instance に紐付ける
     [[nodiscard]] Result<std::uint64_t> request(SceneInstanceHandle a_owner, std::string_view a_id, AssetKind a_kind);
@@ -119,12 +171,15 @@ class SceneStreaming final
     ResourceManager &m_assets;
     SceneLoadingConfig m_config;
     std::optional<SceneInstanceHandle> m_startup;
-    bool m_warnedInspector = false;
-    bool m_warnedSkybox = false;
-    bool m_warnedAudio = false;
+    /// @brief 起動 Scene を優先し、破棄後は公開されている非 Prefab のうち最小の要求番号を選ぶ
+    [[nodiscard]] const Request *active_request() const noexcept;
     AssetSet m_startupAssets;
     AssetSet m_published;
-    std::map<std::uint64_t, Request> m_requests;
+    std::pmr::map<std::uint64_t, Request> m_requests{cpu_memory_resource(CpuMemoryUse::Asset)};
+    std::pmr::vector<EffectChange> m_effectChanges{cpu_memory_resource(CpuMemoryUse::Asset)};
+    // prepareAssets は Request のアドレスを照合する。別要求の追加で既存のアドレスを変えない
+    std::pmr::list<VisualChange> m_visualChanges{cpu_memory_resource(CpuMemoryUse::Asset)};
+    bool m_retireVisuals = false;
     // Script の初期化時から描画・音声と同じ定義を再利用し、Frame ごとの再読込を避ける
     std::map<std::string, std::vector<EffectEmitterDesc>, std::less<>> m_effectTemplates;
     struct PreparedAssets final

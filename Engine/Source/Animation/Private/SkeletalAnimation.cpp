@@ -478,10 +478,51 @@ Result<math::floatTransform> root_motion_delta(const SkinnedMeshData &a_skin, co
     }
     const auto &motion = a_frame.motion;
     const auto &playback = a_frame.playback;
-    const auto delta = [&](std::size_t a_clip, double a_origin, double a_speed, bool a_loop)
+    const auto delta = [&](std::size_t a_clip, double a_origin, double a_speed, bool a_loop,
+                           const std::shared_ptr<const AnimationBlendSamples> &a_blend)
     {
         const auto start = a_origin + a_previousSeconds * a_speed;
         const auto end = a_origin + a_seconds * a_speed;
+        if (a_blend)
+        {
+            // 各 Clip の同じ歩行位相の移動量を、姿勢と同じ順序・重みで合成する
+            if (a_clip >= a_skin.clips.size() || !(a_skin.clips[a_clip].durationSeconds > 0.0f))
+            {
+                return result::failure({ErrorCategory::InvalidArgument, "Animation.root_reference_clip"});
+            }
+            math::floatTransform combined;
+            double sum = 0.0;
+            for (const auto &point : *a_blend)
+            {
+                if (point.clip >= a_skin.clips.size())
+                {
+                    return result::failure({ErrorCategory::InvalidArgument, "Animation.root_blend_clip"});
+                }
+                const double ratio = static_cast<double>(a_skin.clips[point.clip].durationSeconds) /
+                                     a_skin.clips[a_clip].durationSeconds;
+                auto step = track_delta(a_skin, *motion.extractedRoot, point.clip, start * ratio, end * ratio, a_loop);
+                if (!step.has_value())
+                {
+                    return step;
+                }
+                if (sum > 0.0)
+                {
+                    const auto weight = static_cast<float>(point.weight / (sum + point.weight));
+                    auto mixed = math::interpolate(combined, *step.try_value(), weight);
+                    if (!mixed.has_value())
+                    {
+                        return mixed;
+                    }
+                    combined = mixed.take_value();
+                }
+                else
+                {
+                    combined = step.take_value();
+                }
+                sum += point.weight;
+            }
+            return result::success(combined);
+        }
         auto change = track_delta(a_skin, *motion.extractedRoot, a_clip, start, end, a_loop);
         if (!change.has_value() || motion.runWeight == 0.0f || motion.walkClip != a_clip)
         {
@@ -500,7 +541,7 @@ Result<math::floatTransform> root_motion_delta(const SkinnedMeshData &a_skin, co
         }
         return math::interpolate(*change.try_value(), *run.try_value(), motion.runWeight);
     };
-    auto movement = delta(playback.clip, playback.startSeconds, playback.speed, playback.isLooping);
+    auto movement = delta(playback.clip, playback.startSeconds, playback.speed, playback.isLooping, motion.blend);
     if (!movement.has_value() || !playback.fromClip || a_previousSeconds >= playback.transitionSeconds)
     {
         return movement;
@@ -509,7 +550,7 @@ Result<math::floatTransform> root_motion_delta(const SkinnedMeshData &a_skin, co
     const auto old = a_frame.hasRuntimeTransition;
     auto previous = a_frame.interruptedPose ? result::success(math::floatTransform{}) :
         delta(*playback.fromClip, old ? a_frame.fromStartSeconds : playback.startSeconds,
-              old ? a_frame.fromSpeed : playback.speed, old ? a_frame.fromLoops : playback.isLooping);
+              old ? a_frame.fromSpeed : playback.speed, old ? a_frame.fromLoops : playback.isLooping, motion.fromBlend);
     if (!previous.has_value())
     {
         return previous;
@@ -648,6 +689,7 @@ Result<void> SkeletalAnimation::sample(std::size_t a_clipIndex, float a_timeSeco
 {
     auto &state = *m_state;
     if (a_clipIndex >= state.clips.size() || !std::isfinite(a_timeSeconds) ||
+        !is_valid_animation_blend(a_motion.blend) || !is_valid_animation_blend(a_motion.fromBlend) ||
         !(a_motion.runWeight >= 0.0f && a_motion.runWeight <= 1.0f) ||
         (a_motion.runWeight > 0.0f && (a_motion.walkClip >= state.clips.size() || a_motion.runClip >= state.clips.size())) ||
         (a_motion.actionLayer && (*a_motion.actionLayer >= a_layers.size() ||
@@ -698,8 +740,37 @@ Result<void> SkeletalAnimation::sample(std::size_t a_clipIndex, float a_timeSeco
         blend.output = {a_output.data(), a_output.size()};
         return blend.Run();
     };
-    const auto runSampling = [&](std::size_t a_index, float a_time, auto &a_context, auto &a_pose)
+    const auto runSampling = [&](std::size_t a_index, float a_time, auto &a_context, auto &a_pose,
+                                 const std::shared_ptr<const AnimationBlendSamples> &a_blend)
     {
+        if (a_blend)
+        {
+            // 基準の Clip 時刻を正規化し、長さの異なる全方向の姿勢を同じ位相で評価する。
+            // 上書き・加算 Layer や IK は合成したベース姿勢に一度だけ適用する
+            const auto duration = state.clips[a_index]->duration();
+            const auto phase = std::clamp(a_time, 0.0f, duration) / duration;
+            double sum = 0.0;
+            for (const auto &point : *a_blend)
+            {
+                if (point.clip >= state.clips.size() ||
+                    !sampleClip(point.clip, phase * state.clips[point.clip]->duration(), a_context,
+                                sum == 0.0 ? a_pose : state.runPose))
+                {
+                    return false;
+                }
+                if (sum > 0.0)
+                {
+                    const auto weight = static_cast<float>(point.weight / (sum + point.weight));
+                    if (!blendPoses(a_pose, state.runPose, weight, state.stridePose))
+                    {
+                        return false;
+                    }
+                    a_pose.swap(state.stridePose);
+                }
+                sum += point.weight;
+            }
+            return true;
+        }
         if (!sampleClip(a_index, a_time, a_context, a_pose))
         {
             return false;
@@ -718,7 +789,7 @@ Result<void> SkeletalAnimation::sample(std::size_t a_clipIndex, float a_timeSeco
         }
         return true;
     };
-    if (!runSampling(a_clipIndex, a_timeSeconds, state.sampling, state.localPose))
+    if (!runSampling(a_clipIndex, a_timeSeconds, state.sampling, state.localPose, a_motion.blend))
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "Animation.sample_pose"});
     }
@@ -731,7 +802,7 @@ Result<void> SkeletalAnimation::sample(std::size_t a_clipIndex, float a_timeSeco
         if (steps.empty())
         {
             if (!runSampling(a_transition->fromClip, a_transition->fromTimeSeconds,
-                             state.transitionSampling, *source))
+                             state.transitionSampling, *source, a_motion.fromBlend))
             {
                 return Result<void>::failure({ErrorCategory::InvalidState, "Animation.sample_transition"});
             }
@@ -753,7 +824,7 @@ Result<void> SkeletalAnimation::sample(std::size_t a_clipIndex, float a_timeSeco
                 const auto duration = static_cast<double>(state.clips[step.clip]->duration());
                 const auto time = step.isLooping ? std::fmod(step.seconds, duration) : (std::min)(step.seconds, duration);
                 if (!runSampling(step.clip, static_cast<float>(time), state.transitionSampling,
-                                 index == 0 ? *source : state.blendedPose))
+                                 index == 0 ? *source : state.blendedPose, step.blend))
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "Animation.interrupt_sample"});
                 }

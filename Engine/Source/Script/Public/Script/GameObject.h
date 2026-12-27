@@ -189,6 +189,9 @@ class GameObject final
     [[nodiscard]] Result<void> play_animation(std::uint16_t a_clip, ScriptAnimationOptions a_options = {}) const;
     /// @brief Inspector で設定した移動アニメーションへ World 空間の速さを渡す
     [[nodiscard]] Result<void> set_animation_speed(float a_speed) const;
+    /// @brief 共有定義を変更せず、この Object の Controller 入力だけを更新する
+    [[nodiscard]] Result<void> set_animation_parameter(std::string_view a_name, CueScriptAnimationParameterKind a_kind,
+                                                       double a_value) const;
     /// @brief Effect を先頭から再生する。Seed と外部パラメーターは維持する
     [[nodiscard]] Result<void> play_effect() const
     {
@@ -236,6 +239,16 @@ class GameObject final
     {
         return control_effect(CUE_SCRIPT_EFFECT_CLEAR, 0.0, a_name);
     }
+    /// @brief 依存資源が揃うまで現在の Effect を保持する
+    [[nodiscard]] Result<void> replace_effect(std::string_view a_assetId) const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_REPLACE, 0.0, a_assetId);
+    }
+    /// @brief 読込中の差し替えを取り消す。未要求の場合は何もしない
+    [[nodiscard]] Result<void> cancel_effect_change() const
+    {
+        return control_effect(CUE_SCRIPT_EFFECT_CANCEL, 0.0);
+    }
     /// @brief Callback 中に現在の表示要求を所有値で取得する
     [[nodiscard]] Result<DisplaySettings> display_settings() const;
     /// @brief Host が次の安全な境界で適用する表示変更を予約する
@@ -250,6 +263,29 @@ class GameObject final
     [[nodiscard]] Result<float> ui_value() const;
     /// @brief Checkbox・Slider・Bar の表示値を 0〜1 の範囲で更新する
     [[nodiscard]] Result<void> set_ui_value(float a_value) const;
+    /// @brief Script 実行中に自身の Agent に操作を伝え、状態番号を返す
+    [[nodiscard]] Result<std::uint32_t> navigation(std::uint32_t a_operation, float a_x = 0, float a_y = 0,
+                                                   float a_z = 0) const;
+    /// @brief 現在の World の UI 文言だけを単一行 UTF-8 で更新する
+    [[nodiscard]] Result<void> set_ui_text(std::string_view a_text) const;
+
+    /// @brief 対象の Light または Line だけを更新する。値が無効なら既存値を保持する
+    [[nodiscard]] Result<void> set_point_light(math::float3 a_color, float a_intensity, float a_range) const;
+    [[nodiscard]] Result<void> set_directional_light(math::float3 a_color, float a_intensity) const;
+    [[nodiscard]] Result<void> set_spot_light(math::float3 a_color, float a_intensity, float a_range,
+                                              float a_inner, float a_outer) const;
+    [[nodiscard]] Result<void> set_line(math::float3 a_start, math::float3 a_end, math::float3 a_color, float a_alpha) const;
+
+    /// @brief 変更対象の現在の世代で非同期要求を開始・取消・照会する。負の Slot 番号を拒否する
+    [[nodiscard]] Result<int> replace_model(const ModelRef &a_model) const;
+    [[nodiscard]] Result<int> model_status() const;
+    [[nodiscard]] Result<int> cancel_model_change() const;
+    [[nodiscard]] Result<int> set_material_slot(int a_slot, const MaterialRef &a_material) const;
+    [[nodiscard]] Result<int> clear_material_slot(int a_slot) const;
+    [[nodiscard]] Result<int> material_slot_status(int a_slot) const;
+    [[nodiscard]] Result<int> cancel_material_slot_change(int a_slot) const;
+    /// @brief 所有 Thread の Callback 中に入力の読込、保存、既定値復元を同期実行する
+    [[nodiscard]] Result<void> input_profile(InputProfileOperation a_operation, std::uint32_t a_player) const;
     /// @brief 個別 Object の線形 RGBA を設定する。空なら Material の値を使う
     [[nodiscard]] Result<void> set_base_color(std::optional<std::array<float, 4>> a_color) const;
     /// @brief 所属 Scene で読込済みの Material を対象へ割り当てる
@@ -416,6 +452,11 @@ class GameObject final
     [[nodiscard]] Result<void> play_sound(std::string_view a_clipId, float a_gain) const;
     /// @brief 実行 Session が所有する Mixer の音量設定を音声サービスへ渡す
     [[nodiscard]] Result<void> set_audio_volume(ScriptAudioBus a_bus, float a_volume) const;
+    /// @brief Callback 中に自身の音源を制御する。割り当てがない場合は失敗する
+    [[nodiscard]] Result<void> control_audio_source(std::uint32_t a_operation, float a_gain = 1.0f) const;
+
+    [[nodiscard]] Result<void> set_visual(const CueScriptVisual &a_visual) const;
+    [[nodiscard]] Result<int> visual_asset(int a_slot, CueScriptReplacement a_operation, std::string_view a_id = {}) const;
     /// @brief 古い ABI の Table を超えて読まず、現在の Asset 操作の利用可否を返す
     [[nodiscard]] bool has_asset_api() const noexcept;
     /// @brief ABI v9 の追加 Table が利用できるかを確認する

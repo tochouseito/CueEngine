@@ -1,4 +1,5 @@
 #include "EditorUiPanels.h"
+#include "MaterialGraph.h"
 
 #include <algorithm>
 #include <array>
@@ -318,7 +319,7 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             const auto material = findMaterial();
             if (material != a_context.materialAssets.end())
             {
-                begin_material_edit(a_context, a_state, *material);
+                begin_material_edit(a_context, a_state, *material, a_actions);
             }
         }
         if (a_asset.kind == EditorAssetKind::Model)
@@ -406,7 +407,7 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
                                               "マテリアルインスペクターを開く###EditMaterial"),
                                 nullptr, false, material != a_context.materialAssets.end()))
             {
-                begin_material_edit(a_context, a_state, *material);
+                begin_material_edit(a_context, a_state, *material, a_actions);
             }
             ImGui::Separator();
         }
@@ -1097,6 +1098,10 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
         [](const MaterialAsset &a_value) { return a_value.source.utf8(); });
     if (material == a_context.materialAssets.end())
     {
+        if (a_context.isPreviewingMaterial)
+        {
+            emit_editor_action(a_actions, EditorActionKind::EndMaterialPreview);
+        }
         a_state.editingMaterial = {};
         return;
     }
@@ -1104,6 +1109,10 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
     PanelScope panel(material_inspector_title(a_context), ImGuiWindowFlags_AlwaysAutoResize, &isOpen);
     if (!isOpen)
     {
+        if (a_context.isPreviewingMaterial)
+        {
+            emit_editor_action(a_actions, EditorActionKind::EndMaterialPreview);
+        }
         a_state.editingMaterial = {};
     }
     if (!panel.is_visible() || !isOpen)
@@ -1120,8 +1129,6 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
     ImGui::Checkbox(a_context.text("Metallic/Roughness (PBR)###UseMetallicRoughness",
                                   "メタリック／ラフネス（PBR）###UseMetallicRoughness"),
                     &a_state.isEditingPbrMaterial);
-    std::optional<MetallicRoughness> metallicRoughness;
-    std::optional<std::string> metallicRoughnessTexture;
     if (a_state.isEditingPbrMaterial)
     {
         ImGui::SliderFloat(a_context.text("Metallic###Metallic", "メタリック###Metallic"),
@@ -1130,23 +1137,41 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
         ImGui::SliderFloat(a_context.text("Roughness###Roughness", "ラフネス###Roughness"),
                            &a_state.materialMetallicRoughness.roughness, 0.0f, 1.0f, "%.3f",
                            ImGuiSliderFlags_AlwaysClamp);
-        metallicRoughness = a_state.materialMetallicRoughness;
-
         draw_material_map(a_context, a_state, a_context.text("Metallic/Roughness Map", "メタリック／ラフネスマップ"),
                           "##MetallicRoughnessMap", TextureColorSpace::Linear, a_state.metallicRoughnessTexture);
-        metallicRoughnessTexture = a_state.metallicRoughnessTexture;
     }
     draw_surface_layers(a_context, a_state);
-    const EditorDisabledScope unchanged(material->baseColor == a_state.materialBaseColor &&
-                                        material->baseColorTexture == a_state.baseColorTexture &&
-                                        material->metallicRoughness == metallicRoughness &&
-                                        material->metallicRoughnessTexture == metallicRoughnessTexture &&
-                                        material->alphaOverride == a_state.materialAlphaOverride &&
-                                        material->surface == a_state.materialSurface);
-    if (ImGui::Button(a_context.text("Apply", "適用")))
+    if (ImGui::CollapsingHeader(a_context.text("Material Graph###Graph", "マテリアルグラフ###Graph")))
+    {
+        draw_material_graph(a_context, a_state);
+    }
+    const auto metallicRoughness =
+        a_state.isEditingPbrMaterial ? std::optional{a_state.materialMetallicRoughness} : std::nullopt;
+    auto metallicRoughnessTexture = a_state.isEditingPbrMaterial ? a_state.metallicRoughnessTexture : std::nullopt;
+    const bool validGraph = validate_material_graph(a_context, a_state);
+    const auto valid = validate_material_inputs(a_context, a_state) && validGraph;
+    const auto unchanged = material->baseColor == a_state.materialBaseColor &&
+                           material->baseColorTexture == a_state.baseColorTexture &&
+                           material->metallicRoughness == metallicRoughness &&
+                           material->metallicRoughnessTexture == metallicRoughnessTexture &&
+                           material->alphaOverride == a_state.materialAlphaOverride &&
+                           material->surface == a_state.materialSurface;
+    if (a_context.isPreviewingMaterial)
+    {
+        if (ImGui::Button(a_context.text("End Preview", "プレビューを終了")))
+        {
+            emit_editor_action(a_actions, EditorActionKind::EndMaterialPreview);
+        }
+        ImGui::SameLine();
+    }
+    const EditorDisabledScope invalid(!valid || unchanged);
+    const bool preview = ImGui::Button(a_context.text("Preview in Scene", "シーンでプレビュー"));
+    ImGui::SameLine();
+    const bool apply = ImGui::Button(a_context.text("Apply", "適用"));
+    if (preview || apply)
     {
         finish_transform_input(a_state, a_actions);
-        emit_editor_action(a_actions, EditorActionKind::SetMaterialProperties);
+        emit_editor_action(a_actions, preview ? EditorActionKind::PreviewMaterial : EditorActionKind::SetMaterialProperties);
         auto &action = a_actions.back();
         action.assetPath = a_state.editingMaterial;
         action.materialBaseColor = a_state.materialBaseColor;
@@ -1159,13 +1184,21 @@ void draw_material_editor(const EditorUiContext &a_context, EditorUiState &a_sta
 }
 } // namespace
 
-void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material)
+void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material,
+                         std::vector<EditorAction> &a_actions)
 {
     if (a_state.editingMaterial.utf8() == a_material.source.utf8())
     {
         ImGui::SetWindowFocus(material_inspector_title(a_context));
         return;
     }
+    // 別のマテリアルを開く時は前の編集内容を描画から取り除く
+    if (a_context.isPreviewingMaterial)
+    {
+        emit_editor_action(a_actions, EditorActionKind::EndMaterialPreview);
+    }
+    a_state.materialNodeOffsets = {};
+    a_state.materialFunction = k_noMaterialInput;
     a_state.editingMaterial = a_material.source;
     a_state.materialBaseColor = a_material.baseColor;
     a_state.baseColorTexture = a_material.baseColorTexture;

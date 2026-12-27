@@ -12,8 +12,10 @@
 
 #include <imgui.h>
 
+#include <Assets/MaterialGraph.h>
 #include <Editor/SceneDocument.h>
 #include <EditorUi/EditorUi.h>
+#include <Navigation/Navigation.h>
 
 namespace cue
 {
@@ -106,9 +108,13 @@ struct EditorUiState
     Path selectedAsset;
     Path previewTable;
     Path editingMaterial;
+    // 式ノードの位置は Material に保存し、マップ一覧の配置と関数の選択だけを UI に保持する
+    std::array<ImVec2, 8> materialNodeOffsets{};
+    std::uint32_t materialFunction = k_noMaterialInput;
     Path editingModelLod;
     std::shared_ptr<const EditorRetargetData> lastRetarget;
     AnimationRetarget retarget;
+    bool isAnimationEditorVisible = false;
     std::vector<ModelLodLevel> modelLodLevels;
     std::array<float, 4> materialBaseColor{};
     MetallicRoughness materialMetallicRoughness;
@@ -165,6 +171,18 @@ struct EditorUiState
     std::array<char, 4096> workspaceDestination{};
     bool shouldOpenWorkspacePopup = false;
     std::array<char, 256> referenceSearch{};
+    struct NavigationPreview final
+    {
+        std::string sceneId;
+        std::string objectId;
+        std::uint64_t revision = 0;
+        bool isPlaying = false;
+        bool restoredBake = false;
+        std::vector<math::float3> edges;
+        std::vector<math::float3> path;
+        std::string error;
+        bool generated = false;
+    } navigationPreview;
     std::string clipboardProject;
     std::optional<std::variant<editorComponentValues, EditorScriptValues>> componentClipboard;
     bool isAssetListVisible = false;
@@ -206,6 +224,7 @@ struct EditorUiState
     bool isPreferencesVisible = false;
     bool shouldFocusPreferences = false;
     bool isSceneLightingVisible = false;
+    bool isAudioMixerVisible = false;
     bool hasScriptRemovalPopup = false;
     /// @brief Scene の切り替えや再読込で破棄する Hierarchy の一時入力
     struct HierarchyInput
@@ -243,6 +262,19 @@ struct EditorUiState
     bool needsSync = true;
     bool hasInvalidRotationInput = false;
     bool isBuildPanelVisible = false;
+    struct GameUiEditorState
+    {
+        bool isVisible = false;
+        int resolution = 0;
+        // ドラッグ中は正本を動かさず、解放時の一回だけ履歴へ送る
+        std::string objectId;
+        std::uint64_t revision = 0;
+        GameUiElement before;
+        GameUiElement next;
+        ImVec2 origin;
+        ImVec2 parentSize;
+        bool isResize = false;
+    } gameUiEditor;
     bool shouldFocusBuildPanel = false;
     /// @brief 収録予定の検索条件と結果。Host の一覧は保持せず、同じ世代に限って行番号を再利用する
     struct AssetPackageInput
@@ -376,6 +408,14 @@ void finish_transform_input(EditorUiState &a_state, std::vector<EditorAction> &a
                             EditorActionKind a_kind = EditorActionKind::CommitTransformEdit);
 /// @brief Inspector の項目名を左列に収め、同じ行の右列へ次の Widget を配置する
 void draw_inspector_field_label(std::string_view a_label);
+/// @brief 選択 Object に共有 Controller を適用、複製または新規作成する要求を発行する
+void draw_controller_reference(const SceneDescriptor &a_scene, const SceneObjectDescriptor &a_object,
+                               const EditorUiContext &a_context, EditorUiState &a_state,
+                               std::vector<EditorAction> &a_actions);
+/// @brief 移動設定の変更要求と現在の Scene から生成した NavMesh の平面図を構築する
+void draw_navigation_inspector(const SceneObjectDescriptor &a_object, const SceneDescriptor &a_scene,
+                               std::uint64_t a_revision, const EditorUiContext &a_context, EditorUiState &a_state,
+                               std::vector<EditorAction> &a_actions, bool a_canEdit);
 /// @brief 数値入力を Enter で確定し、途中の文字列で Scene を更新しない
 [[nodiscard]] bool edit_inspector_scalar(const char *a_label, const char *a_id, float &a_value);
 /// @brief 変更を確定した三成分だけを所有値として呼出側へ戻す
@@ -431,7 +471,8 @@ void draw_asset_package_panel(const EditorUiContext &a_context, EditorUiState &a
 void draw_asset_browser(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions);
 
 /// @brief Asset Browser と Object Inspector から同じ Material の編集用入力を開く
-void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material);
+void begin_material_edit(const EditorUiContext &a_context, EditorUiState &a_state, const MaterialAsset &a_material,
+                         std::vector<EditorAction> &a_actions);
 /// @brief Effect アセットの下書きと独立したプレビューを開く
 void begin_effect_edit(const EditorUiContext &a_context, EditorUiState &a_state, const EffectAsset &a_effect);
 /// @brief 選択ノードの Module Stack と Graph を編集中の値へ反映する
@@ -439,6 +480,9 @@ void draw_effect_modules(const EditorUiContext &a_context, EffectEmitterDesc &a_
 /// @brief Scene の編集状態と分離した Effect 専用 Window の入力を描く
 void draw_effect_editor(const EditorUiContext &a_context, EditorUiState &a_state,
                         std::vector<EditorAction> &a_actions);
+/// @brief Runtime と同じ正規化矩形を複数解像度で編集し、既存の選択・履歴に操作を渡す
+void draw_game_ui_editor(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+                         std::vector<EditorAction> &a_actions);
 /// @brief EffectComponent の選択と Drop を、同じ Catalog の型付き ID で解決する
 [[nodiscard]] bool draw_effect_reference(const EditorUiContext &a_context, EditorUiState &a_state,
                                          std::string &a_assetId, bool a_canEdit);

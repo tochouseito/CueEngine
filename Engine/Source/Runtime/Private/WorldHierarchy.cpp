@@ -238,7 +238,9 @@ Result<void> World::refresh_world_transforms()
     {
         return access;
     }
-    if (m_phase != Phase::Updating || m_isIterating || m_isMutating)
+    // Script の Effect 終了通知は System の確定後に届く。描画への引き渡し前にも同期を許可する
+    const bool canRefresh = m_lifecycle == Lifecycle::Running && (m_phase == Phase::Updating || m_phase == Phase::Idle);
+    if (!canRefresh || m_isIterating || m_isMutating)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "World.refresh_world_transforms"});
     }

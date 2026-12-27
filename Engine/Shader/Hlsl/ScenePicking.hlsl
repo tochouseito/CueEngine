@@ -31,7 +31,7 @@ float4 ps_pick(PickVertex a_input) : SV_Target0
     const float2 uvDy = ddy(a_input.uv);
     if (a_input.materialId != 0)
     {
-        const MaterialRecord material = materials[a_input.materialId];
+        const MaterialRecord material = load_material(a_input.materialId);
         if (material.alphaMode == 1)
         {
             const float alpha = a_input.alphaOverride >= 0 ? a_input.alphaOverride : material.baseColor.a;

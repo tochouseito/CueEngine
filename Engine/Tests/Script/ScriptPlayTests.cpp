@@ -1,15 +1,25 @@
 #include <ScriptPlay/PlayClient.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <thread>
 
 #include <Foundation/GameInput.h>
+#include <Foundation/GamePointer.h>
 #include <Scene/Scene.h>
+#include <Scene/SceneObjectKey.h>
 
+#include "../Support/DebugConnection.h"
 #include "../Support/RotateCubeCamera.h"
+#include "LiveMediaChecks.h"
 
 namespace
 {
@@ -330,6 +340,7 @@ int test_play_logs(const cue::Path &a_executable, const cue::Path &a_fixture)
         return __LINE__;
     }
     auto client = created.take_value();
+    bool delayPoll = true;
     for (const int mode : {13, 14, 13})
     {
         auto scene = make_scene("test.Failure", mode);
@@ -353,7 +364,18 @@ int test_play_logs(const cue::Path &a_executable, const cue::Path &a_fixture)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (!client->view_snapshot() || client->view_snapshot()->tick < 12 || !client->stop().has_value() ||
-            !wait_state(*client, cue::PlayState::Stopped) || client->process_id())
+            !client->stop_trace().requested || !client->stop_trace().sent)
+        {
+            return __LINE__;
+        }
+        if (delayPoll)
+        {
+            // 親の更新が停止期限をまたいでも、先に終了済みの子をタイムアウトと誤認しない
+            std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+            delayPoll = false;
+        }
+        if (!wait_state(*client, cue::PlayState::Stopped) || client->process_id() ||
+            !client->stop_trace().exited || !client->stop_trace().released || !client->stop_trace().pipeClosed)
         {
             return __LINE__;
         }
@@ -750,11 +772,423 @@ int test_debug_wait(const cue::Path &a_executable)
     }
     return 0;
 }
+/// @brief 手作業のサンプルと同じ Scene 本文を使用し、Trigger の間隔や初期姿勢を重複定義しない
+cue::Result<cue::Scene> load_sample_scene(const cue::Path &a_file)
+{
+    std::ifstream file(std::filesystem::u8path(a_file.utf8()), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    return cue::Scene::parse(text);
+}
+
+/// @brief 追加 Scene と高速 Trigger を同じ起動・デバッガー接続・終了経路で検証する
+int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture, const cue::Path &a_root,
+                       bool a_debug, std::string_view a_case)
+{
+    const bool trigger = a_case == "--trigger-crossing";
+    const bool sample = a_case != "--multiscene";
+    auto source = sample ? load_sample_scene(a_root) : make_scene("test.Failure", 51);
+    const auto content = trigger ? a_root.parent() : sample ? a_root.parent().parent() : a_root;
+    auto created = cue::PlayClient::create({a_executable, a_fixture, true, 0, true, {},
+                                           content, a_case == "--game-ui" ? "0e138a08-8c72-4265-9045-5778dacc44e5" : ""});
+    if (!source.has_value() || !created.has_value())
+    {
+        return __LINE__;
+    }
+    auto original = source.try_value()->serialize();
+    auto client = created.take_value();
+    cue::tests::DebugConnection debugger;
+    bool attached = false;
+    const auto wait = [&](const auto &a_predicate)
+    {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(a_case == "--navigation-links" ? 16 : 6);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if ((attached && !debugger.pump()) || !client->poll().has_value() ||
+                client->state() == cue::PlayState::Failed)
+            {
+                break;
+            }
+            if (a_predicate())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::fprintf(stderr, "Play child: %.*s\n", int(client->error().size()), client->error().data());
+        for (const auto &line : client->log_history())
+        {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+        return false;
+    };
+    if (a_debug)
+    {
+        if (!client->start_debug(*source.try_value()).has_value() ||
+            !wait([&] { return client->state() == cue::PlayState::WaitingForDebugger; }) ||
+            !debugger.attach(client->process_id()))
+        {
+            return __LINE__;
+        }
+        attached = true;
+        if (!wait([&] { return client->is_debugger_attached(); }) || !client->continue_debug().has_value())
+        {
+            return __LINE__;
+        }
+    }
+    else if (const auto launched = client->start(*source.try_value()); !launched.has_value())
+    {
+        std::fprintf(stderr, "Start: %s, child: %.*s\n", launched.try_error()->operation.c_str(),
+                     int(client->error().size()), client->error().data());
+        return __LINE__;
+    }
+    const auto finish = [&]
+    {
+        if (!client->stop().has_value() || !wait([&] { return client->state() == cue::PlayState::Stopped; }))
+        {
+            return __LINE__;
+        }
+        const auto after = source.try_value()->serialize();
+        return original.has_value() && after.has_value() && *original.try_value() == *after.try_value() ? 0 : __LINE__;
+    };
+    if (a_case == "--game-ui")
+    {
+        const auto matches = [&](std::string_view a_label, float a_power)
+        {
+            const auto *view = client->view_snapshot();
+            if (!view || view->render.gameUi.size() != 4)
+            {
+                return false;
+            }
+            const auto &widgets = view->render.gameUi;
+            return widgets[0].text == a_label && std::abs(widgets[2].fraction - a_power) < 0.001f &&
+                   std::abs(widgets[3].fraction - a_power) < 0.001f;
+        };
+        if (!wait([&] { return matches("装備なし", 0.6f); }))
+        {
+            return __LINE__;
+        }
+        // Game View の画像以外を除外し、押した直後に外へ移動しても押下点が IPC で届くことを検査する
+        cue::GameInputState input;
+        // フォーカスを取得した Tick は入力のリセット。ホバーが届いた次の Tick から操作する
+        const auto focus = [&]
+        {
+            input.set_captured(true);
+            input.set_pointer(0.5f, 0.445f);
+            return client->submit_input(input.take_frame()).has_value() && wait([&]
+            {
+                const auto *view = client->view_snapshot();
+                return view && view->render.gameUi.size() == 4 && view->render.gameUi[1].isHovered;
+            });
+        };
+        if (!focus())
+        {
+            return __LINE__;
+        }
+        bool equipped = false;
+        float power = 0.6f;
+        for (const auto &area : {std::array{0.0f, 0.0f, 1280.0f, 720.0f}, std::array{160.0f, 0.0f, 960.0f, 720.0f},
+                                std::array{370.0f, 0.0f, 540.0f, 960.0f}})
+        {
+            const auto click = [&](unsigned a_index, float a_fraction)
+            {
+                const auto &rect = client->view_snapshot()->render.gameUi[a_index].rect;
+                const auto point = cue::game_pointer(area[0] + area[2] * (rect[0] + rect[2] * a_fraction),
+                                                     area[1] + area[3] * (rect[1] + 0.5f * rect[3]), area);
+                if (!point || cue::game_pointer(area[0] - 1, area[1], area))
+                {
+                    return false;
+                }
+                input.set_pointer((*point)[0], (*point)[1]);
+                input.set_button(cue::GameMouseButton::Left, true);
+                input.set_pointer(0.02f, 0.01f);
+                input.set_button(cue::GameMouseButton::Left, false);
+                const auto frame = input.take_frame();
+                return client->submit_input(frame).has_value();
+            };
+            equipped = !equipped;
+            const auto *label = equipped ? "剣を装備中" : "装備なし";
+            if (!click(1, 0.5f) || !wait([&] { return matches(label, power); }))
+            {
+                if (const auto *view = client->view_snapshot(); view && view->render.gameUi.size() == 4)
+                {
+                    std::fprintf(stderr, "Expected %s %.3f, got %s %.3f %.3f tick=%llu\n", label, power,
+                                 view->render.gameUi[0].text.c_str(), view->render.gameUi[2].fraction,
+                                 view->render.gameUi[3].fraction, static_cast<unsigned long long>(view->tick));
+                }
+                return __LINE__;
+            }
+            power = equipped ? 0.75f : 0.25f;
+            if (!click(2, power) || !wait([&] { return matches(label, power); }))
+            {
+                return __LINE__;
+            }
+        }
+        return finish();
+    }
+    if (a_case == "--scene-lifecycle")
+    {
+        // 起動時の環境、Room の環境、カメラなしの状態を順に確認する
+        if (!wait([&]
+            {
+                const auto *view = client->view_snapshot();
+                if (!view || !view->hasStartupScene || !view->render.ambientLight ||
+                    view->render.ambientLight->intensity != 0.25f || !view->render.camera ||
+                    view->render.pointLights.size() != 1 || view->render.pointLights.front().range != 4.0f ||
+                    // StartCube の Scale は 0.5。線は World 座標で届き、光源の範囲には Scale が掛からない
+                    view->render.lines.size() != 1 || view->render.lines.front().start.y != -0.5f)
+                {
+                    return false;
+                }
+                // Script の通知に加えて、描画へ渡る Model と上書きした Slot の内容も確認する
+                return std::ranges::any_of(view->render.objects, [](const auto &a_object)
+                {
+                    return a_object.meshId == "21f20640-188e-4212-ba01-43431bd4fa9e" &&
+                           a_object.materialSlotOverrides.size() == 1 &&
+                           a_object.materialSlotOverrides.front().materialAssetId == "2dfa128d-1459-4817-815c-ad0566bce595";
+                });
+            }) || !wait([&]
+            {
+                const auto *view = client->view_snapshot();
+                return view && !view->hasStartupScene && view->loadedScenes.size() == 1 && view->render.camera &&
+                       view->render.pointLights.empty() && view->render.lines.empty() &&
+                       view->loadedScenes.front().definition->descriptor().skybox && view->render.ambientLight &&
+                       view->render.ambientLight->intensity == 0.75f;
+            }) || !wait([&]
+            {
+                const auto *view = client->view_snapshot();
+                return view && !view->hasStartupScene && view->loadedScenes.empty() && !view->render.camera &&
+                       !view->render.ambientLight && view->render.objects.empty();
+            }))
+        {
+            return __LINE__;
+        }
+        // 描画 Snapshot と通知は別の IPC パケット。最終フレームの受信直後にも残りの通知を回収する
+        if (!wait([&]
+            {
+                const auto history = client->log_history();
+                return std::ranges::count_if(history, [](const auto &a_line)
+                {
+                    return a_line.find("M26 Effect SceneDestroyed") != std::string::npos;
+                }) >= 3 && std::ranges::any_of(history, [](const auto &a_line)
+                {
+                    return a_line.find("M26 Visual cleared") != std::string::npos;
+                });
+            }))
+        {
+            return __LINE__;
+        }
+        const auto logs = client->log_history();
+        std::size_t count = 0;
+        std::size_t visualCount = 0;
+        constexpr std::array visualSequence{"M26 Visual cancelled", "M26 Visual model", "M26 Visual painted",
+                                            "M26 Visual cleared"};
+        constexpr std::array sequence{"M26 Effect Cancelled", "M26 Effect Replaced", "M26 Effect Completed",
+                                      "M26 Effect SceneDestroyed"};
+        for (const auto &line : logs)
+        {
+            if (line.find("M26 Visual ") != std::string::npos)
+            {
+                if (visualCount == visualSequence.size() || line.find(visualSequence[visualCount]) == std::string::npos)
+                {
+                    return __LINE__;
+                }
+                ++visualCount;
+            }
+            if (line.find("M26 Effect ") != std::string::npos)
+            {
+                if (line.find(sequence[count % sequence.size()]) == std::string::npos)
+                {
+                    return __LINE__;
+                }
+                ++count;
+            }
+        }
+        return count == sequence.size() * 3 && visualCount == visualSequence.size() ? finish() : __LINE__;
+    }
+    if (a_case == "--navigation-links")
+    {
+        const auto &objects = source.try_value()->descriptor().objects;
+        const auto walker = std::ranges::find(objects, "Walker", &cue::SceneObjectDescriptor::name);
+        if (walker == objects.end() || !wait([&]
+        {
+            const auto *view = client->view_snapshot();
+            if (!view || view->loadedScenes.size() != 1 || view->loadedScenes.front().definition->descriptor().name != "Annex")
+            {
+                return false;
+            }
+            const auto pose = std::ranges::find(view->transforms, walker->objectId, &cue::PlayObjectTransform::objectId);
+            if (pose == view->transforms.end() || pose->transform.position.x < 8.8f || pose->transform.position.y < 1.4f)
+            {
+                return false;
+            }
+            // Script からの経路指定は一度だけ。別 Scene の壁による遮断と解除を挟んで上段へ到着したこと
+            constexpr std::array events{"NavigationLinks.requested", "NavigationLinks.blocked",
+                                        "NavigationLinks.open", "NavigationLinks.arrived"};
+            std::size_t next = 0;
+            for (const auto &line : client->log_history())
+            {
+                if (line.find("NavigationLinks.") != std::string::npos)
+                {
+                    if (next == events.size() || !line.ends_with(events[next]))
+                    {
+                        return false;
+                    }
+                    ++next;
+                }
+            }
+            return next == events.size();
+        }))
+        {
+            return __LINE__;
+        }
+        return finish();
+    }
+    if (a_case == "--animation-controller")
+    {
+        return cue::tests::check_animation_controller(*client, wait) ? finish() : __LINE__;
+    }
+    if (a_case == "--locomotion")
+    {
+        return cue::tests::check_locomotion(*client, wait) ? finish() : __LINE__;
+    }
+    if (a_case == "--spatial-audio")
+    {
+        return cue::tests::check_spatial_audio(*client, wait) ? finish() : __LINE__;
+    }
+    if (trigger)
+    {
+        const auto &objects = source.try_value()->descriptor().objects;
+        const auto player = std::ranges::find(objects, "Player", &cue::SceneObjectDescriptor::name);
+        if (player == objects.end() || !wait([&]
+            {
+                const auto *view = client->view_snapshot();
+                if (!view || view->tick < 4)
+                {
+                    return false;
+                }
+                const auto pose = std::ranges::find(view->transforms, player->objectId, &cue::PlayObjectTransform::objectId);
+                // 1 Tick 内の Enter → Exit が二組なら Script が書き込んだ最終値は 4
+                return pose != view->transforms.end() && pose->transform.position.y == 4.0f;
+            }))
+        {
+            return __LINE__;
+        }
+        return finish();
+    }
+    // 同じ Object と Script の UUID が三組重なっても、追加した一組しか操作しない
+    if (!wait([&]
+        {
+            const auto *view = client->view_snapshot();
+            return view && view->hasStartupScene && view->loadedScenes.size() == 2 && view->transforms.size() == 3 &&
+                   !view->render.ambientLight;
+        }))
+    {
+        return __LINE__;
+    }
+    const auto first = cue::make_scene_object_key(client->view_snapshot()->loadedScenes.front().ticket, k_objectId);
+    const auto second = cue::make_scene_object_key(client->view_snapshot()->loadedScenes.back().ticket, k_objectId);
+    const auto setMode = [&](const auto &a_key, double a_mode)
+    {
+        return client->set_property(a_key, k_scriptId, {"mode", cue::ScriptPropertyKind::Number, a_mode});
+    };
+    cue::math::floatTransform pose;
+    pose.position.x = 5;
+    if (!client->set_transform(first, pose).has_value() || !setMode(first, 52).has_value() ||
+        !wait([&]
+        {
+            const auto *view = client->view_snapshot();
+            if (!view || view->transforms.size() != 3)
+            {
+                return false;
+            }
+            // Z は差し替え 1 回と自然終了 1 回を足した結果。別の Cube はどちらも初期姿勢を維持する
+            return std::ranges::all_of(view->transforms, [&](const auto &a_entry)
+            {
+                return a_entry.transform.position == (a_entry.objectId == first ? cue::math::float3{5, 7, 3} :
+                                                                                  cue::math::float3{});
+            });
+        }))
+    {
+        return __LINE__;
+    }
+    if (!setMode(k_objectId, 53).has_value() || !wait([&]
+        {
+            const auto *view = client->view_snapshot();
+            return view && view->loadedScenes.size() == 2 &&
+                cue::make_scene_object_key(view->loadedScenes.front().ticket, k_objectId) == second;
+        }))
+    {
+        return __LINE__;
+    }
+    auto rejectedPose = client->set_transform(first, pose);
+    auto rejectedMode = setMode(first, 52);
+    bool poseAck = false;
+    bool modeAck = false;
+    if (!rejectedPose.has_value() || !rejectedMode.has_value() || !wait([&]
+        {
+            for (const auto &ack : client->take_transform_acknowledgements())
+            {
+                poseAck |= ack.requestId == *rejectedPose.try_value() && !ack.isAccepted;
+            }
+            for (const auto &ack : client->take_acknowledgements())
+            {
+                modeAck |= ack.requestId == *rejectedMode.try_value() && !ack.isAccepted;
+            }
+            return poseAck && modeAck;
+        }))
+    {
+        return __LINE__;
+    }
+    if (!setMode(k_objectId, 54).has_value() || !wait([&]
+        {
+            const auto *view = client->view_snapshot();
+            return view && !view->hasStartupScene && view->loadedScenes.size() == 2 &&
+                   view->loadedScenes.front().definition->descriptor().skybox &&
+                   view->loadedScenes.front().definition->descriptor().skybox->isDiffuseIblEnabled &&
+                   view->loadedScenes.front().definition->descriptor().skybox->isSpecularIblEnabled &&
+                   view->render.ambientLight && view->render.ambientLight->intensity == 0.75f &&
+                   std::ranges::all_of(view->transforms, [](const auto &a_entry)
+                   { return a_entry.transform.position == cue::math::float3{}; });
+        }))
+    {
+        return __LINE__;
+    }
+    return finish();
+}
 } // namespace
 
 /// @brief 同じ Build 構成の実行 File と DLL を受け取り、別 Process 契約を確認する
 int main(int a_count, char **a_arguments)
 {
+    if (a_count == 5 && (std::string_view(a_arguments[1]) == "--multiscene" ||
+                         std::string_view(a_arguments[1]) == "--game-ui" ||
+                         std::string_view(a_arguments[1]) == "--scene-lifecycle" ||
+                         std::string_view(a_arguments[1]) == "--navigation-links" ||
+                         std::string_view(a_arguments[1]) == "--locomotion" ||
+                         std::string_view(a_arguments[1]) == "--animation-controller" ||
+                         std::string_view(a_arguments[1]) == "--spatial-audio" ||
+                         std::string_view(a_arguments[1]) == "--trigger-crossing"))
+    {
+        auto executable = cue::Path::create(a_arguments[2]);
+        auto fixture = cue::Path::create(a_arguments[3]);
+        auto root = cue::Path::create(a_arguments[4]);
+        if (!executable.has_value() || !fixture.has_value() || !root.has_value())
+        {
+            return 2;
+        }
+        for (bool debug : {false, true})
+        {
+            const auto result = test_live_snapshot(*executable.try_value(), *fixture.try_value(), *root.try_value(), debug,
+                                                   a_arguments[1]);
+            if (result)
+            {
+                std::fprintf(stderr, "%s debug=%d failed at line %d\n", a_arguments[1], debug, result);
+                return 1;
+            }
+        }
+        return 0;
+    }
     if (a_count == 4 && (std::string_view{a_arguments[1]} == "--gamepad" ||
                          std::string_view{a_arguments[1]} == "--logs" ||
                          std::string_view{a_arguments[1]} == "--view-timeout"))
