@@ -215,6 +215,7 @@ struct SceneRenderSnapshot final
     std::vector<std::string> objectIds;
     // Game View でのみ合成する Script の確定値
     std::vector<GameUiWidget> gameUi;
+    std::vector<GameUiShape> gameUiShapes;
     // 複数の View が同じ線形色と World 空間のライトを参照する
     std::optional<RenderAmbientLight> ambientLight;
     std::vector<RenderPointLight> pointLights;

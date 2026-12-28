@@ -92,8 +92,14 @@ int main(int a_argc, char **a_argv)
         auto step = [&]() { return game->update(16ms, input.take_frame()).has_value(); };
         CHECK(step());
         auto before = game->snapshot();
-        CHECK(before.has_value() && before.try_value()->gameUi.size() == 4);
-        const auto &widgets = before.try_value()->gameUi;
+        CHECK(before.has_value() && before.try_value()->gameUi.size() == 5);
+        const auto &shapes = before.try_value()->gameUiShapes;
+        CHECK(shapes.size() == 3 && shapes[0].kind == GameUiShapeKind::Rect &&
+              shapes[1].kind == GameUiShapeKind::Outline && shapes[2].kind == GameUiShapeKind::Line &&
+              shapes[2].layer == 2 && shapes[2].color[3] == 1.0f);
+        const auto &style = before.try_value()->gameUi.front().style;
+        CHECK(style && style->radius == 5 && style->borderWidth == 1 && style->background[3] == 0.8f);
+        const auto widgets = std::span{before.try_value()->gameUi}.subspan(1);
         CHECK(widgets[0].text == "装備なし" && widgets[1].kind == GameUiKind::Button &&
               widgets[2].kind == GameUiKind::Slider && widgets[3].kind == GameUiKind::Bar);
 
@@ -128,11 +134,12 @@ int main(int a_argc, char **a_argv)
         };
         CHECK(click(1, 0.5f));
         auto equipped = game->snapshot();
-        CHECK(equipped.has_value() && equipped.try_value()->gameUi[0].text == "剣を装備中");
+        CHECK(equipped.has_value() && equipped.try_value()->gameUi[0].text == "装備中" &&
+              equipped.try_value()->gameUi[1].text == "剣を装備中" && equipped.try_value()->gameUiShapes.size() == 3);
         CHECK(click(2, 0.75f));
         auto power = game->snapshot();
-        CHECK(power.has_value() && std::abs(power.try_value()->gameUi[2].fraction - 0.75f) < 0.0001f &&
-              std::abs(power.try_value()->gameUi[3].fraction - 0.75f) < 0.0001f);
+        CHECK(power.has_value() && std::abs(power.try_value()->gameUi[3].fraction - 0.75f) < 0.0001f &&
+              std::abs(power.try_value()->gameUi[4].fraction - 0.75f) < 0.0001f);
 
         const auto key = [&](GameKey a_key)
         {
@@ -142,13 +149,14 @@ int main(int a_argc, char **a_argv)
         };
         CHECK(key(pass == 2 ? GameKey::J : GameKey::E));
         auto unequipped = game->snapshot();
-        CHECK(unequipped.has_value() && unequipped.try_value()->gameUi[0].text == "装備なし");
+        CHECK(unequipped.has_value() && unequipped.try_value()->gameUi[0].text == "未装備" &&
+              unequipped.try_value()->gameUi[1].text == "装備なし");
         if (pass != 1)
         {
             CHECK(key(pass == 0 ? GameKey::B : GameKey::R));
             CHECK(key(pass == 0 ? GameKey::J : GameKey::E));
             auto rebound = game->snapshot();
-            CHECK(rebound.has_value() && rebound.try_value()->gameUi[0].text == "剣を装備中");
+            CHECK(rebound.has_value() && rebound.try_value()->gameUi[1].text == "剣を装備中");
         }
         CHECK(game->shutdown().has_value());
     }

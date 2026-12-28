@@ -274,6 +274,35 @@ Result<void> FrameGraph::add_pass(std::unique_ptr<FrameGraphPass> a_pass)
     }
 }
 
+Result<void> FrameGraph::reserve_output(std::unique_ptr<FrameGraphPass> a_pass, DisplayRect a_viewport)
+{
+    if (m_buildAttempted || m_outputViewport.width || !a_pass || !a_viewport.width || !a_viewport.height)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "FrameGraph.reserve_output"});
+    }
+    m_outputPass = std::move(a_pass);
+    m_outputViewport = a_viewport;
+    return Result<void>::success();
+}
+
+Result<void> FrameGraph::begin_output()
+{
+    if (m_buildAttempted)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.begin_output"});
+    }
+    if (!m_outputPass)
+    {
+        return Result<void>::success();
+    }
+    auto added = add_pass(std::move(m_outputPass));
+    if (!added.has_value())
+    {
+        m_outputViewport = {};
+    }
+    return added;
+}
+
 /// @brief 外部出力を通常の追加 Pass として所有する
 Result<void> FrameGraph::export_texture2d(std::string a_source, std::string a_destination, QueueType a_queue)
 {
@@ -326,7 +355,7 @@ Result<void> FrameGraph::build(const frameGraphBuildProgress &a_progress)
 /// @brief 各 Pass の生成依頼と Access 宣言から一度だけ Plan を確定する
 Result<void> FrameGraph::build_passes(const frameGraphBuildProgress &a_progress)
 {
-    if (m_buildAttempted || !m_builder || m_passes.empty())
+    if (m_buildAttempted || !m_builder || m_passes.empty() || m_outputPass)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "FrameGraph.build"});
     }

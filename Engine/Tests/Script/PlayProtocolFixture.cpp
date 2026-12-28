@@ -236,6 +236,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             }
             append(payload, 0, 4);
             append(payload, 0, 4); // Game UI
+            append(payload, 0, 4); // 装飾図形なし
             append(payload, 0, 4); // 環境光なし
             const bool hasInvalidLight = module.find(L"bad-view-light-range") != std::wstring::npos;
             const bool hasInvalidPointShadow = module.find(L"bad-view-point-shadow") != std::wstring::npos;

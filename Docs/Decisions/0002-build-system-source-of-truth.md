@@ -49,7 +49,7 @@ CMakeのVisual Studio GeneratorはVisual Studio Projectを生成し、Visual Stu
 | Tests | 通常の開発CMake Projectに含め、3構成でBuildできるようにする。Test実行は明示的なCTest PresetとCIで行う。 |
 | Product | Standalone Runtimeと製品生成経路。Editor/Tools/TestsをShipping Packageの依存閉包に含めない。 |
 
-空のTargetは先行作成しない。Issue #5ではC++20の最小実行TargetとSmoke/Test経路を作り、Editor/Tools/Productは対応機能のIssueで追加する。Testsは通常Buildに含めるが、Visual StudioでのF5ごとに全Testを自動実行しない。Build時間が問題になった場合は計測してTarget選択を見直す。
+空の Target は先行作成しない。Windows 開発環境ではテスト関連の成果物が約 25 GiB を占めたため、通常は Editor、PlayHost と必須の依存先をビルドする。テストは CMake Project に登録したまま既定のビルドから外し、必要な Target だけを明示する。テストの差分リンクは無効にし、Host の設定は維持する。全回帰と Engine のタグ公開では `CueAllTests` をビルドしてから CTest を実行する。
 
 ### 4. 第三者Libraryと将来のPlatform
 

@@ -1009,5 +1009,17 @@
         "file": "Hlsl/GameUi.hlsl",
         "entry": "ps_image",
         "profile": "ps_6_0"
+    },
+    {
+        "id": "4236a8d6-7aa9-49ea-b719-06bbc7850c1b",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "vs_shapes",
+        "profile": "vs_6_0"
+    },
+    {
+        "id": "0be55bb6-c0cf-4345-9d97-ddba00e08a28",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "ps_shapes",
+        "profile": "ps_6_0"
     }
 ]

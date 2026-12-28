@@ -988,7 +988,7 @@ public sealed partial class Compiler
             creation.ArgumentList != null && type.ToDisplayString() == "Cue.State":
             return "m_cueStates.create(" + Arguments(creation.ArgumentList) + ")";
         case ObjectCreationExpressionSyntax creation when creation.Initializer == null &&
-            creation.ArgumentList != null && type.ToDisplayString() is "Cue.Float2" or "Cue.Float3":
+            creation.ArgumentList != null && type.ToDisplayString() is "Cue.Float2" or "Cue.Float3" or "Cue.UIColor" or "Cue.UIStyle":
             return CppType(type, creation) + "{" + Arguments(creation.ArgumentList) + "}";
         default:
             throw Error(expression, "未対応の式です " + expression.Kind());
@@ -1049,7 +1049,12 @@ public sealed partial class Compiler
         var math = MathCall(call, method, emit);
         if (math != null) return math;
         if (ScriptCall(call, method, emit) is string scriptCall) return scriptCall;
-        if (qualified is "Cue.Behaviour.Label" or "Cue.Behaviour.Button" or "Cue.Behaviour.Bar")
+        if (qualified == "Cue.Behaviour.UiDrawLine")
+        {
+            return "ui_draw_line(" + Arguments(call.ArgumentList, emit) + ")";
+        }
+        if (qualified is "Cue.Behaviour.Label" or "Cue.Behaviour.Button" or "Cue.Behaviour.Bar" or
+            "Cue.Behaviour.UiRect" or "Cue.Behaviour.UiRectOutline")
         {
             var args = call.ArgumentList.Arguments;
             if (args.Any(arg => arg.NameColon != null))
@@ -1057,8 +1062,14 @@ public sealed partial class Compiler
                 throw Error(call, "位置引数を指定してください");
             }
             var rect = string.Join(", ", args.Take(4).Select(arg => emit(arg.Expression)));
-            return "ui_" + method.Name.ToLowerInvariant() + "(cue::GameUiRect{" + rect + "}, " +
-                   emit(args[4].Expression) + ")";
+            var native = method.Name switch
+            {
+                "UiRect" => "ui_rect",
+                "UiRectOutline" => "ui_rect_outline",
+                _ => "ui_" + method.Name.ToLowerInvariant()
+            };
+            return native + "(cue::GameUiRect{" + rect + "}, " +
+                   string.Join(", ", args.Skip(4).Select(arg => emit(arg.Expression))) + ")";
         }
         // Object の永続 ID は呼び出す瞬間の Scene Instance と Entity 世代で解決する
         var visual = qualified switch

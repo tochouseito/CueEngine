@@ -394,6 +394,28 @@ class Behaviour
         script::require(game_object().seek_animation(a_seconds));
     }
 
+    /// @brief update 中に装飾を提出する。画像の手前、部品の奥で layer が大きいほど前面。同層は後勝ち
+    void ui_rect(GameUiRect a_rect, UIColor a_color, std::uint32_t a_layer = 0) const
+    {
+        script::require(game_object().draw_ui({CUE_SCRIPT_UI_RECT, {a_rect.x, a_rect.y, a_rect.width, a_rect.height},
+                                               a_color.abi(), 0, a_layer}));
+    }
+
+    /// @brief 内側へ指定した論理画素幅の枠を描く。装飾はクリックを遮らない
+    void ui_rect_outline(GameUiRect a_rect, UIColor a_color, float a_thickness, std::uint32_t a_layer = 0) const
+    {
+        script::require(game_object().draw_ui({CUE_SCRIPT_UI_OUTLINE, {a_rect.x, a_rect.y, a_rect.width, a_rect.height},
+                                               a_color.abi(), a_thickness, a_layer}));
+    }
+
+    /// @brief 左上原点の正規化された両端を結ぶ。画面外へ伸びた部分は表示領域で切り取る
+    void ui_draw_line(math::float2 a_start, math::float2 a_end, UIColor a_color, float a_thickness,
+                      std::uint32_t a_layer = 0) const
+    {
+        script::require(game_object().draw_ui({CUE_SCRIPT_UI_LINE, {a_start.x, a_start.y, a_end.x, a_end.y},
+                                               a_color.abi(), a_thickness, a_layer}));
+    }
+
     /// @brief update で指定した単一行の文字列を、その Tick の Game View に重ねる
     void ui_label(GameUiRect a_rect, std::string_view a_text) const
     {
@@ -410,6 +432,24 @@ class Behaviour
     void ui_bar(GameUiRect a_rect, float a_fraction) const
     {
         (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BAR, a_rect, {}, a_fraction));
+    }
+
+    /// @brief 表示値とともにスタイルを複写し、呼出後の変更から切り離す
+    void ui_label(GameUiRect a_rect, std::string_view a_text, const UIStyle &a_style) const
+    {
+        (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_LABEL, a_rect, a_text, 0, &a_style));
+    }
+
+    /// @brief スタイルを変更しても押下判定は従来の矩形と提出順を維持する
+    [[nodiscard]] bool ui_button(GameUiRect a_rect, std::string_view a_text, const UIStyle &a_style) const
+    {
+        return script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BUTTON, a_rect, a_text, 0, &a_style));
+    }
+
+    /// @brief バーの進捗部はスタイルの fill を使う
+    void ui_bar(GameUiRect a_rect, float a_fraction, const UIStyle &a_style) const
+    {
+        (void)script::require(game_object().submit_game_ui(CUE_SCRIPT_UI_BAR, a_rect, {}, a_fraction, &a_style));
     }
     /// @brief 更新と接触通知では固定 Tick の時間を返す。ほかの Callback ではゼロ
     [[nodiscard]] std::chrono::nanoseconds delta_time() const noexcept

@@ -496,12 +496,16 @@ if(WIN32)
 
     # 旧 Pass 契約による Clear と表示の Barrier および WARP Back Buffer 画素を確認する
     add_executable(CueDX12MainFrameGraphTests Renderer/DX12MainFrameGraphTests.cpp)
-    target_link_libraries(CueDX12MainFrameGraphTests PRIVATE Cue.Renderer.DX12 Cue.Platform.Windows)
+    target_include_directories(CueDX12MainFrameGraphTests PRIVATE ../Source/Renderer/DX12/Private)
+    target_link_libraries(CueDX12MainFrameGraphTests PRIVATE Cue.Renderer.DX12 Cue.RenderData Cue.Platform.Windows)
     target_compile_definitions(CueDX12MainFrameGraphTests PRIVATE
         CUE_TEST_DIAGNOSTICS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/GpuDiagnostics.hlsl"
         CUE_TEST_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/PipelineValidation.hlsl")
     add_test(NAME Cue.Renderer.DX12.MainFrameGraph COMMAND CueDX12MainFrameGraphTests)
     set_tests_properties(Cue.Renderer.DX12.MainFrameGraph PROPERTIES TIMEOUT 20)
+    # 表示解像度ごとに日本語の字形と配置を実際の BackBuffer から読み戻す
+    add_test(NAME Cue.Renderer.DX12.GameUiResolution COMMAND CueDX12MainFrameGraphTests --game-ui)
+    set_tests_properties(Cue.Renderer.DX12.GameUiResolution PROPERTIES TIMEOUT 90)
 
     # 論理 Barrier と Pass を実 Command List に記録し、WARP の転送結果を確認する
     add_executable(CueDX12FrameGraphExecutorTests Renderer/DX12FrameGraphExecutorTests.cpp)
@@ -630,6 +634,7 @@ if(WIN32)
 
     # 製品 Window の表示、状態変更、Close を別 Process から確認する
     add_executable(CueWindowsHostProcessTests Platform/WindowsHostProcessTests.cpp)
+    add_dependencies(CueWindowsHostProcessTests CueWindowsHost)
     target_compile_features(CueWindowsHostProcessTests PRIVATE cxx_std_20)
     target_link_libraries(CueWindowsHostProcessTests PRIVATE user32)
     add_test(NAME Cue.WindowsHost.Process COMMAND CueWindowsHostProcessTests $<TARGET_FILE:CueWindowsHost>)
@@ -1272,7 +1277,7 @@ if(WIN32)
     endif()
     cue_copy_shader_runtime(${taskShaderTests})
     # Manager 単独利用も Host 経由も、実行 File 隣の同じ Font 資源を利用する
-    set(taskFontTests CueImGuiManagerTests CueImGuiDX12BackendTests CueInputLatencyTests
+    set(taskFontTests CueImGuiManagerTests CueImGuiDX12BackendTests CueInputLatencyTests CueDX12MainFrameGraphTests
         CueEditorHostTests CueEditorSceneTests CuePerformanceSettingsIntegrationTests CueHostLoggingTests)
     foreach(taskTarget IN ITEMS CueEditorGameBuildTests CueEditorProjectSwitchTests CueEditorPlayServicesTests
         CueM09FramePacingProbe CueSpikeTimingProbe CueGpuWaitProbe)

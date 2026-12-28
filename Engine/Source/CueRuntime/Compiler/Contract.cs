@@ -64,6 +64,18 @@ namespace Cue
         public State Next, Other;
     }
 
+    // RGBA と部品用の設定は値として提出し、更新後に Script の領域を参照しない
+    public readonly struct UIColor
+    {
+        public UIColor(float r, float g, float b, float a = 1) {}
+    }
+
+    public readonly struct UIStyle
+    {
+        public UIStyle(UIColor background, UIColor text, UIColor border, UIColor fill,
+                       float borderWidth = 0, float radius = 0, float padding = 8, float opacity = 1) {}
+    }
+
     public partial struct Float2
     {
         public float X, Y;
@@ -174,6 +186,12 @@ namespace Cue
         protected void Label(float x, float y, float width, float height, string text) {}
         protected bool Button(float x, float y, float width, float height, string text) => default;
         protected void Bar(float x, float y, float width, float height, float fraction) {}
+        protected void Label(float x, float y, float width, float height, string text, UIStyle style) {}
+        protected bool Button(float x, float y, float width, float height, string text, UIStyle style) => default;
+        protected void Bar(float x, float y, float width, float height, float fraction, UIStyle style) {}
+        protected void UiRect(float x, float y, float width, float height, UIColor color, uint layer = 0) {}
+        protected void UiRectOutline(float x, float y, float width, float height, UIColor color, float thickness, uint layer = 0) {}
+        protected void UiDrawLine(Float2 start, Float2 end, UIColor color, float thickness, uint layer = 0) {}
         protected float UiValue(ObjectRef target) => default;
         protected bool UiPressed(ObjectRef target) => default;
         // 光源の向きと位置は Transform から得る。半角は度、色は線形 RGB

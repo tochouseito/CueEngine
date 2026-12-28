@@ -122,6 +122,11 @@ void trace_upload_write(std::uint64_t a_bytes) noexcept
     s_uploadBytes.fetch_add(a_bytes, std::memory_order_relaxed);
 }
 
+std::uint64_t traced_upload_bytes() noexcept
+{
+    return s_uploadBytes.load(std::memory_order_relaxed);
+}
+
 /// @brief GPU 用コマンドに記録した実データの長さを加算する
 void trace_copy_recorded(std::uint64_t a_bytes) noexcept
 {

@@ -901,16 +901,20 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
             previous = entry.slotId;
         }
     }
-    if (a_snapshot.render.gameUi.size() > k_maxGameUiWidgets ||
-        !std::ranges::all_of(a_snapshot.render.gameUi, [](const GameUiWidget &a_widget)
-        {
-            return a_widget.kind <= GameUiKind::Image && valid_game_ui_rect(a_widget.rect) &&
-                   a_widget.fraction >= 0.0f && a_widget.fraction <= 1.0f &&
-                   a_widget.text.size() <= k_maxGameUiTextBytes && is_valid_utf8_text(a_widget.text) &&
-                   a_widget.text.find_first_of("\r\n") == std::string::npos &&
-                   (a_widget.textureAssetId.empty() || (a_widget.kind == GameUiKind::Image &&
-                                                        is_valid_uuid_text(a_widget.textureAssetId)));
-        }))
+    if (a_snapshot.render.gameUiShapes.size() > k_maxGameUiShapes ||
+        !std::ranges::all_of(a_snapshot.render.gameUiShapes, valid_game_ui_shape) ||
+        a_snapshot.render.gameUi.size() > k_maxGameUiWidgets ||
+        !std::ranges::all_of(
+            a_snapshot.render.gameUi,
+            [](const GameUiWidget &a_widget)
+            {
+                return a_widget.kind <= GameUiKind::Image && valid_game_ui_rect(a_widget.rect) &&
+                       valid_game_ui_style(a_widget) && a_widget.fraction >= 0.0f && a_widget.fraction <= 1.0f &&
+                       a_widget.text.size() <= k_maxGameUiTextBytes && is_valid_utf8_text(a_widget.text) &&
+                       a_widget.text.find_first_of("\r\n") == std::string::npos &&
+                       (a_widget.textureAssetId.empty() ||
+                        (a_widget.kind == GameUiKind::Image && is_valid_uuid_text(a_widget.textureAssetId)));
+            }))
     {
         return false;
     }
@@ -1254,6 +1258,8 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader, const PlayViewSnapshot *a_p
     {
         snapshot.transforms.push_back({a_reader.text(128), a_reader.transform()});
     }
+    const auto readFour = [&]()
+    { return std::array{a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()}; };
     const auto widgets = a_reader.u32();
     if (widgets > k_maxGameUiWidgets)
     {
@@ -1267,12 +1273,30 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader, const PlayViewSnapshot *a_p
         const auto fraction = a_reader.real();
         const auto hover = a_reader.u32();
         auto texture = a_reader.text(36);
-        if (kind > static_cast<std::uint32_t>(GameUiKind::Image) || hover > 1)
+        const auto styled = a_reader.u32();
+        if (kind > static_cast<std::uint32_t>(GameUiKind::Image) || hover > 1 || styled > 1)
         {
             a_reader.valid = false;
         }
         snapshot.render.gameUi.push_back({static_cast<GameUiKind>(kind), rect, std::move(label), fraction, hover == 1,
                                           std::move(texture)});
+        if (styled == 1)
+        {
+            snapshot.render.gameUi.back().style =
+                GameUiStyle{readFour(),      readFour(),      readFour(),      readFour(),
+                            a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()};
+        }
+    }
+    // kind、座標 4、色 4、太さ、重なり順。受信サイズを先に確認してから逐次復元する
+    const auto shapes = a_reader.u32();
+    if (shapes > k_maxGameUiShapes || shapes > (a_reader.size - a_reader.offset) / (11 * sizeof(std::uint32_t)))
+    {
+        a_reader.valid = false;
+    }
+    for (std::uint32_t index = 0; index < shapes && a_reader.valid; ++index)
+    {
+        snapshot.render.gameUiShapes.push_back(
+            {static_cast<GameUiShapeKind>(a_reader.u32()), readFour(), readFour(), a_reader.real(), a_reader.u32()});
     }
     const auto hasAmbientLight = a_reader.u32();
     if (hasAmbientLight > 1)
@@ -3103,6 +3127,13 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "PlayServer.view_size"});
             }
         }
+        const auto writeFour = [&](const std::array<float, 4> &a_values)
+        {
+            for (const auto value : a_values)
+            {
+                payload.real(value);
+            }
+        };
         payload.u32(static_cast<std::uint32_t>(a_snapshot.render.gameUi.size()));
         for (const auto &widget : a_snapshot.render.gameUi)
         {
@@ -3115,6 +3146,28 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             payload.real(widget.fraction);
             payload.u32(widget.isHovered ? 1u : 0u);
             payload.text(widget.textureAssetId);
+            payload.u32(widget.style ? 1u : 0u);
+            if (widget.style)
+            {
+                const auto &style = *widget.style;
+                writeFour(style.background);
+                writeFour(style.text);
+                writeFour(style.border);
+                writeFour(style.fill);
+                payload.real(style.borderWidth);
+                payload.real(style.radius);
+                payload.real(style.padding);
+                payload.real(style.opacity);
+            }
+        }
+        payload.u32(static_cast<std::uint32_t>(a_snapshot.render.gameUiShapes.size()));
+        for (const auto &shape : a_snapshot.render.gameUiShapes)
+        {
+            payload.u32(static_cast<std::uint32_t>(shape.kind));
+            writeFour(shape.geometry);
+            writeFour(shape.color);
+            payload.real(shape.thickness);
+            payload.u32(shape.layer);
         }
         const auto &ambient = a_snapshot.render.ambientLight;
         payload.u32(ambient ? 1u : 0u);

@@ -174,6 +174,8 @@ class ScriptSystem final : public WorldSystem
     void set_physics_services(ScriptPhysicsServices a_physics) noexcept;
     /// @brief World Owner が直近 Tick の表示値を次の Tick まで借用する
     [[nodiscard]] std::span<const GameUiWidget> game_ui() const noexcept;
+    /// @brief 次の更新または再読込まで有効。描画へ渡す前に所有値へ複写する
+    [[nodiscard]] std::span<const GameUiShape> game_ui_shapes() const noexcept;
     /// @brief Owner Thread で次の Update に使う空き枠を指定する。超過分は描画と入力から除外する
     void set_game_ui_capacity(std::size_t a_count) noexcept;
     /// @brief Owner Thread の診断先へ実行継続可能な警告を通知する。診断先の例外を実行失敗にしない

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -62,7 +63,7 @@ struct FrameGraphComposition final
     auto backDesc = a_colorDesc;
     const auto &display = a_config.display;
     const auto viewport = display_viewport(display, backDesc.width, backDesc.height);
-    // ゲームの論理解像度を外部 BackBuffer から分離し、深度や UI も同じ領域で計算する
+    // ゲームの論理解像度を外部 BackBuffer から分離し、深度は 3D 側の寸法で計算する
     const auto extent = display.mode == DisplayMode::Borderless
         ? fit_display(display.width, display.height, display.aspectWidth, display.aspectHeight) : viewport;
     a_colorDesc.width = extent.width;
@@ -106,8 +107,20 @@ struct FrameGraphComposition final
                 return GraphResult::failure(*clearResult.try_error());
             }
         }
-        // Clear、呼出側の追加描画、選択した表示の順に一つの Graph へ所有権を移す
-        // 利用側が追加する描画 Pass を Clear と表示の間へ登録する
+        // 拡大縮小を伴う標準表示だけは UI 直前に変換できるようにする。独自表示は従来どおり最後に置く
+        const bool scalesOutput = !a_config.displayPass && !a_config.displayPassFactory &&
+                                  (extent.width != viewport.width || extent.height != viewport.height);
+        const FrameGraphPass *displayPass = nullptr;
+        if (scalesOutput)
+        {
+            auto transform = std::make_unique<PresentToSwapChainPass>(viewport);
+            displayPass = transform.get();
+            auto reserved = graph->reserve_output(std::move(transform), viewport);
+            if (!reserved.has_value())
+            {
+                return GraphResult::failure(*reserved.try_error());
+            }
+        }
         if (a_config.configure)
         {
             auto configureResult = a_config.configure(*graph, finalColor);
@@ -125,14 +138,17 @@ struct FrameGraphComposition final
                 return GraphResult::failure({ErrorCategory::InvalidState, "create_main_frame_graph.display_factory"});
             }
         }
-        // 指定がなければ標準の全画面表示 Pass を採用する
-        if (!a_config.displayPass)
+        // 出力寸法での追加描画がなければ、予約した表示変換も通常どおり末尾で実行する
+        const bool hasOverlay = graph->output_viewport().width != 0;
+        if (!scalesOutput)
         {
-            a_config.displayPass = std::make_unique<PresentToSwapChainPass>(viewport);
+            if (!a_config.displayPass)
+            {
+                a_config.displayPass = std::make_unique<PresentToSwapChainPass>(viewport);
+            }
+            displayPass = a_config.displayPass.get();
         }
-        // 具体型や名前には依存せず、選択した Pass 自体が最後に残ることを検証する
-        const auto *displayPass = a_config.displayPass.get();
-        auto presentResult = graph->add_pass(std::move(a_config.displayPass));
+        auto presentResult = scalesOutput ? graph->begin_output() : graph->add_pass(std::move(a_config.displayPass));
         if (!presentResult.has_value())
         {
             return GraphResult::failure(*presentResult.try_error());
@@ -145,16 +161,22 @@ struct FrameGraphComposition final
         }
         const auto *plan = graph->plan();
         if (!plan || plan->passes().empty() ||
-            (clearPass && (plan->passes().size() < 2 || graph->pass(plan->passes().front().handle) != clearPass)) ||
-            graph->pass(plan->passes().back().handle) != displayPass)
+            (clearPass && (plan->passes().size() < 2 || graph->pass(plan->passes().front().handle) != clearPass)))
         {
             return GraphResult::failure({ErrorCategory::InvalidState, "create_main_frame_graph.plan"});
         }
         // 表示先は Graphics の BackBuffer 書込みとし、Present への復帰は Graph の終了 Barrier に任せる
-        const auto &display = plan->passes().back();
-        // 最後の Pass が Graphics で Back Buffer に書くことを検証する
+        const auto &passes = plan->passes();
+        const auto output = std::ranges::find_if(passes, [&](const auto &a_pass)
+        {
+            return graph->pass(a_pass.handle) == displayPass;
+        });
+        if (output == passes.end() || (!hasOverlay && output + 1 != passes.end()))
+        {
+            return GraphResult::failure({ErrorCategory::InvalidState, "create_main_frame_graph.plan"});
+        }
         bool writesBackBuffer = false;
-        for (const auto &use : display.uses)
+        for (const auto &use : output->uses)
         {
             if (use.resource.graphId == backBuffer.graphId && use.resource.index == backBuffer.index &&
                 use.access == FrameGraphAccess::Write && use.state == FrameGraphResourceState::RenderTarget)
@@ -162,7 +184,7 @@ struct FrameGraphComposition final
                 writesBackBuffer = true;
             }
         }
-        if (display.queue != QueueType::Graphics || !writesBackBuffer)
+        if (output->queue != QueueType::Graphics || !writesBackBuffer)
         {
             return GraphResult::failure({ErrorCategory::InvalidArgument, "create_main_frame_graph.display"});
         }

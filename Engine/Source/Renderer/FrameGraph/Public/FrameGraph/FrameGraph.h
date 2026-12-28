@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include <Foundation/DisplaySettings.h>
 #include <Foundation/Result.h>
 #include <FrameGraph/FrameGraphBuilder.h>
 #include <FrameGraph/FrameGraphPerformance.h>
@@ -261,6 +262,18 @@ class FrameGraph final
     /// @brief Build 前の Pass を追加し、所有権を Graph へ移す
     [[nodiscard]] Result<void> add_pass(std::unique_ptr<FrameGraphPass> a_pass);
 
+    /// @brief 拡大縮小が必要な Graph の構築中だけ、表示変換を一度だけ予約する
+    [[nodiscard]] Result<void> reserve_output(std::unique_ptr<FrameGraphPass> a_pass, DisplayRect a_viewport);
+
+    /// @brief 予約した表示変換を現在位置に挿入する。以降の合成先は出力側になる
+    [[nodiscard]] Result<void> begin_output();
+
+    /// @brief 表示変換の登録後だけ出力領域を返す。通常の Graph は従来の描画先を使う
+    [[nodiscard]] DisplayRect output_viewport() const noexcept
+    {
+        return m_outputPass ? DisplayRect{} : m_outputViewport;
+    }
+
     /// @brief 指定した位置に名前付き Texture から外部 Texture または FinalColor への出力 Pass を追加する
     /// Build 時点で同一形状・形式の両 Texture が先に宣言されている必要がある
     [[nodiscard]] Result<void> export_texture2d(std::string a_source, std::string a_destination,
@@ -306,6 +319,8 @@ class FrameGraph final
 
     std::unique_ptr<FrameGraphBuilder> m_builder;
     std::vector<std::unique_ptr<FrameGraphPass>> m_passes;
+    std::unique_ptr<FrameGraphPass> m_outputPass;
+    DisplayRect m_outputViewport{};
     std::optional<FrameGraphPlan> m_plan;
     bool m_buildAttempted = false;
     std::uint32_t m_width = 0;

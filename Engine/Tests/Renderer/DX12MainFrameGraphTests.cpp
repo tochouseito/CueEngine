@@ -5,7 +5,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -21,11 +24,17 @@
 #include <DX12/DX12RenderDevice.h>
 #include <DX12/DX12SwapChain.h>
 #include <DX12/DX12ViewManager.h>
+#include <Foundation/GamePointer.h>
 #include <Passes/PresentToSwapChainPass.h>
 #include <Platform/Windows/WindowsPlatform.h>
 #include <Profiler/GpuDiagnostics.h>
 #include <Profiler/TimingTrace.h>
+#include <Profiler/TransferTrace.h>
 #include <RHI/MeshPool.h>
+
+#include "DX12GameUiPass.h"
+#include "GameUiCanvas.h"
+#include "GameUiText.h"
 
 namespace
 {
@@ -1068,7 +1077,8 @@ int run_tests(cue::dx12::AdapterSelection a_adapter)
 bool check_resized_pixels(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12MainFrameGraph &a_graph,
                           cue::dx12::DX12SwapChain &a_swapChain, cue::dx12::DX12CommandPool &a_commandPool,
                           std::uint32_t a_width, std::uint32_t a_height, std::uint32_t a_frameIndex,
-                          bool a_expectsBars = false)
+                          bool a_expectsBars = false,
+                          const std::function<bool(std::span<const std::byte>, unsigned)> &a_verify = {})
 {
     auto *backBuffer = a_swapChain.back_buffer(a_swapChain.current_index());
     if (!backBuffer || !a_swapChain.graphics_queue())
@@ -1136,6 +1146,11 @@ bool check_resized_pixels(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12
         return std::to_integer<int>(pixels[offset]) == 51 && std::to_integer<int>(pixels[offset + 1]) == 102 &&
                std::to_integer<int>(pixels[offset + 2]) == 153 && std::to_integer<int>(pixels[offset + 3]) == 255;
     };
+    if (a_verify)
+    {
+        command.reset();
+        return a_verify(pixels, layout.Footprint.RowPitch) && a_swapChain.present().has_value();
+    }
     // 四隅を検証することで、旧寸法の Viewport／Scissor が残る不具合も検出する
     const auto black = [&](std::size_t a_x)
     {
@@ -1281,8 +1296,333 @@ bool check_resize_messages(ID3D12InfoQueue &a_queue, bool a_checkLeaks)
            configured == 4 && recovered == 3;
 }
 
+/// @brief 文字の内部に 2×2 複製でない画素があり、表示端と入力の半開区間が一致することを確認する
+bool check_ui_pixels(std::span<const std::byte> a_pixels, unsigned a_pitch, cue::DisplayRect a_view,
+                     const cue::GameUiWidget &a_widget, std::span<const std::uint32_t> a_reference)
+{
+    const auto rgb = [&](unsigned a_x, unsigned a_y)
+    {
+        const auto offset = (a_view.y + a_y) * a_pitch + (a_view.x + a_x) * 4;
+        return (std::to_integer<unsigned>(a_pixels[offset]) << 16) |
+               (std::to_integer<unsigned>(a_pixels[offset + 1]) << 8) | std::to_integer<unsigned>(a_pixels[offset + 2]);
+    };
+    const auto inside = [&](unsigned a_x, unsigned a_y)
+    {
+        const auto pointer =
+            cue::game_pointer(float(a_view.x + a_x), float(a_view.y + a_y),
+                              {float(a_view.x), float(a_view.y), float(a_view.width), float(a_view.height)});
+        return pointer && cue::hit_game_ui_button(a_widget, (*pointer)[0], (*pointer)[1]);
+    };
+    unsigned varied = 0;
+    unsigned ink = 0;
+    // 同じ正規化座標を使う各解像度で、ボタンの外側も含めて照合する
+    for (unsigned y = a_view.height / 3; y < a_view.height / 2; ++y)
+    {
+        for (unsigned x = 0; x < a_view.width / 4; ++x)
+        {
+            const auto value = rgb(x, y);
+            const auto expected = a_reference[y * a_view.width + x] & 0xffffffu;
+            if (inside(x, y) != (expected != 0) || value != (expected ? expected : 0x336699u))
+            {
+                std::fprintf(stderr, "UI mismatch %u,%u rgb %06x reference %06x\n", x, y, value, expected);
+                return false;
+            }
+            if ((value >> 16) > 128)
+            {
+                ++ink;
+            }
+            if (x % 2 == 0 && y % 2 == 0 && inside(x, y) && inside(x + 1, y + 1) &&
+                (value != rgb(x + 1, y) || value != rgb(x, y + 1) || value != rgb(x + 1, y + 1)))
+            {
+                ++varied;
+            }
+        }
+    }
+    std::printf("UI %ux%u ink=%u nonuniform=%u bitmapBytes=%zu\n", a_view.width, a_view.height, ink, varied,
+                a_reference.size_bytes());
+    return ink > 50 && varied > 30 && (!a_view.x || a_pixels[a_pitch * (a_view.height / 2)] == std::byte{}) &&
+           (!a_view.y || a_pixels[0] == std::byte{});
+}
+
+/// @brief 720p で全角 16 文字の最後まで表示でき、短い枠の外へ書き込まないことを確認する
+bool check_ui_text(cue::dx12::GameUiText &a_text)
+{
+    const auto canvas = cue::dx12::game_ui_canvas(1280, 720);
+    const auto preview = cue::dx12::game_ui_canvas(1920, 1080, 4.0 / 3);
+    if (preview.fontWidth64 <= preview.fontHeight64 || !a_text.set_pixel_size(canvas.fontWidth64, canvas.fontHeight64))
+    {
+        return false;
+    }
+    const std::array widgets{
+        cue::GameUiWidget{cue::GameUiKind::Label, {0, 0, 336.0f / 960, 0.1f}, "田田田田田田田田田田田田田田田田"}};
+    std::vector<std::uint32_t> pixels;
+    if (!cue::dx12::rasterize_game_ui(widgets, pixels, a_text, canvas).has_value())
+    {
+        return false;
+    }
+    // 15 文字分は正確に 400 画素。整数丸めを累積すると末尾で 5 画素ずれる
+    unsigned ink = 0;
+    for (int y = 0; y < 72; ++y)
+    {
+        for (int x = canvas.padding; x < canvas.padding + 26; ++x)
+        {
+            const auto index = y * canvas.width + x;
+            if (pixels[index] != pixels[index + 400])
+            {
+                return false;
+            }
+            ink += (pixels[index] >> 16 & 255) > 128;
+        }
+    }
+    // 旧パッケージ相当のフォントなしでも GDI で描画できることを確認する
+    cue::dx12::GameUiText fallback;
+    const std::array narrow{cue::GameUiWidget{cue::GameUiKind::Label, {0, 0, 0.1f, 0.1f}, "Long long long label"}};
+    if (!ink || !cue::dx12::rasterize_game_ui(narrow, pixels, fallback, canvas).has_value())
+    {
+        return false;
+    }
+    for (unsigned y = 0; y < 72; ++y)
+    {
+        if (pixels[y * canvas.width + 128])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// @brief 選択枠・中空の照準・敵 3 体の追従マーカーを 3D メッシュなしで作る
+std::vector<cue::GameUiShape> hud_shapes(float a_offset)
+{
+    using Kind = cue::GameUiShapeKind;
+    std::vector<cue::GameUiShape> result{{Kind::Rect, {0.1f, 0.1f, 0.2f, 0.15f}, {1, 0, 0, 0.5f}, 0, 1},
+                                         {Kind::Rect, {-0.1f, 0.1f, 0.3f, 0.15f}, {0, 0, 1, 1}},
+                                         {Kind::Outline, {0.375f, 0.25f, 0.25f, 0.5f}, {1, 1, 1, 1}, 3}};
+    for (const float x : {-1.0f, 1.0f})
+    {
+        for (const float y : {-1.0f, 1.0f})
+        {
+            const auto u = 0.5f + x * 0.05f, v = 0.5f + y * 0.1f;
+            result.push_back({Kind::Line, {u, v, u - x * 0.02f, v}, {0, 1, 1, 1}, 3});
+            result.push_back({Kind::Line, {u, v, u, v - y * 0.04f}, {0, 1, 1, 1}, 3});
+            for (float center : {0.2f, 0.5f, 0.8f})
+            {
+                const float cx = center + a_offset;
+                result.push_back({Kind::Line, {cx + x * 0.04f, 0.85f, cx, 0.85f + y * 0.06f}, {1, 1, 0, 1}, 4});
+            }
+        }
+    }
+    return result;
+}
+
+/// @brief 実際の BackBuffer で透明度、レイヤー、文字、角丸、進捗、移動前後の位置を調べる
+bool check_hud_pixels(std::span<const std::byte> a_bytes, unsigned a_pitch, cue::DisplayRect a_view, float a_offset,
+                      bool a_styled)
+{
+    const auto read = [&](float a_x, float a_y)
+    {
+        const auto i =
+            (a_view.y + unsigned(a_y * a_view.height)) * a_pitch + (a_view.x + unsigned(a_x * a_view.width)) * 4;
+        return std::array{std::to_integer<int>(a_bytes[i]), std::to_integer<int>(a_bytes[i + 1]),
+                          std::to_integer<int>(a_bytes[i + 2])};
+    };
+    const auto matches = [&](float a_x, float a_y, std::array<int, 3> a_expected)
+    {
+        const auto pixel = read(a_x, a_y);
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            if (std::abs(pixel[i] - a_expected[i]) > 2)
+            {
+                std::fprintf(stderr, "HUD %u x %u (%f, %f) got %d %d %d\n", a_view.width, a_view.height, a_x, a_y,
+                             pixel[0], pixel[1], pixel[2]);
+                return false;
+            }
+        }
+        return true;
+    };
+    const std::array clear{51, 102, 153};
+    if (!matches(0.01f, 0.15f, {0, 0, 255}) || !matches(0.15f, 0.15f, {128, 0, 128}) ||
+        !matches(0.25f, 0.15f, {153, 51, 76}) || !matches(0.376f, 0.5f, {255, 255, 255}) ||
+        !matches(0.381f, 0.5f, clear) || !matches(0.5f, 0.5f, clear) || !matches(0.46f, 0.4f, {0, 255, 255}))
+    {
+        return false;
+    }
+    for (const float center : {0.2f, 0.5f, 0.8f})
+    {
+        if (!matches(center + a_offset + 0.02f, 0.82f, {255, 255, 0}) || !matches(center + a_offset, 0.85f, clear) ||
+            (a_offset && !matches(center + 0.02f, 0.82f, clear)))
+        {
+            return false;
+        }
+    }
+    if (!a_styled)
+    {
+        return matches(0.78f, 0.15f, clear);
+    }
+    if (!matches(0.78f, 0.15f, {255, 0, 0}) || !matches(0.9f, 0.15f, {0, 0, 0}) ||
+        !matches(0.86f, 0.15f, a_offset ? std::array{255, 0, 0} : std::array{0, 0, 0}) ||
+        !matches(0.701f, 0.101f, clear) || !matches(0.701f, 0.15f, {0, 0, 255}) ||
+        !matches(0.15f, 0.35f, {70, 202, 167}))
+    {
+        return false;
+    }
+    // 半透明の黒に緑の日本語を重ねる。マスクの内外で文字色と背景色を別々に検証する
+    if (!matches(0.39f, 0.1f, {25, 51, 76}))
+    {
+        return false;
+    }
+    for (unsigned y = a_view.height / 16; y < a_view.height / 7; ++y)
+    {
+        for (unsigned x = a_view.width * 2 / 5; x < a_view.width * 3 / 5; ++x)
+        {
+            if (read((x + 0.5f) / a_view.width, (y + 0.5f) / a_view.height)[1] > 230)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// @brief 既存の論理座標を固定し、フレーム枠・フォント・拡大後の出力を順に検証する
+bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12::DX12RenderDevice &a_device,
+                   cue::dx12::DX12CommandPool &a_pool, cue::dx12::DX12SwapChain &a_swapChain)
+{
+    std::wstring path(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size())
+    {
+        return false;
+    }
+    path.resize(length);
+    cue::dx12::GameUiText text;
+    const auto file =
+        std::filesystem::path(path).parent_path() / "EngineResources/Fonts/NotoSansJP-VariableFont_wght.ttf";
+    if (!text.initialize(file) || !check_ui_text(text))
+    {
+        std::fprintf(stderr, "GameUi font test failed\n");
+        return false;
+    }
+    std::vector<cue::GameUiShape> shapes;
+    std::vector widgets{cue::GameUiWidget{
+        cue::GameUiKind::Button, {124.0f / 1920, 444.0f / 1080, 192.0f / 1920, 60.0f / 1080}, "作戦開始"}};
+    cue::dx12::DX12MainFrameGraphConfig config;
+    config.clearColor = {0.2f, 0.4f, 0.6f, 1.0f};
+    config.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle)
+    {
+        auto output = a_graph.begin_output();
+        if (!output.has_value())
+        {
+            return output;
+        }
+        const auto view = a_graph.output_viewport();
+        return a_graph.add_pass(cue::dx12::make_game_ui_pass(
+            *a_device.device(), view.width ? "BackBuffer" : "FinalColorTexture",
+            [&]() { return cue::dx12::GameUiView{widgets, 0, shapes}; }, []() { return nullptr; }, view));
+    };
+    auto built = cue::dx12::DX12MainFrameGraph::create(a_resources, a_swapChain, std::move(config));
+    if (!built.has_value())
+    {
+        std::fprintf(stderr, "GameUi build: %s\n", built.try_error()->operation.c_str());
+        return false;
+    }
+    auto graph = built.take_value();
+    std::vector<std::uint32_t> pixels;
+    struct Output final
+    {
+        unsigned width, height;
+        int font;
+    };
+    // 論理 960×540 の Borderless。最後の横長出力では左右の余白を UI に含めない
+    constexpr Output sizes[] = {{960, 540, 20},   {1280, 720, 27},  {1366, 768, 28}, {1920, 1080, 40}, {2560, 1440, 53},
+                                {3840, 2160, 80}, {1920, 1080, 40}, {1600, 720, 27}, {1280, 960, 27}};
+    for (auto [width, height, font] : sizes)
+    {
+        const auto view = cue::fit_display(width, height, 16, 9);
+        const auto canvas = cue::dx12::game_ui_canvas(view.width, view.height);
+        if ((canvas.fontWidth64 + 32) / 64 != font || (canvas.fontHeight64 + 32) / 64 != font ||
+            !text.set_pixel_size(canvas.fontWidth64, canvas.fontHeight64) ||
+            !cue::dx12::rasterize_game_ui(widgets, pixels, text, canvas).has_value() ||
+            pixels.size() != view.width * view.height || !graph->resize(a_resources, width, height).has_value())
+        {
+            return false;
+        }
+        const auto verify = [&](std::span<const std::byte> a_bytes, unsigned a_pitch)
+        { return check_ui_pixels(a_bytes, a_pitch, view, widgets.front(), pixels); };
+        // 同じ UI の再表示で別枠の初回転送と一巡後のキャッシュも確認する
+        const unsigned frames = width == 1920 || width == 3840 ? 3u : 1u;
+        for (unsigned frame = 0; frame < frames; ++frame)
+        {
+#if defined(CUE_ENABLE_TRACYX)
+            const auto before = cue::traced_upload_bytes();
+#endif
+            if (!check_resized_pixels(a_device, *graph, a_swapChain, a_pool, width, height, frame % 2, false, verify))
+            {
+                std::fprintf(stderr, "GameUi output: %ux%u frame %u\n", width, height, frame);
+                return false;
+            }
+#if defined(CUE_ENABLE_TRACYX)
+            // 単独実行の Graph で Upload を使うのは UI だけ。変更なしの枠は二巡目に転送しない
+            const auto written = cue::traced_upload_bytes() - before;
+            std::printf("UI frame=%u uploadBytes=%llu\n", frame, static_cast<unsigned long long>(written));
+            if (written != (frame < 2 ? pixels.size() * sizeof(std::uint32_t) : 0))
+            {
+                return false;
+            }
+#endif
+        }
+    }
+    cue::GameUiStyle style{{0, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 0, 0, 1}, 3, 12, 6, 1};
+    for (unsigned h : {720u, 1080u, 1440u, 2160u})
+    {
+        const unsigned w = h * 16 / 9;
+        if (!graph->resize(a_resources, w, h).has_value())
+        {
+            return false;
+        }
+        widgets = {{cue::GameUiKind::Bar, {0.7f, 0.1f, 0.25f, 0.1f}, {}, 0.5f, false, {}, style},
+                   {cue::GameUiKind::Button, {0.375f, 0.05f, 0.25f, 0.1f}, "作戦開始", 0, false, {}, style},
+                   {cue::GameUiKind::Bar, {0.1f, 0.3f, 0.1f, 0.1f}, {}, 1}};
+        widgets[1].style->background[3] = 0.5f;
+        for (unsigned frame = 0; frame < 4; ++frame)
+        {
+            const float offset = frame == 2 ? 0.06f : 0.0f;
+            shapes = hud_shapes(offset);
+            if (frame == 2)
+            {
+                // 進捗と図形の変化だけで画面全体や文字を再転送しない
+                widgets[0].fraction = 0.75f;
+            }
+            if (frame == 3)
+            {
+                widgets.clear();
+            }
+#if defined(CUE_ENABLE_TRACYX)
+            const auto before = cue::traced_upload_bytes();
+#endif
+            if (!check_resized_pixels(
+                    a_device, *graph, a_swapChain, a_pool, w, h, frame % 2, false,
+                    [&](std::span<const std::byte> a_pixels, unsigned a_pitch)
+                    { return check_hud_pixels(a_pixels, a_pitch, {0, 0, w, h}, offset, !widgets.empty()); }))
+            {
+                std::fprintf(stderr, "HUD failed %ux%u frame %u\n", w, h, frame);
+                return false;
+            }
+#if defined(CUE_ENABLE_TRACYX)
+            const auto bytes = cue::traced_upload_bytes() - before;
+            std::printf("HUD %ux%u frame=%u uploadBytes=%llu\n", w, h, frame, static_cast<unsigned long long>(bytes));
+            if (frame >= 2 && (bytes == 0 || bytes > 4096))
+            {
+                return false;
+            }
+#endif
+        }
+    }
+    return graph->shutdown().has_value();
+}
+
 /// @brief WARP 上で連続 Resize、再構築 Callback、GPU 待機と表示画素を一つの寿命で検証する
-int run_resize_tests(cue::dx12::AdapterSelection a_adapter)
+int run_resize_tests(cue::dx12::AdapterSelection a_adapter, bool a_gameUi = false)
 {
     std::fprintf(stderr, "MainFrameGraph resize: create owners\n");
     auto systemResult = cue::create_windows_window_system();
@@ -1345,13 +1685,23 @@ int run_resize_tests(cue::dx12::AdapterSelection a_adapter)
         return 107;
     }
     cue::queueLease queue(queueResult.take_value().release(), [](cue::IQueueContext *a_queue) { delete a_queue; });
-    auto swapResult = cue::dx12::DX12SwapChain::create(resources, std::move(queue), *handleResult.try_value(),
-                                                       {64, 64, 2, DXGI_FORMAT_R8G8B8A8_UNORM, false, true});
+    cue::dx12::DX12SwapChainConfig initial{64, 64, 2, DXGI_FORMAT_R8G8B8A8_UNORM, false, true};
+    if (a_gameUi)
+    {
+        initial.display = {960, 540, 60, cue::DisplayMode::Borderless};
+    }
+    auto swapResult = cue::dx12::DX12SwapChain::create(resources, std::move(queue), *handleResult.try_value(), initial);
     if (!swapResult.has_value())
     {
         return 108;
     }
     auto swapChain = swapResult.take_value();
+    if (a_gameUi)
+    {
+        const bool valid = check_game_ui(resources, *device, *commandPool, *swapChain);
+        const auto stopped = swapChain->shutdown();
+        return valid && stopped.has_value() ? 0 : 133;
+    }
     int configureCount = 0;
     int factoryCount = 0;
     int passCount = 0;
@@ -1614,6 +1964,10 @@ int run_resize_tests(cue::dx12::AdapterSelection a_adapter)
 /// @brief 固定 Main Graph だけで Clear 色を表示できることを確認する
 int main(int a_count, char **a_args)
 {
+    if (a_count == 2 && std::strcmp(a_args[1], "--game-ui") == 0)
+    {
+        return run_resize_tests(cue::dx12::AdapterSelection::Warp, true);
+    }
     const auto adapter = a_count == 2 && std::strcmp(a_args[1], "--hardware") == 0
                              ? cue::dx12::AdapterSelection::HardwareOnly : cue::dx12::AdapterSelection::Warp;
     std::fprintf(stderr, "MainFrameGraph: original graph tests\n");

@@ -25,6 +25,8 @@ public sealed partial class Compiler
         return type?.ToDisplayString() switch
         {
             "Cue.GameObject" => "CueScriptEntity",
+            "Cue.UIColor" => "cue::UIColor",
+            "Cue.UIStyle" => "cue::UIStyle",
             "Cue.ObjectList" => "std::vector<CueScriptEntity>",
             "Cue.RaycastHit" => "std::optional<cue::ScriptRayHit>",
             "Cue.AssetRequest" => "CueScriptAssetRequest",

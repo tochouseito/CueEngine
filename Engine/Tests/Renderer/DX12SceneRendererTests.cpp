@@ -3528,6 +3528,28 @@ bool verify_screen_effects(cue::ISceneRenderer &a_renderer, const Capture &a_sce
     }
     const auto reset = a_scene.color_pixels();
     CHECK(reset.has_value() && *first.try_value() == *reset.try_value());
+
+    // Game View の HUD は 3D の縮小・復元後に合成する。出力 1 画素の線が滲まず Scene にも混入しない
+    post = {};
+    a_snapshot.gameUi.push_back({cue::GameUiKind::Bar, {0, 0, 1.0f / a_game.width, 1}, {}, 1.0f});
+    // 右端は GPU 装飾。内部解像度が半分でも出力の 1 画素を保つ
+    const auto right = a_game.width - 1;
+    a_snapshot.gameUiShapes.push_back(
+        {cue::GameUiShapeKind::Rect, {float(right) / a_game.width, 0, 1.0f / a_game.width, 1}, {1, 0, 0, 1}});
+    for (float scale : {1.0f, 0.5f, 0.75f})
+    {
+        post.renderScale = scale;
+        const auto frame = a_frame++;
+        CHECK(a_renderer.publish_frame(frame, a_snapshot, views).has_value() && a_record(frame));
+        CHECK(check_pixel(a_game.pixel(0, 5), {70, 202, 167, 255}));
+        const auto adjacent = a_scene.pixel(1, 5);
+        CHECK(adjacent.has_value() && check_pixel(a_game.pixel(1, 5), *adjacent.try_value()));
+        CHECK(check_pixel(a_scene.pixel(0, 5), *adjacent.try_value()));
+        CHECK(check_pixel(a_game.pixel(right, 5), {255, 0, 0, 255}));
+        const auto beside = a_scene.pixel(right - 1, 5);
+        CHECK(beside.has_value() && check_pixel(a_game.pixel(right - 1, 5), *beside.try_value()));
+        CHECK(check_pixel(a_scene.pixel(right, 5), *beside.try_value()));
+    }
     return true;
 }
 
@@ -5543,6 +5565,13 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     {
         return a_pixel[1] > a_pixel[2] && a_pixel[2] > a_pixel[0] + 48;
     };
+    // 不正な装飾や色を公開せず、同じ Frame に正しい値を再提出できる
+    hud.gameUiShapes.push_back({cue::GameUiShapeKind::Line, {0, 0, 1, 1}, {1, 0, 0, 1}, -1});
+    CHECK(!renderer->publish_frame(29, hud, {true, true, sideView}).has_value());
+    hud.gameUiShapes.clear();
+    hud.gameUi.front().style.emplace().opacity = 2;
+    CHECK(!renderer->publish_frame(29, hud, {true, true, sideView}).has_value());
+    hud.gameUi.front().style.reset();
     CHECK(renderer->publish_frame(29, hud, {true, true, sideView}).has_value() && record(29));
     const auto sceneWithoutHud = capture.center();
     const auto gameWithHud = secondary.center();

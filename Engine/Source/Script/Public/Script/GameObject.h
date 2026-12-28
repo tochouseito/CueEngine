@@ -51,6 +51,25 @@ struct GameUiRect final
     float height;
 };
 
+/// @brief 表示用 RGBA は各成分 0〜1。透明度は a と部品全体の opacity を乗算する
+struct UIColor final
+{
+    float r = 1, g = 1, b = 1, a = 1;
+
+    /// @brief 外部に C++ オブジェクトのアドレスを渡さず ABI の値へ複写する
+    [[nodiscard]] CueScriptUiColor abi() const noexcept { return {r, g, b, a}; }
+};
+
+/// @brief 複数の部品で再利用できる表示設定。寸法は 960×540 基準の論理画素
+struct UIStyle final
+{
+    UIColor background{0.075f, 0.133f, 0.2f, 1};
+    UIColor text{};
+    UIColor border{};
+    UIColor fill{0.275f, 0.792f, 0.655f, 1};
+    float borderWidth = 0, radius = 0, padding = 8, opacity = 1;
+};
+
 /// @brief 物理 Ray のヒット。Entity の利用時は現在の Callback で resolve する
 struct ScriptRayHit final
 {
@@ -333,7 +352,9 @@ class GameObject final
     /// UTF-8 で 1024 バイトを超える文字列や不正な UTF-8 は登録せずに失敗する
     /// 改行は表示用のコピーだけで空白に置換し、同じ提出位置の連続した警告を抑制する
     [[nodiscard]] Result<bool> submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
-                                              float a_fraction = 0.0f) const;
+                                              float a_fraction = 0.0f, const UIStyle *a_style = nullptr) const;
+    /// @brief update 中だけ装飾を複写する。既存の UI 入力枠には影響しない
+    [[nodiscard]] Result<void> draw_ui(const CueScriptUiShape &a_shape) const;
 
     /// @brief 現在の Simulation 更新の入力を複写する。同じ Callback 中は繰り返して同じ状態を取得できる
     [[nodiscard]] Result<GameInputFrame> input() const;

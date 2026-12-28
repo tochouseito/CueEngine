@@ -12923,10 +12923,13 @@ class SceneRenderer final : public ISceneRenderer
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneRenderer.world_lines"});
             }
-            if (a_snapshot.gameUi.size() > k_maxPresentedGameUiWidgets ||
+            if (a_snapshot.gameUiShapes.size() > k_maxGameUiShapes ||
+                !std::ranges::all_of(a_snapshot.gameUiShapes, valid_game_ui_shape) ||
+                a_snapshot.gameUi.size() > k_maxPresentedGameUiWidgets ||
                 !std::ranges::all_of(a_snapshot.gameUi, [](const GameUiWidget &a_widget)
                 {
                     return a_widget.kind <= GameUiKind::Image && valid_game_ui_rect(a_widget.rect) &&
+                           valid_game_ui_style(a_widget) &&
                            a_widget.fraction >= 0.0f && a_widget.fraction <= 1.0f &&
                            a_widget.text.size() <= k_maxGameUiTextBytes;
                 }))
@@ -13461,23 +13464,7 @@ class SceneRenderer final : public ISceneRenderer
                     return added;
                 }
             }
-            const std::size_t gameView = a_options.hasSecondaryView ? 1u : 0u;
-            added = a_graph.add_pass(dx12::make_game_ui_pass(
-                *m_state->resources->device.device(), a_options.hasSecondaryView ? k_secondaryViewColor
-                                                                                : "FinalColorTexture",
-                [graph, gameView]() -> std::span<const GameUiWidget>
-                {
-                    // Scene View には重ねず、同じ Frame の可視 Game View だけに表示する
-                    return graph->is_visible(gameView) ? std::span{graph->scene->active->snapshot.gameUi}
-                                                       : std::span<const GameUiWidget>{};
-                }, [graph]
-                {
-                    return graph->scene->active->materials.get();
-                }));
-            if (!added.has_value())
-            {
-                return added;
-            }
+            // 主 View に描くデバッグ情報も、製品の表示変換より手前で確定する
             if (a_options.enablePrimaryDebug)
             {
                 added = a_graph.add_pass(std::make_unique<SceneSelectionMaskPass>(graph));
@@ -13497,10 +13484,43 @@ class SceneRenderer final : public ISceneRenderer
                 }
                 if (graph->options.enableShadowAtlas)
                 {
-                    return a_graph.add_pass(std::make_unique<SceneShadowAtlasPreviewPass>(graph));
+                    added = a_graph.add_pass(std::make_unique<SceneShadowAtlasPreviewPass>(graph));
+                    if (!added.has_value())
+                    {
+                        return added;
+                    }
                 }
             }
-            return Result<void>::success();
+            const std::size_t gameView = a_options.hasSecondaryView ? 1u : 0u;
+            // 製品の 3D と出力が異なる場合だけ先に拡大縮小し、文字と画像を表示領域に直接描く
+            if (!a_options.hasSecondaryView)
+            {
+                auto output = a_graph.begin_output();
+                if (!output.has_value())
+                {
+                    return output;
+                }
+            }
+            const auto viewport = a_options.hasSecondaryView ? DisplayRect{} : a_graph.output_viewport();
+            const char *target = a_options.hasSecondaryView ? k_secondaryViewColor
+                                                            : (viewport.width ? "BackBuffer" : "FinalColorTexture");
+            return a_graph.add_pass(dx12::make_game_ui_pass(
+                *m_state->resources->device.device(), target,
+                [graph, gameView]() -> dx12::GameUiView
+                {
+                    // Scene View には重ねず、同じ Frame の可視 Game View だけに表示する
+                    if (!graph->is_visible(gameView))
+                    {
+                        return {};
+                    }
+                    const auto &views = graph->scene->active->views;
+                    const auto aspect = gameView && views.gameWidth && views.gameHeight
+                                            ? double(views.gameWidth) / views.gameHeight
+                                            : 0.0;
+                    const auto &snapshot = graph->scene->active->snapshot;
+                    return {snapshot.gameUi, aspect, snapshot.gameUiShapes};
+                },
+                [graph] { return graph->scene->active->materials.get(); }, viewport));
         }
         catch (const std::bad_alloc &)
         {

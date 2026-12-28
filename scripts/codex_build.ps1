@@ -4,16 +4,29 @@ param(
     [string]$GameProject,
     [string]$GamePlatform,
     [string]$GameArchitecture,
-    [switch]$AppOnly
+    [switch]$AppOnly,
+    [ValidatePattern('^Cue[A-Za-z0-9_.-]+(,Cue[A-Za-z0-9_.-]+)*$')]
+    [string[]]$Target,
+    [switch]$AllTests
 )
 
 $ErrorActionPreference = 'Stop'
+if (($AppOnly -and ($Target -or $AllTests)) -or ($Target -and $AllTests))
+{
+    throw '-AppOnly, -Target and -AllTests cannot be combined'
+}
 . (Join-Path $PSScriptRoot 'vcpkg_environment.ps1')
 $env:VCPKG_ROOT = get_vcpkg_root
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $buildPreset = "windows-vs2026-$($Configuration.ToLowerInvariant())"
 # 明示した Project だけを Configure へ渡す。未指定時は Preset の未選択値を使う
 $configureArguments = @('--preset', 'windows-vs2026')
+# タグ公開時は後続の CTest が全件を実行する。ローカルの通常 Build には持ち越さない
+$releaseTests = $env:GITHUB_ACTIONS -eq 'true' -and $env:CUE_RELEASE_TAG -like 'engine-v*'
+if ($AllTests -or $releaseTests)
+{
+    $configureArguments += '-DBUILD_TESTING=ON'
+}
 if ($PSBoundParameters.ContainsKey('GameProject'))
 {
     if ([string]::IsNullOrWhiteSpace($GameProject))
@@ -49,6 +62,21 @@ try
     if ($AppOnly)
     {
         $buildArguments += @('--target', 'Cue.GameAppPackage')
+    }
+    elseif ($Target)
+    {
+        # pwsh -File でも複数の Target を指定できるようにする
+        $buildArguments += '--target'
+        $buildArguments += $Target -split ','
+    }
+    elseif ($AllTests -or $releaseTests)
+    {
+        $buildArguments += @('--target', 'CueAllTests')
+    }
+    elseif (!$GameProject)
+    {
+        # CueEditorHost から CuePlayHost と CueAssetCooker も依存関係に沿ってビルドする
+        $buildArguments += @('--target', 'CueEditorHost')
     }
     cmake @buildArguments
     exit $LASTEXITCODE

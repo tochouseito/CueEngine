@@ -39,6 +39,39 @@ Inspector や Scene に永続化する参照には ObjectRef、SceneRef、Prefab
 | 表 | HasRow、GetRow | `open_table().find/get`。行名が任意なら HasRow を先に使う。ItemRow は NameKey、Price、Attack、EnemyRow は NameKey、Hp、Attack、AttackIntervalMs、ItemNameRow は Ja、En（省略時は空文字） |
 | 表示・時刻・診断 | DisplayWidth、DisplayHeight、MaxFps、VSync、SetDisplay、DeltaTime、DeltaNanoseconds、UpdateTick、Report | `display_settings/set_display_settings/delta_time/update_tick/report`。秒とナノ秒を区別する。VSync 有効時は Tearing を無効化。Report は重大度とメッセージを渡す |
 
+## 画面上の装飾とスタイル
+
+`Update()` で表示するたびに提出する。矩形は左上の X、Y、幅、高さ、線は始点と終点を
+Game View の左上からの割合で指定する。画面をまたぐ装飾は表示領域でクリップする。
+線幅、角丸、文字の左右余白には 16:9 の 960×540 を基準にした論理画素を使う。
+例えば太さ 2 の線はフル HD で 4 画素、4K で 8 画素に相当する。
+
+| C# | NativeBase | 描画内容 |
+|---|---|---|
+| `UiRect(x, y, w, h, color, layer)` | `ui_rect(rect, color, layer)` | 塗りつぶし矩形 |
+| `UiRectOutline(x, y, w, h, color, thickness, layer)` | `ui_rect_outline(rect, color, thickness, layer)` | 内側へ太さを取る中空の枠 |
+| `UiDrawLine(start, end, color, thickness, layer)` | `ui_draw_line(start, end, color, thickness, layer)` | 2 点を結ぶ線分。長さ 0 は描かない |
+
+画像、装飾、部品の順で重ねる。装飾同士は省略時 0 の `layer` が大きいほど手前で、同じ値なら後から提出したものが手前になる。
+装飾は入力を消費せず、64 件の部品枠と独立して 1 Tick に合計 4,096 件まで提出できる。超過や無効な値は Script エラーになる。
+正規化した RGBA の各成分は 0〜1 で、アルファを省略すると 1 になる。色へのアルファ乗算は Shader が行う。
+
+```csharp
+var accent = new UIColor(0.2f, 0.85f, 1.0f);
+var panel = new UIColor(0.02f, 0.06f, 0.1f, 0.75f);
+var style = new UIStyle(panel, new UIColor(1, 1, 1), accent, accent, 2, 6, 8, 1);
+UiRect(0.05f, 0.05f, 0.3f, 0.15f, panel);
+UiRectOutline(0.05f, 0.05f, 0.3f, 0.15f, accent, 2);
+UiDrawLine(new Float2(0.4f, 0.5f), new Float2(0.46f, 0.5f), accent, 2, 1u);
+Label(0.06f, 0.06f, 0.28f, 0.07f, "シールド", style);
+Bar(0.06f, 0.14f, 0.28f, 0.04f, 0.75f, style);
+```
+
+`UIStyle` の引数は背景色、文字色、枠色、進捗とホバーの色、枠幅、角丸半径、文字の左右余白、部品全体の不透明度の順。
+最後の 4 項目の既定値は 0、0、8、1。`Label`・`Button`・`Bar` の最後に渡す。
+指定がないときは従来の描画を維持する。スタイルが違ってもボタンの判定は従来の矩形のままとする。
+新しい API の利用には Script ABI 30 に対応する SDK、同じ通信版の Editor と PlayHost、再 Cook した製品用 Shader が必要になる。
+
 ## 保存と読込
 
 保存先は `GameSession` の Project ID と用途で分かれる。製品は `CueSaves`、Play は `CuePlaySaves`、

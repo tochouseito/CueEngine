@@ -166,8 +166,18 @@ Result<bool> GameObject::remove_slot(std::uint32_t a_slot) const
     return result.has_value() ? Result<bool>::success(removed != 0) : Result<bool>::failure(*result.try_error());
 }
 
+Result<void> GameObject::draw_ui(const CueScriptUiShape &a_shape) const
+{
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_29 || m_api.structSize < sizeof(CueScriptEngineApi) ||
+        !m_api.draw_ui)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.draw_ui.unavailable"});
+    }
+    return script_result(m_api.draw_ui(m_api.context, &a_shape));
+}
+
 Result<bool> GameObject::submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
-                                        float a_fraction) const
+                                        float a_fraction, const UIStyle *a_style) const
 {
     if (m_api.structSize < offsetof(CueScriptEngineApi, play_sound) || !m_api.game_ui)
     {
@@ -180,6 +190,19 @@ Result<bool> GameObject::submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect,
     const CueScriptUiWidget widget{a_kind, a_rect.x, a_rect.y, a_rect.width, a_rect.height, a_fraction,
                                    borrow(a_text)};
     std::uint32_t activated = 0;
+    if (a_style)
+    {
+        if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_29 || m_api.structSize < sizeof(CueScriptEngineApi) ||
+            !m_api.styled_ui)
+        {
+            return Result<bool>::failure({ErrorCategory::InvalidState, "Script.styled_ui.unavailable"});
+        }
+        const CueScriptUiStyle style{a_style->background.abi(), a_style->text.abi(),  a_style->border.abi(),
+                                     a_style->fill.abi(),       a_style->borderWidth, a_style->radius,
+                                     a_style->padding,          a_style->opacity};
+        auto result = script_result(m_api.styled_ui(m_api.context, &widget, &style, &activated));
+        return result.has_value() ? Result<bool>::success(activated != 0) : Result<bool>::failure(*result.try_error());
+    }
     auto submitted = script_result(m_api.game_ui(m_api.context, &widget, &activated));
     return submitted.has_value() ? Result<bool>::success(activated != 0)
                                  : Result<bool>::failure(*submitted.try_error());

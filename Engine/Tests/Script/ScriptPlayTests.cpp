@@ -869,13 +869,16 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
         const auto matches = [&](std::string_view a_label, float a_power)
         {
             const auto *view = client->view_snapshot();
-            if (!view || view->render.gameUi.size() != 4)
+            if (!view || view->render.gameUi.size() != 5 || view->render.gameUiShapes.size() != 3)
             {
                 return false;
             }
             const auto &widgets = view->render.gameUi;
-            return widgets[0].text == a_label && std::abs(widgets[2].fraction - a_power) < 0.001f &&
-                   std::abs(widgets[3].fraction - a_power) < 0.001f;
+            const auto &line = view->render.gameUiShapes.back();
+            return line.kind == cue::GameUiShapeKind::Line && line.layer == 2 && line.thickness == 2 &&
+                   widgets[0].style && widgets[0].style->radius == 5 && widgets[0].style->background[3] == 0.8f &&
+                   widgets[1].text == a_label && std::abs(widgets[3].fraction - a_power) < 0.001f &&
+                   std::abs(widgets[4].fraction - a_power) < 0.001f;
         };
         if (!wait([&] { return matches("装備なし", 0.6f); }))
         {
@@ -891,7 +894,7 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
             return client->submit_input(input.take_frame()).has_value() && wait([&]
             {
                 const auto *view = client->view_snapshot();
-                return view && view->render.gameUi.size() == 4 && view->render.gameUi[1].isHovered;
+                return view && view->render.gameUi.size() == 5 && view->render.gameUi[2].isHovered;
             });
         };
         if (!focus())
@@ -921,18 +924,18 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
             };
             equipped = !equipped;
             const auto *label = equipped ? "剣を装備中" : "装備なし";
-            if (!click(1, 0.5f) || !wait([&] { return matches(label, power); }))
+            if (!click(2, 0.5f) || !wait([&] { return matches(label, power); }))
             {
-                if (const auto *view = client->view_snapshot(); view && view->render.gameUi.size() == 4)
+                if (const auto *view = client->view_snapshot(); view && view->render.gameUi.size() == 5)
                 {
                     std::fprintf(stderr, "Expected %s %.3f, got %s %.3f %.3f tick=%llu\n", label, power,
-                                 view->render.gameUi[0].text.c_str(), view->render.gameUi[2].fraction,
-                                 view->render.gameUi[3].fraction, static_cast<unsigned long long>(view->tick));
+                                 view->render.gameUi[1].text.c_str(), view->render.gameUi[3].fraction,
+                                 view->render.gameUi[4].fraction, static_cast<unsigned long long>(view->tick));
                 }
                 return __LINE__;
             }
             power = equipped ? 0.75f : 0.25f;
-            if (!click(2, power) || !wait([&] { return matches(label, power); }))
+            if (!click(3, power) || !wait([&] { return matches(label, power); }))
             {
                 return __LINE__;
             }

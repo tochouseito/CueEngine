@@ -22,11 +22,10 @@ CueHub のダウンロードと導入ガイドの公開サイトは [Website](We
 ```powershell
 cmake --preset windows-vs2026
 cmake --build --preset windows-vs2026-debug
-ctest --preset windows-vs2026-debug --output-on-failure
-& 'out/build/windows-vs2026/bin/Debug/CueWindowsHost.exe'
+& 'out/build/windows-vs2026/bin/Debug/CueEditorHost.exe'
 ```
 
-DevelopmentとReleaseは、Build/Test Preset名末尾の`debug`をそれぞれ`development`、`release`に置き換える。実行ファイルは`out/build/windows-vs2026/bin/<Configuration>/`に生成される。`CueWindowsHost` は1280×720のClient Areaを持つWindowを開き、右上の閉じるボタンで終了する。CTestはFoundation、Windows UTF変換、Platform公開Header、Win32 Lifecycle、別ProcessでのWindow表示とCloseを確認する。
+Development と Release は、Build/Test Preset 名末尾の `debug` をそれぞれ `development`、`release` に置き換える。実行ファイルは `out/build/windows-vs2026/bin/<Configuration>/` に生成される。
 
 日常のDebug Buildは次のScriptでも実行できる。`-Configuration Development`または`Release`も指定できる。
 
@@ -34,7 +33,19 @@ DevelopmentとReleaseは、Build/Test Preset名末尾の`debug`をそれぞれ`d
 pwsh -NoProfile -File scripts/codex_build.ps1
 ```
 
-Build Tree、生成されたVisual Studio Project、Test Logは`out/build/windows-vs2026/`以下に置き、Git管理しない。Testは通常BuildのTargetに含まれるが、Buildだけでは自動実行されない。
+通常は `CueEditorHost` と、依存する `CuePlayHost`・`CueAssetCooker` 等だけをビルドする。テストは Visual Studio の個別ビルドや CTest から選べる。既存の成果物は消さないので、テストを実行する前に対応する Target を更新する。
+
+```powershell
+# 必要なテストだけをビルドする。複数の Target はカンマで区切る
+pwsh -NoProfile -File scripts/codex_build.ps1 -Target CueDX12MainFrameGraphTests,CueGameUiSessionTests
+ctest --preset windows-vs2026-debug -R '^Cue\.(Renderer\.DX12\.GameUiResolution|GameUi\.Session)$'
+
+# 全回帰試験を実行するときだけ使用する
+pwsh -NoProfile -File scripts/codex_build.ps1 -AllTests
+ctest --preset windows-vs2026-debug --output-on-failure
+```
+
+`-Target` は CMake の Target 名、`ctest -R` はテスト名を指定する。テスト名と Target 名の対応は [テスト定義](Engine/Tests/CMakeLists.txt) にある。CMake から全件をビルドする場合は `--target CueAllTests` を指定する。Engine のタグ公開では自動的に全件をビルドする。Build Tree とログは `out/build/` 以下に置き、Git 管理しない。
 
 手動の性能調査 Tool は既定で Build しない。`CUE_BUILD_PERFORMANCE_TOOLS=ON` で明示的に追加する。通常の Profiler 統計は常設し、詳細 Trace は `CUE_ENABLE_TIMING_TRACE` で切り替える。Build / 再調査手順と過去の実験部品は [性能調査 Tool](Engine/Tests/Performance/README.md) を参照する。
 
@@ -44,7 +55,8 @@ File 操作は独自の Path / IFile / IFileSystem を使用する。Repository 
 
 ```powershell
 & 'out/build/windows-vs2026/bin/Debug/CueEditorHost.exe'
-ctest --preset windows-vs2026-debug -R 'Cue.EditorHost' --output-on-failure
+pwsh -NoProfile -File scripts/codex_build.ps1 -Target CueWindowsHostProcessTests
+ctest --preset windows-vs2026-debug -R '^Cue\.EditorHost\.NoProject$' --output-on-failure
 ```
 
 `CueEditorHost`は`CueEngine Editor`のWindowを表示し、Closeで終了する。既定構成はUIをMainThreadで構築し、Update／RenderをWorkerで実行する。描画Snapshotの転送は[ImGui Frame転送](Engine/Documents/ImGuiFrameTransfer.md)を参照する。Hostは抽象型の表示PassをGraphの最後へ注入でき、Editor未指定時はImGuiPassを使う。ImGuiManagerがContext、Font、Style、LayoutとWin32入力を所有し、採用FrameのMainThread用CallbackでUIを構築し、その後Update／Renderへ進む。ImGuiPassの定義はEditorHostモジュールに置く。既定UIはタイトル「Test」、本文「TEST」のWindow一つ。依存取得は[ImGui 依存導入](Engine/Documents/ImGuiDependencies.md)、UI契約は[ImGuiManager](Engine/Documents/ImGuiManager.md)、GPU契約は[ImGuiDX12Backend](Engine/Documents/ImGuiDX12Backend.md)、表示は[ImGuiPass](Engine/Documents/ImGuiPass.md)、所有と機能別Issueは[EditorHost](Engine/Documents/EditorHost.md)を参照する。

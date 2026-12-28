@@ -480,6 +480,8 @@ Result<SceneRenderSnapshot> GameSession::snapshot(bool a_includeObjectIds)
     try
     {
         auto &widgets = snapshot.try_value()->gameUi;
+        const auto shapes = m_scripts->game_ui_shapes();
+        snapshot.try_value()->gameUiShapes.assign(shapes.begin(), shapes.end());
         // 更新中の Entity 有効化で予約数が変化しても、IPC の上限を超えない
         const auto available = k_maxGameUiWidgets - (std::min)(k_maxGameUiWidgets, widgets.size());
         if (ui.size() > available && !m_warnedUiCapacity)

@@ -49,12 +49,13 @@ void append_matrix(std::string &a_text, const char *a_name, const std::optional<
     a_text += '\n';
 }
 
-/// @brief 製品の FinalColor を明示された一枚だけ取得する
+/// @brief 製品の UI 合成後の Color を明示された一枚だけ取得する
 class AppValidationCapturePass final : public FrameGraphPass
 {
 public:
     /// @brief Host が GPU 完了まで保つ撮影状態を借用する
-    explicit AppValidationCapturePass(AppValidationImage &a_image) : m_image(a_image)
+    AppValidationCapturePass(AppValidationImage &a_image, bool a_useOutput)
+        : m_image(a_image), m_useOutput(a_useOutput)
     {
     }
 
@@ -70,10 +71,10 @@ public:
         return QueueType::Graphics;
     }
 
-    /// @brief 先行描画が生成する FinalColor の Handle を取得する
+    /// @brief 拡大後に UI を合成した場合は表示先から取得する
     Result<void> setup(FrameGraphBuilder &a_builder) override
     {
-        auto color = a_builder.get_texture("FinalColorTexture");
+        auto color = a_builder.get_texture(m_useOutput ? "BackBuffer" : "FinalColorTexture");
         if (!color.has_value())
         {
             return Result<void>::failure(*color.try_error());
@@ -142,6 +143,7 @@ public:
 private:
     AppValidationImage &m_image;
     FrameGraphResourceHandle m_color;
+    bool m_useOutput;
 };
 } // namespace
 
@@ -289,7 +291,7 @@ Result<void> sample_app_gpu(AppValidationMetrics &a_metrics, const WindowsHost &
 
 Result<void> add_app_validation_capture(FrameGraph &a_graph, AppValidationImage &a_image)
 {
-    return a_graph.add_pass(std::make_unique<AppValidationCapturePass>(a_image));
+    return a_graph.add_pass(std::make_unique<AppValidationCapturePass>(a_image, a_graph.output_viewport().width != 0));
 }
 
 Result<void> write_app_validation_image(IFileSystem &a_files, const Path &a_path, AppValidationImage &a_image)

@@ -94,6 +94,7 @@ std::uint32_t g_legacyAbi = 0;
 unsigned g_legacyEnabled = 0;
 unsigned g_legacyDisabled = 0;
 unsigned g_legacySetActiveCalls = 0;
+unsigned g_legacyFixedUpdates = 0;
 std::uint32_t g_lastAbiRequest = 0;
 unsigned g_abiRequests = 0;
 bool g_checkedLegacyPrefix = false;
@@ -184,47 +185,32 @@ class Move final : public cue::Behaviour
 CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const CueScriptEngineApi *a_api,
                                              CueScriptEntity) noexcept
 {
-    const auto expected = g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28
-                              ? offsetof(CueScriptEngineApi, report_instance) + sizeof(CueScriptEngineApi::report_instance)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_27
-                              ? offsetof(CueScriptEngineApi, set_animation_parameter) +
-                                    sizeof(CueScriptEngineApi::set_animation_parameter)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26
-                              ? offsetof(CueScriptEngineApi, visual_asset) + sizeof(CueScriptEngineApi::visual_asset)
-                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_24
-                              ? offsetof(CueScriptEngineApi, read_pointer)
-                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_22
-                              ? offsetof(CueScriptEngineApi, list_save_slots)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_21
-                              ? offsetof(CueScriptEngineApi, control_effect)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_20
-                              ? offsetof(CueScriptEngineApi, get_hardware_status)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_19
-                              ? offsetof(CueScriptEngineApi, get_display_settings)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_18
-                              ? offsetof(CueScriptEngineApi, set_animation_speed)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_17
-                              ? offsetof(CueScriptEngineApi, raycast)
-                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16 ? offsetof(CueScriptEngineApi, play_sound)
-                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_14
-                              ? offsetof(CueScriptEngineApi, read_table_row_v2)
-                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12
-                              ? offsetof(CueScriptEngineApi, read_table_row)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_2
-                              ? offsetof(CueScriptEngineApi, change_transform)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_3
-                              ? offsetof(CueScriptEngineApi, request_asset)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_4
-                              ? offsetof(CueScriptEngineApi, set_base_color_texture)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_7
-                              ? offsetof(CueScriptEngineApi, read_input)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_8
-                              ? offsetof(CueScriptEngineApi, set_main_camera)
-                          : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_9
-                              ? offsetof(CueScriptEngineApi, read_input_action)
-                          : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_10
-                              ? sizeof(LegacyEngineApiLayout)
-                              : offsetof(CueScriptEngineApi, prefetch_asset);
+    const auto expected =
+        g_legacyAbi == CUE_SCRIPT_ABI_VERSION_29 ? offsetof(CueScriptEngineApi, draw_ui)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28
+            ? offsetof(CueScriptEngineApi, report_instance) + sizeof(CueScriptEngineApi::report_instance)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_27 ? offsetof(CueScriptEngineApi, set_animation_parameter) +
+                                                         sizeof(CueScriptEngineApi::set_animation_parameter)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_26
+            ? offsetof(CueScriptEngineApi, visual_asset) + sizeof(CueScriptEngineApi::visual_asset)
+        : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_24 ? offsetof(CueScriptEngineApi, read_pointer)
+        : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_22 ? offsetof(CueScriptEngineApi, list_save_slots)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_21 ? offsetof(CueScriptEngineApi, control_effect)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_20 ? offsetof(CueScriptEngineApi, get_hardware_status)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_19 ? offsetof(CueScriptEngineApi, get_display_settings)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_18 ? offsetof(CueScriptEngineApi, set_animation_speed)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_17 ? offsetof(CueScriptEngineApi, raycast)
+        : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_16 ? offsetof(CueScriptEngineApi, play_sound)
+        : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_14 ? offsetof(CueScriptEngineApi, read_table_row_v2)
+        : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_12 ? offsetof(CueScriptEngineApi, read_table_row)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_2  ? offsetof(CueScriptEngineApi, change_transform)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_3  ? offsetof(CueScriptEngineApi, request_asset)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_4  ? offsetof(CueScriptEngineApi, set_base_color_texture)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_7  ? offsetof(CueScriptEngineApi, read_input)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_8  ? offsetof(CueScriptEngineApi, set_main_camera)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_9  ? offsetof(CueScriptEngineApi, read_input_action)
+        : g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_10 ? sizeof(LegacyEngineApiLayout)
+                                                   : offsetof(CueScriptEngineApi, prefetch_asset);
     g_checkedLegacyPrefix = a_api && a_api->abiVersion == g_legacyAbi && a_api->structSize == expected;
     if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_10)
     {
@@ -263,9 +249,13 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
     {
         g_checkedLegacyPrefix = a_api->set_animation_parameter && a_api->report;
     }
-    if (g_checkedLegacyPrefix && g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28)
+    if (g_checkedLegacyPrefix && g_legacyAbi >= CUE_SCRIPT_ABI_VERSION_28)
     {
         g_checkedLegacyPrefix = a_api->report_instance != nullptr;
+    }
+    if (g_checkedLegacyPrefix && g_legacyAbi == CUE_SCRIPT_ABI_VERSION_29)
+    {
+        g_checkedLegacyPrefix = a_api->create_object && a_api->change_component;
     }
     CueScriptStatus result{};
     result.code = g_checkedLegacyPrefix ? 0u : 1u;
@@ -368,16 +358,34 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
         {
             a_api->effect_event = nullptr;
         }
-        a_api->callback_mask = nullptr;
-        a_api->phase = nullptr;
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_26 ? offsetof(CueScriptModuleApi, callback_mask)
+        if (a_version <= CUE_SCRIPT_ABI_VERSION_28)
+        {
+            a_api->callback_mask = nullptr;
+            a_api->phase = nullptr;
+            a_api->property_info = legacy_property_info;
+        }
+        else
+        {
+            // 版 29 は phase も旧 DLL の入口。現行の Module に旧版の Engine API を渡さない
+            a_api->phase = [](void *a_context, CueScriptInstance a_instance, const CueScriptEngineApi *a_engine,
+                              CueScriptEntity a_entity, CueScriptUpdateContext, std::uint32_t a_phase, std::uint32_t)
+            {
+                if (a_phase == CUE_SCRIPT_FIXED_UPDATE)
+                {
+                    ++g_legacyFixedUpdates;
+                }
+                return legacy_start(a_context, a_instance, a_engine, a_entity);
+            };
+        }
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_29   ? sizeof(CueScriptModuleApi)
+                            : a_version >= CUE_SCRIPT_ABI_VERSION_26 ? offsetof(CueScriptModuleApi, callback_mask)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_25 ? offsetof(CueScriptModuleApi, effect_event)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_23 ? offsetof(CueScriptModuleApi, begin_update)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_15 ? offsetof(CueScriptModuleApi, animation_event)
-                            : hasLifecycle                         ? offsetof(CueScriptModuleApi, collision)
-                            : a_version >= CUE_SCRIPT_ABI_VERSION_9 ? offsetof(CueScriptModuleApi, enable)
-                                                                   : offsetof(CueScriptModuleApi, set_extended_property);
-        a_api->property_info = legacy_property_info;
+                            : hasLifecycle                           ? offsetof(CueScriptModuleApi, collision)
+                            : a_version >= CUE_SCRIPT_ABI_VERSION_9
+                                ? offsetof(CueScriptModuleApi, enable)
+                                : offsetof(CueScriptModuleApi, set_extended_property);
         a_api->start = legacy_start;
         a_api->update = [](void *a_context, CueScriptInstance a_instance, const CueScriptEngineApi *a_engine,
                            CueScriptEntity a_entity, CueScriptUpdateContext)
@@ -409,6 +417,7 @@ bool reset_module()
     g_legacyEnabled = 0;
     g_legacyDisabled = 0;
     g_legacySetActiveCalls = 0;
+    g_legacyFixedUpdates = 0;
     g_lastAbiRequest = 0;
     g_abiRequests = 0;
     g_checkedLegacyPrefix = false;
@@ -1565,23 +1574,18 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 28〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 29〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_28, CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_26,
-          CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24,
-          CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
-          CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19,
-          CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17,
-          CUE_SCRIPT_ABI_VERSION_16,
-          CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
-          CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12,
-          CUE_SCRIPT_ABI_VERSION_11,
-          CUE_SCRIPT_ABI_VERSION_10,
-          CUE_SCRIPT_ABI_VERSION_9, CUE_SCRIPT_ABI_VERSION_8, CUE_SCRIPT_ABI_VERSION_7, CUE_SCRIPT_ABI_VERSION_6,
-          CUE_SCRIPT_ABI_VERSION_5, CUE_SCRIPT_ABI_VERSION_4, CUE_SCRIPT_ABI_VERSION_3, CUE_SCRIPT_ABI_VERSION_2})
+         {CUE_SCRIPT_ABI_VERSION_29, CUE_SCRIPT_ABI_VERSION_28, CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_26,
+          CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24, CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
+          CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19, CUE_SCRIPT_ABI_VERSION_18,
+          CUE_SCRIPT_ABI_VERSION_17, CUE_SCRIPT_ABI_VERSION_16, CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
+          CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12, CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10,
+          CUE_SCRIPT_ABI_VERSION_9,  CUE_SCRIPT_ABI_VERSION_8,  CUE_SCRIPT_ABI_VERSION_7,  CUE_SCRIPT_ABI_VERSION_6,
+          CUE_SCRIPT_ABI_VERSION_5,  CUE_SCRIPT_ABI_VERSION_4,  CUE_SCRIPT_ABI_VERSION_3,  CUE_SCRIPT_ABI_VERSION_2})
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
         g_legacyAbi = version;
@@ -1598,6 +1602,7 @@ int test_legacy_api_prefix()
         CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 1 && g_legacyDisabled == 1);
         CUE_RUNTIME_SCRIPT_CHECK(world.set_active(target, true).has_value() && world.update(1ms).has_value());
         CUE_RUNTIME_SCRIPT_CHECK(g_legacyEnabled == 2 && g_legacyDisabled == 1);
+        CUE_RUNTIME_SCRIPT_CHECK(g_legacyFixedUpdates == (version >= CUE_SCRIPT_ABI_VERSION_29 ? 1u : 0u));
         CUE_RUNTIME_SCRIPT_CHECK(g_legacySetActiveCalls == (version >= CUE_SCRIPT_ABI_VERSION_11 ? 0u : 3u));
         CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
     }

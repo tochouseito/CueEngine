@@ -26,9 +26,42 @@ add_subdirectory(Engine/Source)
 
 include("${PROJECT_SOURCE_DIR}/cmake/CueHub.cmake")
 
+# Editor は PlayHost と AssetCooker を依存先として持つ。単独の確認用 Host と Hub 用 Tool は明示時に作る
+if(WIN32)
+    set_target_properties(CueWindowsHost CueProjectTool PROPERTIES
+        EXCLUDE_FROM_ALL TRUE
+        EXCLUDE_FROM_DEFAULT_BUILD TRUE
+    )
+endif()
+
 if(BUILD_TESTING)
     add_subdirectory(Engine/Tests)
     add_subdirectory(Samples/EcsComposition)
+
+    # Directory ごと除外すると Visual Studio から個別に選べなくなるため、実体の Target 単位で分ける
+    add_custom_target(CueAllTests)
+    foreach(taskDirectory IN ITEMS Engine/Tests Samples/EcsComposition)
+        get_property(taskTargets DIRECTORY "${taskDirectory}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(taskTarget IN LISTS taskTargets)
+            get_target_property(taskType ${taskTarget} TYPE)
+            if(NOT taskType MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY|STATIC_LIBRARY|OBJECT_LIBRARY)$")
+                continue()
+            endif()
+            set_target_properties(${taskTarget} PROPERTIES
+                EXCLUDE_FROM_ALL TRUE
+                EXCLUDE_FROM_DEFAULT_BUILD TRUE
+            )
+            # テストの数だけ大きな .ilk が残らないようにする。Host の差分リンクは維持する
+            if(MSVC AND taskType MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)$")
+                target_link_options(${taskTarget} PRIVATE /INCREMENTAL:NO)
+            endif()
+            add_dependencies(CueAllTests ${taskTarget})
+        endforeach()
+    endforeach()
+    if(WIN32)
+        # CMake や PowerShell を直接起動するテストからも参照される
+        add_dependencies(CueAllTests CueEditorHost CueProjectTool)
+    endif()
 endif()
 
 cue_set_game_solution_startup()

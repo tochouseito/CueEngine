@@ -260,6 +260,7 @@ struct ScriptSystem::State final
     bool sceneUiConsumedLeft = false;
     bool isLeftHeldByUi = false;
     std::vector<GameUiWidget> gameUi;
+    std::vector<GameUiShape> gameUiShapes;
     std::size_t gameUiCapacity = k_maxGameUiWidgets;
     std::size_t skippedGameUi = 0;
     std::array<CueScriptInstance, k_maxGameUiWidgets> gameUiOwners{};
@@ -313,6 +314,7 @@ struct ScriptSystem::State final
         }
         std::ranges::fill(std::span(warnedGameUiLineBreak).subspan(gameUi.size()), false);
         gameUi.clear();
+        gameUiShapes.clear();
     }
 
     /// @brief Game Callback の間だけ World API を有効にし、例外の経路でも借用を解除する
@@ -2240,9 +2242,50 @@ struct ScriptSystem::State final
         });
     }
 
-    /// @brief 今回の更新で組み立てた表示要素を Session に保持する
+    /// @brief 装飾はクリック対象を変えず、前の Tick の要素を共有しない
+    static CueScriptStatus CUE_SCRIPT_CALL draw_ui(void *a_context, const CueScriptUiShape *a_shape) noexcept
+    {
+        if (!callback_world(a_context) || !a_shape)
+        {
+            return status(1, "Script.draw_ui.arguments");
+        }
+        auto &state = *static_cast<State *>(a_context);
+        const auto &c = a_shape->color;
+        const GameUiShape shape{static_cast<GameUiShapeKind>(a_shape->kind),
+                                std::to_array(a_shape->geometry),
+                                {c.r, c.g, c.b, c.a},
+                                a_shape->thickness,
+                                a_shape->layer};
+        if (!state.isUpdateCallback || !valid_game_ui_shape(shape))
+        {
+            return status(1, "Script.draw_ui.shape");
+        }
+        if (state.gameUiShapes.size() >= k_maxGameUiShapes)
+        {
+            return status(1, "Script.draw_ui.capacity");
+        }
+        try
+        {
+            state.gameUiShapes.push_back(shape);
+            return {};
+        }
+        catch (...)
+        {
+            return status(2, "Script.draw_ui.allocation");
+        }
+    }
+
+    /// @brief 旧 ABI は引き続きスタイル指定なしで受け付ける
     static CueScriptStatus CUE_SCRIPT_CALL game_ui(void *a_context, const CueScriptUiWidget *a_widget,
                                                    std::uint32_t *a_activated) noexcept
+    {
+        return styled_ui(a_context, a_widget, nullptr, a_activated);
+    }
+
+    /// @brief 今回の更新で組み立てた表示要素を Session に保持する
+    static CueScriptStatus CUE_SCRIPT_CALL styled_ui(void *a_context, const CueScriptUiWidget *a_widget,
+                                                     const CueScriptUiStyle *a_style,
+                                                     std::uint32_t *a_activated) noexcept
     {
         try
         {
@@ -2271,6 +2314,18 @@ struct ScriptSystem::State final
             widget.kind = static_cast<GameUiKind>(a_widget->kind);
             widget.rect = {a_widget->x, a_widget->y, a_widget->width, a_widget->height};
             widget.fraction = a_widget->fraction;
+            if (a_style)
+            {
+                const auto rgba = [](CueScriptUiColor a_value)
+                { return std::array{a_value.r, a_value.g, a_value.b, a_value.a}; };
+                widget.style = GameUiStyle{rgba(a_style->background), rgba(a_style->text),  rgba(a_style->border),
+                                           rgba(a_style->fill),       a_style->borderWidth, a_style->radius,
+                                           a_style->padding,          a_style->opacity};
+                if (!valid_game_ui_style(widget))
+                {
+                    return status(1, "Script.game_ui.style");
+                }
+            }
             if (a_widget->text.size)
             {
                 widget.text.assign(a_widget->text.data, a_widget->text.size);
@@ -3108,26 +3163,88 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         {
             apiSize = offsetof(CueScriptEngineApi, create_object);
         }
-        state->engine = {version, static_cast<std::uint32_t>(apiSize), state.get(), State::is_alive,
-                         State::get_transform, State::set_transform, State::find_by_name, State::report,
-                         State::get_camera, State::get_mesh_renderer, State::find_script, State::get_scene_instance,
-                         State::change_transform, State::request_asset, State::asset_status, State::cancel_asset,
-                         State::release_asset, State::set_base_color_texture, State::prefetch_asset, State::read_input,
-                         State::set_main_camera, State::get_main_camera, State::set_camera, State::find_by_id,
-                         State::set_active, State::destroy_entity, State::set_parent, State::get_parent,
-                         State::get_world_transform, State::set_base_color, State::set_material, State::request_scene,
-                         State::scene_load_status, State::loaded_scene, State::cancel_scene_load, State::unload_scene,
-                         State::read_input_action, State::rebind_input_action, State::get_active, State::read_table_row,
-                         State::read_table_row_v2, State::game_ui, State::play_sound, State::set_audio_volume,
-                         State::raycast, State::add_force, State::add_impulse, State::get_ui_value, State::set_ui_value,
-                         State::play_animation, State::set_animation_playing, State::seek_animation, State::read_gamepads,
-                         State::set_animation_speed, State::physics_cast, State::overlap_box,
-                         State::get_display_settings, State::set_display_settings, State::get_hardware_status,
-                         State::control_effect, State::list_save_slots, State::load_slot, State::save_slot,
-                         State::remove_slot, State::read_pointer, State::input_profile, State::set_ui_text,
-                         State::navigation, State::control_audio_source, State::set_visual, State::visual_asset,
-                         State::set_animation_parameter, State::report_instance, State::create_object,
-                         State::change_component, nullptr};
+        else if (version == CUE_SCRIPT_ABI_VERSION_29)
+        {
+            apiSize = offsetof(CueScriptEngineApi, draw_ui);
+        }
+        state->engine = {version,
+                         static_cast<std::uint32_t>(apiSize),
+                         state.get(),
+                         State::is_alive,
+                         State::get_transform,
+                         State::set_transform,
+                         State::find_by_name,
+                         State::report,
+                         State::get_camera,
+                         State::get_mesh_renderer,
+                         State::find_script,
+                         State::get_scene_instance,
+                         State::change_transform,
+                         State::request_asset,
+                         State::asset_status,
+                         State::cancel_asset,
+                         State::release_asset,
+                         State::set_base_color_texture,
+                         State::prefetch_asset,
+                         State::read_input,
+                         State::set_main_camera,
+                         State::get_main_camera,
+                         State::set_camera,
+                         State::find_by_id,
+                         State::set_active,
+                         State::destroy_entity,
+                         State::set_parent,
+                         State::get_parent,
+                         State::get_world_transform,
+                         State::set_base_color,
+                         State::set_material,
+                         State::request_scene,
+                         State::scene_load_status,
+                         State::loaded_scene,
+                         State::cancel_scene_load,
+                         State::unload_scene,
+                         State::read_input_action,
+                         State::rebind_input_action,
+                         State::get_active,
+                         State::read_table_row,
+                         State::read_table_row_v2,
+                         State::game_ui,
+                         State::play_sound,
+                         State::set_audio_volume,
+                         State::raycast,
+                         State::add_force,
+                         State::add_impulse,
+                         State::get_ui_value,
+                         State::set_ui_value,
+                         State::play_animation,
+                         State::set_animation_playing,
+                         State::seek_animation,
+                         State::read_gamepads,
+                         State::set_animation_speed,
+                         State::physics_cast,
+                         State::overlap_box,
+                         State::get_display_settings,
+                         State::set_display_settings,
+                         State::get_hardware_status,
+                         State::control_effect,
+                         State::list_save_slots,
+                         State::load_slot,
+                         State::save_slot,
+                         State::remove_slot,
+                         State::read_pointer,
+                         State::input_profile,
+                         State::set_ui_text,
+                         State::navigation,
+                         State::control_audio_source,
+                         State::set_visual,
+                         State::visual_asset,
+                         State::set_animation_parameter,
+                         State::report_instance,
+                         State::create_object,
+                         State::change_component,
+                         nullptr,
+                         State::draw_ui,
+                         State::styled_ui};
 #if defined(CUE_PROFILE_ZONES)
         state->engine.script_profile = State::profile;
 #endif
@@ -3235,6 +3352,7 @@ Result<void> ScriptSystem::reload(World &a_world, std::unique_ptr<RuntimeGameMod
         ++m_state->scheduleBuilds;
         m_state->pressedGameUi.reset();
         m_state->gameUi.clear();
+        m_state->gameUiShapes.clear();
         return Result<void>::success();
     }
     catch (...)
@@ -3274,6 +3392,11 @@ void ScriptSystem::set_physics_services(ScriptPhysicsServices a_physics) noexcep
 std::span<const GameUiWidget> ScriptSystem::game_ui() const noexcept
 {
     return m_state->gameUi;
+}
+
+std::span<const GameUiShape> ScriptSystem::game_ui_shapes() const noexcept
+{
+    return m_state->gameUiShapes;
 }
 
 void ScriptSystem::set_game_ui_capacity(std::size_t a_count) noexcept

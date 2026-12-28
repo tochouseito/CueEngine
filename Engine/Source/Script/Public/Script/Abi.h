@@ -10,7 +10,8 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 29u
+#define CUE_SCRIPT_ABI_VERSION 30u
+#define CUE_SCRIPT_ABI_VERSION_29 29u
 #define CUE_SCRIPT_ABI_VERSION_28 28u
 #define CUE_SCRIPT_ABI_VERSION_27 27u
 #define CUE_SCRIPT_ABI_VERSION_26 26u
@@ -95,6 +96,33 @@ extern "C"
         float fraction;
         CueScriptString text;
     } CueScriptUiWidget;
+
+    // ABI 30。従来の Widget のサイズを維持し、装飾とスタイルは専用の入口で複写する
+    typedef struct CueScriptUiColor
+    {
+        float r, g, b, a;
+    } CueScriptUiColor;
+
+    typedef struct CueScriptUiStyle
+    {
+        CueScriptUiColor background, text, border, fill;
+        float borderWidth, radius, padding, opacity;
+    } CueScriptUiStyle;
+
+    enum
+    {
+        CUE_SCRIPT_UI_RECT = 0,
+        CUE_SCRIPT_UI_OUTLINE = 1,
+        CUE_SCRIPT_UI_LINE = 2
+    };
+    typedef struct CueScriptUiShape
+    {
+        uint32_t kind;
+        float geometry[4];
+        CueScriptUiColor color;
+        float thickness;
+        uint32_t layer;
+    } CueScriptUiShape;
 
     // ABI 28 以降の数値 set_property 専用。Setter を呼ばず、Instance を変えずに拒否した場合だけ返す
     enum
@@ -563,6 +591,9 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *change_component)(void *, CueScriptEntity, uint32_t, uint32_t);
         // 計測しない場合は null。開始 1 / 終了 0。同じ Thread で対を閉じる
         void(CUE_SCRIPT_CALL *script_profile)(void *, CueScriptProfileZone *, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *draw_ui)(void *, const CueScriptUiShape *);
+        CueScriptStatus(CUE_SCRIPT_CALL *styled_ui)(void *, const CueScriptUiWidget *, const CueScriptUiStyle *,
+                                                    uint32_t *);
     } CueScriptEngineApi;
 
     // ABI 29。更新とイベントの購読を生成時に決定する。phase には先頭の四種類のうち一つだけを渡す

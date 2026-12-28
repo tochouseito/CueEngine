@@ -154,13 +154,22 @@ class Moving final : public cue::Behaviour
         auto pose = transform.get();
         pose.position.x += m_speed * delta_time_seconds();
         transform.set(pose);
-        ui_label({0.05f, 0.05f, 0.2f, 0.08f}, "HP 12 / 20");
-        ui_bar({0.05f, 0.16f, 0.2f, 0.04f}, 0.6f);
+        cue::UIStyle style;
+        style.radius = 4;
+        ui_label({0.05f, 0.05f, 0.2f, 0.08f}, "HP 12 / 20", style);
+        ui_bar({0.05f, 0.16f, 0.2f, 0.04f}, 0.6f, style);
+        // 同じ場所に装飾を重ねても Button の所有者と入力枠は変わらない
+        ui_rect({0, 0, 1, 1}, {0, 0, 0, 0.3f});
+        ui_rect_outline({0.05f, 0.23f, 0.2f, 0.08f}, {1, 1, 1, 1}, 2);
+        for (unsigned i = 0; i < 80; ++i)
+        {
+            ui_draw_line({-0.1f, 0.27f}, {1, 0.27f}, {1, 1, 1, 0.1f}, 1, i);
+        }
         if (g_coverButton)
         {
             ui_label({0.05f, 0.23f, 0.2f, 0.08f}, "Unavailable");
         }
-        if (ui_button({0.05f, 0.23f, 0.2f, 0.08f}, "Heal"))
+        if (ui_button({0.05f, 0.23f, 0.2f, 0.08f}, "Heal", style))
         {
             ++g_uiClicks;
             play_sound(cue::AudioRef(k_sfx), 0.75f);
@@ -1173,6 +1182,7 @@ int main()
     CHECK(session->update(std::chrono::milliseconds(1)).has_value());
     snapshot = session->snapshot();
     CHECK(snapshot.has_value() && snapshot.try_value()->gameUi.size() == cue::k_maxGameUiWidgets && uiWarnings == 1);
+    CHECK(snapshot.try_value()->gameUiShapes.size() == 82 && snapshot.try_value()->gameUiShapes.back().layer == 79);
     g_extraWidgets = 0;
     CHECK(definition.try_value()->descriptor().objects.front().transform->position.x == 0);
     CHECK(session->shutdown().has_value() && session->shutdown().has_value());
