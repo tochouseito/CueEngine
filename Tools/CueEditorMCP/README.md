@@ -1,5 +1,7 @@
 # CueEditor MCP
 
+> ここは過去の検証を再現するための M26 版。今後の更新と Codex への登録には独立リポジトリ [cue-editor-mcp](https://github.com/tochouseito/cue-editor-mcp) を使う。[機能差と移行手順](../../Docs/Research/Mcp-Standalone.md)
+
 [#277](https://github.com/tochouseito/CueEngine/issues/277) の Windows 開発ツール。MCP クライアントから stdio で照会を受け、同じ PC の指定した CueEditor と名前付きパイプで通信する。既定では編集内容の照会だけを許可する。ビルドやテストの実行は [CueEngine MCP](../CueEngineMCP/README.md) が担当する。
 
 ## 起動

@@ -1,5 +1,7 @@
 # CueEngine MCP
 
+> ここは回帰試験と過去の手順を維持するための M26 版。今後の更新と Codex への登録には独立リポジトリ [cue-engine-mcp](https://github.com/tochouseito/cue-engine-mcp) を使う。[機能差と移行手順](../../Docs/Research/Mcp-Standalone.md)
+
 [#277](https://github.com/tochouseito/CueEngine/issues/277) のプロジェクト照会・ビルド・テスト用の開発ツール。Windows で stdio 接続を受け付ける。実行中の CueEditor の操作、コミット、プッシュ、任意コマンドの実行は提供しない。
 
 ## 準備
@@ -22,7 +24,7 @@ command = "node"
 args = ["C:/path/to/CueEngine/Tools/CueEngineMCP/Server.mjs"]
 startup_timeout_sec = 20.0
 tool_timeout_sec = 180.0
-default_tools_approval_mode = "approve"
+default_tools_approval_mode = "prompt"
 ```
 
 既定は Engine 単体。サーバーの位置からリポジトリを決めるため、起動ディレクトリは任意。ゲームをビルド対象に含める場合だけ、サーバーの `args` に `"--project", "C:/path/to/Game.cueproj"` を追加する。ゲームの CMake とスクリプトが実行されるため、対象は信頼できるプロジェクトに限る。MCP 呼び出しから Project ファイルを変更する操作はない。

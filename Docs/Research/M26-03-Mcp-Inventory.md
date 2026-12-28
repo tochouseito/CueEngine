@@ -1,5 +1,7 @@
 # M26-03　CueEngine／CueEditor MCP の所在と検証手順
 
+> これは M26 時点の記録。現在の接続先、旧 MCP との機能差とセットアップは [独立版の手順](Mcp-Standalone.md) を参照。
+
 [#277](https://github.com/tochouseito/CueEngine/issues/277) の開始時点の調査。対象は開発環境と起動中の Editor。製品 App の依存関係には含めない。
 
 ## 1〜3 の実装結果
