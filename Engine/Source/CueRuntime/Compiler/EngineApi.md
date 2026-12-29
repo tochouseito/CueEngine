@@ -36,6 +36,7 @@ Inspector や Scene に永続化する参照には ObjectRef、SceneRef、Prefab
 | Scene・Prefab | SceneRef.Id、SceneById、LoadScene、SpawnPrefab、SceneStatus、CancelSceneLoad、UnloadScene、UnloadCurrentScene | `load_scene/spawn_prefab/scene_status`。要求ごとに Loading、Ready、Failed、Cancelled を確認。公開前に取消し、Ready 後はアンロードを予約する。SceneById は ID を格納するだけで存在確認は読込時 |
 | Asset | RequestAsset、PrefetchAsset、AssetStatus、CancelAsset、ReleaseAsset | `GameObject::request_asset/prefetch_asset/asset_status/cancel_asset/release_asset`。ModelRef と MaterialRef を受け付ける。状態は SceneLoadState と共通。利用終了後に解放し、失効後は使わない |
 | UI | Label、Button、Bar、UiLine、UiValue、UiPressed、SetUiText、SetUiValue | `ui_label/ui_button/ui_bar` は正規化矩形で提出。UiLine は改行を空白に変え、3 以上の指定バイト数に収める。ObjectRef の UI 値は UiPressed が 0.5 以上で true |
+| UI 装飾 | UiRect、UiRectOutline、UiDrawLine、UiPolygon、UiImage、UiNineSlice | 画面に重ねる入力判定のない図形と画像。下の「画面上の装飾とスタイル」を参照 |
 | 表 | HasRow、GetRow | `open_table().find/get`。行名が任意なら HasRow を先に使う。ItemRow は NameKey、Price、Attack、EnemyRow は NameKey、Hp、Attack、AttackIntervalMs、ItemNameRow は Ja、En（省略時は空文字） |
 | 表示・時刻・診断 | DisplayWidth、DisplayHeight、MaxFps、VSync、SetDisplay、DeltaTime、DeltaNanoseconds、UpdateTick、Report | `display_settings/set_display_settings/delta_time/update_tick/report`。秒とナノ秒を区別する。VSync 有効時は Tearing を無効化。Report は重大度とメッセージを渡す |
 
@@ -51,10 +52,17 @@ Game View の左上からの割合で指定する。画面をまたぐ装飾は�
 | `UiRect(x, y, w, h, color, layer)` | `ui_rect(rect, color, layer)` | 塗りつぶし矩形 |
 | `UiRectOutline(x, y, w, h, color, thickness, layer)` | `ui_rect_outline(rect, color, thickness, layer)` | 内側へ太さを取る中空の枠 |
 | `UiDrawLine(start, end, color, thickness, layer)` | `ui_draw_line(start, end, color, thickness, layer)` | 2 点を結ぶ線分。長さ 0 は描かない |
+| `UiPolygon(points, color, thickness, layer)` | `ui_polygon(points, color, thickness, layer)` | 凹形にも対応する閉じた多角形。幅 0 は塗りつぶし、正の幅は輪郭 |
+| `UiImage(x, y, w, h, texture, color, degrees, pivot, layer)` | `ui_image(rect, texture, color, degrees, pivot, layer)` | 透過画像の色とアルファを乗算し、指定した点の周りで回転 |
+| `UiNineSlice(x, y, w, h, texture, left, top, right, bottom, color, layer)` | `ui_nine_slice(rect, texture, left, top, right, bottom, color, layer)` | 四隅を保ち、辺は一方向、中央は二方向に伸縮 |
 
-画像、装飾、部品の順で重ねる。装飾同士は省略時 0 の `layer` が大きいほど手前で、同じ値なら後から提出したものが手前になる。
+Scene の画像、Script の装飾（動的画像を含む）、部品の順で重ねる。装飾同士は省略時 0 の `layer` が大きいほど手前で、同じ値なら後から提出したものが手前になる。
 装飾は入力を消費せず、64 件の部品枠と独立して 1 Tick に合計 4,096 件まで提出できる。超過や無効な値は Script エラーになる。
 正規化した RGBA の各成分は 0〜1 で、アルファを省略すると 1 になる。色へのアルファ乗算は Shader が行う。
+
+- 多角形は `Float2[]`（NativeBase は `std::span<const cue::math::float2>`）で外周を 3〜64 点指定する。始点の再掲、自己交差、折り返しは不可。配列を使い回しても、描画には提出時の頂点が残る。
+- 画像は Inspector で 2D テクスチャを割り当てた `TextureRef` で参照する。未割り当てと GPU 転送待ちは非表示。色の既定は白、不透明度は 1。回転は時計回りの度数で既定は 0、支点は画像左上が (0, 0)、右下が (1, 1)、既定は中央。
+- NineSlice の左・上・右・下は元画像の画素数で指定する。各辺は同じ数の論理画素を占め、向かい合う辺の合計が表示幅や高さを超えると比率を保って縮む。中央が透明な画像は下の描画が透ける。
 
 ```csharp
 var accent = new UIColor(0.2f, 0.85f, 1.0f);
@@ -70,7 +78,31 @@ Bar(0.06f, 0.14f, 0.28f, 0.04f, 0.75f, style);
 `UIStyle` の引数は背景色、文字色、枠色、進捗とホバーの色、枠幅、角丸半径、文字の左右余白、部品全体の不透明度の順。
 最後の 4 項目の既定値は 0、0、8、1。`Label`・`Button`・`Bar` の最後に渡す。
 指定がないときは従来の描画を維持する。スタイルが違ってもボタンの判定は従来の矩形のままとする。
-新しい API の利用には Script ABI 30 に対応する SDK、同じ通信版の Editor と PlayHost、再 Cook した製品用 Shader が必要になる。
+多角形と動的画像は Script ABI 31 から利用できる。Editor と PlayHost は同じ通信版を使い、製品用 Shader を再 Cook する。
+画像と多角形を重ねる例は [GameUI の Hud.cs](../../../../Samples/GameUI/Source/Hud.cs) を参照。
+
+## マテリアルの動的パラメーター
+
+Script ABI 32 と Play 通信版 34 で追加。Editor と PlayHost をそろえ、ゲームスクリプトを再ビルドする。
+Material Graph の出力につながった `Parameter` に名前で値を設定する。同じ材質を参照するほかのオブジェクトとスロットには影響しない。
+
+```csharp
+var panel = Self();
+SetMaterialFloat(panel, 0, "SweepPosition", 0.75f);
+SetMaterialColor(panel, 0, "GlowColor", new Float3(0.0f, 0.9f, 1.0f), 1.0f);
+SetMaterialFloat(panel, 0, "GlowIntensity", 3.0f);
+// 発光を終えるときに強度だけを保存値へ戻す
+ClearMaterialParameter(panel, 0, "GlowIntensity");
+```
+
+- スロット番号はモデルのマテリアル一覧で 0 から数える。組み込み Cube とスロットを持たない旧モデルは 0 を使う。
+- `SetMaterialFloat` は 1 成分。`SetMaterialVector` は `Float2`、`Float3`、または `Float3` と第 4 成分を受け取る。
+- `SetMaterialColor` は線形 RGB の `Float3`、または線形 RGBA の `Float3` とアルファを受け取る。色もベクトルもグラフの成分数に合わせる。第 4 成分はグラフ内の値で、透明度を自動では変更しない。
+- NativeBase では `GameObjectRef` の `set_material_float`、`set_material_vector`、`set_material_color`（RGBA）、`clear_material_parameter` を使う。`GameObject` で直接呼ぶ場合は `Result<void>` を確認する。
+- 存在しないスロット、名前、成分数違い、非有限値はエラーになり、直前の値を保持する。解除は保存済みのインスタンス値、指定がなければノード既定値に戻す。
+- `SetBaseColor` は従来どおりグラフの Base Color 出力より優先される。Emission は独立して評価される。レイトレーシングの二次光線では従来の固定材質が使われる。
+
+[動作サンプル](../../../../Samples/MaterialParameters/Source/Glow.cs) では 2 枚の板の片方にだけ適用する。
 
 ## 保存と読込
 

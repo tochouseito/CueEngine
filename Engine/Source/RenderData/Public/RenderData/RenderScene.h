@@ -19,6 +19,7 @@
 #include <RenderData/EffectPlayback.h>
 #include <RenderData/EffectRenderMode.h>
 #include <RenderData/GameUi.h>
+#include <RenderData/MaterialProgram.h>
 #include <RenderData/RenderLine.h>
 
 namespace cue
@@ -54,6 +55,7 @@ struct RenderObjectData final
     std::optional<std::uint32_t> modelMeshIndex;
     // 未設定の旧 Scene と直接送られる描画データは、共通時刻で先頭 Clip を再生する
     std::optional<AnimationPlaybackFrame> animation;
+    std::vector<MaterialParameterValue> materialParameters;
 };
 
 /// @brief Scene 全体に適用する線形 RGB と強度を所有する

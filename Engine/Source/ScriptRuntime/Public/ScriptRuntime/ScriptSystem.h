@@ -27,6 +27,8 @@ namespace cue
 {
 class JobSystem;
 class ResourceManager;
+struct ModelAsset;
+struct MaterialProgram;
 class Scene;
 class World;
 
@@ -49,6 +51,9 @@ struct ScriptSceneServices final
     std::function<Result<bool>(EntityHandle, SceneInstanceHandle, std::string_view)> replaceEffect;
     // Model と Slot の交換要求を対象 Entity に紐付ける。借用文字列は呼び出し中のみ有効
     std::function<Result<std::uint32_t>(EntityHandle, SceneInstanceHandle, std::int32_t, std::uint32_t, std::string_view)> visualAsset;
+    // World 更新中のみ公開済みの定義を借用する。要求の発行や GPU 転送は行わない
+    std::function<const ModelAsset *(std::string_view)> modelDefinition;
+    std::function<const MaterialProgram *(std::string_view)> materialProgram;
 };
 
 /// @brief Host が Session 終了まで所有する。World Owner の更新と更新の間でのみ Host が読み戻す

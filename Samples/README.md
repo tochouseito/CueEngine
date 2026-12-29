@@ -14,7 +14,8 @@ M26 の変更を含む Windows x64 SDK と CueRuntime を使います。開発�
 |---|---|
 | RotateCube | 基本の Scene、メインカメラ、回転、エフェクト |
 | TriggerCrossing | 連続検出、レイヤー、無効なオブジェクト、1 Tick の複数接触 |
-| GameUI | 日本語 HUD、入力、画面比率、プロファイルの保存 |
+| GameUI | 日本語 HUD、多角形、回転画像、NineSlice、入力、画面比率、プロファイルの保存 |
+| [MaterialParameters](MaterialParameters/README.md) | 共有マテリアルの発光色と強度を片方の板だけで動かし、保存値へ戻す |
 | SpatialAudio | 左右定位と距離減衰、Mixer、消音と再生 |
 | Navigation | 障害物の迂回と目的地の変更 |
 | AnimationController | 同じ Controller を共有する 2 体で 2D ブレンド、割り込み、独立した再生状態を確認します |

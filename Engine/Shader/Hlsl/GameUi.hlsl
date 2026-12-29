@@ -35,26 +35,66 @@ SamplerState uiSampler : register(s0);
 cbuffer UiImageLayout : register(b1)
 {
     float4 imageRect;
+    float4 imageTint;
+    float4 imageRotation; // Pivot XY、cos、sin
+    float4 imageViewport; // 出力寸法、分割時の元画像の半テクセル
+    float4 imageUvCuts;
+    float4 imageScreenCuts;
 };
 
-UiVertex vs_image(uint vertex : SV_VertexID)
+struct ImageVertex
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation float4 tint : COLOR0;
+    nointerpolation float4 uvLimits : TEXCOORD1;
+};
+
+// セル両側が同じ境界値を使う。小さいパネルでは中央の三角形だけが縮退する
+float2 slice_coords(uint2 grid, float4 cuts)
+{
+    return float2(grid.x == 0 ? 0 : grid.x == 1 ? cuts.x : grid.x == 2 ? cuts.z : 1,
+                  grid.y == 0 ? 0 : grid.y == 1 ? cuts.y : grid.y == 2 ? cuts.w : 1);
+}
+
+ImageVertex vs_image(uint vertex : SV_VertexID)
 {
     const float2 corners[6] = {float2(0, 0), float2(1, 0), float2(0, 1),
                                float2(0, 1), float2(1, 0), float2(1, 1)};
-    UiVertex output;
-    output.uv = corners[vertex];
-    const float2 screenPosition = imageRect.xy + imageRect.zw * output.uv;
+    ImageVertex output;
+    output.tint = imageTint;
+    output.uvLimits = float4(0, 0, 1, 1);
+    float2 pointUv = corners[vertex % 6];
+    output.uv = pointUv;
+    if (imageViewport.z != 0)
+    {
+        const uint cell = vertex / 6;
+        const uint2 start = uint2(cell % 3, cell / 3);
+        const uint2 grid = start + uint2(pointUv);
+        pointUv = slice_coords(grid, imageScreenCuts);
+        output.uv = slice_coords(grid, imageUvCuts);
+        // 線形補間で角の色を長い辺へ引き延ばさない。1 テクセル未満なら区間の中央を使う
+        const float2 lo = slice_coords(start, imageUvCuts);
+        const float2 hi = slice_coords(start + 1, imageUvCuts);
+        const float2 inset = min(imageViewport.zw, 0.5 * (hi - lo));
+        output.uvLimits = float4(lo + inset, hi - inset);
+    }
+    // 非正方形の View でも画像が歪まないよう、一度出力画素に変換して回転する
+    const float2 pivot = imageRotation.xy;
+    const float2 offset = (pointUv - pivot) * imageRect.zw * imageViewport.xy;
+    const float2 rotated = offset * imageRotation.z + float2(-offset.y, offset.x) * imageRotation.w;
+    const float2 screenPosition = imageRect.xy + imageRect.zw * pivot + rotated / imageViewport.xy;
     output.position = float4(screenPosition * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return output;
 }
 
-float4 ps_image(UiVertex input) : SV_Target0
+float4 ps_image(ImageVertex input) : SV_Target0
 {
-    const float4 color = uiImage.Sample(uiSampler, input.uv);
+    const float4 color = uiImage.Sample(uiSampler, clamp(input.uv, input.uvLimits.xy, input.uvLimits.zw));
     // Scene の表示用 Color は符号化済み。sRGB SRV で現行の画像デコード後と同じ RGB へ戻す
     const float3 rgb = lerp(color.rgb * 12.92, 1.055 * pow(saturate(color.rgb), 1.0 / 2.4) - 0.055,
                             step(0.0031308, color.rgb));
-    return float4(rgb, color.a);
+    return float4(rgb, color.a) * input.tint;
 }
 
 // 図形は 1 Instance につき 1 四角形。座標は出力画素、幅や角丸は論理画素で受け取る
@@ -68,6 +108,7 @@ struct UiShape
     uint4 info;   // 種類、文字マスク先頭 + 1、上端、高さ
 };
 StructuredBuffer<UiShape> uiShapes : register(t2);
+StructuredBuffer<float2> uiPoints : register(t3);
 cbuffer UiShapeLayout : register(b2)
 {
     float2 uiOutput;
@@ -122,6 +163,32 @@ float4 ps_shapes(ShapeVertex input) : SV_Target0
         return float4(float3(rgb >> 16, (rgb >> 8) & 255u, rgb & 255u) / 255.0, rgb != 0 ? 1 : 0);
     }
     const float width = item.style.x;
+    if (kind == 5)
+    {
+        // 凹形も交差数の偶奇で解く。辺ごとに重ね描きせず、角の半透明を一度だけ合成する
+        const float2 samplePoint = input.pixel / uiScale;
+        float2 a = uiPoints[item.info.y + item.info.z - 1];
+        float distanceSquared = 1e30;
+        bool inside = false;
+        [loop]
+        for (uint i = 0; i < item.info.z; ++i)
+        {
+            const float2 b = uiPoints[item.info.y + i];
+            const float2 edge = b - a;
+            const float2 local = samplePoint - a;
+            const float2 delta = local - edge * saturate(dot(local, edge) / max(dot(edge, edge), 1e-20));
+            distanceSquared = min(distanceSquared, dot(delta, delta));
+            if ((a.y > samplePoint.y) != (b.y > samplePoint.y) &&
+                ((edge.x * local.y > edge.y * local.x) == (edge.y > 0)))
+            {
+                inside = !inside;
+            }
+            a = b;
+        }
+        const float distanceToEdge = sqrt(distanceSquared);
+        const float d = width > 0 ? distanceToEdge - width * 0.5 : (inside ? -distanceToEdge : distanceToEdge);
+        return ui_premultiply(item.background) * saturate(0.5 - d / max(fwidth(d), 1.0 / max(uiScale.x, uiScale.y)));
+    }
     if (kind == 2)
     {
         const float2 axis = (item.geometry.zw - item.geometry.xy) / uiScale;

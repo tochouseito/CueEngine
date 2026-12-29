@@ -6,11 +6,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
+#include <numeric>
 #include <utility>
 #include <vector>
 
 #include <Windows.h>
 
+#include <DX12/DX12CommandPool.h>
 #include <DX12/DX12FrameGraphContext.h>
 #include <DX12/DX12GpuResource.h>
 #include <Foundation/Windows/UtfConversion.h>
@@ -346,22 +349,66 @@ Result<void> prepare_ui_widgets(std::span<const GameUiWidget> a_widgets, const G
     return Result<void>::success();
 }
 
-/// @brief 同じレイヤーでは提出順を保ち、部品より後ろに描く
-std::vector<UiInstance> make_ui_instances(std::span<const GameUiShape> a_shapes, const GameUiCanvas &a_canvas,
-                                          std::span<const UiInstance> a_widgets)
+struct UiBatch final
+{
+    std::size_t first, count;
+    bool images;
+};
+
+struct UiDrawList final
 {
     std::vector<UiInstance> items;
-    items.reserve(a_shapes.size() + a_widgets.size());
-    std::vector<GameUiShape> ordered(a_shapes.begin(), a_shapes.end());
-    std::ranges::stable_sort(ordered, {}, &GameUiShape::layer);
-    for (const auto &shape : ordered)
+    std::vector<std::array<float, 2>> points;
+    std::vector<std::size_t> images;
+    std::vector<UiBatch> batches;
+
+    /// @brief 種類が連続する区間だけをまとめ、画像と図形が交互に重なる順序を保つ
+    void append(bool a_images, std::size_t a_first, std::size_t a_count)
     {
+        if (!a_count)
+        {
+            return;
+        }
+        if (batches.empty() || batches.back().images != a_images)
+        {
+            batches.push_back({a_first, a_count, a_images});
+        }
+        else
+        {
+            batches.back().count += a_count;
+        }
+    }
+};
+
+/// @brief 同じレイヤーでは提出順を保ち、部品より後ろに描く
+UiDrawList make_ui_instances(std::span<const GameUiShape> a_shapes, const GameUiCanvas &a_canvas,
+                             std::span<const UiInstance> a_widgets)
+{
+    UiDrawList list;
+    list.items.reserve(a_shapes.size() + a_widgets.size());
+    std::vector<std::size_t> ordered(a_shapes.size());
+    std::iota(ordered.begin(), ordered.end(), std::size_t{0});
+    std::ranges::stable_sort(ordered, {}, [&](std::size_t i) { return a_shapes[i].layer; });
+    const float scaleX = a_canvas.fontWidth64 / 1280.0f, scaleY = a_canvas.fontHeight64 / 1280.0f;
+    for (const auto index : ordered)
+    {
+        const auto &shape = a_shapes[index];
         const auto &[x, y, u, v] = shape.geometry;
         if (shape.color[3] == 0 || (shape.kind == GameUiShapeKind::Line && x == u && y == v))
         {
             continue;
         }
-        auto &item = items.emplace_back();
+        if (shape.kind == GameUiShapeKind::Image)
+        {
+            if (!shape.textureAssetId.empty())
+            {
+                list.append(true, list.images.size(), 1);
+                list.images.push_back(index);
+            }
+            continue;
+        }
+        list.append(false, list.items.size(), 1);
+        auto &item = list.items.emplace_back();
         item.info[0] = static_cast<std::uint32_t>(shape.kind);
         item.geometry = {x * a_canvas.width, y * a_canvas.height, u * a_canvas.width, v * a_canvas.height};
         if (shape.kind == GameUiShapeKind::Outline)
@@ -373,10 +420,53 @@ std::vector<UiInstance> make_ui_instances(std::span<const GameUiShape> a_shapes,
             item.background = shape.color;
         }
         item.style[0] = shape.thickness;
+        if (shape.kind == GameUiShapeKind::Polygon)
+        {
+            // 3・4 はスタイル付きと従来の Widget が使う。辺の計算は境界矩形の内側だけで行う
+            item.info = {5, static_cast<std::uint32_t>(list.points.size()),
+                         static_cast<std::uint32_t>(shape.points.size()), 0};
+            float left = float(a_canvas.width), top = float(a_canvas.height), right = 0, bottom = 0;
+            for (const auto &[px, py] : shape.points)
+            {
+                const float sx = px * a_canvas.width, sy = py * a_canvas.height;
+                list.points.push_back({sx / scaleX, sy / scaleY});
+                left = (std::min)(left, sx);
+                right = (std::max)(right, sx);
+                top = (std::min)(top, sy);
+                bottom = (std::max)(bottom, sy);
+            }
+            const float dx = shape.thickness * scaleX * 0.5f + 1, dy = shape.thickness * scaleY * 0.5f + 1;
+            item.geometry = {left - dx, top - dy, right - left + 2 * dx, bottom - top + 2 * dy};
+        }
     }
-    items.insert(items.end(), a_widgets.begin(), a_widgets.end());
-    return items;
+    list.append(false, list.items.size(), a_widgets.size());
+    list.items.insert(list.items.end(), a_widgets.begin(), a_widgets.end());
+    return list;
 }
+
+/// @brief 元画像と出力の双方で、対向する縁が重なる場合は中央を同じ境界に畳む
+std::array<float, 4> slice_cuts(float a_width, float a_height, const std::array<float, 4> &a_slices)
+{
+    const auto axis = [](float a_size, float a_first, float a_last)
+    {
+        const float sum = a_first + a_last;
+        if (sum >= a_size && sum > 0)
+        {
+            return std::array{a_first / sum, a_first / sum};
+        }
+        return std::array{a_first / a_size, 1.0f - a_last / a_size};
+    };
+    const auto x = axis(a_width, a_slices[0], a_slices[2]);
+    const auto y = axis(a_height, a_slices[1], a_slices[3]);
+    return {x[0], y[0], x[1], y[1]};
+}
+
+/// @brief GameUi.hlsl の UiImageLayout。元画像のピクセルと出力上の論理画素を別々に正規化する
+struct UiImageLayout final
+{
+    std::array<float, 4> rect, tint, rotation, viewport, uvCuts{}, screenCuts{};
+};
+static_assert(sizeof(UiImageLayout) == 24 * sizeof(float));
 
 /// @brief Game View に所有 UI スナップショットを合成する
 class GameUiPass final : public FrameGraphPass
@@ -472,7 +562,8 @@ class GameUiPass final : public FrameGraphPass
         root.name = "GameUi.Shape.Root";
         root.parameters = {{RootParameterType::ShaderResource, ShaderVisibility::All, 2},
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 0},
-                           {RootParameterType::Constants, ShaderVisibility::All, 2, 0, 4}};
+                           {RootParameterType::Constants, ShaderVisibility::All, 2, 0, 4},
+                           {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 3}};
         auto signature = a_builder.create_root_signature(std::move(root));
         if (!signature.has_value())
         {
@@ -514,7 +605,7 @@ class GameUiPass final : public FrameGraphPass
         }
         RootSignatureDesc root;
         root.name = "GameUi.Image.Root";
-        root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 1, 0, 4},
+        root.parameters = {{RootParameterType::Constants, ShaderVisibility::Vertex, 1, 0, 24},
                            {RootParameterType::SrvTable, ShaderVisibility::Pixel, 1}};
         root.samplers = {StaticSamplerDesc{}};
         auto signature = a_builder.create_root_signature(std::move(root));
@@ -553,7 +644,9 @@ class GameUiPass final : public FrameGraphPass
         {
             return Result<void>::success();
         }
-        auto images = draw_images(a_context, widgets);
+        const auto canvas = game_ui_canvas(m_output.width ? m_output.width : a_context.width(),
+                                           m_output.height ? m_output.height : a_context.height(), aspect);
+        auto images = draw_images(a_context, canvas, widgets, {});
         const bool hasWidgets = std::ranges::any_of(widgets, [](const GameUiWidget &a_widget)
                                                     { return a_widget.kind != GameUiKind::Image; });
         if (!images.has_value() || (!hasWidgets && shapes.empty()))
@@ -567,8 +660,6 @@ class GameUiPass final : public FrameGraphPass
             return Result<void>::failure({ErrorCategory::InvalidState, "GameUi.shape_pipeline"});
         }
         // 3D の内部解像度や動的解像度に依存させず、出力先の画素と一対一で合成する
-        const auto canvas = game_ui_canvas(m_output.width ? m_output.width : a_context.width(),
-                                           m_output.height ? m_output.height : a_context.height(), aspect);
         if (canvas != m_canvas || !std::ranges::equal(widgets, m_widgets))
         {
             if (hasWidgets && !m_triedFont)
@@ -612,11 +703,11 @@ class GameUiPass final : public FrameGraphPass
         {
             auto items = make_ui_instances(shapes, canvas, m_widgetItems);
             m_shapes.assign(shapes.begin(), shapes.end());
-            m_items = std::move(items);
+            m_draws = std::move(items);
             m_itemsDirty = false;
             ++m_itemGeneration;
         }
-        if (instanced && m_items.empty())
+        if (instanced && m_draws.batches.empty())
         {
             return Result<void>::success();
         }
@@ -649,13 +740,14 @@ class GameUiPass final : public FrameGraphPass
             }
             frame.generation = m_generation;
         }
-        if (instanced && frame.itemGeneration != m_itemGeneration)
+        const auto instances = std::as_bytes(std::span{m_draws.items});
+        const auto points = std::as_bytes(std::span{m_draws.points});
+        if (instanced && !instances.empty() && frame.itemGeneration != m_itemGeneration)
         {
-            const auto instances = std::as_bytes(std::span{m_items});
-            if (!frame.items || frame.items->buffer_size() < instances.size())
+            if (!frame.items || frame.items->buffer_size() < instances.size() + points.size())
             {
                 // 敵の増減で毎回確保し直さない。現在の枠の Fence が完了した時点でのみ交換する
-                const auto capacity = std::bit_ceil(instances.size());
+                const auto capacity = std::bit_ceil(instances.size() + points.size());
                 auto created = DX12GpuResource::create_buffer(m_device, {capacity, GpuMemoryUsage::Upload},
                                                               L"CueEngine UI Instances");
                 if (!created.has_value())
@@ -670,48 +762,79 @@ class GameUiPass final : public FrameGraphPass
             {
                 return written;
             }
+            // 頂点は同じ Frame 枠の末尾に格納し、図形と同時に世代を確定する
+            if (!points.empty())
+            {
+                auto copied = frame.items->write(instances.size(), points);
+                if (!copied.has_value())
+                {
+                    return copied;
+                }
+            }
             frame.itemGeneration = m_itemGeneration;
         }
-        auto pipeline = a_context.set_graphics_pipeline(instanced ? m_shapePipeline : m_pipeline);
-        if (!pipeline.has_value())
+        const auto draw = [&](const UiBatch &a_batch) -> Result<void>
         {
-            return pipeline;
-        }
-        auto target = a_context.set_render_target(m_color);
-        if (!target.has_value())
-        {
-            return target;
-        }
-        auto viewport = set_viewport(a_context);
-        if (!viewport.has_value())
-        {
-            return viewport;
-        }
-        return native->record_external_graphics(
-            m_format,
-            [&](ID3D12GraphicsCommandList &a_list)
+            if (a_batch.images)
             {
-                if (instanced)
+                return draw_images(a_context, canvas, {},
+                                   std::span{m_draws.images}.subspan(a_batch.first, a_batch.count));
+            }
+            auto pipeline = a_context.set_graphics_pipeline(instanced ? m_shapePipeline : m_pipeline);
+            if (!pipeline.has_value())
+            {
+                return pipeline;
+            }
+            auto target = a_context.set_render_target(m_color);
+            if (!target.has_value())
+            {
+                return target;
+            }
+            auto viewport = set_viewport(a_context);
+            if (!viewport.has_value())
+            {
+                return viewport;
+            }
+            return native->record_external_graphics(
+                m_format,
+                [&](ID3D12GraphicsCommandList &a_list)
                 {
-                    const auto address = frame.items->resource()->GetGPUVirtualAddress();
-                    a_list.SetGraphicsRootShaderResourceView(0, address);
-                    // 図形のみのとき t0 は参照しない。空の画面用バッファは確保しない
-                    a_list.SetGraphicsRootShaderResourceView(
-                        1, bytes.empty() ? address : frame.upload->resource()->GetGPUVirtualAddress());
-                    const std::array layout{float(canvas.width), float(canvas.height), canvas.fontWidth64 / 1280.0f,
-                                            canvas.fontHeight64 / 1280.0f};
-                    a_list.SetGraphicsRoot32BitConstants(2, 4, layout.data(), 0);
+                    if (instanced)
+                    {
+                        const auto address = frame.items->resource()->GetGPUVirtualAddress();
+                        a_list.SetGraphicsRootShaderResourceView(0, address + a_batch.first * sizeof(UiInstance));
+                        a_list.SetGraphicsRootShaderResourceView(3,
+                                                                 points.empty() ? address : address + instances.size());
+                        // 図形のみのとき t0 は参照しない。空の画面用バッファは確保しない
+                        a_list.SetGraphicsRootShaderResourceView(
+                            1, bytes.empty() ? address : frame.upload->resource()->GetGPUVirtualAddress());
+                        const std::array layout{float(canvas.width), float(canvas.height), canvas.fontWidth64 / 1280.0f,
+                                                canvas.fontHeight64 / 1280.0f};
+                        a_list.SetGraphicsRoot32BitConstants(2, 4, layout.data(), 0);
+                        a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        a_list.DrawInstanced(6, static_cast<UINT>(a_batch.count), 0, 0);
+                        return Result<void>::success();
+                    }
+                    a_list.SetGraphicsRootShaderResourceView(0, frame.upload->resource()->GetGPUVirtualAddress());
+                    const std::array size{canvas.width, canvas.height};
+                    a_list.SetGraphicsRoot32BitConstants(1, static_cast<UINT>(size.size()), size.data(), 0);
                     a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    a_list.DrawInstanced(6, static_cast<UINT>(m_items.size()), 0, 0);
+                    a_list.DrawInstanced(3, 1, 0, 0);
                     return Result<void>::success();
-                }
-                a_list.SetGraphicsRootShaderResourceView(0, frame.upload->resource()->GetGPUVirtualAddress());
-                const std::array size{canvas.width, canvas.height};
-                a_list.SetGraphicsRoot32BitConstants(1, static_cast<UINT>(size.size()), size.data(), 0);
-                a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                a_list.DrawInstanced(3, 1, 0, 0);
-                return Result<void>::success();
-            });
+                });
+        };
+        if (!instanced)
+        {
+            return draw({0, 1, false});
+        }
+        for (const auto &batch : m_draws.batches)
+        {
+            if (auto recorded = draw(batch); !recorded.has_value())
+            {
+                return recorded;
+            }
+        }
+        return Result<void>::success();
     }
 
   private:
@@ -725,14 +848,15 @@ class GameUiPass final : public FrameGraphPass
         return a_context.set_viewport_scissor(a_context.width(), a_context.height());
     }
 
-    /// @brief 画像をウィジェットの背景レイヤーへ合成する。Texture 世代は Frame の終了まで既存の描画側で保持する
-    Result<void> draw_images(FrameGraphContext &a_context, std::span<const GameUiWidget> a_widgets)
+    /// @brief 背景画像と任意レイヤーの装飾に、描画中の Frame が保持する同じ Texture 世代を使う
+    Result<void> draw_images(FrameGraphContext &a_context, const GameUiCanvas &a_canvas,
+                             std::span<const GameUiWidget> a_widgets, std::span<const std::size_t> a_images)
     {
         const auto isImage = [](const GameUiWidget &a_widget)
         {
             return a_widget.kind == GameUiKind::Image && !a_widget.textureAssetId.empty();
         };
-        if (std::ranges::none_of(a_widgets, isImage))
+        if (a_images.empty() && std::ranges::none_of(a_widgets, isImage))
         {
             return Result<void>::success();
         }
@@ -745,6 +869,12 @@ class GameUiPass final : public FrameGraphPass
         if (!materials || !materials->textures)
         {
             return Result<void>::success();
+        }
+        // 3D Object のないタイトル画面でも Heap と各画像をこの Command の Fence 完了まで保持する
+        auto retained = native->command_context().retain(materials->textures);
+        if (!retained.has_value())
+        {
+            return retained;
         }
         auto pipeline = a_context.set_graphics_pipeline(m_imagePipeline);
         if (!pipeline.has_value())
@@ -768,22 +898,65 @@ class GameUiPass final : public FrameGraphPass
             a_list.SetDescriptorHeaps(1, heaps);
             const auto increment = m_device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             a_list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            for (auto item = a_widgets.rbegin(); item != a_widgets.rend(); ++item)
+            const auto drawImage = [&](const auto &a_textureId, const auto &a_rect, const GameUiShape *a_shape)
             {
-                if (!isImage(*item))
+                const auto id = materials->ids.find(a_textureId);
+                if (id == materials->ids.end() || id->second >= materials->values.size())
                 {
-                    continue;
+                    return;
                 }
-                const auto id = materials->ids.find(item->textureAssetId);
-                if (id == materials->ids.end())
+                const auto &material = materials->values[id->second];
+                // 先頭の Null SRV と末尾の Cube SRV は 2D 画像として使わない
+                if (!material.textureIndex || material.textureIndex >= materials->textures->slotCount - 1)
                 {
-                    continue;
+                    return;
+                }
+                const auto &slot = materials->textures->slots[material.textureIndex];
+                if (!slot || !slot->source || slot->source->assetId != a_textureId)
+                {
+                    return;
+                }
+                UiImageLayout layout{
+                    a_rect, {1, 1, 1, 1}, {0, 0, 1, 0}, {float(a_canvas.width), float(a_canvas.height), 0, 0}};
+                if (a_shape)
+                {
+                    const float radians =
+                        std::remainder(a_shape->rotationDegrees, 360.0f) * (std::numbers::pi_v<float> / 180.0f);
+                    layout.rotation = {a_shape->pivot[0], a_shape->pivot[1], std::cos(radians), std::sin(radians)};
+                    layout.tint = a_shape->color;
+                    if (a_shape->slices != std::array<float, 4>{})
+                    {
+                        const float width = float(material.textureExtent & 0xffffu);
+                        const float height = float(material.textureExtent >> 16u);
+                        if (width == 0 || height == 0)
+                        {
+                            return;
+                        }
+                        layout.viewport[2] = 0.5f / width;
+                        layout.viewport[3] = 0.5f / height;
+                        layout.uvCuts = slice_cuts(width, height, a_shape->slices);
+                        layout.screenCuts =
+                            slice_cuts(a_rect[2] * a_canvas.width * 1280 / a_canvas.fontWidth64,
+                                       a_rect[3] * a_canvas.height * 1280 / a_canvas.fontHeight64, a_shape->slices);
+                    }
                 }
                 auto texture = heap->GetGPUDescriptorHandleForHeapStart();
-                texture.ptr += static_cast<UINT64>(materials->values[id->second].textureIndex) * increment;
-                a_list.SetGraphicsRoot32BitConstants(0, 4, item->rect.data(), 0);
+                texture.ptr += static_cast<UINT64>(material.textureIndex) * increment;
+                a_list.SetGraphicsRoot32BitConstants(0, 24, &layout, 0);
                 a_list.SetGraphicsRootDescriptorTable(1, texture);
-                a_list.DrawInstanced(6, 1, 0, 0);
+                a_list.DrawInstanced(layout.viewport[2] ? 54 : 6, 1, 0, 0);
+            };
+            for (auto item = a_widgets.rbegin(); item != a_widgets.rend(); ++item)
+            {
+                if (isImage(*item))
+                {
+                    drawImage(item->textureAssetId, item->rect, nullptr);
+                }
+            }
+            for (const auto index : a_images)
+            {
+                const auto &shape = m_shapes[index];
+                drawImage(shape.textureAssetId, shape.geometry, &shape);
             }
             return Result<void>::success();
         });
@@ -813,7 +986,8 @@ class GameUiPass final : public FrameGraphPass
     bool m_triedFont = false;
     std::vector<GameUiWidget> m_widgets;
     std::vector<GameUiShape> m_shapes;
-    std::vector<UiInstance> m_widgetItems, m_items;
+    std::vector<UiInstance> m_widgetItems;
+    UiDrawList m_draws;
     bool m_itemsDirty = true;
     std::uint64_t m_itemGeneration = 0;
     std::vector<std::uint32_t> m_pixels;

@@ -1,0 +1,40 @@
+name: Prepare CueEngine vcpkg dependencies
+description: Restore binary packages, then let vcpkg validate the ABI of each port
+runs:
+  using: composite
+  steps:
+    - name: Identify the Windows toolchain
+      id: tools
+      shell: pwsh
+      run: |
+        . ./scripts/vcpkg_environment.ps1
+        $root = get_vcpkg_root
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (!$vs) { throw 'Missing Visual Studio C++ toolchain' }
+        $msvc = (Get-Content "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+        $vcpkg = (Get-FileHash "$root/vcpkg.exe" -Algorithm SHA256).Hash
+        "prefix=cue-vcpkg-v1-$env:RUNNER_OS-$env:RUNNER_ARCH-x64-windows-$msvc-$vcpkg-" >> $env:GITHUB_OUTPUT
+    - name: Restore vcpkg binary cache
+      id: cache
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: out/vcpkg/binary-cache
+        key: ${{ steps.tools.outputs.prefix }}${{ hashFiles('ThirdParty/vcpkg*.json', 'ThirdParty/Ports/**', 'scripts/prepare_dependencies.ps1') }}
+        restore-keys: ${{ steps.tools.outputs.prefix }}
+    - name: Install and verify dependencies
+      shell: pwsh
+      run: |
+        "vcpkg cache hit (exact key) = ${{ steps.cache.outputs.cache-hit == 'true' }}" >> $env:GITHUB_STEP_SUMMARY
+        # vcpkg の展開ソースと中間生成物を Job 間の転送対象から外す
+        ./scripts/prepare_dependencies.ps1 -WorkingRoot (Join-Path $env:RUNNER_TEMP 'cue-vcpkg')
+        if ($LASTEXITCODE) { throw 'vcpkg install failed' }
+    # 異なる Tag 間では共有できないため、既定 Branch にだけ保存する
+    - name: Save default branch cache
+      if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cache.outputs.cache-hit != 'true' && steps.cache.outputs.cache-primary-key != ''
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: out/vcpkg/binary-cache
+        key: ${{ steps.cache.outputs.cache-primary-key }}

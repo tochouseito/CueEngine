@@ -36,6 +36,18 @@ CueScriptString object_id(std::string_view a_id) noexcept
 {
     return {a_id.size() <= 1024 ? a_id.data() : nullptr, a_id.size() <= 1024 ? static_cast<std::uint32_t>(a_id.size()) : 0u};
 }
+
+/// @brief 旧 Module の API 末尾は参照せず、成分を ABI の連続値にして呼び出す
+Result<void> set_parameter(const CueScriptEngineApi &a_api, CueScriptEntity a_entity, int a_slot,
+                           std::string_view a_name, std::span<const float> a_values)
+{
+    return command<&CueScriptEngineApi::set_material_parameter>(
+        a_api,
+        a_api.abiVersion > CUE_SCRIPT_ABI_VERSION_31 &&
+            a_api.structSize >=
+                offsetof(CueScriptEngineApi, set_material_parameter) + sizeof(a_api.set_material_parameter),
+        a_entity, a_slot, object_id(a_name), a_values.data(), static_cast<std::uint32_t>(a_values.size()));
+}
 } // namespace
 
 bool GameObject::has_world_api() const noexcept
@@ -169,6 +181,40 @@ Result<math::floatTransform> GameObject::world_transform() const
     return Result<math::floatTransform>::success({{value.position[0], value.position[1], value.position[2]},
         {value.rotation[0], value.rotation[1], value.rotation[2], value.rotation[3]},
         {value.scale[0], value.scale[1], value.scale[2]}});
+}
+
+Result<void> GameObject::set_material_float(int a_slot, std::string_view a_name, float a_value) const
+{
+    const std::array values{a_value};
+    return set_parameter(m_api, m_entity, a_slot, a_name, values);
+}
+
+Result<void> GameObject::set_material_vector(int a_slot, std::string_view a_name, math::float2 a_value) const
+{
+    const std::array values{a_value.x, a_value.y};
+    return set_parameter(m_api, m_entity, a_slot, a_name, values);
+}
+
+Result<void> GameObject::set_material_vector(int a_slot, std::string_view a_name, math::float3 a_value) const
+{
+    const std::array values{a_value.x, a_value.y, a_value.z};
+    return set_parameter(m_api, m_entity, a_slot, a_name, values);
+}
+
+Result<void> GameObject::set_material_vector(int a_slot, std::string_view a_name, math::float4 a_value) const
+{
+    const std::array values{a_value.x, a_value.y, a_value.z, a_value.w};
+    return set_parameter(m_api, m_entity, a_slot, a_name, values);
+}
+
+Result<void> GameObject::set_material_color(int a_slot, std::string_view a_name, math::float4 a_value) const
+{
+    return set_material_vector(a_slot, a_name, a_value);
+}
+
+Result<void> GameObject::clear_material_parameter(int a_slot, std::string_view a_name) const
+{
+    return set_parameter(m_api, m_entity, a_slot, a_name, {});
 }
 
 Result<void> GameObject::set_base_color(std::optional<std::array<float, 4>> a_color) const

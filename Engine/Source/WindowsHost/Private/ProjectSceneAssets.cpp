@@ -612,6 +612,7 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
                 return effect.has_value() ? effectResult::success(**effect.try_value())
                                           : effectResult::failure(project_asset_error(*effect.try_error(), a_id));
             },
+            assets,
         }, a_factory);
     }
     catch (const std::bad_alloc &)

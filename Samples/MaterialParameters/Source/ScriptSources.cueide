@@ -1,0 +1,3 @@
+formatVersion=2
+script.sample.Glow=Glow.cs
+registration.sample.Glow=Glow

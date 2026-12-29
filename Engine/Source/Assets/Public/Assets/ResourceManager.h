@@ -108,6 +108,8 @@ struct AsyncResourceLoaders final
     std::function<Result<std::vector<std::pair<std::string, DataTable>>>(std::stop_token)> readTables;
     std::function<Result<AudioClip>(const AssetId &, std::stop_token)> readAudio;
     std::function<Result<EffectAsset>(const AssetId &, std::stop_token)> readEffect;
+    // Play で Editor が描画資源を所有する場合に、幾何や画像を再読込せず定義を参照する
+    std::shared_ptr<const AssetCatalog> catalog;
 };
 
 /// @brief 一利用者から見た読込の進行状態
@@ -191,6 +193,9 @@ class ResourceManager final
     };
 
   public:
+    /// @brief Project 読込元の定義を Manager の生存中だけ借用する。Pack では空を返す
+    [[nodiscard]] const AssetCatalog *source_catalog() const noexcept;
+
     /// @brief 全型の読込経路がそろった時点で空のキャッシュを公開する
     [[nodiscard]] static Result<std::unique_ptr<ResourceManager>> create(ResourceLoaders a_loaders);
 

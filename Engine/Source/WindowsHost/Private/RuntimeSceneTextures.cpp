@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <Assets/ResourceManager.h>
+#include <Foundation/Diagnostics.h>
 
 namespace cue
 {
@@ -52,6 +53,7 @@ Result<void> RuntimeSceneTextures::replace_scene_assets(ISceneRenderer &a_render
     {
         m_active.clear();
         m_rejectedIds.clear();
+        m_missingUiImages.clear();
     }
     else if (replaced.try_error()->operation == k_textureBudgetError)
     {
@@ -110,6 +112,7 @@ Result<void> RuntimeSceneTextures::commit_scene_assets(ISceneRenderer &a_rendere
     {
         m_active.clear();
         m_rejectedIds.clear();
+        m_missingUiImages.clear();
         m_isScenePreparing = false;
     }
     return committed;
@@ -206,9 +209,21 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
             {
                 if (auto texture = a_resolveSprite(a_textureId))
                 {
+                    if (texture->data.isCube || texture->assetId != a_textureId)
+                    {
+                        return Result<void>::failure(
+                            {ErrorCategory::InvalidArgument, "GameApp.sprite_texture_mismatch"});
+                    }
                     desired.try_emplace(a_textureId, Material{{}, std::move(texture)});
                     return Result<void>::success();
                 }
+            }
+            // 頻繁に位置を変える画像でも、同じ世代の読込や転送要求を Frame ごとに発行しない
+            const auto &known = m_pending ? *m_pending : m_active;
+            if (const auto existing = known.find(a_textureId); existing != known.end())
+            {
+                desired.emplace(*existing);
+                return Result<void>::success();
             }
             const auto id = AssetId::parse(a_textureId, AssetKind::Texture);
             if (!id.has_value())
@@ -238,17 +253,37 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
                 }
             }
         }
-        for (const auto &widget : a_snapshot.gameUi)
+        // Scene 画像と Script の追従画像は同じ要求・転送・解放の対象にする
+        for (const auto &item : a_snapshot.gameUi)
         {
-            if (!widget.textureAssetId.empty())
+            if (auto added = addSprite(item.textureAssetId); !added.has_value())
             {
-                auto added = addSprite(widget.textureAssetId);
-                if (!added.has_value())
-                {
-                    return frameResult::failure(*added.try_error());
-                }
+                return frameResult::failure(*added.try_error());
             }
         }
+        // Script 側で差し替えた装飾の不備は、その画像だけを飛ばしてゲームを継続する
+        std::set<std::string, std::less<>> missing;
+        for (auto &shape : a_snapshot.gameUiShapes)
+        {
+            auto &id = shape.textureAssetId;
+            if (id.empty())
+            {
+                continue;
+            }
+            if (m_missingUiImages.contains(id) || missing.contains(id))
+            {
+                missing.insert(id);
+                id.clear();
+                continue;
+            }
+            if (auto added = addSprite(id); !added.has_value())
+            {
+                report_log_error("GameUI", *added.try_error(), LogLevel::Warning);
+                missing.insert(id);
+                id.clear();
+            }
+        }
+        m_missingUiImages = std::move(missing);
 
         if (desired == m_active)
         {
@@ -304,6 +339,18 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
             const auto existing = m_active.find(id);
             if (existing != m_active.end() && existing->second.texture == object.textureOverride)
             {
+                // 動的 Texture 用の材質も同じ Graph を持つ。明示 Slot が優先される場合はその参照を保つ
+                if (object.materialId && std::ranges::none_of(object.materialSlotOverrides, [](const auto &a_slot)
+                                                              { return a_slot.slotId == "default"; }))
+                {
+                    for (auto &parameter : object.materialParameters)
+                    {
+                        if (parameter.slotId == "default" && parameter.materialId == *object.materialId)
+                        {
+                            parameter.materialId = id;
+                        }
+                    }
+                }
                 object.materialId = id;
                 hasApplied = true;
             }
@@ -319,15 +366,20 @@ Result<bool> RuntimeSceneTextures::prepare_frame(ISceneRenderer &a_renderer, std
                 emitter.textureAssetId.reset();
             }
         }
-        for (auto &widget : a_snapshot.gameUi)
+        const auto hidePendingImages = [&](auto &a_items)
         {
-            if (!widget.textureAssetId.empty() && !m_active.contains(widget.textureAssetId) &&
-                std::ranges::find(a_base, widget.textureAssetId, &SceneMaterialDesc::assetId) == a_base.end())
+            for (auto &item : a_items)
             {
-                // 古い世代の Descriptor を参照せず、転送完了まではテキスト・矩形だけを表示する
-                widget.textureAssetId.clear();
+                if (!item.textureAssetId.empty() && !m_active.contains(item.textureAssetId) &&
+                    std::ranges::find(a_base, item.textureAssetId, &SceneMaterialDesc::assetId) == a_base.end())
+                {
+                    // 古い世代の Descriptor を参照せず、転送完了までは画像だけを保留する
+                    item.textureAssetId.clear();
+                }
             }
-        }
+        };
+        hidePendingImages(a_snapshot.gameUi);
+        hidePendingImages(a_snapshot.gameUiShapes);
         return frameResult::success(hasApplied);
     }
     catch (const std::bad_alloc &)

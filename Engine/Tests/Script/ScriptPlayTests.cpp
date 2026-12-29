@@ -864,19 +864,62 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
         const auto after = source.try_value()->serialize();
         return original.has_value() && after.has_value() && *original.try_value() == *after.try_value() ? 0 : __LINE__;
     };
+    if (a_case == "--material-parameters")
+    {
+        // 実際の PlayHost から届いた値を確認し、入力後に強度だけが先に解除されることも調べる
+        const auto matches = [&](std::size_t a_count, float a_minimum)
+        {
+            const auto *view = client->view_snapshot();
+            if (!view || view->render.objects.size() != 2 || !view->render.camera)
+            {
+                return false;
+            }
+            const auto &objects = view->render.objects;
+            const auto &values = objects[0].materialParameters;
+            if (!objects[0].materialId || objects[0].materialId != objects[1].materialId ||
+                !objects[1].materialParameters.empty() || values.size() != a_count)
+            {
+                return false;
+            }
+            return !a_count || (values[0].name == "SweepPosition" && values[0].value[0] >= a_minimum &&
+                                values[0].width == 1 && values[0].materialId == *objects[0].materialId &&
+                                values[1].name == "GlowColor" && values[1].width == 4 && values[1].value[2] == 1 &&
+                                (a_count == 2 || (values[2].name == "GlowIntensity" && values[2].value[0] == 3)));
+        };
+        cue::GameInputState input;
+        input.set_captured(true);
+        if (!wait([&] { return matches(2, 0.05f); }) || !client->submit_input(input.take_frame()).has_value() ||
+            !wait([&] { return matches(2, 0.2f); }))
+        {
+            return __LINE__;
+        }
+        input.set_key(cue::GameKey::Space, true);
+        if (!client->submit_input(input.take_frame()).has_value() || !wait([&] { return matches(3, 0.2f); }) ||
+            !wait([&] { return matches(2, 0.6f); }) || !wait([&] { return matches(0, 0); }))
+        {
+            return __LINE__;
+        }
+        return finish();
+    }
     if (a_case == "--game-ui")
     {
         const auto matches = [&](std::string_view a_label, float a_power)
         {
             const auto *view = client->view_snapshot();
-            if (!view || view->render.gameUi.size() != 5 || view->render.gameUiShapes.size() != 3)
+            if (!view || view->render.gameUi.size() != 5 || view->render.gameUiShapes.size() != 7)
             {
                 return false;
             }
             const auto &widgets = view->render.gameUi;
-            const auto &line = view->render.gameUiShapes.back();
+            const auto &shapes = view->render.gameUiShapes;
+            const auto &line = shapes[2];
             return line.kind == cue::GameUiShapeKind::Line && line.layer == 2 && line.thickness == 2 &&
-                   widgets[0].style && widgets[0].style->radius == 5 && widgets[0].style->background[3] == 0.8f &&
+                   shapes[3].textureAssetId == "7d1041ee-7bca-4229-a260-a7e0fa4c1eac" && shapes[3].slices[3] == 10 &&
+                   shapes[4].points.size() == 4 && shapes[5].points == shapes[4].points && shapes[5].thickness == 2 &&
+                   shapes[6].textureAssetId == shapes[3].textureAssetId && shapes[6].rotationDegrees == 30 &&
+                   std::abs(shapes[6].geometry[0] - (0.70f + a_power * 0.17f)) < 0.001f &&
+                   shapes[6].pivot[0] == 0.25f && shapes[6].color[3] == 0.85f && widgets[0].style &&
+                   widgets[0].style->radius == 5 && widgets[0].style->background[3] == 0.8f &&
                    widgets[1].text == a_label && std::abs(widgets[3].fraction - a_power) < 0.001f &&
                    std::abs(widgets[4].fraction - a_power) < 0.001f;
         };
@@ -1177,14 +1220,15 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
 /// @brief 同じ Build 構成の実行 File と DLL を受け取り、別 Process 契約を確認する
 int main(int a_count, char **a_arguments)
 {
-    if (a_count == 5 && (std::string_view(a_arguments[1]) == "--multiscene" ||
-                         std::string_view(a_arguments[1]) == "--game-ui" ||
-                         std::string_view(a_arguments[1]) == "--scene-lifecycle" ||
-                         std::string_view(a_arguments[1]) == "--navigation-links" ||
-                         std::string_view(a_arguments[1]) == "--locomotion" ||
-                         std::string_view(a_arguments[1]) == "--animation-controller" ||
-                         std::string_view(a_arguments[1]) == "--spatial-audio" ||
-                         std::string_view(a_arguments[1]) == "--trigger-crossing"))
+    if (a_count == 5 &&
+        (std::string_view(a_arguments[1]) == "--multiscene" ||
+         std::string_view(a_arguments[1]) == "--material-parameters" ||
+         std::string_view(a_arguments[1]) == "--game-ui" || std::string_view(a_arguments[1]) == "--scene-lifecycle" ||
+         std::string_view(a_arguments[1]) == "--navigation-links" ||
+         std::string_view(a_arguments[1]) == "--locomotion" ||
+         std::string_view(a_arguments[1]) == "--animation-controller" ||
+         std::string_view(a_arguments[1]) == "--spatial-audio" ||
+         std::string_view(a_arguments[1]) == "--trigger-crossing"))
     {
         auto executable = cue::Path::create(a_arguments[2]);
         auto fixture = cue::Path::create(a_arguments[3]);

@@ -12,6 +12,7 @@
 
 #include <Assets/MaterialProperties.h>
 #include <RHI/Command.h>
+#include <RenderData/MaterialProgram.h>
 
 #include "DX12TexturePool.h"
 
@@ -56,11 +57,45 @@ struct SceneMaterialSet final
     std::vector<SceneMaterialRecord> values;
     // 固定長テーブル直後の 16 バイト単位の命令データ。既存の Root SRV と同じ寿命を持つ
     std::vector<std::array<std::uint32_t, 4>> programData;
+    std::map<std::uint32_t, std::vector<MaterialParameterBinding>> bindings;
+    // 派生 Table の書き換え可能な 16 byte 行。オフセットは Table の先頭から数える
+    std::vector<std::uint32_t> parameterRows;
     bool usesMaterialTime = false;
     std::shared_ptr<const DX12GpuResource> records;
     std::shared_ptr<const DX12TextureTable> textures;
     bool hasMetallicRoughness = false;
     bool hasMasked = false;
+};
+
+using materialRow = std::array<std::uint32_t, 4>;
+
+/// @brief 公開する Snapshot 内の Slot を、検証済みの描画専用 ID に置き換える
+void collect_material_instances(const SceneMaterialSet &a_set, RenderObjectData &a_object,
+                                std::span<const SceneMeshSection> a_sections, std::vector<std::uint32_t> &a_sources,
+                                std::vector<materialRow> &a_values);
+
+/// @brief 同じ材質構成を使う Frame 間で読み取り専用の命令配置を共有する
+struct SceneMaterialInstances final
+{
+    std::weak_ptr<const SceneMaterialSet> source;
+    std::vector<std::uint32_t> sources;
+    std::shared_ptr<const SceneMaterialSet> layout;
+
+    /// @brief 元材質または複製する Slot 構成が変わったときだけ配置を再計算する
+    [[nodiscard]] Result<void> prepare(const std::shared_ptr<const SceneMaterialSet> &a_source,
+                                       std::vector<std::uint32_t> a_sources);
+};
+
+/// @brief GPU 完了を確認した Frame 枠にだけ書き込む。共有 Material の Default Buffer には触れない
+struct FrameMaterialBuffer final
+{
+    std::weak_ptr<const SceneMaterialSet> layout;
+    std::unique_ptr<DX12GpuResource> buffer;
+    std::vector<materialRow> previous;
+
+    /// @brief 初回に元の命令を配置し、以後は値が変わった行だけを差し替える
+    [[nodiscard]] Result<void> update(ID3D12Device &a_device, const std::shared_ptr<const SceneMaterialSet> &a_set,
+                                      std::span<const materialRow> a_values);
 };
 
 struct SceneAssetTransferCounts final

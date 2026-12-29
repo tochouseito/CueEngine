@@ -45,6 +45,11 @@ class Reader final
                 return false;
             }
         }
+        // 旧版の末尾はインスタンス一覧。未接続の場合は追記せず同じ表現で保存する
+        if (!m_done && (token() != "opacity" || !number(a_graph.opacity) || a_graph.opacity >= a_graph.nodes.size()))
+        {
+            return false;
+        }
         return m_done;
     }
 
@@ -195,6 +200,11 @@ std::string serialize_material_graph(const MaterialGraph &a_graph)
     {
         text += ',' + entry.name;
         values(entry.value);
+    }
+    if (a_graph.opacity != k_noMaterialInput)
+    {
+        text += ",opacity";
+        number(a_graph.opacity);
     }
     return text;
 }

@@ -1,24 +1,10 @@
 #include "SkinDeform.hlsli"
-#include "MaterialSampling.hlsli"
+#include "MaterialCoverage.hlsli"
 
 cbuffer DirectionalShadowTransform : register(b0)
 {
     row_major float4x4 worldLightViewProjection;
 };
-
-cbuffer ShadowAlpha : register(b1)
-{
-    float alphaFactor;
-    float alphaCutoff;
-    uint alphaMode;
-    uint textureIndex;
-    uint textureFilter;
-};
-
-#ifndef CUE_SCENE_TEXTURE_COUNT
-#define CUE_SCENE_TEXTURE_COUNT 128
-#endif
-Texture2D<float4> materialTextures[CUE_SCENE_TEXTURE_COUNT] : register(t0, space1);
 
 struct ShadowPixelInput
 {
@@ -43,11 +29,5 @@ ShadowPixelInput vs_skin_shadow(float3 a_position : POSITION, float2 a_uv : TEXC
 
 void ps_directional_shadow(ShadowPixelInput a_input)
 {
-    if (alphaMode == 1)
-    {
-        const float texelAlpha = textureIndex == 0 ? 1.0 :
-            sample_material(materialTextures[NonUniformResourceIndex(textureIndex)], textureFilter,
-                            a_input.uv, ddx(a_input.uv), ddy(a_input.uv)).a;
-        clip(alphaFactor * texelAlpha - alphaCutoff);
-    }
+    test_coverage(a_input.uv);
 }

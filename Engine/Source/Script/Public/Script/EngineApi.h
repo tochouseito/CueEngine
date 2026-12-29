@@ -23,6 +23,24 @@ namespace cue::script
 // 生成した Behaviour の Owner Thread / Callback 内でだけ利用する
 // Engine API と Component の借用を保存せず、戻り値は世代付き Handle または所有値に限定する
 
+/// @brief ManagedArray の各要素を借用中に読み出し、ABI 側へ所有権を渡さず多角形を提出する
+template <typename Sequence>
+void draw_polygon(const GameObject &a_object, Sequence &a_points, UIColor a_color, float a_thickness = 0,
+                  std::uint32_t a_layer = 0)
+{
+    const auto count = a_points.count();
+    if (count < 3 || count > CUE_SCRIPT_UI_MAX_POLYGON_POINTS)
+    {
+        throw Error{ErrorCategory::InvalidArgument, "Script.draw_polygon.count"};
+    }
+    std::array<math::float2, CUE_SCRIPT_UI_MAX_POLYGON_POINTS> vertices;
+    for (std::int32_t i = 0; i < count; ++i)
+    {
+        vertices[i] = a_points.at(i);
+    }
+    require(a_object.draw_polygon(std::span{vertices}.first(count), a_color, a_thickness, a_layer));
+}
+
 /// @brief Inspector の数値を整数に変換する前に範囲と有限性を検証する
 [[nodiscard]] inline std::int32_t clamp_to_int(double a_value, std::int32_t a_minimum, std::int32_t a_maximum)
 {
@@ -123,7 +141,14 @@ inline void set_local_vector(const GameObject &a_target, math::float3 a_value, b
     require(a_target.set_transform(local));
 }
 
-/// @brief 色を一度だけ評価し、範囲の検証は既存の Renderer 操作に委ねる
+/// @brief C# の RGB と追加の 1 成分を一度だけ評価し、4 成分として適用する
+inline void set_material_xyzw(const GameObject &a_target, int a_slot, std::string_view a_name,
+                              math::float3 a_xyz, float a_w)
+{
+    require(a_target.set_material_vector(a_slot, a_name, math::float4{a_xyz.x, a_xyz.y, a_xyz.z, a_w}));
+}
+
+/// @brief オブジェクト固有の Base Color を設定する
 inline void set_color(const GameObject &a_target, math::float3 a_color, float a_alpha)
 {
     require(a_target.set_base_color(std::array{a_color.x, a_color.y, a_color.z, a_alpha}));

@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=60282bc8-98ab-4d8e-a384-5187bead1e11
+name=MaterialParameters
+applicationName=MaterialParameters
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Glow.cuescene
+gameTarget=MaterialParametersGame
+scriptMode=cue-runtime

@@ -1,5 +1,7 @@
 #include "DX12SceneMaterials.h"
 
+#include "DX12SceneMeshes.h"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -112,7 +114,7 @@ void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D
     }
     auto &record = a_set.values.back();
     record.textureLevels |= static_cast<std::uint32_t>(first << 8);
-    a_set.programData.push_back({a_program.count, 0, 0, 0});
+    a_set.programData.push_back({a_program.count, a_program.opacity, 0, 0});
     a_set.programData.push_back(a_program.outputs);
     for (const auto &op : std::span(a_program.instructions).first(a_program.count))
     {
@@ -200,6 +202,197 @@ void transition(ID3D12GraphicsCommandList &a_list, ID3D12Resource &a_resource, D
     return submitted;
 }
 } // namespace
+
+void collect_material_instances(const SceneMaterialSet &a_set, RenderObjectData &a_object,
+                                std::span<const SceneMeshSection> a_sections, std::vector<std::uint32_t> &a_sources,
+                                std::vector<materialRow> &a_values)
+{
+    constexpr auto k_rows = sizeof(SceneMaterialRecord) / sizeof(materialRow);
+    for (const auto &parameter : a_object.materialParameters)
+    {
+        const auto section = std::ranges::find(a_sections, parameter.slotId, &SceneMeshSection::materialSlotId);
+        if (section == a_sections.end() && (!a_sections.empty() || parameter.slotId != "default"))
+        {
+            continue;
+        }
+        // 描画資源の切り替え待ち、または同じ Slot を既に置換した場合は上書きしない
+        const auto material = scene_mesh::resolve_material(a_object, section == a_sections.end() ? nullptr : &*section);
+        if (!material || *material != parameter.materialId)
+        {
+            continue;
+        }
+        const auto id = a_set.ids.at(parameter.materialId);
+        const auto definitions = a_set.bindings.find(id);
+        if (definitions == a_set.bindings.end())
+        {
+            continue;
+        }
+
+        // 同じ Slot の全定数を命令順に揃える。一部だけ解除した場合も保存済みの値で確実に復元する
+        const auto offset = (a_set.values[id].textureLevels >> 8) - a_set.values.size() * k_rows;
+        for (const auto &binding : definitions->second)
+        {
+            const auto found = std::ranges::find_if(a_object.materialParameters,
+                                                    [&](const auto &a_value)
+                                                    {
+                                                        return a_value.slotId == parameter.slotId &&
+                                                               a_value.materialId == parameter.materialId &&
+                                                               a_value.name == binding.name &&
+                                                               a_value.width == binding.width;
+                                                    });
+            a_values.push_back(found == a_object.materialParameters.end()
+                                   ? a_set.programData[offset + 3 + 2 * binding.instruction]
+                                   : std::bit_cast<materialRow>(found->value));
+        }
+        auto alias = "@instance/" + std::to_string(a_set.values.size() + a_sources.size());
+        a_sources.push_back(id);
+        auto &slots = a_object.materialSlotOverrides;
+        auto slot = std::ranges::find(slots, parameter.slotId, &RenderMaterialSlotOverride::slotId);
+        if (slot != slots.end())
+        {
+            slot->materialAssetId = std::move(alias);
+        }
+        else
+        {
+            slots.push_back({parameter.slotId, std::move(alias)});
+        }
+    }
+}
+
+Result<void> SceneMaterialInstances::prepare(const std::shared_ptr<const SceneMaterialSet> &a_source,
+                                             std::vector<std::uint32_t> a_sources)
+{
+    using R = Result<void>;
+    if (a_sources.empty())
+    {
+        *this = {};
+        return R::success();
+    }
+    if (source.lock() == a_source && sources == a_sources)
+    {
+        return R::success();
+    }
+
+    // Record の直後に命令列が続く。要素数が増えた分だけ既存の絶対位置も移す
+    constexpr auto k_rows = sizeof(SceneMaterialRecord) / sizeof(materialRow);
+    constexpr auto k_maxOffset = 0x00ffffffu;
+    const auto count = a_source->values.size() + a_sources.size();
+    if (count > k_maxOffset / k_rows)
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "MaterialInstances.capacity"});
+    }
+    auto next = std::make_shared<SceneMaterialSet>(*a_source);
+    next->values.reserve(count);
+    for (auto &record : next->values)
+    {
+        const auto start = record.textureLevels >> 8;
+        if (start != 0)
+        {
+            const auto moved = start + a_sources.size() * k_rows;
+            if (moved > k_maxOffset)
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "MaterialInstances.offset"});
+            }
+            record.textureLevels = (record.textureLevels & 255u) | static_cast<std::uint32_t>(moved << 8);
+        }
+    }
+    for (const auto id : a_sources)
+    {
+        // 独自の Texture や PSO は作らず、命令と係数の部分だけを共有 Table の末尾に複製する
+        const auto first = count * k_rows + next->programData.size();
+        if (first > k_maxOffset)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "MaterialInstances.program"});
+        }
+        if (id >= a_source->values.size() || !a_source->bindings.contains(id))
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "MaterialInstances.source"});
+        }
+        auto record = a_source->values[id];
+        const auto offset = (record.textureLevels >> 8) - a_source->values.size() * k_rows;
+        const auto program = std::span(a_source->programData).subspan(offset);
+        const auto words = program.first(2 + 2 * program.front()[0]);
+        next->programData.insert(next->programData.end(), words.begin(), words.end());
+        record.textureLevels = (record.textureLevels & 255u) | static_cast<std::uint32_t>(first << 8);
+        const auto index = static_cast<std::uint32_t>(next->values.size());
+        if (!next->ids.emplace("@instance/" + std::to_string(index), index).second)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "MaterialInstances.reserved_id"});
+        }
+        next->values.push_back(record);
+        for (const auto &binding : a_source->bindings.at(id))
+        {
+            // 2 行のヘッダーに続き、各命令の 2 行目が定数
+            next->parameterRows.push_back(static_cast<std::uint32_t>(first + 3 + 2 * binding.instruction));
+        }
+    }
+    source = a_source;
+    sources = std::move(a_sources);
+    layout = std::move(next);
+    return R::success();
+}
+
+Result<void> FrameMaterialBuffer::update(ID3D12Device &a_device, const std::shared_ptr<const SceneMaterialSet> &a_set,
+                                         std::span<const materialRow> a_values)
+{
+    using R = Result<void>;
+    if (a_values.size() != a_set->parameterRows.size())
+    {
+        return R::failure({ErrorCategory::InvalidState, "MaterialInstances.layout"});
+    }
+    if (a_values.empty())
+    {
+        *this = {};
+        return R::success();
+    }
+    if (layout.lock() != a_set)
+    {
+        const auto records = std::as_bytes(std::span(a_set->values));
+        const auto program = std::as_bytes(std::span(a_set->programData));
+        auto next = DX12GpuResource::create_buffer(a_device, {records.size() + program.size(), GpuMemoryUsage::Upload},
+                                                   L"CueEngine Frame Material Instances");
+        if (!next.has_value())
+        {
+            return R::failure(*next.try_error());
+        }
+        auto written = (*next.try_value())->write(0, records);
+        if (!written.has_value())
+        {
+            return written;
+        }
+        written = (*next.try_value())->write(records.size(), program);
+        if (!written.has_value())
+        {
+            return written;
+        }
+        previous.clear();
+        previous.reserve(a_values.size());
+        buffer = next.take_value();
+        layout = a_set;
+    }
+    for (std::size_t i = 0; i < a_values.size(); ++i)
+    {
+        if (i < previous.size() && previous[i] == a_values[i])
+        {
+            continue;
+        }
+        auto written =
+            buffer->write(a_set->parameterRows[i] * sizeof(materialRow), std::as_bytes(a_values.subspan(i, 1)));
+        if (!written.has_value())
+        {
+            return written;
+        }
+        if (i == previous.size())
+        {
+            previous.push_back(a_values[i]);
+        }
+        else
+        {
+            previous[i] = a_values[i];
+        }
+    }
+    return R::success();
+}
 
 void SceneMaterialUpdate::release_staging() noexcept
 {
@@ -359,6 +552,11 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
                                           extent, texture ? texture->mipCount : 0u});
             if (material.program && material.program->count)
             {
+                if (!material.program->parameters.empty())
+                {
+                    materials->bindings.emplace(static_cast<std::uint32_t>(materials->values.size() - 1),
+                                                material.program->parameters);
+                }
                 auto appended = append_material_program(*materials, *material.program, a_materials.size() + 1);
                 if (!appended.has_value())
                 {
@@ -373,8 +571,11 @@ Result<SceneMaterialUpdate> prepare_scene_materials(ID3D12Device &a_device,
                                     a_previous->programData != materials->programData;
         if (!recordsChanged)
         {
-            if (a_previous->textures == materials->textures && a_previous->ids == materials->ids)
+            if (a_previous->textures == materials->textures && a_previous->ids == materials->ids &&
+                a_previous->bindings == materials->bindings)
+            {
                 return R::success({a_previous, {}, {}});
+            }
             materials->records = a_previous->records;
         }
 

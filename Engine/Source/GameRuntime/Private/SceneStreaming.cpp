@@ -279,6 +279,52 @@ Result<std::span<const EffectEmitterDesc>> SceneStreaming::effect_nodes(std::str
 ScriptSceneServices SceneStreaming::services()
 {
     ScriptSceneServices result;
+    // 製品は公開済みの Cook 結果を参照する。Play の起動 Scene は Editor に描画資源があるため
+    // 同じ Catalog の定義から初回だけ定数の対応表を作り、テクスチャやモデル本体を要求しない
+    result.modelDefinition = [this](std::string_view a_id) -> const ModelAsset *
+    {
+        for (const auto &model : m_published.models)
+        {
+            if (model->asset.assetId == a_id)
+            {
+                return &model->asset;
+            }
+        }
+        if (const auto *catalog = m_assets.source_catalog())
+        {
+            auto model = catalog->model(a_id);
+            return model.has_value() ? *model.try_value() : nullptr;
+        }
+        return nullptr;
+    };
+    result.materialProgram = [this](std::string_view a_id) -> const MaterialProgram *
+    {
+        for (const auto &material : m_published.materials)
+        {
+            if (material->material.assetId == a_id)
+            {
+                return material->program.get();
+            }
+        }
+        if (const auto *catalog = m_assets.source_catalog())
+        {
+            const auto cached = m_projectPrograms.find(a_id);
+            if (cached != m_projectPrograms.end())
+            {
+                return &cached->second;
+            }
+            auto material = catalog->material(a_id);
+            if (material.has_value())
+            {
+                auto program = compile_material_graph((*material.try_value())->surface.graph);
+                if (program.has_value())
+                {
+                    return &m_projectPrograms.emplace(a_id, program.take_value()).first->second;
+                }
+            }
+        }
+        return nullptr;
+    };
     result.request = [this](auto a_owner, auto a_id) { return request(a_owner, a_id, AssetKind::Scene); };
     result.requestPrefab = [this](auto a_owner, auto a_id) { return request(a_owner, a_id, AssetKind::Prefab); };
     result.status = [this](auto a_ticket) { return status(a_ticket); };

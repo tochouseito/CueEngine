@@ -29,14 +29,15 @@ struct OperationInfo final
     unsigned inputs;
 };
 
-constexpr std::array<OperationInfo, static_cast<unsigned>(FunctionCall) + 1> k_operations{
+constexpr std::array<OperationInfo, static_cast<unsigned>(UVTransform) + 1> k_operations{
     {{"Constant", 0},     {"Texture", 1}, {"UV", 0},        {"Time", 0},      {"World Position", 0},
      {"World Normal", 0}, {"Add", 2},     {"Subtract", 2},  {"Multiply", 2},  {"Lerp", 3},
      {"Saturate", 1},     {"Sin", 1},     {"One Minus", 1}, {"Abs", 1},       {"Frac", 1},
      {"Dot3", 2},         {"Channel", 1}, {"Fresnel", 0},   {"Parameter", 0}, {"Function Input", 0},
-     {"Function Call", 0}}};
+     {"Function Call", 0}, {"SmoothStep", 3}, {"Power", 2}, {"Panner", 3}, {"Rotator", 3},
+     {"UV Transform", 3}}};
 
-constexpr std::array k_outputLabels{"Base RGB", "Metallic", "Roughness", "Emission RGB"};
+constexpr std::array k_outputLabels{"Base RGB", "Metallic", "Roughness", "Emission RGB", "Opacity"};
 constexpr std::array k_argumentLabels{"A", "B", "C"};
 constexpr auto k_accent = IM_COL32(92, 200, 232, 255);
 constexpr auto k_outputColor = IM_COL32(242, 179, 76, 255);
@@ -111,6 +112,7 @@ void remove_node(MaterialGraph &a_graph, unsigned a_function, unsigned a_index)
     if (isMain)
     {
         std::ranges::for_each(a_graph.outputs, shift);
+        shift(a_graph.opacity);
     }
     else
     {
@@ -479,9 +481,35 @@ std::string node_title(const MaterialGraph &a_graph, const MaterialNode &a_node)
     }
 }
 
+/// @brief 速度・中心・角度など、値の用途と単位を入力ピンで区別する
+const char *input_label(MaterialOperation a_operation, unsigned a_index)
+{
+    constexpr std::array k_smooth{"Min", "Max", "Value"};
+    constexpr std::array k_power{"Base", "Exp"};
+    constexpr std::array k_pan{"UV", "Speed", "Time"};
+    constexpr std::array k_rotate{"UV", "Pivot", "Rad"};
+    constexpr std::array k_transform{"UV", "Scale", "Offset"};
+    switch (a_operation)
+    {
+    case SmoothStep:
+        return k_smooth[a_index];
+    case Power:
+        return k_power[a_index];
+    case Panner:
+        return k_pan[a_index];
+    case Rotator:
+        return k_rotate[a_index];
+    case UVTransform:
+        return k_transform[a_index];
+    case Texture:
+        return "UV";
+    default:
+        return a_operation == Lerp && a_index == 2 ? "T" : k_argumentLabels[a_index];
+    }
+}
+
 /// @brief 位置を行の高さに対する相対値で保存し、フォントサイズが変わっても間隔を保つ
-void draw_canvas(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<MaterialNode> &a_nodes,
-                 std::span<std::uint32_t> a_outputs)
+void draw_canvas(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<MaterialNode> &a_nodes)
 {
     constexpr float k_width = 12.0f;
     constexpr float k_height = 4.5f;
@@ -494,9 +522,13 @@ void draw_canvas(const EditorUiContext &a_context, EditorUiState &a_state, std::
     const auto canvas = ImGui::GetID("##MaterialPins");
     const bool isMain = a_state.materialFunction == k_noMaterialInput;
     std::vector<ImVec2> positions;
+    // 保存形式の従来 4 出力と Opacity を画面上では一つのパネルにまとめる
+    std::array surface{graph.outputs[0], graph.outputs[1], graph.outputs[2], graph.outputs[3], graph.opacity};
+    auto outputs = isMain ? std::span<std::uint32_t>(surface)
+                          : std::span<std::uint32_t>(&graph.functions[a_state.materialFunction].output, 1);
     std::vector<std::string> labels;
     float right = 0.5f;
-    float bottom = 6.0f;
+    float bottom = 7.5f;
     for (unsigned i = 0; i < a_nodes.size(); ++i)
     {
         const auto &node = a_nodes[i];
@@ -527,7 +559,7 @@ void draw_canvas(const EditorUiContext &a_context, EditorUiState &a_state, std::
     {
         drawLinks(positions[i], a_nodes[i].inputs);
     }
-    drawLinks(output, a_outputs);
+    drawLinks(output, outputs);
     std::uint32_t remove = k_noMaterialInput;
     for (unsigned i = 0; i < a_nodes.size(); ++i)
     {
@@ -568,23 +600,28 @@ void draw_canvas(const EditorUiContext &a_context, EditorUiState &a_state, std::
                 : k_operations[unsigned(node.op)].inputs;
         for (unsigned j = 0; j < inputs; ++j)
         {
-            const auto *label = node.op == Texture ? "UV" : (node.op == Lerp && j == 2 ? "T" : k_argumentLabels[j]);
+            const auto *label = input_label(node.op, j);
             ImGui::SetCursorScreenPos({p.x + 6, p.y + unit * (1 + j) + 2});
-            draw_input(a_context, labels, canvas, i, label, node.inputs[j], width - unit * 2.5f);
+            draw_input(a_context, labels, canvas, i, label, node.inputs[j], width - unit * 3.5f);
         }
         ImGui::SetCursorScreenPos({p.x + 6, p.y + unit * (1 + inputs) + 2});
         draw_properties(a_context, a_state, node, width - 12);
         ImGui::PopID();
     }
 
-    draw->AddRect(output, {output.x + width, output.y + unit * (1.5f + a_outputs.size())}, k_outputColor, 5);
+    draw->AddRect(output, {output.x + width, output.y + unit * (1.5f + outputs.size())}, k_outputColor, 5);
     draw->AddText({output.x + 6, output.y + 4}, k_outputColor,
                   isMain ? a_context.text("Surface", "表面出力") : a_context.text("Return", "戻り値"));
-    for (unsigned i = 0; i < a_outputs.size(); ++i)
+    for (unsigned i = 0; i < outputs.size(); ++i)
     {
         ImGui::SetCursorScreenPos({output.x + 6, output.y + unit * (1 + i) + 2});
-        draw_input(a_context, labels, canvas, k_noMaterialInput, isMain ? k_outputLabels[i] : "Result", a_outputs[i],
+        draw_input(a_context, labels, canvas, k_noMaterialInput, isMain ? k_outputLabels[i] : "Result", outputs[i],
                    width - unit * 5.5f);
+    }
+    if (isMain)
+    {
+        std::copy_n(surface.begin(), graph.outputs.size(), graph.outputs.begin());
+        graph.opacity = surface.back();
     }
     if (remove != k_noMaterialInput)
     {
@@ -603,8 +640,6 @@ void draw_material_graph(const EditorUiContext &a_context, EditorUiState &a_stat
     draw_function_picker(a_context, graph, active);
     const bool isMain = active == k_noMaterialInput;
     auto &nodes = isMain ? graph.nodes : graph.functions[active].nodes;
-    auto outputs =
-        isMain ? std::span<std::uint32_t>(graph.outputs) : std::span<std::uint32_t>(&graph.functions[active].output, 1);
     draw_add_node(a_context, graph, nodes, isMain);
     ImGui::SameLine();
     if (ImGui::SmallButton(a_context.text("Arrange nodes", "ノードを整列")))
@@ -615,7 +650,17 @@ void draw_material_graph(const EditorUiContext &a_context, EditorUiState &a_stat
         }
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("%u / %u", unsigned(nodes.size()), k_maxMaterialInstructions);
+    const auto compiled = compile_material_graph(graph);
+    if (compiled.has_value())
+    {
+        ImGui::TextDisabled(a_context.text("Nodes %u / %u   GPU %u / %u", "ノード %u / %u   GPU %u / %u"),
+                            unsigned(nodes.size()), k_maxMaterialInstructions, compiled.try_value()->count,
+                            k_maxMaterialInstructions);
+    }
+    else
+    {
+        ImGui::TextDisabled("%u / %u", unsigned(nodes.size()), k_maxMaterialInstructions);
+    }
     ImGui::TextDisabled("%s", a_context.text("Drag OUT to a list, or select a source. Right-click to disconnect.",
                                              "OUT を入力欄へドラッグするか一覧で選択。右クリックで切断。"));
     ImGui::PushID(isMain ? -1 : int(active));
@@ -623,7 +668,7 @@ void draw_material_graph(const EditorUiContext &a_context, EditorUiState &a_stat
                           {(std::min)(unit * 28, ImGui::GetMainViewport()->WorkSize.x * 0.85f), unit * 11.5f},
                           ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar))
     {
-        draw_canvas(a_context, a_state, nodes, outputs);
+        draw_canvas(a_context, a_state, nodes);
     }
     ImGui::EndChild();
     ImGui::PopID();
@@ -678,10 +723,25 @@ bool validate_material_graph(const EditorUiContext &a_context, EditorUiState &a_
     {
         ImGui::TextUnformatted(a_context.text("Remove a link from the cycle.", "循環している接続を解除してください。"));
     }
+    else if (error.message == "MaterialGraph.expanded_capacity" || error.message == "MaterialGraph.graph_capacity")
+    {
+        ImGui::Text(a_context.text("Maximum %u instructions after expanding functions.",
+                                  "関数展開後の上限は %u 命令です。"), k_maxMaterialInstructions);
+    }
+    else if (error.message == "MaterialGraph.opacity_space")
+    {
+        ImGui::TextUnformatted(a_context.text("Use UV, time, textures and parameters for opacity.",
+                                              "影と選択の輪郭を揃えるため、Opacity では位置・法線・Fresnel を使えません。"));
+    }
+    else if (error.message == "MaterialGraph.uv_type")
+    {
+        ImGui::TextUnformatted(a_context.text("UV, speed, pivot, scale and offset use 2 components. Time and radians use 1.",
+                                              "UV・速度・中心・倍率・移動量は 2 成分、時刻と角度は 1 成分です。"));
+    }
     else if (error.message == "MaterialGraph.output_type")
     {
-        ImGui::TextUnformatted(a_context.text("RGB accepts 1, 3 or 4 components. Metallic and roughness require 1.",
-                                              "色は 1・3・4 成分、金属と粗さは 1 成分を接続してください。"));
+        ImGui::TextUnformatted(a_context.text("RGB accepts 1, 3 or 4 components. Metallic, roughness and opacity require 1.",
+                                              "色は 1・3・4 成分、金属・粗さ・不透明度は 1 成分を接続してください。"));
     }
     return false;
 }

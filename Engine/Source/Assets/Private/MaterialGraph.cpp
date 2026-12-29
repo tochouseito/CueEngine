@@ -99,6 +99,22 @@ class Compiler final
         }
         Scope scope{m_graph.nodes};
         m_program = &a_program;
+        // 影と選択で発光や表面色を再計算せずに済むよう、被覆率の依存だけを先に展開する
+        if (m_graph.opacity != k_noMaterialInput)
+        {
+            m_isCoverage = true;
+            if (!visit(scope, m_graph.opacity))
+            {
+                return false;
+            }
+            m_isCoverage = false;
+            const auto result = scope.registers[m_graph.opacity];
+            if (result.width != 1)
+            {
+                return fail("output_type", k_noMaterialInput, m_graph.opacity);
+            }
+            a_program.opacity = result.index;
+        }
         for (std::uint32_t i = 0; i < m_graph.outputs.size(); ++i)
         {
             const auto root = m_graph.outputs[i];
@@ -138,6 +154,10 @@ class Compiler final
             for (const auto output : a_program.outputs)
             {
                 mix(output);
+            }
+            if (a_program.opacity != k_noMaterialInput)
+            {
+                mix(a_program.opacity);
             }
             a_program.graphId = id == 0 ? 1u : id;
         }
@@ -224,6 +244,10 @@ class Compiler final
         {
             return reject("invalid_node");
         }
+        if (m_isCoverage && (node.op == WorldNormal || node.op == WorldPosition || node.op == Fresnel))
+        {
+            return reject("opacity_space");
+        }
         std::uint32_t arity = 0;
         switch (node.op)
         {
@@ -245,12 +269,17 @@ class Compiler final
         case Channel:
             arity = 1;
             break;
+        case Power:
         case Add:
         case Subtract:
         case Multiply:
         case Dot3:
             arity = 2;
             break;
+        case SmoothStep:
+        case Panner:
+        case Rotator:
+        case UVTransform:
         case Lerp:
             arity = 3;
             break;
@@ -327,6 +356,7 @@ class Compiler final
         case WorldNormal:
             width = 3;
             break;
+        case Power:
         case Add:
         case Subtract:
         case Multiply:
@@ -341,6 +371,23 @@ class Compiler final
             {
                 return reject("lerp_type");
             }
+            break;
+        case SmoothStep:
+            width = (std::max)({a.width, b.width, c.width});
+            if ((a.width != 1 && a.width != width) || (b.width != 1 && b.width != width) ||
+                (c.width != 1 && c.width != width))
+            {
+                return reject("operand_type");
+            }
+            break;
+        case Panner:
+        case Rotator:
+        case UVTransform:
+            if (a.width != 2 || b.width != 2 || c.width != (node.op == UVTransform ? 2u : 1u))
+            {
+                return reject("uv_type");
+            }
+            width = 2;
             break;
         case Saturate:
         case Sin:
@@ -398,6 +445,11 @@ class Compiler final
             }
             result.index = m_program->count++;
             m_program->instructions[result.index] = instruction;
+            // Function 展開や未接続 Node の除外後に確定した命令位置を保存する
+            if (node.op == Parameter)
+            {
+                m_program->parameters.push_back({node.name, width, result.index});
+            }
         }
         result.width = width;
         return true;
@@ -406,6 +458,7 @@ class Compiler final
     const MaterialGraph &m_graph;
     MaterialGraphDiagnostic &m_diagnostic;
     MaterialProgram *m_program = nullptr;
+    bool m_isCoverage = false;
     std::array<Signature, k_maxMaterialFunctions> m_signatures{};
 };
 } // namespace

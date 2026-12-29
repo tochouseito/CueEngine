@@ -46,6 +46,7 @@ namespace Cue
     public struct EffectRef {}
     public struct ModelRef {}
     public struct MaterialRef {}
+    public struct TextureRef {}
     public partial struct SceneRef {}
     public struct PrefabRef {}
     // 要求は World 内の寿命を持つ。Scene の保存データには含めない
@@ -192,6 +193,16 @@ namespace Cue
         protected void UiRect(float x, float y, float width, float height, UIColor color, uint layer = 0) {}
         protected void UiRectOutline(float x, float y, float width, float height, UIColor color, float thickness, uint layer = 0) {}
         protected void UiDrawLine(Float2 start, Float2 end, UIColor color, float thickness, uint layer = 0) {}
+        protected void UiPolygon(Float2[] points, UIColor color, float thickness = 0, uint layer = 0) {}
+        protected void UiImage(float x, float y, float width, float height, TextureRef texture) {}
+        protected void UiImage(float x, float y, float width, float height, TextureRef texture, UIColor color,
+                               float degrees = 0) {}
+        protected void UiImage(float x, float y, float width, float height, TextureRef texture, UIColor color,
+                               float degrees, Float2 pivot, uint layer = 0) {}
+        protected void UiNineSlice(float x, float y, float width, float height, TextureRef texture,
+                                   float left, float top, float right, float bottom) {}
+        protected void UiNineSlice(float x, float y, float width, float height, TextureRef texture,
+                                   float left, float top, float right, float bottom, UIColor color, uint layer = 0) {}
         protected float UiValue(ObjectRef target) => default;
         protected bool UiPressed(ObjectRef target) => default;
         // 光源の向きと位置は Transform から得る。半角は度、色は線形 RGB

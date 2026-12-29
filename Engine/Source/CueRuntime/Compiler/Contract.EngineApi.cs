@@ -111,6 +111,13 @@ namespace Cue
         protected void SetCamera(GameObject target, float verticalFovRadians, float nearClip, float farClip) {}
         protected void SetBaseColor(GameObject target, Float3 color, float alpha) {}
         protected void ClearBaseColor(GameObject target) {}
+        protected void SetMaterialFloat(GameObject target, int slot, string name, float value) {}
+        protected void SetMaterialVector(GameObject target, int slot, string name, Float2 value) {}
+        protected void SetMaterialVector(GameObject target, int slot, string name, Float3 value) {}
+        protected void SetMaterialVector(GameObject target, int slot, string name, Float3 xyz, float w) {}
+        protected void SetMaterialColor(GameObject target, int slot, string name, Float3 rgb) {}
+        protected void SetMaterialColor(GameObject target, int slot, string name, Float3 rgb, float alpha) {}
+        protected void ClearMaterialParameter(GameObject target, int slot, string name) {}
         protected void AddForce(Float3 force) {}
         protected void AddImpulse(Float3 impulse) {}
         protected RaycastHit Raycast(Float3 origin, Float3 direction, float distance, bool triggers = false) => default;

@@ -290,7 +290,7 @@ if(WIN32)
     set_tests_properties(Cue.Renderer.DX12.Depth PROPERTIES TIMEOUT 20)
     add_executable(CueDX12SceneRendererTests Renderer/DX12SceneRendererTests.cpp)
     target_include_directories(CueDX12SceneRendererTests PRIVATE ../Source/Renderer/DX12/Private)
-    target_link_libraries(CueDX12SceneRendererTests PRIVATE Cue.Renderer.DX12 Cue.Jobs Cue.Memory Cue.Platform.Windows
+    target_link_libraries(CueDX12SceneRendererTests PRIVATE Cue.Renderer.DX12 Cue.ScriptPlay Cue.Jobs Cue.Memory Cue.Platform.Windows
                                                                Cue.Foundation.Windows Cue.WindowsHost Cue.Project Cue.SceneRuntime)
     add_test(NAME Cue.Renderer.DX12.SceneRenderer COMMAND CueDX12SceneRendererTests)
     add_test(NAME Cue.Renderer.DX12.ScriptTexture COMMAND CueDX12SceneRendererTests --script-texture)
@@ -497,7 +497,8 @@ if(WIN32)
     # 旧 Pass 契約による Clear と表示の Barrier および WARP Back Buffer 画素を確認する
     add_executable(CueDX12MainFrameGraphTests Renderer/DX12MainFrameGraphTests.cpp)
     target_include_directories(CueDX12MainFrameGraphTests PRIVATE ../Source/Renderer/DX12/Private)
-    target_link_libraries(CueDX12MainFrameGraphTests PRIVATE Cue.Renderer.DX12 Cue.RenderData Cue.Platform.Windows)
+    target_link_libraries(CueDX12MainFrameGraphTests PRIVATE Cue.Renderer.DX12 Cue.Renderer.SceneRender
+                                                               Cue.RenderData Cue.Platform.Windows)
     target_compile_definitions(CueDX12MainFrameGraphTests PRIVATE
         CUE_TEST_DIAGNOSTICS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/GpuDiagnostics.hlsl"
         CUE_TEST_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Shaders/PipelineValidation.hlsl")
@@ -1190,6 +1191,23 @@ if(WIN32)
     add_test(NAME Cue.Script.ViewTimeout COMMAND CueScriptPlayTests --view-timeout
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame>)
     set_tests_properties(Cue.Script.ViewTimeout PROPERTIES TIMEOUT 75)
+    # サンプル選択時のみ、実際の Game DLL で Play の値と両 View の画素を検証する
+    if(taskConfiguredProjectId STREQUAL "60282bc8-98ab-4d8e-a384-5187bead1e11" AND TARGET MaterialParametersGame)
+        get_filename_component(taskMaterialRoot "${taskConfiguredProject}" DIRECTORY)
+        add_dependencies(CueScriptPlayTests MaterialParametersGame)
+        add_test(NAME Cue.Script.MaterialParameters COMMAND CueScriptPlayTests --material-parameters
+            $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:MaterialParametersGame> "${taskMaterialRoot}/Content/Scenes/Glow.cuescene")
+        set_tests_properties(Cue.Script.MaterialParameters PROPERTIES TIMEOUT 90)
+        if(TARGET CueDX12SceneRendererTests)
+            add_dependencies(CueDX12SceneRendererTests CuePlayHost MaterialParametersGame)
+            add_test(NAME Cue.Renderer.DX12.MaterialPlay COMMAND CueDX12SceneRendererTests --material-play
+                $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:MaterialParametersGame> "${taskConfiguredProject}")
+            add_test(NAME Cue.Renderer.DX12.MaterialSweep COMMAND CueDX12SceneRendererTests --material-play
+                $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:MaterialParametersGame> "${taskConfiguredProject}"
+                "${taskMaterialRoot}/Content/Scenes/Sweep.cuescene")
+            set_tests_properties(Cue.Renderer.DX12.MaterialPlay Cue.Renderer.DX12.MaterialSweep PROPERTIES TIMEOUT 240)
+        endif()
+    endif()
     if(taskConfiguredProjectId STREQUAL "7f533c49-d416-47ea-98c1-026822b1e6ed" AND TARGET RotateCubeGame)
         add_dependencies(CueScriptPlayTests RotateCubeGame CuePlayProtocolFixture)
         add_test(NAME Cue.Script.Play COMMAND CueScriptPlayTests $<TARGET_FILE:CuePlayHost>

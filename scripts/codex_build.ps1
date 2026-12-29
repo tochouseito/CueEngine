@@ -21,9 +21,8 @@ $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $buildPreset = "windows-vs2026-$($Configuration.ToLowerInvariant())"
 # 明示した Project だけを Configure へ渡す。未指定時は Preset の未選択値を使う
 $configureArguments = @('--preset', 'windows-vs2026')
-# タグ公開時は後続の CTest が全件を実行する。ローカルの通常 Build には持ち越さない
-$releaseTests = $env:GITHUB_ACTIONS -eq 'true' -and $env:CUE_RELEASE_TAG -like 'engine-v*'
-if ($AllTests -or $releaseTests)
+# 公開用の Debug Job も明示的に -AllTests を渡し、他の Job や通常開発に影響させない
+if ($AllTests)
 {
     $configureArguments += '-DBUILD_TESTING=ON'
 }
@@ -69,7 +68,7 @@ try
         $buildArguments += '--target'
         $buildArguments += $Target -split ','
     }
-    elseif ($AllTests -or $releaseTests)
+    elseif ($AllTests)
     {
         $buildArguments += @('--target', 'CueAllTests')
     }

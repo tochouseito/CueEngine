@@ -320,6 +320,18 @@ class GameObject final
     [[nodiscard]] Result<void> input_profile(InputProfileOperation a_operation, std::uint32_t a_player) const;
     /// @brief 個別 Object の線形 RGBA を設定する。空なら Material の値を使う
     [[nodiscard]] Result<void> set_base_color(std::optional<std::array<float, 4>> a_color) const;
+    /// @brief 指定 Slot の名前付き定数にスカラーを設定する
+    [[nodiscard]] Result<void> set_material_float(int a_slot, std::string_view a_name, float a_value) const;
+    /// @brief 指定 Slot の名前付き定数に2 成分のベクトルを設定する
+    [[nodiscard]] Result<void> set_material_vector(int a_slot, std::string_view a_name, math::float2 a_value) const;
+    /// @brief 指定 Slot の名前付き定数に3 成分のベクトルを設定する
+    [[nodiscard]] Result<void> set_material_vector(int a_slot, std::string_view a_name, math::float3 a_value) const;
+    /// @brief 指定 Slot の名前付き定数に4 成分のベクトルを設定する
+    [[nodiscard]] Result<void> set_material_vector(int a_slot, std::string_view a_name, math::float4 a_value) const;
+    /// @brief 指定 Slot の名前付き定数に線形 RGBAを設定する
+    [[nodiscard]] Result<void> set_material_color(int a_slot, std::string_view a_name, math::float4 a_value) const;
+    /// @brief 指定 Slot の上書きを解除して保存済みの定数へ戻す
+    [[nodiscard]] Result<void> clear_material_parameter(int a_slot, std::string_view a_name) const;
     /// @brief 所属 Scene で読込済みの Material を対象へ割り当てる
     [[nodiscard]] Result<void> set_material(CueScriptAssetRequest a_request) const;
     /// @brief 別 Scene を非同期で読み込み、World の更新境界で追加する要求を返す
@@ -355,6 +367,13 @@ class GameObject final
                                               float a_fraction = 0.0f, const UIStyle *a_style = nullptr) const;
     /// @brief update 中だけ装飾を複写する。既存の UI 入力枠には影響しない
     [[nodiscard]] Result<void> draw_ui(const CueScriptUiShape &a_shape) const;
+    /// @brief 更新中に閉じた多角形の頂点を複写する。線幅 0 は塗りつぶし
+    [[nodiscard]] Result<void> draw_polygon(std::span<const math::float2> a_points, UIColor a_color, float a_thickness,
+                                            std::uint32_t a_layer) const;
+    /// @brief 更新中に画像の表示情報を複写する。未割り当ての TextureRef は描画しない
+    [[nodiscard]] Result<void> draw_image(GameUiRect a_rect, const TextureRef &a_texture, UIColor a_color,
+                                          float a_degrees, math::float2 a_pivot, std::array<float, 4> a_slices,
+                                          std::uint32_t a_layer) const;
 
     /// @brief 現在の Simulation 更新の入力を複写する。同じ Callback 中は繰り返して同じ状態を取得できる
     [[nodiscard]] Result<GameInputFrame> input() const;

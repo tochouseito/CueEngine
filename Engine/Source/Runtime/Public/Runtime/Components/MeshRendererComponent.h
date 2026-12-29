@@ -18,6 +18,7 @@
 #include <ECS/ECSManager.h>
 #include <Foundation/Result.h>
 #include <RenderData/AnimationPlayback.h>
+#include <RenderData/MaterialProgram.h>
 #include <Runtime/Components/AnimationControllerPlayer.h>
 #include <Runtime/Components/MaterialComponent.h>
 
@@ -52,6 +53,7 @@ class MeshRendererComponent final : public ecs::IComponentTag
             {
                 m_animation.reset();
                 m_liveSlots.clear();
+                m_parameters.clear();
                 m_locomotion.reset();
                 m_controller.reset();
                 m_markers.clear();
@@ -588,10 +590,19 @@ class MeshRendererComponent final : public ecs::IComponentTag
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.material_id"});
         }
+        if (m_materialOverride == a_assetId)
+        {
+            return Result<void>::success();
+        }
         try
         {
             std::string candidate(a_assetId);
             m_materialOverride = std::move(candidate);
+            if (std::ranges::none_of(m_liveSlots, [](const auto &a_slot) { return a_slot.slotId == "default"; }))
+            {
+                std::erase_if(m_parameters, [&](const auto &a_entry)
+                              { return a_entry.slotId == "default" && a_entry.materialId != m_materialOverride; });
+            }
             return Result<void>::success();
         }
         catch (const std::bad_alloc &)
@@ -619,6 +630,7 @@ class MeshRendererComponent final : public ecs::IComponentTag
             if (found != m_liveSlots.end())
             {
                 m_liveSlots.erase(found);
+                std::erase_if(m_parameters, [&](const auto &a_entry) { return a_entry.slotId == a_slot; });
             }
             return Result<void>::success();
         }
@@ -636,6 +648,8 @@ class MeshRendererComponent final : public ecs::IComponentTag
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "MeshRendererComponent.slot_limit"});
             }
+            std::erase_if(m_parameters, [&](const auto &a_entry)
+                          { return a_entry.slotId == a_slot && a_entry.materialId != a_material; });
             return Result<void>::success();
         }
         catch (const std::bad_alloc &)
@@ -648,6 +662,66 @@ class MeshRendererComponent final : public ecs::IComponentTag
     [[nodiscard]] std::span<const MaterialSlotOverride> live_slots() const noexcept
     {
         return m_liveSlots;
+    }
+
+    /// @brief 検証済みの定数を更新する。空なら保存値へ戻し、同じキーの更新では再確保しない
+    [[nodiscard]] Result<void> set_material_parameter(std::string_view a_slot, std::string_view a_material,
+                                                      std::string_view a_name, std::span<const float> a_values)
+    {
+        auto entry = std::ranges::find_if(m_parameters, [&](const auto &a_entry)
+                                          { return a_entry.slotId == a_slot && a_entry.name == a_name; });
+        if (a_values.empty())
+        {
+            if (entry != m_parameters.end())
+            {
+                m_parameters.erase(entry);
+            }
+            return Result<void>::success();
+        }
+        if (a_values.size() > 4 || !std::ranges::all_of(a_values, [](float a_value) { return std::isfinite(a_value); }))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "MaterialParameter.value"});
+        }
+        std::array<float, 4> value{};
+        if (a_values.size() == 1)
+        {
+            value.fill(a_values.front());
+        }
+        else
+        {
+            std::ranges::copy(a_values, value.begin());
+        }
+        const auto width = static_cast<std::uint32_t>(a_values.size());
+        if (entry != m_parameters.end() && entry->materialId == a_material)
+        {
+            entry->value = value;
+            entry->width = width;
+            return Result<void>::success();
+        }
+        try
+        {
+            MaterialParameterValue next{std::string(a_slot), std::string(a_material), std::string(a_name), width,
+                                        value};
+            if (entry != m_parameters.end())
+            {
+                *entry = std::move(next);
+            }
+            else
+            {
+                m_parameters.push_back(std::move(next));
+            }
+            return Result<void>::success();
+        }
+        catch (const std::bad_alloc &)
+        {
+            return Result<void>::failure({ErrorCategory::PlatformFailure, "MaterialParameter.allocation"});
+        }
+    }
+
+    /// @brief 描画用 Snapshot に複製するまで現在の上書きを借用する
+    [[nodiscard]] const std::vector<MaterialParameterValue> &material_parameters() const noexcept
+    {
+        return m_parameters;
     }
 
     /// @brief Asset 要求とは独立して Texture を保持する。空なら Material の設定に戻す
@@ -684,6 +758,7 @@ class MeshRendererComponent final : public ecs::IComponentTag
     std::string m_assetId{k_cubeMeshId};
     std::string m_materialOverride;
     std::vector<MaterialSlotOverride> m_liveSlots;
+    std::vector<MaterialParameterValue> m_parameters;
     std::shared_ptr<const TextureResource> m_texture;
     std::optional<std::array<float, 4>> m_color;
     std::optional<std::uint32_t> m_modelMeshIndex;

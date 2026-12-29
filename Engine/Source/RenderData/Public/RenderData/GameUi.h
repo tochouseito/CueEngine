@@ -1,16 +1,21 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace cue
 {
 inline constexpr std::size_t k_maxGameUiWidgets = 64;
 // 装飾は入力判定や既存部品の枠を消費しない。IPC には 1 Tick 分だけを送る
 inline constexpr std::size_t k_maxGameUiShapes = 4096;
+// 1 画素当たりの辺判定と Play 通信の可変長データを制限する
+inline constexpr std::size_t k_maxGameUiPolygonPoints = 64;
 // 製品の解像度変更確認はゲーム側の入力・描画枠を消費しない
 inline constexpr std::size_t k_maxPresentedGameUiWidgets = k_maxGameUiWidgets + 1;
 // 名前表の翻訳を省略せずに Scene、Script、Play IPC と描画の間で受け渡す
@@ -69,6 +74,8 @@ enum class GameUiShapeKind : std::uint32_t
     Rect,
     Outline,
     Line,
+    Polygon,
+    Image,
 };
 
 /// @brief 座標は左上原点の正規化値。矩形は XYWH、線は両端の XY。幅は論理画素
@@ -79,6 +86,13 @@ struct GameUiShape final
     std::array<float, 4> color{};
     float thickness = 0;
     std::uint32_t layer = 0;
+    // 多角形は始点を末尾に付けずに渡す。太さ 0 は塗りつぶし
+    std::vector<std::array<float, 2>> points;
+    // 画像は Asset ID だけを保持し、GPU の世代は描画時に解決する
+    std::string textureAssetId;
+    float rotationDegrees = 0;
+    std::array<float, 2> pivot{0.5f, 0.5f};
+    std::array<float, 4> slices{}; // 元画像の左・上・右・下の画素数
 
     /// @brief 静止した装飾の再転送を省く
     bool operator==(const GameUiShape &) const = default;
@@ -107,6 +121,54 @@ struct GameUiStyle final
     return true;
 }
 
+/// @brief 凹形を含む単純多角形だけを受け付ける。重複点・折り返し・非隣接辺の接触を除く
+[[nodiscard]] inline bool valid_game_ui_polygon(std::span<const std::array<float, 2>> a_points) noexcept
+{
+    const auto count = a_points.size();
+    if (count < 3 || count > k_maxGameUiPolygonPoints)
+    {
+        return false;
+    }
+    for (const auto &[x, y] : a_points)
+    {
+        if (!(x >= -16384 && x <= 16384 && y >= -16384 && y <= 16384))
+        {
+            return false;
+        }
+    }
+    const auto side = [](const auto &a, const auto &b, const auto &p)
+    {
+        return (double(b[0]) - a[0]) * (double(p[1]) - a[1]) - (double(b[1]) - a[1]) * (double(p[0]) - a[0]);
+    };
+    const auto apart = [](float a, float b, float c, float d)
+    {
+        return (a < c && a < d && b < c && b < d) || (a > c && a > d && b > c && b > d);
+    };
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto &a = a_points[i];
+        const auto &b = a_points[(i + 1) % count];
+        const auto &next = a_points[(i + 2) % count];
+        if (a == b || (side(a, b, next) == 0 &&
+                       (double(b[0]) - a[0]) * (next[0] - double(b[0])) +
+                               (double(b[1]) - a[1]) * (next[1] - double(b[1])) <= 0))
+        {
+            return false;
+        }
+        for (std::size_t j = i + 2; j < count && (i != 0 || j != count - 1); ++j)
+        {
+            const auto &c = a_points[j];
+            const auto &d = a_points[(j + 1) % count];
+            if (!apart(a[0], b[0], c[0], d[0]) && !apart(a[1], b[1], c[1], d[1]) &&
+                side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// @brief 画面の外をまたぐ線や矩形も許可し、GPU での座標計算が発散する値は拒否する
 [[nodiscard]] inline bool valid_game_ui_shape(const GameUiShape &a_shape) noexcept
 {
@@ -117,10 +179,33 @@ struct GameUiStyle final
             return false;
         }
     }
-    return a_shape.kind <= GameUiShapeKind::Line && valid_game_ui_color(a_shape.color) &&
+    if (!valid_game_ui_color(a_shape.color) || !(a_shape.thickness >= 0 && a_shape.thickness <= 16384) ||
+        (a_shape.kind != GameUiShapeKind::Polygon && !a_shape.points.empty()) ||
+        (a_shape.kind != GameUiShapeKind::Image && !a_shape.textureAssetId.empty()))
+    {
+        return false;
+    }
+    if (a_shape.kind == GameUiShapeKind::Polygon)
+    {
+        return valid_game_ui_polygon(a_shape.points);
+    }
+    if (a_shape.kind == GameUiShapeKind::Image)
+    {
+        for (const auto width : a_shape.slices)
+        {
+            if (!(width >= 0 && width <= 16384))
+            {
+                return false;
+            }
+        }
+        // 製品側で転送待ちの間だけ ID を空にし、古い Descriptor の再利用を防ぐ
+        return a_shape.geometry[2] > 0 && a_shape.geometry[3] > 0 && a_shape.thickness == 0 &&
+               a_shape.pivot[0] >= 0 && a_shape.pivot[0] <= 1 && a_shape.pivot[1] >= 0 && a_shape.pivot[1] <= 1 &&
+               std::isfinite(a_shape.rotationDegrees);
+    }
+    return a_shape.kind <= GameUiShapeKind::Line &&
            (a_shape.kind == GameUiShapeKind::Line || (a_shape.geometry[2] > 0 && a_shape.geometry[3] > 0)) &&
-           a_shape.thickness <= 16384 && (a_shape.kind == GameUiShapeKind::Rect ? a_shape.thickness == 0
-                                                                                : a_shape.thickness > 0);
+           (a_shape.kind == GameUiShapeKind::Rect ? a_shape.thickness == 0 : a_shape.thickness > 0);
 }
 
 /// @brief 描画用の長さと不透明度は CPU と Shader で同じ範囲を扱う

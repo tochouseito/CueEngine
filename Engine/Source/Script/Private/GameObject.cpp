@@ -168,12 +168,56 @@ Result<bool> GameObject::remove_slot(std::uint32_t a_slot) const
 
 Result<void> GameObject::draw_ui(const CueScriptUiShape &a_shape) const
 {
-    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_29 || m_api.structSize < sizeof(CueScriptEngineApi) ||
-        !m_api.draw_ui)
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_29 ||
+        m_api.structSize < offsetof(CueScriptEngineApi, draw_polygon) || !m_api.draw_ui)
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "Script.draw_ui.unavailable"});
     }
     return script_result(m_api.draw_ui(m_api.context, &a_shape));
+}
+
+Result<void> GameObject::draw_polygon(std::span<const math::float2> a_points, UIColor a_color, float a_thickness,
+                                      std::uint32_t a_layer) const
+{
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_30 || m_api.structSize < offsetof(CueScriptEngineApi, set_material_parameter) ||
+        !m_api.draw_polygon)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.draw_polygon.unavailable"});
+    }
+    // ABI の配列は Math 型のアラインメントに依存させない
+    std::array<CueScriptUiPoint, CUE_SCRIPT_UI_MAX_POLYGON_POINTS> points;
+    if (a_points.size() < 3 || a_points.size() > points.size())
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.draw_polygon.count"});
+    }
+    for (std::size_t i = 0; i < a_points.size(); ++i)
+    {
+        points[i] = {a_points[i].x, a_points[i].y};
+    }
+    return script_result(m_api.draw_polygon(m_api.context, points.data(), static_cast<std::uint32_t>(a_points.size()),
+                                            a_color.abi(), a_thickness, a_layer));
+}
+
+Result<void> GameObject::draw_image(GameUiRect a_rect, const TextureRef &a_texture, UIColor a_color, float a_degrees,
+                                    math::float2 a_pivot, std::array<float, 4> a_slices, std::uint32_t a_layer) const
+{
+    if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_30 || m_api.structSize < offsetof(CueScriptEngineApi, set_material_parameter) ||
+        !m_api.draw_image)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "Script.draw_image.unavailable"});
+    }
+    if (a_texture.id.empty())
+    {
+        return Result<void>::success();
+    }
+    if (a_texture.id.size() != 36)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.draw_image.id"});
+    }
+    const CueScriptUiImage image{
+        borrow(a_texture.id),   {a_rect.x, a_rect.y, a_rect.width, a_rect.height},    a_color.abi(), a_degrees,
+        {a_pivot.x, a_pivot.y}, {a_slices[0], a_slices[1], a_slices[2], a_slices[3]}, a_layer};
+    return script_result(m_api.draw_image(m_api.context, &image));
 }
 
 Result<bool> GameObject::submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect, std::string_view a_text,
@@ -192,8 +236,8 @@ Result<bool> GameObject::submit_game_ui(std::uint32_t a_kind, GameUiRect a_rect,
     std::uint32_t activated = 0;
     if (a_style)
     {
-        if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_29 || m_api.structSize < sizeof(CueScriptEngineApi) ||
-            !m_api.styled_ui)
+        if (m_api.abiVersion <= CUE_SCRIPT_ABI_VERSION_29 ||
+            m_api.structSize < offsetof(CueScriptEngineApi, draw_polygon) || !m_api.styled_ui)
         {
             return Result<bool>::failure({ErrorCategory::InvalidState, "Script.styled_ui.unavailable"});
         }

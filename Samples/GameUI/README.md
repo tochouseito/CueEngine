@@ -3,6 +3,8 @@
 [GameUI.cueproj](GameUI.cueproj) を CueEditor で開き、スクリプトをビルドして Play を開始します。Game View に、装備状態、剣の装備ボタン、威力スライダー、ゲージが縦に並びます。Game View をクリックすると入力を受け取れます。
 
 左下のシアンの枠、横線、半透明パネルと装備状態は [Hud.cs](Source/Hud.cs) から毎回描きます。
+右下には [Panel.png](Content/Images/Panel.png) の四辺を 10 画素ずつ残した NineSlice パネルがあり、その上に半透明の菱形と輪郭を重ねています。
+威力を変えると、同じ画像を 30 度回転したマーカーが左右に移動します。Canvas の Hud にある **HUD texture** で 2D テクスチャを差し替えられます。
 装飾の部分をクリックしても背景の入力は届きます。配色や線幅は [ゲーム用 UI の API](../../Engine/Source/CueRuntime/Compiler/EngineApi.md#画面上の装飾とスタイル) を参照してください。
 
 ## 画面を編集する

@@ -27,6 +27,7 @@ script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.label=object:04566000-2339-
 script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.apply=object:04566000-2339-4d84-91cd-612344651004
 script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.slider=object:04566000-2339-4d84-91cd-612344651005
 script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.bar=object:04566000-2339-4d84-91cd-612344651006
+script.b5b8f0d2-cc4a-4f6f-b6a9-c180f9ceea01.property.panel=asset:7d1041ee-7bca-4229-a260-a7e0fa4c1eac
 
 [object 04566000-2339-4d84-91cd-612344651003]
 name=Status

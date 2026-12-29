@@ -19,36 +19,78 @@ concurrency:
   group: cue-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  DOTNET_CLI_HOME: ${{ github.workspace }}/out/dotnet-home
+  NUGET_PACKAGES: ${{ github.workspace }}/out/nuget/packages
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  CUE_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
-  release:
+  validate:
     runs-on: windows-2025-vs2026
-    # CueRuntime の製品 App 統合試験 4 系統と配布 SDK の再ビルドを同じジョブで実行する
-    timeout-minutes: 150
-    permissions:
-      contents: write
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      DOTNET_CLI_HOME: ${{ github.workspace }}/out/dotnet-home
-      NUGET_PACKAGES: ${{ github.workspace }}/out/nuget/packages
-      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
-      CUE_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    timeout-minutes: 10
+    outputs:
+      product: ${{ steps.version.outputs.product }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ format('refs/tags/{0}', env.CUE_RELEASE_TAG) }}
+      - name: Validate product tag and pin source
+        id: version
+        run: |
+          ./Tools/Packaging/Scripts/Test-ReleaseTag.ps1 -Tag $env:CUE_RELEASE_TAG
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Missing source commit' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $commit -cne $env:GITHUB_SHA) { throw 'Release tag moved' }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+
+  hub-tests:
+    needs: validate
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
         with:
           global-json-file: global.json
-      - name: Validate product tag
-        id: version
-        run: ./Tools/Packaging/Scripts/Test-ReleaseTag.ps1 -Tag $env:CUE_RELEASE_TAG
+      - name: Test Hub services
+        run: |
+          pwsh -NoProfile -File Tools/Packaging/Scripts/PackageCommonTests.ps1 -TestRoot out/package-tests
+          if ($LASTEXITCODE -ne 0) { throw 'Package contract tests failed' }
+          pwsh -NoProfile -File Tools/Packaging/Scripts/TaggedReleaseTests.ps1 -TestRoot out/tagged-release-tests
+          if ($LASTEXITCODE -ne 0) { throw 'Tagged release tests failed' }
+          dotnet restore Tools/CueHub.Tests/CueHub.Tests.csproj --locked-mode
+          if ($LASTEXITCODE -ne 0) { throw 'Hub restore failed' }
+          dotnet run --project Tools/CueHub.Tests/CueHub.Tests.csproj -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Hub tests failed' }
+          dotnet restore Tools/CueHub.UiTests/CueHub.UiTests.csproj --locked-mode
+          if ($LASTEXITCODE -ne 0) { throw 'Hub UI restore failed' }
+          dotnet run --project Tools/CueHub.UiTests/CueHub.UiTests.csproj -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Hub UI tests failed' }
+      - name: Check the release test partitions
+        run: ./Tools/Packaging/Scripts/ReleaseTestPlanTests.ps1
+
+  dependencies:
+    needs: validate
+    if: needs.validate.outputs.product == 'engine'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
       - name: Prepare verified DXC archive
-        if: steps.version.outputs.product == 'engine'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -66,30 +108,170 @@ jobs:
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expectedHash) { throw 'DXC archive hash mismatch' }
           New-Item -ItemType Directory -Path ThirdParty/Packages -Force | Out-Null
           Copy-Item -LiteralPath $archive -Destination "ThirdParty/Packages/DXC-$version.zip" -Force
-      - name: Prepare C++ dependencies
-        if: steps.version.outputs.product == 'engine'
-        run: ./scripts/prepare_dependencies.ps1
-      - name: Build and test native code
-        if: steps.version.outputs.product == 'engine'
+      - uses: ./.github/actions/prepare-vcpkg
+      # インストール済みの同じ依存物を全 Runner に渡し、キャッシュ未命中でも再コンパイルは一度に抑える
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependencies-${{ needs.validate.outputs.commit }}
+          path: |
+            ThirdParty/vcpkg_installed/
+            ThirdParty/Packages/DXC-*.zip
+            !ThirdParty/vcpkg_installed/vcpkg/blds/**
+            !ThirdParty/vcpkg_installed/vcpkg/pkgs/**
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+          overwrite: true
+
+  debug:
+    needs: [validate, dependencies]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+      suite: ${{ steps.plan.outputs.suite }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: ./.github/actions/engine-inputs
+        with:
+          artifact: dependencies-${{ needs.validate.outputs.commit }}
+      - name: Build the Debug test suite once
+        run: ./scripts/codex_build.ps1 -AllTests
+      - name: Partition the registered CTest suite
+        id: plan
+        run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Plan
+      # CMakeCache と絶対 Path を含む CTest 設定は渡さず、実行に使う File に限定する
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosts-${{ needs.validate.outputs.commit }}
+          path: |
+            out/build/windows-vs2026/bin/Debug/
+            out/build/windows-vs2026/Engine/Tests/Debug/CueGameAppProcessTests.exe
+            out/build/windows-vs2026/Engine/Tests/Debug/*.dll
+            out/build/windows-vs2026/Engine/Tests/Debug/EngineResources/
+            !**/*.pdb
+            !**/*.ilk
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: regression-${{ needs.validate.outputs.commit }}
+          path: |
+            out/build/windows-vs2026/Engine/Tests/Debug/*.exe
+            out/build/windows-vs2026/Engine/Tests/Debug/*.txt
+            out/build/windows-vs2026/Engine/Source/EditorIde/Windows/Bridge/Debug/
+            out/build/windows-vs2026/Samples/EcsComposition/Debug/
+            !**/CueGameAppProcessTests.exe
+            !**/*.pdb
+            !**/*.ilk
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+          overwrite: true
+
+  test:
+    needs: [validate, dependencies, debug]
+    if: needs.validate.outputs.product == 'engine'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.debug.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: ./.github/actions/engine-inputs
+        with:
+          artifact: dependencies-${{ needs.validate.outputs.commit }}
+      - name: Regenerate CTest paths on this runner
+        run: cmake --preset windows-vs2026 -DBUILD_TESTING=ON
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosts-${{ needs.validate.outputs.commit }}
+          path: out/build/windows-vs2026
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.group == 'regression'
+        with:
+          name: regression-${{ needs.validate.outputs.commit }}
+          path: out/build/windows-vs2026
+          digest-mismatch: error
+      - name: Test and verify group coverage
+        env:
+          GROUP: ${{ matrix.group }}
+          SUITE: ${{ needs.debug.outputs.suite }}
+        run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Group $env:GROUP -ExpectedSuite $env:SUITE
+
+  sdk:
+    needs: [validate, dependencies]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    outputs:
+      manifest: ${{ steps.package.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: ./.github/actions/engine-inputs
+        with:
+          artifact: dependencies-${{ needs.validate.outputs.commit }}
+      - name: Build unsigned Development SDK
+        id: package
         run: |
-          ./scripts/codex_build.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
-          ctest --preset windows-vs2026-debug --output-on-failure
-          if ($LASTEXITCODE -ne 0) { throw 'Native tests failed' }
-      - name: Test Hub services
+          ./Tools/Packaging/Engine/New-EnginePackage.ps1 -PrepareOnly -OutputDirectory out/release
+          $digest = (Get-FileHash -LiteralPath out/release/engine-release.json -Algorithm SHA256).Hash
+          "manifest=$digest" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-${{ needs.validate.outputs.commit }}
+          path: |
+            out/release/engine-release.json
+            out/release/CueEngine-*.zip*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  release:
+    needs: [validate, hub-tests, test, sdk]
+    # Hub 単独公開でのみ Engine の試験と梱包を省く。失敗・中断・意図しない Skip では秘密鍵に触れない
+    if: >-
+      !cancelled() && needs.validate.result == 'success' && needs.hub-tests.result == 'success' &&
+      ((needs.validate.outputs.product == 'engine' && needs.test.result == 'success' && needs.sdk.result == 'success') ||
+       (needs.validate.outputs.product == 'hub' && needs.test.result == 'skipped' && needs.sdk.result == 'skipped'))
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
+        with:
+          global-json-file: global.json
+      - name: Verify that the remote tag still points at the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          pwsh -NoProfile -File Tools/Packaging/Scripts/PackageCommonTests.ps1 -TestRoot out/package-tests
-          if ($LASTEXITCODE -ne 0) { throw 'Package contract tests failed' }
-          pwsh -NoProfile -File Tools/Packaging/Scripts/TaggedReleaseTests.ps1 -TestRoot out/tagged-release-tests
-          if ($LASTEXITCODE -ne 0) { throw 'Tagged release tests failed' }
-          dotnet restore Tools/CueHub.Tests/CueHub.Tests.csproj --locked-mode
-          if ($LASTEXITCODE -ne 0) { throw 'Hub restore failed' }
-          dotnet run --project Tools/CueHub.Tests/CueHub.Tests.csproj -c Release --no-restore
-          if ($LASTEXITCODE -ne 0) { throw 'Hub tests failed' }
-          dotnet restore Tools/CueHub.UiTests/CueHub.UiTests.csproj --locked-mode
-          if ($LASTEXITCODE -ne 0) { throw 'Hub UI restore failed' }
-          dotnet run --project Tools/CueHub.UiTests/CueHub.UiTests.csproj -c Release --no-restore
-          if ($LASTEXITCODE -ne 0) { throw 'Hub UI tests failed' }
+          $remote = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:CUE_RELEASE_TAG" --jq '.sha'
+          if ($LASTEXITCODE -or $remote -cne (git rev-parse HEAD)) { throw 'Release tag changed during verification' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.validate.outputs.product == 'engine'
+        with:
+          name: sdk-${{ needs.validate.outputs.commit }}
+          path: out/release
+          digest-mismatch: error
       - name: Prepare package signing key
         env:
           CUE_PACKAGE_SIGNING_KEY_PEM: ${{ secrets.CUE_PACKAGE_SIGNING_KEY_PEM }}
@@ -102,12 +284,17 @@ jobs:
             [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'cue-signing.pem'), $key.ExportPkcs8PrivateKeyPem())
             [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'cue-publisher.pem'), $key.ExportSubjectPublicKeyInfoPem())
           } finally { $key.Dispose() }
-      - name: Package Engine
-        if: steps.version.outputs.product == 'engine'
+      - name: Verify and sign the tested Engine package
+        if: needs.validate.outputs.product == 'engine'
+        env:
+          BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
+          MANIFEST_HASH: ${{ needs.sdk.outputs.manifest }}
         run: |
-          ./Tools/Packaging/Engine/New-EnginePackage.ps1 -SigningKeyFile (Join-Path $env:RUNNER_TEMP 'cue-signing.pem') -OutputDirectory out/release
+          ./Tools/Packaging/Engine/Complete-EnginePackage.ps1 -PackageDirectory out/release `
+            -Tag $env:CUE_RELEASE_TAG -Commit $env:BUILD_COMMIT -ManifestHash $env:MANIFEST_HASH `
+            -SigningKeyFile (Join-Path $env:RUNNER_TEMP 'cue-signing.pem')
       - name: Package Hub
-        if: steps.version.outputs.product == 'hub'
+        if: needs.validate.outputs.product == 'hub'
         run: |
           ./Tools/Packaging/Hub/New-HubPackage.ps1 -SigningKeyFile (Join-Path $env:RUNNER_TEMP 'cue-signing.pem') -TrustedPublisherKeyFile (Join-Path $env:RUNNER_TEMP 'cue-publisher.pem') -OutputDirectory out/release
       - name: Publish verified release
@@ -125,11 +312,13 @@ jobs:
 
   refresh-downloads:
     needs: release
+    if: "!cancelled() && needs.release.result == 'success'"
     runs-on: ubuntu-latest
     permissions:
       actions: write
     steps:
       - name: Refresh signed Engine and Hub download catalogs
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

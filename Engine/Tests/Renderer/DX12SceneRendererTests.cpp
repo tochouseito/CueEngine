@@ -19,6 +19,7 @@
 #include <span>
 #include <stop_token>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,7 @@
 #include <RenderData/SkeletalAnimationData.h>
 #include <Scene/Scene.h>
 #include <SceneRuntime/RenderSceneExtraction.h>
+#include <ScriptPlay/PlayClient.h>
 #include <WindowsHost/RuntimeSceneTextures.h>
 #include <WindowsHost/SceneAssets.h>
 
@@ -1311,6 +1313,42 @@ bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a
     const auto reference = a_primary.color_pixels();
     const auto secondaryReference = a_secondary.color_pixels();
     CHECK(reference.has_value() && secondaryReference.has_value());
+    // 画像の A を UV 変換後に読み直す。明示的な Opacity で反転させ、元の穴に色と選択 ID が出ることを確認する
+    using enum cue::MaterialOperation;
+    cue::MaterialGraph mask;
+    mask.nodes = {{UV}, {Constant}, {Constant}, {Time}, {UVTransform, {0, 1, 2}},
+                  {Panner, {4, 2, 3}}, {Rotator, {5, 2, 3}}, {Texture}, {Channel}, {OneMinus}};
+    mask.nodes[1].width = mask.nodes[2].width = 2;
+    mask.nodes[1].value = {1, 1, 0, 0};
+    mask.nodes[7].inputs[0] = 6;
+    mask.nodes[8].inputs[0] = 7;
+    mask.nodes[8].slot = 3;
+    mask.nodes[9].inputs[0] = 8;
+    mask.opacity = 9;
+    auto compiled = cue::compile_material_graph(mask);
+    CHECK(compiled.has_value());
+    auto inverted = materials.front();
+    inverted.program = std::make_shared<cue::MaterialProgram>(compiled.take_value());
+    CHECK(a_renderer.set_materials(std::span(&inverted, 1)).has_value());
+    const auto hit = std::make_shared<cue::ScenePickQuery>();
+    const auto through = std::make_shared<cue::ScenePickQuery>();
+    hit->ndc = {-0.25f, 0.25f};
+    through->ndc = {0.25f, 0.25f};
+    views.primaryPick = hit;
+    CHECK(render());
+    for (const Capture *capture : {&a_primary, &a_secondary})
+    {
+        const auto covered = capture->pixel(24, 24);
+        const auto hole = capture->pixel(40, 24);
+        CHECK(hole.has_value() && covered.has_value());
+        CHECK((*hole.try_value())[2] > 180 && (*covered.try_value())[0] > 180);
+    }
+    views.primaryPick = through;
+    CHECK(render());
+    views.primaryPick.reset();
+    CHECK(render() && render());
+    CHECK(hit->ready.load() && hit->objectIndex == 0 && through->ready.load() && through->objectIndex == 1);
+
     // 同じグラフの色パラメーターを変え、影響先の両 View と元の Masked の穴を確認する
     auto dynamic = materials.front();
     auto graph = std::make_shared<cue::MaterialProgram>();
@@ -1381,6 +1419,29 @@ bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a
     CHECK(solidDepth.has_value() && solidColor.has_value() &&
           *solidDepth.try_value() < *clearDepth.try_value() && (*solidColor.try_value())[0] > 180);
 
+    // 同じ共有材質でも個別の被覆率が 0 の場合、輪郭で不可視の形状を復活させない
+    auto coverage = std::make_shared<cue::MaterialProgram>();
+    coverage->count = 1;
+    coverage->instructions[0].value = {1, 1, 1, 1};
+    coverage->parameters = {{"Coverage", 1, 0}};
+    coverage->opacity = 0;
+    materials[2].program = coverage;
+    materials[5].program = coverage;
+    CHECK(a_renderer.set_materials(materials).has_value());
+    auto &parameters = a_snapshot.objects[0].materialParameters;
+    parameters.push_back({"default", materials[2].assetId, "Coverage", 1, {}});
+    CHECK(render());
+    const auto noOutline = a_primary.color_pixels();
+    views.outlinedObject = 0;
+    CHECK(render());
+    const auto maskedOutline = a_primary.color_pixels();
+    CHECK(noOutline.has_value() && maskedOutline.has_value() && *maskedOutline.try_value() == *noOutline.try_value());
+    parameters.clear();
+    CHECK(render());
+    const auto visibleOutline = a_primary.color_pixels();
+    CHECK(visibleOutline.has_value() && *visibleOutline.try_value() != *noOutline.try_value());
+    views.outlinedObject.reset();
+
     // 既存の Directional Shadow テストと同じ配置で、画面外 Caster の影を中心画素で比較する
     a_snapshot.objects[0].world = cue::math::scale_matrix(cue::math::float3{0.65f, 0.65f, 0.65f}) *
         cue::math::translation_matrix(cue::math::float3{-2.2f, 0, 1.3f});
@@ -1397,6 +1458,11 @@ bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a
     CHECK(render());
     const auto shadowed = a_primary.center();
     CHECK(shadowed.has_value());
+    parameters.push_back({"default", materials[2].assetId, "Coverage", 1, {}});
+    CHECK(render());
+    const auto graphCutout = a_primary.center();
+    CHECK(graphCutout.has_value() && (*graphCutout.try_value())[2] > (*shadowed.try_value())[2] + 30);
+    parameters.clear();
     a_snapshot.objects[0].materialId = materials[1].assetId;
     CHECK(render());
     const auto cutout = a_primary.center();
@@ -1431,6 +1497,12 @@ bool verify_forward_alpha_mask(cue::ISceneRenderer &a_renderer, const Capture &a
         const auto &rgb = *center.try_value();
         CHECK(rgb[0] > 120 && rgb[0] < 136 && rgb[1] > 56 && rgb[1] < 72 && rgb[2] > 56 && rgb[2] < 72);
     }
+    // 手前の赤い透明面だけを消し、奥の緑と青が見えることを確認する
+    a_snapshot.objects[0].materialParameters.push_back({"default", materials[5].assetId, "Coverage", 1, {}});
+    CHECK(render());
+    const auto faded = a_primary.center();
+    CHECK(faded.has_value() && (*faded.try_value())[0] < 5 && (*faded.try_value())[1] > 120);
+    a_snapshot.objects[0].materialParameters.clear();
     std::swap(a_snapshot.objects[0].world, a_snapshot.objects[2].world);
     CHECK(render());
     const auto flipped = a_primary.center();
@@ -4235,10 +4307,113 @@ bool verify_optional_pipeline_recovery(cue::ISceneRenderer &a_renderer, cue::IPi
     return true;
 }
 
+/// @brief サンプルの実 DLL と Editor 用の制作データを使い、Play で確定した色を両 View から読み戻す
+bool verify_material_play(std::span<const cue::Path> a_paths, cue::ISceneRenderer &a_renderer, const Capture &a_scene,
+                          const Capture &a_game, const std::function<bool(std::uint64_t)> &a_record)
+{
+    auto files = cue::create_windows_file_system();
+    const bool sweep = a_paths.size() == 4;
+    CHECK(files.has_value() && (a_paths.size() == 3 || sweep));
+    auto opened = cue::Project::load(**files.try_value(), a_paths[2]);
+    CHECK(opened.has_value() && opened.try_value()->startup_scene_file());
+    const auto &content = opened.try_value()->content_directory();
+    auto scene = cue::Scene::load(**files.try_value(), sweep ? a_paths[3] : *opened.try_value()->startup_scene_file());
+    auto assets = cue::load_project_assets(**files.try_value(), content);
+    CHECK(scene.has_value() && assets.has_value());
+    CHECK(a_renderer.set_assets(assets.try_value()->meshes, assets.try_value()->materials).has_value());
+    auto created = cue::PlayClient::create({a_paths[0], a_paths[1], true, 0, true, {}, content});
+    CHECK(created.has_value());
+    auto client = created.take_value();
+    CHECK(client->start(*scene.try_value()).has_value());
+    const auto wait = [&](auto a_condition)
+    {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < end && client->poll().has_value())
+        {
+            if (a_condition())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    };
+    std::optional<std::array<unsigned char, 4>> reference;
+    std::array<unsigned, 2> highlightX{};
+    for (unsigned frame = 0; frame < 3; ++frame)
+    {
+        // 進行度の異なる 2 点と全解除後の 1 点を、実時間のフレーム数に依存せず選ぶ
+        CHECK(wait(
+            [&]
+            {
+                const auto *view = client->view_snapshot();
+                if (!view || view->render.objects.size() != 2 || !view->render.camera)
+                {
+                    return false;
+                }
+                const auto &values = view->render.objects.front().materialParameters;
+                if (frame == 2)
+                {
+                    return values.empty();
+                }
+                return values.size() == 2 && values.front().value[0] >= (frame == 0 ? 0.12f : 0.75f) &&
+                       values.front().value[0] < (frame == 0 ? 0.22f : 0.85f);
+            }));
+        auto snapshot = client->view_snapshot()->render;
+        cue::SceneRenderViews views{true, true, *snapshot.camera};
+        views.animationTimeSeconds = snapshot.animationTimeSeconds;
+        CHECK(a_renderer.publish_frame(frame, std::move(snapshot), views).has_value() && a_record(frame));
+        for (const Capture *view : {&a_scene, &a_game})
+        {
+            auto left = view->pixel(view->width / 4, view->height / 2);
+            auto right = view->pixel(3 * view->width / 4, view->height / 2);
+            CHECK(left.has_value() && right.has_value());
+            const auto &color = *left.try_value();
+            if (!reference)
+            {
+                reference = *right.try_value();
+            }
+            std::fprintf(stderr, "Material Play frame %u RGB %u %u %u / %u %u %u\n", frame, unsigned(color[0]),
+                         unsigned(color[1]), unsigned(color[2]), unsigned((*reference)[0]), unsigned((*reference)[1]),
+                         unsigned((*reference)[2]));
+            CHECK(*right.try_value() == *reference && (*reference)[0] > (*reference)[2]);
+            CHECK(frame == 2 ? color == *reference
+                             : color[2] > color[0] && (frame == 0 ? color[2] < 160 : color[2] > 180));
+            if (sweep && frame != 2)
+            {
+                // 暗い面と残光だけで合格させず、両 View で白い帯が同じ位置を横切ることを調べる
+                unsigned brightest = 0;
+                unsigned position = 0;
+                for (unsigned x = 0; x < view->width / 2; ++x)
+                {
+                    const auto pixel = view->pixel(x, view->height / 2);
+                    CHECK(pixel.has_value());
+                    const auto &rgb = *pixel.try_value();
+                    const auto white = (std::min)({rgb[0], rgb[1], rgb[2]});
+                    if (white > brightest)
+                    {
+                        brightest = white;
+                        position = x;
+                    }
+                }
+                CHECK(brightest > 220);
+                if (view == &a_scene)
+                {
+                    highlightX[frame] = position;
+                }
+                CHECK(position == highlightX[frame] && (frame == 0 || position > highlightX[0]));
+            }
+        }
+    }
+    CHECK(client->stop().has_value() && wait([&] { return client->state() == cue::PlayState::Stopped; }));
+    return true;
+}
+
 /// @brief MeshPool の Cube を ExecuteIndirect で描き、位置・空 Frame・Depth・Resize の実画素を確認する
 bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test = RendererTest::Full,
                            cue::dx12::AdapterSelection a_adapter = cue::dx12::AdapterSelection::Warp,
-                           bool a_rayPost = false, const EffectPreviewCapture *a_previewCapture = nullptr)
+                           bool a_rayPost = false, const EffectPreviewCapture *a_previewCapture = nullptr,
+                           std::span<const cue::Path> a_materialPlay = {})
 {
     // CTest の時間切れでも最後に完了した段階と待機中の Frame を読めるよう、各行をすぐに配送する
     const auto started = std::chrono::steady_clock::now();
@@ -4344,7 +4519,8 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
             // 影の検証は同じ Graph と二つの View で Forward と Deferred を切り替える
             auto added = renderer->add_passes(a_graph, {.hasSecondaryView = isLightTest,
                 .shouldClearPrimaryColor = usesPost,
-                .enablePrimaryDebug = testsDebugViews || testsFilters || a_test == RendererTest::SkeletalAnimation ||
+                .enablePrimaryDebug = testsDebugViews || testsFilters || a_test == RendererTest::AlphaMask ||
+                                      a_test == RendererTest::SkeletalAnimation ||
                                       a_test == RendererTest::SpotLights,
                 .enableDeferred = testsDebugViews || usesPost || a_test == RendererTest::PointShadows ||
                                   a_test == RendererTest::RayLighting,
@@ -4354,7 +4530,8 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
                 .enableEffectPreview = a_test == RendererTest::Particles,
                 .enablePostProcessing = testsDebugViews || usesPost,
                 .enableRayLighting = a_test == RendererTest::RayLighting,
-                .enablePrimaryPicking = testsDebugViews || a_test == RendererTest::Picking,
+                .enablePrimaryPicking = testsDebugViews || a_test == RendererTest::Picking ||
+                                        a_test == RendererTest::AlphaMask,
                 .enableShadowAtlas = a_test != RendererTest::Particles});
             if (!added.has_value())
             {
@@ -4456,7 +4633,11 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     base.objects.push_back({cue::math::float4x4::identity(), std::string(cue::k_cubeMeshId)});
     if (isLightTest)
     {
-        if (a_test == RendererTest::ScriptTexture)
+        if (!a_materialPlay.empty())
+        {
+            CHECK(verify_material_play(a_materialPlay, *renderer, capture, secondary, record));
+        }
+        else if (a_test == RendererTest::ScriptTexture)
         {
             // 保存した青の Material に Script から赤、緑を上書きし、解除後は青に戻す
             auto red = std::make_shared<cue::TextureResource>();
@@ -4498,6 +4679,109 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
             CHECK(verifyOverride(1, green, {0, 255, 0, 255}));
             CHECK(verifyOverride(2, nullptr, {0, 0, 255, 255}));
             CHECK(renderer->texture_usage().residentCount == 1);
+
+            // 3D Object がない画面で有効な画像を表示し、欠落と Cube はその画像だけを除外する
+            unsigned reads = 0;
+            auto resources = cue::ResourceManager::create(
+                {[&](const cue::AssetId &a_id)
+                 {
+                     ++reads;
+                     using Loaded = cue::Result<std::shared_ptr<const cue::TextureResource>>;
+                     if (a_id.text() == red->assetId)
+                     {
+                         return Loaded::success(red);
+                     }
+                     if (a_id.text() == green->assetId)
+                     {
+                         auto cubeImage = std::make_shared<cue::TextureResource>(*green);
+                         cubeImage->data.isCube = true;
+                         return Loaded::success(std::move(cubeImage));
+                     }
+                     return Loaded::failure({cue::ErrorCategory::InvalidArgument, "Test.missing_ui_image"});
+                 },
+                 [](const cue::AssetId &)
+                 {
+                     return cue::Result<cue::MaterialAsset>::failure(
+                         {cue::ErrorCategory::InvalidArgument, "Test.material"});
+                 },
+                 [](const cue::AssetId &)
+                 {
+                     return cue::Result<cue::ModelData>::failure({cue::ErrorCategory::InvalidArgument, "Test.model"});
+                 }});
+            CHECK(resources.has_value());
+            auto manager = resources.take_value();
+            cue::SceneRenderSnapshot screen;
+            screen.camera = base.camera;
+            for (const auto &id : {red->assetId, green->assetId, blue->assetId})
+            {
+                cue::GameUiShape image{cue::GameUiShapeKind::Image, {0, 0, 1, 1}, {1, 1, 1, 1}};
+                image.textureAssetId = id;
+                screen.gameUiShapes.push_back(std::move(image));
+            }
+            for (unsigned frame = 3; frame <= 5; ++frame)
+            {
+                auto snapshot = screen;
+                CHECK(overrides.prepare_frame(*renderer, materials, snapshot, nullptr, manager.get()).has_value());
+                CHECK(reads == 3 && snapshot.gameUiShapes[1].textureAssetId.empty() &&
+                      snapshot.gameUiShapes[2].textureAssetId.empty());
+                CHECK(snapshot.gameUiShapes[0].textureAssetId == (frame == 3 ? "" : red->assetId));
+                cue::SceneRenderViews views{true, true, *base.camera};
+                CHECK(renderer->publish_frame(frame, std::move(snapshot), views).has_value() && record(frame));
+                if (frame > 3)
+                {
+                    CHECK(check_pixel(secondary.center(), {255, 0, 0, 255}));
+                }
+                CHECK(waitForTextureCopy());
+            }
+            screen.gameUiShapes.clear();
+            CHECK(overrides.prepare_frame(*renderer, materials, screen, nullptr, manager.get()).has_value());
+            CHECK(waitForTextureCopy());
+            CHECK(overrides.prepare_frame(*renderer, materials, screen, nullptr, manager.get()).has_value());
+            CHECK(renderer->texture_usage().residentCount == 1);
+
+            // 同じ Material の 2 枚を両 View に描き、Frame 枠再利用時の差分と部分解除・全解除を調べる
+            auto program = std::make_shared<cue::MaterialProgram>();
+            program->count = 3;
+            program->instructions[0].value = {1, 0, 0, 1};
+            program->instructions[1].value.fill(1);
+            program->instructions[2].op = cue::MaterialOperation::Multiply;
+            program->instructions[2].b = 1;
+            program->outputs[3] = 2;
+            program->parameters = {{"Tint", 4, 0}, {"Intensity", 1, 1}};
+            cue::SceneMaterialDesc glow{"shared-glow", {0, 0, 0, 1}};
+            glow.program = program;
+            CHECK(renderer->set_materials(std::span(&glow, 1)).has_value());
+            const auto transfers = cue::dx12::scene_asset_transfer_counts(*renderer);
+            base.objects.front().materialId = glow.assetId;
+            base.objects.push_back(base.objects.front());
+            base.objects.front().world.values[3][0] = -0.8f;
+            base.objects.back().world.values[3][0] = 0.8f;
+            for (unsigned frame = 6; frame < 13; ++frame)
+            {
+                auto snapshot = base;
+                auto &parameters = snapshot.objects.front().materialParameters;
+                if (frame < 11)
+                {
+                    const float greenValue = frame == 8 ? 0.0f : 1.0f;
+                    parameters.push_back({"default", glow.assetId, "Tint", 4, {0, greenValue, 1, 1}});
+                }
+                if (frame == 7)
+                {
+                    parameters.push_back({"default", glow.assetId, "Intensity", 1, {0, 0, 0, 0}});
+                }
+                cue::SceneRenderViews views{true, true, *base.camera};
+                CHECK(renderer->publish_frame(frame, std::move(snapshot), views).has_value() && record(frame));
+                for (const Capture *view : {&capture, &secondary})
+                {
+                    using Pixel = std::array<unsigned char, 4>;
+                    const Pixel expected = frame >= 11 ? Pixel{255, 0, 0, 255} : frame == 7 ? Pixel{0, 0, 0, 255}
+                        : frame == 8 ? Pixel{0, 0, 255, 255} : Pixel{0, 255, 255, 255};
+                    CHECK(check_pixel(view->pixel(view->width / 4, view->height / 2), expected));
+                    CHECK(check_pixel(view->pixel(3 * view->width / 4, view->height / 2), {255, 0, 0, 255}));
+                }
+            }
+            const auto after = cue::dx12::scene_asset_transfer_counts(*renderer);
+            CHECK(transfers.materialBuffers == after.materialBuffers && transfers.textures == after.textures);
         }
         else if (a_test == RendererTest::SpotLights)
         {
@@ -7045,6 +7329,28 @@ int wmain(int a_count, wchar_t **a_args)
 {
     if (a_count == 1)
         return verify_scene_renderer(nullptr) ? 0 : 1;
+    if ((a_count == 5 || a_count == 6) && std::wstring_view{a_args[1]} == L"--material-play")
+    {
+        std::vector<cue::Path> paths;
+        for (int i = 2; i < a_count; ++i)
+        {
+            auto text = cue::utf16_to_utf8(a_args[i]);
+            if (!text.has_value())
+            {
+                return 2;
+            }
+            auto path = cue::Path::create(*text.try_value());
+            if (!path.has_value())
+            {
+                return 2;
+            }
+            paths.push_back(path.take_value());
+        }
+        return verify_scene_renderer(nullptr, RendererTest::ScriptTexture,
+                                     cue::dx12::AdapterSelection::HardwarePreferred, false, nullptr, paths)
+                   ? 0
+                   : 1;
+    }
     if (a_count == 4 && std::wstring_view{a_args[1]} == L"--effect-preview")
     {
         auto sourceText = cue::utf16_to_utf8(a_args[2]);

@@ -228,6 +228,11 @@ const DataTable *ResourceManager::find_table(std::string_view a_assetId) const n
     return found == m_state->tables.end() ? nullptr : &found->second;
 }
 
+const AssetCatalog *ResourceManager::source_catalog() const noexcept
+{
+    return m_state->loaders.catalog.get();
+}
+
 Result<std::unique_ptr<ResourceManager>> ResourceManager::create(ResourceLoaders a_loaders)
 {
     using managerResult = Result<std::unique_ptr<ResourceManager>>;

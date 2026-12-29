@@ -67,7 +67,7 @@ function Reset-CueReleaseMock
 }
 
 # 小さい実 ZIP を作り、パッケージの検証と公開段階の検証を分離する
-function New-CueReleaseFixture([string]$Product, [switch]$Multipart)
+function New-CueReleaseFixture([string]$Product, [switch]$Multipart, [switch]$Unsigned)
 {
     $directory = Join-Path $root ($Product + '-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory) | Out-Null
@@ -120,7 +120,7 @@ function New-CueReleaseFixture([string]$Product, [switch]$Multipart)
     }
     $manifestFile = Join-Path $directory "$Product-release.json"
     Write-CueJson $manifestFile $manifest
-    Protect-CueManifest $manifestFile $privateFile
+    if (!$Unsigned) { Protect-CueManifest $manifestFile $privateFile }
     return [pscustomobject]@{ Product=$Product; Directory=$directory; Tag="$Product-v$version"; Version=$version; Package=$package; Manifest=$manifest; ManifestFile=$manifestFile }
 }
 
@@ -155,6 +155,40 @@ try
     Assert-CueReleaseTest ((Get-Command gh).CommandType -eq [Management.Automation.CommandTypes]::Function) 'gh fixture was not selected'
     [IO.File]::WriteAllText($privateFile, $key.ExportPkcs8PrivateKeyPem())
     [IO.File]::WriteAllText($publicFile, $key.ExportSubjectPublicKeyInfoPem())
+
+    # 別 Runner の梱包結果を検証し、未確認のファイルには署名を作らない
+    $complete = Join-Path $PSScriptRoot '../Engine/Complete-EnginePackage.ps1'
+    foreach ($multipart in $false, $true)
+    {
+        $prepared = New-CueReleaseFixture engine -Unsigned -Multipart:$multipart
+        $arguments = @{
+            PackageDirectory = $prepared.Directory
+            Tag = $prepared.Tag
+            Commit = $prepared.Manifest.buildId
+            ManifestHash = (Get-FileHash -LiteralPath $prepared.ManifestFile).Hash
+            SigningKeyFile = $privateFile
+        }
+        foreach ($field in 'Commit', 'ManifestHash', 'Tag')
+        {
+            $changed = $arguments.Clone()
+            $changed[$field] = if ($field -eq 'Tag') { 'engine-v1.0.0-invalid' } else { 'f' * $changed[$field].Length }
+            $rejected = $false
+            try { & $complete @changed }
+            catch { $rejected = $true }
+            Assert-CueReleaseTest ($rejected -and !(Test-Path -LiteralPath "$($prepared.ManifestFile).sig")) "unsigned $field mismatch"
+        }
+        $first = if ($multipart) { $prepared.Package + '.001' } else { $prepared.Package }
+        $original = [IO.File]::ReadAllBytes($first)
+        [IO.File]::AppendAllText($first, '!')
+        $rejected = $false
+        try { & $complete @arguments }
+        catch { $rejected = $true }
+        Assert-CueReleaseTest ($rejected -and !(Test-Path -LiteralPath "$($prepared.ManifestFile).sig")) 'unsigned package mismatch'
+        [IO.File]::WriteAllBytes($first, $original)
+        & $complete @arguments
+        $verified = Read-CueSignedManifest $prepared.ManifestFile $publicFile
+        Assert-CueReleaseTest ($verified.buildId -ceq $arguments.Commit) 'prepared SDK signing'
+    }
 
     foreach ($product in @('engine', 'hub'))
     {

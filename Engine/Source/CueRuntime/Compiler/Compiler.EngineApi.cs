@@ -150,6 +150,12 @@ public sealed partial class Compiler
             "SetCamera" => Require(Target() + ".set_camera({" + Arg(1) + ", " + Arg(2) + ", " + Arg(3) + "})"),
             "SetBaseColor" => "cue::script::set_color(" + Target() + ", " + Arg(1) + ", " + Arg(2) + ")",
             "ClearBaseColor" => Require(Target() + ".set_base_color(std::nullopt)"),
+            "SetMaterialFloat" => Require(Target() + ".set_material_float(" + Arg(1) + ", " + Arg(2) + ", " + Arg(3) + ")"),
+            "SetMaterialColor" or "SetMaterialVector" when args.Count == 5 =>
+                "cue::script::set_material_xyzw(" + Target() + ", " + Arg(1) + ", " + Arg(2) + ", " + Arg(3) + ", " + Arg(4) + ")",
+            "SetMaterialColor" or "SetMaterialVector" =>
+                Require(Target() + ".set_material_vector(" + Arg(1) + ", " + Arg(2) + ", " + Arg(3) + ")"),
+            "ClearMaterialParameter" => Require(Target() + ".clear_material_parameter(" + Arg(1) + ", " + Arg(2) + ")"),
             "AddForce" => "add_force(" + Args() + ")",
             "AddImpulse" => "add_impulse(" + Args() + ")",
             "Raycast" => "raycast(" + Args() + ")",

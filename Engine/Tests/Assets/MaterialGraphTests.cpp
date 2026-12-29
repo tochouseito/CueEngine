@@ -79,14 +79,73 @@ int test_diagnostics()
     graph.overrides.push_back({"Unknown", {1, 2, 3, 4}});
     CHECK(!cue::compile_material_graph(graph).has_value());
     graph = make_graph();
-    graph.functions[0].nodes.push_back({Abs});
-    graph.functions[0].nodes.back().inputs[0] = 2;
-    graph.functions[0].output = 3;
+    // 同じ関数を二度呼ぶため、関数本体を 1 ノード増やすと 2 命令ずつ増える
+    auto &function = graph.functions[0];
+    const auto extend = [&]
+    {
+        function.nodes.push_back({Abs});
+        function.nodes.back().inputs[0] = function.output++;
+    };
+    for (unsigned i = 16; i < cue::k_maxMaterialInstructions; i += 2)
+    {
+        extend();
+    }
+    const auto full = cue::compile_material_graph(graph);
+    CHECK(full.has_value() && full.try_value()->count == cue::k_maxMaterialInstructions);
+    extend();
     CHECK(!cue::compile_material_graph(graph, &diagnostic).has_value() &&
           diagnostic.message == "MaterialGraph.expanded_capacity");
     graph = make_graph();
     CHECK(!cue::validate_material_graph_maps(graph, {}, &diagnostic).has_value() && diagnostic.node == 1);
     CHECK(cue::validate_material_graph_maps(graph, {true}, &diagnostic).has_value() && diagnostic.message.empty());
+    return 0;
+}
+
+/// @brief 変換したマスクの Alpha を読み、独立した発光出力と同じファイルで往復する
+int test_mask_graph()
+{
+    cue::MaterialAsset material;
+    material.assetId = "d35cc395-7476-480e-9f8b-914fecebf70f";
+    material.baseColorTexture = "67dc366c-de02-4f19-820e-e929fba54a0f";
+    auto &graph = material.surface.graph;
+    graph = make_graph();
+    auto &nodes = graph.nodes;
+    nodes.push_back({Constant});
+    nodes.back().width = 2;
+    nodes.back().value = {0.5f, 0.5f, 0, 0};
+    nodes.push_back({UVTransform, {2, 14, 14}});
+    nodes.push_back({Panner, {15, 14, 4}});
+    nodes.push_back({Rotator, {16, 14, 4}});
+    nodes[1].inputs[0] = 17;
+    nodes.push_back({Constant});
+    nodes.push_back({Constant});
+    nodes.back().value[0] = 1.0f;
+    nodes.push_back({SmoothStep, {18, 19, 13}});
+    nodes.push_back({Power});
+    nodes.back().inputs[0] = 20;
+    nodes.back().inputs[1] = 19;
+    graph.opacity = 21;
+    const auto program = cue::compile_material_graph(graph);
+    CHECK(program.has_value() && program.try_value()->count > 16);
+    CHECK(program.try_value()->instructions[program.try_value()->opacity].op == Power);
+    CHECK(program.try_value()->outputs[3] > program.try_value()->opacity);
+    auto text = cue::serialize_material_asset(material);
+    const auto saved = cue::parse_material_asset(text);
+    CHECK(saved.has_value() && saved.try_value()->surface.graph == graph);
+    CHECK(text.ends_with(",opacity,21\n"));
+    CHECK(!cue::parse_material_asset(text.substr(0, text.size() - 3) + "99\n").has_value());
+    const auto shader = cue::generate_material_hlsl(graph);
+    CHECK(shader.has_value() && shader.try_value()->find("surface.opacity = saturate(r") != std::string::npos);
+    cue::MaterialGraphDiagnostic diagnostic;
+    nodes[17].inputs[2] = 14;
+    CHECK(!cue::compile_material_graph(graph, &diagnostic).has_value() && diagnostic.message == "MaterialGraph.uv_type");
+    nodes[17].inputs[2] = 4;
+    graph.opacity = 11;
+    CHECK(!cue::compile_material_graph(graph, &diagnostic).has_value() &&
+          diagnostic.message == "MaterialGraph.opacity_space");
+    graph.opacity = 1;
+    CHECK(!cue::compile_material_graph(graph, &diagnostic).has_value() &&
+          diagnostic.message == "MaterialGraph.output_type");
     return 0;
 }
 
@@ -119,7 +178,7 @@ int test_program_validation()
 /// @brief パラメーター差で式を共有し、保存した関数とインスタンスから同じ描画命令を復元する
 int main(int a_argc, char **a_argv)
 {
-    CHECK(test_diagnostics() == 0 && test_program_validation() == 0);
+    CHECK(test_diagnostics() == 0 && test_program_validation() == 0 && test_mask_graph() == 0);
     cue::MaterialAsset material;
     material.assetId = "d35cc395-7476-480e-9f8b-914fecebf70f";
     CHECK(cue::material_asset_format_version(material) == 1);
@@ -127,6 +186,14 @@ int main(int a_argc, char **a_argv)
     graph = make_graph();
     const auto base = cue::compile_material_graph(graph);
     CHECK(base.has_value() && base.try_value()->count == 16 && cue::is_valid_material_program(*base.try_value()));
+    // 展開後の命令位置は編集時の Node 番号に依存しない
+    CHECK(base.try_value()->parameters.size() == 1);
+    const auto &binding = base.try_value()->parameters.front();
+    CHECK(binding.name == "Tint" && binding.width == 4 &&
+          base.try_value()->instructions[binding.instruction].value == graph.nodes[3].value);
+    auto broken = *base.try_value();
+    broken.parameters.front().instruction = broken.count;
+    CHECK(!cue::is_valid_material_program(broken));
     const auto code = cue::generate_material_hlsl(graph);
     CHECK(code.has_value() && code.try_value()->find("Tint") == std::string::npos);
     graph.overrides.push_back({"Tint", {0.4f, 0.9f, 0.0f, 1.0f}});
@@ -139,6 +206,7 @@ int main(int a_argc, char **a_argv)
     material.baseColorTexture = "67dc366c-de02-4f19-820e-e929fba54a0f";
     const auto text = cue::serialize_material_asset(material);
     const auto reloaded = cue::parse_material_asset(text);
+    CHECK(text.find(",opacity,") == std::string::npos);
     CHECK(text.starts_with("version=7\n") && reloaded.has_value() && reloaded.try_value()->surface.graph == graph);
     const auto program = cue::compile_material_graph(reloaded.try_value()->surface.graph);
     CHECK(program.has_value() && *program.try_value() == *instance.try_value());

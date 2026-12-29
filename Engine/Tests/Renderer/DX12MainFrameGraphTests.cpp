@@ -33,6 +33,7 @@
 #include <RHI/MeshPool.h>
 
 #include "DX12GameUiPass.h"
+#include "DX12SceneMaterials.h"
 #include "GameUiCanvas.h"
 #include "GameUiText.h"
 
@@ -1078,7 +1079,8 @@ bool check_resized_pixels(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12
                           cue::dx12::DX12SwapChain &a_swapChain, cue::dx12::DX12CommandPool &a_commandPool,
                           std::uint32_t a_width, std::uint32_t a_height, std::uint32_t a_frameIndex,
                           bool a_expectsBars = false,
-                          const std::function<bool(std::span<const std::byte>, unsigned)> &a_verify = {})
+                          const std::function<bool(std::span<const std::byte>, unsigned)> &a_verify = {},
+                          const std::function<bool()> &a_afterRecord = {})
 {
     auto *backBuffer = a_swapChain.back_buffer(a_swapChain.current_index());
     if (!backBuffer || !a_swapChain.graphics_queue())
@@ -1105,6 +1107,11 @@ bool check_resized_pixels(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12
     auto *context = dynamic_cast<cue::dx12::DX12GpuCommandContext *>(command.get());
     if (!context || !context->command_list() || !a_graph.record(a_frameIndex, *context).has_value())
     {
+        return false;
+    }
+    if (a_afterRecord && !a_afterRecord())
+    {
+        a_graph.discard_unsubmitted(a_frameIndex);
         return false;
     }
     auto *list = context->command_list();
@@ -1484,6 +1491,110 @@ bool check_hud_pixels(std::span<const std::byte> a_bytes, unsigned a_pitch, cue:
     return false;
 }
 
+/// @brief 透明な中央と色の異なる四隅を持つ画像を、Scene と同じ SRV Table に登録する
+bool prepare_ui_image(cue::dx12::SceneMaterialSet &a_set, ID3D12Device &a_device, cue::dx12::DX12CommandPool &a_pool,
+                      cue::dx12::DX12SwapChain &a_swapChain)
+{
+    auto image = std::make_shared<cue::TextureResource>();
+    image->assetId = "7d1041ee-7bca-4229-a260-a7e0fa4c1eac";
+    image->data.width = image->data.height = 32;
+    for (unsigned y = 0; y < 32; ++y)
+    {
+        for (unsigned x = 0; x < 32; ++x)
+        {
+            const bool side = x < 8 || x >= 24, end = y < 8 || y >= 24;
+            const bool corner = side && end;
+            const unsigned rgba[] = {!corner || x < 8, !corner || ((x < 8) != (y < 8)), !corner || (x >= 24 && y >= 24),
+                                     side || end};
+            for (const auto channel : rgba)
+            {
+                image->data.bytes.push_back(std::byte(channel * 255));
+            }
+        }
+    }
+    cue::dx12::DX12TexturePool textures;
+    auto prepared = textures.prepare(a_device, {{image->assetId, image}}, true);
+    auto acquired = a_pool.acquire(cue::QueueType::Graphics);
+    if (!prepared.has_value() || !acquired.has_value())
+    {
+        return false;
+    }
+    auto command = acquired.take_value();
+    auto *native = dynamic_cast<cue::dx12::DX12GpuCommandContext *>(command.get());
+    if (!native || !native->command_list())
+    {
+        return false;
+    }
+    auto update = prepared.take_value();
+    for (const auto &upload : update.uploads)
+    {
+        auto &resource = *upload.destination->resource.Get();
+        transition(*native->command_list(), resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        upload.record(*native->command_list());
+        transition(*native->command_list(), resource, D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    if (!command->close().has_value())
+    {
+        return false;
+    }
+    auto submitted = a_pool.submit(*a_swapChain.graphics_queue(), *command);
+    if (!submitted.has_value() || !(*submitted.try_value())->wait().has_value())
+    {
+        return false;
+    }
+    a_set.textures = update.table;
+    auto &record = a_set.values.emplace_back();
+    record.textureIndex = update.table->shader_index(update.table->find(image->assetId));
+    record.textureExtent = 32 | (32 << 16);
+    a_set.ids.emplace(image->assetId, 0);
+    return record.textureIndex != 0;
+}
+
+/// @brief 論理画素で四隅・透明部分・回転中心・縮小・凹部を比較する
+bool check_decoration_pixels(std::span<const std::byte> a_bytes, unsigned a_pitch, unsigned a_width, bool a_imageOnly)
+{
+    const auto matches = [&](float x, float y, std::array<int, 3> rgb)
+    {
+        const auto index = unsigned(y * a_width / 960) * a_pitch + unsigned(x * a_width / 960) * 4;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            if (std::abs(std::to_integer<int>(a_bytes[index + i]) - rgb[i]) > 3)
+            {
+                std::fprintf(stderr, "UI %u (%g,%g) channel %u expected %d got %d\n", a_width, x, y, i, rgb[i],
+                             std::to_integer<int>(a_bytes[index + i]));
+                return false;
+            }
+        }
+        return true;
+    };
+    const std::array clear{51, 102, 153};
+    // 240×135 と 12×10 のパネル。小さい方は 8+8 の縁を 6+6 と 5+5 に縮める
+    if (!matches(100, 58, {255, 0, 0}) || !matches(332, 58, {0, 255, 0}) || !matches(100, 185, {255, 255, 0}) ||
+        !matches(332, 185, {0, 0, 255}) || !matches(108, 58, {255, 255, 255}) || !matches(200, 100, clear) ||
+        !matches(435, 56, {255, 0, 0}) || !matches(441, 62, {0, 0, 255}))
+    {
+        return false;
+    }
+    // 上辺を横切って背景への抜けを検出する
+    for (unsigned x = 98; x < 334; ++x)
+    {
+        const auto i = unsigned(57.0f * a_width / 960) * a_pitch + unsigned(float(x) * a_width / 960) * 4;
+        if (std::to_integer<int>(a_bytes[i]) + std::to_integer<int>(a_bytes[i + 1]) < 250)
+        {
+            return false;
+        }
+    }
+    if (a_imageOnly)
+    {
+        return matches(660, 66, clear) && matches(192, 324, clear);
+    }
+    // 90 度回転した左上の半透明赤と背面の青、前景の白、画面外から入る画像の右上
+    return matches(660, 66, {64, 0, 128}) && matches(620, 104, {0, 0, 255}) && matches(600, 99, {255, 255, 255}) &&
+           matches(12, 66, {0, 255, 0}) && matches(192, 324, {153, 51, 76}) && matches(280, 375, clear) &&
+           matches(480, 324, clear) && matches(528, 351, {0, 255, 255});
+}
+
 /// @brief 既存の論理座標を固定し、フレーム枠・フォント・拡大後の出力を順に検証する
 bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12::DX12RenderDevice &a_device,
                    cue::dx12::DX12CommandPool &a_pool, cue::dx12::DX12SwapChain &a_swapChain)
@@ -1504,6 +1615,11 @@ bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12:
         return false;
     }
     std::vector<cue::GameUiShape> shapes;
+    cue::dx12::SceneMaterialSet materials;
+    if (!prepare_ui_image(materials, *a_device.device(), a_pool, a_swapChain))
+    {
+        return false;
+    }
     std::vector widgets{cue::GameUiWidget{
         cue::GameUiKind::Button, {124.0f / 1920, 444.0f / 1080, 192.0f / 1920, 60.0f / 1080}, "作戦開始"}};
     cue::dx12::DX12MainFrameGraphConfig config;
@@ -1518,7 +1634,7 @@ bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12:
         const auto view = a_graph.output_viewport();
         return a_graph.add_pass(cue::dx12::make_game_ui_pass(
             *a_device.device(), view.width ? "BackBuffer" : "FinalColorTexture",
-            [&]() { return cue::dx12::GameUiView{widgets, 0, shapes}; }, []() { return nullptr; }, view));
+            [&]() { return cue::dx12::GameUiView{widgets, 0, shapes}; }, [&]() { return &materials; }, view));
     };
     auto built = cue::dx12::DX12MainFrameGraph::create(a_resources, a_swapChain, std::move(config));
     if (!built.has_value())
@@ -1617,6 +1733,58 @@ bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12:
             }
 #endif
         }
+        using Kind = cue::GameUiShapeKind;
+        cue::GameUiShape panel{Kind::Image, {0.1f, 0.1f, 0.25f, 0.25f}, {1, 1, 1, 1}};
+        panel.textureAssetId = materials.ids.begin()->first;
+        panel.slices = {8, 8, 8, 8};
+        shapes = {panel, panel};
+        shapes[1].geometry = {0.45f, 0.1f, 12.f / 960, 10.f / 540};
+        auto image = panel;
+        image.slices = {};
+        image.geometry = {-72.f / 960, 0.1f, 0.1f, 96.f / 540};
+        shapes.push_back(image);
+        image.geometry[0] = 0.7f;
+        image.pivot = {0, 0};
+        image.rotationDegrees = 90;
+        image.color = {0.5f, 1, 1, 0.5f};
+        image.layer = 2;
+        shapes.push_back(image);
+        shapes.push_back({Kind::Rect, {0.59f, 0.08f, 0.12f, 0.23f}, {0, 0, 1, 1}, 0, 1});
+        shapes.push_back({Kind::Rect, {0.62f, 0.17f, 0.02f, 0.03f}, {1, 1, 1, 1}, 0, 2});
+        shapes.push_back({Kind::Polygon,
+                          {},
+                          {1, 0, 0, 0.5f},
+                          0,
+                          2,
+                          {{0.1f, 0.5f}, {0.35f, 0.5f}, {0.35f, 0.6f}, {0.25f, 0.6f}, {0.25f, 0.75f}, {0.1f, 0.75f}}});
+        shapes.push_back(
+            {Kind::Polygon, {}, {0, 1, 1, 1}, 4, 2, {{0.4f, 0.6f}, {0.5f, 0.7f}, {0.6f, 0.6f}, {0.5f, 0.5f}}});
+        for (unsigned frame = 0; frame < 2; ++frame)
+        {
+            if (frame == 1)
+            {
+                shapes.resize(2);
+            }
+            // 最後の画像だけの画面で公開世代を外す。提出前に破棄されず、同じ画素を取得できること
+            const auto releaseTable = [&]()
+            {
+                if (h != 2160 || frame != 1)
+                {
+                    return true;
+                }
+                const std::weak_ptr table = materials.textures;
+                materials.textures.reset();
+                return !table.expired();
+            };
+            if (!check_resized_pixels(
+                    a_device, *graph, a_swapChain, a_pool, w, h, frame, false,
+                    [&](std::span<const std::byte> pixels, unsigned pitch)
+                    { return check_decoration_pixels(pixels, pitch, w, frame == 1); }, releaseTable))
+            {
+                return false;
+            }
+        }
+        std::printf("Polygon, tinted image and NineSlice passed %ux%u\n", w, h);
     }
     return graph->shutdown().has_value();
 }
@@ -1964,6 +2132,10 @@ int run_resize_tests(cue::dx12::AdapterSelection a_adapter, bool a_gameUi = fals
 /// @brief 固定 Main Graph だけで Clear 色を表示できることを確認する
 int main(int a_count, char **a_args)
 {
+    if (a_count == 2 && std::strcmp(a_args[1], "--game-ui-hardware") == 0)
+    {
+        return run_resize_tests(cue::dx12::AdapterSelection::HardwareOnly, true);
+    }
     if (a_count == 2 && std::strcmp(a_args[1], "--game-ui") == 0)
     {
         return run_resize_tests(cue::dx12::AdapterSelection::Warp, true);

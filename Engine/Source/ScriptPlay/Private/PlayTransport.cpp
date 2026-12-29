@@ -900,9 +900,28 @@ bool is_valid_view(const PlayViewSnapshot &a_snapshot)
             }
             previous = entry.slotId;
         }
+        if (object.materialParameters.size() > k_maxModelMaterialSlots * k_maxMaterialInstructions)
+        {
+            return false;
+        }
+        for (const auto &entry : object.materialParameters)
+        {
+            if (!is_valid_model_material_slot_id(entry.slotId) || !is_valid_asset_id(entry.materialId) ||
+                entry.name.empty() || entry.name.size() > k_maxMaterialNameBytes || entry.width < 1 ||
+                entry.width > 4 ||
+                !std::ranges::all_of(entry.value, [](float a_value) { return std::isfinite(a_value); }))
+            {
+                return false;
+            }
+        }
     }
     if (a_snapshot.render.gameUiShapes.size() > k_maxGameUiShapes ||
-        !std::ranges::all_of(a_snapshot.render.gameUiShapes, valid_game_ui_shape) ||
+        !std::ranges::all_of(a_snapshot.render.gameUiShapes,
+                             [](const GameUiShape &a_shape)
+                             {
+                                 return valid_game_ui_shape(a_shape) && (a_shape.kind != GameUiShapeKind::Image ||
+                                                                         is_valid_uuid_text(a_shape.textureAssetId));
+                             }) ||
         a_snapshot.render.gameUi.size() > k_maxGameUiWidgets ||
         !std::ranges::all_of(
             a_snapshot.render.gameUi,
@@ -1050,6 +1069,19 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader, const PlayViewSnapshot *a_p
         for (std::uint32_t slot = 0; slot < slots && a_reader.valid; ++slot)
         {
             object.materialSlotOverrides.push_back({a_reader.text(36), a_reader.text(36)});
+        }
+        const auto parameters = a_reader.u32();
+        if (parameters > k_maxModelMaterialSlots * k_maxMaterialInstructions)
+        {
+            a_reader.valid = false;
+        }
+        for (std::uint32_t i = 0; i < parameters && a_reader.valid; ++i)
+        {
+            object.materialParameters.push_back({a_reader.text(36),
+                                                 a_reader.text(36),
+                                                 a_reader.text(k_maxMaterialNameBytes),
+                                                 a_reader.u32(),
+                                                 {a_reader.real(), a_reader.real(), a_reader.real(), a_reader.real()}});
         }
         const auto hasAnimation = a_reader.u32();
         if (hasAnimation > 1)
@@ -1297,6 +1329,29 @@ Result<PlayViewSnapshot> read_view(Reader &a_reader, const PlayViewSnapshot *a_p
     {
         snapshot.render.gameUiShapes.push_back(
             {static_cast<GameUiShapeKind>(a_reader.u32()), readFour(), readFour(), a_reader.real(), a_reader.u32()});
+        auto &shape = snapshot.render.gameUiShapes.back();
+        if (shape.kind == GameUiShapeKind::Polygon)
+        {
+            const auto count = a_reader.u32();
+            if (!a_reader.valid || count < 3 || count > k_maxGameUiPolygonPoints ||
+                count > (a_reader.size - a_reader.offset) / (2 * sizeof(float)))
+            {
+                a_reader.valid = false;
+                break;
+            }
+            shape.points.reserve(count);
+            for (std::uint32_t point = 0; point < count; ++point)
+            {
+                shape.points.push_back({a_reader.real(), a_reader.real()});
+            }
+        }
+        else if (shape.kind == GameUiShapeKind::Image)
+        {
+            shape.textureAssetId = a_reader.text(36);
+            shape.rotationDegrees = a_reader.real();
+            shape.pivot = {a_reader.real(), a_reader.real()};
+            shape.slices = readFour();
+        }
     }
     const auto hasAmbientLight = a_reader.u32();
     if (hasAmbientLight > 1)
@@ -3007,6 +3062,19 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
                 payload.text(entry.slotId);
                 payload.text(entry.materialAssetId);
             }
+            // PlayHost の所有値だけを渡し、命令位置は描画側の最新の材質定義から求める
+            payload.u32(static_cast<std::uint32_t>(object.materialParameters.size()));
+            for (const auto &entry : object.materialParameters)
+            {
+                payload.text(entry.slotId);
+                payload.text(entry.materialId);
+                payload.text(entry.name);
+                payload.u32(entry.width);
+                for (const float value : entry.value)
+                {
+                    payload.real(value);
+                }
+            }
             payload.u32(object.animation ? 1u : 0u);
             if (const auto &animation = object.animation)
             {
@@ -3168,6 +3236,23 @@ Result<void> PlayServer::send_view(std::uint64_t a_requestId, const PlayViewSnap
             writeFour(shape.color);
             payload.real(shape.thickness);
             payload.u32(shape.layer);
+            if (shape.kind == GameUiShapeKind::Polygon)
+            {
+                payload.u32(static_cast<std::uint32_t>(shape.points.size()));
+                for (const auto &[x, y] : shape.points)
+                {
+                    payload.real(x);
+                    payload.real(y);
+                }
+            }
+            else if (shape.kind == GameUiShapeKind::Image)
+            {
+                payload.text(shape.textureAssetId);
+                payload.real(shape.rotationDegrees);
+                payload.real(shape.pivot[0]);
+                payload.real(shape.pivot[1]);
+                writeFour(shape.slices);
+            }
         }
         const auto &ambient = a_snapshot.render.ambientLight;
         payload.u32(ambient ? 1u : 0u);

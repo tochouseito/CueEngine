@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -68,6 +69,8 @@ class RuntimeSceneTextures final
     std::optional<materials> m_pending;
     // 登録世代が替わるまで超過した組合せを CPU 資源の所有なしで照合する
     std::vector<std::string> m_rejectedIds;
+    // 同じ欠落画像を表示し続ける間は再読込も警告も繰り返さない
+    std::set<std::string, std::less<>> m_missingUiImages;
     std::uint64_t m_budgetRejections = 0;
     bool m_isScenePreparing = false;
     bool m_isSceneDiscarding = false;

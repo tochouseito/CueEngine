@@ -416,6 +416,28 @@ class Behaviour
                                                a_color.abi(), a_thickness, a_layer}));
     }
 
+    /// @brief 頂点列は更新中に複写し、自動で閉じる。太さ 0 は塗りつぶし、正値は輪郭の論理画素幅
+    void ui_polygon(std::span<const math::float2> a_points, UIColor a_color, float a_thickness = 0,
+                    std::uint32_t a_layer = 0) const
+    {
+        script::require(game_object().draw_polygon(a_points, a_color, a_thickness, a_layer));
+    }
+
+    /// @brief 正規化矩形内の Pivot を中心に時計回りの度数で画像を回転する。色は乗算
+    void ui_image(GameUiRect a_rect, const TextureRef &a_texture, UIColor a_color = {}, float a_degrees = 0,
+                  math::float2 a_pivot = {0.5f, 0.5f}, std::uint32_t a_layer = 0) const
+    {
+        script::require(game_object().draw_image(a_rect, a_texture, a_color, a_degrees, a_pivot, {}, a_layer));
+    }
+
+    /// @brief 更新中の画像の四辺を元画像の画素で指定する。領域不足時は対向する辺を比例縮小する
+    void ui_nine_slice(GameUiRect a_rect, const TextureRef &a_texture, float a_left, float a_top, float a_right,
+                       float a_bottom, UIColor a_color = {}, std::uint32_t a_layer = 0) const
+    {
+        script::require(game_object().draw_image(a_rect, a_texture, a_color, 0, {0.5f, 0.5f},
+                                                 {a_left, a_top, a_right, a_bottom}, a_layer));
+    }
+
     /// @brief update で指定した単一行の文字列を、その Tick の Game View に重ねる
     void ui_label(GameUiRect a_rect, std::string_view a_text) const
     {

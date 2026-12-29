@@ -37,6 +37,16 @@ std::string expression(const MaterialInstruction &a_op, std::uint32_t a_index)
         return a + " * " + b;
     case Lerp:
         return "lerp(" + a + ", " + b + ", " + reg(a_op.c) + ")";
+    case SmoothStep:
+        return "graph_smooth(" + a + ", " + b + ", " + reg(a_op.c) + ")";
+    case Power:
+        return "graph_power(" + a + ", " + b + ")";
+    case Panner:
+        return "float4(" + a + ".xy + " + b + ".xy * " + reg(a_op.c) + ".x, 0, 0)";
+    case Rotator:
+        return "graph_rotate(" + a + ".xy, " + b + ".xy, " + reg(a_op.c) + ".x)";
+    case UVTransform:
+        return "float4(" + a + ".xy * " + b + ".xy + " + reg(a_op.c) + ".xy, 0, 0)";
     case Saturate:
         return "saturate(" + a + ")";
     case Sin:
@@ -74,7 +84,7 @@ Result<std::string> generate_material_hlsl(const MaterialGraph &a_graph)
 SamplerState surfaceSampler : register(s0);
 cbuffer MaterialInputs : register(b0)
 {
-    float4 parameters[16];
+    float4 parameters[)" + std::to_string(k_maxMaterialInstructions) + R"(];
     float4 baseMetallic;
     float4 emissionRoughness;
     float seconds;
@@ -90,12 +100,31 @@ struct SurfaceOutput
 {
     float4 baseMetallic : SV_Target0;
     float4 emissionRoughness : SV_Target1;
+    float opacity : SV_Target2;
 };
+float4 graph_smooth(float4 lo, float4 hi, float4 x)
+{
+    float4 span = hi - lo;
+    float4 t = saturate((x - lo) / select(span == 0, 1.0, span));
+    return select(span == 0, step(lo, x), t * t * (3.0 - 2.0 * t));
+}
+float4 graph_power(float4 x, float4 exponent)
+{
+    return select(exponent == 0, 1.0, select(x <= 0, 0.0, pow(max(x, 1e-20), exponent)));
+}
+float4 graph_rotate(float2 uv, float2 pivot, float angle)
+{
+    float s, c;
+    sincos(angle, s, c);
+    float2 d = uv - pivot;
+    return float4(pivot + float2(c * d.x - s * d.y, s * d.x + c * d.y), 0, 0);
+}
 SurfaceOutput ps_main(SurfaceInput input)
 {
     SurfaceOutput surface;
     surface.baseMetallic = baseMetallic;
     surface.emissionRoughness = emissionRoughness;
+    surface.opacity = 1.0;
 )";
         for (std::uint32_t i = 0; i < program.count; ++i)
         {
@@ -104,7 +133,9 @@ SurfaceOutput ps_main(SurfaceInput input)
             {
                 return Result<std::string>::failure({ErrorCategory::InvalidArgument, "MaterialGraph.hlsl_operation"});
             }
-            text += "    float4 r" + std::to_string(i) + " = " + expr + ";\n";
+            const auto name = "r" + std::to_string(i);
+            text += "    float4 " + name + " = " + expr + ";\n";
+            text += "    if (!all(isfinite(" + name + "))) " + name + " = 0.0;\n";
         }
         constexpr std::array<const char *, 4> fields{"baseMetallic.rgb", "baseMetallic.a", "emissionRoughness.a",
                                                     "emissionRoughness.rgb"};
@@ -118,6 +149,10 @@ SurfaceOutput ps_main(SurfaceInput input)
                                           : "saturate(" + reg + ".x)";
                 text += std::string("    surface.") + fields[i] + " = " + value + ";\n";
             }
+        }
+        if (program.opacity != k_noMaterialInput)
+        {
+            text += "    surface.opacity = saturate(r" + std::to_string(program.opacity) + ".x);\n";
         }
         text += "    return surface;\n}\n";
         return Result<std::string>::success(std::move(text));

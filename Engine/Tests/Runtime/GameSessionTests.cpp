@@ -161,6 +161,14 @@ class Moving final : public cue::Behaviour
         // 同じ場所に装飾を重ねても Button の所有者と入力枠は変わらない
         ui_rect({0, 0, 1, 1}, {0, 0, 0, 0.3f});
         ui_rect_outline({0.05f, 0.23f, 0.2f, 0.08f}, {1, 1, 1, 1}, 2);
+        const std::array triangle{cue::math::float2{0.05f, 0.23f}, cue::math::float2{0.25f, 0.23f},
+                                  cue::math::float2{0.15f, 0.31f}};
+        ui_polygon(triangle, {1, 1, 1, 0.5f});
+        const cue::TextureRef panel{"7d1041ee-7bca-4229-a260-a7e0fa4c1eac"};
+        ui_image({0.05f, 0.23f, 0.2f, 0.08f}, panel);
+        ui_nine_slice({0.05f, 0.23f, 0.2f, 0.08f}, panel, 3, 4, 5, 6);
+        // 未設定の Inspector 参照は装飾の枠を消費しない
+        ui_image({0.05f, 0.23f, 0.2f, 0.08f}, {});
         for (unsigned i = 0; i < 80; ++i)
         {
             ui_draw_line({-0.1f, 0.27f}, {1, 0.27f}, {1, 1, 1, 0.1f}, 1, i);
@@ -1182,7 +1190,10 @@ int main()
     CHECK(session->update(std::chrono::milliseconds(1)).has_value());
     snapshot = session->snapshot();
     CHECK(snapshot.has_value() && snapshot.try_value()->gameUi.size() == cue::k_maxGameUiWidgets && uiWarnings == 1);
-    CHECK(snapshot.try_value()->gameUiShapes.size() == 82 && snapshot.try_value()->gameUiShapes.back().layer == 79);
+    const auto &decorations = snapshot.try_value()->gameUiShapes;
+    CHECK(decorations.size() == 85 && decorations.back().layer == 79);
+    CHECK(decorations[2].points.size() == 3 && decorations[3].color == std::array{1.f, 1.f, 1.f, 1.f});
+    CHECK(decorations[4].slices == std::array{3.f, 4.f, 5.f, 6.f});
     g_extraWidgets = 0;
     CHECK(definition.try_value()->descriptor().objects.front().transform->position.x == 0);
     CHECK(session->shutdown().has_value() && session->shutdown().has_value());

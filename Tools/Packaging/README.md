@@ -50,6 +50,20 @@ Engine / Hub のいずれを公開した場合も reference-site を再生成し
 `GITHUB_TOKEN` の Release Job だけ `contents: write` を持つ。秘密鍵は一時 File として作成し、終了時に除去する。
 Tag の作成・Push・実 Release 公開は明示的なユーザー操作として扱う。
 
+### Engine 公開時の並列処理
+
+1. Tag と Version を照合し、その時点の Commit を全 Job で使う。Hub 検証は Engine の依存準備と並行する。
+2. vcpkg がキャッシュ内の各パッケージの ABI を検査し、不足分をビルドする。インストール結果と検証済み DXC を同じ実行内で共有する。
+3. Debug の `-AllTests` と、Development SDK の `New-EnginePackage.ps1 -PrepareOnly` を並列実行する。
+4. Debug の実行ファイルを引き継ぎ、通常試験と `Cue.RotateCube.*` の各試験を別の Windows Runner で実行する。CTest の設定は各 Runner で生成し直す。試験名の一覧と実行結果を照合し、従来の RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
+5. 全試験成功後、公開 Job が Tag の参照先、梱包 Job の Manifest Hash、Commit、ZIP または各 Part を検証し、署名して公開する。Hub 単独の Tag では Engine の Job は実行しない。
+
+GitHub Actions は別 Tag のキャッシュを参照できないため、既定 Branch の依存定義や Engine の Version 更新時に
+[`Warm CueEngine vcpkg cache`](../../.github/workflows/vcpkg-cache.yml) を実行する。同じ Workflow を既定 Branch から手動実行してもよい。
+初回や Branch と Tag の同時更新時はキャッシュが間に合わず、依存物を通常どおり準備することがある。
+キャッシュには vcpkg のバイナリだけを保存し、Job 間の一時成果物は保持期間を 1 日に設定する。
+成果物の期限切れ後に公開を再試行する場合は全 Job を再実行する。既に公開した Tag は再利用しない。
+
 本番 Authenticode 署名と配布サイトは後続 M12 の対象。Manifest 署名と Windows 実行 File の証明書は別の仕組み。
 
 ## 検証
@@ -57,6 +71,7 @@ Tag の作成・Push・実 Release 公開は明示的なユーザー操作とし
 ```powershell
 pwsh -NoProfile -File Tools/Packaging/Scripts/PackageCommonTests.ps1
 pwsh -NoProfile -File Tools/Packaging/Scripts/TaggedReleaseTests.ps1
+pwsh -NoProfile -File Tools/Packaging/Scripts/ReleaseTestPlanTests.ps1
 dotnet restore Tools/CueHub.Tests/CueHub.Tests.csproj --locked-mode
 dotnet run --project Tools/CueHub.Tests/CueHub.Tests.csproj -c Release --no-restore -- --engine-root C:/Source/CueEngine
 dotnet restore Tools/CueHub.UiTests/CueHub.UiTests.csproj --locked-mode

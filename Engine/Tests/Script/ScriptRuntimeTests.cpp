@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include <Assets/ModelAsset.h>
 #include <CueRuntime/ManagedState.h>
 #include <Jobs/JobSystem.h>
 #include <Math/Quaternion.h>
@@ -186,7 +187,9 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
                                              CueScriptEntity) noexcept
 {
     const auto expected =
-        g_legacyAbi == CUE_SCRIPT_ABI_VERSION_29 ? offsetof(CueScriptEngineApi, draw_ui)
+        g_legacyAbi == CUE_SCRIPT_ABI_VERSION_31 ? offsetof(CueScriptEngineApi, set_material_parameter)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_30 ? offsetof(CueScriptEngineApi, draw_polygon)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_29 ? offsetof(CueScriptEngineApi, draw_ui)
         : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28
             ? offsetof(CueScriptEngineApi, report_instance) + sizeof(CueScriptEngineApi::report_instance)
         : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_27 ? offsetof(CueScriptEngineApi, set_animation_parameter) +
@@ -1180,6 +1183,78 @@ int test_hardware_api()
     return 0;
 }
 
+class DriveMaterial final : public cue::Behaviour
+{
+  public:
+    /// @brief 別スロットへの誤適用や失敗時の上書きがないことを確認する
+    void update() override
+    {
+        auto object = game_object();
+        if (m_applied)
+        {
+            cue::script::require(object.clear_material_parameter(1, "Power"));
+            return;
+        }
+        auto target = game_object_ref();
+        target.set_material_float(1, "Power", 0.75f);
+        target.set_material_vector(1, "Offset", cue::math::float2{0.1f, 0.2f});
+        target.set_material_vector(1, "RGB", cue::math::float3{1, 2, 3});
+        target.set_material_color(1, "Tint", {0, 1, 1, 1});
+        if (object.set_material_float(-1, "Power", 0).has_value() ||
+            object.set_material_float(2, "Power", 0).has_value() ||
+            object.set_material_float(1, "Missing", 0).has_value() ||
+            object.set_material_vector(1, "Power", cue::math::float2{}).has_value() ||
+            object.set_material_float(1, "Power", std::numeric_limits<float>::infinity()).has_value() ||
+            object.clear_material_parameter(1, "Missing").has_value())
+        {
+            target.clear_material_parameter(1, "Power");
+        }
+        m_applied = true;
+    }
+
+  private:
+    bool m_applied = false;
+};
+
+/// @brief 2 Slot で同一材質を共有し、値と解除が Slot 1 に限定されることを検査する
+int test_material_parameters()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create({make_script_registration<DriveMaterial>("test.glow", "Glow", 1, {})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.glow";
+    ModelAsset model;
+    model.assetId = "f96eb2ab-01ef-4bab-ae29-75c51924cc47";
+    model.materialSlots = {{k_firstScriptId, "One", k_objectId}, {k_secondScriptId, "Two", k_objectId}};
+    MaterialProgram program;
+    program.count = 4;
+    program.parameters = {{"Power", 1, 0}, {"Offset", 2, 1}, {"RGB", 3, 2}, {"Tint", 4, 3}};
+    ScriptSceneServices services;
+    services.modelDefinition = [&](auto a_id) { return a_id == model.assetId ? &model : nullptr; };
+    services.materialProgram = [&](auto a_id) { return a_id == k_objectId ? &program : nullptr; };
+    auto prepared = prepare({script}, {}, nullptr, {}, services);
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    auto mesh = world.add_component<MeshRendererComponent>(fixture.entity);
+    CUE_RUNTIME_SCRIPT_CHECK(mesh.has_value() && (*mesh.try_value())->set_mesh_id(model.assetId).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && world.update(16ms).has_value());
+    const auto &values = (*mesh.try_value())->material_parameters();
+    CUE_RUNTIME_SCRIPT_CHECK(
+        values.size() == 4 && values.front().value[3] == 0.75f &&
+        std::ranges::all_of(values, [](const auto &a_entry) { return a_entry.slotId == k_secondScriptId; }));
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(16ms).has_value() && values.size() == 3 && values[0].value[1] == 0.2f);
+    CUE_RUNTIME_SCRIPT_CHECK((*mesh.try_value())->set_live_slot(k_secondScriptId, k_objectId).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(values.size() == 3);
+    CUE_RUNTIME_SCRIPT_CHECK((*mesh.try_value())->set_live_slot(k_secondScriptId, k_firstScriptId).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(values.empty() && world.shutdown().has_value());
+    return 0;
+}
+
 class DriveAnimation final : public cue::Behaviour
 {
   public:
@@ -1579,13 +1654,14 @@ int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_29, CUE_SCRIPT_ABI_VERSION_28, CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_26,
-          CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24, CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22,
-          CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20, CUE_SCRIPT_ABI_VERSION_19, CUE_SCRIPT_ABI_VERSION_18,
-          CUE_SCRIPT_ABI_VERSION_17, CUE_SCRIPT_ABI_VERSION_16, CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14,
-          CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12, CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10,
-          CUE_SCRIPT_ABI_VERSION_9,  CUE_SCRIPT_ABI_VERSION_8,  CUE_SCRIPT_ABI_VERSION_7,  CUE_SCRIPT_ABI_VERSION_6,
-          CUE_SCRIPT_ABI_VERSION_5,  CUE_SCRIPT_ABI_VERSION_4,  CUE_SCRIPT_ABI_VERSION_3,  CUE_SCRIPT_ABI_VERSION_2})
+         {CUE_SCRIPT_ABI_VERSION_31, CUE_SCRIPT_ABI_VERSION_30, CUE_SCRIPT_ABI_VERSION_29, CUE_SCRIPT_ABI_VERSION_28,
+          CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_26, CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24,
+          CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22, CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20,
+          CUE_SCRIPT_ABI_VERSION_19, CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17, CUE_SCRIPT_ABI_VERSION_16,
+          CUE_SCRIPT_ABI_VERSION_15, CUE_SCRIPT_ABI_VERSION_14, CUE_SCRIPT_ABI_VERSION_13, CUE_SCRIPT_ABI_VERSION_12,
+          CUE_SCRIPT_ABI_VERSION_11, CUE_SCRIPT_ABI_VERSION_10, CUE_SCRIPT_ABI_VERSION_9,  CUE_SCRIPT_ABI_VERSION_8,
+          CUE_SCRIPT_ABI_VERSION_7,  CUE_SCRIPT_ABI_VERSION_6,  CUE_SCRIPT_ABI_VERSION_5,  CUE_SCRIPT_ABI_VERSION_4,
+          CUE_SCRIPT_ABI_VERSION_3,  CUE_SCRIPT_ABI_VERSION_2})
     {
         CUE_RUNTIME_SCRIPT_CHECK(reset_module());
         g_legacyAbi = version;
@@ -2927,14 +3003,31 @@ int main()
     if (const int assets = test_asset_scene_lifetime(); assets != 0)
         return assets;
 #endif
-    for (auto test :
-         {test_lifecycle, test_managed_state_lifetime, test_multiple_and_instances, test_script_order, test_diagnostics,
-          test_audio_api, test_animation_controller_inputs,
-          test_hardware_api, test_failures,
-          test_configurations, test_invalid_module_tables, test_abi_negotiation, test_legacy_api_prefix,
-          test_input_callback, test_script_communication, test_enable_lifecycle, test_event_after_entity_change,
-          test_event_diagnostic_sender, test_enable_failures, test_phase_schedule,
-          test_transform_commands, test_async_deactivation, test_object_references, test_collision_dispatch})
+    for (auto test : {test_lifecycle,
+                      test_managed_state_lifetime,
+                      test_multiple_and_instances,
+                      test_script_order,
+                      test_diagnostics,
+                      test_audio_api,
+                      test_material_parameters,
+                      test_animation_controller_inputs,
+                      test_hardware_api,
+                      test_failures,
+                      test_configurations,
+                      test_invalid_module_tables,
+                      test_abi_negotiation,
+                      test_legacy_api_prefix,
+                      test_input_callback,
+                      test_script_communication,
+                      test_enable_lifecycle,
+                      test_event_after_entity_change,
+                      test_event_diagnostic_sender,
+                      test_enable_failures,
+                      test_phase_schedule,
+                      test_transform_commands,
+                      test_async_deactivation,
+                      test_object_references,
+                      test_collision_dispatch})
     {
         const int result = test();
         if (result)

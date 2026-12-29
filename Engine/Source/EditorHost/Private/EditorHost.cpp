@@ -189,8 +189,9 @@ template <typename Create>
 
 /// @brief Preview・Scene・UI で使う描画資源をまとめ、同じ Asset を一度だけ登録する
 [[nodiscard]] SceneEffectReferences scene_effect_references(std::span<const RenderEffectEmitter> a_scene,
-                                                           std::span<const RenderEffectEmitter> a_preview,
-                                                           std::span<const GameUiWidget> a_gameUi)
+                                                            std::span<const RenderEffectEmitter> a_preview,
+                                                            std::span<const GameUiWidget> a_gameUi,
+                                                            std::span<const GameUiShape> a_shapes)
 {
     SceneEffectReferences ids;
     for (const auto emitters : {a_scene, a_preview})
@@ -211,13 +212,18 @@ template <typename Create>
             }
         }
     }
-    for (const auto &widget : a_gameUi)
+    const auto collectImages = [&](const auto &a_items)
     {
-        if (!widget.textureAssetId.empty())
+        for (const auto &item : a_items)
         {
-            ids.textures.emplace_back(widget.textureAssetId);
+            if (!item.textureAssetId.empty())
+            {
+                ids.textures.emplace_back(item.textureAssetId);
+            }
         }
-    }
+    };
+    collectImages(a_gameUi);
+    collectImages(a_shapes);
     for (auto *group : {&ids.textures, &ids.models, &ids.materials})
     {
         std::ranges::sort(*group);
@@ -938,8 +944,9 @@ Result<void> EditorHost::prepare_project_change(const Path &a_projectFile, bool 
                 return Result<void>::failure(*snapshot.try_error());
             }
             const std::span<const RenderObjectData> objects = snapshot.try_value()->objects;
-            const auto references = scene_effect_references(snapshot.try_value()->effectEmitters, {},
-                                                             snapshot.try_value()->gameUi);
+            const auto references =
+                scene_effect_references(snapshot.try_value()->effectEmitters, {}, snapshot.try_value()->gameUi,
+                                        snapshot.try_value()->gameUiShapes);
             auto assets = load_project_assets(files, *catalog.try_value(), &prepared->textureCache, {}, objects,
                                               references, snapshot.try_value()->decals);
             if (!assets.has_value())
@@ -2417,8 +2424,25 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
         {
             if (hasFrameScene || views.effectPreviewCamera)
             {
+                // 欠落した装飾一つでほかの UI や Scene の資源更新まで止めない
+                if (const auto *catalog = m_editing->assetCatalog.get())
+                {
+                    for (auto &shape : frameScene.gameUiShapes)
+                    {
+                        if (shape.textureAssetId.empty())
+                        {
+                            continue;
+                        }
+                        const auto texture = catalog->texture(shape.textureAssetId);
+                        if (!texture.has_value() || (*texture.try_value())->isCube)
+                        {
+                            m_editing->error = "GameUI.texture_2d_unavailable:" + shape.textureAssetId;
+                            shape.textureAssetId.clear();
+                        }
+                    }
+                }
                 const auto references = scene_effect_references(frameScene.effectEmitters, views.effectPreviewEmitters,
-                                                                frameScene.gameUi);
+                                                                frameScene.gameUi, frameScene.gameUiShapes);
                 auto refreshed = refresh_render_assets(frameScene.objects, references, frameScene.decals);
                 if (!refreshed.has_value())
                 {

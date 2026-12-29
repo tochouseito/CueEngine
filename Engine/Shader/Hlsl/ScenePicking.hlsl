@@ -32,13 +32,8 @@ float4 ps_pick(PickVertex a_input) : SV_Target0
     if (a_input.materialId != 0)
     {
         const MaterialRecord material = load_material(a_input.materialId);
-        if (material.alphaMode == 1)
-        {
-            const float alpha = a_input.alphaOverride >= 0 ? a_input.alphaOverride : material.baseColor.a;
-            const float texel = material.textureIndex == 0 ? 1.0 :
-                sample_surface_texture(material.textureIndex, a_input.uv, uvDx, uvDy).a;
-            clip(alpha * texel - material.alphaCutoff);
-        }
+        const float alpha = a_input.alphaOverride >= 0 ? a_input.alphaOverride : material.baseColor.a;
+        clip_material_coverage(material, alpha, a_input.uv, uvDx, uvDy);
     }
     return float4(float(a_input.transformIndex + 1), z, gradient);
 }

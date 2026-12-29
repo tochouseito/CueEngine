@@ -43,6 +43,13 @@ public sealed class EngineApiSurface : Behaviour
         ReleaseAsset(data);
         var request = RequestAsset(material);
         if (AssetStatus(request) == SceneLoadState.Ready) SetMaterial(obj, request);
+        SetMaterialFloat(obj, 0, "SweepPosition", 0.75f);
+        SetMaterialVector(obj, 0, "Offset", new Float2(0.1f, 0.2f));
+        SetMaterialVector(obj, 0, "Direction", direction);
+        SetMaterialVector(obj, 0, "Range", position, 0.5f);
+        SetMaterialColor(obj, 0, "RGB", direction);
+        SetMaterialColor(obj, 0, "GlowColor", direction, 1.0f);
+        ClearMaterialParameter(obj, 0, "SweepPosition");
         ClearMaterial(obj);
         ReleaseAsset(request);
         if (HasRow(items, "sword") && HasRow(enemies, "wolf"))

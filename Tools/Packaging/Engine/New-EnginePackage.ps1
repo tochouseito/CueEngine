@@ -1,7 +1,9 @@
+[CmdletBinding(DefaultParameterSetName='Sign')]
 param(
     [string]$BuildDirectory,
     [string]$OutputDirectory,
-    [Parameter(Mandatory)][string]$SigningKeyFile,
+    [Parameter(Mandatory, ParameterSetName='Sign')][string]$SigningKeyFile,
+    [Parameter(Mandatory, ParameterSetName='Prepare')][switch]$PrepareOnly,
     [string]$CrtDirectory,
     [switch]$SkipBuild,
     [switch]$AllowDirtyLocal,
@@ -20,7 +22,7 @@ $buildRoot = Assert-CuePlainPath $BuildDirectory
 $outputRoot = Assert-CuePlainPath $OutputDirectory
 if (-not (Test-CuePositiveSize $PartSizeBytes 2147483647) -or
     -not (Test-CuePositiveSize $SinglePackageLimitBytes 2147483647)) { throw 'Invalid package part limits' }
-if (-not (Test-Path -LiteralPath $SigningKeyFile -PathType Leaf)) { throw 'Package signing key is required' }
+if (!$PrepareOnly -and !(Test-Path -LiteralPath $SigningKeyFile -PathType Leaf)) { throw 'Package signing key is required' }
 if (Test-Path -LiteralPath $outputRoot) { throw "Package output already exists: $outputRoot" }
 
 # 公開用は確定した Source から生成する。作業中 Tree はローカル検証に限って明示許可する
@@ -85,7 +87,7 @@ try
         Copy-CuePackageTree (Join-Path $engineRoot $name) (Join-Path $payload $name)
     }
     # サンプルは利用者が書き込み可能な場所に複製する。中間生成物や個人設定は配布しない
-    foreach ($sample in 'RotateCube', 'Navigation', 'GameUI', 'SpatialAudio', 'TriggerCrossing', 'Locomotion', 'AnimationController', 'NavigationLinks')
+    foreach ($sample in 'RotateCube', 'Navigation', 'GameUI', 'MaterialParameters', 'SpatialAudio', 'TriggerCrossing', 'Locomotion', 'AnimationController', 'NavigationLinks')
     {
         $sourceRoot = Join-Path $engineRoot "Samples/$sample"
         $destination = Join-Path $payload "Samples/$sample"
@@ -105,7 +107,8 @@ try
                         continue
                     }
                     if ($item.Name -ne 'CMakeLists.txt' -and $item.Extension -notin @(
-                        '.md','.cueide','.cs','.cuemodel','.cuemat','.cueanimcontroller','.cuescene','.cuefx','.cuefxmodule','.wav','.cuesound','.cueinput')) { continue }
+                        '.md','.cueide','.cs','.cuemodel','.cuemat','.cueanimcontroller','.cuescene','.cuefx','.cuefxmodule',
+                        '.wav','.cuesound','.cueinput','.png','.cuemeta')) { continue }
                     $file = Join-Path $destination ([IO.Path]::GetRelativePath($sourceRoot, $item.FullName))
                     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
                     [IO.File]::Copy($item.FullName, $file, $false)
@@ -315,7 +318,11 @@ try
         [IO.File]::Delete($ownedZip)
     }
     Write-CueJson $manifestFile $manifest
-    Protect-CueManifest $manifestFile $SigningKeyFile
+    # CI は署名鍵なしで梱包し、全試験が成功した別 Job で同じ Manifest と ZIP を再検証する
+    if (!$PrepareOnly)
+    {
+        Protect-CueManifest $manifestFile $SigningKeyFile
+    }
     $null = Assert-CuePlainPath $outputRoot
     if (Test-Path -LiteralPath $outputRoot) { throw 'Another package writer has published this output' }
     [IO.Directory]::Move($stage, $outputRoot)

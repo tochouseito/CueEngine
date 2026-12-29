@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -56,6 +57,33 @@ int main(int a_argc, char **a_argv)
     using namespace cue;
     using namespace std::chrono_literals;
     CHECK(a_argc == 2);
+    // 画面外へはみ出す凹形を許可し、交差・重複・退化した辺と不正な入力を除外する
+    GameUiShape polygon{GameUiShapeKind::Polygon, {}, {1, 1, 1, 1}};
+    polygon.points = {{-1, 0}, {1, 0}, {0.25f, 0.25f}, {1, 1}, {-1, 1}};
+    CHECK(valid_game_ui_shape(polygon));
+    polygon.points = {{0, 0}, {1, 1}, {0, 1}, {1, 0}};
+    CHECK(!valid_game_ui_shape(polygon));
+    polygon.points = {{0, 0}, {1, 0}, {0, 1}, {0, 0}};
+    CHECK(!valid_game_ui_shape(polygon));
+    polygon.points = {{0, 0}, {1, 0}, {2, 0}};
+    CHECK(!valid_game_ui_shape(polygon));
+    polygon.points[2] = {0, std::numeric_limits<float>::quiet_NaN()};
+    CHECK(!valid_game_ui_shape(polygon));
+    polygon.points.resize(2);
+    CHECK(!valid_game_ui_shape(polygon));
+    polygon.points.resize(k_maxGameUiPolygonPoints + 1);
+    CHECK(!valid_game_ui_shape(polygon));
+    GameUiShape image{GameUiShapeKind::Image, {0, 0, 1, 1}, {1, 1, 1, 1}};
+    image.pivot = {1, 0};
+    CHECK(valid_game_ui_shape(image));
+    image.slices[2] = -1;
+    CHECK(!valid_game_ui_shape(image));
+    image.slices = {};
+    image.pivot[0] = 1.01f;
+    CHECK(!valid_game_ui_shape(image));
+    image.pivot[0] = 0;
+    image.rotationDegrees = std::numeric_limits<float>::infinity();
+    CHECK(!valid_game_ui_shape(image));
     tests::TemporaryFiles temp;
     CHECK(temp.isCreated);
     ProfileFiles files(temp);
@@ -94,9 +122,15 @@ int main(int a_argc, char **a_argv)
         auto before = game->snapshot();
         CHECK(before.has_value() && before.try_value()->gameUi.size() == 5);
         const auto &shapes = before.try_value()->gameUiShapes;
-        CHECK(shapes.size() == 3 && shapes[0].kind == GameUiShapeKind::Rect &&
+        CHECK(shapes.size() == 7 && shapes[0].kind == GameUiShapeKind::Rect &&
               shapes[1].kind == GameUiShapeKind::Outline && shapes[2].kind == GameUiShapeKind::Line &&
               shapes[2].layer == 2 && shapes[2].color[3] == 1.0f);
+        CHECK(shapes[3].kind == GameUiShapeKind::Image && shapes[3].slices == std::array{10.f, 10.f, 10.f, 10.f} &&
+              shapes[3].textureAssetId == "7d1041ee-7bca-4229-a260-a7e0fa4c1eac");
+        CHECK(shapes[4].kind == GameUiShapeKind::Polygon && shapes[4].points.size() == 4 &&
+              shapes[4].points == shapes[5].points && shapes[4].thickness == 0 && shapes[5].thickness == 2);
+        CHECK(shapes[6].textureAssetId == shapes[3].textureAssetId && shapes[6].rotationDegrees == 30 &&
+              shapes[6].pivot == std::array{0.25f, 0.5f} && shapes[6].layer == 3);
         const auto &style = before.try_value()->gameUi.front().style;
         CHECK(style && style->radius == 5 && style->borderWidth == 1 && style->background[3] == 0.8f);
         const auto widgets = std::span{before.try_value()->gameUi}.subspan(1);
@@ -135,11 +169,21 @@ int main(int a_argc, char **a_argv)
         CHECK(click(1, 0.5f));
         auto equipped = game->snapshot();
         CHECK(equipped.has_value() && equipped.try_value()->gameUi[0].text == "装備中" &&
-              equipped.try_value()->gameUi[1].text == "剣を装備中" && equipped.try_value()->gameUiShapes.size() == 3);
+              equipped.try_value()->gameUi[1].text == "剣を装備中" && equipped.try_value()->gameUiShapes.size() == 7);
         CHECK(click(2, 0.75f));
         auto power = game->snapshot();
         CHECK(power.has_value() && std::abs(power.try_value()->gameUi[3].fraction - 0.75f) < 0.0001f &&
               std::abs(power.try_value()->gameUi[4].fraction - 0.75f) < 0.0001f);
+        CHECK(power.try_value()->gameUiShapes.size() == 7 &&
+              std::abs(power.try_value()->gameUiShapes.back().geometry[0] - (0.70f + 0.75f * 0.17f)) < 0.0001f);
+        // 装飾の上でのクリックは Input に届き、次の更新でスライダーと画像に反映される
+        input.set_pointer(0.82f, 0.86f);
+        input.set_button(GameMouseButton::Left, true);
+        input.set_button(GameMouseButton::Left, false);
+        CHECK(step() && step());
+        const auto moved = game->snapshot();
+        CHECK(moved.has_value() && moved.try_value()->gameUiShapes.size() == 7 &&
+              std::abs(moved.try_value()->gameUiShapes.back().geometry[0] - (0.70f + 0.82f * 0.17f)) < 0.0001f);
 
         const auto key = [&](GameKey a_key)
         {

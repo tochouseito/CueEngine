@@ -72,45 +72,10 @@ struct Candidate
     float4 baseColorOverride;
 };
 
-struct MaterialRecord
-{
-    float4 baseColor;
-    uint textureIndex;
-    // 0 は従来の照明、1 は係数のみ、2 以上は Texture Slot + 1
-    uint metallicRoughnessBinding;
-    float metallic;
-    float roughness;
-    uint alphaMode;
-    float alphaCutoff;
-    uint normalTexture;
-    uint emissiveTexture;
-    uint occlusionTexture;
-    float3 emissive;
-    float normalScale;
-    float occlusionStrength;
-    float anisotropy;
-    float clearCoat;
-    float coatRoughness;
-    float sheen;
-    float anisotropyRotationDegrees;
-    float coatNormalScale;
-    float3 sheenColor;
-    float sheenRoughness;
-    uint anisotropyTexture;
-    uint coatNormalTexture;
-    uint textureExtent;
-    uint textureLevels;
-};
+#include "MaterialRecord.hlsli"
 
 StructuredBuffer<Candidate> candidates : register(t1);
 StructuredBuffer<uint> instanceIndices : register(t2);
-// 固定レコードの ABI は 128 B のまま。末尾の任意長プログラムも同じ Root SRV から読む
-ByteAddressBuffer materialData : register(t3);
-
-MaterialRecord load_material(uint a_index)
-{
-    return materialData.Load<MaterialRecord>(a_index * 128u);
-}
 #ifndef CUE_SCENE_DIRECT_HEAP
 // 既定 Variant は Tier 1 に合わせ、対応 GPU 向けの Variant は Table を拡張する
 #ifndef CUE_SCENE_TEXTURE_COUNT
@@ -1084,79 +1049,12 @@ void apply_surface_basis(inout SurfaceRecord a_surface, float2 a_uvDx, float2 a_
     }
 }
 
-// Forward と両 GBuffer 経路が同じ Material 解決と色上書きを使う
-// MaterialProgram.h と同じ命令順。先行する命令への参照と出力先は転送前に検証済み
-void evaluate_material_program(MaterialRecord a_material, PixelInput a_input, float2 a_dx, float2 a_dy,
-                               inout SurfaceRecord a_surface)
+float material_graph_time()
 {
-    const uint start = (a_material.textureLevels >> 8) * 16u;
-    if (start == 0u)
-    {
-        return;
-    }
-    const uint count = min(materialData.Load(start), 16u);
-    const uint4 outputs = materialData.Load4(start + 16u);
-    const uint slots[7] = {a_material.textureIndex, max(a_material.metallicRoughnessBinding, 1u) - 1u,
-        a_material.normalTexture, a_material.occlusionTexture, a_material.emissiveTexture,
-        a_material.anisotropyTexture, a_material.coatNormalTexture};
-    float4 values[16];
-    const float3 n = a_input.worldNormal * rsqrt(max(dot(a_input.worldNormal, a_input.worldNormal), 1e-12));
-    const float3 eye = viewPosition - a_input.worldPosition;
-    const float3 v = eye * rsqrt(max(dot(eye, eye), 1e-12));
-    [loop]
-    for (uint i = 0u; i < count; ++i)
-    {
-        const uint address = start + (i + 1u) * 32u;
-        const uint4 op = materialData.Load4(address);
-        float4 result = 0;
-        switch (op.x)
-        {
-        case 0u: result = asfloat(materialData.Load4(address + 16u)); break;
-        case 1u:
-        {
-            const float2 uv = op.z == 0xffffffffu ? a_input.uv : values[op.z].xy;
-            const uint slot = slots[op.y];
-            result = slot == 0u ? 1.0 : sample_surface_texture(slot, uv, a_dx, a_dy);
-            break;
-        }
-        case 2u: result = float4(a_input.uv, 0, 0); break;
-        case 3u: result = sceneLights[decal_record_start()].intensity.xxxx; break;
-        case 4u: result = float4(a_input.worldPosition, 0); break;
-        case 5u: result = float4(n, 0); break;
-        case 6u: result = values[op.y] + values[op.z]; break;
-        case 7u: result = values[op.y] - values[op.z]; break;
-        case 8u: result = values[op.y] * values[op.z]; break;
-        case 9u: result = lerp(values[op.y], values[op.z], values[op.w]); break;
-        case 10u: result = saturate(values[op.y]); break;
-        case 11u: result = sin(values[op.y]); break;
-        case 12u: result = 1.0 - values[op.y]; break;
-        case 13u: result = abs(values[op.y]); break;
-        case 14u: result = frac(values[op.y]); break;
-        case 15u: result = dot(values[op.y].xyz, values[op.z].xyz).xxxx; break;
-        case 16u: result = values[op.y][op.z].xxxx; break;
-        case 17u: result = pow(1.0 - saturate(dot(n, v)), 5.0).xxxx; break;
-        }
-        values[i] = all(isfinite(result)) ? result : 0.0;
-    }
-
-    // Masked の輪郭は既存の Alpha と共有し、影と選択判定でも同じ境界を維持する
-    if (outputs.x < count && a_input.baseColorOverride.a < 0.0)
-    {
-        a_surface.baseColor = saturate(values[outputs.x].rgb);
-    }
-    if (outputs.y < count)
-    {
-        a_surface.metallicRoughness.x = saturate(values[outputs.y].x);
-    }
-    if (outputs.z < count)
-    {
-        a_surface.metallicRoughness.y = saturate(values[outputs.z].x);
-    }
-    if (outputs.w < count)
-    {
-        a_surface.emission = max(0.0, values[outputs.w].rgb);
-    }
+    return sceneLights[decal_record_start()].intensity;
 }
+
+#include "MaterialGraph.hlsli"
 
 SurfaceRecord evaluate_surface(PixelInput a_input, bool a_samplesMetallicRoughness,
                                float2 a_uvDx = 0.0, float2 a_uvDy = 0.0,
@@ -1251,7 +1149,19 @@ SurfaceRecord evaluate_surface(PixelInput a_input, bool a_samplesMetallicRoughne
                             material.normalTexture != 0 ? material.normalScale : 0.0, coatSample,
                             material.coatNormalTexture != 0 ? material.coatNormalScale : -1.0, direction);
     }
-    evaluate_material_program(material, a_input, a_uvDx, a_uvDy, surface);
+    // 各描画経路で共通の命令を実行し、スクリプトの色指定は従来どおり最優先する
+    if ((material.textureLevels >> 8) != 0u)
+    {
+        const float3 n = a_input.worldNormal * rsqrt(max(dot(a_input.worldNormal, a_input.worldNormal), 1e-12));
+        const float3 eye = viewPosition - a_input.worldPosition;
+        const float3 v = eye * rsqrt(max(dot(eye, eye), 1e-12));
+        MaterialGraphValues graph = {surface.baseColor, surface.metallicRoughness, surface.emission, texel.a};
+        run_material_graph(material, a_input.uv, a_uvDx, a_uvDy, a_input.worldPosition, n, v, false, graph);
+        surface.baseColor = hasOverride ? surface.baseColor : graph.color;
+        surface.metallicRoughness = graph.metalRoughness;
+        surface.emission = graph.emission;
+        surface.alpha = factor.a * graph.alpha;
+    }
     return surface;
 }
 

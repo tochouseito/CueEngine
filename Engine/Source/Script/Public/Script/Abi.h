@@ -10,7 +10,9 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 30u
+#define CUE_SCRIPT_ABI_VERSION 32u
+#define CUE_SCRIPT_ABI_VERSION_31 31u
+#define CUE_SCRIPT_ABI_VERSION_30 30u
 #define CUE_SCRIPT_ABI_VERSION_29 29u
 #define CUE_SCRIPT_ABI_VERSION_28 28u
 #define CUE_SCRIPT_ABI_VERSION_27 27u
@@ -123,6 +125,24 @@ extern "C"
         float thickness;
         uint32_t layer;
     } CueScriptUiShape;
+
+    // ABI 31。頂点列と Texture ID の借用は同期呼出内に限る
+    enum { CUE_SCRIPT_UI_MAX_POLYGON_POINTS = 64 };
+    typedef struct CueScriptUiPoint
+    {
+        float x, y;
+    } CueScriptUiPoint;
+
+    typedef struct CueScriptUiImage
+    {
+        CueScriptString texture;
+        float rect[4];
+        CueScriptUiColor color;
+        float rotationDegrees;
+        CueScriptUiPoint pivot;
+        float slices[4];
+        uint32_t layer;
+    } CueScriptUiImage;
 
     // ABI 28 以降の数値 set_property 専用。Setter を呼ばず、Instance を変えずに拒否した場合だけ返す
     enum
@@ -594,6 +614,12 @@ extern "C"
         CueScriptStatus(CUE_SCRIPT_CALL *draw_ui)(void *, const CueScriptUiShape *);
         CueScriptStatus(CUE_SCRIPT_CALL *styled_ui)(void *, const CueScriptUiWidget *, const CueScriptUiStyle *,
                                                     uint32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *draw_polygon)(void *, const CueScriptUiPoint *, uint32_t, CueScriptUiColor,
+                                                      float, uint32_t);
+        CueScriptStatus(CUE_SCRIPT_CALL *draw_image)(void *, const CueScriptUiImage *);
+        // ABI 32。値は呼出中のみ借用し、nullptr と成分数 0 の組で上書きを解除する
+        CueScriptStatus(CUE_SCRIPT_CALL *set_material_parameter)(void *, CueScriptEntity, int32_t, CueScriptString,
+                                                                 const float *, uint32_t);
     } CueScriptEngineApi;
 
     // ABI 29。更新とイベントの購読を生成時に決定する。phase には先頭の四種類のうち一つだけを渡す

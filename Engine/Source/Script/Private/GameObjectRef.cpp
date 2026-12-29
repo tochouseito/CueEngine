@@ -90,6 +90,36 @@ void GameObjectRef::set_main_camera() const
     script::require(script::require(try_object()).set_main_camera());
 }
 
+void GameObjectRef::set_material_float(int a_slot, std::string_view a_name, float a_value) const
+{
+    script::require(script::require(try_object()).set_material_float(a_slot, a_name, a_value));
+}
+
+void GameObjectRef::set_material_vector(int a_slot, std::string_view a_name, math::float2 a_value) const
+{
+    script::require(script::require(try_object()).set_material_vector(a_slot, a_name, a_value));
+}
+
+void GameObjectRef::set_material_vector(int a_slot, std::string_view a_name, math::float3 a_value) const
+{
+    script::require(script::require(try_object()).set_material_vector(a_slot, a_name, a_value));
+}
+
+void GameObjectRef::set_material_vector(int a_slot, std::string_view a_name, math::float4 a_value) const
+{
+    script::require(script::require(try_object()).set_material_vector(a_slot, a_name, a_value));
+}
+
+void GameObjectRef::set_material_color(int a_slot, std::string_view a_name, math::float4 a_value) const
+{
+    script::require(script::require(try_object()).set_material_color(a_slot, a_name, a_value));
+}
+
+void GameObjectRef::clear_material_parameter(int a_slot, std::string_view a_name) const
+{
+    script::require(script::require(try_object()).clear_material_parameter(a_slot, a_name));
+}
+
 void GameObjectRef::set_base_color(math::float4 a_color) const
 {
     script::require(script::require(try_object()).set_base_color(

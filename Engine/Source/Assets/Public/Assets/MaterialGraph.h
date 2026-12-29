@@ -57,6 +57,8 @@ struct MaterialGraph final
     std::array<std::uint32_t, 4> outputs{k_noMaterialInput, k_noMaterialInput, k_noMaterialInput, k_noMaterialInput};
     std::vector<MaterialFunction> functions;
     std::vector<MaterialOverride> overrides;
+    // 未接続なら従来どおり Base Color Texture の Alpha を使う
+    std::uint32_t opacity = k_noMaterialInput;
 
     /// @brief 保存対象と編集内容を比較する
     [[nodiscard]] constexpr bool operator==(const MaterialGraph &) const noexcept = default;

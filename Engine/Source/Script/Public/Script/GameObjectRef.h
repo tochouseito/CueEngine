@@ -91,6 +91,18 @@ class GameObjectRef final
     void set_base_color(math::float4 a_color) const;
     /// @brief オブジェクト固有の色を解除し、Material の値を使う
     void clear_base_color() const;
+    /// @brief 指定 Slot の名前付き定数にスカラーを設定する
+    void set_material_float(int a_slot, std::string_view a_name, float a_value) const;
+    /// @brief 指定 Slot の名前付き定数に2 成分のベクトルを設定する
+    void set_material_vector(int a_slot, std::string_view a_name, math::float2 a_value) const;
+    /// @brief 指定 Slot の名前付き定数に3 成分のベクトルを設定する
+    void set_material_vector(int a_slot, std::string_view a_name, math::float3 a_value) const;
+    /// @brief 指定 Slot の名前付き定数に4 成分のベクトルを設定する
+    void set_material_vector(int a_slot, std::string_view a_name, math::float4 a_value) const;
+    /// @brief 指定 Slot の名前付き定数に線形 RGBAを設定する
+    void set_material_color(int a_slot, std::string_view a_name, math::float4 a_value) const;
+    /// @brief 指定 Slot の上書きを解除して保存済みの定数へ戻す
+    void clear_material_parameter(int a_slot, std::string_view a_name) const;
     /// @brief 読み込み完了 Callback の Material を描画対象へ適用する
     void set_material(const ScriptLoadedAsset &a_asset) const;
     /// @brief 型付き読込結果を同じ Callback 内で描画対象へ適用する

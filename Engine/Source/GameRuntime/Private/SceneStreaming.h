@@ -175,6 +175,7 @@ class SceneStreaming final
     [[nodiscard]] const Request *active_request() const noexcept;
     AssetSet m_startupAssets;
     AssetSet m_published;
+    std::map<std::string, MaterialProgram, std::less<>> m_projectPrograms;
     std::pmr::map<std::uint64_t, Request> m_requests{cpu_memory_resource(CpuMemoryUse::Asset)};
     std::pmr::vector<EffectChange> m_effectChanges{cpu_memory_resource(CpuMemoryUse::Asset)};
     // prepareAssets は Request のアドレスを照合する。別要求の追加で既存のアドレスを変えない

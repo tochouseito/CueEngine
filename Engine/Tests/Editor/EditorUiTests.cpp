@@ -1205,6 +1205,7 @@ int test_material_inspector_ui()
         }
     }
     CUE_EDITOR_UI_CHECK(canvas && choose(canvas->GetID("Base RGB"), "1  Time"));
+    CUE_EDITOR_UI_CHECK(choose(canvas->GetID("Opacity"), "1  Time"));
     ImGui::ActivateItemByID(inspector->GetID("Preview in Scene"));
     const auto graphPreview = frame(editor, document, display);
     CUE_EDITOR_UI_CHECK(graphPreview.has_value() && graphPreview.try_value()->size() == 1 &&
@@ -1217,7 +1218,7 @@ int test_material_inspector_ui()
     const auto &graph = saved.materialSurface.graph;
     CUE_EDITOR_UI_CHECK(saved.kind == cue::EditorActionKind::SetMaterialProperties &&
                         graph == graphPreview.try_value()->front().materialSurface.graph && graph.nodes.size() == 1 &&
-                        graph.nodes[0].op == cue::MaterialOperation::Time && graph.outputs[0] == 0);
+                        graph.nodes[0].op == cue::MaterialOperation::Time && graph.outputs[0] == 0 && graph.opacity == 0);
     materials[0].surface = saved.materialSurface;
     const auto reloaded = cue::parse_material_asset(cue::serialize_material_asset(materials[0]), materials[0].source);
     CUE_EDITOR_UI_CHECK(reloaded.has_value() && reloaded.try_value()->surface.graph == graph);
@@ -1278,6 +1279,14 @@ int test_material_inspector_ui()
                         prototype.overrides.empty() && instance.functions == prototype.functions &&
                         instance.nodes == prototype.nodes && instance.overrides.size() == 1 &&
                         instance.overrides[0].name == "Amount" && instance.overrides[0].value[0] == 0.5f);
+
+    // 追加した演算をすべてメニューから生成できる。未接続のままでは適用しない
+    for (const auto *label : {"SmoothStep", "Power", "Panner", "Rotator", "UV Transform"})
+    {
+        CUE_EDITOR_UI_CHECK(choose(addNode, label));
+    }
+    ImGui::ActivateItemByID(apply);
+    CUE_EDITOR_UI_CHECK(noAction());
     return 0;
 }
 

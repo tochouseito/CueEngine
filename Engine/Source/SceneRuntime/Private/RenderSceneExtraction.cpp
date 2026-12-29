@@ -169,6 +169,7 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
                             }
                             object.textureOverride = a_mesh.base_color_texture();
                             object.baseColorOverride = a_mesh.base_color();
+                            object.materialParameters = a_mesh.material_parameters();
                             if (a_includeObjectIds)
                             {
                                 // 別 Scene の同じ UUID を Editor の編集対象へ取り違えない

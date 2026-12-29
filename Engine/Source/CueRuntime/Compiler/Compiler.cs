@@ -98,6 +98,7 @@ public sealed partial class Compiler
         "Cue.EffectRef" => "cue::EffectRef",
         "Cue.ModelRef" => "cue::ModelRef",
         "Cue.MaterialRef" => "cue::MaterialRef",
+        "Cue.TextureRef" => "cue::TextureRef",
         "Cue.EffectEvent" => "cue::EffectEvent",
         "Cue.SceneRef" => "cue::ScriptSceneRef",
         "Cue.PrefabRef" => "cue::ScriptPrefabRef",
@@ -1053,8 +1054,19 @@ public sealed partial class Compiler
         {
             return "ui_draw_line(" + Arguments(call.ArgumentList, emit) + ")";
         }
+        if (qualified == "Cue.Behaviour.UiPolygon")
+        {
+            var args = call.ArgumentList.Arguments;
+            if (args.Any(arg => arg.NameColon != null))
+            {
+                throw Error(call, "位置引数を指定してください");
+            }
+            return "cue::script::draw_polygon(game_object(), m_cueObjects.get(" + emit(args[0].Expression) + "), " +
+                   string.Join(", ", args.Skip(1).Select(arg => emit(arg.Expression))) + ")";
+        }
         if (qualified is "Cue.Behaviour.Label" or "Cue.Behaviour.Button" or "Cue.Behaviour.Bar" or
-            "Cue.Behaviour.UiRect" or "Cue.Behaviour.UiRectOutline")
+            "Cue.Behaviour.UiRect" or "Cue.Behaviour.UiRectOutline" or "Cue.Behaviour.UiImage" or
+            "Cue.Behaviour.UiNineSlice")
         {
             var args = call.ArgumentList.Arguments;
             if (args.Any(arg => arg.NameColon != null))
@@ -1066,6 +1078,8 @@ public sealed partial class Compiler
             {
                 "UiRect" => "ui_rect",
                 "UiRectOutline" => "ui_rect_outline",
+                "UiImage" => "ui_image",
+                "UiNineSlice" => "ui_nine_slice",
                 _ => "ui_" + method.Name.ToLowerInvariant()
             };
             return native + "(cue::GameUiRect{" + rect + "}, " +

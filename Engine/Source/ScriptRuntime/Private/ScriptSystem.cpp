@@ -1467,7 +1467,100 @@ struct ScriptSystem::State final
         });
     }
 
-    /// @brief Render Snapshot へ渡す色だけを変更し、共有 Material は書き換えない
+    /// @brief 対象の Slot と有効な定数を照合し、共有 Material を変更せずに値を渡す
+    static CueScriptStatus CUE_SCRIPT_CALL set_material_parameter(void *a_context, CueScriptEntity a_target,
+                                                                  std::int32_t a_slot, CueScriptString a_name,
+                                                                  const float *a_values, std::uint32_t a_width) noexcept
+    {
+        return world_call(
+            a_context,
+            [&](World &a_world, State &a_state) -> Result<void>
+            {
+                using R = Result<void>;
+                if (!a_name.data || !a_name.size || a_name.size > k_maxMaterialNameBytes || a_width > 4 ||
+                    (a_width == 0) != (a_values == nullptr))
+                {
+                    return R::failure({ErrorCategory::InvalidArgument, "MaterialParameter.arguments"});
+                }
+                auto mesh = a_world.get_component<MeshRendererComponent>(entity(a_target));
+                auto component = a_world.find_component<MaterialComponent>(entity(a_target));
+                if (!mesh.has_value() || !component.has_value())
+                {
+                    return R::failure(!mesh.has_value() ? *mesh.try_error() : *component.try_error());
+                }
+
+                // 公開されている Model の番号を安定した Slot ID へ解決する。Cube と旧 Model は単一 Slot
+                auto &renderer = **mesh.try_value();
+                const auto &services = a_state.sceneServices;
+                const bool builtin = is_builtin_mesh_id(renderer.mesh_id());
+                const auto *model =
+                    !builtin && services.modelDefinition ? services.modelDefinition(renderer.mesh_id()) : nullptr;
+                const bool single = !model || model->materialSlots.empty();
+                if ((!builtin && !model) || a_slot < 0 ||
+                    (single ? a_slot != 0 : static_cast<std::size_t>(a_slot) >= model->materialSlots.size()))
+                {
+                    return R::failure({ErrorCategory::InvalidArgument, "MaterialParameter.slot"});
+                }
+                const std::string_view slot = single ? std::string_view("default") : model->materialSlots[a_slot].id;
+                std::string_view id;
+                if (model)
+                {
+                    const auto &fallback =
+                        single ? model->materialAssetId : model->materialSlots[a_slot].materialAssetId;
+                    if (fallback)
+                    {
+                        id = *fallback;
+                    }
+                }
+
+                // 描画側と同じ順で既定値、Object、保存 Slot、実行中の Slot を重ねる
+                const auto *material = *component.try_value();
+                const bool active = material && material->is_active();
+                if (slot == "default")
+                {
+                    if (active && !material->material_id().empty())
+                    {
+                        id = material->material_id();
+                    }
+                    if (!renderer.material_override().empty())
+                    {
+                        id = renderer.material_override();
+                    }
+                }
+                const auto apply = [&](std::span<const MaterialSlotOverride> a_slots)
+                {
+                    auto found = std::ranges::find(a_slots, slot, &MaterialSlotOverride::slotId);
+                    if (found != a_slots.end())
+                    {
+                        id = found->materialAssetId;
+                    }
+                };
+                if (active)
+                {
+                    apply(material->slot_overrides());
+                }
+                apply(renderer.live_slots());
+
+                const auto *program = !id.empty() && services.materialProgram ? services.materialProgram(id) : nullptr;
+                if (!program)
+                {
+                    return R::failure({ErrorCategory::InvalidArgument, "MaterialParameter.material"});
+                }
+                const std::string_view name(a_name.data, a_name.size);
+                const auto binding = std::ranges::find(program->parameters, name, &MaterialParameterBinding::name);
+                if (binding == program->parameters.end())
+                {
+                    return R::failure({ErrorCategory::InvalidArgument, "MaterialParameter.name"});
+                }
+                if (a_width && a_width != binding->width)
+                {
+                    return R::failure({ErrorCategory::InvalidArgument, "MaterialParameter.type"});
+                }
+                return renderer.set_material_parameter(slot, id, name, {a_values, a_width});
+            });
+    }
+
+    /// @brief 描画対象の Base Color を変更する
     static CueScriptStatus CUE_SCRIPT_CALL set_base_color(void *a_context, CueScriptEntity a_target,
                                                         const float *a_color) noexcept
     {
@@ -2251,22 +2344,84 @@ struct ScriptSystem::State final
         }
         auto &state = *static_cast<State *>(a_context);
         const auto &c = a_shape->color;
-        const GameUiShape shape{static_cast<GameUiShapeKind>(a_shape->kind),
-                                std::to_array(a_shape->geometry),
-                                {c.r, c.g, c.b, c.a},
-                                a_shape->thickness,
-                                a_shape->layer};
-        if (!state.isUpdateCallback || !valid_game_ui_shape(shape))
+        GameUiShape shape{static_cast<GameUiShapeKind>(a_shape->kind),
+                          std::to_array(a_shape->geometry),
+                          {c.r, c.g, c.b, c.a},
+                          a_shape->thickness,
+                          a_shape->layer};
+        if (a_shape->kind > CUE_SCRIPT_UI_LINE)
+        {
+            return status(1, "Script.draw_ui.kind");
+        }
+        return state.submit_shape(std::move(shape));
+    }
+
+    /// @brief 頂点配列の寿命を DLL 呼出内に限定し、次の描画には複写した頂点だけを渡す
+    static CueScriptStatus CUE_SCRIPT_CALL draw_polygon(void *a_context, const CueScriptUiPoint *a_points,
+                                                        std::uint32_t a_count, CueScriptUiColor a_color,
+                                                        float a_thickness, std::uint32_t a_layer) noexcept
+    {
+        static_assert(CUE_SCRIPT_UI_MAX_POLYGON_POINTS == k_maxGameUiPolygonPoints);
+        if (!callback_world(a_context) || !a_points || a_count < 3 || a_count > k_maxGameUiPolygonPoints)
+        {
+            return status(1, "Script.draw_polygon.arguments");
+        }
+        try
+        {
+            GameUiShape shape{
+                GameUiShapeKind::Polygon, {}, {a_color.r, a_color.g, a_color.b, a_color.a}, a_thickness, a_layer};
+            shape.points.reserve(a_count);
+            for (const auto &p : std::span{a_points, a_count})
+            {
+                shape.points.push_back({p.x, p.y});
+            }
+            return static_cast<State *>(a_context)->submit_shape(std::move(shape));
+        }
+        catch (...)
+        {
+            return status(2, "Script.draw_polygon.allocation");
+        }
+    }
+
+    /// @brief 画像は UI の入力枠に混ぜず、描画時に参照する ID と変換だけを複写する
+    static CueScriptStatus CUE_SCRIPT_CALL draw_image(void *a_context, const CueScriptUiImage *a_image) noexcept
+    {
+        if (!callback_world(a_context) || !a_image || !a_image->texture.data || a_image->texture.size != 36 ||
+            !is_valid_uuid_text({a_image->texture.data, a_image->texture.size}))
+        {
+            return status(1, "Script.draw_image.arguments");
+        }
+        try
+        {
+            const auto &c = a_image->color;
+            GameUiShape shape{
+                GameUiShapeKind::Image, std::to_array(a_image->rect), {c.r, c.g, c.b, c.a}, 0, a_image->layer};
+            shape.textureAssetId.assign(a_image->texture.data, a_image->texture.size);
+            shape.rotationDegrees = a_image->rotationDegrees;
+            shape.pivot = {a_image->pivot.x, a_image->pivot.y};
+            shape.slices = std::to_array(a_image->slices);
+            return static_cast<State *>(a_context)->submit_shape(std::move(shape));
+        }
+        catch (...)
+        {
+            return status(2, "Script.draw_image.allocation");
+        }
+    }
+
+    /// @brief 装飾の種別にかかわらず同じ更新境界と件数上限を使う
+    CueScriptStatus submit_shape(GameUiShape a_shape) noexcept
+    {
+        if (!isUpdateCallback || !valid_game_ui_shape(a_shape))
         {
             return status(1, "Script.draw_ui.shape");
         }
-        if (state.gameUiShapes.size() >= k_maxGameUiShapes)
+        if (gameUiShapes.size() >= k_maxGameUiShapes)
         {
             return status(1, "Script.draw_ui.capacity");
         }
         try
         {
-            state.gameUiShapes.push_back(shape);
+            gameUiShapes.push_back(std::move(a_shape));
             return {};
         }
         catch (...)
@@ -3167,6 +3322,14 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         {
             apiSize = offsetof(CueScriptEngineApi, draw_ui);
         }
+        else if (version == CUE_SCRIPT_ABI_VERSION_30)
+        {
+            apiSize = offsetof(CueScriptEngineApi, draw_polygon);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_31)
+        {
+            apiSize = offsetof(CueScriptEngineApi, set_material_parameter);
+        }
         state->engine = {version,
                          static_cast<std::uint32_t>(apiSize),
                          state.get(),
@@ -3244,7 +3407,10 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::change_component,
                          nullptr,
                          State::draw_ui,
-                         State::styled_ui};
+                         State::styled_ui,
+                         State::draw_polygon,
+                         State::draw_image,
+                         State::set_material_parameter};
 #if defined(CUE_PROFILE_ZONES)
         state->engine.script_profile = State::profile;
 #endif

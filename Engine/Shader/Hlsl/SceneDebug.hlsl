@@ -1,21 +1,10 @@
 #include "SkinDeform.hlsli"
-#include "MaterialSampling.hlsli"
+#include "MaterialCoverage.hlsli"
 
 cbuffer DebugTransform : register(b0)
 {
     row_major float4x4 transform;
 };
-
-cbuffer MaskAlpha : register(b1)
-{
-    float maskAlphaFactor;
-    float maskAlphaCutoff;
-    uint maskAlphaMode;
-    uint maskTextureIndex;
-    uint maskTextureFilter;
-};
-
-Texture2D<float4> maskMaterialTexture : register(t0, space1);
 
 // CPU 側の SceneDebugLine と同じ順序で保持する
 struct DebugLine
@@ -79,12 +68,7 @@ MaskPixelInput vs_skin_mask(float3 a_position : POSITION, float2 a_uv : TEXCOORD
 
 float ps_mask(MaskPixelInput input) : SV_Target0
 {
-    if (maskAlphaMode == 1)
-    {
-        const float texelAlpha = maskTextureIndex == 0 ? 1.0 :
-            sample_material(maskMaterialTexture, maskTextureFilter, input.uv, ddx(input.uv), ddy(input.uv)).a;
-        clip(maskAlphaFactor * texelAlpha - maskAlphaCutoff);
-    }
+    test_coverage(input.uv);
     return 1.0;
 }
 
