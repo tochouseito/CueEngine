@@ -16,6 +16,12 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 # MSBuild が深い Fixture Path で失敗しないよう、短い専用 Root を作る
 if (!$FixtureParent) { $FixtureParent = Join-Path $EngineRoot 'out' }
+# 配布試験は今回の SDK のサンプルと製品ライブラリを使う。通常の開発時は従来のソース構成も検証する
+if ($env:CUE_TEST_APP_SDK)
+{
+    $EngineRoot = (Resolve-Path -LiteralPath $env:CUE_TEST_APP_SDK).Path
+    $ProjectTool = Join-Path $EngineRoot 'Bin/Tools/CueProjectTool.exe'
+}
 $taskParent = [IO.Directory]::CreateDirectory($FixtureParent).FullName
 $taskRoot = Join-Path $taskParent ('r' + [Guid]::NewGuid().ToString('N').Substring(0, 7))
 New-Item -ItemType Directory -Path $taskRoot -ErrorAction Stop | Out-Null
@@ -108,6 +114,18 @@ try
     if ($taskTestTables) { $taskEditorArguments += '--tables' }
     & $EditorTest @taskEditorArguments
     if ($LASTEXITCODE -ne 0) { throw "Editor integration failed: $LASTEXITCODE" }
+    if ($env:CUE_TEST_APP_SDK)
+    {
+        $link = @(Get-ChildItem -LiteralPath "$taskProject/Intermediate/EditorBuild" -Recurse -Filter CueAppLink.txt)
+        if ($link.Count -ne 1 -or [IO.File]::ReadAllText($link[0].FullName).Trim() -cne 'prebuilt')
+        {
+            throw 'Release integration did not use the candidate SDK libraries'
+        }
+        # リンク先が正しくても、別構成の ProjectReference でソースを再コンパイルしていないか確認する
+        $engineTree = Join-Path $link[0].DirectoryName 'EngineSdk'
+        $compiled = Get-ChildItem -LiteralPath $engineTree -Recurse -File -Filter '*.obj' | Select-Object -First 1
+        if ($compiled) { throw "Unexpected Engine compilation during App build: $($compiled.FullName)" }
+    }
 
     # 成果物を別 CWD から実行し、製品での姿勢と CSV 再取り込み後の攻撃力を確認する
     $taskExpectedX = if ($taskTestTables) { '0.17' } else { '0.25' }

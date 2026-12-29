@@ -719,6 +719,13 @@ Result<void> WindowsGameBuildService::start(const Project &a_project, const Game
                                            "-B",
                                            tree.utf8(),
                                            "-DCUE_GAME_PROJECT=" + a_project.file().utf8()};
+        // Visual Studio は複数構成の ProjectReference をまとめてビルドするため、
+        // 配布 SDK の製品ビルドだけを今回の構成に限定する。IDE の構成一覧は維持する
+        if (m_installation && a_purpose == GameBuildPurpose::App)
+        {
+            arguments.emplace_back("-DCMAKE_CONFIGURATION_TYPES=" +
+                                   std::string(game_build_configuration_name(a_target.configuration)));
+        }
         auto process =
             detail::start_build_process(m_tools.cmakeExecutable, arguments, configureRoot, m_tools.vcpkgRoot);
         if (!process.has_value())

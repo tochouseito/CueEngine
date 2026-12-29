@@ -158,6 +158,7 @@ try
 
     # 別 Runner の梱包結果を検証し、未確認のファイルには署名を作らない
     $complete = Join-Path $PSScriptRoot '../Engine/Complete-EnginePackage.ps1'
+    $expand = Join-Path $PSScriptRoot '../Engine/Expand-TestSdk.ps1'
     foreach ($multipart in $false, $true)
     {
         $prepared = New-CueReleaseFixture engine -Unsigned -Multipart:$multipart
@@ -178,13 +179,24 @@ try
             Assert-CueReleaseTest ($rejected -and !(Test-Path -LiteralPath "$($prepared.ManifestFile).sig")) "unsigned $field mismatch"
         }
         $first = if ($multipart) { $prepared.Package + '.001' } else { $prepared.Package }
+        $testSdk = $arguments.Clone()
+        $testSdk.Remove('SigningKeyFile')
+        $testSdk.Destination = Join-Path $root "sdk-$multipart"
         $original = [IO.File]::ReadAllBytes($first)
         [IO.File]::AppendAllText($first, '!')
+        # 統合試験でも署名と同じ照合を通し、破損時は SDK の展開前に中止する
+        $rejected = $false
+        try { & $expand @testSdk }
+        catch { $rejected = $true }
+        Assert-CueReleaseTest ($rejected -and !(Test-Path -LiteralPath $testSdk.Destination)) 'invalid test SDK expanded'
         $rejected = $false
         try { & $complete @arguments }
         catch { $rejected = $true }
         Assert-CueReleaseTest ($rejected -and !(Test-Path -LiteralPath "$($prepared.ManifestFile).sig")) 'unsigned package mismatch'
         [IO.File]::WriteAllBytes($first, $original)
+        & $expand @testSdk
+        $expanded = [IO.File]::ReadAllBytes((Join-Path $testSdk.Destination 'Fixture.txt'))
+        Assert-CueReleaseTest ([Convert]::ToHexString($expanded) -ceq '010203') 'wrong test SDK content'
         & $complete @arguments
         $verified = Read-CueSignedManifest $prepared.ManifestFile $publicFile
         Assert-CueReleaseTest ($verified.buildId -ceq $arguments.Commit) 'prepared SDK signing'

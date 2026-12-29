@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 4.2)
+
+# 構成生成と静的リンク用のビルド完了を区別する。作成済みライブラリの内容と SDK 識別情報を一緒に保存する
+if(NOT CUE_CONFIGURATION STREQUAL "Release")
+    message(FATAL_ERROR "CueGameLibraries requires the Release configuration")
+endif()
+file(READ "${CUE_LIBRARY_DIRECTORY}/Identity.txt" taskRecord)
+file(STRINGS "${CUE_LIBRARY_DIRECTORY}/Release.txt" taskEntries)
+foreach(taskEntry IN LISTS taskEntries)
+    if(NOT taskEntry MATCHES "^([A-Za-z][A-Za-z0-9_.]+)=(.+[.]lib)$")
+        message(FATAL_ERROR "Invalid Release library entry: ${taskEntry}")
+    endif()
+    set(taskName "${CMAKE_MATCH_1}")
+    file(SHA256 "${CMAKE_MATCH_2}" taskHash)
+    string(APPEND taskRecord "${taskName}=${taskHash}\n")
+endforeach()
+file(CONFIGURE OUTPUT "${CUE_LIBRARY_DIRECTORY}/BuiltRelease.txt" CONTENT "${taskRecord}" @ONLY NEWLINE_STYLE LF)

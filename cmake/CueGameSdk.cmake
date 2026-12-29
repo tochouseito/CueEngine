@@ -59,6 +59,8 @@ function(cue_add_standalone_game_project a_file)
     endif()
     if(CUE_GAME_BUILD_APP)
         include("${taskSdkRoot}/cmake/CueTracyX.cmake")
+        # 事前ビルド済み Target からも各 Module が取得した同じ依存ライブラリを参照する
+        set(CMAKE_FIND_PACKAGE_TARGETS_GLOBAL TRUE)
     endif()
     include("${taskSdkRoot}/cmake/CueRuntime.cmake")
     cue_add_runtime("${taskSdkRoot}" "${PROJECT_BINARY_DIR}")
@@ -75,6 +77,12 @@ function(cue_add_standalone_game_project a_file)
         set(taskGamePackagePrefixes "${CMAKE_PREFIX_PATH}")
         if(CUE_GAME_PLATFORM STREQUAL "Windows" AND CUE_GAME_ARCHITECTURE STREQUAL "x64")
             list(PREPEND CMAKE_PREFIX_PATH "${cueInstalledPackages}/x64-windows")
+            if(EXISTS "${taskSdkRoot}/engine.cueengine")
+                # 同じゲームの SDK を変更した場合も、旧 SDK の *_DIR キャッシュを優先させない
+                foreach(taskPackage IN ITEMS Jolt meshoptimizer Ogg Vorbis recastnavigation)
+                    set(${taskPackage}_DIR "${cueInstalledPackages}/x64-windows/share/${taskPackage}")
+                endforeach()
+            endif()
         endif()
         foreach(taskModule IN ITEMS Assets Audio ECS Platform Project Jobs Navigation Scene RenderData Animation Profiler Logging
                 Renderer/RHI Renderer/FrameGraph Renderer/Passes Runtime Physics SceneRuntime ScriptRuntime
@@ -87,6 +95,10 @@ function(cue_add_standalone_game_project a_file)
                 "${PROJECT_BINARY_DIR}/Assets/Tools" EXCLUDE_FROM_ALL)
         endif()
         set(CMAKE_PREFIX_PATH "${taskGamePackagePrefixes}")
+        cue_select_game_libraries("${taskSdkRoot}")
+        # 公開前の統合試験がソースへの意図しない切り替えを検出できるようにする
+        file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/CueAppLink.txt"
+            CONTENT "$<IF:$<TARGET_EXISTS:CuePrebuilt::Cue.GameHost.Windows>,prebuilt,source>\n")
     endif()
 
     # ゲーム自身の CMake では Source / Binary Root をゲームの値として公開する

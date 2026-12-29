@@ -2,7 +2,7 @@
 
 Version の正本は `Engine/Version.json` と `Tools/CueHub/Version.json`。
 Hub は .NET 10 / WPF、配布 Engine は Development / x64 とする。
-SDK はゲームを Source からビルドする。Visual Studio / Windows SDK / CMake に加え、CueRuntime の C# 変換には PowerShell 7.4 以上が必要。
+ゲームのコードはプロジェクトからビルドする。Visual Studio / Windows SDK / CMake に加え、CueRuntime の C# 変換には PowerShell 7.4 以上が必要。
 Toolchain 本体、Microsoft Debug CRT、PIX Tool は同梱しない。
 
 ## ローカル生成
@@ -24,7 +24,32 @@ pwsh -NoProfile -File Tools/Packaging/Hub/New-HubPackage.ps1 `
 
 出力先は未作成の Directory に限定する。Engine は公開時に clean checkout を要求する。
 作業中のローカル試験だけ `-AllowDirtyLocal` を指定でき、その Build ID は `-dirty` を含む。
-`-SkipBuild` は既に作成した専用配布 Tree の再梱包用で、通常の Debug Tree は使えない。
+`-SkipBuild` は同じソースから作成済みの専用配布 Tree の再梱包用で、通常の Debug Tree は使えない。
+
+### Windows 製品 App のライブラリ再利用
+
+配布 SDK は Development の Editor と、Windows x64 Release の製品用静的ライブラリを含む。
+`CueGameLibraries` が製品に必要な Engine・CueRuntime・Ozz の依存を収集し、梱包時に
+`Lib/Windows/x64/Release/Libraries.txt` に互換性情報と各ファイルの SHA-256 を記録する。
+製品 App にはこれらの .lib をコピーしない。従来どおりゲームコードを生成・コンパイルし、Shader とアセットを Cook する。
+通常の開発用ビルドでは配布用ライブラリを事前生成しない。
+
+Editor の製品ビルドは選択した構成で再構成する。Release で SDK のバージョン・buildId、SDK と Script の ABI、
+プラットフォーム、コンパイラ・ツールセット・Windows SDK、CRT・コンパイル設定、ライブラリ一式が一致した場合だけ再利用する。
+Debug、Development、複数構成を同時生成する IDE、ソース版 Engine の既存経路は維持する。
+不一致や欠損時は理由を Configure に出力し、Engine 全体をソースからビルドする。
+SDK のソースを直接変更して検証するときは明示的に `OFF` を選択する。
+
+Editor が生成したゲームの Preset を使う場合は、プロジェクトルートで次を実行する。
+
+```powershell
+cmake --preset cue-app -DCMAKE_CONFIGURATION_TYPES=Release -DCUE_GAME_PREBUILT=AUTO
+cmake --build --preset cue-app-Release --target Cue.GameAppPackage --parallel
+```
+
+- `-DCUE_GAME_PREBUILT=OFF` でソースビルドを強制し、`REQUIRED` で再利用できない構成の生成を拒否する。変更後は `AUTO` を再指定すると既定動作に戻る。
+- `CueAppLink.txt` は製品ビルドツリーに `prebuilt` または `source` を記録する。
+- `New-EnginePackage.ps1 -SourceOnly` で静的ライブラリの生成と収録を省略できる。通常のタグ公開では指定しない。
 Hub の `-VersionOverride` はローカル更新試験用であり、公開 Version の正本を変更する手段ではない。
 
 Engine 出力は署名付き Manifest と ZIP、Hub は `Release/` に Setup / Full Package / Feed / 署名付き Manifest を持つ。
@@ -54,8 +79,9 @@ Tag の作成・Push・実 Release 公開は明示的なユーザー操作とし
 
 1. Tag と Version を照合し、その時点の Commit を全 Job で使う。Hub 検証は Engine の依存準備と並行する。
 2. vcpkg がキャッシュ内の各パッケージの ABI を検査し、不足分をビルドする。インストール結果と検証済み DXC を同じ実行内で共有する。
-3. Debug の `-AllTests` と、Development SDK の `New-EnginePackage.ps1 -PrepareOnly` を並列実行する。
+3. Debug の `-AllTests` と、Development Editor・Release ライブラリを含む SDK の `New-EnginePackage.ps1 -PrepareOnly` を並列実行する。
 4. Debug の実行ファイルを引き継ぎ、通常試験と `Cue.RotateCube.*` の各試験を別の Windows Runner で実行する。CTest の設定は各 Runner で生成し直す。試験名の一覧と実行結果を照合し、従来の RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
+   `Cue.RotateCube.*` では同じ実行で生成した署名前の SDK を照合・展開し、Release App が配布ライブラリを使用したことも確認する。
 5. 全試験成功後、公開 Job が Tag の参照先、梱包 Job の Manifest Hash、Commit、ZIP または各 Part を検証し、署名して公開する。Hub 単独の Tag では Engine の Job は実行しない。
 
 GitHub Actions は別 Tag のキャッシュを参照できないため、既定 Branch の依存定義や Engine の Version 更新時に

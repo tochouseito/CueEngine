@@ -1059,6 +1059,11 @@ if(WIN32)
         "-DCUE_DXC_ARCHIVE=${CUE_DXC_ARCHIVE}"
         -P "${PROJECT_SOURCE_DIR}/Engine/Tests/Project/GameSdkCMakeTests.cmake")
     set_tests_properties(Cue.Project.GameSdkCMake PROPERTIES TIMEOUT 180)
+    add_test(NAME Cue.Project.GameLibraries COMMAND "${CMAKE_COMMAND}"
+        -S "${CMAKE_CURRENT_SOURCE_DIR}/Project/GameLibraries"
+        -B "${CMAKE_CURRENT_BINARY_DIR}/GameLibraryChecks"
+        -G "${CMAKE_GENERATOR}" "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}")
+    set_tests_properties(Cue.Project.GameLibraries PROPERTIES TIMEOUT 60)
 
     # Project の種類を問わず、完成した製品 App を別 Directory から検証できるようにする
     add_executable(CueGameAppProcessTests GameRuntime/GameAppProcessTests.cpp)

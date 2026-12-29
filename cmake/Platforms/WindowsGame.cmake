@@ -38,7 +38,8 @@ function(cue_add_windows_game_application a_target a_gameStatic a_runtimeDirecto
         message(FATAL_ERROR "The selected Windows game host is not available")
     endif()
     add_executable(${a_target} WIN32 "${taskMain}")
-    target_link_libraries(${a_target} PRIVATE Cue.GameHost.Windows ${a_gameStatic})
+    cue_game_link_library(${a_target} Cue.GameHost.Windows)
+    target_link_libraries(${a_target} PRIVATE ${a_gameStatic})
     target_compile_features(${a_target} PRIVATE cxx_std_20)
     target_compile_definitions(${a_target} PRIVATE
         CUE_GAME_PLATFORM="${_CUE_GAME_PLATFORM}"
