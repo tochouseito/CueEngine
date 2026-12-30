@@ -117,14 +117,71 @@ $job = [pscustomobject]@{
     })
 }
 $report = Join-Path $root 'report'
+# 英語 Runner と日本語の開発 PC の両方で、階層と呼出時間だけを抽出する
+$buildRoot = Join-Path $root 'release-timings/debug'
+[void][IO.Directory]::CreateDirectory($buildRoot)
+$buildLog = Join-Path $root 'msbuild.log'
+@(
+    'private build command'
+    'Id                 : Exclusive Time   Total Time   Path (Targets)'
+    '0                  : 1.250s           4.500s       C:\private source\CueAllTests.vcxproj ()'
+    '| 1                : 2.000s           2.000s       C:\private source\Cue.Head.vcxproj ()'
+    '| . 2              : 0.001s           0.001s       C:\private source\Cue.Head.vcxproj (GetTargetPath)'
+    ''
+    'Project Evaluation Performance Summary:'
+    '     250 ms  C:\private source\Cue.Head.vcxproj   1 calls'
+    ''
+    'Project Performance Summary:'
+    '    2500 ms  C:\private source\Cue.Head.vcxproj   2 calls'
+    '        1 ms  GetTargetPath                        1 calls'
+    ''
+    'Target Performance Summary:'
+    '    1234 ms  ClCompile             2 calls'
+    '     500 ms  Link                  1 calls'
+    ''
+    'Task Performance Summary:'
+    '     400 ms  Link                  1 calls'
+    ''
+    '     400 ms  Ignored               1 calls'
+) | Set-Content -LiteralPath $buildLog
+& "$PSScriptRoot/Export-MSBuildTimings.ps1" -Log $buildLog -Destination "$buildRoot/debug-msbuild.csv"
+@(
+    'ID : 排他時間   合計時間   パス (ターゲット)'
+    '0  : 0.025 秒   0.050 秒   C:\private source\Cue.Math.vcxproj ()'
+    ''
+    'プロジェクト評価パフォーマンスの概要:'
+    '      2 ミリ秒  C:\private source\Cue.Math.vcxproj   1 回呼び出し'
+    ''
+    'プロジェクト パフォーマンスの概要:'
+    '     60 ミリ秒  C:\private source\Cue.Math.vcxproj   2 回呼び出し'
+    ''
+    'ターゲット パフォーマンスの概要:'
+    '     10 ミリ秒  ResolveProjectReferences            2 回呼び出し'
+    ''
+    'タスク パフォーマンスの概要:'
+    '      9 ミリ秒  MSBuild                             2 回呼び出し'
+) | Set-Content -LiteralPath $buildLog
+& "$PSScriptRoot/Export-MSBuildTimings.ps1" -Log $buildLog -Destination "$root/japanese.csv"
+$japanese = @(Import-Csv "$root/japanese.csv")
+if ($japanese.Count -ne 5 -or $japanese[0].ExclusiveSeconds -ne '0.025' -or $japanese[2].Kind -ne 'Project' -or
+    $japanese[3].Calls -ne '2' -or $japanese[4].Seconds -ne '0.009') { throw 'Incorrect Japanese MSBuild timings' }
 $previousSummary = $env:GITHUB_STEP_SUMMARY
 try
 {
+    # Debug の失敗で通常回帰を開始できない場合も計測結果を残す
+    $env:GITHUB_STEP_SUMMARY = Join-Path $root 'debug-only.md'
+    & "$PSScriptRoot/Merge-ReleaseTestTimings.ps1" -Jobs $job -InputDirectory $buildRoot -Destination "$root/debug-only"
+    if (!(Select-String -LiteralPath $env:GITHUB_STEP_SUMMARY -SimpleMatch 'ClCompile')) { throw 'Missing Debug summary' }
     $env:GITHUB_STEP_SUMMARY = Join-Path $root 'summary.md'
     & "$PSScriptRoot/Merge-ReleaseTestTimings.ps1" -Jobs $job -InputDirectory "$root/release-timings" -Destination $report
     if (!(Select-String -LiteralPath $env:GITHUB_STEP_SUMMARY -SimpleMatch 'regression-build')) { throw 'Missing summary' }
 }
 finally { $env:GITHUB_STEP_SUMMARY = $previousSummary }
+$msbuild = @(Import-Csv "$report/msbuild.csv")
+if ($msbuild.Count -ne 7 -or $msbuild[0].NonExclusiveSeconds -ne '3.25' -or
+    $msbuild[2].Name -ne 'Cue.Head.vcxproj' -or $msbuild[3].Seconds -ne '2.5' -or
+    $msbuild[4].Seconds -ne '1.234' -or $msbuild[5].Kind -ne 'Target' -or $msbuild[6].Kind -ne 'Task' -or
+    (Select-String -LiteralPath "$report/msbuild.csv" -SimpleMatch 'private')) { throw 'Incorrect MSBuild report' }
 $times = @(Import-Csv "$report/tests.csv")
 if ((Compare-Object $tests $times.Test -CaseSensitive) -or
     ($times | Where-Object Status -eq Skipped).Test -cne 'Cue.Audio.Endpoints') { throw 'Incomplete timings' }

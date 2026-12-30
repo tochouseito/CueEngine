@@ -79,11 +79,15 @@ Tag の作成・Push・実 Release 公開は明示的なユーザー操作とし
 
 1. Tag と Version を照合し、その時点の Commit を全 Job で使う。Hub 検証は Engine の依存準備と並行する。
 2. vcpkg がキャッシュ内の各パッケージの ABI を検査し、不足分をビルドする。インストール結果と検証済み DXC を同じ実行内で共有する。
-3. Debug の `-AllTests`、Development の Editor・PlayHost・ツール、Release の製品用ライブラリを別の Windows Runner で並列ビルドする。
+3. Debug の `-AllTests`、Development の Editor・PlayHost・ツール、Release の製品用ライブラリを別の Windows Runner で並列ビルドする。Debug ジョブでは `-DisableModuleScan` で通常の C++20 ソースのモジュール依存スキャンを省く。
 4. Debug 完了後、SDK の完成を待たずに通常の回帰試験 4 組を開始する。全試験の分担は同じ CTest 一覧から生成し、各 Runner で設定を生成し直して試験名と分担のハッシュ、実行結果を照合する。RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
 5. SDK の 2 構成が揃い次第、Development が要求する Target 一式・ABI・ビルド設定と Release の記録・実ファイルの SHA-256 を照合し、署名前の ZIP と Manifest を作る。
 6. Debug と SDK の両方が完成したら `Cue.RotateCube.*` の各試験でその SDK を検証・展開し、Release App が配布ライブラリを使用したことも確認する。
 7. 両系統の試験と Hub 検証の成功後、公開 Job が Tag の参照先、梱包 Job の Manifest Hash、Commit、ZIP または各 Part を検証し、署名して公開する。Hub 単独の Tag では Engine の Job は実行しない。
+
+`global.json` で固定した .NET SDK は Hub の試験と Hub の梱包で導入する。Engine のビルド、試験、
+署名では追加導入を行わない。CueRuntime の C# 変換は PowerShell 付属の Roslyn を、VisualStudioBridge は
+Visual Studio の MSBuild と .NET Framework 4.8 を使用する。
 
 分割ビルドでは [New-EnginePackage.ps1](Engine/New-EnginePackage.ps1) の `-StageOnly Development` と
 `-StageOnly Release` に別々の `-OutputDirectory` を指定する。同じ PC で並列実行する場合は
@@ -142,6 +146,19 @@ Engine の公開後または失敗時に `timings` Job が Actions の Summary �
 | tests.csv | 取得できた各試験の組、試行番号、試験名、結果と秒数 |
 | phases.csv | 各組の計画、CTest、結果検証と、試験内の計測区間。GameAppCMake の各 Build、ProjectSwitch の操作、EmbeddedPlay のケース、SceneRenderer の初期化・各 Frame の記録と完了待ち |
 | workflow.csv | 集計時点で完了した Job と Step の試行番号、成否、UTC 開始・終了時刻、秒数 |
+| msbuild.csv | Debug のプロジェクト別の時間、評価・ターゲット・タスク別の呼出回数と延べ秒数 |
+
+Debug の `-MSBuildTimingLog` で MSBuild の詳細なビルド階層と PerformanceSummary を記録する。
+`Project` は参照解決や待機も含むプロジェクトごとの延べ時間。
+`Hierarchy` は既定ビルドの各呼び出しで、`Seconds` は合計、`ExclusiveSeconds` は排他時間、
+`NonExclusiveSeconds` はその差を表す。差には依存先のビルドが含まれ、純粋な待機時間だけを表す値ではない。
+`Evaluation` はプロジェクト評価、`Target` の `ClCompile`、`Link`、`ResolveProjectReferences` は
+それぞれコンパイル、リンク、参照解決の延べ時間。`Task` はターゲット内の処理なので両者を加算しない。
+プロジェクトの排他時間はコンパイル時間とは異なる。
+生ログは Runner の一時領域に留め、英語・日本語の集計欄から抽出した CSV だけを保存する。
+Debug で停止した場合も、取得できた分は Summary と Artifact に残る。
+ローカルで `-DisableModuleScan` を指定した場合は CMake キャッシュにも残る。
+標準設定へ戻すときは vcpkg の環境を設定済みの状態で `cmake --preset windows-vs2026 -U CMAKE_CXX_SCAN_FOR_MODULES` を実行する。
 
 各組の中間 CSV は `test-data-<組名>` に 1 日間保存し、再実行した組だけ置き換える。
 試験開始前の失敗などで JUnit がない組は試験別集計に含まれない。Job の成否は workflow.csv で確認する。

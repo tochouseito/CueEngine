@@ -37,7 +37,7 @@ function Get-CueWorkflowTimings
 
 Get-CueWorkflowTimings | Export-Csv -LiteralPath "$Destination/workflow.csv" -Encoding utf8BOM
 if (!(Test-Path -LiteralPath $InputDirectory)) { return }
-foreach ($kind in 'tests', 'phases')
+foreach ($kind in 'tests', 'phases', 'msbuild')
 {
     $files = @(Get-ChildItem -LiteralPath $InputDirectory -Filter "*-$kind.csv" -File -Recurse | Sort-Object Name)
     if (!$files.Count) { continue }
@@ -45,9 +45,49 @@ foreach ($kind in 'tests', 'phases')
     $rows | Export-Csv -LiteralPath "$Destination/$kind.csv" -Encoding utf8BOM
 }
 
-# 準備段階の失敗時も、取得できた工程や他の組の計測は残す
-if (!$env:GITHUB_STEP_SUMMARY -or !(Test-Path -LiteralPath "$Destination/tests.csv") -or
-    !(Test-Path -LiteralPath "$Destination/phases.csv")) { return }
+# Debug で停止した場合は CTest の結果がない。取得済みの計測だけで調査できるようにする
+if (!$env:GITHUB_STEP_SUMMARY) { return }
+if (Test-Path -LiteralPath "$Destination/msbuild.csv")
+{
+    $build = @(Import-Csv -LiteralPath "$Destination/msbuild.csv")
+    $buildSummary = @(
+        "### Debug MSBuild（試行 $($build[0].Attempt)）"
+        ''
+        'プロジェクトの延べ時間上位 5 件。参照解決や待機を含む。'
+        ''
+        '| プロジェクト | 呼出回数 | 延べ秒 |'
+        '|---|---:|---:|'
+        foreach ($item in ($build | Where-Object Kind -eq Project |
+            Sort-Object { [double]$_.Seconds } -Descending | Select-Object -First 5))
+        {
+            "| $($item.Name) | $($item.Calls) | $($item.Seconds) |"
+        }
+        ''
+        'ビルド階層の排他時間上位 5 件。非排他時間には依存先のビルドなどを含む。'
+        ''
+        '| プロジェクト | 排他秒 | 非排他秒 | 合計秒 |'
+        '|---|---:|---:|---:|'
+        foreach ($item in ($build | Where-Object Kind -eq Hierarchy |
+            Sort-Object { [double]$_.ExclusiveSeconds } -Descending | Select-Object -First 5))
+        {
+            "| $($item.Name) | $($item.ExclusiveSeconds) | $($item.NonExclusiveSeconds) | $($item.Seconds) |"
+        }
+        ''
+        'ターゲットは並列実行を含む延べ時間。ジョブの経過時間とは別に比較する。'
+        ''
+        '| ターゲット | 呼出回数 | 延べ秒 |'
+        '|---|---:|---:|'
+        foreach ($item in ($build | Where-Object { $_.Kind -eq 'Target' -and
+            $_.Name -in 'ClCompile', 'Link', 'Lib', 'ResolveProjectReferences', 'CustomBuild' }))
+        {
+            "| $($item.Name) | $($item.Calls) | $($item.Seconds) |"
+        }
+        ''
+    )
+    $buildSummary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+}
+
+if (!(Test-Path -LiteralPath "$Destination/tests.csv") -or !(Test-Path -LiteralPath "$Destination/phases.csv")) { return }
 $tests = @(Import-Csv -LiteralPath "$Destination/tests.csv")
 $summary = @(
     "### 公開試験の計測結果（取得 $($tests.Count) 件）"

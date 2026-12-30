@@ -151,7 +151,24 @@ jobs:
           $env:CMAKE_BUILD_PARALLEL_LEVEL = $workers
           $env:MultiProcMaxCount = $workers
           Write-Host "Debug regression build: $workers MSBuild nodes, $workers shared compiler slots"
-          ./scripts/codex_build.ps1 -AllTests
+          ./scripts/codex_build.ps1 -AllTests -DisableModuleScan -MSBuildTimingLog "$env:RUNNER_TEMP/debug-msbuild.log"
+      # 失敗した Build も計測する。コマンドや環境情報を含み得る生ログは Runner の外へ出さない
+      - name: Extract Debug MSBuild timings
+        if: always()
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'debug-msbuild.log'
+          if (Test-Path -LiteralPath $log) {
+            ./Tools/Packaging/Scripts/Export-MSBuildTimings.ps1 -Log $log -Destination out/debug-msbuild.csv
+          }
+      - name: Save Debug MSBuild timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-data-debug-msbuild
+          path: out/debug-msbuild.csv
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
       - name: Partition the registered CTest suite
         id: plan
         run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Plan
@@ -362,6 +379,7 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
+        if: needs.validate.outputs.product == 'hub'
         with:
           global-json-file: global.json
       - name: Verify that the remote tag still points at the tested commit

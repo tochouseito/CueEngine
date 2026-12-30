@@ -7,7 +7,9 @@ param(
     [switch]$AppOnly,
     [ValidatePattern('^Cue[A-Za-z0-9_.-]+(,Cue[A-Za-z0-9_.-]+)*$')]
     [string[]]$Target,
-    [switch]$AllTests
+    [switch]$AllTests,
+    [switch]$DisableModuleScan,
+    [string]$MSBuildTimingLog
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +27,11 @@ $configureArguments = @('--preset', 'windows-vs2026')
 if ($AllTests)
 {
     $configureArguments += '-DBUILD_TESTING=ON'
+}
+if ($DisableModuleScan)
+{
+    # 公開試験専用の Build Tree では通常の C++20 ソースのモジュール探索を省く
+    $configureArguments += '-DCMAKE_CXX_SCAN_FOR_MODULES:BOOL=OFF'
 }
 if ($PSBoundParameters.ContainsKey('GameProject'))
 {
@@ -76,6 +83,13 @@ try
     {
         # CueEditorHost から CuePlayHost と CueAssetCooker も依存関係に沿ってビルドする
         $buildArguments += @('--target', 'CueEditorHost')
+    }
+    if ($MSBuildTimingLog)
+    {
+        # 詳細な依存階層は通常のコンソール出力に含めず、計測用 File Logger に記録する
+        $log = [IO.Path]::GetFullPath($MSBuildTimingLog, $repositoryRoot)
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($log))
+        $buildArguments += '--', '-ds', "-flp:PerformanceSummary;Verbosity=normal;Encoding=UTF-8;LogFile=$log"
     }
     cmake @buildArguments
     exit $LASTEXITCODE
