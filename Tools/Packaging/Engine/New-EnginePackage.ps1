@@ -4,6 +4,8 @@ param(
     [string]$OutputDirectory,
     [Parameter(Mandatory, ParameterSetName='Sign')][string]$SigningKeyFile,
     [Parameter(Mandatory, ParameterSetName='Prepare')][switch]$PrepareOnly,
+    [Parameter(ParameterSetName='Prepare')][ValidateNotNullOrEmpty()][string]$PartsDirectory,
+    [Parameter(Mandatory, ParameterSetName='Stage')][ValidateSet('Development', 'Release')][string]$StageOnly,
     [string]$CrtDirectory,
     [switch]$SkipBuild,
     [switch]$SourceOnly,
@@ -14,16 +16,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../Scripts/PackageCommon.ps1')
+. (Join-Path $PSScriptRoot 'EnginePackageParts.ps1')
 $engineRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 $definition = Read-CueVersion (Join-Path $engineRoot 'Engine/Version.json') engine
 $version = $definition.version
+if ($SourceOnly -and ($StageOnly -or $PartsDirectory)) { throw 'Split SDK builds require Release libraries' }
+if ($PartsDirectory -and ($SkipBuild -or $BuildDirectory -or $CrtDirectory)) { throw 'Assembly uses only the staged SDK parts' }
+if ($StageOnly -and !$OutputDirectory) { throw 'Staging requires a separate output directory' }
 if (-not $BuildDirectory) { $BuildDirectory = Join-Path $engineRoot 'out/build/windows-vs2026-package' }
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $engineRoot "out/packages/Engine/$version" }
 $buildRoot = Assert-CuePlainPath $BuildDirectory
 $outputRoot = Assert-CuePlainPath $OutputDirectory
 if (-not (Test-CuePositiveSize $PartSizeBytes 2147483647) -or
     -not (Test-CuePositiveSize $SinglePackageLimitBytes 2147483647)) { throw 'Invalid package part limits' }
-if (!$PrepareOnly -and !(Test-Path -LiteralPath $SigningKeyFile -PathType Leaf)) { throw 'Package signing key is required' }
+if (!$PrepareOnly -and !$StageOnly -and !(Test-Path -LiteralPath $SigningKeyFile -PathType Leaf)) { throw 'Package signing key is required' }
 if (Test-Path -LiteralPath $outputRoot) { throw "Package output already exists: $outputRoot" }
 
 # 公開用は確定した Source から生成する。作業中 Tree はローカル検証に限って明示許可する
@@ -34,7 +40,7 @@ if ($dirty -and -not $AllowDirtyLocal) { throw 'Public packages require a clean 
 $buildId = $commit + $(if ($dirty) { '-dirty' } else { '' })
 
 # Build 定義は CMake を正本とし、通常の Debug 開発 Tree と配布用 Tree を混ぜない
-if (-not $SkipBuild)
+if (!$SkipBuild -and !$PartsDirectory)
 {
     . (Join-Path $engineRoot 'scripts/vcpkg_environment.ps1')
     $env:VCPKG_ROOT = get_vcpkg_root
@@ -43,10 +49,13 @@ if (-not $SkipBuild)
     {
         & cmake --preset windows-vs2026 -B $buildRoot '-DBUILD_TESTING=OFF' '-DCUE_GAME_PROJECT=' '-DCUE_DISTRIBUTION_BUILD=ON' '-DCUE_RUNTIME_SOURCE_DIR='
         if ($LASTEXITCODE -ne 0) { throw 'Engine package Configure failed' }
-        & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool CueAssetCooker --parallel
-        if ($LASTEXITCODE -ne 0) { throw 'Engine package Build failed' }
+        if ($StageOnly -ne 'Release')
+        {
+            & cmake --build $buildRoot --config Development --target CueEditorHost CuePlayHost CueProjectTool CueAssetCooker --parallel
+            if ($LASTEXITCODE -ne 0) { throw 'Engine package Build failed' }
+        }
         # Editor の Development 構成とは分離し、製品と同じ Release の実装を一度だけ生成する
-        if (!$SourceOnly)
+        if (!$SourceOnly -and $StageOnly -ne 'Development')
         {
             & cmake --build $buildRoot --config Release --target CueGameLibraries --parallel
             if ($LASTEXITCODE -ne 0) { throw 'Game library build failed' }
@@ -55,7 +64,6 @@ if (-not $SkipBuild)
     finally { Pop-Location }
 }
 $cacheFile = Join-Path $buildRoot 'CMakeCache.txt'
-if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) { throw 'Package CMake cache is missing' }
 
 # 複数一致や空値を診断し、別 Tree の依存物を推測でコピーしない
 function Read-CueCache([string]$Name)
@@ -64,29 +72,29 @@ function Read-CueCache([string]$Name)
     if ($lines.Count -ne 1) { throw "Package cache value is missing or ambiguous: $Name" }
     return $lines[0].Split('=', 2)[1]
 }
-if ((Read-CueCache 'CUE_DISTRIBUTION_BUILD') -cne 'ON') { throw 'Package binaries must use CUE_DISTRIBUTION_BUILD=ON' }
-if (Select-String -LiteralPath $cacheFile -Pattern '^CUE_RUNTIME_SOURCE_DIR:[^=]+=.+$' -Quiet)
+function Assert-CuePackageBuild
 {
-    throw 'A distribution SDK must use the bundled CueRuntime'
-}
-if ([IO.Path]::GetFullPath((Read-CueCache 'CMAKE_HOME_DIRECTORY')) -ine $engineRoot) { throw 'Build directory belongs to another Engine checkout' }
+    if (!(Test-Path -LiteralPath $cacheFile -PathType Leaf)) { throw 'Package CMake cache is missing' }
+    if ((Read-CueCache 'CUE_DISTRIBUTION_BUILD') -cne 'ON') { throw 'Package binaries must use CUE_DISTRIBUTION_BUILD=ON' }
+    if (Select-String -LiteralPath $cacheFile -Pattern '^CUE_RUNTIME_SOURCE_DIR:[^=]+=.+$' -Quiet)
+    {
+        throw 'A distribution SDK must use the bundled CueRuntime'
+    }
+    if ([IO.Path]::GetFullPath((Read-CueCache 'CMAKE_HOME_DIRECTORY')) -ine $engineRoot) { throw 'Build directory belongs to another Engine checkout' }
 
-# Binary に埋めた識別値を正本にし、別 Commit の既存出力へ新しいラベルを付けない
-$generatedHeader = Join-Path $buildRoot 'Generated/EngineInstallation/EngineVersion.h'
-$builtVersion = @(Select-String -LiteralPath $generatedHeader -Pattern '^#define CUE_ENGINE_VERSION "([^"\r\n]+)"$')
-$builtIdentifier = @(Select-String -LiteralPath $generatedHeader -Pattern '^#define CUE_ENGINE_BUILD_ID "([0-9A-Za-z._+-]+)"$')
-if ($builtVersion.Count -ne 1 -or $builtIdentifier.Count -ne 1 -or
-    $builtVersion[0].Matches[0].Groups[1].Value -cne $version -or
-    $builtIdentifier[0].Matches[0].Groups[1].Value -cne $buildId)
-{
-    throw 'Built binaries do not match the requested version and source identity; rebuild before packaging'
+    # Binary に埋めた識別値を正本にし、別 Commit の既存出力へ新しいラベルを付けない
+    $generatedHeader = Join-Path $buildRoot 'Generated/EngineInstallation/EngineVersion.h'
+    $builtVersion = @(Select-String -LiteralPath $generatedHeader -Pattern '^#define CUE_ENGINE_VERSION "([^"\r\n]+)"$')
+    $builtIdentifier = @(Select-String -LiteralPath $generatedHeader -Pattern '^#define CUE_ENGINE_BUILD_ID "([0-9A-Za-z._+-]+)"$')
+    if ($builtVersion.Count -ne 1 -or $builtIdentifier.Count -ne 1 -or
+        $builtVersion[0].Matches[0].Groups[1].Value -cne $version -or
+        $builtIdentifier[0].Matches[0].Groups[1].Value -cne $buildId)
+    {
+        throw 'Built binaries do not match the requested version and source identity; rebuild before packaging'
+    }
 }
-$buildId = $builtIdentifier[0].Matches[0].Groups[1].Value
 
-$stage = New-CuePackageStage $outputRoot
-$payload = Join-Path $stage 'payload'
-[IO.Directory]::CreateDirectory($payload) | Out-Null
-try
+function Copy-CueDevelopmentPayload([string]$Payload)
 {
     # Source-backed SDK とビルド時の変換器を含める。ゲームや検証結果は同梱しない
     foreach ($name in @('CMakeLists.txt', 'CMakePresets.json', 'LICENSE.txt'))
@@ -161,47 +169,6 @@ try
     }
     Copy-CuePackageTree (Join-Path $exampleRoot 'Shared') (Join-Path $dungeon 'Shared')
     [IO.File]::Copy((Join-Path $engineRoot 'Engine/Version.json'), (Join-Path $payload 'Engine/Version.json'), $false)
-    if (!$SourceOnly)
-    {
-        # ビルドツリーの絶対パスを公開せず、製品がリンクする Target だけを固定名で収録する
-        $libraryRoot = Join-Path $payload 'Lib/Windows/x64/Release'
-        [void][IO.Directory]::CreateDirectory($libraryRoot)
-        $identity = [IO.File]::ReadAllText((Assert-CuePlainPath (Join-Path $buildRoot 'GameLibraries/Identity.txt')))
-        if (!$identity.Contains("`nversion=$version`nbuildId=$buildId`nsdkAbi=$($definition.sdkAbiVersion)`n") -or
-            !$identity.Contains("`nconfiguration=Release`nplatform=Windows`narchitecture=x64`n"))
-        {
-            throw 'Game library identity does not match the SDK'
-        }
-        $libraries = [Text.StringBuilder]::new($identity)
-        $targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        $list = Assert-CuePlainPath (Join-Path $buildRoot 'GameLibraries/Release.txt')
-        foreach ($line in [IO.File]::ReadAllLines($list))
-        {
-            if ($line -cnotmatch '^([A-Za-z][A-Za-z0-9_.]+)=(.+\.lib)$') { throw "Invalid archive entry: $line" }
-            $target = $Matches[1]
-            $source = Assert-CuePlainPath $Matches[2]
-            if (!$targets.Add($target) -or !$source.StartsWith(($buildRoot.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase) -or
-                [IO.Path]::GetFileName((Split-Path -Parent $source)) -cne 'Release')
-            {
-                throw "Unexpected game library: $target"
-            }
-            $destination = Join-Path $libraryRoot "$target.lib"
-            [IO.File]::Copy($source, $destination, $false)
-            $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-            [void]$libraries.Append("$target=$hash`n")
-        }
-        foreach ($required in 'Cue.GameHost.Windows', 'Cue.Script', 'Cue.Memory')
-        {
-            if (!$targets.Contains($required)) { throw "Missing game library: $required" }
-        }
-        # Configure だけ更新して -SkipBuild した場合にも、別バージョンのライブラリを梱包しない
-        $record = Assert-CuePlainPath (Join-Path $buildRoot 'GameLibraries/BuiltRelease.txt')
-        if ([IO.File]::ReadAllText($record) -cne $libraries.ToString())
-        {
-            throw 'Release libraries or SDK identity changed since the last CueGameLibraries build'
-        }
-        [IO.File]::Copy($record, (Join-Path $libraryRoot 'Libraries.txt'), $false)
-    }
     Copy-CuePackageTree (Join-Path $engineRoot 'ThirdParty/Licenses') (Join-Path $payload 'ThirdParty/Licenses')
     Copy-CuePackageTree (Join-Path $engineRoot 'ThirdParty/Licenses') (Join-Path $payload 'Licenses')
     [IO.File]::Copy((Join-Path $engineRoot 'ThirdParty/THIRD_PARTY_NOTICES.md'), (Join-Path $payload 'Licenses/THIRD_PARTY_NOTICES.md'), $false)
@@ -332,14 +299,66 @@ try
             [IO.File]::Copy($file.FullName, (Join-Path $destination $file.Name), $false)
         }
     }
+}
+
+$stage = New-CuePackageStage $outputRoot
+$payload = Join-Path $stage 'payload'
+[IO.Directory]::CreateDirectory($payload) | Out-Null
+try
+{
     $descriptor = @(
         'formatVersion=1', 'product=engine', "version=$version", "buildId=$buildId", 'platform=Windows',
         'architecture=x64', 'configuration=Development', "sdkAbiVersion=$($definition.sdkAbiVersion)",
         'projectFormatMin=1', 'projectFormatMax=2', 'editor=Bin/Editor/CueEditorHost.exe',
         'projectTool=Bin/Tools/CueProjectTool.exe', "useLeaseId=engine-$version-windows-x64"
     ) -join "`n"
-    [IO.File]::WriteAllText((Join-Path $payload 'engine.cueengine'), $descriptor + "`n", [Text.UTF8Encoding]::new($false))
+    $descriptorFile = Join-Path $payload 'engine.cueengine'
+    if ($PartsDirectory)
+    {
+        # 結合用 Runner では再 Configure せず、Development の配布物だけを引き継ぐ
+        Copy-CuePackageTree (Join-Path $PartsDirectory 'Development/payload') $payload
+        if ([IO.File]::ReadAllText($descriptorFile) -cne ($descriptor + "`n") -or
+            (Test-Path -LiteralPath (Join-Path $payload 'Lib')))
+        {
+            throw 'Unexpected Development SDK identity or bundled libraries'
+        }
+        foreach ($binary in 'Editor/CueEditorHost.exe', 'Editor/CuePlayHost.exe', 'Tools/CueProjectTool.exe', 'Tools/CueAssetCooker.exe')
+        {
+            if (!(Test-Path -LiteralPath (Join-Path $payload "Bin/$binary") -PathType Leaf)) { throw "Missing SDK binary: $binary" }
+        }
+    }
+    else
+    {
+        Assert-CuePackageBuild
+        if ($StageOnly -ne 'Release')
+        {
+            Copy-CueDevelopmentPayload $payload
+            [IO.File]::WriteAllText($descriptorFile, $descriptor + "`n", [Text.UTF8Encoding]::new($false))
+        }
+    }
+
+    if (!$SourceOnly)
+    {
+        $plan = Read-CueGameLibraryPlan $buildRoot $PartsDirectory $version $buildId $definition.sdkAbiVersion
+        if ($StageOnly -eq 'Development')
+        {
+            # 比較用の情報は payload の外に置き、最終 SDK には含めない
+            Write-CueJson (Join-Path $stage 'GameLibraries.json') ([ordered]@{
+                identity = $plan.Identity; targets = @($plan.Sources.Keys)
+            })
+        }
+        else
+        {
+            Copy-CueGameLibraries $plan $payload
+        }
+    }
     Assert-CueRedistributablePayload $payload
+    if ($StageOnly)
+    {
+        [IO.Directory]::Move($stage, $outputRoot)
+        Write-Host "SDK $StageOnly stage: $outputRoot"
+        return
+    }
     $packageName = "CueEngine-$version-windows-x64.zip"
     $packageFile = Join-Path $stage $packageName
     $expandedSize = New-CueZip $payload $packageFile

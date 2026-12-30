@@ -59,7 +59,23 @@ $fixture = @($tests | ForEach-Object {
 $fixture += 'set_tests_properties(Cue.Assets.MaterialGraph PROPERTIES FIXTURES_SETUP Graph)'
 $fixture += 'set_tests_properties(Cue.Assets.MaterialGraph.Dxc PROPERTIES FIXTURES_REQUIRED Graph)'
 $fixture | Set-Content -LiteralPath $definition -Encoding utf8NoBOM
-$plan = & $runner -BuildDirectory $root -Plan
+$previousOutput = $env:GITHUB_OUTPUT
+try
+{
+    # 公開 Job と同じ出力を読み、SDK を待つ組が通常の回帰試験へ混入しないことを確認する
+    $env:GITHUB_OUTPUT = Join-Path $root 'outputs.txt'
+    $plan = & $runner -BuildDirectory $root -Plan
+    $outputs = Get-Content -LiteralPath $env:GITHUB_OUTPUT -Raw | ConvertFrom-StringData
+}
+finally { $env:GITHUB_OUTPUT = $previousOutput }
+$regression = @($outputs.regression | ConvertFrom-Json)
+$rotateCube = @($outputs.rotatecube | ConvertFrom-Json)
+if ($outputs.suite -cne $plan.Suite -or $regression.Count -ne 4 -or $rotateCube.Count -ne 4 -or
+    ($regression -cnotlike 'regression-*') -or ($rotateCube -clike 'regression-*') -or
+    (Compare-Object $plan.Groups ($regression + $rotateCube) -CaseSensitive))
+{
+    throw 'Incomplete or overlapping release test matrices'
+}
 if ($plan.Groups.Count -ne 8 -or $plan.Total -ne $tests.Count) { throw 'Unexpected partition size' }
 if ($plan.Assignments['Cue.NewModule'] -cne 'regression-editor' -or
     $plan.Assignments['Cue.Editor.ProjectSwitch'] -cne 'regression-editor' -or
@@ -79,7 +95,7 @@ if ($plan.Assignments['Cue.NewModule'] -cne 'regression-editor' -or
     $plan.Assignments['Cue.Editor.GameBuild'] -cne 'regression-build' -or
     $plan.Assignments['Cue.Project.GameAppCMake'] -cne 'regression-build' -or
     $plan.Assignments['Cue.Script.Play'] -cne 'regression-build') { throw 'Unexpected regression assignment' }
-foreach ($group in $plan.Groups)
+foreach ($group in ($regression + $rotateCube))
 {
     & $runner -BuildDirectory $root -Group $group -ExpectedSuite $plan.Suite
 }

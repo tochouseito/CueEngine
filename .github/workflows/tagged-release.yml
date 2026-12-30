@@ -67,6 +67,8 @@ jobs:
         run: |
           pwsh -NoProfile -File Tools/Packaging/Scripts/PackageCommonTests.ps1 -TestRoot out/package-tests
           if ($LASTEXITCODE -ne 0) { throw 'Package contract tests failed' }
+          pwsh -NoProfile -File Tools/Packaging/Scripts/EnginePackagePartsTests.ps1 -TestRoot out/sdk-parts-tests
+          if ($LASTEXITCODE -ne 0) { throw 'SDK part validation tests failed' }
           pwsh -NoProfile -File Tools/Packaging/Scripts/TaggedReleaseTests.ps1 -TestRoot out/tagged-release-tests
           if ($LASTEXITCODE -ne 0) { throw 'Tagged release tests failed' }
           dotnet restore Tools/CueHub.Tests/CueHub.Tests.csproj --locked-mode
@@ -128,7 +130,8 @@ jobs:
     runs-on: windows-2025-vs2026
     timeout-minutes: 60
     outputs:
-      groups: ${{ steps.plan.outputs.groups }}
+      regression: ${{ steps.plan.outputs.regression }}
+      rotatecube: ${{ steps.plan.outputs.rotatecube }}
       suite: ${{ steps.plan.outputs.suite }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -185,16 +188,18 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  test:
-    needs: [validate, dependencies, debug, sdk]
+  # Debug の実行ファイルが揃えば、SDK の生成中でも通常の回帰試験を開始できる
+  regression:
+    name: test (${{ matrix.group }})
+    needs: [validate, dependencies, debug]
     if: needs.validate.outputs.product == 'engine'
     runs-on: windows-2025-vs2026
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(needs.debug.outputs.groups) }}
-    steps:
+        group: ${{ fromJSON(needs.debug.outputs.regression) }}
+    steps: &test-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -228,7 +233,7 @@ jobs:
       - name: Verify and extract the candidate SDK for App tests
         if: "!startsWith(matrix.group, 'regression-')"
         env:
-          MANIFEST_HASH: ${{ needs.sdk.outputs.manifest }}
+          MANIFEST_HASH: ${{ env.SDK_MANIFEST }}
           BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'cue-sdk'
@@ -253,12 +258,30 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  sdk:
+  # 製品 App を作る組だけが、公開候補の SDK とその検証値を待つ
+  rotatecube:
+    name: test (${{ matrix.group }})
+    needs: [validate, dependencies, debug, sdk]
+    if: needs.validate.outputs.product == 'engine'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.debug.outputs.rotatecube) }}
+    env:
+      SDK_MANIFEST: ${{ needs.sdk.outputs.manifest }}
+    steps: *test-steps
+
+  sdk-parts:
     needs: [validate, dependencies]
+    if: needs.validate.outputs.product == 'engine'
     runs-on: windows-2025-vs2026
     timeout-minutes: 60
-    outputs:
-      manifest: ${{ steps.package.outputs.manifest }}
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Development, Release]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -267,10 +290,46 @@ jobs:
       - uses: ./.github/actions/engine-inputs
         with:
           artifact: dependencies-${{ needs.validate.outputs.commit }}
-      - name: Build unsigned Development SDK
+      - name: Build SDK component
+        env:
+          CONFIGURATION: ${{ matrix.configuration }}
+        run: ./Tools/Packaging/Engine/New-EnginePackage.ps1 -StageOnly $env:CONFIGURATION -OutputDirectory out/sdk-part
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-${{ matrix.configuration }}-${{ needs.validate.outputs.commit }}
+          path: out/sdk-part/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+          overwrite: true
+
+  sdk:
+    needs: [validate, sdk-parts]
+    if: needs.validate.outputs.product == 'engine'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    outputs:
+      manifest: ${{ steps.package.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-Development-${{ needs.validate.outputs.commit }}
+          path: out/sdk-parts/Development
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-Release-${{ needs.validate.outputs.commit }}
+          path: out/sdk-parts/Release
+          digest-mismatch: error
+      - name: Assemble and verify unsigned SDK
         id: package
         run: |
-          ./Tools/Packaging/Engine/New-EnginePackage.ps1 -PrepareOnly -OutputDirectory out/release
+          ./Tools/Packaging/Engine/New-EnginePackage.ps1 -PrepareOnly -PartsDirectory out/sdk-parts -OutputDirectory out/release
           $digest = (Get-FileHash -LiteralPath out/release/engine-release.json -Algorithm SHA256).Hash
           "manifest=$digest" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -285,12 +344,14 @@ jobs:
           overwrite: true
 
   release:
-    needs: [validate, hub-tests, test, sdk]
+    needs: [validate, hub-tests, regression, rotatecube, sdk]
     # Hub 単独公開でのみ Engine の試験と梱包を省く。失敗・中断・意図しない Skip では秘密鍵に触れない
     if: >-
       !cancelled() && needs.validate.result == 'success' && needs.hub-tests.result == 'success' &&
-      ((needs.validate.outputs.product == 'engine' && needs.test.result == 'success' && needs.sdk.result == 'success') ||
-       (needs.validate.outputs.product == 'hub' && needs.test.result == 'skipped' && needs.sdk.result == 'skipped'))
+      ((needs.validate.outputs.product == 'engine' && needs.regression.result == 'success' &&
+        needs.rotatecube.result == 'success' && needs.sdk.result == 'success') ||
+       (needs.validate.outputs.product == 'hub' && needs.regression.result == 'skipped' &&
+        needs.rotatecube.result == 'skipped' && needs.sdk.result == 'skipped'))
     runs-on: windows-2025-vs2026
     timeout-minutes: 45
     permissions:
@@ -355,7 +416,7 @@ jobs:
 
   # 公開の成否にかかわらず、完了した Job と Step の時刻を記録する。署名鍵は扱わない
   timings:
-    needs: [validate, test, release]
+    needs: [validate, regression, rotatecube, sdk-parts, sdk, release]
     if: "!cancelled() && needs.validate.outputs.product == 'engine'"
     runs-on: ubuntu-latest
     timeout-minutes: 5

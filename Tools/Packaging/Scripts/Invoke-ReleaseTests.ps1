@@ -81,10 +81,13 @@ $suite = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
     [Text.Encoding]::UTF8.GetBytes(($partition -join "`n"))))
 if ($Plan)
 {
-    $matrix = ConvertTo-Json -InputObject @($groups.Keys) -Compress
+    # 同じ分担表から起動条件の違う二つの Matrix を生成し、全体のハッシュは各組で照合する
+    $regression = @($groups.Keys | Where-Object { $_ -clike 'regression-*' })
+    $rotateCube = @($groups.Keys | Where-Object { $_ -cnotlike 'regression-*' })
     if ($env:GITHUB_OUTPUT)
     {
-        "groups=$matrix" >> $env:GITHUB_OUTPUT
+        "regression=$(ConvertTo-Json -InputObject $regression -Compress)" >> $env:GITHUB_OUTPUT
+        "rotatecube=$(ConvertTo-Json -InputObject $rotateCube -Compress)" >> $env:GITHUB_OUTPUT
         "suite=$suite" >> $env:GITHUB_OUTPUT
     }
     return [pscustomobject]@{ Groups = @($groups.Keys); Suite = $suite; Total = $names.Count; Assignments = $assignments }

@@ -79,10 +79,17 @@ Tag の作成・Push・実 Release 公開は明示的なユーザー操作とし
 
 1. Tag と Version を照合し、その時点の Commit を全 Job で使う。Hub 検証は Engine の依存準備と並行する。
 2. vcpkg がキャッシュ内の各パッケージの ABI を検査し、不足分をビルドする。インストール結果と検証済み DXC を同じ実行内で共有する。
-3. Debug の `-AllTests` と、Development Editor・Release ライブラリを含む SDK の `New-EnginePackage.ps1 -PrepareOnly` を並列実行する。
-4. Debug の実行ファイルを引き継ぎ、回帰試験 4 組と `Cue.RotateCube.*` の各試験を別の Windows Runner で実行する。CTest の設定は各 Runner で生成し直す。試験名と分担のハッシュ、各組の実行結果を照合し、従来の RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
-   `Cue.RotateCube.*` では同じ実行で生成した署名前の SDK を照合・展開し、Release App が配布ライブラリを使用したことも確認する。
-5. 全試験成功後、公開 Job が Tag の参照先、梱包 Job の Manifest Hash、Commit、ZIP または各 Part を検証し、署名して公開する。Hub 単独の Tag では Engine の Job は実行しない。
+3. Debug の `-AllTests`、Development の Editor・PlayHost・ツール、Release の製品用ライブラリを別の Windows Runner で並列ビルドする。
+4. Debug 完了後、SDK の完成を待たずに通常の回帰試験 4 組を開始する。全試験の分担は同じ CTest 一覧から生成し、各 Runner で設定を生成し直して試験名と分担のハッシュ、実行結果を照合する。RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
+5. SDK の 2 構成が揃い次第、Development が要求する Target 一式・ABI・ビルド設定と Release の記録・実ファイルの SHA-256 を照合し、署名前の ZIP と Manifest を作る。
+6. Debug と SDK の両方が完成したら `Cue.RotateCube.*` の各試験でその SDK を検証・展開し、Release App が配布ライブラリを使用したことも確認する。
+7. 両系統の試験と Hub 検証の成功後、公開 Job が Tag の参照先、梱包 Job の Manifest Hash、Commit、ZIP または各 Part を検証し、署名して公開する。Hub 単独の Tag では Engine の Job は実行しない。
+
+分割ビルドでは [New-EnginePackage.ps1](Engine/New-EnginePackage.ps1) の `-StageOnly Development` と
+`-StageOnly Release` に別々の `-OutputDirectory` を指定する。同じ PC で並列実行する場合は
+`-BuildDirectory` も分ける。出力を親フォルダ直下の `Development` と `Release` に配置し、
+`-PrepareOnly -PartsDirectory <親フォルダ>` で結合する。中間の照合用ファイルは ZIP に含まれない。
+従来の一括梱包や `-SourceOnly` には分割用の引数は不要。
 
 GitHub Actions は別 Tag のキャッシュを参照できないため、既定 Branch の依存定義や Engine の Version 更新時に
 [`Warm CueEngine vcpkg cache`](../../.github/workflows/vcpkg-cache.yml) を実行する。同じ Workflow を既定 Branch から手動実行してもよい。
