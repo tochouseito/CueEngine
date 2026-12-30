@@ -80,7 +80,7 @@ Tag の作成・Push・実 Release 公開は明示的なユーザー操作とし
 1. Tag と Version を照合し、その時点の Commit を全 Job で使う。Hub 検証は Engine の依存準備と並行する。
 2. vcpkg がキャッシュ内の各パッケージの ABI を検査し、不足分をビルドする。インストール結果と検証済み DXC を同じ実行内で共有する。
 3. Debug の `-AllTests` と、Development Editor・Release ライブラリを含む SDK の `New-EnginePackage.ps1 -PrepareOnly` を並列実行する。
-4. Debug の実行ファイルを引き継ぎ、通常試験と `Cue.RotateCube.*` の各試験を別の Windows Runner で実行する。CTest の設定は各 Runner で生成し直す。試験名の一覧と実行結果を照合し、従来の RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
+4. Debug の実行ファイルを引き継ぎ、回帰試験 4 組と `Cue.RotateCube.*` の各試験を別の Windows Runner で実行する。CTest の設定は各 Runner で生成し直す。試験名と分担のハッシュ、各組の実行結果を照合し、従来の RayScene・Audio.Endpoints の機器非対応時（終了コード 77）だけ Skip を許す。
    `Cue.RotateCube.*` では同じ実行で生成した署名前の SDK を照合・展開し、Release App が配布ライブラリを使用したことも確認する。
 5. 全試験成功後、公開 Job が Tag の参照先、梱包 Job の Manifest Hash、Commit、ZIP または各 Part を検証し、署名して公開する。Hub 単独の Tag では Engine の Job は実行しない。
 
@@ -89,6 +89,39 @@ GitHub Actions は別 Tag のキャッシュを参照できないため、既定
 初回や Branch と Tag の同時更新時はキャッシュが間に合わず、依存物を通常どおり準備することがある。
 キャッシュには vcpkg のバイナリだけを保存し、Job 間の一時成果物は保持期間を 1 日に設定する。
 成果物の期限切れ後に公開を再試行する場合は全 Job を再実行する。既に公開した Tag は再利用しない。
+
+### 回帰試験の分担と計測
+
+試験の登録元は CTest とし、[Invoke-ReleaseTests.ps1](Scripts/Invoke-ReleaseTests.ps1) が試験名から次の順で分担を決める。
+試験番号や件数には依存しない。Fixture を含む依存先が別の組に入ると計画時に失敗する。
+
+| 組 | 分担 |
+|---|---|
+| regression-views | DX12 の PostProcess、DebugViews、Filter 系、EffectParticles |
+| regression-renderer | その他の Renderer と Assets |
+| regression-build | Project と Script |
+| regression-editor | Editor、EditorHost など、RotateCube を除く残りすべて |
+
+Engine の公開後または失敗時に `timings` Job が Actions の Summary に組別の結果と所要時間の上位 10 件を表示する。
+`release-timings-<Tag>-<試行番号>` Artifact を 30 日間保存する。公開用 SDK には含めない。
+
+| CSV | 内容 |
+|---|---|
+| tests.csv | 取得できた各試験の組、試行番号、試験名、結果と秒数 |
+| phases.csv | 各組の計画、CTest、結果検証と、試験内の計測区間。GameAppCMake の各 Build、ProjectSwitch の操作、EmbeddedPlay のケース、SceneRenderer の初期化・各 Frame の記録と完了待ち |
+| workflow.csv | 集計時点で完了した Job と Step の試行番号、成否、UTC 開始・終了時刻、秒数 |
+
+各組の中間 CSV は `test-data-<組名>` に 1 日間保存し、再実行した組だけ置き換える。
+試験開始前の失敗などで JUnit がない組は試験別集計に含まれない。Job の成否は workflow.csv で確認する。
+Job と Step、試験と内部区間はそれぞれ包含関係にあり、並列 Job の時間も含めて単純合計しない。
+SceneRenderer の記録区間は CPU から観測した時間で、内部の待機も含み得る。
+
+ローカルで試験の分担だけを確認するには、試験を登録した Build Tree に対して次を実行する。
+
+```powershell
+$plan = ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Plan
+$plan.Assignments.Values | Group-Object
+```
 
 本番 Authenticode 署名と配布サイトは後続 M12 の対象。Manifest 署名と Windows 実行 File の証明書は別の仕組み。
 

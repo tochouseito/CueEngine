@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 4.2)
 
+# 失敗を期待する試験もあるため、結果の判定は呼び出し側に残し、各 Build の経過時間だけを記録する
+function(build_test_app a_phase a_target)
+    string(TIMESTAMP start "%s%f" UTC)
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
+        --target "${a_target}" RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError ${ARGN})
+    string(TIMESTAMP finish "%s%f" UTC)
+    math(EXPR elapsed "(${finish} - ${start}) / 1000")
+    message(STATUS "CueTestPhase ${a_phase} ${elapsed} ms")
+    return(PROPAGATE taskResult taskOutput taskError)
+endfunction()
+
 # Engine の通常 Build と競合しない小さい Host Fixture で、静的 Link と配布処理だけを検証する
 foreach(taskKey IN ITEMS CUE_SOURCE_ROOT CUE_FIXTURE_ROOT CUE_GENERATOR CUE_CONFIGURATION CUE_DXC_RUNTIME_DIR CUE_ASSET_COOKER)
     if(NOT DEFINED ${taskKey} OR "${${taskKey}}" STREQUAL "")
@@ -129,8 +140,7 @@ file(WRITE "${taskLegacyOutput}/UserNote.txt" "Previous output must remain\n")
 if(EXISTS "${taskApp}/GamePackage.cuepackage")
     message(FATAL_ERROR "Configure incorrectly published a completed App")
 endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}" --target Cue.GameApp
-    RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(InitialBuild Cue.GameApp)
 if(NOT taskResult EQUAL 0)
     message(FATAL_ERROR "Game App static build failed: ${taskOutput}\n${taskError}")
 endif()
@@ -246,8 +256,7 @@ foreach(taskKind IN ITEMS Scene Shader Include Material)
     else()
         file(WRITE "${taskInclude}" "#define CUE_FIXTURE_SCALE 0.6\n")
     endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-        --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+    build_test_app("Change${taskKind}" Cue.GameApp)
     string(REGEX MATCHALL "Cue App package:" taskPublications "${taskOutput}")
     list(LENGTH taskPublications taskCount)
     if(NOT taskResult EQUAL 0 OR NOT taskCount EQUAL 1)
@@ -295,8 +304,7 @@ foreach(taskFile IN ITEMS GameStartup.cueapp GamePackage.cuepackage InputSetting
     endif()
 endforeach()
 file(WRITE "${taskInputFile}" "formatVersion=1\nSpace=Enter,1,0\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(ChangeInput Cue.GameApp)
 file(READ "${taskApp}/InputSettings.cueinput" taskPackagedInput)
 file(READ "${taskStagedApp}/InputSettings.cueinput" taskDebugInput)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
@@ -306,8 +314,7 @@ if(NOT taskResult EQUAL 0 OR NOT taskPackagedInput STREQUAL "formatVersion=1\nSp
 endif()
 # Runtime が読めない設定で、前回正常に起動できた製品と F5 の設定を上書きしない
 file(WRITE "${taskInputFile}" "formatVersion=2\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RejectInvalidInput Cue.GameApp)
 file(READ "${taskApp}/InputSettings.cueinput" taskAfterInvalidInput)
 file(READ "${taskStagedApp}/InputSettings.cueinput" taskAfterInvalidDebugInput)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
@@ -317,14 +324,12 @@ if(taskResult EQUAL 0 OR NOT "${taskOutput}${taskError}" MATCHES "InputSettings.
     message(FATAL_ERROR "Invalid InputManager settings were not rejected safely: ${taskOutput}\n${taskError}")
 endif()
 file(REMOVE "${taskInputFile}")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RemoveInput Cue.GameApp)
 if(NOT taskResult EQUAL 0 OR EXISTS "${taskApp}/InputSettings.cueinput"
    OR EXISTS "${taskStagedApp}/InputSettings.cueinput")
     message(FATAL_ERROR "Removing project InputManager settings left old settings in the App: ${taskOutput}\n${taskError}")
 endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Unchanged Cue.GameApp)
 if(NOT taskResult EQUAL 0 OR taskOutput MATCHES "Cue App package:"
    OR NOT taskOutput MATCHES "Shader Cook: 0 compiled, ${taskExpectedShaders} reused")
     message(FATAL_ERROR "Unchanged App inputs caused another publication: ${taskOutput}\n${taskError}")
@@ -332,8 +337,7 @@ endif()
 # Shader Cook で失敗しても、その前に完成した App と Pack を維持する
 file(READ "${taskInclude}" taskValidInclude)
 file(APPEND "${taskInclude}" "\n#error Simulated shader cook failure\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError TIMEOUT 25)
+build_test_app(RejectInvalidShader Cue.GameApp TIMEOUT 25)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
 if(NOT taskResult MATCHES "^[1-9][0-9]*$" OR NOT EXISTS "${taskApp}/GamePackage.cuepackage"
    OR NOT taskPreservedPack STREQUAL taskOldPack
@@ -342,8 +346,7 @@ if(NOT taskResult MATCHES "^[1-9][0-9]*$" OR NOT EXISTS "${taskApp}/GamePackage.
 endif()
 file(WRITE "${taskInclude}" "${taskValidInclude}")
 # 既存 Editor 成果物の Manifest を用意し、App の再 Build が Static を更新する状況を作る
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameProjectBuild RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(GameProjectBuild Cue.GameProjectBuild)
 if(NOT taskResult EQUAL 0)
     message(FATAL_ERROR "Game module fixture build failed: ${taskOutput}\n${taskError}")
 endif()
@@ -374,8 +377,7 @@ if(CUE_CONFIGURATION STREQUAL "Release")
     endforeach()
 endif()
 file(WRITE "${taskApp}/UserNote.txt" "User file must remain\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameAppPackage RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Package Cue.GameAppPackage)
 if(NOT taskResult EQUAL 0)
     message(FATAL_ERROR "Game App repackaging failed: ${taskOutput}\n${taskError}")
 endif()
@@ -416,8 +418,7 @@ file(READ "${taskEngine}/Main.cpp" taskValidMain)
 file(APPEND "${taskEngine}/Main.cpp" "\n#error Simulated failure after cook\n")
 file(WRITE "${taskScene}"
     "formatVersion=22\nsceneId=f949fddd-d27b-4fd4-9ebe-48a220f7ff42\nname=After failed link\n${taskSceneAssets}")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RejectCompileError Cue.GameApp)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPreservedPack)
 if(taskResult EQUAL 0 OR EXISTS "${taskStagedApp}/GamePackage.cuepackage"
    OR NOT EXISTS "${taskApp}/GamePackage.cuepackage" OR NOT taskPreservedPack STREQUAL taskRebuiltPack)
@@ -427,15 +428,13 @@ file(WRITE "${taskEngine}/Main.cpp" "${taskValidMain}")
 # Copy 途中の失敗では完成 Marker を残さない。Fixture 内の File だけを Directory に置き換えて再現する
 file(REMOVE "${taskApp}/Content/Assets.cuepak")
 file(MAKE_DIRECTORY "${taskApp}/Content/Assets.cuepak")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameAppPackage RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RejectBlockedCopy Cue.GameAppPackage)
 if(taskResult EQUAL 0 OR EXISTS "${taskApp}/GamePackage.cuepackage")
     message(FATAL_ERROR "Game App copy failure left a completed package marker")
 endif()
 # Directory は Fixture 内の別名へ移し、再帰削除を使わず再試行を確認する
 file(RENAME "${taskApp}/Content/Assets.cuepak" "${taskApp}/Content/BlockedPackDirectory")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameAppPackage RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RetryCopy Cue.GameAppPackage)
 if(NOT taskResult EQUAL 0 OR NOT EXISTS "${taskApp}/GamePackage.cuepackage")
     message(FATAL_ERROR "Game App publication could not recover after a copy failure: ${taskOutput}\n${taskError}")
 endif()
@@ -455,8 +454,7 @@ set(taskAppSettings "${taskGame}/AppBuildSettings.cueappsettings")
 set(taskTitle "4344_おきどころダンジョン; $<literal title>")
 set(taskExe "4344_おきどころダンジョン")
 file(WRITE "${taskAppSettings}" "formatVersion=1\nwindowTitle=${taskTitle}\nexecutableName=${taskExe}\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RenameApp Cue.GameApp)
 if(NOT taskResult EQUAL 0 OR EXISTS "${taskApp}/123Game.exe"
    OR NOT EXISTS "${taskApp}/${taskExe}.exe" OR NOT EXISTS "${taskStagedExecutable}")
     message(FATAL_ERROR "Custom executable publication failed: ${taskOutput}\n${taskError}")
@@ -480,8 +478,7 @@ set(taskPostProcess "1,-2.1,0.75,1,0,5,0,0,0,0,0,0,0,0.4,0.2,0,0.1,35,0,0,0,0,0,
 file(WRITE "${taskAppSettings}"
     "formatVersion=6\nwindowTitle=${taskTitle}\nexecutableName=${taskExe}\nstreamingGpuTextureMiB=384\nlightingMode=deferred\n"
     "useScreenEdgeLod=true\nuseBillboardLod=false\nvignette=true\npostProcess=${taskPostProcess}\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Graphics Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskBudgetStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedBudgetStartup)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPackAfterBudget)
@@ -500,8 +497,7 @@ string(APPEND taskScaledPost ",0.85,0.6,12.5,1")
 file(READ "${taskAppSettings}" taskSettingsText)
 string(REPLACE "${taskPostProcess}" "${taskScaledPost}" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Resolution Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskScaledStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedScaledStartup)
 string(FIND "${taskScaledStartup}" "postProcess=${taskScaledPost}\n" taskScaledPosition)
@@ -514,8 +510,7 @@ string(REGEX REPLACE "^2," "3," taskQualityPost "${taskScaledPost}")
 string(APPEND taskQualityPost ",1.25,75,0.78,0.5,0.2")
 string(REPLACE "${taskScaledPost}" "${taskQualityPost}" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Quality Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskQualityStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedQualityStartup)
 string(FIND "${taskQualityStartup}" "postProcess=${taskQualityPost}\n" taskQualityPosition)
@@ -528,8 +523,7 @@ string(REGEX REPLACE "^3," "4," taskWeatherPost "${taskQualityPost}")
 string(APPEND taskWeatherPost ",5,20,40,1,0.1,2,0.2,1,0.99,120,60,0,0,250,0,0.59,0.72,0.84,1,0.6,0.8,0.7,-2,0.6,0.6,1,1,2,1")
 string(REPLACE "${taskQualityPost}" "${taskWeatherPost}" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Weather Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskWeatherStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedWeatherStartup)
 string(FIND "${taskWeatherStartup}" "postProcess=${taskWeatherPost}\n" taskWeatherPosition)
@@ -544,8 +538,7 @@ string(REPLACE "${taskWeatherPost}" "${taskSolarPost}" taskSettingsText "${taskS
 string(REPLACE "formatVersion=6" "formatVersion=7" taskSettingsText "${taskSettingsText}")
 set(taskDisplay "1920,1080,120,2,1,144,16,10,1,0")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(Display Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskDisplayStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedDisplayStartup)
 string(FIND "${taskDisplayStartup}" "postProcess=${taskSolarPost}\n" taskSolarPosition)
@@ -559,8 +552,7 @@ endif()
 string(REPLACE "formatVersion=7" "formatVersion=8" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n"
      "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\nsceneResources=0,512,0\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(StreamingBudget Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskStreamingStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedStreamingStartup)
 if(NOT taskResult EQUAL 0 OR NOT taskStreamingStartup MATCHES "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\n"
@@ -573,8 +565,7 @@ endif()
 # 未管理の同名ファイルと衝突したら、旧配布物とその完成マーカーを維持する
 file(WRITE "${taskApp}/UserGame.exe" "Unowned file\n")
 file(WRITE "${taskAppSettings}" "formatVersion=1\nwindowTitle=\nexecutableName=UserGame\n")
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
-    --target Cue.GameApp RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+build_test_app(RejectNameConflict Cue.GameApp)
 file(READ "${taskApp}/UserGame.exe" taskUserPayload)
 if(taskResult EQUAL 0 OR NOT taskUserPayload STREQUAL "Unowned file\n"
    OR NOT EXISTS "${taskApp}/GamePackage.cuepackage" OR NOT EXISTS "${taskApp}/${taskExe}.exe")

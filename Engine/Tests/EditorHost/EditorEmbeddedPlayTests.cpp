@@ -19,6 +19,7 @@
 #include "../../Source/EditorHost/Private/PlayVisuals.h"
 #include "../Support/RotateCubeCamera.h"
 #include "../Support/TemporaryFiles.h"
+#include "../Support/TestPhase.h"
 
 namespace
 {
@@ -372,6 +373,7 @@ int test_decal_play(const cue::Path &a_executable, const cue::Path &a_module)
 /// @brief 実 DLL が要求を解放した後も、Play から届く ID で親が二次元画像を復元し、解除を観測できる
 int test_texture_play(const cue::Path &a_executable, const cue::Path &a_module)
 {
+    const cue::tests::TestPhase phase("TexturePlay");
     constexpr std::string_view k_textureId = "7a3a1152-2731-4c41-a283-1357d83f31ed";
     constexpr std::string_view k_scriptId = "6c78eb99-aee8-4602-9fba-66fa96080f99";
     cue::tests::TemporaryFiles fixture;
@@ -528,8 +530,15 @@ int main(int a_count, char **a_arguments)
     {
         return failed;
     }
-    for (const double mode : {6, 4, 5, 7})
+    struct PlayCase
     {
+        double mode;
+        const char *name;
+    };
+    constexpr PlayCase k_cases[] = {{6, "LiveEdit"}, {4, "CrashRecovery"}, {5, "HangRecovery"}, {7, "ChildStop"}};
+    for (const auto &[mode, name] : k_cases)
+    {
+        const cue::tests::TestPhase phase(name);
         std::fprintf(stderr, "Embedded Play mode %.0f\n", mode);
         if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), mode, useHardware))
         {

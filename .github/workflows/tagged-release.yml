@@ -78,7 +78,7 @@ jobs:
           dotnet run --project Tools/CueHub.UiTests/CueHub.UiTests.csproj -c Release --no-restore
           if ($LASTEXITCODE -ne 0) { throw 'Hub UI tests failed' }
       - name: Check the release test partitions
-        run: ./Tools/Packaging/Scripts/ReleaseTestPlanTests.ps1
+        run: pwsh -NoProfile -File Tools/Packaging/Scripts/ReleaseTestPlanTests.ps1
 
   dependencies:
     needs: validate
@@ -144,7 +144,8 @@ jobs:
         id: plan
         run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Plan
       # CMakeCache と絶対 Path を含む CTest 設定は渡さず、実行に使う File に限定する
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload shared hosts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hosts-${{ needs.validate.outputs.commit }}
           path: |
@@ -158,7 +159,8 @@ jobs:
           compression-level: 1
           retention-days: 1
           overwrite: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload regression binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: regression-${{ needs.validate.outputs.commit }}
           path: |
@@ -193,26 +195,29 @@ jobs:
           artifact: dependencies-${{ needs.validate.outputs.commit }}
       - name: Regenerate CTest paths on this runner
         run: cmake --preset windows-vs2026 -DBUILD_TESTING=ON
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download shared hosts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hosts-${{ needs.validate.outputs.commit }}
           path: out/build/windows-vs2026
           digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.group == 'regression'
+      - name: Download regression binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: startsWith(matrix.group, 'regression-')
         with:
           name: regression-${{ needs.validate.outputs.commit }}
           path: out/build/windows-vs2026
           digest-mismatch: error
       # RotateCube の各 Runner は今回の署名前 SDK を使い、同じ Release 実装を再コンパイルしない
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.group != 'regression'
+      - name: Download the candidate SDK for RotateCube
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: "!startsWith(matrix.group, 'regression-')"
         with:
           name: sdk-${{ needs.validate.outputs.commit }}
           path: out/release
           digest-mismatch: error
       - name: Verify and extract the candidate SDK for App tests
-        if: matrix.group != 'regression'
+        if: "!startsWith(matrix.group, 'regression-')"
         env:
           MANIFEST_HASH: ${{ needs.sdk.outputs.manifest }}
           BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
@@ -226,6 +231,16 @@ jobs:
           GROUP: ${{ matrix.group }}
           SUITE: ${{ needs.debug.outputs.suite }}
         run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Group $env:GROUP -ExpectedSuite $env:SUITE
+      # 再実行時は該当する組の計測だけ置き換え、未再実行の組と一緒に集計できるようにする
+      - name: Save test timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-data-${{ matrix.group }}
+          path: out/build/windows-vs2026/release-timings/${{ matrix.group }}/*.csv
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
 
   sdk:
     needs: [validate, dependencies]
@@ -326,6 +341,46 @@ jobs:
         run: |
           $keyFile = Join-Path $env:RUNNER_TEMP 'cue-signing.pem'
           if (Test-Path -LiteralPath $keyFile) { Remove-Item -LiteralPath $keyFile -Force }
+
+  # 公開の成否にかかわらず、完了した Job と Step の時刻を記録する。署名鍵は扱わない
+  timings:
+    needs: [validate, test, release]
+    if: "!cancelled() && needs.validate.outputs.product == 'engine'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.commit }}
+          sparse-checkout: Tools/Packaging/Scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-data-*
+          path: out/test-data
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Summarize tests and workflow stages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?filter=all&per_page=100"
+          $response = gh api --paginate --slurp $endpoint
+          if ($LASTEXITCODE) { throw 'Cannot read workflow timings' }
+          $pages = $response | ConvertFrom-Json
+          ./Tools/Packaging/Scripts/Merge-ReleaseTestTimings.ps1 -Jobs $pages.jobs -InputDirectory out/test-data -Destination out/timings
+      - name: Save release timing report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-timings-${{ env.CUE_RELEASE_TAG }}-${{ github.run_attempt }}
+          path: out/timings/*.csv
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
 
   refresh-downloads:
     needs: release

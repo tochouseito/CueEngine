@@ -16,6 +16,7 @@
 #include "../Scene/SceneFixtures.h"
 #include "../Support/FileSystemProbe.h"
 #include "../Support/TemporaryFiles.h"
+#include "../Support/TestPhase.h"
 
 namespace
 {
@@ -201,6 +202,7 @@ bool step_frames(cue::EditorHost &a_host, unsigned a_count = 6)
 /// @brief 未選択から複数 Project を再読込し、失敗・Busy・旧 Build の失効を確認する
 int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
 {
+    const cue::tests::TestPhase phase(a_useWorkers ? "Workers.Switch" : "Single.Switch");
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated && fixture.files);
     auto &files = *fixture.files;
@@ -364,6 +366,8 @@ int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
 /// @brief 未保存の旧 Document を保存・破棄・取消した場合だけ切替が進むことを確認する
 int test_dirty_document(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers, bool a_shouldSave)
 {
+    const cue::tests::TestPhase phase(a_useWorkers ? (a_shouldSave ? "Workers.Save" : "Workers.Discard")
+                                                   : (a_shouldSave ? "Single.Save" : "Single.Discard"));
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated && fixture.files);
     auto &files = *fixture.files;
@@ -428,6 +432,7 @@ int test_dirty_document(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers
 /// @brief 外部 Checkout で未保存確認を取り消し、切替先を保存せずに読み込む
 int test_git_checkout(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
 {
+    const cue::tests::TestPhase phase(a_useWorkers ? "Workers.Checkout" : "Single.Checkout");
     cue::tests::TemporaryFiles fixture;
     CHECK(fixture.isCreated && fixture.files);
     auto &files = *fixture.files;
