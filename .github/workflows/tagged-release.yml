@@ -139,7 +139,16 @@ jobs:
         with:
           artifact: dependencies-${{ needs.validate.outputs.commit }}
       - name: Build the Debug test suite once
-        run: ./scripts/codex_build.ps1 -AllTests
+        # Project 間と /MP の二重並列で負荷が膨らまないよう、全 Project でコンパイル枠を共有する
+        env:
+          UseMultiToolTask: 'true'
+          EnforceProcessCountAcrossBuilds: 'true'
+        run: |
+          $workers = [Math]::Min(4, [Environment]::ProcessorCount)
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = $workers
+          $env:MultiProcMaxCount = $workers
+          Write-Host "Debug regression build: $workers MSBuild nodes, $workers shared compiler slots"
+          ./scripts/codex_build.ps1 -AllTests
       - name: Partition the registered CTest suite
         id: plan
         run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Plan
@@ -230,6 +239,8 @@ jobs:
         env:
           GROUP: ${{ matrix.group }}
           SUITE: ${{ needs.debug.outputs.suite }}
+          # この組の WARP 試験だけで使う。別の配布候補や再実行とは共有せず、成果物にも含めない
+          CUE_TEST_WARP_CACHE: ${{ runner.temp }}/cue-warp-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
         run: ./Tools/Packaging/Scripts/Invoke-ReleaseTests.ps1 -Group $env:GROUP -ExpectedSuite $env:SUITE
       # 再実行時は該当する組の計測だけ置き換え、未再実行の組と一緒に集計できるようにする
       - name: Save test timings

@@ -92,15 +92,23 @@ GitHub Actions は別 Tag のキャッシュを参照できないため、既定
 
 ### 回帰試験の分担と計測
 
+公開用の Debug ビルドは、Runner の論理 CPU 数と 4 の小さい方を上限に独立した Project を並列ビルドする。
+MSBuild の MultiToolTask でコンパイル枠を Project 間で共有する。この指定は Debug のビルド Step 内に限定する。
+
 試験の登録元は CTest とし、[Invoke-ReleaseTests.ps1](Scripts/Invoke-ReleaseTests.ps1) が試験名から次の順で分担を決める。
 試験番号や件数には依存しない。Fixture を含む依存先が別の組に入ると計画時に失敗する。
 
 | 組 | 分担 |
 |---|---|
-| regression-views | DX12 の PostProcess、DebugViews、Filter 系、EffectParticles |
+| regression-views | DX12 の PostProcess、DebugViews、Filter 系（下記 2 試験を除く）、EffectParticles |
 | regression-renderer | その他の Renderer と Assets |
 | regression-build | Project と Script |
-| regression-editor | Editor、EditorHost など、RotateCube を除く残りすべて |
+| regression-editor | DX12 の FilterModern と FilterMesh、Editor、EditorHost など、RotateCube を除く残りすべて |
+
+公開試験の `CueDX12SceneRendererTests` は、WARP 指定時だけ同じ組の先行試験が保存した DXIL を再利用する。
+`CUE_TEST_WARP_CACHE` に Runner の一時領域内の実行・試行・組ごとの絶対 Path を渡す。
+初回、入力の変更時や Cache の読み込み失敗時は DXC で生成する。PSO と描画結果は試験ごとに作り直す。
+通常のローカル実行は未指定のため、試験間で Cache を共有しない。
 
 Engine の公開後または失敗時に `timings` Job が Actions の Summary に組別の結果と所要時間の上位 10 件を表示する。
 `release-timings-<Tag>-<試行番号>` Artifact を 30 日間保存する。公開用 SDK には含めない。
@@ -114,7 +122,8 @@ Engine の公開後または失敗時に `timings` Job が Actions の Summary �
 各組の中間 CSV は `test-data-<組名>` に 1 日間保存し、再実行した組だけ置き換える。
 試験開始前の失敗などで JUnit がない組は試験別集計に含まれない。Job の成否は workflow.csv で確認する。
 Job と Step、試験と内部区間はそれぞれ包含関係にあり、並列 Job の時間も含めて単純合計しない。
-SceneRenderer の記録区間は CPU から観測した時間で、内部の待機も含み得る。
+SceneRenderer の `InitialGraph.DXC` と `InitialGraph.PSO` は初期 Graph 準備時点の累積値であり、
+初期化時間に加算しない。記録区間は CPU から観測した時間で、内部の待機も含み得る。
 
 ローカルで試験の分担だけを確認するには、試験を登録した Build Tree に対して次を実行する。
 

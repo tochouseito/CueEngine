@@ -6,6 +6,7 @@ $root = Join-Path $PSScriptRoot ('../../../out/release-plan-tests/' + [guid]::Ne
 $definition = Join-Path $root 'CTestTestfile.cmake'
 $pwsh = (Get-Process -Id $PID).Path.Replace('\', '/')
 $tests = @('Cue.NewModule', 'Cue.Audio.Endpoints', 'Cue.Renderer.DX12.FilterViews', 'Cue.Renderer.DX12.SceneRenderer',
+    'Cue.Renderer.DX12.FilterModern', 'Cue.Renderer.DX12.FilterMesh',
     'Cue.Assets.MaterialGraph', 'Cue.Assets.MaterialGraph.Dxc', 'Cue.Project.GameAppCMake', 'Cue.Script.Play',
     'Cue.RotateCube.Sample', 'Cue.RotateCube.CueRuntime',
     'Cue.RotateCube.CueRuntimeAuthoring', 'Cue.RotateCube.CueRuntimeTables')
@@ -13,6 +14,8 @@ $trace = Join-Path $root 'trace.txt'
 @(
     '[0 ms] SceneRenderer test=18 frame=0 preparing initial graph, shaders and pipelines'
     '[70 ms] SceneRenderer test=18 frame=0 initial graph ready'
+    'CueTestPhase InitialGraph.DXC 0 ms'
+    'CueTestPhase InitialGraph.PSO 12 ms'
     '[80 ms] SceneRenderer test=18 frame=0 record and submit'
     '[100 ms] SceneRenderer test=18 frame=0 wait for completion'
     '[103 ms] SceneRenderer test=18 frame=0 completed'
@@ -37,6 +40,8 @@ $fixture | Set-Content -LiteralPath $definition -Encoding utf8NoBOM
 $plan = & $runner -BuildDirectory $root -Plan
 if ($plan.Groups.Count -ne 8 -or $plan.Total -ne $tests.Count) { throw 'Unexpected partition size' }
 if ($plan.Assignments['Cue.NewModule'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Renderer.DX12.FilterModern'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Renderer.DX12.FilterMesh'] -cne 'regression-editor' -or
     $plan.Assignments['Cue.Renderer.DX12.FilterViews'] -cne 'regression-views' -or
     $plan.Assignments['Cue.Renderer.DX12.SceneRenderer'] -cne 'regression-renderer' -or
     $plan.Assignments['Cue.Assets.MaterialGraph.Dxc'] -cne 'regression-renderer' -or
@@ -79,6 +84,8 @@ $workflow = @(Import-Csv "$report/workflow.csv")
 if ($workflow.Count -ne 2 -or $workflow[0].Seconds -ne 30 -or $workflow[1].Seconds -ne 18) { throw 'Job timings differ' }
 $phases = @(Import-Csv "$report/phases.csv")
 if (@($phases | Where-Object Phase -eq CTest).Count -ne 8 -or
+    ($phases | Where-Object Phase -eq InitialGraph.DXC).Seconds -cne '0' -or
+    ($phases | Where-Object Phase -eq InitialGraph.PSO).Seconds -cne '0.012' -or
     ($phases | Where-Object Phase -eq InitialBuild).Seconds -ne '1.52' -or
     ($phases | Where-Object { $_.Frame -eq '1' -and $_.Phase -eq 'wait for completion' }).Seconds -ne '0.004' -or
     (Select-String -Path "$report/*.csv" -SimpleMatch 'noisy output')) { throw 'Incorrect phase extraction' }

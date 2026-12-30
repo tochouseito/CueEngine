@@ -20,7 +20,7 @@ if (!$names.Count -or ($names | Group-Object -CaseSensitive | Where-Object Count
 {
     throw 'CTest plan is empty or contains duplicate names'
 }
-# Preview 63 / 64 の所要時間で分担する。新しい通常試験は必ず最後の組へ入れる
+# Preview 65 の実測を基に分担する。新しい通常試験は必ず最後の組へ入れる
 $groups = [ordered]@{}
 $assignments = @{}
 foreach ($name in $names)
@@ -28,6 +28,11 @@ foreach ($name in $names)
     if ($name -cmatch '^Cue\.RotateCube\.([A-Za-z0-9_]+)$')
     {
         $key = $Matches[1]
+    }
+    elseif ($name -cmatch '^Cue\.Renderer\.DX12\.(FilterModern|FilterMesh)$')
+    {
+        # 2 経路で同じ Shader を再利用できるよう、余裕のある Editor 組にまとめて移す
+        $key = 'regression-editor'
     }
     elseif ($name -cmatch '^Cue\.Renderer\.DX12\.(PostProcess|DebugViews|Filter.*|EffectParticles)$')
     {

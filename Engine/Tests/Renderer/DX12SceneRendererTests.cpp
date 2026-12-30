@@ -18,11 +18,13 @@
 #include <set>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <Windows.h>
 #include <d3d12sdklayers.h>
 
 #include <Assets/AssetCatalog.h>
@@ -4440,6 +4442,25 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     auto backend = backendResult.take_value();
     auto *device = dynamic_cast<cue::dx12::DX12RenderDevice *>(backend->get_render_device());
     CHECK(device);
+    auto &pipelines = backend->get_resource_context()->get_pipeline_manager();
+    // 公開試験の同じ組でだけ DXIL を再利用する。PSO は毎回生成し、各経路の検証を保つ
+    if (a_adapter == cue::dx12::AdapterSelection::Warp)
+    {
+        constexpr auto k_cacheVariable = L"CUE_TEST_WARP_CACHE";
+        const auto size = GetEnvironmentVariableW(k_cacheVariable, nullptr, 0);
+        if (size > 1)
+        {
+            std::wstring directory(size, L'\0');
+            const auto length = GetEnvironmentVariableW(k_cacheVariable, directory.data(), size);
+            CHECK(length > 0 && length < size);
+            directory.resize(length);
+            auto text = cue::utf16_to_utf8(directory);
+            CHECK(text.has_value());
+            auto path = cue::Path::create(*text.try_value());
+            CHECK(path.has_value() && path.try_value()->is_absolute());
+            pipelines.enable_shader_cache(*device, *path.try_value());
+        }
+    }
     {
         auto info = device->query_info();
         CHECK(info.has_value());
@@ -4580,6 +4601,11 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
         }
     }
     progress("initial graph ready");
+    const auto initialCache = pipelines.cache_stats();
+    std::fprintf(stderr, "CueTestPhase InitialGraph.DXC %llu ms\nCueTestPhase InitialGraph.PSO %llu ms\n",
+                 initialCache.shaderCompileNanoseconds / 1000000ULL, initialCache.creationNanoseconds / 1000000ULL);
+    std::fprintf(stderr, "Initial graph DXIL hits=%llu compiles=%llu\n", initialCache.shaderDiskHits,
+                 initialCache.shaderCompilations);
     auto record = [&](std::uint64_t a_frame) -> bool
     {
         // FrameController を通らない試験でも EffectWork と GPU Pass に同じ論理 Frame を与える
