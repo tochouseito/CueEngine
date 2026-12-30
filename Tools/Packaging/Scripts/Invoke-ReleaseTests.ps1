@@ -20,7 +20,7 @@ if (!$names.Count -or ($names | Group-Object -CaseSensitive | Where-Object Count
 {
     throw 'CTest plan is empty or contains duplicate names'
 }
-# Preview 65 の実測を基に分担する。新しい通常試験は必ず最後の組へ入れる
+# Preview 66 の試験時間と Editor 起動の短縮を考慮し、全 Runner で同じ試験名から分担を決める
 $groups = [ordered]@{}
 $assignments = @{}
 foreach ($name in $names)
@@ -29,22 +29,24 @@ foreach ($name in $names)
     {
         $key = $Matches[1]
     }
-    elseif ($name -cmatch '^Cue\.Renderer\.DX12\.(FilterModern|FilterMesh)$')
+    elseif ($name -ceq 'Cue.Renderer.DX12.FilterMesh')
     {
-        # 2 経路で同じ Shader を再利用できるよう、余裕のある Editor 組にまとめて移す
+        # Editor の WARP 試験と DXIL を共有し、重い Filter 試験が一組に集中するのを防ぐ
         $key = 'regression-editor'
     }
-    elseif ($name -cmatch '^Cue\.Renderer\.DX12\.(PostProcess|DebugViews|Filter.*|EffectParticles)$')
+    elseif ($name -cmatch '^Cue\.Renderer\.DX12\.(PostProcess|DebugViews|Filter.*|EffectParticles|GameUiResolution)$')
     {
         $key = 'regression-views'
+    }
+    elseif ($name -cmatch '^Cue\.(Project|Script)\.' -or
+            $name -cin @('Cue.Assets.PackagePlan', 'Cue.Scene.PrefabPack', 'Cue.Editor.GameBuild'))
+    {
+        # モジュールをまたぐ製品 App のパッケージ試験もビルド組で実行する
+        $key = 'regression-build'
     }
     elseif ($name -cmatch '^Cue\.(Renderer|Assets)\.')
     {
         $key = 'regression-renderer'
-    }
-    elseif ($name -cmatch '^Cue\.(Project|Script)\.')
-    {
-        $key = 'regression-build'
     }
     else
     {

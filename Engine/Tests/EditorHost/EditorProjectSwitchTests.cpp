@@ -10,6 +10,7 @@
 #include <utility>
 
 #include <DX12/DX12Backend.h>
+#include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Project/Project.h>
 
@@ -17,6 +18,7 @@
 #include "../Support/FileSystemProbe.h"
 #include "../Support/TemporaryFiles.h"
 #include "../Support/TestPhase.h"
+#include "../Support/WarpShaderCache.h"
 
 namespace
 {
@@ -157,9 +159,33 @@ bool make_project(cue::IFileSystem &a_files, const cue::Path &a_root, std::strin
            write(a_files, joined(a_root, "Project.cueproj"), descriptor);
 }
 
+/// @brief 順に起動する Host の設定と累計を保持し、Device と PSO は各 Host に所有させる
+struct SwitchGraphics final
+{
+    cue::dx12::AdapterSelection adapter;
+    cue::Path shaderCache;
+    const cue::dx12::DX12PipelineManager *pipelines = nullptr;
+    cue::dx12::PipelineCacheStats totals{};
+
+    /// @brief Host が Backend を破棄する前に統計を回収し、次の起動に参照を持ち越さない
+    [[nodiscard]] cue::Result<void> shutdown(cue::EditorHost &a_host)
+    {
+        if (!pipelines)
+        {
+            return cue::Result<void>::failure({cue::ErrorCategory::InvalidState, "ProjectSwitch.no_pipeline_manager"});
+        }
+        const auto stats = pipelines->cache_stats();
+        pipelines = nullptr;
+        totals.shaderCompilations += stats.shaderCompilations;
+        totals.shaderDiskHits += stats.shaderDiskHits;
+        totals.shaderCompileNanoseconds += stats.shaderCompileNanoseconds;
+        totals.pipelineMisses += stats.pipelineMisses;
+        return a_host.shutdown();
+    }
+};
+
 /// @brief 外部入力・Logger 出力を分離し、選択した Adapter の Worker / Single 構成を同じ契約で作る
-cue::EditorHostConfig host_config(cue::tests::TemporaryFiles &a_fixture, bool a_useWorkers,
-                                  cue::dx12::AdapterSelection a_adapter,
+cue::EditorHostConfig host_config(cue::tests::TemporaryFiles &a_fixture, bool a_useWorkers, SwitchGraphics &a_graphics,
                                   std::unique_ptr<cue::IFileSystem> a_files)
 {
     cue::EditorHostConfig config;
@@ -174,13 +200,25 @@ cue::EditorHostConfig host_config(cue::tests::TemporaryFiles &a_fixture, bool a_
     config.logging.debugOutput = cue::DebugLogOutput::Disabled;
     config.storage.dataRootOverride = joined(a_fixture.root, "Data");
     config.storage.logsOverride = joined(a_fixture.root, "Logs");
-    config.storage.shaderCacheOverride = joined(a_fixture.root, "ShaderCache");
+    // 明示指定のある WARP 試験だけ DXIL を共有し、未指定時は従来の一時領域に閉じ込める
+    config.storage.shaderCacheOverride =
+        a_graphics.shaderCache.is_empty() ? joined(a_fixture.root, "ShaderCache") : a_graphics.shaderCache;
     config.storage.psoCacheOverride = joined(a_fixture.root, "PsoCache");
-    config.createBackend = [a_adapter](cue::IFileSystem *a_files, cue::Clock &a_clock)
+    config.createBackend = [&a_graphics](cue::IFileSystem *a_files, cue::Clock &a_clock)
     {
-        auto backend = cue::dx12::DX12Backend::create(a_adapter, {}, a_files, &a_clock);
-        return backend.has_value() ? cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value())
-                                   : cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
+        auto backend = cue::dx12::DX12Backend::create(a_graphics.adapter, {}, a_files, &a_clock);
+        if (!backend.has_value())
+        {
+            return cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
+        }
+        const auto *resources = (*backend.try_value())->get_resource_context();
+        if (!resources)
+        {
+            return cue::Result<std::unique_ptr<cue::IBackend>>::failure(
+                {cue::ErrorCategory::InvalidState, "ProjectSwitch.no_resource_context"});
+        }
+        a_graphics.pipelines = &resources->get_pipeline_manager();
+        return cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value());
     };
     return config;
 }
@@ -200,7 +238,7 @@ bool step_frames(cue::EditorHost &a_host, unsigned a_count = 6)
 }
 
 /// @brief 未選択から複数 Project を再読込し、失敗・Busy・旧 Build の失効を確認する
-int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
+int test_switching(SwitchGraphics &a_graphics, bool a_useWorkers)
 {
     const cue::tests::TestPhase phase(a_useWorkers ? "Workers.Switch" : "Single.Switch");
     cue::tests::TemporaryFiles fixture;
@@ -224,7 +262,7 @@ int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     auto *observedFiles = probe.get();
     auto builder = std::make_unique<BuildFixture>();
     auto *observedBuild = builder.get();
-    auto config = host_config(fixture, a_useWorkers, a_adapter, std::move(probe));
+    auto config = host_config(fixture, a_useWorkers, a_graphics, std::move(probe));
     config.gameBuildService = std::move(builder);
     cue::EditorHost host(std::move(config));
     CHECK(!host.request_open_project(first).has_value());
@@ -352,19 +390,19 @@ int test_switching(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     CHECK(write(files, joined(firstRoot, "Content/Scenes/Start.cuescene"), render_scene("Reloaded A")));
     CHECK(host.request_open_project(first).has_value() && step_frames(host));
     CHECK(host.scene()->descriptor().name == "Reloaded A");
-    CHECK(host.shutdown().has_value());
+    CHECK(a_graphics.shutdown(host).has_value());
     CHECK(!host.can_open_project() && !host.request_open_project(second).has_value());
-    auto reopenedConfig = host_config(fixture, a_useWorkers, a_adapter, nullptr);
+    auto reopenedConfig = host_config(fixture, a_useWorkers, a_graphics, nullptr);
     cue::EditorHost reopened(std::move(reopenedConfig));
     CHECK(reopened.initialize().has_value());
     CHECK(reopened.request_open_project(first).has_value() && step_frames(reopened));
     CHECK(reopened.game_configuration() == cue::GameBuildConfiguration::Debug);
-    CHECK(reopened.shutdown().has_value());
+    CHECK(a_graphics.shutdown(reopened).has_value());
     return 0;
 }
 
 /// @brief 未保存の旧 Document を保存・破棄・取消した場合だけ切替が進むことを確認する
-int test_dirty_document(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers, bool a_shouldSave)
+int test_dirty_document(SwitchGraphics &a_graphics, bool a_useWorkers, bool a_shouldSave)
 {
     const cue::tests::TestPhase phase(a_useWorkers ? (a_shouldSave ? "Workers.Save" : "Workers.Discard")
                                                    : (a_shouldSave ? "Single.Save" : "Single.Discard"));
@@ -383,7 +421,7 @@ int test_dirty_document(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers
     CHECK(project.has_value());
     auto probe = std::make_unique<cue::tests::FileSystemProbe>(files);
     auto *observedFiles = probe.get();
-    auto config = host_config(fixture, a_useWorkers, a_adapter, std::move(probe));
+    auto config = host_config(fixture, a_useWorkers, a_graphics, std::move(probe));
     config.project = project.take_value();
     // Scene を明示しない Library 起動は、新規で未保存だが保存先が既知の Document を用意する
     cue::EditorHost host(std::move(config));
@@ -425,12 +463,12 @@ int test_dirty_document(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers
         auto after = host.scene()->serialize();
         CHECK(after.has_value() && *after.try_value() == *before.try_value());
     }
-    CHECK(host.shutdown().has_value());
+    CHECK(a_graphics.shutdown(host).has_value());
     return 0;
 }
 
 /// @brief 外部 Checkout で未保存確認を取り消し、切替先を保存せずに読み込む
-int test_git_checkout(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
+int test_git_checkout(SwitchGraphics &a_graphics, bool a_useWorkers)
 {
     const cue::tests::TestPhase phase(a_useWorkers ? "Workers.Checkout" : "Single.Checkout");
     cue::tests::TemporaryFiles fixture;
@@ -452,7 +490,7 @@ int test_git_checkout(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     CHECK(project.has_value());
     auto probe = std::make_unique<cue::tests::FileSystemProbe>(files);
     auto *observed = probe.get();
-    auto config = host_config(fixture, a_useWorkers, a_adapter, std::move(probe));
+    auto config = host_config(fixture, a_useWorkers, a_graphics, std::move(probe));
     config.project = project.take_value();
     auto builder = std::make_unique<BuildFixture>();
     auto *observedBuild = builder.get();
@@ -486,7 +524,7 @@ int test_git_checkout(cue::dx12::AdapterSelection a_adapter, bool a_useWorkers)
     std::this_thread::sleep_for(std::chrono::milliseconds(260));
     CHECK(step_frames(host));
     CHECK(!host.scene() && host.can_open_project() && read(files, sceneFile) == "invalid scene\n");
-    CHECK(host.shutdown().has_value());
+    CHECK(a_graphics.shutdown(host).has_value());
     return 0;
 }
 } // namespace
@@ -497,15 +535,23 @@ int main(int a_count, char **a_args)
     // 既定の WARP 検証を維持し、実 GPU の再検証ではソフトウェアへの代替を許さない
     CHECK(a_count == 1 || (a_count == 2 && std::string_view(a_args[1]) == "--hardware"));
     const auto adapter = a_count == 2 ? cue::dx12::AdapterSelection::HardwareOnly : cue::dx12::AdapterSelection::Warp;
+    auto directory = cue::tests::warp_shader_cache_directory(adapter);
+    CHECK(directory.has_value());
+    SwitchGraphics graphics{adapter, directory.take_value()};
     for (const bool useWorkers : {false, true})
     {
         std::fprintf(stderr, "ProjectSwitch workers=%d switch\n", useWorkers);
-        CHECK(test_switching(adapter, useWorkers) == 0);
+        CHECK(test_switching(graphics, useWorkers) == 0);
         std::fprintf(stderr, "ProjectSwitch workers=%d save and discard\n", useWorkers);
-        CHECK(test_dirty_document(adapter, useWorkers, true) == 0);
-        CHECK(test_dirty_document(adapter, useWorkers, false) == 0);
+        CHECK(test_dirty_document(graphics, useWorkers, true) == 0);
+        CHECK(test_dirty_document(graphics, useWorkers, false) == 0);
         std::fprintf(stderr, "ProjectSwitch workers=%d checkout\n", useWorkers);
-        CHECK(test_git_checkout(adapter, useWorkers) == 0);
+        CHECK(test_git_checkout(graphics, useWorkers) == 0);
     }
+    // 時間は各操作の内数。再コンパイルと PSO 再生成を区別して記録する
+    const auto &stats = graphics.totals;
+    std::fprintf(stderr, "ProjectSwitch DXIL hits=%llu compiles=%llu PSO misses=%llu\n", stats.shaderDiskHits,
+                 stats.shaderCompilations, stats.pipelineMisses);
+    std::fprintf(stderr, "CueTestPhase ProjectSwitch.DXC %llu ms\n", stats.shaderCompileNanoseconds / 1000000ULL);
     return 0;
 }

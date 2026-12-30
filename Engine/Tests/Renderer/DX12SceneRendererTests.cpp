@@ -62,6 +62,7 @@
 
 #include "../Support/MeshOrderGeometry.h"
 #include "../Support/TemporaryFiles.h"
+#include "../Support/WarpShaderCache.h"
 #include "DX12ClusteredLights.h"
 #include "DX12SceneMaterials.h"
 
@@ -4444,22 +4445,11 @@ bool verify_scene_renderer(const cue::Path *a_projectFile, RendererTest a_test =
     CHECK(device);
     auto &pipelines = backend->get_resource_context()->get_pipeline_manager();
     // 公開試験の同じ組でだけ DXIL を再利用する。PSO は毎回生成し、各経路の検証を保つ
-    if (a_adapter == cue::dx12::AdapterSelection::Warp)
+    auto cacheDirectory = cue::tests::warp_shader_cache_directory(a_adapter);
+    CHECK(cacheDirectory.has_value());
+    if (!cacheDirectory.try_value()->is_empty())
     {
-        constexpr auto k_cacheVariable = L"CUE_TEST_WARP_CACHE";
-        const auto size = GetEnvironmentVariableW(k_cacheVariable, nullptr, 0);
-        if (size > 1)
-        {
-            std::wstring directory(size, L'\0');
-            const auto length = GetEnvironmentVariableW(k_cacheVariable, directory.data(), size);
-            CHECK(length > 0 && length < size);
-            directory.resize(length);
-            auto text = cue::utf16_to_utf8(directory);
-            CHECK(text.has_value());
-            auto path = cue::Path::create(*text.try_value());
-            CHECK(path.has_value() && path.try_value()->is_absolute());
-            pipelines.enable_shader_cache(*device, *path.try_value());
-        }
+        pipelines.enable_shader_cache(*device, *cacheDirectory.try_value());
     }
     {
         auto info = device->query_info();

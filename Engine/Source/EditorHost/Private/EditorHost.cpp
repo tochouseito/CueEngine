@@ -4081,6 +4081,21 @@ Result<void> EditorHost::request_play_transform(std::string_view a_objectId, con
     return requested.has_value() ? Result<void>::success() : Result<void>::failure(*requested.try_error());
 }
 
+Result<void> EditorHost::request_play_property(std::string_view a_objectId, std::string_view a_scriptInstanceId,
+                                               const ScriptPropertyValue &a_value)
+{
+    if (std::this_thread::get_id() != m_ownerId)
+    {
+        return Result<void>::failure({ErrorCategory::WrongThread, "EditorHost.play.owner_thread"});
+    }
+    if (!m_editing || !m_editing->play || m_isClosed)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.not_running"});
+    }
+    auto requested = m_editing->play->set_property(a_objectId, a_scriptInstanceId, a_value);
+    return requested.has_value() ? Result<void>::success() : Result<void>::failure(*requested.try_error());
+}
+
 void EditorHost::describe_project_scripts()
 {
     if (!m_editing)
@@ -5245,8 +5260,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             {
                 if (isPlaying)
                 {
-                    auto requested =
-                        editing.play->set_property(action.objectId, action.scriptInstanceId, action.property);
+                    auto requested = request_play_property(action.objectId, action.scriptInstanceId, action.property);
                     if (!requested.has_value())
                     {
                         auto error = *requested.try_error();

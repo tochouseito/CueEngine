@@ -166,6 +166,10 @@ class EditorHost final
     /// @brief 実行中 Object の姿勢を次の更新前に変更する。編集正本 / Undo は変更しない
     [[nodiscard]] Result<void> request_play_transform(std::string_view a_objectId,
                                                       const math::floatTransform &a_transform);
+    /// @brief Owner Thread から再生中の Script へ値の変更を予約する。成功は送信予約までを表す
+    /// 子からの確認応答を step で受けて Play 表示だけを更新し、編集正本と Undo は維持する
+    [[nodiscard]] Result<void> request_play_property(std::string_view a_objectId, std::string_view a_scriptInstanceId,
+                                                     const ScriptPropertyValue &a_value);
 
     /// @brief 選択対象を検証し、未保存なら ImGui 確認を予約する。Owner 専用、初期化後に呼ぶ
     /// 確認待ち・Build / Play / 製品の実行中は拒否する。保存前には外部 Process を開始しない

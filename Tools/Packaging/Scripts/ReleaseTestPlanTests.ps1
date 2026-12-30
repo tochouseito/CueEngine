@@ -6,7 +6,10 @@ $root = Join-Path $PSScriptRoot ('../../../out/release-plan-tests/' + [guid]::Ne
 $definition = Join-Path $root 'CTestTestfile.cmake'
 $pwsh = (Get-Process -Id $PID).Path.Replace('\', '/')
 $tests = @('Cue.NewModule', 'Cue.Audio.Endpoints', 'Cue.Renderer.DX12.FilterViews', 'Cue.Renderer.DX12.SceneRenderer',
-    'Cue.Renderer.DX12.FilterModern', 'Cue.Renderer.DX12.FilterMesh',
+    'Cue.Renderer.DX12.FilterModern', 'Cue.Renderer.DX12.FilterMesh', 'Cue.Editor.ProjectSwitch',
+    'Cue.Editor.MemoryPlay', 'Cue.Editor.EmbeddedPlay', 'Cue.Renderer.DX12.GameUiResolution',
+    'Cue.Assets.PackagePlan', 'Cue.Scene.PrefabPack', 'Cue.Editor.GameBuild',
+    'Cue.Renderer.DX12.FilterMeshExtra', 'Cue.Assets.PackagePlanExtra', 'Cue.Scene.Prefab',
     'Cue.Assets.MaterialGraph', 'Cue.Assets.MaterialGraph.Dxc', 'Cue.Project.GameAppCMake', 'Cue.Script.Play',
     'Cue.RotateCube.Sample', 'Cue.RotateCube.CueRuntime',
     'Cue.RotateCube.CueRuntimeAuthoring', 'Cue.RotateCube.CueRuntimeTables')
@@ -24,6 +27,22 @@ $trace = Join-Path $root 'trace.txt'
     '[111 ms] SceneRenderer test=18 frame=1 wait for completion'
     '[115 ms] SceneRenderer test=18 frame=1 completed'
 ) | Set-Content -LiteralPath $trace -Encoding utf8NoBOM
+@(
+    'ProjectSwitch DXIL hits=120 compiles=30 PSO misses=150'
+    'CueTestPhase ProjectSwitch.DXC 7125 ms'
+) | Set-Content -LiteralPath "$root/switch.txt" -Encoding utf8NoBOM
+@(
+    'LiveEditor DXIL hits=94 compiles=0 PSO misses=108'
+    'CueTestPhase LiveEditor.Initialize 2145 ms'
+    'CueTestPhase LiveEditor.FirstRender 13180 ms'
+    'CueTestPhase LiveEditor.Describe 13180 ms'
+    'CueTestPhase LiveEdit.FirstView 335 ms'
+) | Set-Content -LiteralPath "$root/live.txt" -Encoding utf8NoBOM
+@(
+    'RecoveryEditor DXIL hits=94 compiles=0 PSO misses=108'
+    'CueTestPhase RecoveryEditor.DXC 0 ms'
+    'CueTestPhase HangRecovery.Recovery 1510 ms'
+) | Set-Content -LiteralPath "$root/recovery.txt" -Encoding utf8NoBOM
 $fixture = @($tests | ForEach-Object {
     if ($_ -eq 'Cue.Audio.Endpoints')
     {
@@ -31,6 +50,9 @@ $fixture = @($tests | ForEach-Object {
         "set_tests_properties($_ PROPERTIES SKIP_RETURN_CODE 77)"
     }
     elseif ($_ -eq 'Cue.Renderer.DX12.FilterViews') { "add_test($_ cmake -E cat trace.txt)" }
+    elseif ($_ -eq 'Cue.Editor.ProjectSwitch') { "add_test($_ cmake -E cat switch.txt)" }
+    elseif ($_ -eq 'Cue.Editor.MemoryPlay') { "add_test($_ cmake -E cat live.txt)" }
+    elseif ($_ -eq 'Cue.Editor.EmbeddedPlay') { "add_test($_ cmake -E cat live.txt recovery.txt)" }
     elseif ($_ -eq 'Cue.Project.GameAppCMake') { "add_test($_ cmake -E echo `"-- CueTestPhase InitialBuild 1520 ms`")" }
     else { "add_test($_ cmake -E true)" }
 })
@@ -40,11 +62,21 @@ $fixture | Set-Content -LiteralPath $definition -Encoding utf8NoBOM
 $plan = & $runner -BuildDirectory $root -Plan
 if ($plan.Groups.Count -ne 8 -or $plan.Total -ne $tests.Count) { throw 'Unexpected partition size' }
 if ($plan.Assignments['Cue.NewModule'] -cne 'regression-editor' -or
-    $plan.Assignments['Cue.Renderer.DX12.FilterModern'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Editor.ProjectSwitch'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Editor.MemoryPlay'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Editor.EmbeddedPlay'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Scene.Prefab'] -cne 'regression-editor' -or
     $plan.Assignments['Cue.Renderer.DX12.FilterMesh'] -cne 'regression-editor' -or
+    $plan.Assignments['Cue.Renderer.DX12.FilterMeshExtra'] -cne 'regression-views' -or
+    $plan.Assignments['Cue.Renderer.DX12.FilterModern'] -cne 'regression-views' -or
     $plan.Assignments['Cue.Renderer.DX12.FilterViews'] -cne 'regression-views' -or
+    $plan.Assignments['Cue.Renderer.DX12.GameUiResolution'] -cne 'regression-views' -or
     $plan.Assignments['Cue.Renderer.DX12.SceneRenderer'] -cne 'regression-renderer' -or
     $plan.Assignments['Cue.Assets.MaterialGraph.Dxc'] -cne 'regression-renderer' -or
+    $plan.Assignments['Cue.Assets.PackagePlanExtra'] -cne 'regression-renderer' -or
+    $plan.Assignments['Cue.Assets.PackagePlan'] -cne 'regression-build' -or
+    $plan.Assignments['Cue.Scene.PrefabPack'] -cne 'regression-build' -or
+    $plan.Assignments['Cue.Editor.GameBuild'] -cne 'regression-build' -or
     $plan.Assignments['Cue.Project.GameAppCMake'] -cne 'regression-build' -or
     $plan.Assignments['Cue.Script.Play'] -cne 'regression-build') { throw 'Unexpected regression assignment' }
 foreach ($group in $plan.Groups)
@@ -80,10 +112,24 @@ finally { $env:GITHUB_STEP_SUMMARY = $previousSummary }
 $times = @(Import-Csv "$report/tests.csv")
 if ((Compare-Object $tests $times.Test -CaseSensitive) -or
     ($times | Where-Object Status -eq Skipped).Test -cne 'Cue.Audio.Endpoints') { throw 'Incomplete timings' }
+# 移動した試験も、実際に実行した組の時間として集計されることを確認する
+foreach ($entry in $times)
+{
+    if ($entry.Group -cne $plan.Assignments[$entry.Test]) { throw "Incorrect timing group: $($entry.Test)" }
+}
 $workflow = @(Import-Csv "$report/workflow.csv")
 if ($workflow.Count -ne 2 -or $workflow[0].Seconds -ne 30 -or $workflow[1].Seconds -ne 18) { throw 'Job timings differ' }
 $phases = @(Import-Csv "$report/phases.csv")
 if (@($phases | Where-Object Phase -eq CTest).Count -ne 8 -or
+    ($phases | Where-Object { $_.Test -eq 'Cue.Editor.ProjectSwitch' -and
+                              $_.Phase -eq 'ProjectSwitch.DXC' }).Seconds -cne '7.125' -or
+    ($phases | Where-Object { $_.Test -eq 'Cue.Editor.MemoryPlay' -and
+                              $_.Phase -eq 'LiveEditor.FirstRender' }).Seconds -cne '13.18' -or
+    ($phases | Where-Object { $_.Test -eq 'Cue.Editor.EmbeddedPlay' -and
+                              $_.Phase -eq 'LiveEditor.Describe' }).Seconds -cne '13.18' -or
+    ($phases | Where-Object { $_.Test -eq 'Cue.Editor.EmbeddedPlay' -and
+                              $_.Phase -eq 'HangRecovery.Recovery' }).Seconds -cne '1.51' -or
+    @($phases | Where-Object Phase -eq LiveEdit.FirstView).Count -ne 2 -or
     ($phases | Where-Object Phase -eq InitialGraph.DXC).Seconds -cne '0' -or
     ($phases | Where-Object Phase -eq InitialGraph.PSO).Seconds -cne '0.012' -or
     ($phases | Where-Object Phase -eq InitialBuild).Seconds -ne '1.52' -or

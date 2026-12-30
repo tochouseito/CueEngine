@@ -95,20 +95,37 @@ GitHub Actions は別 Tag のキャッシュを参照できないため、既定
 公開用の Debug ビルドは、Runner の論理 CPU 数と 4 の小さい方を上限に独立した Project を並列ビルドする。
 MSBuild の MultiToolTask でコンパイル枠を Project 間で共有する。この指定は Debug のビルド Step 内に限定する。
 
-試験の登録元は CTest とし、[Invoke-ReleaseTests.ps1](Scripts/Invoke-ReleaseTests.ps1) が試験名から次の順で分担を決める。
+試験の登録元は CTest とし、[Invoke-ReleaseTests.ps1](Scripts/Invoke-ReleaseTests.ps1) が試験名から分担を決める。
 試験番号や件数には依存しない。Fixture を含む依存先が別の組に入ると計画時に失敗する。
 
 | 組 | 分担 |
 |---|---|
-| regression-views | DX12 の PostProcess、DebugViews、Filter 系（下記 2 試験を除く）、EffectParticles |
-| regression-renderer | その他の Renderer と Assets |
-| regression-build | Project と Script |
-| regression-editor | DX12 の FilterModern と FilterMesh、Editor、EditorHost など、RotateCube を除く残りすべて |
+| regression-views | DX12 の PostProcess、DebugViews、Filter 系（FilterMesh を除く）、EffectParticles、GameUiResolution |
+| regression-build | Project と Script、Assets.PackagePlan、Scene.PrefabPack、Editor.GameBuild |
+| regression-renderer | 上記と DX12 の FilterMesh を除く Renderer と Assets |
+| regression-editor | DX12 の FilterMesh、Editor.ProjectSwitch、Editor.MemoryPlay、Editor.EmbeddedPlay など、RotateCube を除く残りすべて |
 
-公開試験の `CueDX12SceneRendererTests` は、WARP 指定時だけ同じ組の先行試験が保存した DXIL を再利用する。
+Preview 66 の試験別の時間と Editor の起動回数削減後の計測を基に、FilterModern は FilterViews と同じ組で実行する。
+FilterMesh は Editor 組に残し、後続の Editor 試験でも共通の Shader を再利用できるようにする。
+分担を見直すときは `tests.csv` の合計に加え、各組で最初に実行する試験の DXC 時間と `phases.csv` の CTest 時間も比較する。
+
+公開試験の `CueDX12SceneRendererTests`、`Cue.Editor.ProjectSwitch`、`Cue.Editor.MemoryPlay`、`Cue.Editor.EmbeddedPlay` は、
+WARP 指定時だけ同じ組の先行試験が保存した DXIL を再利用する。
 `CUE_TEST_WARP_CACHE` に Runner の一時領域内の実行・試行・組ごとの絶対 Path を渡す。
 初回、入力の変更時や Cache の読み込み失敗時は DXC で生成する。PSO と描画結果は試験ごとに作り直す。
-通常のローカル実行は未指定のため、試験間で Cache を共有しない。
+ProjectSwitch の各事例では、プロジェクトデータとログの一時領域を分離したまま Host を作り直す。
+通常のローカル実行では変数を設定せず、実 GPU の試験ではこの変数を無視する。
+Editor の上記 3 試験では DXIL の読込回数、コンパイル回数、PSO のキャッシュミス数を試験と Job のログに残す。
+`phases.csv` の `.DXC` は各操作に含まれるコンパイル時間の合計で、操作時間に加算しない。
+
+EmbeddedPlay の通常表示（LiveEditor）と障害系（RecoveryEditor）では表示設定が異なるため Editor を分ける。
+障害系では同じ Editor 上で毎回新しい PlayHost を起動し、初期状態から Inspector 経由で子だけに障害を指定する。
+各ケースで停止後の描画継続、子の表示の回収と未保存 Scene の一致を検査する。MemoryPlay は通常表示だけを独立して実行する。
+
+- `.Initialize` と `.Shutdown` は Editor の起動と停止にかかった時間。
+- `.FirstRender` と `.Describe` は初回 step の直前を共通の起点とし、それぞれ CPU の Render 完了と Script 情報取得の終了を観測するまでの時間。両者は重なる。GPU 完了時刻や子の実処理時間を直接表す値ではない。
+- `.FirstView` は Play 要求から最初の描画データ受信まで。`.Recovery` は障害の指定から子の回収と 3 回の描画継続を確認するまで。無応答の検査では停止要求前の 500 ms を含む。
+- `LiveEdit`、`CrashRecovery`、`HangRecovery`、`ChildStop` は各ケース全体で、上記の FirstView や Recovery を含む。Editor 自体の起動・停止は別計測に変更したため、旧版との比較には CTest の試験全体の時間を使う。
 
 Engine の公開後または失敗時に `timings` Job が Actions の Summary に組別の結果と所要時間の上位 10 件を表示する。
 `release-timings-<Tag>-<試行番号>` Artifact を 30 日間保存する。公開用 SDK には含めない。

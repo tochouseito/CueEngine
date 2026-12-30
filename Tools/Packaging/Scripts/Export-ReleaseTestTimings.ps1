@@ -57,6 +57,14 @@ function Get-CueTestPhases
         {
             New-CuePhase $test $Matches[1] $Matches[2]
         }
+        elseif (($test -ceq 'Cue.Editor.ProjectSwitch' -and
+                 $line -cmatch '^ProjectSwitch DXIL hits=\d+ compiles=\d+ PSO misses=\d+$') -or
+                ($test -cin 'Cue.Editor.EmbeddedPlay', 'Cue.Editor.MemoryPlay' -and
+                 $line -cmatch '^(LiveEditor|RecoveryEditor) DXIL hits=\d+ compiles=\d+ PSO misses=\d+$'))
+        {
+            # 成功時もキャッシュの利用実績を Job に残し、時間の CSV には回数を混ぜない
+            Write-Host $line
+        }
         elseif ($line -cmatch '^\[(\d+) ms\] SceneRenderer test=(\d+) frame=(\d+) (.+)$')
         {
             # 記録と完了待ちを分ける。欠けた行や次の Frame の時刻から区間を推定しない

@@ -12,6 +12,7 @@
 #include <Assets/AssetCatalog.h>
 #include <Assets/TextureData.h>
 #include <DX12/DX12Backend.h>
+#include <DX12/DX12PipelineManager.h>
 #include <DX12/DX12RenderDevice.h>
 #include <Foundation/CpuMemory.h>
 #include <WindowsHost/SceneAssets.h>
@@ -20,10 +21,12 @@
 #include "../Support/RotateCubeCamera.h"
 #include "../Support/TemporaryFiles.h"
 #include "../Support/TestPhase.h"
+#include "../Support/WarpShaderCache.h"
 
 namespace
 {
 constexpr const char *k_decalId = "fd361ede-a074-4679-a442-18b522a20203";
+constexpr const char *k_scriptId = "6c78eb99-aee8-4602-9fba-66fa96080f99";
 constexpr const char *k_cubeId = "9a00d731-7759-424c-9ade-fd086d624551";
 
 #define CUE_EMBEDDED_CHECK(...)                                                                                        \
@@ -49,7 +52,7 @@ cue::Result<cue::Scene> make_scene(double a_mode)
     cube.transform.emplace();
     cube.mesh.emplace();
     cue::ScriptDescriptor script;
-    script.instanceId = "6c78eb99-aee8-4602-9fba-66fa96080f99";
+    script.instanceId = k_scriptId;
     script.typeId = "test.Failure";
     script.properties.push_back({"mode", cue::ScriptPropertyKind::Number, a_mode, false});
     cube.scripts.push_back(std::move(script));
@@ -92,71 +95,45 @@ bool wait_editor(cue::EditorHost &a_host, const std::function<bool()> &a_ready,
             return false;
         }
         if (a_ready())
+        {
             return true;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto trace = a_host.play_stop_trace();
     const auto elapsed = [&](std::optional<std::uint64_t> a_time) -> long long
-    {
-        return a_time && trace.requested ? static_cast<long long>(*a_time - *trace.requested) : -1;
-    };
+    { return a_time && trace.requested ? static_cast<long long>(*a_time - *trace.requested) : -1; };
     const auto cause = a_host.play_error();
-    std::fprintf(stderr, "Editor wait timeout, state %d error %.*s stop(ms) sent=%lld eof=%lld exit=%lld release=%lld\n",
+    std::fprintf(stderr,
+                 "Editor wait timeout, state %d error %.*s stop(ms) sent=%lld eof=%lld exit=%lld release=%lld\n",
                  int(a_host.play_state()), int(cause.size()), cause.empty() ? "" : cause.data(), elapsed(trace.sent),
                  elapsed(trace.pipeClosed), elapsed(trace.exited), elapsed(trace.released));
     return false;
 }
 
-/// @brief Editor 表示・実行姿勢・編集正本の分離と、子の Crash / Hang / 描画不正後の継続を確認する
-int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double a_mode, bool a_useHardware)
+/// @brief 一つの工程内で並行して進む準備も、同じ起点からの経過時間として記録する
+void record_elapsed(const char *a_group, const char *a_event, std::chrono::steady_clock::time_point a_start)
 {
-    auto scene = make_scene(a_mode);
-    CUE_EMBEDDED_CHECK(scene.has_value());
-    auto original = scene.try_value()->serialize();
-    CUE_EMBEDDED_CHECK(original.has_value());
-    cue::EditorHostConfig config;
-    config.window = {"CueEngine Embedded Play Test", {640, 480}};
-    config.frame = {1, false, 60};
-    config.initialScene = scene.take_value();
-    config.playExecutable = a_executable;
-    config.scriptModule = a_module;
-    config.gameConfiguration = cue::current_game_build_configuration();
-    config.imgui.settingsFile.clear();
-    // 正常な Play では二つの画像を並べ、同じ UI 記録で両方の SRV を参照する
-    config.imgui.isDockingEnabled = a_mode != 6;
-    config.logging.isFileEnabled = false;
-    config.buildUi = [] { return cue::Result<void>::success(); };
-    bool isHardware = false;
-    config.createBackend = [a_useHardware, &isHardware](cue::IFileSystem *a_files, cue::Clock &a_clock)
-    {
-        const auto adapter = a_useHardware ? cue::dx12::AdapterSelection::HardwarePreferred
-                                           : cue::dx12::AdapterSelection::Warp;
-        auto backend = cue::dx12::DX12Backend::create(adapter, {}, a_files, &a_clock);
-        if (backend.has_value())
-        {
-            isHardware = !(*backend.try_value())->get_render_device()->is_software_adapter();
-        }
-        return backend.has_value() ? cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value())
-                                   : cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
-    };
-    cue::EditorHost host(std::move(config));
-    CUE_EMBEDDED_CHECK(host.initialize().has_value());
-    // 実機検証が WARP への自動切替で成功扱いになるのを防ぐ
-    CUE_EMBEDDED_CHECK(isHardware == a_useHardware);
-    // 初回描画での WARP の描画資源と Shader の準備を、子 Process の停止確認の期限に含めない
-    const auto initialFrame = host.step();
-    CUE_EMBEDDED_CHECK(initialFrame.has_value() && *initialFrame.try_value());
-    // 最初の WARP 描画で影の Pipeline を準備する Frame を跨いで、Describe の終了を確認する。
-    CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Stopped ||
-                       wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; },
-                                   std::chrono::seconds(90)));
-    CUE_EMBEDDED_CHECK(host.start_play().has_value());
-    CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_view_snapshot() != nullptr; }));
-    CUE_EMBEDDED_CHECK(host.play_state() == cue::PlayState::Running);
-    CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objects.size() == 1);
-    CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objectIds.size() == 1 &&
-                       host.play_view_snapshot()->render.objectIds.front() == k_cubeId);
-    const auto &lighting = host.play_view_snapshot()->render;
+    const auto elapsed = std::chrono::steady_clock::now() - a_start;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    std::fprintf(stderr, "CueTestPhase %s.%s %lld ms\n", a_group, a_event, static_cast<long long>(ms));
+}
+
+/// @brief Play ごとに別の子を起動し、実行姿勢と編集正本の分離、障害後の描画と再起動を検証する
+int test_play_case(cue::EditorHost &a_host, double a_mode, const char *a_name)
+{
+    const cue::tests::TestPhase phase(a_name);
+    std::fprintf(stderr, "Embedded Play mode %.0f\n", a_mode);
+    CUE_EMBEDDED_CHECK(!a_host.play_view_snapshot());
+    const auto start = std::chrono::steady_clock::now();
+    CUE_EMBEDDED_CHECK(a_host.start_play().has_value());
+    CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return a_host.play_view_snapshot() != nullptr; }));
+    record_elapsed(a_name, "FirstView", start);
+    CUE_EMBEDDED_CHECK(a_host.play_state() == cue::PlayState::Running);
+    CUE_EMBEDDED_CHECK(a_host.play_view_snapshot()->render.objects.size() == 1);
+    CUE_EMBEDDED_CHECK(a_host.play_view_snapshot()->render.objectIds.size() == 1 &&
+                       a_host.play_view_snapshot()->render.objectIds.front() == k_cubeId);
+    const auto &lighting = a_host.play_view_snapshot()->render;
     CUE_EMBEDDED_CHECK(lighting.decals.size() == 1 && lighting.decals[0].materialId == k_decalId);
     const auto &box = lighting.decals[0].world.values;
     CUE_EMBEDDED_CHECK(box[3][0] == 1 && box[3][1] == 2 && box[3][2] == 3);
@@ -180,67 +157,216 @@ int test_editor(const cue::Path &a_executable, const cue::Path &a_module, double
 
     if (a_mode == 6)
     {
-        const auto initialTick = host.play_view_snapshot()->tick;
-        const auto initialMatrix = host.play_view_snapshot()->render.objects[0].world;
+        const auto initialTick = a_host.play_view_snapshot()->tick;
+        const auto initialMatrix = a_host.play_view_snapshot()->render.objects[0].world;
         const auto sampleStart = std::chrono::steady_clock::now();
         CUE_EMBEDDED_CHECK(wait_editor(
-            host, [&] { return host.play_view_snapshot() && host.play_view_snapshot()->tick >= initialTick + 8; }));
+            a_host,
+            [&] { return a_host.play_view_snapshot() && a_host.play_view_snapshot()->tick >= initialTick + 8; }));
         const auto elapsed = std::chrono::steady_clock::now() - sampleStart;
         CUE_EMBEDDED_CHECK(elapsed >= std::chrono::milliseconds(70));
-        CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objects[0].world != initialMatrix);
+        CUE_EMBEDDED_CHECK(a_host.play_view_snapshot()->render.objects[0].world != initialMatrix);
         cue::math::floatTransform changed;
         changed.position.x = 2;
-        CUE_EMBEDDED_CHECK(host.request_play_transform(k_cubeId, changed).has_value());
-        CUE_EMBEDDED_CHECK(wait_editor(host,
+        CUE_EMBEDDED_CHECK(a_host.request_play_transform(k_cubeId, changed).has_value());
+        CUE_EMBEDDED_CHECK(wait_editor(a_host,
                                        [&]
                                        {
-                                           return host.play_view_snapshot() &&
-                                                  host.play_view_snapshot()->render.objects[0].world.values[3][0] == 2;
+                                           return a_host.play_view_snapshot() &&
+                                                  a_host.play_view_snapshot()->render.objects[0].world.values[3][0] ==
+                                                      2;
                                        }));
-        auto transform = host.read_preview_transform(k_cubeId);
+        auto transform = a_host.read_preview_transform(k_cubeId);
         CUE_EMBEDDED_CHECK(transform.has_value() && transform.try_value()->position.x == 0);
-        CUE_EMBEDDED_CHECK(host.stop_play().has_value());
-        CUE_EMBEDDED_CHECK(!host.play_view_snapshot());
-        CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }));
-        CUE_EMBEDDED_CHECK(host.start_play().has_value());
-        CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_view_snapshot() != nullptr; }));
-        CUE_EMBEDDED_CHECK(host.play_view_snapshot()->render.objects[0].world.values[3][0] == 0);
-        CUE_EMBEDDED_CHECK(host.stop_play().has_value());
-        CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }));
+        CUE_EMBEDDED_CHECK(a_host.stop_play().has_value());
+        CUE_EMBEDDED_CHECK(!a_host.play_view_snapshot());
+        CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return a_host.play_state() == cue::PlayState::Stopped; }));
+        CUE_EMBEDDED_CHECK(a_host.start_play().has_value());
+        CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return a_host.play_view_snapshot() != nullptr; }));
+        CUE_EMBEDDED_CHECK(a_host.play_view_snapshot()->render.objects[0].world.values[3][0] == 0);
+        CUE_EMBEDDED_CHECK(a_host.stop_play().has_value());
+        CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return a_host.play_state() == cue::PlayState::Stopped; }));
     }
     else
     {
+        // PlayFailureGame は 20 Tick を超えてから障害を起こす。負荷が高い場合も Stop が先行しないようにする
+        constexpr auto k_readyTick = 20;
+        const auto isReady = [&]
+        {
+            const auto *view = a_host.play_view_snapshot();
+            return view && view->tick >= k_readyTick;
+        };
+        CUE_EMBEDDED_CHECK(wait_editor(a_host, isReady));
+        // Inspector と同じ経路で子だけに障害を指定し、編集正本は通常状態に保つ
+        const auto recovery = std::chrono::steady_clock::now();
+        CUE_EMBEDDED_CHECK(
+            a_host.request_play_property(k_cubeId, k_scriptId, {"mode", cue::ScriptPropertyKind::Number, a_mode})
+                .has_value());
         if (a_mode == 5)
         {
             // 子の Update が停止するまで Editor 自身は描画と操作を継続する
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return std::chrono::steady_clock::now() >= deadline; }));
-            CUE_EMBEDDED_CHECK(host.stop_play().has_value());
+            CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return std::chrono::steady_clock::now() >= deadline; }));
+            CUE_EMBEDDED_CHECK(a_host.stop_play().has_value());
         }
         const auto terminal = a_mode == 7 ? cue::PlayState::Stopped : cue::PlayState::Failed;
-        CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_state() == terminal; }));
-        CUE_EMBEDDED_CHECK(!host.play_view_snapshot());
-        const auto before = host.frame_progress();
+        CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return a_host.play_state() == terminal; }));
+        CUE_EMBEDDED_CHECK(!a_host.play_view_snapshot());
+        if (a_mode == 5)
+        {
+            CUE_EMBEDDED_CHECK(a_host.play_error() == "Play.stop_timeout");
+        }
+        if (a_mode == 4)
+        {
+            CUE_EMBEDDED_CHECK(a_host.play_error().starts_with("Play process exited: "));
+        }
+        const auto before = a_host.frame_progress();
         CUE_EMBEDDED_CHECK(before.has_value());
-        CUE_EMBEDDED_CHECK(wait_editor(host,
+        CUE_EMBEDDED_CHECK(wait_editor(a_host,
                                        [&]
                                        {
-                                           auto progress = host.frame_progress();
+                                           auto progress = a_host.frame_progress();
                                            return progress.has_value() && progress.try_value()->renderedFrames >
                                                                               before.try_value()->renderedFrames + 2;
                                        }));
+        record_elapsed(a_name, "Recovery", recovery);
         if (a_mode == 4)
         {
             // Native Crash 後も同じ Editor が新しい子を開始でき、停止時に View を回収する
-            CUE_EMBEDDED_CHECK(host.start_play().has_value());
-            CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_view_snapshot() != nullptr; }));
-            CUE_EMBEDDED_CHECK(host.stop_play().has_value());
-            CUE_EMBEDDED_CHECK(wait_editor(host, [&] { return host.play_state() == cue::PlayState::Stopped; }));
-            CUE_EMBEDDED_CHECK(!host.play_view_snapshot());
+            CUE_EMBEDDED_CHECK(a_host.start_play().has_value());
+            // 障害が発動する時点を越えても前の子の設定を引き継がない
+            CUE_EMBEDDED_CHECK(wait_editor(a_host,
+                                           [&]
+                                           {
+                                               const auto *view = a_host.play_view_snapshot();
+                                               return view && view->tick > k_readyTick;
+                                           }));
+            CUE_EMBEDDED_CHECK(a_host.stop_play().has_value());
+            CUE_EMBEDDED_CHECK(wait_editor(a_host, [&] { return a_host.play_state() == cue::PlayState::Stopped; }));
+            CUE_EMBEDDED_CHECK(!a_host.play_view_snapshot());
         }
     }
-    auto after = host.scene()->serialize();
-    CUE_EMBEDDED_CHECK(after.has_value() && *after.try_value() == *original.try_value());
+    return 0;
+}
+
+/// @brief 正常系と障害系で異なる表示設定を維持し、同じ設定の障害系だけ描画資源を再利用する
+int test_editor(const cue::Path &a_executable, const cue::Path &a_module, bool a_isLiveEdit, bool a_useHardware)
+{
+    auto scene = make_scene(a_isLiveEdit ? 6 : 0);
+    CUE_EMBEDDED_CHECK(scene.has_value());
+    auto original = scene.try_value()->serialize();
+    CUE_EMBEDDED_CHECK(original.has_value());
+    cue::EditorHostConfig config;
+    config.window = {"CueEngine Embedded Play Test", {640, 480}};
+    config.frame = {1, false, 60};
+    config.initialScene = scene.take_value();
+    config.playExecutable = a_executable;
+    config.scriptModule = a_module;
+    config.gameConfiguration = cue::current_game_build_configuration();
+    config.imgui.settingsFile.clear();
+    // 正常な Play では二つの画像を並べ、同じ UI 記録で両方の SRV を参照する
+    config.imgui.isDockingEnabled = !a_isLiveEdit;
+    config.logging.isFileEnabled = false;
+    config.buildUi = [] { return cue::Result<void>::success(); };
+    const auto adapter =
+        a_useHardware ? cue::dx12::AdapterSelection::HardwarePreferred : cue::dx12::AdapterSelection::Warp;
+    auto directory = cue::tests::warp_shader_cache_directory(adapter);
+    CUE_EMBEDDED_CHECK(directory.has_value());
+    if (!directory.try_value()->is_empty())
+    {
+        config.storage.shaderCacheOverride = directory.take_value();
+    }
+    bool isHardware = false;
+    // 統計を読む間だけ Backend の所有する Manager を借り、Host の停止前に参照を破棄する
+    const cue::dx12::DX12PipelineManager *pipelines = nullptr;
+    config.createBackend = [adapter, &isHardware, &pipelines](cue::IFileSystem *a_files, cue::Clock &a_clock)
+    {
+        auto backend = cue::dx12::DX12Backend::create(adapter, {}, a_files, &a_clock);
+        if (!backend.has_value())
+        {
+            return cue::Result<std::unique_ptr<cue::IBackend>>::failure(*backend.try_error());
+        }
+        const auto *resources = (*backend.try_value())->get_resource_context();
+        if (!resources)
+        {
+            return cue::Result<std::unique_ptr<cue::IBackend>>::failure(
+                {cue::ErrorCategory::InvalidState, "EmbeddedPlay.no_resource_context"});
+        }
+        pipelines = &resources->get_pipeline_manager();
+        isHardware = !(*backend.try_value())->get_render_device()->is_software_adapter();
+        return cue::Result<std::unique_ptr<cue::IBackend>>::success(backend.take_value());
+    };
+    const char *group = a_isLiveEdit ? "LiveEditor" : "RecoveryEditor";
+    cue::EditorHost host(std::move(config));
+    {
+        const cue::tests::TestPhase phase(a_isLiveEdit ? "LiveEditor.Initialize" : "RecoveryEditor.Initialize");
+        CUE_EMBEDDED_CHECK(host.initialize().has_value());
+    }
+    CUE_EMBEDDED_CHECK(isHardware == a_useHardware && pipelines);
+
+    // 初回の CPU Render 完了と Describe の終了は別の step で観測されることがある
+    const auto start = std::chrono::steady_clock::now();
+    bool hasRendered = false;
+    bool hasDescribed = false;
+    const auto ready = [&]
+    {
+        if (host.play_state() == cue::PlayState::Failed)
+        {
+            return true;
+        }
+        if (!hasRendered)
+        {
+            const auto progress = host.frame_progress();
+            if (!progress.has_value())
+            {
+                return true;
+            }
+            if (progress.try_value()->renderedFrames > 0)
+            {
+                record_elapsed(group, "FirstRender", start);
+                hasRendered = true;
+            }
+        }
+        if (!hasDescribed && host.play_state() == cue::PlayState::Stopped)
+        {
+            record_elapsed(group, "Describe", start);
+            hasDescribed = true;
+        }
+        return hasRendered && hasDescribed;
+    };
+    CUE_EMBEDDED_CHECK(wait_editor(host, ready, std::chrono::seconds(90)));
+    CUE_EMBEDDED_CHECK(hasRendered && hasDescribed && host.play_state() == cue::PlayState::Stopped);
+
+    // 障害を起こす値は子にだけ送り、次の Play が直前の設定や View を引き継がないことを確認する
+    struct PlayCase
+    {
+        double mode;
+        const char *name;
+    };
+    constexpr PlayCase k_cases[] = {{6, "LiveEdit"}, {4, "CrashRecovery"}, {5, "HangRecovery"}, {7, "ChildStop"}};
+    for (const auto &[mode, name] : k_cases)
+    {
+        if ((mode == 6) != a_isLiveEdit)
+        {
+            continue;
+        }
+        if (const auto failed = test_play_case(host, mode, name))
+        {
+            return failed;
+        }
+        CUE_EMBEDDED_CHECK(!host.play_view_snapshot());
+        CUE_EMBEDDED_CHECK(
+            !host.request_play_property(k_cubeId, k_scriptId, {"mode", cue::ScriptPropertyKind::Number, mode})
+                 .has_value());
+        const auto after = host.scene()->serialize();
+        CUE_EMBEDDED_CHECK(after.has_value() && *after.try_value() == *original.try_value());
+    }
+    const auto stats = pipelines->cache_stats();
+    pipelines = nullptr;
+    std::fprintf(stderr, "%s DXIL hits=%llu compiles=%llu PSO misses=%llu\n", group, stats.shaderDiskHits,
+                 stats.shaderCompilations, stats.pipelineMisses);
+    std::fprintf(stderr, "CueTestPhase %s.DXC %llu ms\n", group, stats.shaderCompileNanoseconds / 1000000ULL);
+    const cue::tests::TestPhase shutdown(a_isLiveEdit ? "LiveEditor.Shutdown" : "RecoveryEditor.Shutdown");
     CUE_EMBEDDED_CHECK(host.shutdown().has_value());
     return 0;
 }
@@ -498,7 +624,7 @@ int main(int a_count, char **a_arguments)
     {
         CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value());
         // 正常系の検証は同一 Host で Play を 2 回開始・停止し、別 Process の姿勢を受け取る
-        if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), 6.0, false))
+        if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), true, false))
         {
             return failed;
         }
@@ -525,25 +651,16 @@ int main(int a_count, char **a_arguments)
     auto protocol = cue::Path::create(a_arguments[3]);
     CUE_EMBEDDED_CHECK(executable.has_value() && module.has_value() && protocol.has_value());
     if (const auto failed = test_protocol(*protocol.try_value()))
+    {
         return failed;
+    }
     if (const auto failed = test_texture_play(*executable.try_value(), *module.try_value()))
     {
         return failed;
     }
-    struct PlayCase
+    if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), true, useHardware))
     {
-        double mode;
-        const char *name;
-    };
-    constexpr PlayCase k_cases[] = {{6, "LiveEdit"}, {4, "CrashRecovery"}, {5, "HangRecovery"}, {7, "ChildStop"}};
-    for (const auto &[mode, name] : k_cases)
-    {
-        const cue::tests::TestPhase phase(name);
-        std::fprintf(stderr, "Embedded Play mode %.0f\n", mode);
-        if (const auto failed = test_editor(*executable.try_value(), *module.try_value(), mode, useHardware))
-        {
-            return failed;
-        }
+        return failed;
     }
-    return 0;
+    return test_editor(*executable.try_value(), *module.try_value(), false, useHardware);
 }

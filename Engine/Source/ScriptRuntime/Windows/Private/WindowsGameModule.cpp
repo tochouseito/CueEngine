@@ -34,11 +34,23 @@ class WindowsGameModuleLibrary final : public IGameModuleLibrary
         {
             // 元の DLL を Linker が更新できるようにし、同名パスのロード参照の再利用も避ける
             static std::atomic_uint64_t generation{1};
-            auto path = std::wstring(a_path) + L".cue-play-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                        std::to_wstring(generation.fetch_add(1)) + L".dll";
-            if (!CopyFileW(a_path, path.c_str(), TRUE))
-                return Result<void>::failure({ErrorCategory::PlatformFailure, "GameModule.copy", GetLastError()});
-            m_copy = std::move(path);
+            const auto prefix = std::wstring(a_path) + L".cue-play-" + std::to_wstring(GetCurrentProcessId()) + L"-";
+            // 強制終了後に PID が再利用されると旧世代が残っている。既存 DLL を開いたり上書きしたりしない
+            constexpr unsigned k_maxAttempts = 32;
+            for (unsigned attempt = 0; attempt < k_maxAttempts; ++attempt)
+            {
+                auto path = prefix + std::to_wstring(generation.fetch_add(1)) + L".dll";
+                if (CopyFileW(a_path, path.c_str(), TRUE))
+                {
+                    m_copy = std::move(path);
+                    break;
+                }
+                const auto error = GetLastError();
+                if ((error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) || attempt + 1 == k_maxAttempts)
+                {
+                    return Result<void>::failure({ErrorCategory::PlatformFailure, "GameModule.copy", error});
+                }
+            }
             a_path = m_copy.c_str();
         }
         m_library = LoadLibraryExW(a_path, nullptr,

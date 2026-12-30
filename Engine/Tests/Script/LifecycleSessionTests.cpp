@@ -1,13 +1,17 @@
 #include <GameRuntime/GameSession.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include <Scene/Scene.h>
 #include <ScriptRuntime/Windows/WindowsGameModule.h>
+
+#include "../Support/TemporaryFiles.h"
 
 extern "C" CueScriptStatus CUE_SCRIPT_CALL CueScriptGetModule(std::uint32_t, CueScriptModuleApi *) noexcept;
 
@@ -15,6 +19,45 @@ namespace
 {
 constexpr const char *k_actor = "9a00d731-7759-424c-9ade-fd086d624551";
 constexpr const char *k_script = "3ce1feb2-e711-4ca3-9698-2b32e0d9637c";
+
+/// @brief 強制終了した子の DLL が残った状態を再現し、同じ PID でも既存ファイルを変更しないことを確認する
+bool verify_reload_collision(const cue::Path &a_module)
+{
+    cue::tests::TemporaryFiles fixture;
+    if (!fixture.isCreated)
+    {
+        return false;
+    }
+    const auto prefix = "Session.dll.cue-play-" + std::to_string(GetCurrentProcessId()) + "-";
+    auto source = fixture.root.join("Session.dll");
+    auto previous = fixture.root.join(prefix + "1.dll");
+    auto next = fixture.root.join(prefix + "2.dll");
+    constexpr std::byte k_marker[]{std::byte{0x42}};
+    if (!source.has_value() || !previous.has_value() || !next.has_value() ||
+        !fixture.files->copy_file(a_module, *source.try_value(), false).has_value() ||
+        !fixture.files->write_all(*previous.try_value(), k_marker).has_value())
+    {
+        return false;
+    }
+    {
+        auto loaded = cue::load_windows_game_module(*source.try_value(), std::nullopt, true);
+        if (!loaded.has_value())
+        {
+            std::fprintf(stderr, "Reload collision: %s\n", loaded.try_error()->operation.c_str());
+            return false;
+        }
+        const auto exists = fixture.files->exists(*next.try_value());
+        if (!exists.has_value() || !*exists.try_value())
+        {
+            return false;
+        }
+    }
+    // 所有する新しい世代だけを解放し、旧世代の内容は残す
+    const auto remaining = fixture.files->exists(*next.try_value());
+    const auto bytes = fixture.files->read_all(*previous.try_value(), sizeof(k_marker));
+    return remaining.has_value() && !*remaining.try_value() && bytes.has_value() &&
+           bytes.try_value()->size() == sizeof(k_marker) && bytes.try_value()->front() == k_marker[0];
+}
 
 /// @brief Kinematic を原点から右の Trigger、原点、左の壁へ動かす Scene を作る
 cue::Result<cue::Scene> scene()
@@ -91,6 +134,11 @@ int main(int a_count, char **a_arguments)
     auto definition = scene();
     if (!path.has_value() || !definition.has_value())
     {
+        return 1;
+    }
+    if (!verify_reload_collision(*path.try_value()))
+    {
+        std::fprintf(stderr, "Reloadable module collision check failed\n");
         return 1;
     }
     auto dynamic = cue::load_windows_game_module(*path.try_value());
