@@ -144,9 +144,13 @@ Engine の公開後または失敗時に `timings` Job が Actions の Summary �
 | CSV | 内容 |
 |---|---|
 | tests.csv | 取得できた各試験の組、試行番号、試験名、結果と秒数 |
-| phases.csv | 各組の計画、CTest、結果検証と、試験内の計測区間。GameAppCMake の各 Build、ProjectSwitch の操作、EmbeddedPlay のケース、SceneRenderer の初期化・各 Frame の記録と完了待ち |
+| phases.csv | 各組の計画、CTest、結果検証と、試験内の計測区間。GameAppCMake の各 Build と設定の再配布、ProjectSwitch の操作、EmbeddedPlay のケース、SceneRenderer の初期化・各 Frame の記録と完了待ち |
 | workflow.csv | 集計時点で完了した Job と Step の試行番号、成否、UTC 開始・終了時刻、秒数 |
 | msbuild.csv | Debug のプロジェクト別の時間、評価・ターゲット・タスク別の呼出回数と延べ秒数 |
+
+`Cue.Project.GameAppCMake` の `Graphics`、`Resolution`、`Quality`、`Weather`、`Display` は、
+既存の exe と AssetPack を使い、CMake の再構成から `POST_BUILD` と同じ配布処理の完了までを計測する。
+設定の初回作成（`RenameApp`）と既存設定の変更（`StreamingBudget`）は実ビルドで自動検出も確認する。
 
 Debug の `-MSBuildTimingLog` で MSBuild の詳細なビルド階層と PerformanceSummary を記録する。
 `Project` は参照解決や待機も含むプロジェクトごとの延べ時間。

@@ -1,13 +1,32 @@
 cmake_minimum_required(VERSION 4.2)
 
-# 失敗を期待する試験もあるため、結果の判定は呼び出し側に残し、各 Build の経過時間だけを記録する
+# 実 Build と設定だけの再配布を従来と同じ区間名・単位で記録する
+function(report_test_phase a_phase a_start)
+    string(TIMESTAMP finish "%s%f" UTC)
+    math(EXPR elapsed "(${finish} - ${a_start}) / 1000")
+    message(STATUS "CueTestPhase ${a_phase} ${elapsed} ms")
+endfunction()
+
+# 失敗を期待する試験もあるため、結果の判定は呼び出し側に残す
 function(build_test_app a_phase a_target)
     string(TIMESTAMP start "%s%f" UTC)
     execute_process(COMMAND "${CMAKE_COMMAND}" --build "${taskBuild}" --config "${CUE_CONFIGURATION}"
         --target "${a_target}" RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError ${ARGN})
-    string(TIMESTAMP finish "%s%f" UTC)
-    math(EXPR elapsed "(${finish} - ${start}) / 1000")
-    message(STATUS "CueTestPhase ${a_phase} ${elapsed} ms")
+    report_test_phase("${a_phase}" "${start}")
+    return(PROPAGATE taskResult taskOutput taskError)
+endfunction()
+
+# 設定の形式だけを検証する区間では、直前に実 Build した exe と Pack を再利用する
+function(publish_test_settings a_phase)
+    string(TIMESTAMP start "%s%f" UTC)
+    # 設定の読み取りと起動用データの生成には通常の Project 構成を使う
+    execute_process(COMMAND ${taskConfigure} RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+    if(taskResult EQUAL 0)
+        file(READ "${taskBuild}/Stage/${CUE_CONFIGURATION}.publish" taskPublishCommand)
+        execute_process(COMMAND ${taskPublishCommand}
+            RESULT_VARIABLE taskResult OUTPUT_VARIABLE taskOutput ERROR_VARIABLE taskError)
+    endif()
+    report_test_phase("${a_phase}" "${start}")
     return(PROPAGATE taskResult taskOutput taskError)
 endfunction()
 
@@ -48,6 +67,9 @@ include("@CUE_SOURCE_ROOT@/cmake/CueGameProject.cmake")
 set_property(GLOBAL PROPERTY CUE_GAME_Windows_MAIN_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/Main.cpp")
 cue_add_game_project("${CUE_GAME_PROJECT}")
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/Stage/$<CONFIG>.txt" CONTENT "$<TARGET_FILE:Cue.GameApp>")
+# 本番の配布コマンドを構成ごとに展開し、試験に引数や出力先を複製しない
+get_target_property(taskPublishCommand Cue.GameApp CUE_APP_PUBLISH_COMMAND)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/Stage/$<CONFIG>.publish" CONTENT "${taskPublishCommand}")
 ]=])
 string(CONFIGURE "${taskBootstrap}" taskBootstrap @ONLY)
 file(WRITE "${taskEngine}/CMakeLists.txt" "${taskBootstrap}")
@@ -478,7 +500,7 @@ set(taskPostProcess "1,-2.1,0.75,1,0,5,0,0,0,0,0,0,0,0.4,0.2,0,0.1,35,0,0,0,0,0,
 file(WRITE "${taskAppSettings}"
     "formatVersion=6\nwindowTitle=${taskTitle}\nexecutableName=${taskExe}\nstreamingGpuTextureMiB=384\nlightingMode=deferred\n"
     "useScreenEdgeLod=true\nuseBillboardLod=false\nvignette=true\npostProcess=${taskPostProcess}\n")
-build_test_app(Graphics Cue.GameApp)
+publish_test_settings(Graphics)
 file(READ "${taskApp}/GameStartup.cueapp" taskBudgetStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedBudgetStartup)
 file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPackAfterBudget)
@@ -497,7 +519,7 @@ string(APPEND taskScaledPost ",0.85,0.6,12.5,1")
 file(READ "${taskAppSettings}" taskSettingsText)
 string(REPLACE "${taskPostProcess}" "${taskScaledPost}" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}")
-build_test_app(Resolution Cue.GameApp)
+publish_test_settings(Resolution)
 file(READ "${taskApp}/GameStartup.cueapp" taskScaledStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedScaledStartup)
 string(FIND "${taskScaledStartup}" "postProcess=${taskScaledPost}\n" taskScaledPosition)
@@ -510,7 +532,7 @@ string(REGEX REPLACE "^2," "3," taskQualityPost "${taskScaledPost}")
 string(APPEND taskQualityPost ",1.25,75,0.78,0.5,0.2")
 string(REPLACE "${taskScaledPost}" "${taskQualityPost}" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}")
-build_test_app(Quality Cue.GameApp)
+publish_test_settings(Quality)
 file(READ "${taskApp}/GameStartup.cueapp" taskQualityStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedQualityStartup)
 string(FIND "${taskQualityStartup}" "postProcess=${taskQualityPost}\n" taskQualityPosition)
@@ -523,7 +545,7 @@ string(REGEX REPLACE "^3," "4," taskWeatherPost "${taskQualityPost}")
 string(APPEND taskWeatherPost ",5,20,40,1,0.1,2,0.2,1,0.99,120,60,0,0,250,0,0.59,0.72,0.84,1,0.6,0.8,0.7,-2,0.6,0.6,1,1,2,1")
 string(REPLACE "${taskQualityPost}" "${taskWeatherPost}" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}")
-build_test_app(Weather Cue.GameApp)
+publish_test_settings(Weather)
 file(READ "${taskApp}/GameStartup.cueapp" taskWeatherStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedWeatherStartup)
 string(FIND "${taskWeatherStartup}" "postProcess=${taskWeatherPost}\n" taskWeatherPosition)
@@ -538,7 +560,7 @@ string(REPLACE "${taskWeatherPost}" "${taskSolarPost}" taskSettingsText "${taskS
 string(REPLACE "formatVersion=6" "formatVersion=7" taskSettingsText "${taskSettingsText}")
 set(taskDisplay "1920,1080,120,2,1,144,16,10,1,0")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n")
-build_test_app(Display Cue.GameApp)
+publish_test_settings(Display)
 file(READ "${taskApp}/GameStartup.cueapp" taskDisplayStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedDisplayStartup)
 string(FIND "${taskDisplayStartup}" "postProcess=${taskSolarPost}\n" taskSolarPosition)
@@ -548,16 +570,23 @@ if(NOT taskResult EQUAL 0 OR taskSolarPosition EQUAL -1 OR NOT taskDisplayStartu
     message(FATAL_ERROR "Display settings missing ${taskOutput}\n${taskError}")
 endif()
 
-# v8 の読み込み予算は旧設定を保ちながら製品と F5 の両方に渡す
+# 既存設定の変更を実 Build が自動検出し、旧設定と v8 の読み込み予算を両方に渡す
 string(REPLACE "formatVersion=7" "formatVersion=8" taskSettingsText "${taskSettingsText}")
 file(WRITE "${taskAppSettings}" "${taskSettingsText}display=${taskDisplay}\n"
      "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\nsceneResources=0,512,0\n")
 build_test_app(StreamingBudget Cue.GameApp)
 file(READ "${taskApp}/GameStartup.cueapp" taskStreamingStartup)
 file(READ "${taskStagedApp}/GameStartup.cueapp" taskStagedStreamingStartup)
+file(SHA256 "${taskApp}/Content/Assets.cuepak" taskPackAfterStreaming)
+string(FIND "${taskStreamingStartup}" "postProcess=${taskSolarPost}\n" taskSolarPosition)
 if(NOT taskResult EQUAL 0 OR NOT taskStreamingStartup MATCHES "streamingMaxQueued=17\nstreamingCpuCacheMiB=0\n"
    OR NOT taskStreamingStartup MATCHES "sceneResources=0,512,0\n"
+   OR NOT taskStreamingStartup MATCHES "streamingGpuTextureMiB=384\n"
+   OR NOT taskStreamingStartup MATCHES "lightingMode=deferred\n"
+   OR NOT taskStreamingStartup MATCHES "useScreenEdgeLod=true\nuseBillboardLod=false\nvignette=true\n"
+   OR taskSolarPosition EQUAL -1
    OR NOT taskStreamingStartup MATCHES "display=${taskDisplay}\n"
+   OR NOT taskPackAfterStreaming STREQUAL taskPackBeforeBudget
    OR NOT taskStagedStreamingStartup STREQUAL taskStreamingStartup)
     message(FATAL_ERROR "Streaming settings missing ${taskOutput}\n${taskError}")
 endif()

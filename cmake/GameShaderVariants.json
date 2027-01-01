@@ -1021,5 +1021,11 @@
         "file": "Hlsl/GameUi.hlsl",
         "entry": "ps_shapes",
         "profile": "ps_6_0"
+    },
+    {
+        "id": "9840494d-73b8-4b97-953c-5601f5e994c5",
+        "file": "Hlsl/GameUi.hlsl",
+        "entry": "ps_shapes_atlas",
+        "profile": "ps_6_0"
     }
 ]

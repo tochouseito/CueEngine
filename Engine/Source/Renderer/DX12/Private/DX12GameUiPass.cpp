@@ -102,6 +102,13 @@ LONG pixel_edge(float a_position, std::uint32_t a_size)
     const auto edge = static_cast<LONG>(double(a_position) * a_size);
     return float(edge) / a_size < a_position ? edge + 1 : edge;
 }
+
+/// @brief 表示先の画素比が異なる場合も CPU と GPU で同じ正方形を使う
+SIZE checkbox_size(LONG a_width, LONG a_height, double a_aspect)
+{
+    const auto height = (std::min)(a_height, std::lround(a_width / a_aspect));
+    return {(std::min)(a_width, std::lround(height * a_aspect)), height};
+}
 } // namespace
 
 Result<void> rasterize_game_ui(std::span<const GameUiWidget> a_widgets, std::vector<std::uint32_t> &a_pixels,
@@ -179,9 +186,8 @@ Result<void> rasterize_game_ui(std::span<const GameUiWidget> a_widgets, std::vec
         }
         if (widget.kind == GameUiKind::Checkbox)
         {
-            const LONG boxHeight =
-                (std::min)(rect.bottom - rect.top, std::lround((rect.right - rect.left) / a_canvas.pixelAspect));
-            const LONG boxWidth = (std::min)(rect.right - rect.left, std::lround(boxHeight * a_canvas.pixelAspect));
+            const auto [boxWidth, boxHeight] =
+                checkbox_size(rect.right - rect.left, rect.bottom - rect.top, a_canvas.pixelAspect);
             RECT box{rect.left, rect.top, rect.left + boxWidth, rect.top + boxHeight};
             if (!FillRect(target.dc, &box, target.brushes[widget.fraction >= 0.5f ? 2 : 1]))
             {
@@ -279,6 +285,96 @@ Result<void> append_text_mask(const GameUiWidget &a_widget, GameUiText &a_text, 
     return Result<void>::success();
 }
 
+// 32 画素ごとの列に重なる先頭・末尾の字形だけを調べる。合字の重なり順は組版結果を保つ
+using GlyphRecord = std::array<std::uint32_t, 4>;
+struct UiGlyphList final
+{
+    std::vector<GameUiGlyph> line;
+    std::vector<GlyphRecord> records;
+
+    /// @brief 背景と文字を同じ Pixel Shader で合成し、角丸や部品全体の透明度を一度だけ適用する
+    bool append(const GameUiWidget &a_widget, const GameUiCanvas &a_canvas, GameUiText &a_text, UiInstance &a_item)
+    {
+        const auto width = static_cast<int>(a_item.geometry[2]);
+        const auto height = static_cast<int>(a_item.geometry[3]);
+        if (width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            return false;
+        }
+        int left = a_canvas.padding, right = width - left, top = 0;
+        if (a_widget.style)
+        {
+            a_item.info[0] = 7;
+            left = std::lround(a_widget.style->padding * (a_canvas.fontWidth64 / 1280.0f));
+            right = width - left;
+            top = (height - (std::min)(height, 3 * a_canvas.fallbackHeight)) / 2;
+        }
+        else
+        {
+            // 標準部品は従来の GDI と同じ 8 bit 色と、整数に丸めた塗り範囲を使用する
+            a_item.info[0] = 6;
+            constexpr std::array<float, 4> hover{37, 88, 115, 255};
+            a_item.background = a_widget.isHovered ? hover : std::array<float, 4>{19, 34, 51, 255};
+            a_item.ink = {70, 202, 167, 255};
+            if (a_widget.kind == GameUiKind::Bar || a_widget.kind == GameUiKind::Slider)
+            {
+                a_item.info[2] = static_cast<std::uint32_t>(width * a_widget.fraction);
+                a_item.info[3] = height;
+            }
+            else if (a_widget.kind == GameUiKind::Checkbox)
+            {
+                const auto box = checkbox_size(width, height, a_canvas.pixelAspect);
+                a_item.info[2] = box.cx;
+                a_item.info[3] = box.cy;
+                if (a_widget.fraction < 0.5f)
+                {
+                    a_item.ink = hover;
+                }
+                left += box.cx;
+            }
+        }
+        if (a_widget.kind == GameUiKind::Bar || a_widget.text.empty() || left >= right)
+        {
+            return true;
+        }
+        line.clear();
+        if (!a_text.layout(line, left, top, right, height - top, a_widget.text, a_widget.kind == GameUiKind::Button))
+        {
+            return false;
+        }
+        if (line.empty())
+        {
+            return true;
+        }
+
+        constexpr int k_tileWidth = 32;
+        const auto first = records.size();
+        a_item.info[1] = static_cast<std::uint32_t>(first + 1);
+        records.resize(first + (width + k_tileWidth - 1) / k_tileWidth);
+        for (const auto &glyph : line)
+        {
+            const auto index = static_cast<std::uint32_t>(records.size());
+            const auto pack = [](int a_x, int a_y)
+            { return static_cast<unsigned>(a_x) | (static_cast<unsigned>(a_y) << 16); };
+            records.push_back({pack(glyph.x, glyph.y), pack(glyph.width, glyph.height), glyph.offset, glyph.pitch});
+            const auto bottom = static_cast<unsigned>(glyph.y + glyph.height);
+            for (int i = glyph.x / k_tileWidth; i <= (glyph.x + glyph.width - 1) / k_tileWidth; ++i)
+            {
+                auto &tile = records[first + i];
+                if (!tile[1])
+                {
+                    tile[0] = index;
+                    tile[2] = glyph.y;
+                }
+                tile[1] = index + 1;
+                tile[2] = (std::min)(tile[2], static_cast<unsigned>(glyph.y));
+                tile[3] = (std::max)(tile[3], bottom);
+            }
+        }
+        return true;
+    }
+};
+
 /// @brief 色や進捗だけの更新では、別部品の画素や文字のマスクを再送しない
 bool same_ui_bitmap(const GameUiWidget &a_left, const GameUiWidget &a_right)
 {
@@ -293,10 +389,12 @@ bool same_ui_bitmap(const GameUiWidget &a_left, const GameUiWidget &a_right)
 /// @brief 表示枠ごとに入力順に対応する描画データを作る。旧部品も前後関係を保って合成する
 Result<void> prepare_ui_widgets(std::span<const GameUiWidget> a_widgets, const GameUiCanvas &a_canvas,
                                 GameUiText &a_text, std::vector<std::uint32_t> &a_pixels,
-                                std::vector<UiInstance> &a_items, const std::vector<UiInstance> *a_reuse)
+                                std::vector<UiInstance> &a_items, const std::vector<UiInstance> *a_reuse,
+                                UiGlyphList *a_atlas)
 {
-    if (!a_reuse && std::ranges::any_of(a_widgets, [](const GameUiWidget &a_widget)
-                                        { return !a_widget.style && a_widget.kind != GameUiKind::Image; }))
+    if (!a_atlas && !a_reuse &&
+        std::ranges::any_of(a_widgets, [](const GameUiWidget &a_widget)
+                            { return !a_widget.style && a_widget.kind != GameUiKind::Image; }))
     {
         auto result = rasterize_game_ui(a_widgets, a_pixels, a_text, a_canvas);
         if (!result.has_value())
@@ -321,23 +419,38 @@ Result<void> prepare_ui_widgets(std::span<const GameUiWidget> a_widgets, const G
         }
         auto &item = a_items.emplace_back();
         item.geometry = {float(left), float(top), float(width), float(height)};
-        if (!it->style)
+        item.info[0] = 4;
+        if (it->style)
         {
-            item.info[0] = 4;
-            continue;
+            const auto &style = *it->style;
+            item.info[0] = 3;
+            item.background = it->isHovered ? style.fill : style.background;
+            item.border = style.border;
+            item.ink = it->kind == GameUiKind::Bar ? style.fill : style.text;
+            item.style = {style.borderWidth, style.radius, it->kind == GameUiKind::Bar ? it->fraction : -1,
+                          style.opacity};
         }
-        const auto &style = *it->style;
-        item.info[0] = 3;
-        item.background = it->isHovered ? style.fill : style.background;
-        item.border = style.border;
-        item.ink = it->kind == GameUiKind::Bar ? style.fill : style.text;
-        item.style = {style.borderWidth, style.radius, it->kind == GameUiKind::Bar ? it->fraction : -1, style.opacity};
         if (a_reuse)
         {
-            // 同じ Canvas・部品順・矩形のときだけ以前のマスク位置が有効
-            item.info = (*a_reuse)[a_items.size() - 1].info;
+            // 同じ Canvas・部品順・矩形のときだけ以前の字形位置が有効
+            const auto &cached = (*a_reuse)[a_items.size() - 1];
+            if (it->style)
+            {
+                item.info = cached.info;
+            }
+            else
+            {
+                item = cached;
+            }
         }
-        else if (it->kind != GameUiKind::Bar)
+        else if (a_atlas)
+        {
+            if (!a_atlas->append(*it, a_canvas, a_text, item))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidState, "GameUi.atlas_layout"});
+            }
+        }
+        else if (it->style && it->kind != GameUiKind::Bar)
         {
             auto mask = append_text_mask(*it, a_text, a_canvas, item, a_pixels);
             if (!mask.has_value())
@@ -552,8 +665,15 @@ class GameUiPass final : public FrameGraphPass
                        ? Result<void>::success()
                        : Result<void>::failure(error);
         }
-        auto pixel =
-            a_builder.create_shader_blob({"GameUi.Shape.PS", "Hlsl/GameUi.hlsl", "ps_shapes", ShaderStage::Pixel});
+        auto pixel = a_builder.create_shader_blob(
+            {"GameUi.Atlas.PS", "Hlsl/GameUi.hlsl", "ps_shapes_atlas", ShaderStage::Pixel});
+        m_supportsAtlas = pixel.has_value();
+        if (!m_supportsAtlas && pixel.try_error()->operation.starts_with("DX12PipelineManager.cooked_shader_missing:"))
+        {
+            // 既存の製品 Pack は従来のマスクと 4 引数の Root Signature で描画する
+            pixel =
+                a_builder.create_shader_blob({"GameUi.Shape.PS", "Hlsl/GameUi.hlsl", "ps_shapes", ShaderStage::Pixel});
+        }
         if (!pixel.has_value())
         {
             return Result<void>::failure(*pixel.try_error());
@@ -564,6 +684,10 @@ class GameUiPass final : public FrameGraphPass
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 0},
                            {RootParameterType::Constants, ShaderVisibility::All, 2, 0, 4},
                            {RootParameterType::ShaderResource, ShaderVisibility::Pixel, 3}};
+        if (m_supportsAtlas)
+        {
+            root.parameters.push_back({RootParameterType::ShaderResource, ShaderVisibility::Pixel, 4});
+        }
         auto signature = a_builder.create_root_signature(std::move(root));
         if (!signature.has_value())
         {
@@ -636,10 +760,10 @@ class GameUiPass final : public FrameGraphPass
         return a_builder.use(m_color, FrameGraphAccess::Write, FrameGraphResourceState::RenderTarget);
     }
 
-    /// @brief 表示値の変更時だけ CPU で合成し、現在の GPU 枠から読み取る
+    /// @brief 表示値の変更時だけ組版し、描画中の枠から参照されるキャッシュは上書きしない
     Result<void> execute(FrameGraphContext &a_context) override
     {
-        const auto [widgets, aspect, shapes] = m_snapshot();
+        const auto [widgets, aspect, shapes, storage] = m_snapshot();
         if (widgets.empty() && shapes.empty())
         {
             return Result<void>::success();
@@ -653,51 +777,21 @@ class GameUiPass final : public FrameGraphPass
         {
             return images;
         }
-        const bool instanced = !shapes.empty() || std::ranges::any_of(widgets, [](const GameUiWidget &a_widget)
-                                                                      { return a_widget.style.has_value(); });
+        // 3D の内部解像度や動的解像度に依存させず、出力先の画素と一対一で合成する
+        if (!m_validLayout || canvas != m_canvas || !std::ranges::equal(widgets, m_widgets))
+        {
+            auto prepared = update_widgets(widgets, canvas, hasWidgets);
+            if (!prepared.has_value())
+            {
+                return prepared;
+            }
+        }
+        const bool instanced =
+            m_usingAtlas || !shapes.empty() ||
+            std::ranges::any_of(widgets, [](const GameUiWidget &a_widget) { return a_widget.style.has_value(); });
         if (instanced && !m_shapePipeline.is_valid())
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "GameUi.shape_pipeline"});
-        }
-        // 3D の内部解像度や動的解像度に依存させず、出力先の画素と一対一で合成する
-        if (canvas != m_canvas || !std::ranges::equal(widgets, m_widgets))
-        {
-            if (hasWidgets && !m_triedFont)
-            {
-                // 製品の作業ディレクトリは起動元に依存するので exe の配置を起点にする
-                std::wstring path(32768, L'\0');
-                const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-                if (length && length < path.size())
-                {
-                    path.resize(length);
-                    const auto file = std::filesystem::path(path).parent_path() / "EngineResources" / "Fonts" /
-                                      "NotoSansJP-VariableFont_wght.ttf";
-                    if (!m_text.initialize(file))
-                    {
-                        OutputDebugStringW(L"GameUi: missing Noto Sans JP, falling back to GDI.\n");
-                    }
-                }
-                m_triedFont = true;
-            }
-            // 構築失敗時は前回確定した組を残す。装飾の移動だけでは文字を作り直さない
-            std::vector<UiInstance> items;
-            std::vector<std::uint32_t> pixels;
-            const bool reuse = canvas == m_canvas && std::ranges::equal(widgets, m_widgets, same_ui_bitmap);
-            auto rendered =
-                prepare_ui_widgets(widgets, canvas, m_text, pixels, items, reuse ? &m_widgetItems : nullptr);
-            if (!rendered.has_value())
-            {
-                return rendered;
-            }
-            m_widgets.assign(widgets.begin(), widgets.end());
-            if (!reuse)
-            {
-                m_pixels = std::move(pixels);
-                ++m_generation;
-            }
-            m_widgetItems = std::move(items);
-            m_canvas = canvas;
-            m_itemsDirty = true;
         }
         if (instanced && (m_itemsDirty || !std::ranges::equal(shapes, m_shapes)))
         {
@@ -719,35 +813,23 @@ class GameUiPass final : public FrameGraphPass
         }
         auto &frame = m_frames[index];
         // FrameGraph が Fence 完了を確認した現在枠だけを交換し、他枠の GPU 参照を維持する
-        const auto bytes = std::as_bytes(std::span{m_pixels});
-        if (!bytes.empty() && (!frame.upload || frame.upload->buffer_size() != bytes.size()))
+        const auto coverage = m_usingAtlas ? m_text.atlas() : std::as_bytes(std::span{m_pixels});
+        const auto bytes = m_usingAtlas && m_glyphs.empty() ? std::span<const std::byte>{} : coverage;
+        auto uploaded = upload_coverage(frame, bytes);
+        if (!uploaded.has_value())
         {
-            auto created =
-                DX12GpuResource::create_buffer(m_device, {bytes.size(), GpuMemoryUsage::Upload}, L"CueEngine Game UI");
-            if (!created.has_value())
-            {
-                return Result<void>::failure(*created.try_error());
-            }
-            frame.upload = created.take_value();
-            frame.generation = 0;
-        }
-        if (!bytes.empty() && frame.generation != m_generation)
-        {
-            auto written = frame.upload->write(0, bytes);
-            if (!written.has_value())
-            {
-                return written;
-            }
-            frame.generation = m_generation;
+            return uploaded;
         }
         const auto instances = std::as_bytes(std::span{m_draws.items});
+        const auto glyphs = std::as_bytes(std::span{m_glyphs});
         const auto points = std::as_bytes(std::span{m_draws.points});
+        const auto pointOffset = instances.size() + glyphs.size();
         if (instanced && !instances.empty() && frame.itemGeneration != m_itemGeneration)
         {
-            if (!frame.items || frame.items->buffer_size() < instances.size() + points.size())
+            if (!frame.items || frame.items->buffer_size() < pointOffset + points.size())
             {
                 // 敵の増減で毎回確保し直さない。現在の枠の Fence が完了した時点でのみ交換する
-                const auto capacity = std::bit_ceil(instances.size() + points.size());
+                const auto capacity = std::bit_ceil(pointOffset + points.size());
                 auto created = DX12GpuResource::create_buffer(m_device, {capacity, GpuMemoryUsage::Upload},
                                                               L"CueEngine UI Instances");
                 if (!created.has_value())
@@ -756,22 +838,50 @@ class GameUiPass final : public FrameGraphPass
                 }
                 frame.items = created.take_value();
                 frame.itemGeneration = 0;
+                frame.glyphGeneration = 0;
             }
             auto written = frame.items->write(0, instances);
             if (!written.has_value())
             {
                 return written;
             }
-            // 頂点は同じ Frame 枠の末尾に格納し、図形と同時に世代を確定する
+            // 字形表は Instance の後に 16 byte 境界で配置し、図形の移動だけなら再送しない
+            if (!glyphs.empty() && (frame.glyphGeneration != m_generation || frame.glyphOffset != instances.size()))
+            {
+                auto copied = frame.items->write(instances.size(), glyphs);
+                if (!copied.has_value())
+                {
+                    return copied;
+                }
+                frame.glyphOffset = instances.size();
+                frame.glyphGeneration = m_generation;
+            }
             if (!points.empty())
             {
-                auto copied = frame.items->write(instances.size(), points);
+                auto copied = frame.items->write(pointOffset, points);
                 if (!copied.has_value())
                 {
                     return copied;
                 }
             }
             frame.itemGeneration = m_itemGeneration;
+        }
+        if (storage)
+        {
+            *storage = {m_pixels.capacity() * sizeof(std::uint32_t) + m_text.atlas_capacity_bytes() +
+                            m_glyphs.capacity() * sizeof(GlyphRecord),
+                        0};
+            for (const auto &slot : m_frames)
+            {
+                for (const auto *resource : {slot.upload.get(), slot.items.get()})
+                {
+                    if (resource)
+                    {
+                        const auto desc = resource->resource()->GetDesc();
+                        storage->uploadAllocation += m_device.GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+                    }
+                }
+            }
         }
         const auto draw = [&](const UiBatch &a_batch) -> Result<void>
         {
@@ -803,8 +913,12 @@ class GameUiPass final : public FrameGraphPass
                     {
                         const auto address = frame.items->resource()->GetGPUVirtualAddress();
                         a_list.SetGraphicsRootShaderResourceView(0, address + a_batch.first * sizeof(UiInstance));
-                        a_list.SetGraphicsRootShaderResourceView(3,
-                                                                 points.empty() ? address : address + instances.size());
+                        a_list.SetGraphicsRootShaderResourceView(3, points.empty() ? address : address + pointOffset);
+                        if (m_supportsAtlas)
+                        {
+                            a_list.SetGraphicsRootShaderResourceView(4, glyphs.empty() ? address
+                                                                                       : address + instances.size());
+                        }
                         // 図形のみのとき t0 は参照しない。空の画面用バッファは確保しない
                         a_list.SetGraphicsRootShaderResourceView(
                             1, bytes.empty() ? address : frame.upload->resource()->GetGPUVirtualAddress());
@@ -838,6 +952,135 @@ class GameUiPass final : public FrameGraphPass
     }
 
   private:
+    struct Frame final
+    {
+        std::unique_ptr<DX12GpuResource> upload;
+        std::uint64_t generation = 0;
+        std::size_t written = 0;
+        bool atlas = false;
+        std::uint64_t glyphGeneration = 0;
+        std::size_t glyphOffset = 0;
+        std::unique_ptr<DX12GpuResource> items;
+        std::uint64_t itemGeneration = 0;
+    };
+
+    /// @brief 色だけの変更は配置を再利用する。組版途中で失敗した場合は旧世代の位置を再利用しない
+    Result<void> update_widgets(std::span<const GameUiWidget> a_widgets, const GameUiCanvas &a_canvas,
+                                bool a_hasWidgets)
+    {
+        if (a_hasWidgets && !m_triedFont)
+        {
+            // 製品の作業ディレクトリは起動元に依存するので exe の配置を起点にする
+            std::wstring path(32768, L'\0');
+            const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+            if (length && length < path.size())
+            {
+                path.resize(length);
+                const auto file = std::filesystem::path(path).parent_path() / "EngineResources" / "Fonts" /
+                                  "NotoSansJP-VariableFont_wght.ttf";
+                if (!m_text.initialize(file))
+                {
+                    OutputDebugStringW(L"GameUi: missing Noto Sans JP, falling back to GDI.\n");
+                }
+            }
+            m_triedFont = true;
+        }
+        const bool reuse =
+            m_validLayout && a_canvas == m_canvas && std::ranges::equal(a_widgets, m_widgets, same_ui_bitmap);
+        m_validLayout = false;
+        std::vector<UiInstance> items;
+        std::vector<std::uint32_t> pixels;
+        UiGlyphList layout;
+        bool atlas = reuse ? m_usingAtlas
+                           : a_hasWidgets && m_supportsAtlas &&
+                                 m_text.set_pixel_size(a_canvas.fontWidth64, a_canvas.fontHeight64);
+        const bool tryAtlas = !reuse && atlas;
+        if (tryAtlas)
+        {
+            // 満杯のときは古い字形を外し、この画面の全文字を先頭から組み直す
+            const bool cached = !m_text.atlas().empty();
+            atlas = prepare_ui_widgets(a_widgets, a_canvas, m_text, pixels, items, nullptr, &layout).has_value();
+            if (!atlas && cached)
+            {
+                m_text.clear_atlas();
+                items.clear();
+                layout.records.clear();
+                atlas = prepare_ui_widgets(a_widgets, a_canvas, m_text, pixels, items, nullptr, &layout).has_value();
+            }
+        }
+        if (reuse || !atlas)
+        {
+            // 一画面で上限を超える場合や Font がない場合は、全体を従来の経路で描く
+            items.clear();
+            auto rendered = prepare_ui_widgets(a_widgets, a_canvas, m_text, pixels, items,
+                                               reuse ? &m_widgetItems : nullptr, nullptr);
+            if (!rendered.has_value())
+            {
+                return rendered;
+            }
+        }
+        m_widgets.assign(a_widgets.begin(), a_widgets.end());
+        if (!reuse)
+        {
+            if (tryAtlas && !atlas)
+            {
+                // CPU 合成中に再利用した字形は次の GPU 画面に不要。復帰時は実際に使う分だけ転送する
+                m_text.clear_atlas();
+            }
+            m_pixels = std::move(pixels);
+            m_glyphs = atlas ? std::move(layout.records) : std::vector<GlyphRecord>{};
+            m_usingAtlas = atlas;
+            ++m_generation;
+        }
+        m_widgetItems = std::move(items);
+        m_canvas = a_canvas;
+        m_validLayout = true;
+        m_itemsDirty = true;
+        return Result<void>::success();
+    }
+
+    /// @brief 使用可能になった枠に、その枠がまだ持っていない範囲だけを書き込む
+    Result<void> upload_coverage(Frame &a_frame, std::span<const std::byte> a_bytes)
+    {
+        if (a_bytes.empty())
+        {
+            if (!a_frame.atlas)
+            {
+                a_frame.upload.reset();
+                a_frame.generation = 0;
+            }
+            return Result<void>::success();
+        }
+        const auto generation = m_usingAtlas ? m_text.generation() : m_generation;
+        if (!a_frame.upload || a_frame.atlas != m_usingAtlas || a_frame.upload->buffer_size() < a_bytes.size() ||
+            (!m_usingAtlas && a_frame.upload->buffer_size() != a_bytes.size()))
+        {
+            const auto capacity = m_usingAtlas ? std::bit_ceil(a_bytes.size()) : a_bytes.size();
+            auto created =
+                DX12GpuResource::create_buffer(m_device, {capacity, GpuMemoryUsage::Upload}, L"CueEngine Game UI");
+            if (!created.has_value())
+            {
+                return Result<void>::failure(*created.try_error());
+            }
+            a_frame.upload = created.take_value();
+            a_frame.generation = 0;
+            a_frame.atlas = m_usingAtlas;
+        }
+        // 同一世代では末尾に追加した字形だけを書き込む。別枠が数回更新されていても差分は連続する
+        const auto offset = a_frame.generation == generation ? a_frame.written : 0;
+        if (offset < a_bytes.size())
+        {
+            auto written = a_frame.upload->write(offset, a_bytes.subspan(offset));
+            if (!written.has_value())
+            {
+                return written;
+            }
+            a_frame.written = a_bytes.size();
+            a_frame.generation = generation;
+        }
+        return Result<void>::success();
+    }
+
     /// @brief 画像と文字を同じ領域に重ね、表示比率を保つための余白には描画しない
     Result<void> set_viewport(FrameGraphContext &a_context) const
     {
@@ -963,14 +1206,6 @@ class GameUiPass final : public FrameGraphPass
     }
 
     /// @brief Graph の各 GPU 枠は自枠が空いた境界でだけ Upload を上書きする
-    struct Frame final
-    {
-        std::unique_ptr<DX12GpuResource> upload;
-        std::uint64_t generation = 0;
-        std::unique_ptr<DX12GpuResource> items;
-        std::uint64_t itemGeneration = 0;
-    };
-
     ID3D12Device &m_device;
     const char *m_colorName;
     std::function<GameUiView()> m_snapshot;
@@ -984,6 +1219,10 @@ class GameUiPass final : public FrameGraphPass
     GameUiCanvas m_canvas;
     GameUiText m_text;
     bool m_triedFont = false;
+    bool m_supportsAtlas = false;
+    bool m_usingAtlas = false;
+    bool m_validLayout = false;
+    std::vector<GlyphRecord> m_glyphs;
     std::vector<GameUiWidget> m_widgets;
     std::vector<GameUiShape> m_shapes;
     std::vector<UiInstance> m_widgetItems;

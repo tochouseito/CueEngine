@@ -710,7 +710,10 @@ function(cue_add_game_app a_root a_content a_binary a_projectId a_gameTarget a_a
         VERBATIM)
     target_sources(${taskApplication} PRIVATE "${taskInputs}")
     add_dependencies(${taskApplication} ${taskApplication}.PackageInputs)
-    add_custom_command(TARGET ${taskApplication} POST_BUILD COMMAND ${taskPackageCommand} -P "${taskPublisher}" VERBATIM)
+    # Link 済み App の再配布でも POST_BUILD と同じ引数を使えるようにする
+    set(taskPublishCommand ${taskPackageCommand} -P "${taskPublisher}")
+    set_property(TARGET ${taskApplication} PROPERTY CUE_APP_PUBLISH_COMMAND "${taskPublishCommand}")
+    add_custom_command(TARGET ${taskApplication} POST_BUILD COMMAND ${taskPublishCommand} VERBATIM)
     # App が共有 Static を更新した後も、Editor の成果物検証情報を最新に保つ
     add_custom_target(Cue.GameAppPackage DEPENDS ${taskApplication} Cue.GameProjectBuild)
     set_target_properties(${taskApplication} PROPERTIES

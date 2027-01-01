@@ -109,6 +109,7 @@ struct UiShape
 };
 StructuredBuffer<UiShape> uiShapes : register(t2);
 StructuredBuffer<float2> uiPoints : register(t3);
+StructuredBuffer<uint4> uiGlyphs : register(t4);
 cbuffer UiShapeLayout : register(b2)
 {
     float2 uiOutput;
@@ -150,11 +151,46 @@ float4 ui_premultiply(float4 color)
     return float4(color.rgb * color.a, color.a);
 }
 
-float4 ps_shapes(ShapeVertex input) : SV_Target0
+// 列ごとの範囲から、その画素に重なる字形だけを元の組版順で合成する。
+// 標準部品は RGB、スタイル付き部品は被覆率を、CPU と同じ 8 bit の丸めで更新する。
+uint3 ui_text(uint4 info, uint2 pos, uint3 background)
+{
+    if (info.y == 0)
+    {
+        return background;
+    }
+    const uint4 tile = uiGlyphs[info.y - 1 + pos.x / 32];
+    if (pos.y < tile.z || pos.y >= tile.w)
+    {
+        return background;
+    }
+    const uint3 ink = info.x == 6 ? uint3(245, 249, 252) : uint3(255, 255, 255);
+    [loop]
+    for (uint i = tile.x; i < tile.y; ++i)
+    {
+        const uint4 glyph = uiGlyphs[i];
+        const uint2 delta = pos - uint2(glyph.x & 65535u, glyph.x >> 16);
+        if (all(delta < uint2(glyph.y & 65535u, glyph.y >> 16)))
+        {
+            const uint index = glyph.z + delta.y * glyph.w + delta.x;
+            const uint alpha = (uiPixels[index / 4] >> ((index % 4) * 8)) & 255u;
+            background = (background * (255u - alpha) + ink * alpha + 127u) / 255u;
+        }
+    }
+    return background;
+}
+
+float4 shade_shape(ShapeVertex input, bool useAtlas)
 {
     const UiShape item = uiShapes[input.instance];
     const uint kind = item.info.x;
     const float2 p = input.pixel - item.geometry.xy;
+    if (useAtlas && kind == 6)
+    {
+        const uint2 pos = min(uint2(max(p, 0)), uint2(item.geometry.zw) - 1);
+        const uint3 rgb = uint3(all(pos < item.info.zw) ? item.ink.rgb : item.background.rgb);
+        return float4(float3(ui_text(item.info, pos, rgb)) / 255.0, 1);
+    }
     if (kind == 4)
     {
         // スタイル未指定の既存部品は同じ RGB 画素を提出順に重ねる
@@ -211,7 +247,14 @@ float4 ps_shapes(ShapeVertex input) : SV_Target0
         const float4 fill = ui_premultiply(item.ink);
         color = fill + color * (1 - fill.a);
     }
-    if (item.info.y != 0)
+    if (useAtlas && kind == 7)
+    {
+        const uint2 pos = min(uint2(max(p, 0)), uint2(item.geometry.zw) - 1);
+        const float coverage = ui_text(item.info, pos, uint3(0, 0, 0)).x / 255.0;
+        const float4 glyph = ui_premultiply(item.ink) * coverage;
+        color = glyph + color * (1 - glyph.a);
+    }
+    else if (item.info.y != 0)
     {
         const uint2 pos = uint2(max(p, 0));
         if (pos.y >= item.info.z && pos.y - item.info.z < item.info.w && pos.x < uint(item.geometry.z))
@@ -225,4 +268,14 @@ float4 ps_shapes(ShapeVertex input) : SV_Target0
     }
     // 内外の被覆率の差で枠を一度だけ描き、半透明の角の二重合成を防ぐ
     return (color * inner + ui_premultiply(item.border) * (outer - inner)) * item.style.w;
+}
+
+float4 ps_shapes(ShapeVertex input) : SV_Target0
+{
+    return shade_shape(input, false);
+}
+
+float4 ps_shapes_atlas(ShapeVertex input) : SV_Target0
+{
+    return shade_shape(input, true);
 }

@@ -1,18 +1,23 @@
 #include <DX12/DX12MainFrameGraph.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <d3d12sdklayers.h>
+#include <psapi.h>
 
 #include <DX12/DX12CommandPool.h>
 #include <DX12/DX12DescriptorAllocator.h>
@@ -1595,6 +1600,98 @@ bool check_decoration_pixels(std::span<const std::byte> a_bytes, unsigned a_pitc
            matches(480, 324, clear) && matches(528, 351, {0, 255, 255});
 }
 
+/// @brief 前回の二枠を使い回し、同じ字形の並べ替え、追加、退避後の再利用を CPU の結果と照合する
+bool check_ui_atlas(cue::dx12::DX12RenderDevice &a_device, cue::dx12::DX12MainFrameGraph &a_graph,
+                    cue::dx12::DX12SwapChain &a_swapChain, cue::dx12::DX12CommandPool &a_pool,
+                    std::vector<cue::GameUiWidget> &a_widgets, cue::dx12::GameUiText &a_text,
+                    const cue::dx12::GameUiCanvas &a_canvas)
+{
+    std::vector<std::uint32_t> reference;
+    const auto compare = [&](std::span<const std::byte> a_pixels, unsigned a_pitch)
+    {
+        for (unsigned y = 0; y < a_canvas.height; ++y)
+        {
+            for (unsigned x = 0; x < a_canvas.width; ++x)
+            {
+                const auto offset = y * a_pitch + 4 * x;
+                const auto rgb = (std::to_integer<unsigned>(a_pixels[offset]) << 16) |
+                                 (std::to_integer<unsigned>(a_pixels[offset + 1]) << 8) |
+                                 std::to_integer<unsigned>(a_pixels[offset + 2]);
+                const auto expected = reference[y * a_canvas.width + x] & 0xffffffu;
+                if (rgb != (expected ? expected : 0x336699u))
+                {
+                    std::fprintf(stderr, "Atlas mismatch at %u,%u: %06x vs %06x\n", x, y, rgb, expected);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    const auto render = [&](unsigned a_slot, std::size_t a_min, std::size_t a_max)
+    {
+        if (!cue::dx12::rasterize_game_ui(a_widgets, reference, a_text, a_canvas).has_value())
+        {
+            return false;
+        }
+#if defined(CUE_ENABLE_TRACYX)
+        const auto before = cue::traced_upload_bytes();
+#else
+        (void)a_min;
+        (void)a_max;
+#endif
+        if (!check_resized_pixels(a_device, a_graph, a_swapChain, a_pool, a_canvas.width, a_canvas.height, a_slot,
+                                  false, compare))
+        {
+            return false;
+        }
+#if defined(CUE_ENABLE_TRACYX)
+        const auto written = cue::traced_upload_bytes() - before;
+        std::printf("Atlas slot=%u uploadBytes=%llu\n", a_slot, static_cast<unsigned long long>(written));
+        return written >= a_min && written <= a_max;
+#else
+        return true;
+#endif
+    };
+    const auto saved = a_widgets;
+    a_widgets[0].text = "開始作戦";
+    if (!render(1, 1, 1024))
+    {
+        return false;
+    }
+    // 未登録の数字だけが追加される。別枠も追いついた後は転送しない
+    a_widgets[0].text = "開始作0";
+    if (!render(0, 1025, 8192) || !render(1, 1025, 8192) || !render(0, 0, 0))
+    {
+        return false;
+    }
+    // 4K の異なる漢字で 1 MiB を超過させ、画面全体を従来経路へ退避する
+    a_widgets.clear();
+    for (unsigned row = 0; row < 16; ++row)
+    {
+        std::wstring label;
+        for (unsigned col = 0; col < 42; ++col)
+        {
+            label.push_back(static_cast<wchar_t>(0x4e00 + row * 42 + col));
+        }
+        std::string text(label.size() * 3, '\0');
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, label.data(), static_cast<int>(label.size()),
+                                text.data(), static_cast<int>(text.size()), nullptr,
+                                nullptr) != static_cast<int>(text.size()))
+        {
+            return false;
+        }
+        a_widgets.push_back({cue::GameUiKind::Label, {0, row / 16.0f, 1, 1.0f / 16}, text});
+    }
+    const auto canvasBytes = std::size_t{a_canvas.width} * a_canvas.height * 4;
+    if (!render(0, canvasBytes, canvasBytes))
+    {
+        return false;
+    }
+    // 同じ画面に戻った際、退避前の枠が参照していた古い世代を誤用しない
+    a_widgets = saved;
+    return render(1, 1, 32768) && render(0, 1, 32768) && render(1, 0, 0);
+}
+
 /// @brief 既存の論理座標を固定し、フレーム枠・フォント・拡大後の出力を順に検証する
 bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12::DX12RenderDevice &a_device,
                    cue::dx12::DX12CommandPool &a_pool, cue::dx12::DX12SwapChain &a_swapChain)
@@ -1681,11 +1778,16 @@ bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12:
             // 単独実行の Graph で Upload を使うのは UI だけ。変更なしの枠は二巡目に転送しない
             const auto written = cue::traced_upload_bytes() - before;
             std::printf("UI frame=%u uploadBytes=%llu\n", frame, static_cast<unsigned long long>(written));
-            if (written != (frame < 2 ? pixels.size() * sizeof(std::uint32_t) : 0))
+            if (frame < 2 ? (written == 0 || written >= pixels.size()) : written != 0)
             {
                 return false;
             }
 #endif
+        }
+        if (width == 3840 && !check_ui_atlas(a_device, *graph, a_swapChain, a_pool, widgets, text, canvas))
+        {
+            std::fprintf(stderr, "GameUi atlas transition failed\n");
+            return false;
         }
     }
     cue::GameUiStyle style{{0, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 0, 0, 1}, 3, 12, 6, 1};
@@ -1789,8 +1891,11 @@ bool check_game_ui(const cue::dx12::DX12ResourceContext &a_resources, cue::dx12:
     return graph->shutdown().has_value();
 }
 
+#include "DX12GameUiBenchmark.inl"
+
 /// @brief WARP 上で連続 Resize、再構築 Callback、GPU 待機と表示画素を一つの寿命で検証する
-int run_resize_tests(cue::dx12::AdapterSelection a_adapter, bool a_gameUi = false)
+int run_resize_tests(cue::dx12::AdapterSelection a_adapter, bool a_gameUi = false, unsigned a_height = 0,
+                     bool a_dynamic = false)
 {
     std::fprintf(stderr, "MainFrameGraph resize: create owners\n");
     auto systemResult = cue::create_windows_window_system();
@@ -1866,8 +1971,16 @@ int run_resize_tests(cue::dx12::AdapterSelection a_adapter, bool a_gameUi = fals
     auto swapChain = swapResult.take_value();
     if (a_gameUi)
     {
-        const bool valid = check_game_ui(resources, *device, *commandPool, *swapChain);
+        const bool valid = a_height
+                               ? benchmark_game_ui(resources, *device, *commandPool, *swapChain, a_height, a_dynamic)
+                               : check_game_ui(resources, *device, *commandPool, *swapChain);
         const auto stopped = swapChain->shutdown();
+#if defined(_DEBUG)
+        if (!check_resize_messages(*infoQueue.Get(), false))
+        {
+            return 133;
+        }
+#endif
         return valid && stopped.has_value() ? 0 : 133;
     }
     int configureCount = 0;
@@ -2132,6 +2245,16 @@ int run_resize_tests(cue::dx12::AdapterSelection a_adapter, bool a_gameUi = fals
 /// @brief 固定 Main Graph だけで Clear 色を表示できることを確認する
 int main(int a_count, char **a_args)
 {
+    if (a_count == 4 && std::strcmp(a_args[1], "--game-ui-benchmark") == 0)
+    {
+        const std::string_view height = a_args[2], mode = a_args[3];
+        if ((height != "1080" && height != "2160") || (mode != "static" && mode != "hud"))
+        {
+            return 2;
+        }
+        return run_resize_tests(cue::dx12::AdapterSelection::HardwareOnly, true, height == "1080" ? 1080u : 2160u,
+                                mode == "hud");
+    }
     if (a_count == 2 && std::strcmp(a_args[1], "--game-ui-hardware") == 0)
     {
         return run_resize_tests(cue::dx12::AdapterSelection::HardwareOnly, true);

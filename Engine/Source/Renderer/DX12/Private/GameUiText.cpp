@@ -20,7 +20,8 @@ namespace
 constexpr unsigned k_side = 1024;
 struct Glyph final
 {
-    int x, y, w, h, left, top;
+    std::uint32_t offset;
+    int w, h, left, top;
 };
 } // namespace
 struct GameUiText::State final
@@ -30,10 +31,21 @@ struct GameUiText::State final
     FT_Face face = nullptr;
     hb_font_t *font = nullptr;
     hb_buffer_t *buffer = nullptr;
-    std::vector<unsigned char> atlas = std::vector<unsigned char>(k_side * k_side);
+    std::vector<unsigned char> atlas;
     std::unordered_map<unsigned, Glyph> glyphs;
     int pixelWidth = 0, pixelHeight = 0;
-    int x = 0, y = 0, row = 0;
+    std::uint64_t generation = 1;
+
+    void clear()
+    {
+        glyphs.clear();
+        atlas.clear();
+        ++generation;
+    }
+
+    template <class Visitor>
+    bool visit(int a_left, int a_top, int a_right, int a_bottom, std::string_view a_text, bool a_center,
+               bool a_immediate, Visitor a_visit);
 
     /// @brief 両ライブラリが借用している bytes は破棄処理が終わるまで有効
     ~State()
@@ -56,8 +68,8 @@ struct GameUiText::State final
         }
     }
 
-    /// @brief 直前のグリフは即時に合成されるため、アトラスが満杯になればまとめて再利用できる
-    const Glyph *lookup(unsigned a_id)
+    /// @brief CPU で即時合成する場合だけ、行の途中で退避済みの字形を破棄できる
+    const Glyph *lookup(unsigned a_id, bool a_immediate)
     {
         if (auto it = glyphs.find(a_id); it != glyphs.end())
         {
@@ -74,25 +86,24 @@ struct GameUiText::State final
         }
         const auto w = static_cast<int>(bit.width);
         const auto h = static_cast<int>(bit.rows);
-        if (x + w > static_cast<int>(k_side))
+        // 1 字形の各行を密に並べ、次の字形を uint 境界から Upload できるようにする
+        const auto bytesNeeded = (bit.width * bit.rows + 3u) & ~3u;
+        if (atlas.size() + bytesNeeded > k_side * k_side || glyphs.size() >= 8192)
         {
-            x = 0;
-            y += row;
-            row = 0;
+            if (!a_immediate)
+            {
+                return nullptr;
+            }
+            clear();
         }
-        if (y + h > static_cast<int>(k_side) || glyphs.size() >= 8192)
-        {
-            glyphs.clear();
-            x = y = row = 0;
-        }
+        const auto offset = static_cast<std::uint32_t>(atlas.size());
+        atlas.resize(offset + bytesNeeded);
         for (int i = 0; i < h && w; ++i)
         {
-            std::copy_n(bit.buffer + i * bit.pitch, w, atlas.data() + (y + i) * k_side + x);
+            std::copy_n(bit.buffer + i * bit.pitch, w, atlas.data() + offset + i * w);
         }
         const auto it =
-            glyphs.emplace(a_id, Glyph{x, y, w, h, face->glyph->bitmap_left, face->glyph->bitmap_top}).first;
-        x += w;
-        row = (std::max)(row, h);
+            glyphs.emplace(a_id, Glyph{offset, w, h, face->glyph->bitmap_left, face->glyph->bitmap_top}).first;
         return &it->second;
     }
 };
@@ -135,6 +146,10 @@ bool GameUiText::initialize(const std::filesystem::path &a_file)
     {
         return false;
     }
+    if (m_state)
+    {
+        s->generation = m_state->generation + 1;
+    }
     m_state = std::move(s);
     return true;
 }
@@ -160,17 +175,40 @@ bool GameUiText::set_pixel_size(int a_width64, int a_height64)
     {
         return false;
     }
-    s.glyphs.clear();
-    s.x = s.y = s.row = 0;
+    s.clear();
     s.pixelWidth = width;
     s.pixelHeight = height;
     return true;
 }
 
-bool GameUiText::draw(std::span<std::uint32_t> a_pixels, int a_width, int a_left, int a_top, int a_right, int a_bottom,
-                      std::string_view a_text, bool a_center, bool a_mask)
+std::span<const std::byte> GameUiText::atlas() const
 {
-    if (!m_state || !m_state->pixelHeight || a_width <= 0 || a_text.size() > 65536)
+    return m_state ? std::as_bytes(std::span{m_state->atlas}) : std::span<const std::byte>{};
+}
+
+std::size_t GameUiText::atlas_capacity_bytes() const
+{
+    return m_state ? m_state->atlas.capacity() : 0;
+}
+
+std::uint64_t GameUiText::generation() const
+{
+    return m_state ? m_state->generation : 0;
+}
+
+void GameUiText::clear_atlas()
+{
+    if (m_state)
+    {
+        m_state->clear();
+    }
+}
+
+template <class Visitor>
+bool GameUiText::State::visit(int a_left, int a_top, int a_right, int a_bottom, std::string_view a_text, bool a_center,
+                              bool a_immediate, Visitor a_visit)
+{
+    if (!pixelHeight || a_text.size() > 65536)
     {
         return false;
     }
@@ -178,62 +216,91 @@ bool GameUiText::draw(std::span<std::uint32_t> a_pixels, int a_width, int a_left
     {
         return true;
     }
-    auto &s = *m_state;
-    hb_buffer_clear_contents(s.buffer);
-    hb_buffer_add_utf8(s.buffer, a_text.data(), static_cast<int>(a_text.size()), 0, -1);
-    hb_buffer_guess_segment_properties(s.buffer);
-    hb_shape(s.font, s.buffer, nullptr, 0);
-    if (!hb_buffer_allocation_successful(s.buffer))
+    hb_buffer_clear_contents(buffer);
+    hb_buffer_add_utf8(buffer, a_text.data(), static_cast<int>(a_text.size()), 0, -1);
+    hb_buffer_guess_segment_properties(buffer);
+    hb_shape(font, buffer, nullptr, 0);
+    if (!hb_buffer_allocation_successful(buffer))
     {
         return false;
     }
     unsigned n = 0;
-    const auto infos = hb_buffer_get_glyph_infos(s.buffer, &n);
-    const auto pos = hb_buffer_get_glyph_positions(s.buffer, nullptr);
+    const auto infos = hb_buffer_get_glyph_infos(buffer, &n);
+    const auto pos = hb_buffer_get_glyph_positions(buffer, nullptr);
     std::int64_t advance = 0;
     for (unsigned i = 0; i < n; ++i)
     {
         advance += pos[i].x_advance;
     }
     const int width = a_right - a_left;
-    const auto height = static_cast<int>(a_pixels.size() / a_width);
     // 長い文字列でも合計幅をオーバーフローさせず、収まるときだけ中央に揃える
     int pen = a_left * 64;
     if (a_center && advance >= 0 && advance < width * 64)
     {
         pen += (width * 64 - static_cast<int>(advance)) / 2;
     }
-    const auto &metrics = s.face->size->metrics;
+    const auto &metrics = face->size->metrics;
     int base = (a_top + a_bottom) / 2 + static_cast<int>((metrics.ascender + metrics.descender) / 128);
-    // 字形単位でアルファ合成し、描画領域外へは書き込まない
+    // 描画先でクリップし、字形の先頭アドレスも同じだけ移動する
     for (unsigned i = 0; i < n && pen < a_right * 64; ++i)
     {
-        const auto glyph = s.lookup(infos[i].codepoint);
+        const auto glyph = lookup(infos[i].codepoint, a_immediate);
         if (!glyph)
         {
             return false;
         }
         const int left = (pen + pos[i].x_offset + 32) / 64 + glyph->left;
         const int top = base - glyph->top - pos[i].y_offset / 64;
-        for (int y = (std::max)({0, a_top, top}); y < (std::min)({height, a_bottom, top + glyph->h}); ++y)
+        const int x = (std::max)(a_left, left);
+        const int y = (std::max)(a_top, top);
+        const int w = (std::min)(a_right, left + glyph->w) - x;
+        const int h = (std::min)(a_bottom, top + glyph->h) - y;
+        if (w > 0 && h > 0)
         {
-            for (int x = (std::max)({0, a_left, left}); x < (std::min)({a_width, a_right, left + glyph->w}); ++x)
-            {
-                const auto alpha = s.atlas[(glyph->y + y - top) * k_side + glyph->x + x - left];
-                auto &dst = a_pixels[y * a_width + x];
-                if (a_mask)
-                {
-                    // 連結文字の重なりも被覆率として残す。着色は描画時に GPU で行う
-                    dst = alpha + (dst * (255 - alpha) + 127) / 255;
-                    continue;
-                }
-                const auto mix = [&](unsigned a_shift, unsigned a_target)
-                { return ((((dst >> a_shift) & 255u) * (255 - alpha) + a_target * alpha + 127) / 255) << a_shift; };
-                dst = mix(16, 245) | mix(8, 249) | mix(0, 252);
-            }
+            const auto offset = glyph->offset + (y - top) * glyph->w + (x - left);
+            a_visit(GameUiGlyph{x, y, w, h, offset, static_cast<std::uint32_t>(glyph->w)});
         }
         pen += pos[i].x_advance;
     }
     return true;
+}
+
+bool GameUiText::layout(std::vector<GameUiGlyph> &a_glyphs, int a_left, int a_top, int a_right, int a_bottom,
+                        std::string_view a_text, bool a_center)
+{
+    return m_state && m_state->visit(a_left, a_top, a_right, a_bottom, a_text, a_center, false,
+                                     [&](GameUiGlyph a_glyph) { a_glyphs.push_back(a_glyph); });
+}
+
+bool GameUiText::draw(std::span<std::uint32_t> a_pixels, int a_width, int a_left, int a_top, int a_right, int a_bottom,
+                      std::string_view a_text, bool a_center, bool a_mask)
+{
+    if (!m_state || a_width <= 0)
+    {
+        return false;
+    }
+    const auto height = static_cast<int>(a_pixels.size() / a_width);
+    return m_state->visit(
+        a_left, a_top, a_right, a_bottom, a_text, a_center, true,
+        [&](const GameUiGlyph &g)
+        {
+            for (int y = (std::max)(0, g.y); y < (std::min)(height, g.y + g.height); ++y)
+            {
+                for (int x = (std::max)(0, g.x); x < (std::min)(a_width, g.x + g.width); ++x)
+                {
+                    const auto alpha = m_state->atlas[g.offset + (y - g.y) * g.pitch + (x - g.x)];
+                    auto &dst = a_pixels[y * a_width + x];
+                    if (a_mask)
+                    {
+                        // 連結文字の重なりも被覆率として残す。着色は描画時に GPU で行う
+                        dst = alpha + (dst * (255 - alpha) + 127) / 255;
+                        continue;
+                    }
+                    const auto mix = [&](unsigned a_shift, unsigned a_target)
+                    { return ((((dst >> a_shift) & 255u) * (255 - alpha) + a_target * alpha + 127) / 255) << a_shift; };
+                    dst = mix(16, 245) | mix(8, 249) | mix(0, 252);
+                }
+            }
+        });
 }
 } // namespace cue::dx12
