@@ -809,6 +809,8 @@ class PhysicsSystem final : public PhysicsSimulation
     [[nodiscard]] Result<void> initialize(World &a_world) override;
     /// @brief 確定した時間だけ Jolt World を進め、接触を Owner Thread に返す
     [[nodiscard]] Result<void> update(World &a_world, const WorldUpdateContext &a_context) override;
+    /// @brief 返却した物体の速度・予約した力・接触履歴を通知完了後に取り除く
+    [[nodiscard]] Result<void> on_pool_returns(World &a_world) override;
 
     /// @brief Script や他の World から Jolt の状態を参照できなくして回収する
     [[nodiscard]] Result<void> shutdown(World &) override;
@@ -965,6 +967,36 @@ Result<void> PhysicsSystem::update(World &a_world, const WorldUpdateContext &a_c
         return published;
     }
     return dispatch(a_world);
+}
+
+Result<void> PhysicsSystem::on_pool_returns(World &a_world)
+{
+    const auto returned = [&](EntityHandle a_entity) { return a_world.was_returned(a_entity); };
+    const auto expiredPair = [&](const ContactPair &a_pair)
+    { return returned(a_pair.first) || returned(a_pair.second); };
+    // 通常の削除で必要な Exit まで消さない。返却した世代だけを次回の差分から外す
+    std::erase_if(m_previous, expiredPair);
+    std::erase_if(m_crossings, expiredPair);
+    std::erase_if(m_forces, [&](const Force &a_force) { return returned(a_force.entity); });
+    std::erase_if(m_initialCenters, [&](const auto &a_entry) { return returned(a_entry.first); });
+    std::erase_if(m_inputs, [&](const BodyInput &a_input) { return returned(a_input.entity); });
+    // コールバックへ渡した m_events の借用はこの境界までに終了している
+    m_events.clear();
+    if (m_physics)
+    {
+        auto &bodies = m_physics->system.GetBodyInterface();
+        std::erase_if(m_bodies, [&](const auto &a_entry)
+        {
+            if (!returned(a_entry.first))
+            {
+                return false;
+            }
+            bodies.RemoveBody(a_entry.second.id);
+            bodies.DestroyBody(a_entry.second.id);
+            return true;
+        });
+    }
+    return Result<void>::success();
 }
 
 Result<void> PhysicsSystem::shutdown(World &)

@@ -11,12 +11,15 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <Assets/AssetId.h>
 #include <Assets/BuiltinMesh.h>
 #include <Assets/PrefabData.h>
+#include <Runtime/CameraRailSystem.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/PhysicsComponents.h>
+#include <Runtime/Components/SplineComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <SceneRuntime/PrefabInstantiation.h>
@@ -76,6 +79,70 @@ transform.scale=1,1,1
         }                                                                                                              \
     } while (false)
 
+/// @brief 旧配置のルートだけから子を推定せず、不明な対応や同一配置の二重割り当てを拒否する
+bool verify_placement_format()
+{
+    const std::string legacy = R"(formatVersion=7
+sceneId=33700000-0000-4000-8000-000000000010
+name=Legacy
+[object 33700000-0000-4000-8000-000000000011]
+name=Edited
+prefab.sourceId=33700000-0000-4000-8000-000000000012
+transform.position=8,4,2
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+[object 33700000-0000-4000-8000-000000000013]
+name=Edited
+parent=33700000-0000-4000-8000-000000000011
+)";
+    const auto old = Scene::parse(legacy);
+    CHECK(old.has_value());
+    const auto text = old.try_value()->serialize();
+    CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=7\n"));
+    const auto restored = Scene::parse(*text.try_value());
+    CHECK(restored.has_value());
+    const auto &objects = restored.try_value()->descriptor().objects;
+    CHECK(objects.size() == 2 && objects[0].prefabSourceId && !objects[0].prefabLink &&
+          objects[0].transform->position == math::float3{8, 4, 2} && !objects[1].prefabSourceId &&
+          !objects[1].prefabLink);
+
+    const std::string link = "prefab.link=33700000-0000-4000-8000-000000000014|33700000-0000-4000-8000-000000000012|"
+                             "33700000-0000-4000-8000-000000000015|transform|mesh";
+    const std::string script =
+        "prefab.script=33700000-0000-4000-8000-000000000016|33700000-0000-4000-8000-000000000017\n";
+    CHECK(!Scene::parse(legacy + link).has_value() && !Prefab::parse(std::string(k_definition) + link).has_value());
+    const auto current = "formatVersion=29" + legacy.substr(legacy.find('\n'));
+    CHECK(!Scene::parse(current + script).has_value());
+    CHECK(!Scene::parse(current + link + "\n" + link).has_value());
+    CHECK(!Scene::parse(current + link + "|unknown").has_value());
+    CHECK(!Scene::parse(current + link + "|mesh").has_value());
+    CHECK(!Scene::parse(current + link + "\n" + script + script).has_value());
+    CHECK(!Scene::parse(current + link + "\nprefab.script=bad").has_value());
+    // 削除済みの枠と Script の配置記録は現在の値に依存しない。読み直しても生成し直さない
+    const auto linked = Scene::parse(current + link + "\n" + script);
+    CHECK(linked.has_value());
+    auto data = linked.try_value()->descriptor();
+    CHECK(!data.objects[1].mesh && data.objects[1].scripts.empty() && data.objects[1].prefabLink);
+    // SceneDescriptor を直接作る場合も、別の Prefab の基準値を誤って使うことはできない
+    const auto unrelated = Prefab::parse(k_definition);
+    CHECK(unrelated.has_value());
+    auto baseline = unrelated.try_value()->capture_revision();
+    CHECK(baseline.has_value());
+    data.objects[1].prefabLink->baseline = baseline.take_value();
+    CHECK(!Scene::create(data).has_value());
+    data.objects[1].prefabLink->baseline.reset();
+    data.objects[0].prefabLink = data.objects[1].prefabLink;
+    CHECK(!Scene::create(data).has_value());
+    data.objects[0].prefabLink->sourceObjectId = k_parent;
+    CHECK(Scene::create(data).has_value());
+    data.objects[1].prefabLink->prefabId = k_prefabId;
+    CHECK(!Scene::create(data).has_value());
+    data.objects[1].prefabLink->prefabId = *data.objects[0].prefabSourceId;
+    data.objects[1].prefabLink->placementId = data.objects[0].objectId;
+    CHECK(!Scene::create(data).has_value());
+    return true;
+}
+
 /// @brief 定義順に依存せず、同じ Prefab の 2 Instance が互いに独立することを確認する
 bool verify_instances(const Prefab &a_prefab)
 {
@@ -132,6 +199,120 @@ bool verify_instances(const Prefab &a_prefab)
     CHECK(detached.has_value() && !*detached.try_value());
     CHECK(detachedTransform.has_value() && (*detachedTransform.try_value())->world_matrix().values[3][0] == 2);
     return world.shutdown().has_value();
+}
+
+/// @brief 制御点を全成分で往復させ、同じ Prefab 内 ID の経路を異なる親の配置で評価する
+bool verify_spline()
+{
+    auto source = Prefab::parse(k_definition);
+    CHECK(source.has_value());
+    auto descriptor = source.try_value()->objects().descriptor();
+    SceneSplineDescriptor path;
+    path.isClosed = true;
+    path.points = {{{0, 0, 0}, {0.1f, -1, 2}, {3.125f, 2, 1}, SplineInterpolation::Linear},
+                   {{4, 0, 0}, {1, 2, 3}, {0, 2, 0}, SplineInterpolation::Hermite},
+                   {{4, 1, 0}, {0, 1, 0}, {-1, 0, 0}, SplineInterpolation::Bezier}};
+    path.points[0].speed = 3.25f;
+    path.motion = {true, {{"折返し,入口", 4.75f}, {"Exit", 8.0f}}};
+    descriptor.objects.front().spline = path;
+    SceneObjectDescriptor camera;
+    camera.objectId = "2e6e88c2-1900-4ad9-be5e-000000000004";
+    camera.parentObjectId = k_parent;
+    camera.name = "Rail Camera";
+    camera.camera.emplace();
+    camera.camera->rail = SceneCameraRail{std::string(k_child), std::string(k_parent), {1, 0.5f, {0, 1, 0}, false, -15}};
+    descriptor.objects.push_back(camera);
+
+    auto scene = Scene::create(descriptor);
+    CHECK(scene.has_value());
+    auto text = scene.try_value()->serialize();
+    CHECK(text.has_value() && text.try_value()->starts_with("formatVersion=27\n"));
+    auto restored = Scene::parse(*text.try_value());
+    CHECK(restored.has_value() && restored.try_value()->descriptor().objects.front().spline == path);
+    CHECK(restored.try_value()->descriptor().objects.back().camera == camera.camera);
+    const auto older = "formatVersion=26" + text.try_value()->substr(std::string_view("formatVersion=27").size());
+    CHECK(!Scene::parse(older).has_value());
+
+    auto prefab = Prefab::create(descriptor);
+    CHECK(prefab.has_value());
+    auto saved = prefab.try_value()->serialize();
+    CHECK(saved.has_value() && saved.try_value()->starts_with("prefabVersion=20\n"));
+    auto loaded = Prefab::parse(*saved.try_value());
+    CHECK(loaded.has_value() && loaded.try_value()->objects().descriptor().objects.front().spline == path);
+    CHECK(loaded.try_value()->objects().descriptor().objects.back().camera == camera.camera);
+    CHECK(!Prefab::parse("prefabVersion=19" + saved.try_value()->substr(std::string_view("prefabVersion=20").size()))
+               .has_value());
+
+    auto created = World::create();
+    CHECK(created.has_value());
+    auto &world = **created.try_value();
+    math::floatTransform alternate;
+    alternate.position.x = 10;
+    alternate.scale = {2, 2, 2};
+    const std::array overrides{PrefabTransformOverride{k_parent, alternate}};
+    CHECK(world.add_system(std::make_unique<CameraRailSystem>()).has_value());
+    auto first = instantiate_prefab(*loaded.try_value(), world);
+    auto second = instantiate_prefab(*loaded.try_value(), world, overrides);
+    CHECK(first.has_value() && second.has_value() && world.initialize().has_value());
+    auto lookup = [&](SceneInstanceHandle a_scene, float a_x)
+    {
+        auto id = world.find_by_id(a_scene, k_child);
+        CHECK(id.has_value());
+        auto spline = world.get_component<const SplineComponent>(*id.try_value());
+        auto transform = world.get_component<const TransformComponent>(*id.try_value());
+        CHECK(spline.has_value() && transform.has_value() && (*spline.try_value())->is_closed());
+        CHECK((*spline.try_value())->motion() == path.motion && (*spline.try_value())->points()[0].speed == 3.25f);
+        auto sample = (*spline.try_value())->evaluate_distance(1, *transform.try_value());
+        CHECK(sample.has_value() && sample.try_value()->position == math::float3{a_x, 0, 0} &&
+              sample.try_value()->tangent == math::float3{1, 0, 0});
+        auto cameraId = world.find_by_id(a_scene, camera.objectId);
+        CHECK(cameraId.has_value());
+        auto pose = world.current_world_pose(cameraId.take_value());
+        CHECK(pose.has_value() && pose.try_value()->position == math::float3{a_x, 1, 0});
+        const auto forward = math::rotate(pose.try_value()->rotation, math::float3{0, 0, -1});
+        const auto direction = math::normalize(math::float3{a_x == 4 ? -3.0f : -5.0f, -1, 0});
+        CHECK(forward.has_value() && math::dot(*forward.try_value(), *direction.try_value()) > 0.99999f);
+        return true;
+    };
+    CHECK(lookup(*first.try_value(), 4) && lookup(*second.try_value(), 15));
+    CHECK(world.destroy_scene_instance(*first.try_value()).has_value() && lookup(*second.try_value(), 15));
+    CHECK(world.shutdown().has_value());
+
+    // 旧版への混入・不正な個数・未知の補間方法・非有限値・重複を既定値で補完しない
+    const auto rail = text.try_value()->find("camera.rail=");
+    CHECK(rail != std::string::npos);
+    for (const auto invalid : {"missing", "bad-id||fixed|1,1,0,0,0,0", "2e6e88c2-1900-4ad9-be5e-000000000002||fixed|-1,1,0,0,0,0",
+                               "2e6e88c2-1900-4ad9-be5e-000000000002||other|1,1,0,0,0,0"})
+    {
+        auto damaged = *text.try_value();
+        damaged.replace(rail, damaged.find('\n', rail) - rail, std::string("camera.rail=") + invalid);
+        CHECK(!Scene::parse(damaged).has_value());
+    }
+    const auto motion = text.try_value()->find("spline.motion=");
+    CHECK(motion != std::string::npos);
+    for (const auto *invalid : {"loop,1,2", "loop,1,2,3,4", "bad,1,2,3", "once,1,0,1", "loop,1,1,1|-1,A",
+                                "loop,1,1,1|3,A|4,A", "loop,1,1,1|2,", "loop,1,1,1|nan,A"})
+    {
+        auto damaged = *text.try_value();
+        damaged.replace(motion, damaged.find('\n', motion) - motion, std::string("spline.motion=") + invalid);
+        CHECK(!Scene::parse(damaged).has_value());
+    }
+    const auto start = text.try_value()->find("spline.path=");
+    CHECK(start != std::string::npos);
+    for (const auto *invalid : {"open|linear,0,0,0,0,0,0,0,0,0", "open|bad,0,0,0,0,0,0,0,0,0",
+                                "closed|linear,0,0,0,0,0,0,0,0,0|linear,1,2,3,4,5,6,7,8,nan",
+                                "open|linear,0,0,0,0,0,0,0,0,0|bezier,0,1"})
+    {
+        auto damaged = *text.try_value();
+        damaged.replace(start, damaged.find('\n', start) - start, std::string("spline.path=") + invalid);
+        CHECK(!Scene::parse(damaged).has_value());
+    }
+    auto duplicated = *text.try_value();
+    duplicated.insert(start, duplicated.substr(start, duplicated.find('\n', start) - start + 1));
+    CHECK(!Scene::parse(duplicated).has_value());
+    descriptor.objects.front().spline->points.front().inTangent.x = std::numeric_limits<float>::infinity();
+    CHECK(!Scene::create(descriptor).has_value() && !Prefab::create(descriptor).has_value());
+    return true;
 }
 
 /// @brief Transform を省略した旧 Prefab の子にも単位姿勢を補う
@@ -509,6 +690,124 @@ bool write_limit_cubemap(std::wstring_view a_target)
     return (*files.try_value())->write_all(*target.try_value(), *dds.try_value()).has_value();
 }
 
+/// @brief 製品と同じ索引・本文照合で Timeline を復元し、出現時に読む Prefab と直接依存を区別する
+bool verify_timeline_pack(std::wstring_view a_productDirectory, std::uint32_t a_version)
+{
+    auto native = utf16_to_utf8(a_productDirectory);
+    CHECK(native.has_value());
+    const auto root = Path::create(*native.try_value());
+    auto files = create_windows_file_system();
+    auto allocator = MemoryAllocator::create();
+    CHECK(root.has_value() && files.has_value() && allocator.has_value());
+    auto opened = open_product_asset_pack(**files.try_value(), *root.try_value(), **allocator.try_value());
+    CHECK(opened.has_value());
+    auto &pack = **opened.try_value();
+    const auto sceneId = AssetId::parse("33200000-0000-4000-8000-000000000001", AssetKind::Scene);
+    CHECK(sceneId.has_value());
+    const auto scene = Scene::load(pack, *sceneId.try_value());
+    CHECK(scene.has_value());
+    const auto &data = scene.try_value()->descriptor();
+    CHECK(data.formatVersion == a_version && data.timelines.size() == 2 && data.objects.size() == 1);
+    const auto &link = data.objects[0].prefabLink;
+    CHECK(link.has_value() == (a_version >= 29));
+    if (link)
+    {
+        CHECK(static_cast<bool>(link->baseline) == (a_version >= 30));
+        if (link->baseline)
+        {
+            CHECK(link->baseline->id() == link->prefabId &&
+                  link->baseline->text().find("33800000-0000-4000-8000-000000000088") != std::string::npos);
+        }
+        CHECK(link->placementId == "33700000-0000-4000-8000-000000000002" &&
+              link->sourceObjectId == "33700000-0000-4000-8000-000000000003" &&
+              link->prefabId == data.objects[0].prefabSourceId &&
+              link->components == std::vector{PrefabComponentKind::Transform, PrefabComponentKind::Spline});
+    }
+    const auto &timeline = data.timelines[0];
+    CHECK(timeline.tracks.size() == 1 && timeline.splineId == data.objects[0].objectId && data.objects[0].spline);
+    const auto &events = timeline.tracks[0].events;
+    CHECK(events.size() == 2 && events[0].kind == TimelineEventKind::SpawnPrefab &&
+          events[1].kind == TimelineEventKind::Effect);
+    const auto range = timeline.resolve_interval(events[0], &data.objects[0].spline->motion);
+    CHECK(range.has_value() && *range.try_value() == (TimelineInterval{3.5, 5.5}));
+    CHECK(data.timelines[1].clock == TimelineClock::Seconds && data.timelines[1].tracks.size() == 1 &&
+          data.timelines[1].tracks[0].events.size() == 1 &&
+          data.timelines[1].tracks[0].events[0].kind == TimelineEventKind::Audio);
+    for (const auto *event : {&events[0], &events[1], &data.timelines[1].tracks[0].events[0]})
+    {
+        const auto id = AssetId::parse(event->assetId, *event->asset_kind());
+        CHECK(id.has_value() && pack.lookup(*id.try_value()).has_value());
+    }
+    const auto direct = scene.try_value()->direct_dependencies(SceneDependencyUsage::Pack);
+    const auto streaming = scene.try_value()->direct_dependencies(SceneDependencyUsage::Streaming);
+    CHECK(direct.has_value() && direct.try_value()->size() == 2);
+    CHECK(streaming.has_value() && streaming.try_value()->size() == 1 &&
+          streaming.try_value()->front().kind() == AssetKind::Effect);
+    JobSystem *jobs = nullptr;
+    auto manager = create_product_resource_manager(pack, jobs);
+    CHECK(manager.has_value());
+    const auto startup = load_product_assets(*scene.try_value(), **manager.try_value());
+    CHECK(startup.has_value() && startup.try_value()->effects.size() == 1 &&
+          startup.try_value()->effects.front()->asset.assetId == events[1].assetId);
+    return true;
+}
+
+/// @brief 部品だけの変更が Play と製品で同じ Object ID、設定、参照に展開されることを調べる
+bool verify_nested_product(std::wstring_view a_productDirectory)
+{
+    auto native = utf16_to_utf8(a_productDirectory);
+    CHECK(native.has_value());
+    const auto root = Path::create(*native.try_value());
+    auto files = create_windows_file_system();
+    auto allocator = MemoryAllocator::create();
+    auto threads = create_windows_thread_services();
+    CHECK(root.has_value() && files.has_value() && allocator.has_value() && threads.has_value());
+    const auto source = root.try_value()->join("Source");
+    CHECK(source.has_value());
+    auto play =
+        create_project_streaming_manager(**files.try_value(), *source.try_value(), *threads.try_value()->threadFactory);
+    auto pack = open_product_asset_pack(**files.try_value(), *root.try_value(), **allocator.try_value());
+    CHECK(play.has_value() && pack.has_value());
+    JobSystem *jobs = nullptr;
+    auto product = create_product_resource_manager(**pack.try_value(), jobs);
+    CHECK(product.has_value() && (*product.try_value())->start_async(*threads.try_value()->threadFactory).has_value());
+    const auto id = AssetId::parse("34000000-0000-4000-8000-000000000003", AssetKind::Prefab);
+    CHECK(id.has_value());
+    const auto projected = Prefab::load(**play.try_value(), *id.try_value());
+    const auto cooked = Prefab::load(**product.try_value(), *id.try_value());
+    CHECK(projected.has_value() && cooked.has_value() && !projected.try_value()->has_nested() &&
+          !cooked.try_value()->has_nested());
+    auto live = projected.try_value()->serialize();
+    auto packaged = cooked.try_value()->serialize();
+    CHECK(live.has_value() && packaged.has_value() && *live.try_value() == *packaged.try_value());
+    const auto &items = cooked.try_value()->objects().descriptor().objects;
+    CHECK(items.size() == 2 && items[0].name == "Improved" && items[1].name == "Sight" &&
+          items[1].parentObjectId == items[0].objectId);
+    // Play と製品の両方で派生型の差分を展開し、実行時の定義に基底の対応表を残さない
+    const auto variantId = AssetId::parse("34000000-0000-4000-8000-000000000006", AssetKind::Prefab);
+    CHECK(variantId.has_value());
+    auto projectedVariant = Prefab::load(**play.try_value(), *variantId.try_value());
+    auto cookedVariant = Prefab::load(**product.try_value(), *variantId.try_value());
+    CHECK(projectedVariant.has_value() && cookedVariant.has_value());
+    auto liveVariant = projectedVariant.try_value()->serialize();
+    auto packagedVariant = cookedVariant.try_value()->serialize();
+    CHECK(liveVariant.has_value() && packagedVariant.has_value() &&
+          *liveVariant.try_value() == *packagedVariant.try_value());
+    const auto &variant = cookedVariant.try_value()->objects().descriptor();
+    CHECK(!cookedVariant.try_value()->has_nested() && variant.prefabBasePlacementId.empty() &&
+          variant.objects.size() == 2 && variant.objects[0].name == "Elite" &&
+          variant.objects[0].transform->position.x == 4 && variant.objects[1].name == "Sight" &&
+          variant.objects[1].parentObjectId == variant.objects[0].objectId);
+    auto created = World::create();
+    CHECK(created.has_value());
+    auto &world = **created.try_value();
+    auto spawn = instantiate_prefab(*cooked.try_value(), world);
+    CHECK(spawn.has_value() && world.find_by_id(*spawn.try_value(), items[1].objectId).has_value());
+    CHECK(world.shutdown().has_value());
+    CHECK((*play.try_value())->shutdown().has_value() && (*product.try_value())->shutdown().has_value());
+    return true;
+}
+
 /// @brief 実 Cooker の Pack から非同期 ResourceManager を経由して Asset ID で生成する
 bool verify_product(std::wstring_view a_productDirectory, bool a_checkLimits)
 {
@@ -574,6 +873,19 @@ bool verify_product(std::wstring_view a_productDirectory, bool a_checkLimits)
 #ifdef _WIN32
 int wmain(int a_argc, wchar_t **a_argv)
 {
+    if (a_argc == 3)
+    {
+        const std::wstring_view mode(a_argv[1]);
+        if (mode == L"--nested")
+        {
+            return verify_nested_product(a_argv[2]) ? 0 : 1;
+        }
+        if (mode == L"--timeline" || mode == L"--timeline-linked" || mode == L"--timeline-baseline")
+        {
+            const auto version = mode == L"--timeline" ? 28u : (mode == L"--timeline-linked" ? 29u : 30u);
+            return verify_timeline_pack(a_argv[2], version) ? 0 : 1;
+        }
+    }
     if (a_argc == 3 && std::wstring_view(a_argv[1]) == L"--cubemap")
     {
         return write_limit_cubemap(a_argv[2]) ? 0 : 1;
@@ -592,7 +904,10 @@ int main()
 {
 #endif
     const auto prefab = Prefab::parse(k_definition);
-    return prefab.has_value() && verify_instances(*prefab.try_value()) && verify_default_transform() &&
-           verify_invalid_definitions() && verify_definition_limits() && verify_decal_definition() &&
-           verify_script_definition() && verify_physics_definition() && verify_rollback(*prefab.try_value()) ? 0 : 1;
+    return prefab.has_value() && verify_placement_format() && verify_instances(*prefab.try_value()) &&
+                   verify_default_transform() && verify_spline() && verify_invalid_definitions() &&
+                   verify_definition_limits() && verify_decal_definition() && verify_script_definition() &&
+                   verify_physics_definition() && verify_rollback(*prefab.try_value())
+               ? 0
+               : 1;
 }

@@ -6,10 +6,13 @@ add_library(Cue.Editor.Ui STATIC
     Private/AnimationStateEditor.cpp
     Private/AnimationControllerEditor.cpp
     Private/GameUiEditor.cpp
+    Private/SceneTimelineEditor.cpp
+    Private/SceneTimelineCanvas.cpp
     Private/SceneMenuBar.cpp
     Private/ObjectListPanel.cpp
     Private/TransformInspectorPanel.cpp
     Private/NavigationInspector.cpp
+    Private/SplineEditor.cpp
     Private/ScriptInspectorPanel.cpp
     Private/SceneViewPanel.cpp
     Private/BuildPanel.cpp

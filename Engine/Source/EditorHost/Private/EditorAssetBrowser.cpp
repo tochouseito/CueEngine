@@ -494,6 +494,51 @@ std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
     return choices;
 }
 
+std::string timeline_asset_diagnostic(const SceneDescriptor &a_scene,
+                                      std::span<const EditorScriptReferenceChoice> a_choices)
+{
+    if (a_scene.timelines.empty())
+    {
+        return {};
+    }
+    // Asset 一覧は表示名順。ファイル名変更や同名の素材があっても種類と ID だけで解決する
+    std::unordered_map<std::string_view, AssetKind> assets;
+    for (const auto &choice : a_choices)
+    {
+        if (choice.kind == ScriptPropertyKind::Prefab)
+        {
+            assets.emplace(choice.id, AssetKind::Prefab);
+        }
+        else if (choice.matches(ScriptPropertyKind::Asset, ScriptAssetKind::Audio))
+        {
+            assets.emplace(choice.id, AssetKind::Audio);
+        }
+        else if (choice.matches(ScriptPropertyKind::Asset, ScriptAssetKind::Effect))
+        {
+            assets.emplace(choice.id, AssetKind::Effect);
+        }
+    }
+    for (const auto &timeline : a_scene.timelines)
+    {
+        for (const auto &track : timeline.tracks)
+        {
+            for (const auto &event : track.events)
+            {
+                if (const auto kind = event.asset_kind())
+                {
+                    const auto found = assets.find(event.assetId);
+                    if (found == assets.end() || found->second != *kind)
+                    {
+                        return "Scene.timeline.asset_missing_or_mismatch: " + timeline.name + " / " + track.name +
+                               " / " + event.name + " / event=" + event.id + " / asset=" + event.assetId;
+                    }
+                }
+            }
+        }
+    }
+    return {};
+}
+
 Result<std::vector<EditorAssetFolder>> scan_editor_assets(IFileSystem &a_files, const Project &a_project)
 {
     using ScanResult = Result<std::vector<EditorAssetFolder>>;

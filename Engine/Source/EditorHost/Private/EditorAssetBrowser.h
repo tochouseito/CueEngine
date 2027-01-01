@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,7 @@ class AssetCatalog;
 class IFileSystem;
 class Project;
 class SceneDocument;
+struct SceneDescriptor;
 
 /// @brief 削除の確定・復元に使う所有 Snapshot。空の置換値は File の削除を表す
 struct EditorAssetFileChange final
@@ -42,6 +44,10 @@ struct EditorScriptRemoval final
 /// @brief 表示済みの Content と Catalog から Script 参照の選択肢だけを作る
 [[nodiscard]] std::vector<EditorScriptReferenceChoice> collect_script_reference_choices(
     IFileSystem &a_files, const EditorAssetFolder &a_content, const AssetCatalog &a_catalog);
+
+/// @brief Scene と一覧を呼出中だけ借用し、種類を含めて解決できない最初の参照を返す。正常時は空
+[[nodiscard]] std::string timeline_asset_diagnostic(const SceneDescriptor &a_scene,
+                                                   std::span<const EditorScriptReferenceChoice> a_choices);
 
 /// @brief 更新はせず、登録・Source・Scene の削除内容を確認用に作る
 [[nodiscard]] Result<EditorScriptRemoval> inspect_script_removal(IFileSystem &a_files, const Project &a_project,

@@ -553,56 +553,88 @@ struct ScriptModule::State final
 
     /// @brief 通常 Update と同じ Script 実行境界で Animation のイベントを受け取る
     static CueScriptStatus CUE_SCRIPT_CALL animation_event(void *a_context, CueScriptInstance a_token,
-        const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
-        std::uint32_t a_clip, std::uint32_t a_eventId) noexcept
+                                                           const CueScriptEngineApi *a_api, CueScriptEntity a_entity,
+                                                           CueScriptUpdateContext a_update, std::uint32_t a_clip,
+                                                           std::uint32_t a_eventId) noexcept
     {
-        return playback_event(a_context, a_token, a_api, a_entity, a_update, a_clip, a_eventId, false);
+        if (a_eventId == 0)
+        {
+            return invalid_status("Script.animation_event.arguments");
+        }
+        return playback_event(a_context, a_token, a_api, a_entity, a_update,
+                              [&](Behaviour &a_script) { a_script.on_animation_event(a_clip, a_eventId); });
     }
 
     /// @brief 再生通知の型は境界で検証し、ゲームコードには列挙値として渡す
     static CueScriptStatus CUE_SCRIPT_CALL effect_event(void *a_context, CueScriptInstance a_token,
-        const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
-        std::uint32_t a_reason) noexcept
+                                                        const CueScriptEngineApi *a_api, CueScriptEntity a_entity,
+                                                        CueScriptUpdateContext a_update,
+                                                        std::uint32_t a_reason) noexcept
     {
         if (a_reason == 0 || a_reason > static_cast<std::uint32_t>(EffectEvent::Restarted))
         {
             return invalid_status("Script.effect_event.arguments");
         }
-        return playback_event(a_context, a_token, a_api, a_entity, a_update, 0, a_reason, true);
+        return playback_event(a_context, a_token, a_api, a_entity, a_update, [&](Behaviour &a_script)
+                              { a_script.on_effect_event(static_cast<EffectEvent>(a_reason)); });
     }
 
-    /// @brief Animation と Effect の通知に同じ有効期間・例外境界を適用する
-    static CueScriptStatus playback_event(void *a_context, CueScriptInstance a_token,
-        const CueScriptEngineApi *a_api, CueScriptEntity a_entity, CueScriptUpdateContext a_update,
-        std::uint32_t a_clip, std::uint32_t a_eventId, bool a_isEffect) noexcept
+    /// @brief Game Module 内の例外境界で文字列を所有値に変換し、次の通知で失効させない
+    static CueScriptStatus CUE_SCRIPT_CALL timeline_event(void *a_context, CueScriptInstance a_token,
+                                                          const CueScriptEngineApi *a_api, CueScriptEntity a_entity,
+                                                          CueScriptUpdateContext a_update,
+                                                          const CueScriptTimelineEvent *a_event) noexcept
     {
-        if (!a_context || !valid_engine(a_api) || a_update.deltaNanoseconds < 0 || a_eventId == 0)
+        if (!a_event || !a_event->timelineId.data || !a_event->eventId.data || !a_event->trackId.data ||
+            !a_event->name.data || (a_event->targetId.size && !a_event->targetId.data) ||
+            !std::isfinite(a_event->position) || a_event->position < 0 || a_event->action < 0 ||
+            a_event->action > static_cast<std::int32_t>(ScriptTimelineAction::Restore) || a_event->kind < 0 ||
+            a_event->kind > static_cast<std::int32_t>(ScriptTimelineKind::Effect))
         {
-            return invalid_status("Script.animation_event.arguments");
+            return invalid_status("Script.timeline_event.arguments");
+        }
+        return playback_event(a_context, a_token, a_api, a_entity, a_update,
+                              [&](Behaviour &a_script)
+                              {
+                                  const auto copy = [](CueScriptString a_string)
+                                  { return a_string.size ? std::string(a_string.data, a_string.size) : std::string{}; };
+                                  a_script.on_timeline_event({copy(a_event->timelineId), copy(a_event->eventId),
+                                                              copy(a_event->trackId), copy(a_event->targetId),
+                                                              copy(a_event->name), a_event->position,
+                                                              static_cast<ScriptTimelineAction>(a_event->action),
+                                                              static_cast<ScriptTimelineKind>(a_event->kind)});
+                              });
+    }
+
+    /// @brief Animation、Effect、Timeline の通知に同じ有効期間・例外境界を適用する
+    template <class Notify>
+    static CueScriptStatus playback_event(void *a_context, CueScriptInstance a_token, const CueScriptEngineApi *a_api,
+                                          CueScriptEntity a_entity, CueScriptUpdateContext a_update,
+                                          Notify &&a_notify) noexcept
+    {
+        if (!a_context || !valid_engine(a_api) || a_update.deltaNanoseconds < 0)
+        {
+            return invalid_status("Script.playback_event.arguments");
         }
         auto &state = *static_cast<State *>(a_context);
         const auto found = state.instances.find(a_token);
         if (found == state.instances.end() || !found->second.hasStarted || !found->second.hasEnteredEnable ||
             found->second.hasStopped || found->second.hasFailed)
         {
-            return invalid_status("Script.animation_event.lifecycle");
+            return invalid_status("Script.playback_event.lifecycle");
         }
         const GameObject object(*a_api, a_entity, &state.access);
         const GameObject::UpdateContext context{std::chrono::nanoseconds(a_update.deltaNanoseconds), a_update.tick};
-        return invoke(found->second, [&]()
-        {
-            auto &script = *found->second.behaviour;
-            GameObject::CallbackScope callback(script, object, context);
-            if (a_isEffect)
+        return invoke(
+            found->second,
+            [&]()
             {
-                script.on_effect_event(static_cast<EffectEvent>(a_eventId));
-            }
-            else
-            {
-                script.on_animation_event(a_clip, a_eventId);
-            }
-            return callback.finish(Result<void>::success());
-        }, &object);
+                auto &script = *found->second.behaviour;
+                GameObject::CallbackScope callback(script, object, context);
+                a_notify(script);
+                return callback.finish(Result<void>::success());
+            },
+            &object);
     }
 
     /// @brief 物理更新を終えた有効な Instance へ接触結果を配送する
@@ -871,7 +903,8 @@ CueScriptStatus ScriptModule::get_api(std::uint32_t a_version, CueScriptModuleAp
              State::effect_event,
              State::callback_mask,
              State::phase,
-             State::read_property};
+             State::read_property,
+             State::timeline_event};
     return {};
 }
 } // namespace cue

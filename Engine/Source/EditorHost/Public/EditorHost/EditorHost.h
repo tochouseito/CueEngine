@@ -26,6 +26,7 @@ namespace cue
 {
 class ISceneRenderer;
 struct EffectAsset;
+class Scene;
 struct SceneEffectReferences;
 class EditorScriptController;
 /// @brief 未保存 Scene を含む Build の応答。保存済み File の利用は編集内容を破棄しない
@@ -297,6 +298,8 @@ class EditorHost final
     /// @brief 停止済みの接続を破棄し、開始時点の Project 成果物を再検証して PlayClient を準備する
     /// 失敗時は古い Metadata を残さない。稼働中の接続に対しては変更せず再入を拒否する
     [[nodiscard]] Result<void> prepare_play();
+    /// @brief 展開した起動 Scene を通常 Play と Debug Play のどちらでも表示と実行に共用する
+    [[nodiscard]] Result<void> start_play_snapshot(const Scene &a_source, bool a_debug);
     /// @brief 未 Build の Project でも再試行操作を表示できるよう、接続設定の有無だけを返す
     [[nodiscard]] bool has_play_configuration() const noexcept;
     /// @brief 選択中の構成で切替先の Game DLL が作られているか確認する

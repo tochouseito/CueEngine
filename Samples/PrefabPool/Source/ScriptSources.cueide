@@ -1,0 +1,3 @@
+formatVersion=2
+script.sample.PodSpawner=PodSpawner.cs
+registration.sample.PodSpawner=PodSpawner

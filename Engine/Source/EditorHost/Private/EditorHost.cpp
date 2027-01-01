@@ -47,6 +47,7 @@
 #include <RHI/RenderDevice.h>
 #include <Platform/Windows/WindowsEnvironment.h>
 #include <RenderData/EffectParticleSettings.h>
+#include <Scene/NestedPrefab.h>
 #include <SceneRender/SceneHardware.h>
 #include <SceneRender/SceneRenderer.h>
 #include <SceneRender/SceneResolution.h>
@@ -1097,25 +1098,7 @@ Result<std::unique_ptr<EditorScriptController>> EditorHost::create_script_contro
         callbacks.startDebug = [this](const Scene &a_scene) -> Result<void>
         {
             record_git_script_build();
-            auto prepared = prepare_play();
-            if (!prepared.has_value())
-            {
-                return prepared;
-            }
-            auto candidate = a_scene.descriptor();
-            const auto parents = a_scene.parents();
-            std::vector<std::optional<std::size_t>> playParents(parents.begin(), parents.end());
-            m_editing->gameDisplay.scriptRevision = 0;
-            m_editing->lastPlayDisplay = m_editing->displayBeforePlay = m_editing->gameDisplay.active;
-            auto started = m_editing->play->start_debug(a_scene, m_editing->gameDisplay.active, hardware_status());
-            if (started.has_value())
-            {
-                m_editing->end_material_preview();
-                m_editing->playHierarchy.begin(candidate, m_editing->application->document().selected_object_id());
-                m_editing->playScene = std::move(candidate);
-                m_editing->playParents = std::move(playParents);
-            }
-            return started;
+            return start_play_snapshot(a_scene, true);
         };
         auto directory = m_windows.file_system()->executable_directory();
         if (directory.has_value())
@@ -1216,6 +1199,8 @@ Result<void> EditorHost::apply_project_change()
     editing.assetTrash.clear();
     editing.materials.clear();
     editing.scriptReferences.clear();
+    editing.timelineCheckedRevision.reset();
+    editing.timelineDiagnostic.clear();
     editing.scriptSources.clear();
     editing.dataTables.clear();
     editing.audioClips.clear();
@@ -1954,6 +1939,17 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
             {
                 const auto &document = m_editing->application->document();
                 const auto &objects = document.scene().descriptor().objects;
+                // 編集または Asset 一覧の再取得時だけ照合する。未解決でも修復できるよう Scene は開いておく
+                if (context.hasAssetBrowser && m_editing->timelineCheckedRevision != document.revision())
+                {
+                    m_editing->timelineDiagnostic =
+                        timeline_asset_diagnostic(document.scene().descriptor(), context.scriptReferences);
+                    m_editing->timelineCheckedRevision = document.revision();
+                }
+                if (context.hasAssetBrowser && context.errorText.empty())
+                {
+                    context.errorText = m_editing->timelineDiagnostic;
+                }
                 const auto selected =
                     std::ranges::find(objects, document.selected_object_id(), &SceneObjectDescriptor::objectId);
                 if (selected != objects.end() && selected->mesh)
@@ -2014,6 +2010,10 @@ Result<void> EditorHost::build_ui(std::uint64_t a_frame, std::stop_token a_stopT
                 context.build.startupScene = m_project->startup_scene_file()->utf8();
             }
             context.isEditingPrefab = m_editing->application && m_editing->application->document().is_prefab();
+            if (context.isEditingPrefab)
+            {
+                context.prefabTrail = m_editing->application->prefab_trail();
+            }
             context.canPlay = has_play_configuration() && !needs_git_script_build() && !context.isEditingPrefab;
             if (m_editing->play)
             {
@@ -3145,15 +3145,29 @@ Result<void> EditorHost::execute_document_change(DocumentChangeKind a_kind, cons
     {
         return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.scene.no_project"});
     }
+    // 戻る操作も通常の保存・破棄・キャンセルを経由し、切り替えに成功したときだけ視点を復元する
+    std::optional<math::floatTransform> camera;
+    if (a_file)
+    {
+        for (const auto &location : editing.application->prefab_trail())
+        {
+            if (location.file.utf8() == a_file->utf8())
+            {
+                camera = location.sceneCamera;
+                break;
+            }
+        }
+    }
     auto changed = a_kind == DocumentChangeKind::OpenScene
-                       ? editing.application->open_scene(*m_windows.file_system(), *a_file)
+                       ? editing.application->open_scene(*m_windows.file_system(), *a_file, editing.sceneViewCamera)
                        : editing.application->new_scene();
     if (changed.has_value())
     {
         clear_owned_scene_recovery();
         editing.changedControllers.clear();
         editing.needsRenderAssetRefresh = true;
-        editing.sceneViewCamera.reset();
+        editing.sceneViewCamera = camera;
+        editing.pendingPick.reset();
         editing.lastSurface.reset();
         editing.ui->reset();
         // 保存してから新規作成した場合も、新しい Document の未保存表示を隠さない
@@ -3670,6 +3684,7 @@ Result<void> EditorHost::refresh_editor_assets()
         m_editing->scriptReferences = content == m_editing->assetFolders.end()
             ? std::vector<EditorScriptReferenceChoice>{}
             : collect_script_reference_choices(files, *content, *catalog.try_value());
+        m_editing->timelineCheckedRevision.reset();
         m_editing->dataTables.assign(catalog.try_value()->tables().begin(), catalog.try_value()->tables().end());
         const auto audioClips = catalog.try_value()->audio_clips();
         m_editing->audioClips.assign(audioClips.begin(), audioClips.end());
@@ -3997,24 +4012,46 @@ Result<void> EditorHost::start_play()
             return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.build.busy"});
         }
     }
+    return start_play_snapshot(m_editing->application->document().scene(), false);
+}
+
+Result<void> EditorHost::start_play_snapshot(const Scene &a_source, bool a_debug)
+{
     auto prepared = prepare_play();
     if (!prepared.has_value())
     {
         return prepared;
     }
-    const auto &scene = m_editing->application->document().scene();
+
+    // 起動前に一度だけ展開し、編集画面の Hierarchy と子プロセスに同じ ID・親子関係を渡す
+    std::optional<Scene> updated;
+    if (m_project)
+    {
+        auto result = resolve_scene_prefabs(*m_windows.file_system(), m_project->content_directory(), a_source);
+        if (!result.has_value())
+        {
+            return Result<void>::failure(*result.try_error());
+        }
+        updated = result.take_value();
+    }
+    const auto &scene = updated ? *updated : a_source;
     auto candidate = scene.descriptor();
     const auto parents = scene.parents();
     std::vector<std::optional<std::size_t>> playParents(parents.begin(), parents.end());
     m_editing->gameDisplay.scriptRevision = 0;
     m_editing->lastPlayDisplay = m_editing->displayBeforePlay = m_editing->gameDisplay.active;
-    auto started = m_editing->play->start(scene, m_editing->gameDisplay.active, hardware_status());
+    auto started = a_debug ? m_editing->play->start_debug(scene, m_editing->gameDisplay.active, hardware_status())
+                           : m_editing->play->start(scene, m_editing->gameDisplay.active, hardware_status());
     if (started.has_value())
     {
         m_editing->end_material_preview();
         m_editing->playHierarchy.begin(candidate, m_editing->application->document().selected_object_id());
         m_editing->playScene = std::move(candidate);
         m_editing->playParents = std::move(playParents);
+        if (a_debug)
+        {
+            return started;
+        }
         if (m_editing->scripts)
         {
             m_editing->scripts->on_play_started();
@@ -4317,6 +4354,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
         {
             continue;
         }
+        const auto *previous = app ? &app->document() : nullptr;
         // 次の操作へ移ったら古い保存通知を消し、現在の Dirty 表示へ戻す
         editing.notice.clear();
         auto result = [&]() -> Result<void>
@@ -4913,6 +4951,12 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 }
                 return app->set_component_values(action.objectId, action.componentValues);
             }
+            case EditorActionKind::EditTimeline:
+                if (editing.play && editing.play->state() == PlayState::Describing)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.play.edit_locked"});
+                }
+                return app->edit_timeline(action.timeline);
             case EditorActionKind::SetAudioMixer:
                 if (editing.play && editing.play->state() != PlayState::Idle &&
                     editing.play->state() != PlayState::Stopped && editing.play->state() != PlayState::Failed)
@@ -4974,8 +5018,9 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.checkout_in_progress"});
                 }
-                auto changed = edit_asset_workspace(*m_windows.file_system(), *m_project, app->document(),
-                                                    action.assetOperation, action.assetPath, action.assetDestination);
+                auto changed =
+                    edit_asset_workspace(*m_windows.file_system(), *m_project, app->document(), action.assetOperation,
+                                         action.assetPath, action.assetDestination, app->prefab_trail());
                 if (changed.has_value())
                 {
                     editing.needsAssetRefresh = true;
@@ -4984,6 +5029,7 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 return changed;
             }
             case EditorActionKind::CreatePrefab:
+            case EditorActionKind::CreatePrefabVariant:
             {
                 if (!m_project || !can_open_project())
                 {
@@ -5008,13 +5054,19 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                 {
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorGit.reload_pending"});
                 }
+                const bool variant = action.kind == EditorActionKind::CreatePrefabVariant;
                 const auto created =
-                    app->create_prefab(*m_windows.file_system(), **chosen.try_value(), action.objectId);
+                    variant
+                        ? app->create_prefab_variant(*m_windows.file_system(), action.assetPath, **chosen.try_value())
+                        : app->create_prefab(*m_windows.file_system(), **chosen.try_value(), action.objectId);
                 if (!created.has_value())
                 {
                     return Result<void>::failure(*created.try_error());
                 }
-                editing.notice = editor_text(editing.language, "Prefab created", "Prefab を作成しました");
+                editing.notice = variant
+                                     ? editor_text(editing.language, "Variant created. Open it from Assets to edit.",
+                                                   "派生 Prefab を作成しました。Assets から開いて編集できます。")
+                                     : editor_text(editing.language, "Prefab created", "Prefab を作成しました");
                 editing.needsAssetRefresh = true;
                 return Result<void>::success();
             }
@@ -5025,6 +5077,49 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
                     return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.prefab.place_busy"});
                 }
                 return app->place_prefab(*m_windows.file_system(), action.assetPath);
+            }
+            case EditorActionKind::EditPrefab:
+            {
+                if (!can_open_project() || app->document().selected_object_id() != action.objectId)
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.prefab.edit_busy"});
+                }
+                auto result =
+                    app->edit_prefab(*m_windows.file_system(), action.assetPath, action.objectId, action.prefabEdit);
+                if (result.has_value())
+                {
+                    editing.notice =
+                        action.prefabEdit.operation == PrefabOperation::Apply
+                            ? editor_text(editing.language,
+                                          "Source Prefab saved. Save the current document separately.",
+                                          "配置元の Prefab を保存しました。編集中のファイルは別途保存してください。")
+                            : editor_text(editing.language, "Placement changed. Save the current document separately.",
+                                          "配置を変更しました。編集中のファイルは別途保存してください。");
+                }
+                return result;
+            }
+            case EditorActionKind::UpdateAllPrefabs:
+            case EditorActionKind::UpdatePrefab:
+            {
+                const bool all = action.kind == EditorActionKind::UpdateAllPrefabs;
+                if (!can_open_project() || (!all && app->document().selected_object_id() != action.objectId))
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidState, "EditorHost.prefab.update_busy"});
+                }
+                const auto revision = app->document().revision();
+                auto result = all ? app->update_all_prefabs(*m_windows.file_system())
+                                  : app->update_prefab(*m_windows.file_system(), action.assetPath, action.objectId);
+                if (result.has_value())
+                {
+                    editing.needsRenderAssetRefresh |= revision != app->document().revision();
+                    editing.notice =
+                        revision == app->document().revision()
+                            ? editor_text(editing.language, "Prefab is up to date.", "配置元の変更はありません。")
+                            : editor_text(editing.language,
+                                          "Updated linked placements. Save the current document separately.",
+                                          "配置元の変更を反映しました。編集中のファイルは別途保存してください。");
+                }
+                return result;
             }
             case EditorActionKind::SetLanguage:
             {
@@ -5647,9 +5742,9 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             case EditorActionKind::CancelTransformEdit:
                 return app->cancel_transform_edit();
             case EditorActionKind::Undo:
-                return app->undo();
+                return app->undo(m_windows.file_system());
             case EditorActionKind::Redo:
-                return app->redo();
+                return app->redo(m_windows.file_system());
             case EditorActionKind::ToggleDiagnostics:
                 editing.isDiagnosticsVisible = !editing.isDiagnosticsVisible;
                 return Result<void>::success();
@@ -5665,6 +5760,17 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             }
             return Result<void>::failure({ErrorCategory::InvalidArgument, "EditorHost.editor_action"});
         }();
+        // 切り替え前の Hierarchy や Scene View から届いた同一フレームの操作は次の文書へ渡さない
+        if (app != editing.application.get() || (app && previous != &app->document()))
+        {
+            a_scenePick.reset();
+            if (result.has_value())
+            {
+                editing.error.clear();
+                break;
+            }
+            app = editing.application.get();
+        }
         if (!result.has_value())
         {
             // 致命的状態だけは上位へ返し、入力値・File の失敗では現 Document を維持する
@@ -5677,11 +5783,47 @@ Result<void> EditorHost::apply_editor_actions(std::optional<ScenePickRequest> &a
             {
                 editing.error = script_migration_notice(editing.language);
             }
-            else if (editing.error == "Editor.document.external_change" || editing.error == "EditorEffect.external_change")
+            else if (editing.error == "Prefab.variant.base_missing")
             {
-                editing.error = editor_text(editing.language,
-                                            "The original file changed or is unreadable. Save stopped to avoid overwriting it.",
-                                            "元ファイルが変更されたか読めません。上書きを中止しました。");
+                editing.error = editor_text(editing.language, "A Variant must keep its base placement.",
+                                            "派生 Prefab には継承元の配置が必要です。");
+            }
+            else if (editing.error == "Prefab.variant.unsaved_base")
+            {
+                editing.error = editor_text(editing.language, "Save the base Prefab first.",
+                                            "先に継承元の Prefab を保存してください。");
+            }
+            else if (editing.error == "Prefab.override.update_required")
+            {
+                editing.error =
+                    editor_text(editing.language,
+                                "The Prefab has changed. Update the linked placements and review the overrides again.",
+                                "原本が変更されています。Inspector で配置を更新し、差分を確認し直してください。");
+            }
+            else if (editing.error.starts_with("Prefab.nested."))
+            {
+                const auto separator = editing.error.find(':');
+                const auto kind = editing.error.substr(0, separator);
+                if (kind == "Prefab.nested.cycle" || kind == "Prefab.nested.missing" ||
+                    kind == "Prefab.nested.duplicate")
+                {
+                    const auto *message =
+                        kind == "Prefab.nested.cycle" ? editor_text(editing.language, "Circular Prefab reference",
+                                                                    "Prefab の参照が循環しています")
+                        : kind == "Prefab.nested.missing"
+                            ? editor_text(editing.language, "Restore the missing Prefab and retry",
+                                          "参照先の Prefab を復元して再試行してください")
+                            : editor_text(editing.language, "Duplicate Prefab ID", "Prefab ID が重複しています");
+                    editing.error = std::string(message) + "\n" + editing.error.substr(separator + 1);
+                }
+            }
+            else if (editing.error == "Editor.document.external_change" ||
+                     editing.error == "EditorEffect.external_change")
+            {
+                editing.error =
+                    editor_text(editing.language,
+                                "The original file changed or is unreadable. Save stopped to avoid overwriting it.",
+                                "元ファイルが変更されたか読めません。上書きを中止しました。");
             }
             if ((action.kind == EditorActionKind::DeleteObject || action.kind == EditorActionKind::RemoveComponent) &&
                 editing.error == "Editor.preview.camera_count")

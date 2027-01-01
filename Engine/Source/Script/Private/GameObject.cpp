@@ -263,6 +263,11 @@ Result<void> GameObject::play_sound(std::string_view a_clipId, float a_gain) con
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.play_sound.clip_id"});
     }
+    constexpr auto k_end = offsetof(CueScriptEngineApi, play_entity_sound) + sizeof(CueScriptEngineApi::play_entity_sound);
+    if (m_api.abiVersion > CUE_SCRIPT_ABI_VERSION_37 && m_api.structSize >= k_end && m_api.play_entity_sound)
+    {
+        return script_result(m_api.play_entity_sound(m_api.context, m_entity, borrow(a_clipId), a_gain));
+    }
     return script_result(m_api.play_sound(m_api.context, borrow(a_clipId), a_gain));
 }
 

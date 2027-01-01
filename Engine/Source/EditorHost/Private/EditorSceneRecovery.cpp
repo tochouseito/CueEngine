@@ -89,8 +89,8 @@ template <typename T>
 
 /// @brief 変更されていない通常 File だけを保存先として引き継ぐ
 [[nodiscard]] std::optional<Path> original_scene(IFileSystem &a_files, const Project &a_project,
-                                                  std::string_view a_path, std::size_t a_size, std::uint64_t a_hash,
-                                                  std::string *a_savedText)
+                                                 std::string_view a_path, std::size_t a_size, std::uint64_t a_hash,
+                                                 std::string *a_savedText, std::string_view a_basePlacement)
 {
     auto path = Path::create(a_path);
     const auto &root = a_project.content_directory().utf8();
@@ -121,6 +121,11 @@ template <typename T>
         if (path.try_value()->extension() == ".cueprefab")
         {
             const auto previous = Prefab::load(a_files, *path.try_value());
+            if (previous.has_value() &&
+                previous.try_value()->objects().descriptor().prefabBasePlacementId != a_basePlacement)
+            {
+                return Result<std::string>::failure({ErrorCategory::InvalidState, "EditorRecovery.base_changed"});
+            }
             return previous.has_value() ? previous.try_value()->objects().serialize()
                                         : Result<std::string>::failure(*previous.try_error());
         }
@@ -240,7 +245,18 @@ Result<void> write_scene_recovery(IFileSystem &a_files, const Project &a_project
     {
         return Result<void>::failure(*file.try_error());
     }
-    auto scene = a_document.scene().serialize();
+    // Variant の継承元は通常の Scene 形式に含まれない。復旧本文だけに原本の形式を使う
+    const auto capture = [&]() -> Result<std::string>
+    {
+        const auto &scene = a_document.scene();
+        if (!a_document.is_prefab() || scene.descriptor().prefabBasePlacementId.empty())
+        {
+            return scene.serialize();
+        }
+        const auto prefab = Prefab::compose(scene.descriptor());
+        return prefab.has_value() ? prefab.try_value()->serialize() : Result<std::string>::failure(*prefab.try_error());
+    };
+    auto scene = capture();
     if (!scene.has_value())
     {
         return Result<void>::failure(*scene.try_error());
@@ -291,13 +307,35 @@ RecoveryResult read_scene_recovery(IFileSystem &a_files, const Project &a_projec
     {
         return RecoveryResult::failure({ErrorCategory::InvalidArgument, "EditorRecovery.header"});
     }
+    if (originalPath->ends_with(".cueprefab") && text.starts_with("prefabVersion="))
+    {
+        auto prefab = Prefab::parse(text);
+        if (!prefab.has_value())
+        {
+            return RecoveryResult::failure(*prefab.try_error());
+        }
+        auto descriptor = prefab.try_value()->objects().descriptor();
+        auto path = original_scene(a_files, a_project, *originalPath, baselineSize, baselineHash, a_savedText,
+                                   descriptor.prefabBasePlacementId);
+        if (!path)
+        {
+            // 原本が差し替わった場合は既存の別 Scene への復旧を維持する。値と配置の対応は残す
+            descriptor.prefabBasePlacementId.clear();
+        }
+        auto recovered = Scene::create(std::move(descriptor));
+        if (!recovered.has_value())
+        {
+            return RecoveryResult::failure(*recovered.try_error());
+        }
+        return RecoveryResult::success({recovered.take_value(), std::move(path)});
+    }
     auto scene = Scene::parse(text);
     if (!scene.has_value())
     {
         return RecoveryResult::failure(*scene.try_error());
     }
-    return RecoveryResult::success(
-        {scene.take_value(), original_scene(a_files, a_project, *originalPath, baselineSize, baselineHash, a_savedText)});
+    return RecoveryResult::success({scene.take_value(), original_scene(a_files, a_project, *originalPath, baselineSize,
+                                                                       baselineHash, a_savedText, {})});
 }
 
 Result<void> remove_scene_recovery(IFileSystem &a_files, const Project &a_project, std::string_view a_slot)

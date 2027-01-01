@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=330a1000-a0b1-4c25-86d9-000000000000
+name=PrefabPool
+applicationName=PrefabPool
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Pool.cuescene
+gameTarget=PrefabPoolGame
+scriptMode=cue-runtime

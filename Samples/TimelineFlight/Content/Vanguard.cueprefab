@@ -1,0 +1,63 @@
+prefabVersion=20
+prefabId=336a1000-a0b1-4c25-86d9-000000000040
+name=Vanguard
+
+[object 336a1000-a0b1-4c25-86d9-000000000041]
+name=Vanguard
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+
+[object 336a1000-a0b1-4c25-86d9-000000000042]
+name=Drone1
+parent=336a1000-a0b1-4c25-86d9-000000000041
+transform.position=-1.65,0.65,0
+transform.rotation=0,0,0.38268343,0.92387953
+transform.scale=0.94,0.36,0.62
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000052
+
+[object 336a1000-a0b1-4c25-86d9-000000000045]
+name=Light1
+parent=336a1000-a0b1-4c25-86d9-000000000041
+transform.position=-1.65,0.65,0.32
+transform.rotation=0,0,0,1
+transform.scale=0.21,0.18,0.06
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000054
+
+[object 336a1000-a0b1-4c25-86d9-000000000043]
+name=Drone2
+parent=336a1000-a0b1-4c25-86d9-000000000041
+transform.position=0,0,0
+transform.rotation=0,0,0.38268343,0.92387953
+transform.scale=0.94,0.36,0.62
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000052
+
+[object 336a1000-a0b1-4c25-86d9-000000000046]
+name=Light2
+parent=336a1000-a0b1-4c25-86d9-000000000041
+transform.position=0,0,0.32
+transform.rotation=0,0,0,1
+transform.scale=0.21,0.18,0.06
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000054
+
+[object 336a1000-a0b1-4c25-86d9-000000000044]
+name=Drone3
+parent=336a1000-a0b1-4c25-86d9-000000000041
+transform.position=1.65,0.65,0
+transform.rotation=0,0,0.38268343,0.92387953
+transform.scale=0.94,0.36,0.62
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000052
+
+[object 336a1000-a0b1-4c25-86d9-000000000047]
+name=Light3
+parent=336a1000-a0b1-4c25-86d9-000000000041
+transform.position=1.65,0.65,0.32
+transform.rotation=0,0,0,1
+transform.scale=0.21,0.18,0.06
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000054

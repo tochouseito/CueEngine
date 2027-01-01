@@ -442,9 +442,12 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
         }
         return published;
     };
+    std::atomic<float> cameraAspect{display.cameraAspect};
     config.graph.reuseBudgetBytes = a_startup.sceneResources.reuseMiB * 1024ull * 1024;
     config.graph.configure = [&](FrameGraph &a_graph, FrameGraphResourceHandle)
     {
+        // 余白を除いた FinalColor の寸法を使い、内部の動的解像度には左右されない
+        cameraAspect.store(static_cast<float>(a_graph.width()) / a_graph.height(), std::memory_order_relaxed);
         // 製品 App では照明方式が起動時に固定され、Deferred の場合だけ GBuffer を構築する
         auto added = renderer->add_passes(
             a_graph, {.enableDeferred = a_startup.lightingMode == SceneLightingMode::Deferred,
@@ -455,6 +458,7 @@ Result<void> run_frames(IFileSystem &a_files, const Path &a_directory, const Gam
     // 製品の Graph は Classic と VS を採用する。対応 GPU でも未収録の経路を利用可能と報告しない
     const auto refreshHardware = [&]()
     {
+        display.cameraAspect = cameraAspect.load(std::memory_order_relaxed);
         HardwareManager hardware(windowHost->hardware_snapshot());
         hardware.resolve(HardwareFeature::AsyncFileRead, !a_files.uses_synchronous_read_fallback(), true);
         auto next = resolve_scene_hardware(hardware.snapshot(), {});

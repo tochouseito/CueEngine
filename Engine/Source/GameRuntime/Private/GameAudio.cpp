@@ -10,13 +10,12 @@ namespace cue
 namespace
 {
 /// @brief 親の非一様拡大を除いた姿勢で、Camera と同じローカル -Z を正面とする
-[[nodiscard]] AudioPose audio_pose(const TransformComponent &a_transform)
+[[nodiscard]] AudioPose audio_pose(const math::floatTransform &a_pose)
 {
-    const auto pose = a_transform.world_pose();
     AudioPose result;
-    result.position = {pose.position.x, pose.position.y, pose.position.z};
-    const auto front = math::rotate(pose.rotation, math::float3{0, 0, -1});
-    const auto up = math::rotate(pose.rotation, math::float3{0, 1, 0});
+    result.position = {a_pose.position.x, a_pose.position.y, a_pose.position.z};
+    const auto front = math::rotate(a_pose.rotation, math::float3{0, 0, -1});
+    const auto up = math::rotate(a_pose.rotation, math::float3{0, 1, 0});
     if (front.has_value() && up.has_value())
     {
         const auto &f = *front.try_value();
@@ -45,7 +44,7 @@ void GameSession::sync_audio()
         {
             if (a_source.settings.isListener && !hasListener)
             {
-                frame.listener = audio_pose(a_transform);
+                frame.listener = audio_pose(a_transform.world_pose());
                 hasListener = true;
             }
             if (!a_source.isPlaying || a_source.clipId.empty())
@@ -62,7 +61,7 @@ void GameSession::sync_audio()
             emitter.settings = a_source.settings;
             emitter.isLooping = a_source.isLooping;
             emitter.gain = a_source.gain;
-            emitter.pose = a_source.settings.isSpatial ? audio_pose(a_transform) : AudioPose{};
+            emitter.pose = a_source.settings.isSpatial ? audio_pose(a_transform.world_pose()) : AudioPose{};
             hasSpatial |= a_source.settings.isSpatial;
             return Result<void>::success();
         });
@@ -75,14 +74,15 @@ void GameSession::sync_audio()
     // 明示 Listener がない場合に限り、ゲーム側が選んだ主 Camera に追従する
     if (!hasListener && hasSpatial)
     {
-        const auto camera = m_world->main_camera();
-        if (camera.has_value() && camera.try_value()->has_value())
+        // 画面用の短い振動で左右の定位が揺れないよう、追従とブレンドまでを反映する
+        auto camera = m_world->main_camera_base();
+        if (!camera.has_value())
         {
-            const auto transform = m_world->find_component<TransformComponent>(**camera.try_value());
-            if (transform.has_value() && *transform.try_value())
-            {
-                frame.listener = audio_pose(**transform.try_value());
-            }
+            m_scripts->warn(camera.try_error()->operation);
+        }
+        else if (const auto view = camera.take_value())
+        {
+            frame.listener = audio_pose(view->pose);
         }
     }
     const auto submitted = m_audio->submit_scene(frame);

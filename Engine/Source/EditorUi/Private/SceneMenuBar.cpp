@@ -418,7 +418,8 @@ void draw_editor_toolbar(const SceneDocument *a_document, const EditorUiContext 
     const auto *saveTitle = a_context.text("Save", "保存");
     button(visibleLabel(editor_icon::k_save, saveTitle), saveTitle, "###ToolbarSave", EditorActionKind::SaveScene,
            hasProject && !a_context.isPlaying && !a_context.build.isBuilding,
-           a_context.text("Save Scene (Ctrl+S)", "シーンを保存 (Ctrl+S)"));
+           a_context.isEditingPrefab ? a_context.text("Save Prefab (Ctrl+S)", "Prefab を保存 (Ctrl+S)")
+                                     : a_context.text("Save Scene (Ctrl+S)", "シーンを保存 (Ctrl+S)"));
 
     const auto *playbackTitle = a_context.isPlaying ? a_context.text("Stop", "停止") : a_context.text("Play", "再生");
     const auto *debugTitle = a_context.text("Debug Play", "デバッグ再生");
@@ -615,6 +616,9 @@ void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, st
             MenuScope menu;
             ImGui::MenuItem(a_context.text("UI Editor", "UI エディター###UI Editor"), nullptr,
                             &a_state.gameUiEditor.isVisible, a_document && a_context.isProjectOpen);
+            ImGui::MenuItem(a_context.text("Timeline", "タイムライン###Timeline"), nullptr, &a_state.timeline.isVisible,
+                            a_document && a_context.isProjectOpen && !a_document->is_prefab() && !a_context.isPlaying &&
+                                !a_context.isPlayBusy);
             if (ImGui::MenuItem(a_context.text("Diagnostics", "診断###Diagnostics")))
             {
                 request(EditorActionKind::ToggleDiagnostics);

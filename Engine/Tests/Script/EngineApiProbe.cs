@@ -5,11 +5,52 @@ public sealed class EngineApiProbe : Behaviour
 {
     private int step;
     private GameObject child;
+    private int signals;
+    private string firstSignal = "";
+
+    protected override void OnTimelineEvent(TimelineEvent notice)
+    {
+        if (notice.Kind != TimelineEventKind.Signal)
+            throw new System.Exception("timeline event kind");
+        if (signals == 0)
+        {
+            if (notice.TimelineId != "33300000-0000-4000-8000-000000000001" ||
+                notice.TrackId != "33300000-0000-4000-8000-000000000002" ||
+                notice.EventId != "33300000-0000-4000-8000-000000000003" ||
+                notice.TargetId != "" || notice.Action != TimelineAction.Trigger || notice.Position != 0.0)
+                throw new System.Exception("timeline first notification");
+            firstSignal = notice.Name;
+        }
+        if (signals == 1)
+        {
+            if (notice.Name != "Here" || notice.Position != 3.5 || notice.Action != TimelineAction.Trigger ||
+                notice.TargetId != "9a00d731-7759-424c-9ade-fd086d624551")
+                throw new System.Exception("timeline distance notification");
+        }
+        if (signals == 2 && (notice.Name != "Range" || notice.Action != TimelineAction.Enter ||
+                             notice.Position != 0.02))
+            throw new System.Exception("timeline range notification");
+        if (signals == 3 && (notice.Name != "Range" || notice.Action != TimelineAction.Leave ||
+                             notice.Position != 0.0))
+            throw new System.Exception("timeline leave notification");
+        signals += 1;
+    }
 
     protected override void Update()
     {
+        var intro = "33300000-0000-4000-8000-000000000001";
+        var route = "33300000-0000-4000-8000-000000000005";
         if (step == 0)
         {
+            PlayTimeline(intro, true, 2.0);
+            var started = GetTimelineInfo(intro);
+            if (!started.IsPlaying || !started.Loop || started.IsDistance || started.Speed != 2.0 ||
+                started.TriggerCount != 1 || started.Position != 0.0)
+                throw new System.Exception("timeline start");
+            PlayTimeline(route);
+            AdvanceTimelineDistance(route, 3.5);
+            if (GetTimelineInfo(route).TriggerCount != 1)
+                throw new System.Exception("timeline marker");
             if (IsAlive(FindByName("Missing")) || !SameObject(FindByName("Hero"), Self()))
                 throw new System.Exception("lookup");
             CreateObject("f80c345d-a697-4e11-9490-3b3923b926c0", "Hero");
@@ -29,6 +70,17 @@ public sealed class EngineApiProbe : Behaviour
         }
         if (step == 1)
         {
+            if (signals != 2 || firstSignal != "Start")
+                throw new System.Exception("timeline ordered notifications");
+            var timing = GetTimelineInfo(intro);
+            var travel = GetTimelineInfo(route);
+            if (timing.Position < 0.031 || timing.Position > 0.033 || timing.ActiveCount != 1 ||
+                !travel.IsDistance || travel.Length != 10.0 || travel.Position != 3.5 || travel.TriggerCount != 0)
+                throw new System.Exception("timeline clocks");
+            PauseTimeline(intro);
+            SeekTimeline(intro, 0.0);
+            if (!GetTimelineInfo(intro).IsPaused || GetTimelineInfo(intro).TriggerCount != 0)
+                throw new System.Exception("timeline seek");
             child = FindById("f80c345d-a697-4e11-9490-3b3923b926c0");
             if (!IsAlive(child) || IsAlive(FindByName("Hero")) || TryGetComponent<CameraComponent>(child).Found)
                 throw new System.Exception("ambiguous or missing");
@@ -47,6 +99,12 @@ public sealed class EngineApiProbe : Behaviour
         }
         if (step == 2)
         {
+            if (GetTimelineInfo(intro).Position != 0.0) throw new System.Exception("timeline pause");
+            SetTimelineSpeed(intro, 1.0);
+            ResumeTimeline(intro);
+            if (GetTimelineInfo(intro).TriggerCount != 0) throw new System.Exception("timeline resume");
+            AdvanceTimelineDistance(route, 6.5);
+            if (!GetTimelineInfo(route).IsFinished) throw new System.Exception("timeline end");
             var camera = TryGetComponent<CameraComponent>(child);
             if (!camera.Found || camera.Value.NearClip <= 0f || !SameObject(GetParent(child), Self()) ||
                 GetComponent<TransformComponent>(child).Position.X != 1f || WorldPosition(child).X != 11f)
@@ -67,6 +125,10 @@ public sealed class EngineApiProbe : Behaviour
         }
         if (step == 3)
         {
+            var resumed = GetTimelineInfo(intro);
+            if (resumed.Position < 0.015 || resumed.Position > 0.017 || resumed.TriggerCount != 0)
+                throw new System.Exception("timeline elapsed");
+            StopTimeline(intro);
             if (IsAlive(GetParent(child)) || TryGetComponent<CameraComponent>(child).Found ||
                 TryGetComponent<MeshRendererComponent>(child).Found)
                 throw new System.Exception("component removal");
@@ -79,6 +141,12 @@ public sealed class EngineApiProbe : Behaviour
         }
         if (step == 4)
         {
+            if (signals != 4 || firstSignal != "Start")
+                throw new System.Exception("timeline duplicate or missing notification");
+            var stopped = GetTimelineInfo(intro);
+            if (stopped.Position != 0.0 || stopped.IsPlaying || stopped.IsPaused || stopped.IsFinished ||
+                stopped.ActiveCount != 0 || stopped.TriggerCount != 0)
+                throw new System.Exception("timeline stop");
             var replacement = FindByName("Fresh");
             if (IsAlive(child) || !IsAlive(replacement) || SameObject(child, replacement) ||
                 TryGetComponent<CameraComponent>(replacement).Found || MaxFps() != 75u || !VSync() ||

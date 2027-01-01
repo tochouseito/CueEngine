@@ -1,6 +1,7 @@
 #include <SceneRuntime/SceneInstantiation.h>
 
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <unordered_set>
 #include <utility>
@@ -17,6 +18,8 @@
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/PhysicsComponents.h>
 #include <Runtime/Components/PointLightComponent.h>
+#include <Runtime/Components/ScriptComponent.h>
+#include <Runtime/Components/SplineComponent.h>
 #include <Runtime/Components/SpotLightComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
@@ -75,7 +78,7 @@ class InstanceRollback final
     bool m_released = false;
 };
 /// @brief 検証済み Object を生成し、親参照も解決してから Instance を返す
-Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_world)
+Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_world, bool a_attachScripts = false)
 {
     try
     {
@@ -95,6 +98,8 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
         bool needsLines = false;
         bool needsGameUi = false;
         bool needsNavigation = false;
+        bool needsSpline = false;
+        bool needsScripts = false;
         for (const auto &object : descriptor.objects)
         {
             needsAudio = needsAudio || object.audioSource.has_value();
@@ -110,6 +115,8 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             needsLines = needsLines || object.line.has_value();
             needsGameUi = needsGameUi || object.gameUi.has_value();
             needsNavigation = needsNavigation || object.navigation.has_value();
+            needsSpline = needsSpline || object.spline.has_value();
+            needsScripts = needsScripts || (a_attachScripts && !object.scripts.empty());
         }
         if ((!descriptor.objects.empty() && ecs::ComponentID<TransformComponent>() >= 256) ||
             (needsAudio && ecs::ComponentID<AudioSourceComponent>() >= 256) ||
@@ -124,6 +131,8 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             (needsEffect && ecs::ComponentID<EffectComponent>() >= 256) ||
             (needsLines && ecs::ComponentID<LineRendererComponent>() >= 256) ||
             (needsNavigation && ecs::ComponentID<NavigationComponent>() >= 256) ||
+            (needsSpline && ecs::ComponentID<SplineComponent>() >= 256) ||
+            (needsScripts && ecs::ComponentID<ScriptComponent>() >= 256) ||
             (needsGameUi && ecs::ComponentID<GameUiComponent>() >= 256))
             return Result<SceneInstanceHandle>::failure(
                 {ErrorCategory::InvalidArgument, "SceneInstantiation.component_capacity"});
@@ -144,6 +153,15 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             if (!parents.empty())
             {
                 handles.push_back(*entity.try_value());
+            }
+            // プールでは外部へ公開する前に Script 設定も初期値へ含める。実行は最初の貸出まで待つ
+            if (a_attachScripts && !object.scripts.empty())
+            {
+                auto attached = ScriptComponent::attach(a_world, *entity.try_value(), object.scripts);
+                if (!attached.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*attached.try_error());
+                }
             }
             // Scene と Prefab の検証時に補完済みの Transform を全 Object に生成する
             auto transform = a_world.add_component<TransformComponent>(*entity.try_value());
@@ -349,6 +367,20 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
                 }
                 (*component.try_value())->local = *line;
             }
+            if (const auto &spline = object.spline)
+            {
+                // 同じ Prefab でも配置先の親や Scale が異なるため、経路と距離表を実体ごとに所有する
+                auto component = a_world.add_component<SplineComponent>(*entity.try_value());
+                if (!component.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*component.try_error());
+                }
+                auto assigned = component.take_value()->set_points(spline->points, spline->isClosed, spline->motion);
+                if (!assigned.has_value())
+                {
+                    return Result<SceneInstanceHandle>::failure(*assigned.try_error());
+                }
+            }
             if (const auto &navigation = object.navigation)
             {
                 auto component = a_world.add_component<NavigationComponent>(*entity.try_value());
@@ -389,6 +421,40 @@ Result<SceneInstanceHandle> instantiate_objects(const Scene &a_scene, World &a_w
             if (!linked.has_value())
             {
                 return Result<SceneInstanceHandle>::failure(*linked.try_error());
+            }
+        }
+        // 前方参照も同じ Scene 実体内で解決する。削除済みの注視先は未指定と区別して姿勢を保つ
+        for (const auto &object : descriptor.objects)
+        {
+            if (!object.camera || !object.camera->rail)
+            {
+                continue;
+            }
+            const auto &rail = *object.camera->rail;
+            auto entity = a_world.find_by_id(*instance.try_value(), object.objectId);
+            if (!entity.has_value())
+            {
+                return Result<SceneInstanceHandle>::failure(*entity.try_error());
+            }
+            auto camera = a_world.get_component<CameraComponent>(entity.take_value());
+            if (!camera.has_value())
+            {
+                return Result<SceneInstanceHandle>::failure(*camera.try_error());
+            }
+            const auto resolve = [&](const std::string &a_id)
+            {
+                auto reference = a_world.find_by_id(*instance.try_value(), a_id);
+                return reference.has_value() ? reference.take_value() : EntityHandle{};
+            };
+            std::optional<EntityHandle> target;
+            if (!rail.lookAtId.empty())
+            {
+                target = resolve(rail.lookAtId);
+            }
+            auto assigned = camera.take_value()->set_rail(rail.settings, resolve(rail.splineId), target);
+            if (!assigned.has_value())
+            {
+                return Result<SceneInstanceHandle>::failure(*assigned.try_error());
             }
         }
         rollback.release();
@@ -448,6 +514,23 @@ Result<SceneInstanceHandle> instantiate_prefab(const Prefab &a_prefab, World &a_
         return Result<SceneInstanceHandle>::failure(*prepared.try_error());
     }
     return instantiate_objects(*prepared.try_value(), a_world);
+}
+
+Result<std::unique_ptr<ObjectPool>> create_prefab_pool(const Prefab &a_prefab, World &a_world,
+                                                       ObjectPoolSettings a_settings)
+{
+    try
+    {
+        // 増設時に呼出元の Prefab が破棄済みでも、事前生成と同じ定義を参照する
+        return ObjectPool::create(a_world, a_settings, [prefab = a_prefab](World &a_target)
+        {
+            return instantiate_objects(prefab.objects(), a_target, true);
+        });
+    }
+    catch (const std::bad_alloc &)
+    {
+        return Result<std::unique_ptr<ObjectPool>>::failure({ErrorCategory::PlatformFailure, "PrefabPool.definition"});
+    }
 }
 
 Result<void> defer_prefab(const Prefab &a_prefab, World &a_world,

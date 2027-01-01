@@ -1,25 +1,46 @@
 #pragma once
 
+#include <optional>
+
+#include <Assets/CameraRail.h>
 #include <ECS/ECSManager.h>
 #include <Math/Projection.h>
+#include <Runtime/CameraView.h>
+#include <Runtime/WorldHandle.h>
 
 namespace cue
 {
-/// @brief Camera の投影設定。位置・回転は同じ Entity の TransformComponent が所有する
-struct CameraProjection final
+/// @brief Scene 実体ごとの再生状態。世代付き参照を保持し、別の Scene や再生成した Entity に乗り換えない
+struct CameraRailPlayback final
 {
-    float verticalFovRadians = math::degrees_to_radians(60.0f);
-    float nearClip = 0.1f;
-    float farClip = 1000.0f;
+    CameraRailSettings settings{};
+    EntityHandle spline{};
+    std::optional<EntityHandle> lookAt;
+    double elapsedSeconds = 0;
+    math::floatQuaternion pathRotation{};
+    math::floatQuaternion aimRotation{};
+    bool initialized = false;
 };
 
-/// @brief 透視投影の設定だけを所有する Component。Window / 描画先 / GPU Resource を持たない
+/// @brief 透視投影と任意の経路再生状態を所有する。Window / 描画先 / GPU Resource を持たない
 /// Owner Thread で利用する。借用参照は Component の移動・削除・構造変更まで有効
 class CameraComponent final : public ecs::IComponentTag
 {
   public:
     /// @brief 有効な既定透視投影を持つ Camera を作る
     CameraComponent() = default;
+
+    /// @brief 経路の設定を置き換え、再生位置と前回姿勢を初期化する
+    [[nodiscard]] Result<void> set_rail(CameraRailSettings a_settings, EntityHandle a_spline,
+                                        std::optional<EntityHandle> a_lookAt = {})
+    {
+        if (!a_settings.is_valid())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "CameraComponent.rail"});
+        }
+        m_rail = CameraRailPlayback{a_settings, a_spline, a_lookAt};
+        return Result<void>::success();
+    }
 
     /// @brief Math で設定を検証してから置き換える。失敗時は旧設定を保持する
     [[nodiscard]] Result<void> set_projection(CameraProjection a_projection)
@@ -46,6 +67,9 @@ class CameraComponent final : public ecs::IComponentTag
     }
 
   private:
+    friend class CameraRailSystem;
+    friend class ObjectPool;
+    std::optional<CameraRailPlayback> m_rail;
     CameraProjection m_projection{};
 };
 } // namespace cue

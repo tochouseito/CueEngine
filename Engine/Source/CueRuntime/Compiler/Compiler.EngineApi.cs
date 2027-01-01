@@ -13,6 +13,7 @@ public sealed partial class Compiler
     {
         "Cue.TransformComponent" => "cue::math::floatTransform",
         "Cue.CameraComponent" => "cue::ScriptCamera",
+        "Cue.SplineComponent" => "cue::ScriptSpline",
         "Cue.MeshRendererComponent" => "cue::ScriptMeshRenderer",
         _ => null
     };
@@ -25,6 +26,16 @@ public sealed partial class Compiler
         return type?.ToDisplayString() switch
         {
             "Cue.GameObject" => "CueScriptEntity",
+            "Cue.ObjectPool" => "CueScriptSceneRequest",
+            "Cue.PoolInfo" => "CueScriptPoolInfo",
+            "Cue.TimelineInfo" => "CueScriptTimelineInfo",
+            "Cue.TimelineEvent" => "cue::ScriptTimelineEvent",
+            "Cue.TimelineAction" => "cue::ScriptTimelineAction",
+            "Cue.TimelineEventKind" => "cue::ScriptTimelineKind",
+            "Cue.CameraRay" => "cue::ScriptCameraRay",
+            "Cue.ScreenPoint" => "cue::ScriptScreenPoint",
+            "Cue.SplineSample" => "cue::ScriptSplineSample",
+            "Cue.SplineTravel" => "cue::ScriptSplineTravel",
             "Cue.UIColor" => "cue::UIColor",
             "Cue.UIStyle" => "cue::UIStyle",
             "Cue.ObjectList" => "std::vector<CueScriptEntity>",
@@ -71,9 +82,48 @@ public sealed partial class Compiler
         var member = (owner?.ToDisplayString(), name) switch
         {
             ("Cue.SceneRef" or "Cue.AudioRef", "Id") => "id",
+            ("Cue.PoolInfo", "Capacity") => "capacity",
+            ("Cue.PoolInfo", "Available") => "available",
+            ("Cue.PoolInfo", "InUse") => "inUse",
+            ("Cue.PoolInfo", "Pending") => "pending",
+            ("Cue.PoolInfo", "MaxCapacity") => "maxCapacity",
+            ("Cue.TimelineInfo", "Position") => "position",
+            ("Cue.TimelineInfo", "Length") => "length",
+            ("Cue.TimelineInfo", "Speed") => "speed",
+            ("Cue.TimelineInfo", "IsPlaying") => "isPlaying",
+            ("Cue.TimelineInfo", "IsPaused") => "isPaused",
+            ("Cue.TimelineInfo", "IsFinished") => "isFinished",
+            ("Cue.TimelineInfo", "Loop") => "loop",
+            ("Cue.TimelineInfo", "IsDistance") => "isDistance",
+            ("Cue.TimelineInfo", "TriggerCount") => "triggerCount",
+            ("Cue.TimelineInfo", "ActiveCount") => "activeCount",
+            ("Cue.TimelineEvent", "TimelineId") => "timelineId",
+            ("Cue.TimelineEvent", "EventId") => "eventId",
+            ("Cue.TimelineEvent", "TrackId") => "trackId",
+            ("Cue.TimelineEvent", "TargetId") => "targetId",
+            ("Cue.TimelineEvent", "Name") => "name",
+            ("Cue.TimelineEvent", "Position") => "position",
+            ("Cue.TimelineEvent", "Action") => "action",
+            ("Cue.TimelineEvent", "Kind") => "kind",
             ("Cue.SaveOutcome", "Published") => "isPublished",
             ("Cue.SaveOutcome", "DurabilityConfirmed") => "isDurabilityConfirmed",
-            ("Cue.TransformComponent", "Position") => "position",
+            ("Cue.TransformComponent" or "Cue.SplineSample" or "Cue.SplineTravel", "Position") => "position",
+            ("Cue.SplineSample" or "Cue.SplineTravel", "Tangent") => "tangent",
+            ("Cue.SplineComponent" or "Cue.SplineTravel", "Length") => "length",
+            ("Cue.SplineTravel", "StartDistance") => "startDistance",
+            ("Cue.SplineTravel", "Distance") => "distance",
+            ("Cue.SplineTravel", "Duration") => "duration",
+            ("Cue.SplineTravel", "Loops") => "loops",
+            ("Cue.SplineTravel", "MarkerCrossings") => "markerCrossings",
+            ("Cue.SplineTravel", "IsFinished") => "isFinished",
+            ("Cue.SplineTravel", "Loop") => "loop",
+            ("Cue.SplineComponent", "IsClosed") => "isClosed",
+            ("Cue.CameraRay" or "Cue.ScreenPoint", "IsValid") => "isValid",
+            ("Cue.CameraRay", "Origin") => "origin",
+            ("Cue.CameraRay", "Direction") => "direction",
+            ("Cue.ScreenPoint", "Position") => "position",
+            ("Cue.ScreenPoint", "Depth") => "depth",
+            ("Cue.ScreenPoint", "IsInFrustum") => "isInFrustum",
             ("Cue.TransformComponent", "Scale") => "scale",
             ("Cue.CameraComponent", "VerticalFovRadians") => "verticalFovRadians",
             ("Cue.CameraComponent", "NearClip") => "nearClip",
@@ -98,8 +148,16 @@ public sealed partial class Compiler
         string Args() => Arguments(call.ArgumentList, emit);
         string Require(string value) => "cue::script::require(" + value + ")";
         string Target(int index = 0) => Require("game_object().resolve(" + Arg(index) + ")");
-        string Component() => ComponentType(method.TypeArguments[0]) ??
-            throw Error(call, "Component は TransformComponent、CameraComponent、MeshRendererComponent に限定されます");
+        string Timeline(string operation, string parameters = "") =>
+            (method.ReturnsVoid ? "(void)" : "") +
+            Require("game_object().timeline(" + Arg(0) + ", CUE_TIMELINE_" + operation + parameters + ")");
+        string Component()
+        {
+            var type = method.TypeArguments[0];
+            if (type.ToDisplayString() == "Cue.SplineComponent" && method.Name is "AddComponent" or "RemoveComponent")
+                throw Error(call, "SplineComponent は読み取り専用です");
+            return ComponentType(type) ?? throw Error(call, "取得できない Component 型です");
+        }
         string Find()
         {
             var function = method.Name == "FindByName" ? "find_by_name" : "find_by_id";
@@ -128,6 +186,21 @@ public sealed partial class Compiler
             "Self" => "game_object().handle()",
             "Resolve" or "FindByName" or "FindById" => Find(),
             "IsAlive" => "game_object().resolve(" + Arg(0) + ").has_value()",
+            "PreparePool" => Require("game_object().prepare_pool(" + Arg(0) + ".id, " +
+                Arg(1) + ", " + Arg(2) + ", " + Arg(3) + ")"),
+            "PoolStatus" => Require("game_object().scene_load_status(" + Arg(0) + ")"),
+            "GetPoolInfo" => Require("game_object().pool_info(" + Arg(0) + ")"),
+            "TryAcquire" => Require("game_object().acquire_pool(" + Arg(0) + ")"),
+            "ReturnToPool" => Require("game_object().return_to_pool(" + Arg(0) + ")"),
+            "DisposePool" => Require("game_object().cancel_scene_load(" + Arg(0) + ")"),
+            "GetTimelineInfo" => Timeline("INFO"),
+            "PlayTimeline" => Timeline("PLAY", args.Count == 1 ? ", 1.0" : ", " + Arg(2) + ", " + Arg(1)),
+            "PauseTimeline" => Timeline("PAUSE"),
+            "ResumeTimeline" => Timeline("RESUME"),
+            "StopTimeline" => Timeline("STOP"),
+            "SeekTimeline" => Timeline("SEEK", ", " + Arg(1)),
+            "SetTimelineSpeed" => Timeline("SPEED", ", " + Arg(1)),
+            "AdvanceTimelineDistance" => Timeline("DISTANCE", ", " + Arg(1)),
             "SameObject" => "cue::script::same_object(" + Args() + ")",
             "IsActive" => Require(Target() + ".is_active()"),
             "SetActive" => Require(Target() + ".set_active(" + Arg(1) + ")"),
@@ -137,6 +210,9 @@ public sealed partial class Compiler
             "SetParent" => Require(Target() + ".set_parent(" + Target(1) + ".handle())"),
             "ClearParent" => Require(Target() + ".set_parent()"),
             "WorldPosition" => Require(Target() + ".world_transform()") + ".position",
+            "SampleSpline" => Require(Target() + ".sample_spline(" + Arg(1) + ")"),
+            "TravelSpline" => Require(Target() + ".travel_spline(" + Arg(1) + ", " + Arg(2) +
+                (args.Count == 4 ? ", " + Arg(3) : "") + ")"),
             "SetPosition" or "SetScale" => "cue::script::set_local_vector(" + Target() + ", " + Arg(1) +
                 (method.Name == "SetScale" ? ", true)" : ", false)"),
             "GetComponent" => Require(Target() + ".get_component<" + Component() + ">()"),
@@ -144,9 +220,19 @@ public sealed partial class Compiler
             "AddComponent" or "RemoveComponent" => Require(Target() + ".change_component<" + Component() + ">(" +
                 (method.Name == "AddComponent" ? "true" : "false") + ")"),
             "GetMainCamera" => Require("game_object().main_camera()"),
-            "SetMainCamera" when method.Parameters.Length == 1 &&
-                method.Parameters[0].Type.ToDisplayString() == "Cue.GameObject" => Require(Target() + ".set_main_camera()"),
+            "ScreenPointToRay" => Require("game_object().screen_point_to_ray(" + Arg(0) + ")"),
+            "WorldToScreenPoint" => Require("game_object().world_to_screen_point(" + Arg(0) + ")"),
+            "SetMainCamera" when args.Count == 0 ||
+                method.Parameters[0].Type.SpecialType == SpecialType.System_Double =>
+                Require("game_object().set_main_camera(" + Args() + ")"),
+            "SetMainCamera" => Require((method.Parameters[0].Type.SpecialType == SpecialType.System_String
+                ? Require("find_by_name(" + Arg(0) + ")") : Target()) +
+                ".set_main_camera(" + (args.Count == 2 ? Arg(1) : "") + ")"),
+            "TrySetMainCamera" => "try_set_main_camera(" + Args() + ")",
             "ClearMainCamera" => "clear_main_camera()",
+            "PlayCameraShake" => Require("game_object().play_camera_shake(" + Args() + ")"),
+            "StopCameraShake" => Require("game_object().stop_camera_shake(" + Arg(0) + ")"),
+            "StopAllCameraShakes" => Require("game_object().stop_camera_shake()"),
             "SetCamera" => Require(Target() + ".set_camera({" + Arg(1) + ", " + Arg(2) + ", " + Arg(3) + "})"),
             "SetBaseColor" => "cue::script::set_color(" + Target() + ", " + Arg(1) + ", " + Arg(2) + ")",
             "ClearBaseColor" => Require(Target() + ".set_base_color(std::nullopt)"),

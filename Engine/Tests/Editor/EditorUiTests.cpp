@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,11 +19,15 @@
 #include <Assets/AssetCatalog.h>
 #include <Assets/MaterialGraph.h>
 #include <Editor/EditorApplication.h>
+#include <Foundation/GamePointer.h>
 #include <Math/Projection.h>
 #include <Math/Quaternion.h>
 #include <Math/Scalar.h>
+#include <Platform/Windows/WindowsFileSystem.h>
 #include <RenderData/AnimationController.h>
 #include <RenderData/GameUi.h>
+#include <Runtime/Components/SplineComponent.h>
+#include <Scene/Prefab.h>
 #include <SceneRuntime/NavigationBake.h>
 
 #include "EditorTestSupport.h"
@@ -404,6 +409,45 @@ int test_camera_inspector_ui()
     CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, objectId).camera->farClip == cue::SceneCameraDescriptor{}.farClip);
     CUE_EDITOR_UI_CHECK(app->redo().has_value());
 
+    // 投影設定が同じでも経路だけの編集を履歴に残し、開始距離とロールを実際の入力欄で変更する
+    const auto pathId = cue::tests::editor_value(app->add_cube());
+    CUE_EDITOR_UI_CHECK(app->add_component(pathId, cue::EditorComponentKind::Spline).has_value());
+    const auto targetId = cue::tests::editor_value(app->add_cube());
+    CUE_EDITOR_UI_CHECK(app->select_object(objectId).has_value());
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    const auto choose = [&](const char *a_widget, const std::string &a_id)
+    {
+        ImGui::ActivateItemByID(ImHashStr(a_widget, 0, cameraId));
+        CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+        auto *combo = ImGui::FindWindowByName("##Combo_00");
+        CUE_EDITOR_UI_CHECK(combo && combo->Active);
+        const auto seed = ImHashStr(a_id.c_str(), 0, combo->ID);
+        const auto &name = cue::tests::editor_object(*app, a_id).name;
+        ImGui::ActivateItemByID(ImHashStr(name.c_str(), 0, seed));
+        const auto actions = frame(*ui, app->document(), display);
+        CUE_EDITOR_UI_CHECK(actions.has_value() && actions.try_value()->size() == 1);
+        const auto &action = actions.try_value()->front();
+        CUE_EDITOR_UI_CHECK(action.kind == cue::EditorActionKind::SetComponentValues && action.objectId == objectId);
+        CUE_EDITOR_UI_CHECK(app->set_component_values(objectId, action.componentValues).has_value());
+        CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+        return 0;
+    };
+    CUE_EDITOR_UI_CHECK(choose("##CameraSpline", pathId) == 0);
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && !cue::tests::editor_object(*app, objectId).camera->rail);
+    CUE_EDITOR_UI_CHECK(app->redo().has_value() && frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(choose("##CameraLookAt", targetId) == 0);
+    auto camera = *cue::tests::editor_object(*app, objectId).camera;
+    CUE_EDITOR_UI_CHECK(camera.rail && camera.rail->splineId == pathId && camera.rail->lookAtId == targetId);
+    camera.rail->settings = {0, 1, {1, 2, 3}, false, 0};
+    CUE_EDITOR_UI_CHECK(app->set_component_values(objectId, camera).has_value());
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(edit("##CameraStartDistance", "0.5", true) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraPlaybackSpeed", "2", true) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraPlaybackSpeed", "-1", false) == 0);
+    CUE_EDITOR_UI_CHECK(edit("##CameraRoll", "-15", true) == 0);
+    camera.rail->settings = {0.5f, 2, {1, 2, 3}, false, -15};
+    CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, objectId).camera == camera);
+
     // Play の開始準備中は表示していても投影の編集を受け付けない
     display.isPlayBusy = true;
     ImGui::ActivateItemByID(ImHashStr("##CameraNearClip", 0, cameraId));
@@ -419,10 +463,177 @@ int test_camera_inspector_ui()
     cue::tests::EditorMemoryFiles files;
     const auto path = cue::tests::editor_value(cue::Path::create("/Content/Scenes/Camera.cuescene"));
     CUE_EDITOR_UI_CHECK(app->save_scene(files, path).has_value() && app->open_scene(files, path).has_value());
+    CUE_EDITOR_UI_CHECK(cue::tests::editor_object(*app, objectId).camera == camera);
     CUE_EDITOR_UI_CHECK(app->select_game_view_camera(objectId).has_value());
     const auto view = cue::tests::editor_value(app->preview_snapshot(false, cue::EditorPreviewCamera::GameView));
     CUE_EDITOR_UI_CHECK(view.camera && view.camera->verticalFovRadians == cue::math::degrees_to_radians(50.0f) &&
                         view.camera->nearClip == 0.25f && view.camera->farClip == 200.0f);
+    return 0;
+}
+
+/// @brief 子からの配置元表示、旧形式での警告と原本欠損を Inspector の実出力で区別する
+int test_prefab_source_ui()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    constexpr auto prefab = "33700000-0000-4000-8000-000000000020";
+    SceneObjectDescriptor legacy{.objectId = "33700000-0000-4000-8000-000000000021", .name = "Legacy"};
+    legacy.prefabSourceId = prefab;
+    SceneObjectDescriptor child{.objectId = "33700000-0000-4000-8000-000000000022", .name = "Gun"};
+    child.prefabLink = PrefabObjectLink{"33700000-0000-4000-8000-000000000023",
+                                        prefab,
+                                        "33700000-0000-4000-8000-000000000024",
+                                        {PrefabComponentKind::Transform}};
+    auto linked = child;
+    linked.objectId = "33800000-0000-4000-8000-000000000001";
+    linked.prefabLink->placementId = "33800000-0000-4000-8000-000000000002";
+    const auto source = editor_value(Prefab::parse(
+        "prefabVersion=1\nprefabId=33700000-0000-4000-8000-000000000020\nname=Ship\n"
+        "[object 33700000-0000-4000-8000-000000000024]\nname=Gun\n"));
+    linked.prefabLink->baseline = editor_value(source.capture_revision());
+    auto scene = editor_value(Scene::create(
+        {.sceneId = "33700000-0000-4000-8000-000000000025", .name = "Scene", .objects = {legacy, child, linked}}));
+    auto app = editor_value(EditorApplication::create(std::move(scene)));
+    auto ui = editor_value(EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    EditorUiContext display;
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {display.displayWidth, display.displayHeight};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    const auto inspect = [&](const std::string &a_id)
+    {
+        if (!app->select_object(a_id).has_value())
+        {
+            return std::string{};
+        }
+        ImGui::NewFrame();
+        ImGui::LogToBuffer();
+        auto drawn = ui->draw(app->document(), display);
+        std::string text(context->LogBuffer.c_str());
+        ImGui::LogFinish();
+        ImGui::Render();
+        return drawn.has_value() ? text : std::string{};
+    };
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value());
+    CUE_EDITOR_UI_CHECK(inspect(child.objectId).find("Missing Prefab") != std::string::npos);
+    const std::array references{EditorScriptReferenceChoice{ScriptPropertyKind::Prefab, prefab, "Ship.cueprefab",
+                                                            ScriptAssetKind::Any,
+                                                            editor_value(Path::create("/Content/Ship.cueprefab"))}};
+    display.scriptReferences = references;
+    const auto known = inspect(child.objectId);
+    CUE_EDITOR_UI_CHECK(known.find("Ship.cueprefab") != std::string::npos &&
+                        known.find("Legacy placement") == std::string::npos);
+    CUE_EDITOR_UI_CHECK(inspect(legacy.objectId).find("Legacy placement") != std::string::npos);
+    CUE_EDITOR_UI_CHECK(known.find("No original values") != std::string::npos);
+    display.canManageAssets = true;
+    CUE_EDITOR_UI_CHECK(inspect(linked.objectId).find("Update all in this Scene") != std::string::npos);
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    CUE_EDITOR_UI_CHECK(inspector != nullptr);
+    ImGui::ActivateItemByID(inspector->GetID("Edit source Prefab"));
+    const auto open = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(open.has_value() && open.try_value()->size() == 1 &&
+                        open.try_value()->front().kind == EditorActionKind::OpenAssetScene &&
+                        open.try_value()->front().assetPath.utf8() == "/Content/Ship.cueprefab");
+    auto *hierarchy = ImGui::FindWindowByName("Hierarchy###Objects##EditorObjects");
+    CUE_EDITOR_UI_CHECK(hierarchy);
+    ImGui::ActivateItemByID(hierarchy->GetID("Update all Prefabs"));
+    const auto updateAll = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(updateAll.has_value() && updateAll.try_value()->size() == 1 &&
+                        updateAll.try_value()->front().kind == EditorActionKind::UpdateAllPrefabs);
+    // Prefab 編集中は内側の配置を直接更新する。通常の Scene 表示に戻しても項目を混同しない
+    display.isEditingPrefab = true;
+    CUE_EDITOR_UI_CHECK(inspect(linked.objectId).find("Update linked parts in this Prefab") != std::string::npos);
+    ImGui::ActivateItemByID(inspector->GetID("Update linked parts in this Prefab"));
+    auto nested = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(nested.has_value() && nested.try_value()->size() == 1 &&
+                        nested.try_value()->front().kind == EditorActionKind::UpdatePrefab &&
+                        nested.try_value()->front().objectId == linked.objectId);
+    display.isEditingPrefab = false;
+    const auto button = inspector->GetID("Update all in this Scene");
+    display.isPlayBusy = true;
+    ImGui::ActivateItemByID(button);
+    auto blocked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(blocked.has_value() && blocked.try_value()->empty());
+    display.isPlayBusy = false;
+    ImGui::ActivateItemByID(button);
+    auto clicked = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(clicked.has_value() && clicked.try_value()->size() == 1);
+    const auto &action = clicked.try_value()->front();
+    CUE_EDITOR_UI_CHECK(action.kind == EditorActionKind::UpdatePrefab && action.objectId == linked.objectId &&
+                        action.assetPath.utf8() == "/Content/Ship.cueprefab");
+    // 影響範囲を確認するまでは操作を発行しない。取消後の再選択で一度だけ確定する
+    CUE_EDITOR_UI_CHECK(app->rename_object(linked.objectId, "Changed").has_value());
+    ImGui::ActivateItemByID(inspector->GetID("Overrides...###Overrides"));
+    auto opened = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(opened.has_value() && opened.try_value()->empty() && !context->OpenPopupStack.empty());
+    auto *modal = context->OpenPopupStack.back().Window;
+    CUE_EDITOR_UI_CHECK(modal && frame(*ui, app->document(), display).has_value());
+    ImGui::ActivateItemByID(modal->GetID("Apply All###ApplyAll"));
+    auto pending = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(pending.has_value() && pending.try_value()->empty());
+    ImGui::ActivateItemByID(modal->GetID("Cancel###CancelPrefab"));
+    auto cancelled = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(cancelled.has_value() && cancelled.try_value()->empty() && !context->OpenPopupStack.empty());
+    ImGui::ActivateItemByID(modal->GetID("Unpack###Unpack"));
+    auto unpack = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(unpack.has_value() && unpack.try_value()->empty());
+    ImGui::ActivateItemByID(modal->GetID("Confirm###ConfirmPrefab"));
+    auto confirmed = frame(*ui, app->document(), display);
+    CUE_EDITOR_UI_CHECK(confirmed.has_value() && confirmed.try_value()->size() == 1);
+    const auto &request = confirmed.try_value()->front();
+    CUE_EDITOR_UI_CHECK(request.kind == EditorActionKind::EditPrefab && request.objectId == linked.objectId &&
+                        request.prefabEdit.placementId == linked.prefabLink->placementId &&
+                        request.prefabEdit.revision == app->document().revision() &&
+                        request.prefabEdit.operation == PrefabOperation::Unpack && !request.prefabEdit.item);
+    const std::array duplicate{references[0], references[0]};
+    display.scriptReferences = duplicate;
+    CUE_EDITOR_UI_CHECK(inspect(linked.objectId).find("Duplicate Prefab ID") != std::string::npos);
+
+    // 派生型の差分は編集先と直近の継承元を示し、誤って基底を上書きする操作を出さない
+    display.scriptReferences = references;
+    display.isEditingPrefab = true;
+    linked.name = "Elite";
+    auto variant = editor_value(Scene::create({.sceneId = "34100000-0000-4000-8000-000000000001",
+                                               .name = "Elite",
+                                               .objects = {linked},
+                                               .prefabBasePlacementId = linked.prefabLink->placementId}));
+    app = editor_value(EditorApplication::create(std::move(variant)));
+    CUE_EDITOR_UI_CHECK(inspect(linked.objectId).find("Update from base Prefab") != std::string::npos);
+    ImGui::ActivateItemByID(inspector->GetID("Overrides...###Overrides"));
+    CUE_EDITOR_UI_CHECK(frame(*ui, app->document(), display).has_value() && !context->OpenPopupStack.empty());
+    const auto inherited = inspect(linked.objectId);
+    CUE_EDITOR_UI_CHECK(
+        inherited.find("Base Prefab") != std::string::npos && inherited.find("Ship.cueprefab") != std::string::npos &&
+        inherited.find("Elite") != std::string::npos && inherited.find("Revert All") != std::string::npos &&
+        inherited.find("Apply All") == std::string::npos && inherited.find("Unpack") == std::string::npos);
+
+    // 実際に開いたファイル名を積み、親と元の Scene のどちらへも通常の切替要求で戻る
+    unsigned ids = 0;
+    EditorMemoryFiles files;
+    app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    ui->reset();
+    const auto entry = editor_value(Path::create("/Content/Scenes/Test.cuescene"));
+    const auto part = editor_value(Path::create("/Content/Weapon.cueprefab"));
+    files.entries["/Content/Ship.cueprefab"].text = editor_value(source.serialize());
+    files.entries[part.utf8()].text = "prefabVersion=1\nprefabId=34200000-0000-4000-8000-000000000001\nname=Weapon\n"
+                                      "[object 34200000-0000-4000-8000-000000000002]\nname=Barrel\n";
+    CUE_EDITOR_UI_CHECK(app->save_scene(files, entry).has_value() &&
+                        app->open_scene(files, references.front().path).has_value() &&
+                        app->open_scene(files, part).has_value());
+    display.prefabTrail = app->prefab_trail();
+    CUE_EDITOR_UI_CHECK(inspect("34200000-0000-4000-8000-000000000002").find("Weapon.cueprefab") != std::string::npos);
+    for (const auto label : {"Back", "Back to Scene"})
+    {
+        ImGui::ActivateItemByID(hierarchy->GetID(label));
+        const auto back = frame(*ui, app->document(), display);
+        CUE_EDITOR_UI_CHECK(back.has_value() && back.try_value()->size() == 1 &&
+                            back.try_value()->front().kind == EditorActionKind::OpenAssetScene &&
+                            back.try_value()->front().assetPath.utf8() ==
+                                (std::string_view(label) == "Back" ? references.front().path.utf8() : entry.utf8()));
+    }
     return 0;
 }
 
@@ -877,6 +1088,37 @@ int test_asset_browser_ui()
     CUE_EDITOR_UI_CHECK(nodeImport.has_value() && nodeImport.try_value()->size() == 1 &&
                         nodeImport.try_value()->front().kind == cue::EditorActionKind::ImportFbxNodeHierarchy &&
                         nodeImport.try_value()->front().assetPath.utf8() == "C:/Game/Source/Room.fbx");
+
+    // 同じタイルを共通部品に差し替え、Prefab 編集中も実際の右クリックメニューから追加できる
+    auto parts = folders;
+    auto weapon = cue::Path::create("C:/Game/Source/Weapon.cueprefab");
+    CUE_EDITOR_UI_CHECK(weapon.has_value());
+    parts.front().assets.back() = {weapon.take_value(), "Weapon.cueprefab", cue::EditorAssetKind::Prefab};
+    display.assetFolders = parts;
+    display.isEditingPrefab = true;
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    CUE_EDITOR_UI_CHECK(context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("###AddPrefab"));
+    const auto placed = frame(editorUi, document, display);
+    CUE_EDITOR_UI_CHECK(placed.has_value() && placed.try_value()->size() == 1 &&
+                        placed.try_value()->front().kind == cue::EditorActionKind::AddAssetPrefab &&
+                        placed.try_value()->front().assetPath.utf8() == "C:/Game/Source/Weapon.cueprefab");
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+    CUE_EDITOR_UI_CHECK(frame(editorUi, document, display).has_value());
+    CUE_EDITOR_UI_CHECK(context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window);
+    ImGui::ActivateItemByID(context->OpenPopupStack.back().Window->GetID("###CreateVariant"));
+    const auto derived = frame(editorUi, document, display);
+    CUE_EDITOR_UI_CHECK(derived.has_value() && derived.try_value()->size() == 1 &&
+                        derived.try_value()->front().kind == cue::EditorActionKind::CreatePrefabVariant &&
+                        derived.try_value()->front().assetPath.utf8() == "C:/Game/Source/Weapon.cueprefab");
+    display.assetFolders = folders;
+    display.isEditingPrefab = false;
 
     // 表示切替と文字入力を実際の Widget へ渡し、検索条件が両モードに適用されることを確認する
     ImGui::ActivateItemByID(ImHashStr("AssetListMode", 0, right->ID));
@@ -1597,6 +1839,422 @@ int test_effect_editor()
     return 0;
 }
 
+/// @brief 実際の Timeline から Track を追加し、ドラッグと試験再生の履歴を区別する
+int test_timeline_editor()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    SceneDescriptor descriptor;
+    descriptor.name = "Timeline";
+    descriptor.sceneId = "33400000-0000-4000-8000-000000000001";
+    const std::string target = "33400000-0000-4000-8000-000000000002";
+    const std::string route = "33400000-0000-4000-8000-000000000003";
+    auto &parent = descriptor.objects.emplace_back(target, "Target");
+    parent.transform->position.x = -2;
+    parent.transform->scale.x = 2;
+    auto &path = descriptor.objects.emplace_back(route, "Rail");
+    path.parentObjectId = target;
+    path.spline = default_editor_spline();
+    auto config = editor_config(ids);
+    auto files = editor_value(create_windows_file_system());
+    const auto folder = "TimelineTest-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    config.contentRoot = editor_value(editor_value(files->executable_directory()).join(folder));
+    const auto file = editor_value(config.contentRoot->join("Timeline.cuescene"));
+    auto app = editor_value(EditorApplication::create(editor_value(Scene::create(descriptor)), std::move(config)));
+    CUE_EDITOR_UI_CHECK(app->select_object(target).has_value());
+    auto ui = editor_value(EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {1920, 1080};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    EditorUiContext display;
+    display.displayWidth = io.DisplaySize.x;
+    display.displayHeight = io.DisplaySize.y;
+    display.sceneTextureId = 0xCE334;
+    display.gameTextureId = 0xCE335;
+    display.sceneCameraTransform.position.z = 5;
+    display.sceneViewDebugCamera = EditorSceneViewCamera{
+        editor_value(math::view_from_transform(display.sceneCameraTransform)),
+        editor_value(math::perspective_rh_zo(math::degrees_to_radians(60.0f), 16.0f / 9, 0.1f, 1000.0f))};
+    const auto tick = [&] { return editor_value(frame(*ui, app->document(), display)); };
+    const auto press = [&](ImGuiID a_id)
+    {
+        ImGui::ActivateItemByID(a_id);
+        return tick();
+    };
+    const auto apply = [&](const std::vector<EditorAction> &a_actions)
+    {
+        return a_actions.size() == 1 && a_actions.front().kind == EditorActionKind::EditTimeline &&
+               app->edit_timeline(a_actions.front().timeline).has_value();
+    };
+    CUE_EDITOR_UI_CHECK(tick().empty() && tick().empty());
+    auto *menu = ImGui::FindWindowByName("##MainMenuBar");
+    auto *scene = ImGui::FindWindowByName("Scene View##EditorSceneView");
+    auto *game = ImGui::FindWindowByName("Game View##EditorGameView");
+    CUE_EDITOR_UI_CHECK(menu && scene && game);
+    const auto toggle = [&]()
+    {
+        const auto &style = ImGui::GetStyle();
+        const float x = menu->Pos.x + style.FramePadding.x + style.ItemSpacing.x * 5 + ImGui::CalcTextSize("File").x +
+                        ImGui::CalcTextSize("Edit").x + ImGui::CalcTextSize("View").x * 0.5f;
+        io.AddMousePosEvent(x, menu->Pos.y + menu->Size.y * 0.5f);
+        (void)tick();
+        io.AddMouseButtonEvent(0, true);
+        (void)tick();
+        io.AddMouseButtonEvent(0, false);
+        (void)tick();
+        return context->OpenPopupStack.Size == 1 && context->OpenPopupStack.back().Window &&
+               press(context->OpenPopupStack.back().Window->GetID("Timeline")).empty() && tick().empty();
+    };
+    CUE_EDITOR_UI_CHECK(toggle());
+    auto *window = ImGui::FindWindowByName("Timeline###SceneTimeline");
+    CUE_EDITOR_UI_CHECK(window && window->Active);
+    ImGui::FocusWindow(window);
+    CUE_EDITOR_UI_CHECK(press(window->GetID("###NewDistance")).empty() && tick().empty());
+    CUE_EDITOR_UI_CHECK(!context->OpenPopupStack.empty() && context->OpenPopupStack.back().Window);
+    const auto menuId = context->OpenPopupStack.back().Window->GetID(route.c_str());
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("Rail", 0, menuId))) && tick().empty());
+    const auto definition = [&]() -> const SceneTimeline &
+    { return app->document().scene().descriptor().timelines.front(); };
+    CUE_EDITOR_UI_CHECK(definition().splineId == route && definition().length == 4);
+    const auto timelineId = window->GetID(definition().id.c_str());
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("###AddTrack", 0, timelineId))) && tick().empty());
+    const auto trackId = ImHashStr(definition().tracks[0].id.c_str(), 0, timelineId);
+    CUE_EDITOR_UI_CHECK(press(ImHashStr("##TimelineTarget", 0, trackId)).empty() && tick().empty());
+    CUE_EDITOR_UI_CHECK(!context->OpenPopupStack.empty() && context->OpenPopupStack.back().Window);
+    const auto targetId = context->OpenPopupStack.back().Window->GetID(target.c_str());
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("Target", 0, targetId))) && tick().empty());
+    CUE_EDITOR_UI_CHECK(definition().tracks[0].targetId == target);
+
+    // 描画された目盛から座標を求め、未選択の経路にだけ再生ヘッドが重なることを確認する
+    const auto bounds = [](const ImGuiWindow &a_window, ImU32 a_color)
+    {
+        ImRect rect{ImVec2{FLT_MAX, FLT_MAX}, ImVec2{-FLT_MAX, -FLT_MAX}};
+        for (const auto &vertex : a_window.DrawList->VtxBuffer)
+        {
+            if (vertex.col == a_color)
+            {
+                rect.Add(vertex.pos);
+            }
+        }
+        return rect;
+    };
+    constexpr auto k_cursor = IM_COL32(255, 100, 187, 255);
+    const auto cursor = [&] { return bounds(*scene, k_cursor); };
+    CUE_EDITOR_UI_CHECK(!cursor().IsInverted() && bounds(*game, k_cursor).IsInverted());
+    const auto initial = cursor().GetCenter();
+    const auto ruler = bounds(*window, IM_COL32(35, 41, 53, 255));
+    CUE_EDITOR_UI_CHECK(!ruler.IsInverted());
+    const auto revision = app->document().revision();
+    io.AddMousePosEvent(ruler.GetCenter().x, ruler.GetCenter().y);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddMouseButtonEvent(0, true);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddMouseButtonEvent(0, false);
+    CUE_EDITOR_UI_CHECK(tick().empty() && cursor().GetCenter().x > initial.x && app->document().revision() == revision);
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("###AddEvent", 0, trackId))) && tick().empty());
+    const auto added = definition();
+    const auto point = bounds(*window, IM_COL32(255, 191, 85, 255));
+    CUE_EDITOR_UI_CHECK(!point.IsInverted() && added.tracks[0].events[0].start > 0);
+    io.AddMousePosEvent(point.GetCenter().x, point.GetCenter().y);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddMouseButtonEvent(0, true);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddMousePosEvent(point.GetCenter().x + 80, point.GetCenter().y);
+    CUE_EDITOR_UI_CHECK(tick().empty() && definition() == added);
+    io.AddMousePosEvent(point.GetCenter().x + 120, point.GetCenter().y);
+    io.AddMouseButtonEvent(0, false);
+    CUE_EDITOR_UI_CHECK(apply(tick()) && tick().empty());
+    const auto moved = definition();
+    CUE_EDITOR_UI_CHECK(moved.tracks[0].events[0].start > added.tracks[0].events[0].start &&
+                        bounds(*window, IM_COL32(255, 191, 85, 255)).GetCenter().x > point.GetCenter().x + 110);
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && definition() == added && tick().empty());
+    CUE_EDITOR_UI_CHECK(app->redo().has_value() && definition() == moved && tick().empty());
+    const auto eventId = ImHashStr(moved.tracks[0].events[0].id.c_str(), 0, trackId);
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("###DeleteEvent", 0, eventId))) && definition().tracks[0].events.empty());
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && tick().empty());
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("###AddTrack", 0, timelineId))) && tick().empty());
+    const auto otherId = ImHashStr(definition().tracks[1].id.c_str(), 0, timelineId);
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("###MoveUp", 0, otherId))) && tick().empty());
+    CUE_EDITOR_UI_CHECK(definition().tracks[1] == moved.tracks[0]);
+
+    // 実ファイルに書いた定義から同じトラックと対象を復元し、保存済み Scene でプレビューを検証する
+    const auto authored = definition();
+    CUE_EDITOR_UI_CHECK(files->create_directories(file.parent()).has_value());
+    CUE_EDITOR_UI_CHECK(app->save_scene(*files, file).has_value() && app->open_scene(*files, file).has_value());
+    CUE_EDITOR_UI_CHECK(app->select_object(target).has_value() && tick().empty() && definition() == authored);
+    CUE_EDITOR_UI_CHECK(files->remove(file).has_value() && files->remove(file.parent()).has_value());
+
+    // 再生しながら閉じても編集中の姿勢や選択を変えず、再度開いたときは始点で停止する
+    const auto text = editor_value(app->document().scene().serialize());
+    const auto after = app->document().revision();
+    const auto before = cursor().GetCenter();
+    io.DeltaTime = 0.125f;
+    CUE_EDITOR_UI_CHECK(press(ImHashStr("###TimelinePlay", 0, timelineId)).empty() && tick().empty());
+    CUE_EDITOR_UI_CHECK(cursor().GetCenter().x > before.x);
+    CUE_EDITOR_UI_CHECK(toggle() && tick().empty() && cursor().IsInverted());
+    CUE_EDITOR_UI_CHECK(toggle() && tick().empty() && cursor().GetCenter().x == initial.x);
+    CUE_EDITOR_UI_CHECK(!app->document().is_dirty() && !app->document().can_undo() &&
+                        app->document().revision() == after && app->document().selected_object_id() == target &&
+                        editor_value(app->document().scene().serialize()) == text);
+    // 停止中に編集してから逆再生した場合は、経路の末端から始点へ戻る
+    CUE_EDITOR_UI_CHECK(apply(press(ImHashStr("###AddTrack", 0, timelineId))) && tick().empty());
+    CUE_EDITOR_UI_CHECK(press(ImHashStr("m/s", 0, timelineId)).empty());
+    io.AddInputCharactersUTF8("-1");
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(tick().empty() && press(ImHashStr("###TimelinePlay", 0, timelineId)).empty());
+    const auto end = cursor().GetCenter();
+    CUE_EDITOR_UI_CHECK(end.x > initial.x && tick().empty() && cursor().GetCenter().x < end.x);
+    CUE_EDITOR_UI_CHECK(apply(press(window->GetID("###NewSeconds"))) && tick().empty());
+    CUE_EDITOR_UI_CHECK(cursor().IsInverted() && app->document().scene().descriptor().timelines.size() == 2);
+    return 0;
+}
+
+/// @brief 実際の Inspector と Scene View を操作し、クリックの占有と操作単位の履歴を確認する
+int test_spline_editor()
+{
+    using namespace cue;
+    using namespace cue::tests;
+    unsigned ids = 0;
+    auto app = editor_value(EditorApplication::create(std::nullopt, editor_config(ids)));
+    const auto id = editor_value(app->add_cube());
+    auto ui = editor_value(EditorUi::create());
+    std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> context(ImGui::CreateContext(),
+                                                                            &ImGui::DestroyContext);
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {1920, 1080};
+    CUE_EDITOR_UI_CHECK(io.Fonts->Build());
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+    EditorUiContext display;
+    display.displayWidth = io.DisplaySize.x;
+    display.displayHeight = io.DisplaySize.y;
+    display.sceneTextureId = 0xCE321;
+    display.gameTextureId = 0xCE322;
+    display.sceneCameraTransform.position.z = 5;
+    const auto view = editor_value(math::view_from_transform(display.sceneCameraTransform));
+    const auto projection = editor_value(math::perspective_rh_zo(
+        math::degrees_to_radians(60.0f), display.displayWidth / display.displayHeight, 0.1f, 1000.0f));
+    display.sceneViewDebugCamera = EditorSceneViewCamera{view, projection};
+    display.sceneViewSelection = EditorSceneViewSelection{id};
+    // 親側に移動と非均一 Scale がある場合も、入力を経路の Local 座標へ戻す
+    const math::floatTransform parent{{-1, 0, 0}, {}, {1.5f, 0.75f, 1.0f}};
+    display.sceneViewSelection->parentWorld = editor_value(parent.to_matrix());
+    display.sceneViewSelection->world = display.sceneViewSelection->parentWorld;
+    const auto tick = [&] { return editor_value(frame(*ui, app->document(), display)); };
+    CUE_EDITOR_UI_CHECK(tick().empty() && tick().empty());
+    auto *inspector = ImGui::FindWindowByName("Inspector##EditorInspector");
+    auto *scene = ImGui::FindWindowByName("Scene View##EditorSceneView");
+    auto *game = ImGui::FindWindowByName("Game View##EditorGameView");
+    CUE_EDITOR_UI_CHECK(inspector && scene && game);
+    ImGui::ActivateItemByID(ImHashStr("###AddComponent", 0, inspector->GetID(id.c_str())));
+    CUE_EDITOR_UI_CHECK(tick().empty() && tick().empty() && !context->OpenPopupStack.empty());
+    auto *popup = context->OpenPopupStack.back().Window;
+    CUE_EDITOR_UI_CHECK(popup);
+    ImGui::ActivateItemByID(popup->GetID("Spline"));
+    const auto added = tick();
+    CUE_EDITOR_UI_CHECK(added.size() == 1 && added.front().kind == EditorActionKind::AddComponent &&
+                        added.front().component == EditorComponentKind::Spline && added.front().objectId == id);
+    CUE_EDITOR_UI_CHECK(app->add_component(id, added.front().component).has_value() && tick().empty());
+    const auto path = [&]() -> const SceneSplineDescriptor & { return *editor_object(*app, id).spline; };
+    const auto section = ImHashStr(id.c_str(), 0, inspector->GetID("###InspectorSpline"));
+    const auto apply = [&](const std::vector<EditorAction> &a_actions)
+    {
+        return a_actions.size() == 1 && a_actions.front().kind == EditorActionKind::SetComponentValues &&
+               a_actions.front().objectId == id &&
+               app->set_component_values(id, a_actions.front().componentValues).has_value();
+    };
+    const auto press = [&](const char *a_button)
+    {
+        ImGui::ActivateItemByID(ImHashStr(a_button, 0, section));
+        return tick();
+    };
+    CUE_EDITOR_UI_CHECK(press("###SplineDelete").empty() && path().points.size() == 2);
+    CUE_EDITOR_UI_CHECK(press("##SplineSpeed").empty());
+    io.AddInputCharactersUTF8("3");
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(apply(tick()) && path().points[0].speed == 3.0f);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(tick().empty() && apply(press("###SplineRepeat")) && path().motion.loop && !path().isClosed);
+    // 出接線の Y 成分を入力し、直線を曲げてから分割する
+    const int axis = 1;
+    ImGui::ActivateItemByID(ImHashData(&axis, sizeof(axis), ImHashStr("##SplineOut", 0, section)));
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddInputCharactersUTF8("4");
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(apply(tick()) && path().points[0].outTangent.y == 4.0f);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    SplineComponent original;
+    CUE_EDITOR_UI_CHECK(original.set_points(path().points).has_value());
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineInsert")) && path().points.size() == 3);
+    CUE_EDITOR_UI_CHECK(path().points[1].speed == 3.0f);
+    SplineComponent split;
+    CUE_EDITOR_UI_CHECK(split.set_points(path().points).has_value());
+    for (int i = 0; i < 16; ++i)
+    {
+        auto before = editor_value(original.evaluate(0, i / 16.0f));
+        auto after = editor_value(split.evaluate(i / 8, (i % 8) / 8.0f));
+        CUE_EDITOR_UI_CHECK(math::length(before.position - after.position) < 0.00001f);
+    }
+    const auto curve = path();
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineAdd")) && path().points.size() == 4);
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineDelete")) && path() == curve);
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineLoop")) && path().isClosed && tick().empty());
+
+    const auto bounds = [](const ImGuiWindow &a_window, ImU32 a_color)
+    {
+        ImRect rect{ImVec2{FLT_MAX, FLT_MAX}, ImVec2{-FLT_MAX, -FLT_MAX}};
+        for (const auto &vertex : a_window.DrawList->VtxBuffer)
+        {
+            if ((vertex.col & 0xffffffu) == a_color && (vertex.col >> 24) != 0)
+            {
+                rect.Add(vertex.pos);
+            }
+        }
+        return rect;
+    };
+    constexpr auto k_pathColor = IM_COL32(66, 217, 246, 0);
+    CUE_EDITOR_UI_CHECK(!bounds(*scene, k_pathColor).IsInverted() && bounds(*game, k_pathColor).IsInverted());
+
+    // Scene View の再生リングが動き、一時停止中は同じ位置に留まる。プレビューだけでは履歴を増やさない
+    constexpr auto k_cursor = IM_COL32(102, 255, 156, 0);
+    const auto cursor = [&] { return bounds(*scene, k_cursor).GetCenter(); };
+    CUE_EDITOR_UI_CHECK(!bounds(*scene, k_cursor).IsInverted() && bounds(*game, k_cursor).IsInverted());
+    const auto origin = cursor();
+    const auto revision = app->document().revision();
+    io.DeltaTime = 0.125f;
+    CUE_EDITOR_UI_CHECK(press("###SplinePlay").empty() && tick().empty());
+    CUE_EDITOR_UI_CHECK(std::abs(cursor().x - origin.x) > 1);
+    CUE_EDITOR_UI_CHECK(press("###SplinePlay").empty());
+    const auto paused = cursor();
+    CUE_EDITOR_UI_CHECK(tick().empty() && cursor().x == paused.x && cursor().y == paused.y);
+    CUE_EDITOR_UI_CHECK(press("###SplinePlay").empty() && tick().empty() && cursor().x != paused.x);
+    CUE_EDITOR_UI_CHECK(press("###SplineStop").empty() && tick().empty() && cursor().x == origin.x);
+    CUE_EDITOR_UI_CHECK(app->document().revision() == revision);
+    io.DeltaTime = 1.0f / 60;
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineAddMarker")) && path().motion.markers.size() == 1 && tick().empty());
+    const auto markerId = ImHashStr("0", 0, section);
+    ImGui::ActivateItemByID(ImHashStr("##MarkerName", 0, markerId));
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_A, true);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_A, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddInputCharactersUTF8("Gate");
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(apply(tick()) && path().motion.markers.front().name == "Gate");
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    ImGui::ActivateItemByID(ImHashStr("##MarkerDistance", 0, markerId));
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddInputCharactersUTF8("0.75");
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    CUE_EDITOR_UI_CHECK(apply(tick()) && path().motion.markers.front().distance == 0.75f);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    CUE_EDITOR_UI_CHECK(tick().empty());
+    ImGui::ActivateItemByID(ImHashStr("###RemoveMarker", 0, markerId));
+    CUE_EDITOR_UI_CHECK(apply(tick()) && path().motion.markers.empty());
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && path().motion.markers.size() == 1 && tick().empty());
+
+    // 軸をドラッグする各 Frame で背後の Cube の選択や Transform 変更が発行されないことも検査する
+    const auto image = texture_bounds(*scene, display.sceneTextureId);
+    const auto drag = [&](math::float3 a_local, bool a_cancel)
+    {
+        const auto p =
+            math::float4{a_local.x, a_local.y, a_local.z, 1} * display.sceneViewSelection->world * view * projection;
+        io.AddMousePosEvent(image.GetCenter().x + image.GetWidth() * 0.5f * p.x / p.w,
+                            image.GetCenter().y - image.GetHeight() * 0.5f * p.y / p.w);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        io.AddMouseButtonEvent(0, true);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        io.AddMouseButtonEvent(0, false);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        io.AddMousePosEvent(image.Min.x + 12, image.Max.y - 12);
+        CUE_EDITOR_UI_CHECK(tick().empty() && tick().empty());
+        const auto red = bounds(*scene, IM_COL32(170, 0, 0, 0));
+        CUE_EDITOR_UI_CHECK(red.GetWidth() > 8);
+        const auto axisPoint = red.GetCenter();
+        io.AddMousePosEvent(axisPoint.x, axisPoint.y);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        io.AddMouseButtonEvent(0, true);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        io.AddMousePosEvent(axisPoint.x + 18, axisPoint.y);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        io.AddMousePosEvent(axisPoint.x + 24, axisPoint.y);
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        if (a_cancel)
+        {
+            io.AddKeyEvent(ImGuiKey_Escape, true);
+            CUE_EDITOR_UI_CHECK(tick().empty());
+            io.AddKeyEvent(ImGuiKey_Escape, false);
+        }
+        io.AddMouseButtonEvent(0, false);
+        const auto actions = tick();
+        CUE_EDITOR_UI_CHECK(a_cancel ? actions.empty() : apply(actions));
+        CUE_EDITOR_UI_CHECK(tick().empty());
+        return 0;
+    };
+    const auto before = path();
+    CUE_EDITOR_UI_CHECK(drag({}, false) == 0);
+    const auto moved = path();
+    CUE_EDITOR_UI_CHECK(moved.points[0].position.x > 0 && moved.points[1] == before.points[1]);
+    const auto pixelDelta = moved.points[0].position.x * parent.scale.x * projection.values[0][0] * image.GetWidth() *
+                            0.5f / display.sceneCameraTransform.position.z;
+    CUE_EDITOR_UI_CHECK(std::abs(pixelDelta - 24.0f) < 1.0f);
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && path() == before);
+    CUE_EDITOR_UI_CHECK(app->redo().has_value() && path() == moved && tick().empty());
+    const auto &first = moved.points.front();
+    const auto outgoing = first.position + first.outTangent * (1.0f / 3);
+    CUE_EDITOR_UI_CHECK(drag(outgoing, true) == 0 && path() == moved);
+    CUE_EDITOR_UI_CHECK(drag(outgoing, false) == 0);
+    CUE_EDITOR_UI_CHECK(path().points.front().position == first.position &&
+                        path().points.front().outTangent.x > first.outTangent.x);
+    CUE_EDITOR_UI_CHECK(app->document().selected_object_id() == id &&
+                        editor_object(*app, id).transform->position == math::float3{});
+
+    EditorMemoryFiles files;
+    const auto file = editor_value(Path::create("/Content/Scenes/Curve.cuescene"));
+    const auto saved = path();
+    CUE_EDITOR_UI_CHECK(app->save_scene(files, file).has_value() && app->open_scene(files, file).has_value());
+    CUE_EDITOR_UI_CHECK(path() == saved && !app->document().is_dirty());
+    CUE_EDITOR_UI_CHECK(app->select_object(id).has_value() && tick().empty());
+    // 閉路の末尾から先頭への Bézier 区間でも、分割で先頭点を複製せずに形状を保つ
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineAdd")));
+    auto loop = path();
+    loop.points.back().interpolation = math::SplineInterpolation::Bezier;
+    loop.points.back().outTangent = {0, -1, 0};
+    loop.points.front().inTangent = {0, 1, 0};
+    CUE_EDITOR_UI_CHECK(app->set_component_values(id, loop).has_value() && tick().empty());
+    CUE_EDITOR_UI_CHECK(apply(press("###SplineInsert")) && path().points.size() == loop.points.size() + 1);
+    CUE_EDITOR_UI_CHECK(original.set_points(loop.points, true).has_value());
+    CUE_EDITOR_UI_CHECK(split.set_points(path().points, true).has_value());
+    const auto last = loop.points.size() - 1;
+    for (int i = 0; i <= 16; ++i)
+    {
+        const auto a = editor_value(original.evaluate(last, i / 16.0f));
+        const auto b = editor_value(split.evaluate(last + (i >= 8), i >= 8 ? (i - 8) / 8.0f : i / 8.0f));
+        CUE_EDITOR_UI_CHECK(math::length(a.position - b.position) < 0.00001f);
+    }
+    CUE_EDITOR_UI_CHECK(app->undo().has_value() && path() == loop);
+    display.isPlayBusy = true;
+    CUE_EDITOR_UI_CHECK(press("###SplineAdd").empty() && bounds(*scene, k_pathColor).IsInverted());
+    return 0;
+}
+
 /// @brief Scene View の表示切替と ImGuizmo の Drag を、実入力と一回の Undo で確認する
 int test_scene_gizmos()
 {
@@ -2136,6 +2794,29 @@ int test_play_view_ui()
     CUE_EDITOR_UI_CHECK(!ui->game_view_pointer_press(
         {(image.Min.x - 4 - viewport->Pos.x) / viewport->Size.x,
          (image.GetCenter().y - viewport->Pos.y) / viewport->Size.y}));
+    // 表示倍率・余白・表示比を変えても、製品のピクセル座標と同じ点を押せる
+    const auto originalSize = gameView->Size;
+    for (const auto settings : {cue::DisplaySettings{1280, 720}, cue::DisplaySettings{1920, 1080, 60,
+                                   cue::DisplayMode::Windowed, 0, 0, 4, 3},
+                                cue::DisplaySettings{1281, 719, 60, cue::DisplayMode::Windowed, 0, 0, 9, 16}})
+    {
+        preview.active = settings;
+        ImGui::SetWindowSize(gameView, {originalSize.x * (settings.aspectWidth == 4 ? 0.75f : 1.0f), originalSize.y});
+        CUE_EDITOR_UI_CHECK(advance());
+        const auto bounds = texture_bounds(*gameView, static_cast<ImTextureID>(display.gameTextureId));
+        const auto rect = cue::display_viewport(settings, settings.width, settings.height);
+        const auto app = cue::game_pointer(rect.x + rect.width * 0.75f, rect.y + rect.height * 0.25f,
+                                           {float(rect.x), float(rect.y), float(rect.width), float(rect.height)});
+        CUE_EDITOR_UI_CHECK(app && bounds.GetWidth() > 10 && bounds.GetHeight() > 10);
+        const ImVec2 point{bounds.Min.x + bounds.GetWidth() * 0.75f, bounds.Min.y + bounds.GetHeight() * 0.25f};
+        io.AddMousePosEvent(point.x, point.y);
+        CUE_EDITOR_UI_CHECK(advance() && ui->is_game_input_captured());
+        const auto click = ui->game_view_pointer_press({(point.x - viewport->Pos.x) / viewport->Size.x,
+                                                        (point.y - viewport->Pos.y) / viewport->Size.y});
+        CUE_EDITOR_UI_CHECK(click && std::abs(click->x - (*app)[0]) < 0.001f &&
+                            std::abs(click->y - (*app)[1]) < 0.001f);
+    }
+    ImGui::SetWindowSize(gameView, originalSize);
     display.gameDisplay = nullptr;
     CUE_EDITOR_UI_CHECK(advance());
     const auto gameCenter = gameView->Rect().GetCenter();
@@ -2163,6 +2844,7 @@ int test_play_view_ui()
     ImGui::FocusWindow(view);
     io.AddMousePosEvent(center.x, center.y);
     CUE_EDITOR_UI_CHECK(advance() && !ui->is_game_input_captured());
+    CUE_EDITOR_UI_CHECK(!ui->game_view_pointer());
     io.AddMouseWheelEvent(0, 1);
     auto camera = frame(*ui, application->document(), display);
     CUE_EDITOR_UI_CHECK(camera.has_value() && camera.try_value()->size() == 1);
@@ -2229,6 +2911,9 @@ int main()
     CUE_EDITOR_UI_CHECK(test_navigation_bake_ui() == 0);
     CUE_EDITOR_UI_CHECK(test_game_ui_editor() == 0);
     CUE_EDITOR_UI_CHECK(test_add_component_ui() == 0);
+    CUE_EDITOR_UI_CHECK(test_prefab_source_ui() == 0);
+    CUE_EDITOR_UI_CHECK(test_spline_editor() == 0);
+    CUE_EDITOR_UI_CHECK(test_timeline_editor() == 0);
     CUE_EDITOR_UI_CHECK(test_scene_gizmos() == 0);
     CUE_EDITOR_UI_CHECK(test_unselected_editor() == 0);
     CUE_EDITOR_UI_CHECK(test_asset_browser_ui() == 0);

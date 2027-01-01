@@ -2,7 +2,14 @@
 add_subdirectory(Frame)
 
 add_library(Cue.Runtime STATIC
+    Private/CameraScreen.cpp
+    Private/CameraRailSystem.cpp
+    Private/CameraShake.cpp
+    Private/ObjectPool.cpp
+    Private/ScriptComponent.cpp
     Private/Runtime.cpp
+    Private/SplineComponent.cpp
+    Private/SplineDistance.cpp
     Private/World.cpp
     Private/WorldHierarchy.cpp
 )
@@ -20,7 +27,7 @@ option(CUE_ENABLE_TRANSFORM_MICRO_ARRAY "Store TransformComponent in MicroArray 
 target_compile_definitions(Cue.Runtime PUBLIC "$<$<BOOL:${CUE_ENABLE_TRANSFORM_MICRO_ARRAY}>:CUE_ENABLE_TRANSFORM_MICRO_ARRAY>")
 
 target_compile_features(Cue.Runtime PUBLIC cxx_std_20)
-target_link_libraries(Cue.Runtime PUBLIC Cue.Audio)
+target_link_libraries(Cue.Runtime PUBLIC Cue.Audio Cue.ScriptData)
 
 if(MSVC)
     target_compile_options(Cue.Runtime PRIVATE

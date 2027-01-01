@@ -143,6 +143,37 @@ endfunction()
 set(prefab "${CUE_FIXTURE_ROOT}/Source/Linked.cueprefab")
 set(scene "${CUE_FIXTURE_ROOT}/Startup.cuescene")
 file(READ "${scene}" startup)
+# 新旧形式の混在を許可し、経路の不正値があれば以前の Pack を維持する
+string(REPLACE "formatVersion=16" "formatVersion=27" railScene "${startup}")
+string(REPLACE "prefabVersion=12" "prefabVersion=20" railPrefab "${original}")
+set(pathField "spline.path=open|bezier,0,0,0,0,0,0,1,0,0|linear,4,0,0,1,0,0,0,0,0")
+file(WRITE "${prefab}" "${railPrefab}${pathField}\n")
+file(WRITE "${scene}" "${railScene}${pathField}\n")
+check_references("")
+file(APPEND "${scene}" "spline.motion=loop,1,2|3,Entry\n")
+file(APPEND "${prefab}" "spline.motion=once,4,2|1,Gate\n")
+file(APPEND "${prefab}" [=[
+[object 2e6e88c2-1900-4ad9-be5e-000000000004]
+name=Rail Camera
+camera.projection=perspective
+camera.fovYRadians=1
+camera.near=0.1
+camera.far=100
+camera.rail=2e6e88c2-1900-4ad9-be5e-000000000003|2e6e88c2-1900-4ad9-be5e-000000000002|tangent|0.75,1,0,2,0,15
+]=])
+check_references("")
+file(WRITE "${scene}" "${railScene}spline.motion=once,1,1\n")
+check_references("Invalid component")
+file(WRITE "${prefab}" "${railPrefab}${pathField}\nspline.motion=loop,2,-1\n")
+file(WRITE "${scene}" "${railScene}${pathField}\n")
+check_references("Invalid component")
+file(WRITE "${prefab}" "${railPrefab}${pathField}\n")
+file(WRITE "${scene}" "${railScene}${pathField}|bad\n")
+check_references("Invalid component")
+file(WRITE "${scene}" "${startup}")
+file(WRITE "${prefab}" "${railPrefab}spline.path=closed|linear,0,0,0,0,0,0,0,0,0\n")
+check_references("Invalid component")
+
 # 半径の下限は Prefab でも Scene でも親の Scale を適用してから判定する
 string(REPLACE "collider.radius=1.5" "collider.radius=0.00001" tiny "${original}")
 file(WRITE "${prefab}" "${tiny}")

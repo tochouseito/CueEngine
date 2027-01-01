@@ -1,17 +1,24 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <span>
 #include <string_view>
 
 #include <Foundation/Result.h>
 #include <Math/Transform.h>
+#include <Runtime/ObjectPool.h>
 #include <Runtime/WorldHandle.h>
 
 namespace cue
 {
 class Prefab;
 class World;
+
+/// @brief 一つの Prefab 定義を複製して所有し、同じ定義を初期生成と増設に使う
+/// World の Owner Thread の構造変更境界で作成する。失敗時は途中の Instance も回収する
+[[nodiscard]] Result<std::unique_ptr<ObjectPool>> create_prefab_pool(const Prefab &a_prefab, World &a_world,
+                                                                    ObjectPoolSettings a_settings);
 
 /// @brief Prefab 内の永続 Object ID を指定し、この生成だけで使用する Local Transform を渡す
 struct PrefabTransformOverride final

@@ -11,22 +11,49 @@
 
 #include <Assets/AssetId.h>
 #include <Assets/BuiltinMesh.h>
+#include <Assets/CameraRail.h>
 #include <Assets/DiffuseIbl.h>
 #include <Assets/SceneAssetFormat.h>
+#include <Assets/SplineMotion.h>
 #include <Audio/AudioScene.h>
 #include <Foundation/Path.h>
+#include <Math/Spline.h>
 #include <Math/Transform.h>
 #include <Navigation/NavigationSettings.h>
 #include <RenderData/AnimationController.h>
 #include <RenderData/AnimationPlayback.h>
 #include <RenderData/GameUi.h>
 #include <RenderData/RenderLine.h>
+#include <Scene/Timeline.h>
 #include <ScriptData/ScriptData.h>
 
 namespace cue
 {
 class AssetPack;
 class IFileSystem;
+class PrefabRevision;
+
+/// @brief Local 制御点と再生設定を保存し、距離表は各実体の Transform から構築する
+struct SceneSplineDescriptor final
+{
+    std::vector<math::SplineControlPoint> points;
+    bool isClosed = false;
+    SplineMotion motion{};
+
+    /// @brief 制御点の順序と閉路設定を含めて比較する
+    [[nodiscard]] bool operator==(const SceneSplineDescriptor &) const = default;
+};
+
+/// @brief 同じ Scene / Prefab 実体の Object ID で経路と任意の注視先を指定する
+struct SceneCameraRail final
+{
+    std::string splineId;
+    std::string lookAtId;
+    CameraRailSettings settings{};
+
+    /// @brief 参照先と再生設定の一致を調べる
+    [[nodiscard]] bool operator==(const SceneCameraRail &) const = default;
+};
 
 /// @brief 保存用の透視 Camera 設定。Runtime Component や表示先の Aspect を保存しない
 struct SceneCameraDescriptor final
@@ -34,6 +61,10 @@ struct SceneCameraDescriptor final
     float verticalFovRadians = math::degrees_to_radians(60.0f);
     float nearClip = 0.1f;
     float farClip = 1000.0f;
+    std::optional<SceneCameraRail> rail;
+
+    /// @brief Inspector の編集を投影と経路の両方で判定する
+    [[nodiscard]] bool operator==(const SceneCameraDescriptor &) const = default;
 };
 
 /// @brief 保存用 Mesh の永続参照。MeshHandle や File Path を Identity としない
@@ -46,6 +77,16 @@ struct SceneMeshDescriptor final
     std::vector<AnimationMarker> animationMarkers;
     // 同じ ID の不変定義を共有する。再生位置とパラメーターの実行値は各 Object が持つ
     std::shared_ptr<const AnimationController> controller;
+
+    /// @brief 読み直した Controller はポインターが異なるため保存値を比較する
+    [[nodiscard]] bool operator==(const SceneMeshDescriptor &a_other) const
+    {
+        return assetId == a_other.assetId && modelMeshIndex == a_other.modelMeshIndex &&
+               animation == a_other.animation && locomotion == a_other.locomotion &&
+               animationMarkers == a_other.animationMarkers &&
+               (controller == a_other.controller ||
+                (controller && a_other.controller && *controller == *a_other.controller));
+    }
 };
 
 /// @brief 保存用 Material の永続参照。描画テーブルの一時番号は含めない
@@ -54,6 +95,9 @@ struct SceneMaterialDescriptor final
     std::string assetId;
     // Mesh を持たない投影用 Object の Transform を投影範囲として使う
     bool isDecal = false;
+
+    /// @brief 配置元から変更した Material 設定を判定する
+    [[nodiscard]] bool operator==(const SceneMaterialDescriptor &) const = default;
 };
 
 /// @brief Model の Slot ID をキーに、Object 固有の Material 参照を保持する
@@ -61,6 +105,9 @@ struct SceneMaterialSlotOverride final
 {
     std::string slotId;
     std::string materialAssetId;
+
+    /// @brief 同じ Slot の参照先を比較する
+    [[nodiscard]] bool operator==(const SceneMaterialSlotOverride &) const = default;
 };
 
 enum class SceneColliderShape : std::uint8_t
@@ -214,6 +261,53 @@ struct SceneEffectDescriptor final
     [[nodiscard]] bool operator==(const SceneEffectDescriptor &) const noexcept = default;
 };
 
+/// @brief 単一 Component の識別子。元と配置先の各 Object 内で同じ種類の枠が対応する
+enum class PrefabComponentKind
+{
+    Transform,
+    Camera,
+    Mesh,
+    Material,
+    Collider,
+    RigidBody,
+    PointLight,
+    DirectionalLight,
+    SpotLight,
+    AudioSource,
+    Effect,
+    LineRenderer,
+    GameUi,
+    Navigation,
+    Spline,
+};
+
+/// @brief 同じ型を複数付けられる Script は、各 Object 内の割り当て ID で照合する
+struct PrefabScriptLink final
+{
+    std::string sourceId;
+    std::string placedId;
+
+    /// @brief 並べ替え後も同じ割り当てを指すか比較する
+    [[nodiscard]] bool operator==(const PrefabScriptLink &) const = default;
+};
+
+/// @brief 配置時の対応を所有する。配置先 ID はこの記録を持つ Object の objectId
+/// 削除後も元の枠を保持する。現在の有無は Object の各 Component と Script の instanceId で判定する
+struct PrefabObjectLink final
+{
+    std::string placementId;
+    std::string prefabId;
+    std::string sourceObjectId;
+    std::vector<PrefabComponentKind> components;
+    std::vector<PrefabScriptLink> scripts;
+
+    // 配置・最終更新時の原本を配置内で共有する。子だけが残っても差分を判定できる
+    std::shared_ptr<const PrefabRevision> baseline;
+
+    /// @brief 保存・再読込で配置時の対応が保たれたか比較する
+    [[nodiscard]] bool operator==(const PrefabObjectLink &a_other) const;
+};
+
 /// @brief Scene 内で永続 ID を持つ保存用 Object。Runtime Handle や GPU 所有値を含めない
 struct SceneObjectDescriptor final
 {
@@ -241,11 +335,17 @@ struct SceneObjectDescriptor final
     std::optional<RenderLine> line;
     std::optional<GameUiElement> gameUi;
     std::optional<NavigationSettings> navigation;
+    std::optional<SceneSplineDescriptor> spline;
+    // v7 の prefabSourceId は元のルートだけに残す。v29 の配置情報は子にも所有させる
+    std::optional<PrefabObjectLink> prefabLink;
 };
 
 /// @brief .cuescene の所有データ。Script は v2、Material は v3、親参照は v4、追加 Property 型は v5 以上で保存する
 /// 物理設定は v6、Prefab の配置元は v7、ライトは v8、音源は v9、Material Slot は v10 以上で保存する
 /// Model の Mesh は v11、平行光源は v12、影は v13〜v16、Effect は v17、SkyBox と IBL は v18〜v20
+/// 経路の制御点と閉路設定は Scene v27、Prefab v20 以上で保存する
+/// Timeline は Scene v28 以上のヘッダー、Prefab の配置対応は v29 以上の Object に保存する
+/// 配置時の Prefab の基準値は Scene v30 以上のヘッダーで共有する
 struct SceneDescriptor final
 {
     std::uint32_t formatVersion = 1;
@@ -257,6 +357,9 @@ struct SceneDescriptor final
     AudioMixerSettings audioMixer;
     // Scene の静的地形を Bake した復元データ。空のときは実行時に構築する
     std::string navigationBake;
+    std::vector<SceneTimeline> timelines;
+    // Variant 原本だけが継承元の配置を 1 組指定する。同じ Prefab の通常の配置とは区別する
+    std::string prefabBasePlacementId;
 };
 
 /// @brief Pack の索引は組み込み Mesh を除き、追加 Scene の描画準備には環境用 Cubemap も含める
@@ -275,7 +378,7 @@ class Scene final
 
     /// @brief 不足する Transform を補い、全 ID・名前・Component を検証する。失敗では部分 Scene を公開しない
     [[nodiscard]] static Result<Scene> create(SceneDescriptor a_descriptor);
-    /// @brief UTF-8 の .cuescene v1〜v25 を解釈し、入力から独立した所有値を返す
+    /// @brief UTF-8 の .cuescene v1〜v30 を解釈し、入力から独立した所有値を返す
     [[nodiscard]] static Result<Scene> parse(std::string_view a_text);
     /// @brief .cuescene を抽象 FileSystem から上限付きで読む。CWD を変えず、FileSystem は呼出中だけ借用する
     [[nodiscard]] static Result<Scene> load(IFileSystem &a_files, const Path &a_file);

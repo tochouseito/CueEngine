@@ -30,7 +30,10 @@ pwsh -NoProfile -File Compiler/Tests/VerifyProject.ps1
 | 参照・UI | Exists で ObjectRef を現在の Scene Instance で解決し、IsOther で接触相手と World・Index・世代まで照合する。Label、Button、Bar は画面内の正規化矩形で指定する |
 | 追加 Scene・Prefab | Inspector では SceneRef と PrefabRef を割り当てる。LoadScene と SpawnPrefab は一つの実体ごとに SceneRequest を返す。SceneStatus の結果は SceneLoadState.Loading、Ready、Failed、Cancelled。公開前は CancelSceneLoad、Ready 後は UnloadScene で破棄を予約する。UnloadCurrentScene は呼び出した Script の所属実体を破棄する。要求は現在の World 内だけで使用し、保存や NativeCall の対象にしない |
 | Effect | Inspector の EffectRef を ReplaceEffect で読み込み、未完了の差し替えを CancelEffectChange で取り消す。PlayEffect、PauseEffect、ResumeEffect、StopEffect で再生を制御する。OnEffectEvent(EffectEvent reason) で自然終了、停止、差し替え、再開、失敗、取消、Scene 破棄を区別する |
-| その他 | DeltaTime は秒。SetMainCamera() は自身、SetMainCamera(名前) は対象未検出を失敗とし、TrySetMainCamera(名前) は検索失敗時に変更しない。Report、throw new System.Exception(メッセージ) |
+| Camera | SetMainCamera() は自身、SetMainCamera(名前) と SetMainCamera(target) は指定したカメラに切り替える。最後に[秒数を追加して補間](EngineApi.md#メインカメラを指定時間で切り替える)できる。名前の検索失敗はエラーになり、TrySetMainCamera では現在の選択を保つ |
+| Camera Shake | [PlayCameraShake](EngineApi.md#カメラシェイクを再生停止する) で再生し、StopCameraShake(id) で個別停止、StopAllCameraShakes() で全停止する |
+| Timeline | [Scene の演出を操作](EngineApi.md#scene-の-timeline)し、同じ Scene 実体の [OnTimelineEvent](EngineApi.md#演出イベントの受け取り) で単発、区間の開始・終了、状態復元を区別する |
+| その他 | DeltaTime は秒。Report、throw new System.Exception(メッセージ) |
 
 各 C# 文の前に元ファイルと行番号の `#line` を出力する。Roslyn のエラーは CS 番号、対応外の構文・識別子不一致などは CUE281 と行・列を報告する。明示的な例外には元のファイル名と行番号を含め、既存のゲームモジュールのエラー境界へ渡す。デバッグシンボルの生成と Visual Studio 側のブレークポイント解決は個別に検証する必要がある。
 

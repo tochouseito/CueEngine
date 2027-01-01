@@ -1,0 +1,22 @@
+formatVersion=24
+sceneId=330a1000-a0b1-4c25-86d9-000000000001
+name=Pool
+ambientLight.color=1,1,1
+ambientLight.intensity=1
+
+[object 330a1000-a0b1-4c25-86d9-000000000002]
+name=Spawner
+transform.position=0,0,5
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000
+script.330a1000-a0b1-4c25-86d9-000000000003.typeId=sample.PodSpawner
+script.330a1000-a0b1-4c25-86d9-000000000003.schemaVersion=1
+script.330a1000-a0b1-4c25-86d9-000000000003.enabled=true
+script.330a1000-a0b1-4c25-86d9-000000000003.property.pod=prefab:330a1000-a0b1-4c25-86d9-000000000010
+script.330a1000-a0b1-4c25-86d9-000000000003.property.initial=number:1
+script.330a1000-a0b1-4c25-86d9-000000000003.property.growth=number:1
+script.330a1000-a0b1-4c25-86d9-000000000003.property.maximum=number:2

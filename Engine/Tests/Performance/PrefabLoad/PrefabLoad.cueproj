@@ -1,0 +1,9 @@
+formatVersion=1
+projectId=331a1000-a0b1-4c25-86d9-000000000000
+name=PrefabLoad
+applicationName=PrefabLoad
+sourceRoot=Source
+contentRoot=Content
+startupScene=Scenes/Start.cuescene
+gameTarget=PrefabLoadGame
+scriptMode=cue-runtime

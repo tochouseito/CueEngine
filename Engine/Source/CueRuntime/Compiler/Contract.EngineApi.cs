@@ -2,6 +2,43 @@ namespace Cue
 {
     // 実行時の世代付き Handle と取得時点の値。Scene の Property には保存しない
     public struct GameObject {}
+    public struct ObjectPool {}
+    public enum TimelineAction { Trigger, Enter, Leave, Restore }
+    public enum TimelineEventKind { Signal, SpawnPrefab, Camera, Audio, Effect }
+    // 同じ Scene の演出が通過した境界。割り当てがない場合の TargetId は空文字列
+    public struct TimelineEvent
+    {
+        public string TimelineId { get; }
+        public string EventId { get; }
+        public string TrackId { get; }
+        public string TargetId { get; }
+        public string Name { get; }
+        public double Position { get; }
+        public TimelineAction Action { get; }
+        public TimelineEventKind Kind { get; }
+    }
+    // 取得時点のスナップショット。Position と Length は秒または World 距離
+    public struct TimelineInfo
+    {
+        public double Position { get; }
+        public double Length { get; }
+        public double Speed { get; }
+        public bool IsPlaying { get; }
+        public bool IsPaused { get; }
+        public bool IsFinished { get; }
+        public bool Loop { get; }
+        public bool IsDistance { get; }
+        public int TriggerCount { get; }
+        public int ActiveCount { get; }
+    }
+    public struct PoolInfo
+    {
+        public int Capacity { get; }
+        public int Available { get; }
+        public int InUse { get; }
+        public int Pending { get; }
+        public int MaxCapacity { get; }
+    }
     public partial struct SceneRef
     {
         public string Id { get; }
@@ -14,6 +51,45 @@ namespace Cue
     {
         public Float3 Position { get; }
         public Float3 Scale { get; }
+    }
+    // 最後に同期した World 空間の経路。配置や Scale の変更後は再取得する
+    public struct SplineComponent
+    {
+        public double Length { get; }
+        public bool IsClosed { get; }
+    }
+    public struct SplineSample
+    {
+        public Float3 Position { get; }
+        public Float3 Tangent { get; }
+    }
+    public struct SplineTravel
+    {
+        public Float3 Position { get; }
+        public Float3 Tangent { get; }
+        public double StartDistance { get; }
+        public double Distance { get; }
+        public double Length { get; }
+        public double Duration { get; }
+        public ulong Loops { get; }
+        public ulong MarkerCrossings { get; }
+        public bool IsFinished { get; }
+        public bool Loop { get; }
+    }
+    // ゲームのメインカメラから出る World 空間のレイ
+    public struct CameraRay
+    {
+        public Float3 Origin { get; }
+        public Float3 Direction { get; }
+        public bool IsValid { get; }
+    }
+    // Position は Input.Pointer() と同じ左上原点の正規化座標
+    public struct ScreenPoint
+    {
+        public Float2 Position { get; }
+        public float Depth { get; }
+        public bool IsValid { get; }
+        public bool IsInFrustum { get; }
     }
     public struct CameraComponent
     {
@@ -90,6 +166,22 @@ namespace Cue
         protected GameObject FindById(SceneRequest scene, string id) => default;
         protected bool SameObject(GameObject a, GameObject b) => default;
         protected bool IsAlive(GameObject target) => default;
+        protected ObjectPool PreparePool(PrefabRef prefab, int initialCapacity, int growth, int maxCapacity) => default;
+        protected SceneLoadState PoolStatus(ObjectPool pool) => default;
+        protected PoolInfo GetPoolInfo(ObjectPool pool) => default;
+        protected GameObject TryAcquire(ObjectPool pool) => default;
+        protected bool ReturnToPool(GameObject target) => default;
+        protected void DisposePool(ObjectPool pool) {}
+        protected virtual void OnTimelineEvent(TimelineEvent notice) {}
+        protected TimelineInfo GetTimelineInfo(string id) => default;
+        protected void PlayTimeline(string id) {}
+        protected void PlayTimeline(string id, bool loop, double speed) {}
+        protected void PauseTimeline(string id) {}
+        protected void ResumeTimeline(string id) {}
+        protected void StopTimeline(string id) {}
+        protected void SeekTimeline(string id, double position) {}
+        protected void SetTimelineSpeed(string id, double speed) {}
+        protected void AdvanceTimelineDistance(string id, double distance) {}
         protected bool IsActive(GameObject target) => default;
         protected void SetActive(GameObject target, bool active) {}
         protected void CreateObject(string id, string name) {}
@@ -98,6 +190,9 @@ namespace Cue
         protected void SetParent(GameObject target, GameObject parent) {}
         protected void ClearParent(GameObject target) {}
         protected Float3 WorldPosition(GameObject target) => default;
+        protected SplineSample SampleSpline(GameObject target, double distance) => default;
+        protected SplineTravel TravelSpline(GameObject target, double fromSeconds, double toSeconds) => default;
+        protected SplineTravel TravelSpline(GameObject target, double fromSeconds, double toSeconds, string marker) => default;
         protected void SetPosition(GameObject target, Float3 position) {}
         protected void SetScale(GameObject target, Float3 scale) {}
         protected T GetComponent<T>(GameObject target) where T : struct => default;
@@ -106,8 +201,15 @@ namespace Cue
         protected void RemoveComponent<T>(GameObject target) where T : struct {}
 
         protected GameObject GetMainCamera() => default;
+        protected CameraRay ScreenPointToRay(Float2 position) => default;
+        protected ScreenPoint WorldToScreenPoint(Float3 position) => default;
         protected void SetMainCamera(GameObject target) {}
+        protected void SetMainCamera(GameObject target, double blendSeconds) {}
         protected void ClearMainCamera() {}
+        protected int PlayCameraShake(Float3 translation, Float3 rotationDegrees, double frequencyHz, double durationSeconds) => default;
+        protected int PlayCameraShake(Float3 translation, Float3 rotationDegrees, double frequencyHz, double durationSeconds, double decay) => default;
+        protected void StopCameraShake(int id) {}
+        protected void StopAllCameraShakes() {}
         protected void SetCamera(GameObject target, float verticalFovRadians, float nearClip, float farClip) {}
         protected void SetBaseColor(GameObject target, Float3 color, float alpha) {}
         protected void ClearBaseColor(GameObject target) {}

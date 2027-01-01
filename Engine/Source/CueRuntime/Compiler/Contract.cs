@@ -149,8 +149,11 @@ namespace Cue
         protected ulong StateCount => default;
         protected LocalTransform Transform => default;
         protected void SetMainCamera() {}
+        protected void SetMainCamera(double blendSeconds) {}
         protected void SetMainCamera(string name) {}
+        protected void SetMainCamera(string name, double blendSeconds) {}
         protected void TrySetMainCamera(string name) {}
+        protected void TrySetMainCamera(string name, double blendSeconds) {}
         protected SceneRequest LoadScene(SceneRef scene) => default;
         protected SceneRequest SpawnPrefab(PrefabRef prefab) => default;
         protected SceneLoadState SceneStatus(SceneRequest request) => default;

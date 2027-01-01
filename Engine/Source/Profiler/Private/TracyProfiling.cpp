@@ -101,6 +101,30 @@ bool tracy_is_connected() noexcept
     return TracyCIsConnected;
 }
 
+void trace_tracy_pool_work(std::uint64_t a_tick, const TracyObjectPoolWork &a_work) noexcept
+{
+    if (!TracyCIsConnected)
+    {
+        return;
+    }
+    // Host の集計を使い、ゲーム DLL 側にある別の Allocator の値を混ぜない
+    const auto world = cpu_memory_statistics(CpuMemoryUse::World);
+    const auto asset = cpu_memory_statistics(CpuMemoryUse::Asset);
+    const auto script = cpu_memory_statistics(CpuMemoryUse::Script);
+    char message[512]{};
+    const auto length = std::snprintf(message, sizeof(message),
+        "CuePool1 tick %llu pools %llu instances %llu used %llu available %llu pending %llu expansions %llu "
+        "exhaustions %llu world %zu asset %zu script %zu allocations %zu releases %zu",
+        a_tick, a_work.pools, a_work.instances, a_work.inUse, a_work.available, a_work.pending, a_work.expansions,
+        a_work.exhaustions, world.allocatedBytes, asset.allocatedBytes, script.allocatedBytes,
+        world.allocationCount + asset.allocationCount + script.allocationCount,
+        world.releaseCount + asset.releaseCount + script.releaseCount);
+    if (length > 0 && static_cast<std::size_t>(length) < sizeof(message))
+    {
+        TracyCMessageC(message, static_cast<std::size_t>(length), 0x71C7A6);
+    }
+}
+
 /// @brief On-demand Client で接続ごとに更新される世代を取得する
 std::uint64_t tracy_connection_id() noexcept
 {

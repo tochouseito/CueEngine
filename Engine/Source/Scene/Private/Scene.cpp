@@ -1,5 +1,8 @@
 #include <Scene/Scene.h>
 
+#include "PrefabLinkFormat.h"
+#include "TimelineFormat.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -53,6 +56,10 @@ constexpr std::uint32_t k_decalSceneVersion = 23;
 constexpr std::uint32_t k_m26SceneVersion = 24;
 constexpr std::uint32_t k_controllerSceneVersion = 25;
 constexpr std::uint32_t k_navigationSceneVersion = 26;
+constexpr std::uint32_t k_splineSceneVersion = 27;
+constexpr std::uint32_t k_timelineSceneVersion = 28;
+constexpr std::uint32_t k_prefabLinkSceneVersion = 29;
+constexpr std::uint32_t k_prefabBaselineSceneVersion = 30;
 constexpr std::size_t k_maxBakeText = 4 * 1024 * 1024;
 constexpr std::uint8_t k_maxColliderLayer = 31;
 constexpr std::string_view k_pointLightPrefabVersion = "4";
@@ -71,6 +78,9 @@ constexpr std::string_view k_decalPrefabVersion = "16";
 constexpr std::string_view k_m26PrefabVersion = "17";
 constexpr std::string_view k_controllerPrefabVersion = "18";
 constexpr std::string_view k_navigationPrefabVersion = "19";
+constexpr std::string_view k_splinePrefabVersion = "20";
+constexpr std::string_view k_nestedPrefabVersion = "21";
+constexpr std::string_view k_variantPrefabVersion = "22";
 constexpr std::string_view k_directionalShadowKey = "directionalLight.castsShadow";
 constexpr std::string_view k_spotShadowKey = "spotLight.castsShadow";
 constexpr std::string_view k_pointShadowKey = "pointLight.castsShadow";
@@ -101,7 +111,10 @@ constexpr std::size_t k_triggerLayersField = k_continuousField + 1;
 constexpr std::size_t k_controllerIdField = k_triggerLayersField + 1;
 constexpr std::size_t k_controllerField = k_controllerIdField + 1;
 constexpr std::size_t k_navigationOptionsField = k_controllerField + 1;
-constexpr std::array<std::string_view, k_navigationOptionsField + 1> k_objectKeys{
+constexpr std::size_t k_splineField = k_navigationOptionsField + 1;
+constexpr std::size_t k_splineMotionField = k_splineField + 1;
+constexpr std::size_t k_cameraRailField = k_splineMotionField + 1;
+constexpr std::array<std::string_view, k_cameraRailField + 1> k_objectKeys{
     "name", "active", "camera.projection", "camera.fovYRadians", "camera.near", "camera.far",
     "mesh.assetId", "material.assetId", "collider.shape", "collider.halfExtents", "collider.offset",
     "collider.radius", "collider.halfHeight", "collider.isTrigger", "rigidBody.motion", "rigidBody.mass",
@@ -112,7 +125,13 @@ constexpr std::array<std::string_view, k_navigationOptionsField + 1> k_objectKey
     "spotLight.outerAngleDegrees", k_spotShadowKey, k_pointShadowKey, "effect.assetId", "effect.playOnStart",
     "mesh.animation", "line.renderer", "ui.element", "ui.text", "ui.textureAssetId", "mesh.locomotion", "collider.layer",
     "material.decal", "navigation.settings", "audio.settings", "collider.continuousTrigger", "collider.triggerLayers",
-    "mesh.controllerId", "mesh.controller", "navigation.options"};
+    "mesh.controllerId", "mesh.controller", "navigation.options", "spline.path", "spline.motion", "camera.rail"};
+
+/// @brief 配置された全 Object のうち一つでも経路があれば新形式を要求する
+[[nodiscard]] bool has_spline(const SceneObjectDescriptor &a_object) noexcept
+{
+    return a_object.spline.has_value() || (a_object.camera && a_object.camera->rail);
+}
 constexpr std::array<std::string_view, 5> k_colliderShapes{"box", "sphere", "capsule", "mesh", "box2d"};
 constexpr std::array<std::string_view, 3> k_rigidBodyMotions{"static", "kinematic", "dynamic"};
 constexpr auto k_transformKeys = []
@@ -333,6 +352,90 @@ template <std::size_t Count> Result<std::array<float, Count>> parse_numbers(std:
             a_text.remove_prefix(comma + 1);
     }
     return Result<std::array<float, Count>>::success(values);
+}
+
+// 列挙型の整数値を保存形式にせず、区間の始点に補間方法を記録する
+constexpr std::array<std::string_view, 3> k_splineModes{"linear", "hermite", "bezier"};
+
+/// @brief open または closed に続く各制御点の補間方法・位置・入出力接線を順番に復元する
+[[nodiscard]] Result<SceneSplineDescriptor> read_spline(std::string_view a_data)
+{
+    using parsed = Result<SceneSplineDescriptor>;
+    const auto split = a_data.find('|');
+    const auto kind = a_data.substr(0, split);
+    if (split == std::string_view::npos || (kind != "open" && kind != "closed"))
+    {
+        return parsed::failure({ErrorCategory::InvalidArgument, "Scene.spline.kind"});
+    }
+    SceneSplineDescriptor spline;
+    spline.isClosed = kind == "closed";
+    a_data.remove_prefix(split + 1);
+    while (true)
+    {
+        const auto next = a_data.find('|');
+        const auto point = a_data.substr(0, next);
+        const auto comma = point.find(',');
+        const auto mode = std::ranges::find(k_splineModes, point.substr(0, comma));
+        if (comma == std::string_view::npos || mode == k_splineModes.end())
+        {
+            return parsed::failure({ErrorCategory::InvalidArgument, "Scene.spline.mode"});
+        }
+        const auto numbers = parse_numbers<9>(point.substr(comma + 1));
+        if (!numbers.has_value())
+        {
+            return parsed::failure({ErrorCategory::InvalidArgument, "Scene.spline.point"});
+        }
+        const auto &v = *numbers.try_value();
+        spline.points.push_back({{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, {v[6], v[7], v[8]},
+                                 static_cast<math::SplineInterpolation>(mode - k_splineModes.begin())});
+        if (next == std::string_view::npos)
+        {
+            return parsed::success(std::move(spline));
+        }
+        a_data.remove_prefix(next + 1);
+    }
+}
+
+/// @brief 制御点と速度は同じ順序で復元する。名前にはコンマも使えるため距離との境界だけを分割する
+[[nodiscard]] bool read_spline_motion(std::string_view a_text, SceneSplineDescriptor &a_path)
+{
+    auto divider = a_text.find('|');
+    auto speeds = a_text.substr(0, divider);
+    const auto mode = speeds.substr(0, speeds.find(','));
+    if (mode != "loop" && mode != "once")
+    {
+        return false;
+    }
+    a_path.motion.loop = mode == "loop";
+    speeds.remove_prefix(mode.size());
+    for (auto &point : a_path.points)
+    {
+        if (!speeds.starts_with(','))
+        {
+            return false;
+        }
+        speeds.remove_prefix(1);
+        const auto speed = speeds.substr(0, speeds.find(','));
+        if (!text::parse_number(speed, point.speed))
+        {
+            return false;
+        }
+        speeds.remove_prefix(speed.size());
+    }
+    while (divider != std::string_view::npos)
+    {
+        a_text.remove_prefix(divider + 1);
+        divider = a_text.find('|');
+        const auto entry = a_text.substr(0, divider);
+        const auto comma = entry.find(',');
+        float distance{};
+        if (comma == std::string_view::npos || !text::parse_number(entry.substr(0, comma), distance))
+        {
+            return false;
+        }
+        a_path.motion.markers.push_back({std::string(entry.substr(comma + 1)), distance});
+    }
+    return speeds.empty();
 }
 
 /// @brief 既存の再生 7 項目の後ろに、Layer ごとの設定と元の Joint 順の Mask を任意で付ける
@@ -683,6 +786,27 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         object.camera =
             SceneCameraDescriptor{(*fov.try_value())[0], (*nearClip.try_value())[0], (*farClip.try_value())[0]};
     }
+    if (const auto field = a_values[k_cameraRailField]; !field.empty())
+    {
+        // 注視対象の空欄も区切りで保持し、旧 Camera は経路を持たないまま読み込む
+        const auto first = field.find('|');
+        const auto second = field.find('|', first + 1);
+        const auto third = field.find('|', second + 1);
+        if (!object.camera || first == field.npos || second == field.npos || third == field.npos)
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.camera_rail"});
+        }
+        const auto mode = field.substr(second + 1, third - second - 1);
+        auto values = parse_numbers<6>(field.substr(third + 1));
+        if (!values.has_value() || (mode != "fixed" && mode != "tangent"))
+        {
+            return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.camera_rail_settings"});
+        }
+        const auto &v = *values.try_value();
+        object.camera->rail = SceneCameraRail{std::string(field.substr(0, first)),
+                                              std::string(field.substr(first + 1, second - first - 1)),
+                                              {v[0], v[1], {v[2], v[3], v[4]}, mode == "tangent", v[5]}};
+    }
     if (!a_values[6].empty())
         object.mesh = SceneMeshDescriptor{std::string(a_values[6])};
     if (const auto value = a_values[k_modelMeshIndexField]; !value.empty())
@@ -949,6 +1073,20 @@ Result<void> finish_object(SceneDescriptor &a_scene, std::string_view a_id,
         object.navigation = NavigationSettings{static_cast<NavigationRole>(role), {x, y, z}, radius, height,
                                                step, slope, speed, move != 0, {goalX, goalY, goalZ}};
     }
+    if (!values[k_splineField].empty())
+    {
+        auto spline = read_spline(values[k_splineField]);
+        if (!spline.has_value())
+        {
+            return Result<void>::failure(*spline.try_error());
+        }
+        object.spline = spline.take_value();
+    }
+    if (!values[k_splineMotionField].empty() &&
+        (!object.spline || !read_spline_motion(values[k_splineMotionField], *object.spline)))
+    {
+        return Result<void>::failure({ErrorCategory::InvalidArgument, "Scene.spline.motion"});
+    }
     if (!values[k_navigationOptionsField].empty())
     {
         // グループ ID は float に変換せず、32 bit 整数のまま往復させる
@@ -1078,6 +1216,46 @@ template <typename... T> void append_values(std::string &a_text, std::string_vie
         if (index)
             a_text += ',';
         append_number(a_text, values[index]);
+    }
+    a_text += '\n';
+}
+
+/// @brief 距離表は書き出さず、丸め直しで制御点が変化しない精度で保存する
+void append_spline(std::string &a_text, const SceneSplineDescriptor &a_spline)
+{
+    a_text += a_spline.isClosed ? "spline.path=closed" : "spline.path=open";
+    for (const auto &point : a_spline.points)
+    {
+        a_text += '|';
+        a_text += k_splineModes[static_cast<std::size_t>(point.interpolation)];
+        for (const auto &vector : {point.position, point.inTangent, point.outTangent})
+        {
+            for (const float value : {vector.x, vector.y, vector.z})
+            {
+                a_text += ',';
+                append_number(a_text, value);
+            }
+        }
+    }
+    a_text += '\n';
+    // 速度 1、再生 1 回、マーカーなしの既存経路は従来の 1 行のまま残す
+    if (!a_spline.motion.loop && a_spline.motion.markers.empty() &&
+        std::ranges::all_of(a_spline.points, [](const auto &a_point) { return a_point.speed == 1.0f; }))
+    {
+        return;
+    }
+    a_text += a_spline.motion.loop ? "spline.motion=loop" : "spline.motion=once";
+    for (const auto &point : a_spline.points)
+    {
+        a_text += ',';
+        append_number(a_text, point.speed);
+    }
+    for (const auto &marker : a_spline.motion.markers)
+    {
+        a_text += '|';
+        append_number(a_text, marker.distance);
+        a_text += ',';
+        a_text += marker.name;
     }
     a_text += '\n';
 }
@@ -1239,7 +1417,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
 {
     try
     {
-        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_navigationSceneVersion) ||
+        if ((a_descriptor.formatVersion < 1 || a_descriptor.formatVersion > k_prefabBaselineSceneVersion) ||
             !is_valid_uuid_text(a_descriptor.sceneId) || !valid_name(a_descriptor.name))
             return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.descriptor"});
         if (a_descriptor.navigationBake.size() > k_maxBakeText ||
@@ -1252,7 +1430,7 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
         }
         if (!a_descriptor.navigationBake.empty() || std::ranges::any_of(a_descriptor.objects, has_navigation_options))
         {
-            a_descriptor.formatVersion = k_navigationSceneVersion;
+            a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_navigationSceneVersion);
         }
         if (!a_descriptor.audioMixer.valid())
         {
@@ -1329,6 +1507,18 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             if (object.camera)
             {
                 const auto &camera = *object.camera;
+                if (const auto &rail = camera.rail)
+                {
+                    // 参照先の削除後も Scene を開けるように、未解決 ID は実体化時に扱う
+                    if (!is_valid_uuid_text(rail->splineId) || rail->splineId == object.objectId ||
+                        (!rail->lookAtId.empty() &&
+                         (!is_valid_uuid_text(rail->lookAtId) || rail->lookAtId == object.objectId)) ||
+                        !rail->settings.is_valid())
+                    {
+                        return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.camera_rail"});
+                    }
+                    a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_splineSceneVersion);
+                }
                 auto projection =
                     math::perspective_rh_zo(camera.verticalFovRadians, 1.0f, camera.nearClip, camera.farClip);
                 if (!projection.has_value())
@@ -1390,6 +1580,18 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             if (uses_m26_fields(object))
             {
                 a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_m26SceneVersion);
+            }
+            if (const auto &spline = object.spline)
+            {
+                if (spline->points.size() < 2 || !spline->motion.is_valid() ||
+                    !std::ranges::all_of(spline->points, [](const math::SplineControlPoint &a_point)
+                    {
+                        return a_point.is_finite() && a_point.has_valid_interpolation() && a_point.has_valid_speed();
+                    }))
+                {
+                    return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Scene.spline"});
+                }
+                a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_splineSceneVersion);
             }
             if (object.navigation && !object.navigation->valid())
             {
@@ -1527,6 +1729,40 @@ Result<Scene> Scene::create(SceneDescriptor a_descriptor)
             if (!object.scripts.empty() && a_descriptor.formatVersion == 1)
                 a_descriptor.formatVersion = 2;
         }
+        // 最後の継承 Object を削除して通常の Prefab に暗黙変換することを防ぐ
+        if (!a_descriptor.prefabBasePlacementId.empty() &&
+            std::ranges::none_of(a_descriptor.objects,
+                                 [&](const auto &a_item)
+                                 {
+                                     return a_item.prefabLink &&
+                                            a_item.prefabLink->placementId == a_descriptor.prefabBasePlacementId &&
+                                            a_item.prefabLink->baseline;
+                                 }))
+        {
+            return Result<Scene>::failure({ErrorCategory::InvalidArgument, "Prefab.variant.base_missing"});
+        }
+        if (std::ranges::any_of(a_descriptor.objects, [](const auto &a_item) { return a_item.prefabLink.has_value(); }))
+        {
+            auto linked = validate_prefab_links(a_descriptor);
+            if (!linked.has_value())
+            {
+                return Result<Scene>::failure(*linked.try_error());
+            }
+            const bool hasBaseline = std::ranges::any_of(a_descriptor.objects, [](const auto &a_object)
+            { return a_object.prefabLink && a_object.prefabLink->baseline; });
+            a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion,
+                hasBaseline ? k_prefabBaselineSceneVersion : k_prefabLinkSceneVersion);
+        }
+        if (!a_descriptor.timelines.empty())
+        {
+            // 全 Object の検証後に解決し、後方参照や Hierarchy の並べ替えを許可する
+            auto valid = validate_timelines(a_descriptor);
+            if (!valid.has_value())
+            {
+                return Result<Scene>::failure(*valid.try_error());
+            }
+            a_descriptor.formatVersion = (std::max)(a_descriptor.formatVersion, k_timelineSceneVersion);
+        }
         auto parents = resolve_parents(a_descriptor, physicsTransforms);
         if (!parents.has_value())
         {
@@ -1594,7 +1830,7 @@ Result<std::vector<std::byte>> read_definition(IFileSystem &a_files, const Path 
 }
 
 /// @brief Scene と Prefab のヘッダーを区別し、Object と親参照を共通の定義に読む
-Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource a_source)
+Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource a_source, bool a_allowNested = true)
 {
     using parseResult = Result<SceneDescriptor>;
     try
@@ -1624,6 +1860,8 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
         std::string_view objectId;
         std::string_view parentId;
         std::string_view prefabSourceId;
+        std::optional<PrefabObjectLink> prefabLink;
+        prefabBaselines baselines;
         bool hasDirectionalShadow = false;
         bool hasSpotShadow = false;
         bool hasPointShadow = false;
@@ -1672,6 +1910,11 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                 hasPrefabSource = true;
                 prefabSourceId = {};
             }
+            if (finished.has_value() && prefabLink)
+            {
+                descriptor.objects.back().prefabLink = std::move(prefabLink);
+                prefabLink.reset();
+            }
             if (finished.has_value() && !materialSlots.empty())
             {
                 descriptor.objects.back().materialSlotOverrides = std::move(materialSlots);
@@ -1709,6 +1952,26 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                 return parseResult::failure(row->invalid("Scene.syntax"));
             }
             const auto &[key, value] = *pair;
+            const bool variant = isPrefab && a_allowNested && header[0] == k_variantPrefabVersion;
+            const bool allowLinks = !isPrefab || variant || (a_allowNested && header[0] == k_nestedPrefabVersion);
+            if (variant && objectId.empty() && key == "prefab.base")
+            {
+                if (!descriptor.prefabBasePlacementId.empty() || !is_valid_uuid_text(value))
+                {
+                    return parseResult::failure(row->invalid("Prefab.variant.base"));
+                }
+                descriptor.prefabBasePlacementId = value;
+                continue;
+            }
+            if (allowLinks && objectId.empty() && key == "prefab.baseline")
+            {
+                auto read = read_prefab_baseline(baselines, value);
+                if (!read.has_value())
+                {
+                    return parseResult::failure(*read.try_error());
+                }
+                continue;
+            }
             if (!objectId.empty())
             {
                 const auto field = std::ranges::find(k_transformKeys, key);
@@ -1738,11 +2001,20 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
             }
             if (!objectId.empty() && key == "prefab.sourceId")
             {
-                if (isPrefab || !prefabSourceId.empty() || !is_valid_uuid_text(value))
+                if (!allowLinks || !prefabSourceId.empty() || !is_valid_uuid_text(value))
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.prefab_source_id"});
                 }
                 prefabSourceId = value;
+                continue;
+            }
+            if (!objectId.empty() && allowLinks && (key == "prefab.link" || key == "prefab.script"))
+            {
+                auto linked = read_prefab_link(prefabLink, key, value);
+                if (!linked.has_value())
+                {
+                    return parseResult::failure(*linked.try_error());
+                }
                 continue;
             }
             if (!objectId.empty() && key.starts_with("script."))
@@ -1755,7 +2027,8 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                     header[0] != k_effectPrefabVersion && header[0] != k_objectComponentsPrefabVersion &&
                     header[0] != k_animationPhysicsPrefabVersion && header[0] != k_decalPrefabVersion &&
                     header[0] != k_m26PrefabVersion && header[0] != k_controllerPrefabVersion &&
-                    header[0] != k_navigationPrefabVersion)
+                    header[0] != k_navigationPrefabVersion && header[0] != k_splinePrefabVersion &&
+                    !allowLinks)
                 {
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.script_component"});
                 }
@@ -1774,6 +2047,15 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                     return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.material_slot"});
                 }
                 materialSlots.push_back({std::string(slotId), std::string(value)});
+                continue;
+            }
+            if (objectId.empty() && !isPrefab && (key == "timeline" || key.starts_with("timeline.")))
+            {
+                auto stored = read_timeline_row(descriptor.timelines, *row, *pair);
+                if (!stored.has_value())
+                {
+                    return parseResult::failure(*stored.try_error());
+                }
                 continue;
             }
             if (objectId.empty() && !isPrefab && key == "navigation.bake")
@@ -1872,7 +2154,14 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
         const bool hasM26 = hasAudioMixer || std::ranges::any_of(descriptor.objects, uses_m26_fields);
         if (isPrefab)
         {
-            const bool supportsNavigation = header[0] == k_navigationPrefabVersion;
+            const bool variant = a_allowNested && header[0] == k_variantPrefabVersion;
+            if (variant && descriptor.prefabBasePlacementId.empty())
+            {
+                return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.variant.base_missing"});
+            }
+            const bool nested = variant || (a_allowNested && header[0] == k_nestedPrefabVersion);
+            const bool supportsSpline = nested || header[0] == k_splinePrefabVersion;
+            const bool supportsNavigation = supportsSpline || header[0] == k_navigationPrefabVersion;
             const bool supportsControllers = supportsNavigation || header[0] == k_controllerPrefabVersion;
             const bool supportsM26 = supportsControllers || header[0] == k_m26PrefabVersion;
             const bool supportsDecals = supportsM26 || header[0] == k_decalPrefabVersion;
@@ -1899,6 +2188,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                 (hasEffects && !supportsEffects) || (hasExtendedComponents && !supportsNextComponents) ||
                 (hasAnimationPhysics && !supportsAnimationPhysics) || (hasDecals && !supportsDecals) ||
                 (!supportsNavigation && std::ranges::any_of(descriptor.objects, has_navigation_options)) ||
+                (!supportsSpline && std::ranges::any_of(descriptor.objects, has_spline)) ||
                 (hasM26 && !supportsM26) || (!controllerReferences.empty() && !supportsControllers))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
@@ -1906,7 +2196,8 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
             descriptor.formatVersion = header[0] == "3" ? 6u : header[0] == "2" ? 5u : hasMaterials ? 3u : 1u;
             if (supportsPointLights)
             {
-                descriptor.formatVersion = supportsNavigation ? k_navigationSceneVersion
+                descriptor.formatVersion = supportsSpline ? k_splineSceneVersion
+                                         : supportsNavigation ? k_navigationSceneVersion
                                          : supportsControllers ? k_controllerSceneVersion
                                          : supportsM26 ? k_m26SceneVersion
                                          : supportsDecals ? k_decalSceneVersion
@@ -1921,6 +2212,19 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                     : supportsModelMeshIndices ? k_modelMeshSceneVersion
                     : supportsMaterialSlots ? k_materialSlotSceneVersion
                     : supportsAudio ? k_audioSceneVersion : k_lightingSceneVersion;
+            }
+            if (nested)
+            {
+                if (baselines.empty())
+                {
+                    return parseResult::failure({ErrorCategory::InvalidArgument, "Prefab.nested.baseline"});
+                }
+                auto bound = bind_prefab_baselines(baselines, descriptor);
+                if (!bound.has_value())
+                {
+                    return parseResult::failure(*bound.try_error());
+                }
+                descriptor.formatVersion = k_prefabBaselineSceneVersion;
             }
         }
         else
@@ -1941,7 +2245,7 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
             });
             std::uint32_t version = 0;
             if (!text::parse_number(header[0], version) || header[0].front() == '0' ||
-                version < 1 || version > k_navigationSceneVersion)
+                version < 1 || version > k_prefabBaselineSceneVersion)
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
@@ -1965,12 +2269,25 @@ Result<SceneDescriptor> parse_objects(std::string_view a_text, DefinitionSource 
                 (version < k_animationPhysicsSceneVersion && hasAnimationPhysics) ||
                 (version < k_decalSceneVersion && hasDecals) || (version < k_m26SceneVersion && hasM26) ||
                 (version < k_controllerSceneVersion && !controllerReferences.empty()) ||
+                (version < k_timelineSceneVersion && !descriptor.timelines.empty()) ||
+                (version < k_prefabBaselineSceneVersion && !baselines.empty()) ||
+                (version < k_prefabLinkSceneVersion &&
+                 std::ranges::any_of(descriptor.objects, [](const auto &a_item) { return a_item.prefabLink.has_value(); })) ||
+                (version < k_splineSceneVersion && std::ranges::any_of(descriptor.objects, has_spline)) ||
                 (version < k_navigationSceneVersion && (!descriptor.navigationBake.empty() ||
                     std::ranges::any_of(descriptor.objects, has_navigation_options))))
             {
                 return parseResult::failure({ErrorCategory::InvalidArgument, "Scene.formatVersion"});
             }
             descriptor.formatVersion = version;
+            if (!baselines.empty())
+            {
+                auto bound = bind_prefab_baselines(baselines, descriptor);
+                if (!bound.has_value())
+                {
+                    return parseResult::failure(*bound.try_error());
+                }
+            }
         }
         descriptor.sceneId = header[1];
         descriptor.name = header[2];
@@ -2000,20 +2317,49 @@ Result<Prefab> Prefab::parse(std::string_view a_text)
     {
         return Result<Prefab>::failure(*parsed.try_error());
     }
-    return create(parsed.take_value());
+    return compose(parsed.take_value());
+}
+
+Result<Prefab> Prefab::parse_snapshot(std::string_view a_text)
+{
+    auto parsed = parse_objects(a_text, DefinitionSource::Prefab, false);
+    return parsed.has_value() ? create(parsed.take_value()) : Result<Prefab>::failure(*parsed.try_error());
+}
+
+bool Prefab::has_nested() const noexcept
+{
+    return std::ranges::any_of(m_objects.descriptor().objects,
+                               [](const auto &a_item) { return a_item.prefabLink.has_value(); });
 }
 
 Result<Prefab> Prefab::create(SceneDescriptor a_descriptor)
 {
-    if (a_descriptor.objects.empty() || a_descriptor.ambientLight || a_descriptor.skybox ||
-        a_descriptor.audioMixer != AudioMixerSettings{})
-    {
-        return Result<Prefab>::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
-    }
-    // 新しく保存する Prefab は展開済みの Object 定義から独立した原本を作る
+    a_descriptor.prefabBasePlacementId.clear();
     for (auto &object : a_descriptor.objects)
     {
         object.prefabSourceId.reset();
+        object.prefabLink.reset();
+    }
+    return compose(std::move(a_descriptor));
+}
+
+Result<Prefab> Prefab::compose(SceneDescriptor a_descriptor)
+{
+    if (a_descriptor.objects.empty() || a_descriptor.ambientLight || a_descriptor.skybox ||
+        a_descriptor.audioMixer != AudioMixerSettings{} || !a_descriptor.timelines.empty())
+    {
+        return Result<Prefab>::failure({ErrorCategory::InvalidArgument, "Prefab.descriptor"});
+    }
+    for (const auto &object : a_descriptor.objects)
+    {
+        if (object.prefabLink && object.prefabLink->prefabId == a_descriptor.sceneId)
+        {
+            return Result<Prefab>::failure({ErrorCategory::InvalidArgument, "Prefab.nested.cycle:" + a_descriptor.sceneId});
+        }
+        if ((object.prefabSourceId && !object.prefabLink) || (object.prefabLink && !object.prefabLink->baseline))
+        {
+            return Result<Prefab>::failure({ErrorCategory::InvalidArgument, "Prefab.nested.baseline"});
+        }
     }
     auto scene = Scene::create(std::move(a_descriptor));
     if (!scene.has_value())
@@ -2125,6 +2471,21 @@ std::set<std::pair<std::string_view, AssetKind>> collect_dependencies(const Scen
     if (a_descriptor.skybox)
     {
         ids.emplace(a_descriptor.skybox->textureAssetId, AssetKind::Texture);
+    }
+    for (const auto &timeline : a_descriptor.timelines)
+    {
+        for (const auto &track : timeline.tracks)
+        {
+            for (const auto &event : track.events)
+            {
+                // Prefab は出現時の遅延参照。音源は Pack で照合し、描画準備には Effect だけを渡す
+                const auto kind = event.asset_kind();
+                if (kind == AssetKind::Effect || (isPack && kind == AssetKind::Audio))
+                {
+                    ids.emplace(event.assetId, *kind);
+                }
+            }
+        }
     }
     for (const auto &object : a_descriptor.objects)
     {
@@ -2239,7 +2600,7 @@ Result<Prefab> Prefab::parse_resource(const PrefabResource &a_resource)
     try
     {
         const auto &bytes = a_resource.bytes;
-        auto prefab = parse({bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+        auto prefab = parse_snapshot({bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size()});
         if (!prefab.has_value())
         {
             return prefab;
@@ -2312,21 +2673,28 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                                                         { return a_object.material && a_object.material->isDecal; });
             const bool hasControllers = std::ranges::any_of(m_descriptor.objects, [](const auto &a_object)
                                                             { return a_object.mesh && a_object.mesh->controller; });
-            text += std::ranges::any_of(m_descriptor.objects, has_navigation_options) ? k_navigationPrefabVersion
-                    : hasControllers ? k_controllerPrefabVersion
-                    : std::ranges::any_of(m_descriptor.objects, uses_m26_fields) ? k_m26PrefabVersion
-                    : hasDecals ? k_decalPrefabVersion
-                    : hasAnimationPhysics ? k_animationPhysicsPrefabVersion
-                : hasExtendedComponents ? k_objectComponentsPrefabVersion
-                : hasEffects ? k_effectPrefabVersion
-                : hasPointShadow ? k_pointShadowPrefabVersion
-                : hasSpotShadow ? k_spotShadowPrefabVersion
-                : hasSpotLights ? k_spotLightPrefabVersion
-                : hasDirectionalShadow ? k_directionalShadowPrefabVersion
-                : hasDirectionalLights ? k_directionalLightPrefabVersion
-                : hasModelMeshIndices ? k_modelMeshPrefabVersion : hasMaterialSlots ? k_materialSlotPrefabVersion
-                : hasAudioSources ? k_audioPrefabVersion : hasPointLights ? k_pointLightPrefabVersion
-                                                                         : std::string_view{"3"};
+            const bool nested = std::ranges::any_of(m_descriptor.objects,
+                                                    [](const auto &a_item) { return a_item.prefabLink.has_value(); });
+            text += !m_descriptor.prefabBasePlacementId.empty()                         ? k_variantPrefabVersion
+                    : nested                                                            ? k_nestedPrefabVersion
+                    : std::ranges::any_of(m_descriptor.objects, has_spline)             ? k_splinePrefabVersion
+                    : std::ranges::any_of(m_descriptor.objects, has_navigation_options) ? k_navigationPrefabVersion
+                    : hasControllers                                                    ? k_controllerPrefabVersion
+                    : std::ranges::any_of(m_descriptor.objects, uses_m26_fields)        ? k_m26PrefabVersion
+                    : hasDecals                                                         ? k_decalPrefabVersion
+                    : hasAnimationPhysics   ? k_animationPhysicsPrefabVersion
+                    : hasExtendedComponents ? k_objectComponentsPrefabVersion
+                    : hasEffects            ? k_effectPrefabVersion
+                    : hasPointShadow        ? k_pointShadowPrefabVersion
+                    : hasSpotShadow         ? k_spotShadowPrefabVersion
+                    : hasSpotLights         ? k_spotLightPrefabVersion
+                    : hasDirectionalShadow  ? k_directionalShadowPrefabVersion
+                    : hasDirectionalLights  ? k_directionalLightPrefabVersion
+                    : hasModelMeshIndices   ? k_modelMeshPrefabVersion
+                    : hasMaterialSlots      ? k_materialSlotPrefabVersion
+                    : hasAudioSources       ? k_audioPrefabVersion
+                    : hasPointLights        ? k_pointLightPrefabVersion
+                                            : std::string_view{"3"};
             text += "\nprefabId=";
         }
         else
@@ -2334,6 +2702,14 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             text = "formatVersion=" + std::to_string(m_descriptor.formatVersion) + "\nsceneId=";
         }
         text += m_descriptor.sceneId + "\nname=" + m_descriptor.name + "\n";
+        if (a_isPrefab && !m_descriptor.prefabBasePlacementId.empty())
+        {
+            text += "prefab.base=" + m_descriptor.prefabBasePlacementId + '\n';
+        }
+        for (const auto &timeline : m_descriptor.timelines)
+        {
+            append_timeline(text, timeline);
+        }
         if (!a_isPrefab && !m_descriptor.navigationBake.empty())
         {
             text += "navigation.bake=" + m_descriptor.navigationBake + '\n';
@@ -2382,6 +2758,10 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 text += std::string(k_skyboxKeys[8]) + "=true\n";
             }
         }
+        if (m_descriptor.formatVersion >= k_prefabBaselineSceneVersion)
+        {
+            append_prefab_baselines(text, m_descriptor);
+        }
         std::unordered_set<std::string_view> writtenControllers;
         for (const auto &object : m_descriptor.objects)
         {
@@ -2394,6 +2774,10 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             if (object.prefabSourceId)
             {
                 text += "prefab.sourceId=" + *object.prefabSourceId + '\n';
+            }
+            if (object.prefabLink)
+            {
+                append_prefab_link(text, *object.prefabLink);
             }
             if (object.transform)
             {
@@ -2423,6 +2807,20 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
                 append_values(text, "camera.fovYRadians", object.camera->verticalFovRadians);
                 append_values(text, "camera.near", object.camera->nearClip);
                 append_values(text, "camera.far", object.camera->farClip);
+                if (const auto &rail = object.camera->rail)
+                {
+                    const auto &settings = rail->settings;
+                    text += "camera.rail=" + rail->splineId + "|" + rail->lookAtId +
+                            (settings.followTangent ? "|tangent|" : "|fixed|");
+                    append_number(text, settings.startDistance);
+                    for (const float value : {settings.playbackSpeed, settings.offset.x, settings.offset.y,
+                                              settings.offset.z, settings.rollDegrees})
+                    {
+                        text += ',';
+                        append_number(text, value);
+                    }
+                    text += '\n';
+                }
             }
             if (object.mesh)
             {
@@ -2650,6 +3048,10 @@ Result<std::string> Scene::serialize_objects(bool a_isPrefab) const
             {
                 append_values(text, "line.renderer", line->start.x, line->start.y, line->start.z, line->end.x,
                               line->end.y, line->end.z, line->color.x, line->color.y, line->color.z, line->color.w);
+            }
+            if (object.spline)
+            {
+                append_spline(text, *object.spline);
             }
             if (const auto &nav = object.navigation)
             {

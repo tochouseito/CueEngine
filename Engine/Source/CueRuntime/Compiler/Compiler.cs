@@ -540,6 +540,7 @@ public sealed partial class Compiler
                 "OnApplicationFocus" => "CUE_SCRIPT_APPLICATION_FOCUS",
                 "OnApplicationPause" => "CUE_SCRIPT_APPLICATION_PAUSE",
                 "OnEffectEvent" => "CUE_SCRIPT_EFFECT",
+                "OnTimelineEvent" => "CUE_SCRIPT_TIMELINE",
                 "OnCollisionEnter" or "OnCollisionStay" or "OnCollisionExit" or
                 "OnTriggerEnter" or "OnTriggerStay" or "OnTriggerExit" => "CUE_SCRIPT_COLLISION",
                 _ => ""
@@ -584,12 +585,14 @@ public sealed partial class Compiler
             "OnEnable" => "on_enable",
             "OnDisable" => "on_disable",
             "OnEffectEvent" => "on_effect_event",
+            "OnTimelineEvent" => "on_timeline_event",
             "OnCollisionEnter" or "OnCollisionStay" or "OnCollisionExit" => method.Identifier.Text,
             "OnTriggerEnter" or "OnTriggerStay" or "OnTriggerExit" => method.Identifier.Text,
             _ => throw Error(method, "未対応のコールバックです")
         };
         var args = method.ParameterList.Parameters.Count == 0 ? "" :
             (name == "on_effect_event" ? "cue::EffectEvent a_" :
+             name == "on_timeline_event" ? "const cue::ScriptTimelineEvent &a_" :
              name is "on_application_pause" or "on_application_focus" ? "bool a_" : "const cue::ScriptCollision &a_") +
             Identifier(method.ParameterList.Parameters.Single().Identifier);
         output.AppendLine("    /// @brief 対応する C# のコールバックを実行する");
@@ -708,18 +711,7 @@ public sealed partial class Compiler
             Assignment(assignment, indent);
             break;
         case ExpressionStatementSyntax action when action.Expression is InvocationExpressionSyntax call:
-            if (call.Expression.ToString() == "TrySetMainCamera")
-            {
-                var target = Expression(call.ArgumentList.Arguments.Single().Expression);
-                output.AppendLine($"{indent}if (auto camera = find_by_name({target}); camera.has_value())");
-                output.AppendLine(indent + "{");
-                output.AppendLine(indent + "    cue::script::require(camera.try_value()->set_main_camera());");
-                output.AppendLine(indent + "}");
-            }
-            else
-            {
-                output.AppendLine(indent + Call(call) + ";");
-            }
+            output.AppendLine(indent + Call(call) + ";");
             break;
         case ThrowStatementSyntax fail when fail.Expression is ObjectCreationExpressionSyntax exception &&
                                             model.GetTypeInfo(exception).Type.ToDisplayString() == "System.Exception" &&
@@ -895,6 +887,8 @@ public sealed partial class Compiler
                     "Cue.GameKey" => "cue::GameKey",
                     "Cue.MouseButton" => "cue::GameMouseButton",
                     "Cue.EffectEvent" => "cue::EffectEvent",
+                    "Cue.TimelineAction" => "cue::ScriptTimelineAction",
+                    "Cue.TimelineEventKind" => "cue::ScriptTimelineKind",
                     "Cue.SceneLoadState" => "cue::ScriptAssetStatus",
                     _ when enumOptions.ContainsKey(type.Name) => "Enum_" + type.Name,
                     _ => throw Error(access, "未対応の列挙型です")
@@ -1163,12 +1157,6 @@ public sealed partial class Compiler
         {
             var bus = method.Name switch { "SetMasterVolume" => "Master", "SetBgmVolume" => "Bgm", _ => "Sfx" };
             return "set_audio_volume(cue::ScriptAudioBus::" + bus + ", " + Arguments(call.ArgumentList, emit) + ")";
-        }
-        if (qualified == "Cue.Behaviour.SetMainCamera")
-        {
-            return call.ArgumentList.Arguments.Count == 0 ? "game_object_ref().set_main_camera()" :
-                "cue::script::require(cue::script::require(find_by_name(" + Arguments(call.ArgumentList, emit) +
-                ")).set_main_camera())";
         }
         var callee = qualified switch
         {

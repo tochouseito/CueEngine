@@ -83,9 +83,14 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
         const bool supportsPageReturn = version > CUE_SCRIPT_ABI_VERSION_24;
         const bool supportsEffectEvent = version > CUE_SCRIPT_ABI_VERSION_25;
         const bool supportsPhases = version > CUE_SCRIPT_ABI_VERSION_28;
-        if (supportsPhases)
+        const bool supportsTimelineEvent = version > CUE_SCRIPT_ABI_VERSION_40;
+        if (supportsTimelineEvent)
         {
             apiSize = sizeof(CueScriptModuleApi);
+        }
+        else if (supportsPhases)
+        {
+            apiSize = offsetof(CueScriptModuleApi, timeline_event);
         }
         else if (supportsEffectEvent)
         {
@@ -118,7 +123,8 @@ Result<std::unique_ptr<RuntimeGameModule>> RuntimeGameModule::from_entry(CueScri
             (supportsExtendedProperties && (!api.set_extended_property || !api.property_option)) ||
             (supportsLifecycle && (!api.enable || !api.disable)) || (supportsCollision && !api.collision) ||
             (supportsAnimationEvent && !api.animation_event) || (supportsPageReturn && !api.begin_update) ||
-            (supportsEffectEvent && !api.effect_event) || (supportsPhases && (!api.callback_mask || !api.phase)))
+            (supportsEffectEvent && !api.effect_event) || (supportsPhases && (!api.callback_mask || !api.phase)) ||
+            (supportsTimelineEvent && !api.timeline_event))
             return ModuleResult::failure({ErrorCategory::InvalidArgument, "GameModule.abi_mismatch"});
         const auto count = api.type_count(api.context);
         if (count > k_maxScriptTypes)

@@ -10,13 +10,14 @@ endif()
 # Play / 製品の実行 World と配布設定は Platform Host より下位に置く
 add_library(Cue.GameRuntime STATIC Private/GameAnimation.cpp Private/GameNavigation.cpp Private/GameSession.cpp Private/GameStartup.cpp Private/SceneStreaming.cpp
     Private/SaveSlots.cpp Private/InputProfiles.cpp)
-target_sources(Cue.GameRuntime PRIVATE Private/GameAudio.cpp)
-target_sources(Cue.GameRuntime PRIVATE Private/GameEffects.cpp Private/GameVisuals.cpp)
+target_sources(Cue.GameRuntime PRIVATE Private/GameAudio.cpp Private/GameTimelines.cpp Private/TimelinePlayback.cpp)
+target_sources(Cue.GameRuntime PRIVATE Private/GameEffects.cpp Private/GameVisuals.cpp Private/GamePools.cpp)
 target_include_directories(Cue.GameRuntime PUBLIC Public)
 target_link_libraries(Cue.GameRuntime
     PUBLIC Cue.Assets Cue.Foundation Cue.Math Cue.Runtime Cue.Scene Cue.Script Cue.ScriptRuntime Cue.RenderData
         Cue.Audio Cue.Platform
     PRIVATE Cue.CpuMemory Cue.Navigation Cue.SceneRuntime Cue.Animation Cue.EffectAudio Cue.Jobs Cue.Physics Cue.Project
+        Cue.Profiler Cue.Profiler.Zones
 )
 target_compile_features(Cue.GameRuntime PUBLIC cxx_std_20)
 if(MSVC)

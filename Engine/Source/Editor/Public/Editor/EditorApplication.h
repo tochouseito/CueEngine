@@ -11,10 +11,12 @@
 #include <variant>
 #include <vector>
 
+#include <Editor/PrefabOverrides.h>
 #include <Editor/SceneDocument.h>
 #include <Platform/FileSystem.h>
 #include <RenderData/RenderScene.h>
 #include <Runtime/WorldHandle.h>
+#include <Scene/Prefab.h>
 
 namespace cue
 {
@@ -46,14 +48,34 @@ enum class EditorComponentKind
     LineRenderer,
     GameUi,
     Navigation,
+    Spline,
 };
 
 // Material の空 ID は既定の描画設定を表す
-using editorComponentValues = std::variant<math::floatTransform, SceneMeshDescriptor, SceneCameraDescriptor,
-                                            SceneMaterialDescriptor, SceneColliderDescriptor, SceneRigidBodyDescriptor,
-                                            ScenePointLightDescriptor, SceneAudioSourceDescriptor,
-                                            SceneDirectionalLightDescriptor, SceneSpotLightDescriptor,
-                                            SceneEffectDescriptor, RenderLine, GameUiElement, NavigationSettings>;
+using editorComponentValues =
+    std::variant<math::floatTransform, SceneMeshDescriptor, SceneCameraDescriptor, SceneMaterialDescriptor,
+                 SceneColliderDescriptor, SceneRigidBodyDescriptor, ScenePointLightDescriptor,
+                 SceneAudioSourceDescriptor, SceneDirectionalLightDescriptor, SceneSpotLightDescriptor,
+                 SceneEffectDescriptor, RenderLine, GameUiElement, NavigationSettings, SceneSplineDescriptor>;
+
+/// @brief 追加とリセットで同じ直線を使う。端点に接線を持たせ、すぐに曲げられるようにする
+[[nodiscard]] inline SceneSplineDescriptor default_editor_spline()
+{
+    constexpr math::float3 axis{2.0f, 0.0f, 0.0f};
+    return {
+        {{{}, axis, axis, math::SplineInterpolation::Hermite}, {axis, axis, axis, math::SplineInterpolation::Hermite}},
+        false};
+}
+
+/// @brief 一つの演出だけを操作する。空 ID は新規、削除は対象 ID だけを使う
+/// UI が借りていた Scene の世代を照合し、別の編集が確定した後に古い内容で上書きしない
+struct EditorTimelineEdit final
+{
+    std::string sceneId;
+    std::uint64_t revision{};
+    SceneTimeline definition;
+    bool remove{};
+};
 
 /// @brief 配置時だけ借用する Mesh 名と登録済み Asset ID
 struct EditorMeshGroupPart final
@@ -86,6 +108,15 @@ struct EditorApplicationConfig final
     std::function<Result<std::string>()> generateId;
     // 未指定は World::create。Test は候補 World の生成失敗をここへ注入できる
     std::function<Result<std::unique_ptr<World>>()> createWorld;
+};
+
+/// @brief Prefab 編集の戻り先。破棄した編集を復活させないよう、表示状態だけを保持する
+struct EditorDocumentLocation final
+{
+    Path file;
+    std::string selection;
+    std::string gameCameraId;
+    std::optional<math::floatTransform> sceneCamera;
 };
 
 /// @brief 編集操作を検証し、SceneDocument と派生 Preview World を Main の確定境界で更新する
@@ -140,7 +171,10 @@ class EditorApplication final
     [[nodiscard]] Result<void> new_scene(std::string_view a_name = "Untitled");
     /// @brief Content 内の Scene または Prefab と候補 World を準備してから切り替える
     /// 未保存確認は Host が行う
-    [[nodiscard]] Result<void> open_scene(IFileSystem &a_files, const Path &a_file);
+    [[nodiscard]] Result<void> open_scene(IFileSystem &a_files, const Path &a_file,
+                                          std::optional<math::floatTransform> a_previousCamera = {});
+    /// @brief 元の Scene から直前の親までの戻り先。借用は文書の切り替えまで
+    [[nodiscard]] std::span<const EditorDocumentLocation> prefab_trail() const noexcept;
     /// @brief 復旧 Scene を未保存の Document として公開する。失敗時は現在の Preview を保つ
     [[nodiscard]] Result<void> restore_scene(Scene a_scene, std::optional<Path> a_original, std::string a_savedText = {});
     /// @brief 起動時に保存先だけを指定した新規 Scene の競合検出用に、編集前の保存先を記録する
@@ -153,8 +187,20 @@ class EditorApplication final
     /// @brief 選択した Object と子孫から新しい Prefab を保存する。元の Document は保持する
     [[nodiscard]] Result<FileSaveOutcome> create_prefab(IFileSystem &a_files, const Path &a_file,
                                                         std::string_view a_objectId);
+    /// @brief 保存済みの原本を基底に新規 Variant を作成する。Owner Thread 専用で編集中の文書と既存ファイルを変更しない
+    [[nodiscard]] Result<FileSaveOutcome> create_prefab_variant(IFileSystem &a_files, const Path &a_source,
+                                                                const Path &a_file);
     /// @brief Prefab を新しい ID へ変換して現在の Scene に配置し、一回の Undo 操作として記録する
     [[nodiscard]] Result<void> place_prefab(IFileSystem &a_files, const Path &a_file);
+    /// @brief 選択した配置と同じ原本の変更を現在の Scene に一括反映する。Owner Thread 専用
+    /// 競合時は履歴と編集中の値を保つ。保存と未読込 Scene の更新は行わない
+    [[nodiscard]] Result<void> update_prefab(IFileSystem &a_files, const Path &a_file, std::string_view a_objectId);
+    /// @brief 全原本を末端から照合し、全配置の差分反映を一回の Undo にまとめる
+    [[nodiscard]] Result<void> update_all_prefabs(IFileSystem &a_files);
+    /// @brief 確認時の配置と Revision が一致するときだけ実行する。Owner Thread 専用、再入不可
+    /// Apply は原本も置換する。失敗時は原本・Document・履歴を維持し、Scene の保存は別操作とする
+    [[nodiscard]] Result<void> edit_prefab(IFileSystem &a_files, const Path &a_file, std::string_view a_objectId,
+                                           const PrefabEdit &a_edit);
     /// @brief UUID を発行して Cube を追加・選択し、作成した ID を返す
     [[nodiscard]] Result<std::string> add_cube();
     /// @brief UI 専用 Object と任意の親を一つの Undo 単位として追加する
@@ -194,6 +240,9 @@ class EditorApplication final
     [[nodiscard]] Result<void> set_ambient_light(std::optional<SceneAmbientLightDescriptor> a_ambientLight);
     /// @brief 起動 Scene で使う Mixer を一括検証し、成功時だけ履歴に積む
     [[nodiscard]] Result<void> set_audio_mixer(const AudioMixerSettings &a_mixer);
+    /// @brief 新しい Timeline・Track・Event の空 ID を発行し、検証後に一操作として確定する
+    /// Owner Thread 専用。Prefab と編集中の Transform は拒否し、失敗時は履歴も変更しない
+    [[nodiscard]] Result<void> edit_timeline(EditorTimelineEdit a_edit);
     /// @brief Scene の Bake 結果を所有し一回の Undo で復元する。Owner Thread 専用
     [[nodiscard]] Result<void> set_navigation_bake(std::string_view a_bake);
     /// @brief 背景の Cubemap 設定を一回の Undo として確定する。Owner Thread 専用で Prefab は対象外
@@ -227,10 +276,10 @@ class EditorApplication final
     [[nodiscard]] Result<void> commit_transform_edit();
     /// @brief 開始前の Transform へ復元し、履歴を増やさず編集を終える
     [[nodiscard]] Result<void> cancel_transform_edit();
-    /// @brief 一回の確定操作を戻す。失敗時は履歴位置を進めない
-    [[nodiscard]] Result<void> undo();
-    /// @brief 戻した操作を同じ永続 ID で再適用する
-    [[nodiscard]] Result<void> redo();
+    /// @brief 一回の確定操作を戻す。原本の書換え時だけ FileSystem を呼出中に借り、失敗時は履歴位置を保つ
+    [[nodiscard]] Result<void> undo(IFileSystem *a_files = nullptr);
+    /// @brief 戻した操作を同じ永続 ID で再適用する。原本の書換え時だけ FileSystem を呼出中に借りる
+    [[nodiscard]] Result<void> redo(IFileSystem *a_files = nullptr);
     /// @brief Preview を停止する。停止後の変更操作を拒否し、繰返し呼べる
     [[nodiscard]] Result<void> shutdown();
 
@@ -249,9 +298,11 @@ class EditorApplication final
     /// @brief 完成済み候補を公開し、旧 World を停止・回収する
     void replace_preview(PreparedPreview a_preview) noexcept;
     /// @brief 構造変更後の Scene と Preview を準備し、両方が成功した後に公開する
-    [[nodiscard]] Result<void> apply_scene_structure(SceneDescriptor a_descriptor);
+    [[nodiscard]] Result<void> apply_scene_structure(SceneDescriptor a_descriptor, IFileSystem *a_files = nullptr,
+        const SceneDocument::PrefabWrite *a_write = nullptr, bool a_isUndo = false);
     /// @brief 一括配置した構造、選択、履歴を候補 Scene の検証成功時だけ確定する
-    [[nodiscard]] Result<void> apply_added_objects(SceneDescriptor a_descriptor, SceneDocument::Command a_command);
+    [[nodiscard]] Result<void> apply_added_objects(SceneDescriptor a_descriptor, SceneDocument::Command a_command,
+                                                   IFileSystem *a_files = nullptr);
     /// @brief Preview の同じ Object にある Transform を呼出中だけ借用する
     [[nodiscard]] Result<const TransformComponent *> find_preview_transform(std::string_view a_objectId) const;
     /// @brief Transform を持たない Object では最も近い祖先の行列を返す
@@ -262,6 +313,20 @@ class EditorApplication final
     [[nodiscard]] Result<void> apply_preview_transform(std::string_view a_id, const math::floatTransform &a_value);
     /// @brief 生成サービスから Scene / Object に使える UUID を取得する
     [[nodiscard]] Result<std::string> generate_id();
+    /// @brief 配置先からの循環も検査して、直接参照する原本の展開済み定義を返す
+    [[nodiscard]] Result<Prefab> load_prefab_source(IFileSystem &a_files, const Path &a_path,
+                                                    bool a_isPlacement = true) const;
+    /// @brief 新規配置の ID と内部参照を生成する。履歴を作らないときは新規 Variant の基底として記録する
+    [[nodiscard]] Result<void> append_prefab(SceneDescriptor &a_target, const Prefab &a_prefab,
+                                             SceneDocument::Command *a_command);
+    /// @brief 新規原本を依存検査後に公開し、失敗時は保存先を変更しない
+    [[nodiscard]] Result<FileSaveOutcome> publish_prefab(IFileSystem &a_files, const Path &a_path,
+                                                         SceneDescriptor a_descriptor) const;
+    /// @brief 保存する入れ子の原本を照合する。同期が必要な場合は変更せずに返す
+    [[nodiscard]] Result<Prefab> prepare_prefab_save(IFileSystem &a_files, const Path &a_path,
+                                                     SceneDescriptor a_descriptor) const;
+    /// @brief 更新前後の配置だけを履歴に残す。空 ID は全配置を対象とする
+    [[nodiscard]] Result<void> commit_prefab_updates(SceneDescriptor a_descriptor, std::string_view a_sourceId);
     /// @brief 新規 Scene を検証済みの所有値として用意する
     [[nodiscard]] Result<Scene> make_new_scene(std::string_view a_name);
     /// @brief Path を絶対化し、Content 境界・Link・拡張子を検証する
@@ -270,7 +335,7 @@ class EditorApplication final
     /// @brief Transform の候補を準備し、Preview と Data を確定する
     [[nodiscard]] Result<void> change_transform(std::string_view a_id, const math::floatTransform &a_value);
     /// @brief Undo / Redo の方向で操作候補を構築して確定する
-    [[nodiscard]] Result<void> apply_history(bool a_isRedo);
+    [[nodiscard]] Result<void> apply_history(bool a_isRedo, IFileSystem *a_files);
 
     std::thread::id m_owner;
     EditorApplicationConfig m_config;
@@ -278,6 +343,7 @@ class EditorApplication final
     std::unique_ptr<World> m_world;
     std::optional<SceneInstanceHandle> m_instance;
     std::string m_gameViewCameraId;
+    std::vector<EditorDocumentLocation> m_prefabTrail;
     bool m_isStopped = false;
     bool m_isMutating = false;
 };

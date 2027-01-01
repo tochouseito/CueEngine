@@ -135,7 +135,7 @@ class GameObject final
     /// @brief ECS Component の値を複写する。SDK が公開する型を World の Owner Thread で取得する
     template <typename T>
         requires(std::same_as<T, math::floatTransform> || std::same_as<T, ScriptCamera> ||
-                 std::same_as<T, ScriptMeshRenderer>)
+                 std::same_as<T, ScriptMeshRenderer> || std::same_as<T, ScriptSpline>)
     [[nodiscard]] Result<T> get_component() const
     {
         if constexpr (std::same_as<T, math::floatTransform>)
@@ -145,6 +145,10 @@ class GameObject final
         else if constexpr (std::same_as<T, ScriptCamera>)
         {
             return camera();
+        }
+        else if constexpr (std::same_as<T, ScriptSpline>)
+        {
+            return spline();
         }
         else
         {
@@ -167,10 +171,22 @@ class GameObject final
     [[nodiscard]] Result<CueScriptSceneInstance> scene_instance() const;
     /// @brief 対象を World の唯一の Main Camera にする。無効な指定では前の選択を維持する
     [[nodiscard]] Result<void> set_main_camera() const;
+    /// @brief Callback 中に現在の視点から対象へ指定秒数で切り替える。0 秒は即時、無効な指定では変更しない
+    [[nodiscard]] Result<void> set_main_camera(double a_blendSeconds) const;
+    /// @brief Callback 中にメインカメラを揺らす。戻り値は同じ World 内の再生 ID、カメラ未選択なら 0
+    [[nodiscard]] Result<std::int32_t> play_camera_shake(math::float3 a_translation, math::float3 a_rotationDegrees,
+                                                        double a_frequencyHz, double a_durationSeconds,
+                                                        double a_decay = 1) const;
+    /// @brief Callback 中に指定した揺れを停止する。ID 省略時のみ全停止する
+    [[nodiscard]] Result<void> stop_camera_shake(std::optional<std::int32_t> a_id = std::nullopt) const;
     /// @brief World の Main Camera 選択を解除する
     [[nodiscard]] Result<void> clear_main_camera() const;
     /// @brief World の選択値を返す。未選択なら空の Entity Handle を返す
     [[nodiscard]] Result<CueScriptEntity> main_camera() const;
+    /// @brief ゲームのメインカメラで左上原点の正規化座標を World 空間のレイに変換する
+    [[nodiscard]] Result<ScriptCameraRay> screen_point_to_ray(math::float2 a_position) const;
+    /// @brief World 空間の一点をゲームのメインカメラへ投影し、画面外も丸めずに返す
+    [[nodiscard]] Result<ScriptScreenPoint> world_to_screen_point(math::float3 a_position) const;
     /// @brief Camera の投影設定を検証して置き換える
     [[nodiscard]] Result<void> set_camera(const ScriptCamera &a_camera) const;
     /// @brief Script / 描画対象として Entity の有効状態を設定する
@@ -198,6 +214,13 @@ class GameObject final
     [[nodiscard]] Result<CueScriptEntity> parent() const;
     /// @brief 直近の World 同期で確定した World Transform を返す
     [[nodiscard]] Result<math::floatTransform> world_transform() const;
+    /// @brief World の所有スレッドで最後に同期した経路の長さと閉路設定を値で返す
+    [[nodiscard]] Result<ScriptSpline> spline() const;
+    /// @brief 同期済みの World 距離で評価する。失効・未装着・非有限の距離は失敗し、配置を変更しない
+    [[nodiscard]] Result<ScriptSplineSample> sample_spline(double a_distance) const;
+    /// @brief 前回と今回の再生秒数で World 位置と移動範囲を取得する。名前を省略すると通過数は 0
+    [[nodiscard]] Result<ScriptSplineTravel> travel_spline(double a_fromSeconds, double a_toSeconds,
+                                                         std::string_view a_marker = {}) const;
     /// @brief 自身を除く物理 Body に World 空間の Ray を当て、最も近いヒットを返す
     [[nodiscard]] Result<std::optional<ScriptRayHit>> raycast(math::float3 a_origin, math::float3 a_direction,
                                                               float a_distance, bool a_includeTriggers = false) const;
@@ -340,6 +363,18 @@ class GameObject final
     /// @brief Prefab を非同期で準備し、独立した Instance として生成する要求を返す
     /// 未公開の要求は load_scene と同じ寿命を持つ
     [[nodiscard]] Result<CueScriptSceneRequest> spawn_prefab(std::string_view a_id) const;
+    /// @brief Script の実行中に所属 Scene の Timeline を操作し、操作後の状態を値で返す
+    [[nodiscard]] Result<CueScriptTimelineInfo> timeline(std::string_view a_id, std::uint32_t a_operation,
+                                                        double a_value = 0, bool a_loop = false) const;
+    /// @brief 呼び出し元の Scene が所有するプールを非同期に準備する。状態照会は scene_load_status を使う
+    [[nodiscard]] Result<CueScriptSceneRequest> prepare_pool(std::string_view a_id, std::int32_t a_initial,
+                                                            std::int32_t a_growth, std::int32_t a_maximum) const;
+    /// @brief 準備完了後の枠数を World Owner 上で照会する
+    [[nodiscard]] Result<CueScriptPoolInfo> pool_info(CueScriptSceneRequest a_request) const;
+    /// @brief 待機中の個体のルートを借りる。準備中・空きなしでは空の Handle を返す
+    [[nodiscard]] Result<CueScriptEntity> acquire_pool(CueScriptSceneRequest a_request) const;
+    /// @brief 対象の親子全体を即時に失効させる。通常 Entity や二重返却は false
+    [[nodiscard]] Result<bool> return_to_pool(CueScriptEntity a_target) const;
     /// @brief 要求の進行状態を待機せずに取得する。Ready の後に loaded_scene を使用できる
     [[nodiscard]] Result<ScriptAssetStatus> scene_load_status(CueScriptSceneRequest a_request) const;
     /// @brief 準備が完了した Scene または Prefab の実体を返す。未完了や失敗時は診断を返す
@@ -518,6 +553,8 @@ class GameObject final
     [[nodiscard]] bool has_asset_api() const noexcept;
     /// @brief ABI v9 の追加 Table が利用できるかを確認する
     [[nodiscard]] bool has_world_api() const noexcept;
+    /// @brief 旧 Module の ABI 末尾を読み越さないようにする
+    [[nodiscard]] bool has_pool_api() const noexcept;
     /// @brief Scene と Prefab の要求入口を共有する
     [[nodiscard]] Result<CueScriptSceneRequest> submit_scene(std::string_view a_id, bool a_isPrefab) const;
     /// @brief Scene 所属と戻り値を検証し、選択した優先度の入口に ID を渡す

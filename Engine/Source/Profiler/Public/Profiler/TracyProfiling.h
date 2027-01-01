@@ -8,6 +8,18 @@
 
 namespace cue
 {
+/// @brief 同じ更新で公開中の全プールの合計。増設と枯渇は各プールの作成以降の累計
+struct TracyObjectPoolWork final
+{
+    std::uint64_t pools = 0;
+    std::uint64_t instances = 0;
+    std::uint64_t inUse = 0;
+    std::uint64_t available = 0;
+    std::uint64_t pending = 0;
+    std::uint64_t expansions = 0;
+    std::uint64_t exhaustions = 0;
+};
+
 /// @brief Compute が書き直す粒子 Slot の内訳。生存数の取得に必要な GPU 読み戻しは行わない
 struct TracyEffectWork final
 {
@@ -45,6 +57,9 @@ void end_zone(Zone &a_zone) noexcept;
 #if defined(CUE_ENABLE_TRACYX)
 /// @brief 終了時の GPU 計測など、接続中だけ必要な処理を判定する
 [[nodiscard]] bool tracy_is_connected() noexcept;
+
+/// @brief 1 始まりの更新番号に貸出統計と CPU メモリ統計を関連付ける
+void trace_tracy_pool_work(std::uint64_t a_tick, const TracyObjectPoolWork &a_work) noexcept;
 
 /// @brief 接続の切替を検出し、再接続後の Capture にも Graph 定義を送る
 [[nodiscard]] std::uint64_t tracy_connection_id() noexcept;
@@ -85,6 +100,9 @@ void trace_tracy_scene_work(std::uint64_t a_frame, const char *a_culling, const 
 #else
 /// @brief TracyX を含まない Build に接続は存在しない
 [[nodiscard]] constexpr bool tracy_is_connected() noexcept { return false; }
+
+/// @brief TracyX を含まない構成ではプール計測を行わない
+inline void trace_tracy_pool_work(std::uint64_t, const TracyObjectPoolWork &) noexcept {}
 
 /// @brief 計測なしの Build で FrameController の呼出を残さない
 inline void mark_tracy_frame(std::uint64_t) noexcept {}

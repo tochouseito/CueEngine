@@ -1,12 +1,15 @@
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <Assets/AudioDecode.h>
@@ -19,24 +22,30 @@
 
 namespace
 {
-/// @brief 1 ms の無音波形。機器やユーザーの音量を変えずに実デバイスの再生経路を通す
-cue::AudioClip sample_clip(std::atomic<bool> &a_read)
+/// @brief 既定は 1 ms、停止確認用は 4 秒の無音波形。機器やユーザーの音量は変えない
+cue::AudioClip sample_clip(std::atomic<bool> &a_read, bool a_long = false)
 {
     static constexpr unsigned char k_wave[] = {
         'R', 'I', 'F', 'F', 52, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0,
         1, 0, 1, 0, 64, 31, 0, 0, 128, 62, 0, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 16, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     cue::AudioClip clip;
-    clip.size = sizeof(k_wave);
-    clip.read = [&a_read](std::uint64_t a_offset, std::size_t a_size, std::stop_token)
+    std::vector<std::byte> wave(a_long ? 44 + 4 * 8000 * 2 : sizeof(k_wave));
+    std::memcpy(wave.data(), k_wave, sizeof(k_wave));
+    const auto fileBytes = static_cast<std::uint32_t>(wave.size() - 8);
+    const auto dataBytes = static_cast<std::uint32_t>(wave.size() - 44);
+    std::memcpy(wave.data() + 4, &fileBytes, sizeof(fileBytes));
+    std::memcpy(wave.data() + 40, &dataBytes, sizeof(dataBytes));
+    clip.size = wave.size();
+    clip.read = [&a_read, wave = std::move(wave)](std::uint64_t a_offset, std::size_t a_size, std::stop_token)
     {
         using readResult = cue::Result<std::vector<std::byte>>;
-        if (a_offset > sizeof(k_wave) || a_size > sizeof(k_wave) - a_offset)
+        if (a_offset > wave.size() || a_size > wave.size() - a_offset)
         {
             return readResult::failure({cue::ErrorCategory::InvalidArgument, "Test.audio.range"});
         }
         std::vector<std::byte> bytes(a_size);
-        std::memcpy(bytes.data(), k_wave + a_offset, a_size);
+        std::memcpy(bytes.data(), wave.data() + a_offset, a_size);
         a_read.store(true);
         return readResult::success(std::move(bytes));
     };
@@ -86,9 +95,23 @@ int check_endpoints()
     }
     std::atomic<bool> read{false};
     std::atomic<bool> failed{false};
+    std::atomic<bool> pooledRead{false};
+    std::atomic<bool> loading{false};
+    std::atomic<bool> resume{false};
     auto created = cue::create_windows_audio_system(
-        [&read](std::string_view, std::stop_token)
-        { return cue::Result<cue::AudioClip>::success(sample_clip(read)); },
+        [&](std::string_view a_id, std::stop_token a_stop)
+        {
+            if (a_id == "delayed")
+            {
+                loading.store(true);
+                while (!resume.load() && !a_stop.stop_requested())
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            const bool pooled = a_id.starts_with("pooled-");
+            return cue::Result<cue::AudioClip>::success(sample_clip(pooled ? pooledRead : read, pooled));
+        },
         [&failed](const cue::Error &a_error)
         {
             std::fprintf(stderr, "%s\n", a_error.operation.c_str());
@@ -167,6 +190,53 @@ int check_endpoints()
         {
             return 12;
         }
+    }
+    // 旧貸出の読込が終わらない間に再生待ちを埋め、返却直後に新しい音を登録する
+    std::stop_source previous;
+    if (!audio->play_sfx("delayed", 1.0f, previous.get_token()).has_value())
+    {
+        return 13;
+    }
+    for (int poll = 0; poll < 500 && !loading.load(); ++poll)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    bool full = false;
+    for (int i = 0; i < 128 && loading.load(); ++i)
+    {
+        auto queued = audio->play_sfx("unused", 1.0f, previous.get_token());
+        if (!queued.has_value())
+        {
+            full = queued.try_error()->operation == "Audio.play.queue_full";
+            break;
+        }
+    }
+    previous.request_stop();
+    const auto accepted = audio->play("next", cue::AudioBus::Sfx, false, 1.0f);
+    resume.store(true);
+    if (!full || !accepted.has_value())
+    {
+        return 14;
+    }
+    // 同時再生枠を超える回数を自然終了より短い間隔で繰り返し、停止漏れを検出する
+    for (unsigned index = 0; index < 36; ++index)
+    {
+        std::stop_source owner;
+        pooledRead.store(false);
+        if (!audio->play_sfx("pooled-" + std::to_string(index), 1.0f, owner.get_token()).has_value())
+        {
+            return 15;
+        }
+        for (int poll = 0; poll < 500 && !pooledRead.load() && !failed.load(); ++poll)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!pooledRead.load() || failed.load())
+        {
+            return 16;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        owner.request_stop();
     }
     std::printf("Active output endpoints: %u\n", count);
     audio.reset();

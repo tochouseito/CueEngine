@@ -136,6 +136,16 @@ class World::SystemAdapter final : public ecs::ECSManager::ISystem
             m_world.record_failure(*result.try_error());
         }
     }
+    /// @brief 更新中の借用がすべて解けた段階で旧世代の状態を回収する
+    [[nodiscard]] Result<void> on_pool_returns()
+    {
+        if (!m_started || m_stopped)
+        {
+            return Result<void>::success();
+        }
+        const SystemAccessScope access(m_world, m_access ? &*m_access : nullptr);
+        return m_system->on_pool_returns(m_world);
+    }
     /// @brief 初期化を開始した System を一度だけ停止する。例外後も再実行しない
     void stop()
     {
@@ -448,6 +458,10 @@ Result<EntityHandle> World::create_entity(SceneInstanceHandle a_instance, std::s
     {
         return Result<EntityHandle>::failure(invalid_handle("World.create_entity.instance"));
     }
+    if (m_instances[a_instance.index].isPooled)
+    {
+        return Result<EntityHandle>::failure({ErrorCategory::InvalidState, "World.create_entity.pooled"});
+    }
     if (!valid_text(a_objectId) || !valid_text(a_name))
     {
         return Result<EntityHandle>::failure({ErrorCategory::InvalidArgument, "World.object_text"});
@@ -524,11 +538,12 @@ void World::erase_entity(EntityHandle a_entity)
     }
     auto &entry = m_entityStorage->slots[a_entity.index];
     if (entry.generation != a_entity.generation ||
-        (entry.state != SlotState::Live && entry.state != SlotState::Retiring))
+        (entry.state != SlotState::Live && entry.state != SlotState::Retiring) ||
+        m_instances[entry.instance.index].isPooled)
     {
         return;
     }
-    if (m_mainCamera == a_entity)
+    if (m_mainCamera.target == a_entity)
     {
         m_mainCamera = {};
     }
@@ -582,7 +597,7 @@ void World::erase_instance(SceneInstanceHandle a_instance)
         return;
     }
     auto &instance = m_instances[a_instance.index];
-    if (instance.generation != a_instance.generation ||
+    if (instance.generation != a_instance.generation || instance.isPooled ||
         (instance.state != SlotState::Live && instance.state != SlotState::Retiring))
     {
         return;
@@ -619,6 +634,10 @@ Result<void> World::destroy_entity(EntityHandle a_entity)
     {
         return Result<void>::failure(invalid_handle("World.destroy_entity"));
     }
+    if (m_instances[m_entityStorage->slots[a_entity.index].instance.index].isPooled)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "World.destroy_entity.pooled"});
+    }
     if (must_defer())
     {
         auto queued = enqueue(WorldCommandBuffer::command{WorldCommandBuffer::DestroyEntity{a_entity}});
@@ -654,6 +673,10 @@ Result<void> World::destroy_scene_instance(SceneInstanceHandle a_instance)
     if (!live(a_instance))
     {
         return Result<void>::failure(invalid_handle("World.destroy_scene_instance"));
+    }
+    if (m_instances[a_instance.index].isPooled)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "World.destroy_scene_instance.pooled"});
     }
     if (must_defer())
     {
@@ -1306,6 +1329,72 @@ Result<void> World::apply_command(const WorldCommandBuffer::command &a_command)
         }, a_command);
 }
 
+Result<std::stop_token> World::pool_stop_token(EntityHandle a_entity)
+{
+    auto access = check_access();
+    if (!access.has_value())
+    {
+        return Result<std::stop_token>::failure(*access.try_error());
+    }
+    if (!live(a_entity))
+    {
+        return Result<std::stop_token>::failure(invalid_handle("World.pool_stop_token"));
+    }
+    auto &instance = m_instances[m_entityStorage->slots[a_entity.index].instance.index];
+    if (instance.isPooled && !instance.stop.stop_possible())
+    {
+        try
+        {
+            instance.stop = std::stop_source{};
+        }
+        catch (const std::bad_alloc &)
+        {
+            return Result<std::stop_token>::failure({ErrorCategory::PlatformFailure, "World.pool_stop_token.storage"});
+        }
+    }
+    return Result<std::stop_token>::success(instance.stop.get_token());
+}
+
+bool World::was_returned(EntityHandle a_entity) const noexcept
+{
+    if (std::this_thread::get_id() != m_owner || a_entity.world != m_id || !m_entityStorage ||
+        a_entity.index >= m_entityStorage->slots.size())
+    {
+        return false;
+    }
+    const auto &slot = m_entityStorage->slots[a_entity.index];
+    return slot.state == SlotState::Parked && slot.generation - 1 == a_entity.generation;
+}
+
+Result<void> World::flush_pool_returns()
+{
+    if (!m_hasPoolReturns)
+    {
+        return Result<void>::success();
+    }
+    ScopedFlag flushing(m_isFlushingReturns);
+    ScopedFlag iteration(m_isIterating);
+    try
+    {
+        // Script の停止中も物理や音声への旧参照は失効済み。失敗した場合は再貸出せず shutdown へ進む
+        for (auto *system : m_systems)
+        {
+            auto released = system->on_pool_returns();
+            if (!released.has_value())
+            {
+                record_failure(std::move(*released.try_error()));
+                return Result<void>::failure(*m_failure);
+            }
+        }
+        m_hasPoolReturns = false;
+        return Result<void>::success();
+    }
+    catch (...)
+    {
+        return fail_exception<void>("World.pool_returns.exception");
+    }
+}
+
 Result<void> World::commit()
 {
     const auto previousPhase = m_phase;
@@ -1314,8 +1403,12 @@ Result<void> World::commit()
     try
     {
         // Command が次の Command を予約しても、走査中の配列を失効させない
-        while (!m_commands.empty() && !m_failure)
+        while ((!m_commands.empty() || m_hasPoolReturns) && !m_failure)
         {
+            if (m_hasPoolReturns && !flush_pool_returns().has_value())
+            {
+                break;
+            }
             std::vector<DeferredCommand> commands;
             commands.swap(m_commands);
             for (auto &command : commands)
@@ -1449,6 +1542,24 @@ Result<void> World::update_impl(std::chrono::nanoseconds a_deltaTime, JobSystem 
         {
             return prepared;
         }
+        // 今回の System で開始した遷移は次の Tick から進め、同じ Tick 内の照準と描画を揃える
+        const double deltaSeconds = std::chrono::duration<double>(a_deltaTime).count();
+        if (m_mainCamera.duration > 0)
+        {
+            m_mainCamera.elapsed += deltaSeconds;
+            if (m_mainCamera.elapsed >= m_mainCamera.duration)
+            {
+                // ブレンドが終わっても切り替え先で再生を始めた揺れは継続する
+                m_mainCamera.duration = 0;
+                m_mainCamera.elapsed = 0;
+            }
+        }
+        for (auto &shake : m_mainCamera.shakes)
+        {
+            shake.elapsed += a_deltaTime;
+        }
+        std::erase_if(m_mainCamera.shakes, [](const CameraShake &a_shake)
+                      { return a_shake.elapsed_seconds() >= a_shake.settings.durationSeconds; });
         m_context.deltaTime = a_deltaTime;
         ++m_context.tick;
         m_phase = Phase::Updating;
@@ -1496,6 +1607,11 @@ Result<void> World::shutdown()
     }
     // 回収中の Component / System の Destructor から半破棄の ECS を借用させない
     m_lifecycle = Lifecycle::Stopped;
+    m_poolLifetime.reset();
+    for (auto &instance : m_instances)
+    {
+        instance.stop.request_stop();
+    }
     m_commands.clear();
     m_systems.clear();
     m_ecs.reset();

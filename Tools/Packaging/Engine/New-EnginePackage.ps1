@@ -106,7 +106,8 @@ function Copy-CueDevelopmentPayload([string]$Payload)
         Copy-CuePackageTree (Join-Path $engineRoot $name) (Join-Path $payload $name)
     }
     # サンプルは利用者が書き込み可能な場所に複製する。中間生成物や個人設定は配布しない
-    foreach ($sample in 'RotateCube', 'Navigation', 'GameUI', 'MaterialParameters', 'SpatialAudio', 'TriggerCrossing', 'Locomotion', 'AnimationController', 'NavigationLinks')
+    foreach ($sample in 'RotateCube', 'Navigation', 'GameUI', 'MaterialParameters', 'SpatialAudio', 'TriggerCrossing', 'Locomotion', 'AnimationController', 'NavigationLinks',
+        'CameraAim', 'PrefabPool', 'TimelineFlight')
     {
         $sourceRoot = Join-Path $engineRoot "Samples/$sample"
         $destination = Join-Path $payload "Samples/$sample"
@@ -126,7 +127,7 @@ function Copy-CueDevelopmentPayload([string]$Payload)
                         continue
                     }
                     if ($item.Name -ne 'CMakeLists.txt' -and $item.Extension -notin @(
-                        '.md','.cueide','.cs','.cuemodel','.cuemat','.cueanimcontroller','.cuescene','.cuefx','.cuefxmodule',
+                        '.md','.cueide','.cs','.cuemodel','.cuemat','.cueanimcontroller','.cuescene','.cueprefab','.cuefx','.cuefxmodule',
                         '.wav','.cuesound','.cueinput','.png','.cuemeta')) { continue }
                     $file = Join-Path $destination ([IO.Path]::GetRelativePath($sourceRoot, $item.FullName))
                     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))

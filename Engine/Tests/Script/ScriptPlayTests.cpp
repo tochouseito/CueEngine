@@ -14,11 +14,13 @@
 
 #include <Foundation/GameInput.h>
 #include <Foundation/GamePointer.h>
+#include <Math/Projection.h>
 #include <Scene/Scene.h>
 #include <Scene/SceneObjectKey.h>
 
 #include "../Support/DebugConnection.h"
 #include "../Support/RotateCubeCamera.h"
+#include "CameraAimChecks.h"
 #include "LiveMediaChecks.h"
 
 namespace
@@ -814,7 +816,7 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
     const auto wait = [&](const auto &a_predicate)
     {
         const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::seconds(a_case == "--navigation-links" ? 16 : 6);
+                              std::chrono::seconds(a_case == "--navigation-links" || a_case == "--camera-aim" ? 16 : 6);
         while (std::chrono::steady_clock::now() < deadline)
         {
             if ((attached && !debugger.pump()) || !client->poll().has_value() ||
@@ -864,6 +866,40 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
         const auto after = source.try_value()->serialize();
         return original.has_value() && after.has_value() && *original.try_value() == *after.try_value() ? 0 : __LINE__;
     };
+    if (a_case == "--prefab-pool")
+    {
+        // 右の個体は使い続け、左だけを返却して別の高さに配置し直す
+        const auto completed = wait([&]
+        {
+            const auto *view = client->view_snapshot();
+            if (!view || view->render.objects.size() != 2)
+            {
+                return false;
+            }
+            const auto placed = [&](float a_x, float a_y)
+            {
+                return std::ranges::any_of(view->render.objects, [&](const auto &a_mesh)
+                {
+                    const auto &position = a_mesh.world.values[3];
+                    return position[0] == a_x && position[1] == a_y;
+                });
+            };
+            const auto logs = client->log_history();
+            const auto reported = [&](std::string_view a_message)
+            {
+                return std::ranges::any_of(logs, [&](const auto &a_log)
+                { return a_log.find(a_message) != std::string::npos; });
+            };
+            return placed(-1, 1) && placed(1, 0) && reported("Pool exhausted") && reported("Pool expired") &&
+                   reported("Pool reused");
+        });
+        return completed ? finish() : __LINE__;
+    }
+    if (a_case == "--camera-aim")
+    {
+        const auto result = cue::tests::check_camera_aim(*client, wait);
+        return result == 0 ? finish() : result;
+    }
     if (a_case == "--material-parameters")
     {
         // 実際の PlayHost から届いた値を確認し、入力後に強度だけが先に解除されることも調べる
@@ -987,6 +1023,23 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
     }
     if (a_case == "--scene-lifecycle")
     {
+        // 表示変更と同じ入力座標系の Pointer を IPC から送り、C# が求めたレイを照合する
+        cue::GameInputState input;
+        input.set_captured(true);
+        input.set_pointer(0.75f, 0.25f);
+        const cue::DisplaySettings changed{1920, 1080, 60, cue::DisplayMode::Windowed, 0, 0, 4, 3};
+        if (!wait([&] { return client->state() == cue::PlayState::Running; }) ||
+            !client->submit_display(changed).has_value() || !client->submit_input(input.take_frame()).has_value())
+        {
+            return __LINE__;
+        }
+        // IPC は途中の Frame を省略できるため、固定 Tick の照準とは別に届いた描画値の対応を調べる
+        bool sawStart = false;
+        bool sawBlend = false;
+        bool sawEnd = false;
+        bool sawRailMarker = false;
+        bool sawBlendMarker = false;
+        bool mismatch = false;
         // 起動時の環境、Room の環境、カメラなしの状態を順に確認する
         if (!wait([&]
             {
@@ -1009,6 +1062,41 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
             }) || !wait([&]
             {
                 const auto *view = client->view_snapshot();
+                // 起動 Scene が残っている間に追加の Room 側でカメラが切り替わる
+                if (view && view->render.camera)
+                {
+                    const auto &camera = *view->render.camera;
+                    const float t = (camera.verticalFovRadians - cue::math::degrees_to_radians(60.0f)) /
+                                    cue::math::degrees_to_radians(30.0f);
+                    sawStart |= std::abs(t) < 1e-5f;
+                    if (t > 0.01f && t < 0.99f)
+                    {
+                        // 両端とも -Z 向き。ロール角にかかわらず View の Z 平行移動はカメラ位置の負値
+                        sawBlend |= sawStart;
+                        mismatch |= std::abs(camera.view.values[3][2] + std::lerp(2.325f, 4.0f, t)) > 1e-4f;
+                    }
+                    sawEnd |= sawBlend && std::abs(t - 1) < 1e-5f;
+                    // Script が置いたマーカーの中心を、Play 経由で届いた描画行列から独立に求め直す
+                    if (!view->render.gameUiShapes.empty())
+                    {
+                        const auto &marker = view->render.gameUiShapes.front();
+                        const auto &rect = marker.geometry;
+                        auto projection = cue::math::perspective_rh_zo(camera.verticalFovRadians, 4.0f / 3.0f,
+                                                                       camera.nearClip, camera.farClip);
+                        if (!projection.has_value() || marker.kind != cue::GameUiShapeKind::Outline)
+                        {
+                            mismatch = true;
+                            return false;
+                        }
+                        const auto ndc = cue::math::transform_point(cue::math::float3{0.2f, 1.1f, 0.0f},
+                                                                    camera.view * projection.take_value());
+                        mismatch |= !ndc.has_value() ||
+                                    std::abs(rect[0] + rect[2] * 0.5f - (1 + ndc.try_value()->x) * 0.5f) > 1e-5f ||
+                                    std::abs(rect[1] + rect[3] * 0.5f - (1 - ndc.try_value()->y) * 0.5f) > 1e-5f;
+                        sawRailMarker |= std::abs(t) < 1e-5f;
+                        sawBlendMarker |= t > 0.01f && t < 0.99f;
+                    }
+                }
                 return view && !view->hasStartupScene && view->loadedScenes.size() == 1 && view->render.camera &&
                        view->render.pointLights.empty() && view->render.lines.empty() &&
                        view->loadedScenes.front().definition->descriptor().skybox && view->render.ambientLight &&
@@ -1018,7 +1106,7 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
                 const auto *view = client->view_snapshot();
                 return view && !view->hasStartupScene && view->loadedScenes.empty() && !view->render.camera &&
                        !view->render.ambientLight && view->render.objects.empty();
-            }))
+            }) || !sawEnd || !sawRailMarker || !sawBlendMarker || mismatch)
         {
             return __LINE__;
         }
@@ -1038,6 +1126,24 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
             return __LINE__;
         }
         const auto logs = client->log_history();
+        // Prefab と、アンロードを挟む 2 回の Room で Script が経路の照合に成功したことを確認する
+        const auto samples = [&](std::string_view a_sample)
+        {
+            return std::ranges::count_if(logs, [&](const auto &a_line)
+                                         { return a_line.find(a_sample) != std::string::npos; });
+        };
+        if (samples("Camera World=(1,1,0) Depth=4 Ray=(1,1,-4) normalized") != 1 ||
+            samples("Camera Pointer=(0.75,0.25) Aspect=4:3") != 1 ||
+            samples("Spline Prefab L=4 P=(2.3,1.5,0) T=(1,0,0)") != 1 ||
+            samples("Spline Room L=6 P=(0,0,1) T=(0,0,-1)") != 2 ||
+            samples("Spline 0.5s Z=3 Gate=1") != 2 ||
+            samples("Rail tick=15 ") != 2 || samples("Rail tick=45 ") != 2 ||
+            samples("Blend tick=48 ") != 2 || samples("Blend tick=57 ") != 2 || samples("Blend tick=66 ") != 2 ||
+            samples("Shake tick=34 ") != 2 || samples("Shake tick=49 ") != 2 || samples("Shake tick=53 ") != 2 ||
+            samples("Spline 1.0s Z=1.5 Gate=1; 4.0s Z=1.5 Loops=2 Gate=2") != 2)
+        {
+            return __LINE__;
+        }
         std::size_t count = 0;
         std::size_t visualCount = 0;
         constexpr std::array visualSequence{"M26 Visual cancelled", "M26 Visual model", "M26 Visual painted",
@@ -1046,6 +1152,12 @@ int test_live_snapshot(const cue::Path &a_executable, const cue::Path &a_fixture
                                       "M26 Effect SceneDestroyed"};
         for (const auto &line : logs)
         {
+            if (line.find("Spline ") != std::string::npos || line.find("Camera ") != std::string::npos ||
+                line.find("Rail ") != std::string::npos || line.find("Blend ") != std::string::npos ||
+                line.find("Shake ") != std::string::npos)
+            {
+                std::printf("%s\n", line.c_str());
+            }
             if (line.find("M26 Visual ") != std::string::npos)
             {
                 if (visualCount == visualSequence.size() || line.find(visualSequence[visualCount]) == std::string::npos)
@@ -1222,6 +1334,8 @@ int main(int a_count, char **a_arguments)
 {
     if (a_count == 5 &&
         (std::string_view(a_arguments[1]) == "--multiscene" ||
+         std::string_view(a_arguments[1]) == "--camera-aim" ||
+         std::string_view(a_arguments[1]) == "--prefab-pool" ||
          std::string_view(a_arguments[1]) == "--material-parameters" ||
          std::string_view(a_arguments[1]) == "--game-ui" || std::string_view(a_arguments[1]) == "--scene-lifecycle" ||
          std::string_view(a_arguments[1]) == "--navigation-links" ||

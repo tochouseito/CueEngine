@@ -10,6 +10,7 @@
 #include <memory_resource>
 #include <optional>
 #include <ranges>
+#include <ratio>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -24,6 +25,8 @@
 #include <ECS/ECSManager.h>
 #include <Foundation/Result.h>
 #include <Foundation/ScopedFlag.h>
+#include <Math/Transform.h>
+#include <Runtime/CameraView.h>
 #include <Runtime/WorldHandle.h>
 #include <Runtime/WorldSystem.h>
 
@@ -176,16 +179,39 @@ class World final
     [[nodiscard]] Result<void> set_parent(EntityHandle a_child, EntityHandle a_parent);
     /// @brief 生存する親の非所有 Handle を返す。ルートでは空
     [[nodiscard]] Result<std::optional<EntityHandle>> parent(EntityHandle a_child) const;
+    /// @brief 同じ更新内で編集した祖先の Local も含め、同期キャッシュを書き換えずに位置と回転を求める
+    [[nodiscard]] Result<math::floatTransform> current_world_pose(EntityHandle a_entity);
     /// @brief Owner Thread 上で World 識別・世代・生存を検証する
     [[nodiscard]] Result<bool> is_alive(EntityHandle a_entity) const;
+    /// @brief Owner Thread 上で、今回の更新に未処理の返却がある場合だけ後続の呼び出し先を再検査する
+    [[nodiscard]] bool has_pending_pool_returns() const noexcept { return m_hasPoolReturns; }
+    /// @brief Owner Thread で、返却直前の世代を通常の削除と区別する。再貸出後は false
+    [[nodiscard]] bool was_returned(EntityHandle a_entity) const noexcept;
+    /// @brief 貸出単位で停止を通知する。通常 Entity は停止元なし。Owner Thread からのみ取得する
+    /// 停止 Callback は借用を保持せず、World へ再入しない。非同期結果を渡す前にも世代を照合する
+    [[nodiscard]] Result<std::stop_token> pool_stop_token(EntityHandle a_entity);
     /// @brief Instance の World 識別・世代・生存を検証する
     [[nodiscard]] Result<bool> is_alive(SceneInstanceHandle a_instance) const;
     /// @brief 構造変更せず Entity の実行対象状態を変更する
     [[nodiscard]] Result<void> set_active(EntityHandle a_entity, bool a_active);
-    /// @brief World の表示 Camera を一つ選ぶ。空 Handle は選択解除。無効な指定では現在の選択を維持する
-    [[nodiscard]] Result<void> set_main_camera(EntityHandle a_entity);
+    /// @brief Owner Thread で Script や Timeline が表示 Camera を選ぶ。割り込み時は現在の視点から開始する
+    /// 0 秒または初回は即時、空 Handle は解除。不正な対象・秒数では進行中の遷移を維持する
+    [[nodiscard]] Result<void> set_main_camera(EntityHandle a_entity, double a_blendSeconds = 0);
+    /// @brief Owner Thread で一時的な Camera を重ねる。成功時だけ元の補間と揺れを退避し、解除用 ID を返す
+    [[nodiscard]] Result<std::uint64_t> push_camera_override(EntityHandle a_entity, double a_blendSeconds);
+    /// @brief 指定した層だけを解除する。明示的な Camera 再選択後は古い ID で上書きしない
+    [[nodiscard]] Result<void> release_camera_override(std::uint64_t a_id);
     /// @brief 明示選択した有効な Camera を返す。破棄や無効化の後は別の Camera を自動選択しない
     [[nodiscard]] Result<std::optional<EntityHandle>> main_camera();
+    /// @brief Owner Thread で補間と揺れを反映した視点を値で取得する。時間は Tick だけで進む
+    [[nodiscard]] Result<std::optional<CameraView>> main_camera_view();
+    /// @brief Owner Thread でブレンドまでの姿勢を取得する。割り込みの始点と音声には視覚用の揺れを含めない
+    [[nodiscard]] Result<std::optional<CameraView>> main_camera_base();
+    /// @brief Owner Thread でメインカメラに揺れを加える。World 内で一意な再生 ID を返し、未選択時は 0
+    /// 設定は値で保持し、再選択・解除で失効する。不正な指定では再生中の揺れを変えない
+    [[nodiscard]] Result<std::int32_t> play_camera_shake(const CameraShakeSettings &a_settings);
+    /// @brief Owner Thread で指定した揺れを即時停止する。ID 省略で全停止、終了済み ID は無視する
+    [[nodiscard]] Result<void> stop_camera_shake(std::optional<std::int32_t> a_id = std::nullopt);
 
     /// @brief Component を追加する。単一型の再追加は既存値、Multi 型は新要素を返す
     /// System / Query 中は拒否するため defer を使う。失敗例外後は World を停止する
@@ -315,7 +341,7 @@ class World final
             }
             if constexpr (std::is_same_v<T, CameraComponent> || std::is_same_v<T, TransformComponent>)
             {
-                if (m_mainCamera == a_entity)
+                if (m_mainCamera.target == a_entity)
                 {
                     m_mainCamera = {};
                 }
@@ -460,6 +486,7 @@ class World final
     [[nodiscard]] Result<void> shutdown();
 
   private:
+    friend class ObjectPool;
     friend class detail::WorldQuerySystemBase;
     template <WorldComponent... T> friend class WorldQuerySystem;
 
@@ -467,6 +494,7 @@ class World final
     {
         Free,
         Live,
+        Parked,
         Retiring,
         Exhausted
     };
@@ -518,6 +546,11 @@ class World final
         SlotState state = SlotState::Free;
         std::string sceneId;
         std::size_t entityCount = 0;
+        // 貸出中も所属 Entity の追加・破棄は許さず、個体単位の所有権を維持する
+        bool isPooled = false;
+        std::size_t poolSlot = 0;
+        // 音声など、取り消し可能な非同期処理を使った世代だけに確保する
+        std::stop_source stop{std::nostopstate};
     };
     class SystemAdapter;
     class SystemAccessScope;
@@ -566,6 +599,8 @@ class World final
     void erase_entity(EntityHandle a_entity);
     /// @brief Instance に残る Entity を破棄して世代を進める
     void erase_instance(SceneInstanceHandle a_instance);
+    /// @brief 返却された全個体について System の後処理を再貸出より前に一括実行する
+    [[nodiscard]] Result<void> flush_pool_returns();
     /// @brief Lifecycle Callback の前に依存を検証し、ECS へ一意の実行順位を渡す
     [[nodiscard]] Result<void> schedule_systems();
     /// @brief 確定した直列順の連続区間から、同時に実行できる Query System をまとめる
@@ -602,9 +637,48 @@ class World final
     std::unique_ptr<ecs::ECSManager> m_ecs;
     static constexpr auto k_invalidSlot = (std::numeric_limits<std::size_t>::max)();
     std::vector<InstanceSlot> m_instances;
+    // 初めてプールを作る時だけ確保する。World 停止後にプールから逆参照させない
+    struct PoolLifetime final
+    {
+    };
+    std::shared_ptr<PoolLifetime> m_poolLifetime;
+    bool m_hasPoolReturns = false;
+    bool m_isFlushingReturns = false;
     std::vector<SystemAdapter *> m_systems;
     std::vector<DeferredCommand> m_commands;
-    EntityHandle m_mainCamera{};
+    struct CameraShake final
+    {
+        CameraShakeSettings settings;
+        std::int32_t id = 0;
+        // Tick ごとの秒換算で終了が 1 Tick 遅れないよう、経過時間をナノ秒のまま加算する
+        std::chrono::duration<double, std::nano> elapsed{};
+
+        /// @brief 終了判定と位相の評価に同じ経過秒数を返す
+        [[nodiscard]] double elapsed_seconds() const noexcept
+        {
+            return std::chrono::duration<double>(elapsed).count();
+        }
+    };
+    // 始点は所有値、終点だけが世代付き参照。選択解除と同時に遷移と揺れを破棄する
+    struct MainCameraState final
+    {
+        EntityHandle target{};
+        CameraView source{};
+        double duration = 0;
+        double elapsed = 0;
+        std::vector<CameraShake> shakes;
+    };
+    MainCameraState m_mainCamera{};
+    struct CameraOverride final
+    {
+        std::uint64_t id;
+        MainCameraState previous;
+    };
+    std::vector<CameraOverride> m_cameraOverrides;
+    std::uint64_t m_lastCameraOverride = 0;
+    /// @brief 検証とブレンドの始点評価に成功してから選択を確定する
+    [[nodiscard]] Result<void> select_camera(EntityHandle a_entity, double a_blendSeconds, bool a_temporary);
+    std::int32_t m_lastCameraShakeId = 0;
     const ComponentAccess *m_componentAccess = nullptr;
     JobSystem *m_updateJobs = nullptr;
     Lifecycle m_lifecycle = Lifecycle::Created;

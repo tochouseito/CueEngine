@@ -220,6 +220,45 @@ public sealed class TestBehaviour : Behaviour
     Assert-CompilerRejects ($scenes.Replace('SpawnPrefab(actor)', 'SpawnPrefab(room)')) 'CS1503'
     Assert-CompilerRejects ($scenes.Replace('private SceneRequest', '[Property("request", "Request")] private SceneRequest')) 'CUE281'
     Assert-CompilerRejects ($native.Replace('[Property("scene", "Scene")]', '').Replace('SceneRef', 'SceneRequest')) 'CUE281'
+
+    # プールの実体は保存対象外で、事前生成には Prefab だけを渡せる
+    $pool = @'
+using Cue;
+[Script("game.Test", "Prefab pool", 1)]
+public sealed class TestBehaviour : Behaviour
+{
+    [Property("actor", "Actor")] private PrefabRef actor;
+    private ObjectPool pool;
+    private GameObject target;
+    protected override void Start()
+    {
+        pool = PreparePool(actor, 1, 1, 2);
+    }
+    protected override void Update()
+    {
+        if (PoolStatus(pool) == SceneLoadState.Ready && GetPoolInfo(pool).Available > 0)
+        {
+            target = TryAcquire(pool);
+            if (IsAlive(target) && ReturnToPool(target))
+            {
+                DisposePool(pool);
+            }
+        }
+    }
+}
+'@
+    [IO.File]::WriteAllText($source, $pool)
+    [CueRuntime.Compiler]::Compile($source, $generated, 'game.Test', 'TestBehaviour', $contract)
+    $cpp = [IO.File]::ReadAllText($generated)
+    foreach ($fragment in 'prepare_pool(', 'scene_load_status(', 'pool_info(', '.available', 'acquire_pool(',
+                          'return_to_pool(', 'cancel_scene_load(') {
+        if (!$cpp.Contains($fragment)) {
+            throw "Missing pool operation $fragment"
+        }
+    }
+    Assert-CompilerRejects ($pool.Replace('PrefabRef actor', 'SceneRef actor')) 'CS1503'
+    Assert-CompilerRejects ($pool.Replace('private ObjectPool', '[Property("pool", "Pool")] private ObjectPool')) 'CUE281'
+    Assert-CompilerRejects ($pool.Replace('private GameObject', '[Property("target", "Target")] private GameObject')) 'CUE281'
     $inputs = Join-Path $PSScriptRoot 'AnimationInputs.cs'
     [CueRuntime.Compiler]::Compile($inputs, $generated, 'test.AnimationInputs', 'AnimationInputs', $contract)
     $cpp = [IO.File]::ReadAllText($generated)

@@ -95,7 +95,11 @@ enum class EditorActionKind
     EditAssetFiles,
     OpenAssetScene,
     CreatePrefab,
+    CreatePrefabVariant,
     AddAssetPrefab,
+    UpdatePrefab,
+    UpdateAllPrefabs,
+    EditPrefab,
     InspectScriptRemoval,
     ConfirmScriptRemoval,
     CancelScriptRemoval,
@@ -135,6 +139,7 @@ enum class EditorActionKind
     SetAnimationController,
     BakeNavigation,
     ClearNavigationBake,
+    EditTimeline,
 };
 
 /// @brief 転送元の Model 本体を保持せず、Inspector の対応編集に必要な骨名だけを公開する
@@ -163,6 +168,7 @@ struct EditorAction final
     std::string scriptName;
     EditorLanguage language = EditorLanguage::English;
     Path assetPath;
+    PrefabEdit prefabEdit;
     EditorAssetOperation assetOperation = EditorAssetOperation::Rename;
     std::string assetDestination;
     std::string tableNamesAssetId;
@@ -202,6 +208,7 @@ struct EditorAction final
     bool includeInPackage = false;
     // null は選択 Object からの解除、空の ID は Host で新規発行、同一 ID は共有定義の更新
     std::shared_ptr<const AnimationController> animationController;
+    EditorTimelineEdit timeline;
 };
 
 /// @brief Scene View で最後にクリックした三角形のワールド座標と幾何法線
@@ -399,6 +406,7 @@ struct EditorUiContext final
     std::span<const EditorAssetTrashEntry> assetTrash;
     bool canManageAssets = false;
     bool isEditingPrefab = false;
+    std::span<const EditorDocumentLocation> prefabTrail;
     // Clipboard の Asset ID を他の Project へ誤適用しないようにする
     std::string_view projectFile;
     float reservedBottomHeight = 0;

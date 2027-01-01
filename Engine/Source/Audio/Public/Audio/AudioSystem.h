@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stop_token>
 #include <string_view>
 
 #include <Audio/AudioScene.h>
@@ -27,6 +28,31 @@ class IAudioSystem
     /// Result は要求の受付結果。受付後の音源やデバイスの失敗は診断出力に通知する
     [[nodiscard]] virtual Result<void> play(std::string_view a_clipId, AudioBus a_bus, bool a_isLooping = false,
                                             float a_gain = 1.0f) = 0;
+
+    /// @brief 返却で停止できる単発音。停止後の要求と無音出力では何も再生しない
+    [[nodiscard]] virtual Result<void> play_sfx(std::string_view a_clipId, float a_gain, std::stop_token a_owner)
+    {
+        if (a_owner.stop_requested() || !has_output())
+        {
+            return Result<void>::success();
+        }
+        if (a_owner.stop_possible())
+        {
+            return Result<void>::failure({ErrorCategory::InvalidState, "Audio.play_sfx.owner_unsupported"});
+        }
+        return play(a_clipId, AudioBus::Sfx, false, a_gain);
+    }
+
+    /// @brief 個別に取り消せる再生を要求する。診断用の位置情報は受付中だけ借り、非同期再生時は複写する
+    [[nodiscard]] virtual Result<void> play_owned(std::string_view a_clipId, AudioBus a_bus, bool a_loop,
+                                                 float a_gain, std::stop_token a_owner, std::string_view)
+    {
+        if (a_bus == AudioBus::Sfx && !a_loop)
+        {
+            return play_sfx(a_clipId, a_gain, a_owner);
+        }
+        return Result<void>::failure({ErrorCategory::InvalidState, "Audio.play.owner_unsupported"});
+    }
 
     /// @brief 指定した Bus のゲインを 0 から 1 の範囲で変更する
     ///

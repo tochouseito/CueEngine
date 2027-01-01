@@ -1,5 +1,6 @@
 #include <Scene/Scene.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -440,6 +441,197 @@ int test_large_scene()
         ? 0 : __LINE__;
 }
 
+/// @brief 旧 v28 で省略された設定と、種類ごとに保存する追加列の両方を検証する
+int test_timeline_settings(cue::SceneDescriptor a_data, std::string_view a_original)
+{
+    using namespace cue;
+    if (a_original.find("|切替\n") == std::string_view::npos || a_original.find("|編隊\n") == std::string_view::npos)
+    {
+        return __LINE__;
+    }
+    auto &events = a_data.timelines[0].tracks[0].events;
+    auto &camera = events[0];
+    camera.blendSeconds = 0.25;
+    camera.shakeAmplitude = 0.125f;
+    camera.shakeSeconds = 0.4;
+    camera.shakeHz = 8;
+    a_data.timelines[1].tracks[0].events[0].poolCapacity = 16;
+    const std::string clip = "33500000-0000-4000-8000-000000000001";
+    events.push_back({"33500000-0000-4000-8000-000000000002", "曲", TimelineEventKind::Audio, 0, 0.25, {}, clip});
+    auto &music = events.back();
+    music.isBgm = true;
+    music.loopAudio = true;
+    music.gain = 0.55f;
+    events.push_back({"33500000-0000-4000-8000-000000000003", "単発", TimelineEventKind::Audio, 0, 0, {}, clip});
+    events.push_back({"33500000-0000-4000-8000-000000000004", "効果音", TimelineEventKind::Audio, 0, 0, {}, clip});
+    events.back().gain = 0.25f;
+    const auto scene = Scene::create(a_data);
+    if (!scene.has_value())
+    {
+        return __LINE__;
+    }
+    const auto saved = scene.try_value()->serialize();
+    if (!saved.has_value() || saved.try_value()->find("|単発\n") == std::string::npos)
+    {
+        return __LINE__;
+    }
+    const auto restored = Scene::parse(*saved.try_value());
+    if (!restored.has_value() || restored.try_value()->descriptor().timelines != a_data.timelines)
+    {
+        return __LINE__;
+    }
+    // 種別を変更した際の不要な設定を保存時に黙って失わない
+    events[1].isBgm = true;
+    if (Scene::create(a_data).has_value())
+    {
+        return __LINE__;
+    }
+    for (const auto &[value, invalid] :
+         std::array<std::pair<std::string_view, std::string_view>, 10>{{{"|編隊|16", "|編隊|4097"},
+                                                                        {"|編隊|16", "|編隊|-1"},
+                                                                        {"|編隊|16", "|編隊|"},
+                                                                        {"|切替|0.25", "|切替|-1"},
+                                                                        {"|0.125|0.4|8", "|nan|0.4|8"},
+                                                                        {"|0.125|0.4|8", "|0.125|0.4|0"},
+                                                                        {"|曲|bgm|1", "|曲|bgm|2"},
+                                                                        {"|効果音|sfx|0|0.25", "|効果音|sfx|0|1.1"},
+                                                                        {"|単発\n", "|単発|other|1|0.4\n"},
+                                                                        {"|到達\n", "|到達|16\n"}}})
+    {
+        auto broken = *saved.try_value();
+        const auto offset = broken.find(value);
+        if (offset == std::string::npos || Scene::parse(broken.replace(offset, value.size(), invalid)).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    return 0;
+}
+
+/// @brief 時間・距離は独立して保存し、マーカー移動時には発火点を引き直す
+int test_timeline()
+{
+    using namespace cue;
+    const auto base = Scene::parse(tests::k_sceneText);
+    if (!base.has_value() || !base.try_value()->descriptor().timelines.empty())
+    {
+        return __LINE__;
+    }
+    auto data = base.try_value()->descriptor();
+    const std::string pathId(tests::k_cubeId);
+    const std::string cameraId = "33100000-0000-4000-8000-000000000001";
+    auto &path = data.objects.front().spline.emplace();
+    path.points = {{{0, 0, 0}}, {{10, 0, 0}}};
+    path.motion.markers = {{"出口", 8}, {"入口", 2}};
+    auto &camera = data.objects.emplace_back();
+    camera.objectId = cameraId;
+    camera.name = "Camera";
+    camera.camera.emplace();
+    const TimelineEvent cut{"33100000-0000-4000-8000-000000000002", "切替", TimelineEventKind::Camera, 0.1, 0.2};
+    const TimelineEvent signal{"33100000-0000-4000-8000-000000000003", "到達", TimelineEventKind::Signal, 0.1};
+    const TimelineEvent spawn{"33100000-0000-4000-8000-000000000004", "編隊", TimelineEventKind::SpawnPrefab,
+                              0.125, 1.5, "入口", "33100000-0000-4000-8000-000000000005"};
+    data.timelines = {
+        {"33100000-0000-4000-8000-000000000006", "Intro", TimelineClock::Seconds, 0.3, {},
+         {{"33100000-0000-4000-8000-000000000007", "Shot", cameraId, {cut, signal}}}},
+        {"33100000-0000-4000-8000-000000000008", "Route", TimelineClock::Distance, 10, pathId,
+         {{"33100000-0000-4000-8000-000000000009", "敵", pathId, {spawn}},
+          {"33100000-0000-4000-8000-000000000010", "予備", {}, {}}}}};
+    const auto first = Scene::create(data);
+    if (!first.has_value() || first.try_value()->descriptor().formatVersion != 28 || Prefab::create(data).has_value())
+    {
+        return __LINE__;
+    }
+    const auto text = first.try_value()->serialize();
+    if (!text.has_value())
+    {
+        return __LINE__;
+    }
+    auto restored = Scene::parse(*text.try_value());
+    if (!restored.has_value() || restored.try_value()->descriptor().timelines != data.timelines)
+    {
+        return __LINE__;
+    }
+    if (const auto line = test_timeline_settings(data, *text.try_value()))
+    {
+        return line;
+    }
+    // 同位置のイベント順を維持し、参照元より後にある Object も ID で解決する
+    auto &route = data.timelines.back();
+    auto &motion = data.objects.front().spline->motion;
+    const auto interval = route.resolve_interval(spawn, &motion);
+    if (!interval.has_value() || *interval.try_value() != TimelineInterval{2.125, 3.625})
+    {
+        return __LINE__;
+    }
+    std::ranges::reverse(motion.markers);
+    motion.markers.front().distance = 4;
+    const auto moved = route.resolve_interval(spawn, &motion);
+    data.objects[1].name = "Renamed";
+    std::ranges::reverse(data.objects);
+    std::ranges::reverse(route.tracks);
+    if (!moved.has_value() || *moved.try_value() != TimelineInterval{4.125, 5.625} || !Scene::create(data).has_value())
+    {
+        return __LINE__;
+    }
+    const auto rejects = [&](auto a_change, std::string_view a_reason)
+    {
+        auto candidate = data;
+        a_change(candidate);
+        const auto result = Scene::create(std::move(candidate));
+        return !result.has_value() && result.try_error()->operation.starts_with(a_reason);
+    };
+    if (!rejects([](auto &a_d) { a_d.objects[1].spline->motion.markers.clear(); }, "Scene.timeline.marker_missing") ||
+        !rejects([](auto &a_d) { a_d.objects[1].spline.reset(); }, "Scene.timeline.spline_missing") ||
+        !rejects([](auto &a_d) { a_d.objects.erase(a_d.objects.begin()); }, "Scene.timeline.target_missing") ||
+        !rejects([](auto &a_d) { a_d.objects[0].camera.reset(); }, "Scene.timeline.camera_missing") ||
+        !rejects([](auto &a_d) { a_d.timelines[0].tracks[0].events[0].marker = "入口"; }, "Scene.timeline.marker_clock") ||
+        !rejects([](auto &a_d) { a_d.timelines[0].length = 0; }, "Scene.timeline.definition") ||
+        !rejects([](auto &a_d) { a_d.timelines[1].length = 5; }, "Scene.timeline.interval") ||
+        !rejects([](auto &a_d) { a_d.timelines[0].tracks[0].events[0].duration = -1; }, "Scene.timeline.interval") ||
+        !rejects([](auto &a_d) { a_d.timelines[0].tracks[0].events[1].start = std::numeric_limits<double>::quiet_NaN(); },
+                 "Scene.timeline.interval") ||
+        !rejects([&](auto &a_d) { a_d.timelines[1].tracks[0].events.push_back(signal); }, "Scene.timeline.event"))
+    {
+        return __LINE__;
+    }
+    // 既存マーカーの float と Timeline の double の境界で同じ十進値の終端を取りこぼさない
+    SplineMotion markers{false, {{"End", 0.1f}}};
+    auto endpoint = spawn;
+    endpoint.marker = "End";
+    endpoint.start = 0;
+    endpoint.duration = 0;
+    route.length = 0.1;
+    const auto point = route.resolve_interval(endpoint, &markers);
+    if (!point.has_value() || *point.try_value() != TimelineInterval{0.1, 0.1})
+    {
+        return __LINE__;
+    }
+    route.length = 0.3;
+    endpoint.duration = 0.2;
+    if (!route.resolve_interval(endpoint, &markers).has_value())
+    {
+        return __LINE__;
+    }
+    endpoint.duration = 0.20001;
+    if (route.resolve_interval(endpoint, &markers).has_value())
+    {
+        return __LINE__;
+    }
+    for (const auto &[key, replacement] : std::array<std::pair<std::string_view, std::string_view>, 5>{{
+             {"formatVersion=28", "formatVersion=27"}, {"timeline=", "timeline.track="}, {"seconds", "frames"},
+             {"|camera|", "|bad|"}, {"|0.1|", "|nan|"}}})
+    {
+        auto broken = *text.try_value();
+        broken.replace(broken.find(key), key.size(), replacement);
+        if (Scene::parse(broken).has_value())
+        {
+            return __LINE__;
+        }
+    }
+    return 0;
+}
+
 /// @brief BOM / CRLF・Comment と Byte 上限・UUID の正規表記を確認する
 int test_text_boundaries()
 {
@@ -466,7 +658,7 @@ int main()
 {
     for (const auto test : {test_animation_controller_format, test_shared_animation_controller,
                             test_transform_metadata, test_values, test_physics_values, test_collider_dimensions,
-                            test_invalid_data, test_large_scene, test_text_boundaries})
+                            test_invalid_data, test_large_scene, test_text_boundaries, test_timeline})
     {
         const auto result = test();
         if (result)

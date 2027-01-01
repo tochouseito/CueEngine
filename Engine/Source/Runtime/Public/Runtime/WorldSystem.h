@@ -77,6 +77,12 @@ class WorldSystem
     }
     /// @brief 時間入力を使って World の状態を更新する
     [[nodiscard]] virtual Result<void> update(World &, const WorldUpdateContext &) = 0;
+    /// @brief 返却をまとめて確定する際、World::was_returned に該当する旧世代の外部状態を回収する
+    /// Owner Thread で借用終了後に呼ばれる。構造変更と再入は禁止。失敗時は World を停止する
+    [[nodiscard]] virtual Result<void> on_pool_returns(World &)
+    {
+        return Result<void>::success();
+    }
     /// @brief 初期化を開始した System を逆順に回収する。失敗しても再呼出しは行わない
     [[nodiscard]] virtual Result<void> shutdown(World &)
     {

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <Assets/AssetCatalog.h>
+#include <Editor/EditorApplication.h>
 #include <Editor/SceneDocument.h>
 #include <Foundation/Windows/Uuid.h>
 #include <Platform/FileSystem.h>
@@ -154,7 +155,7 @@ constexpr std::size_t k_maxRelativePathBytes = 32768;
             }
             auto descriptor = prefab.try_value()->objects().descriptor();
             descriptor.sceneId = *id.try_value();
-            auto copy = Prefab::create(std::move(descriptor));
+            auto copy = Prefab::compose(std::move(descriptor));
             return copy.has_value() ? copy.try_value()->serialize() : Result<std::string>::failure(*copy.try_error());
         }
         if (extension == ".cuescene")
@@ -380,7 +381,8 @@ using Transfers = std::vector<std::pair<Path, Path>>;
 } // namespace
 
 Result<void> edit_asset_workspace(IFileSystem &a_files, const Project &a_project, const SceneDocument &a_document,
-                                  EditorAssetOperation a_operation, const Path &a_source, std::string_view a_destination)
+                                  EditorAssetOperation a_operation, const Path &a_source,
+                                  std::string_view a_destination, std::span<const EditorDocumentLocation> a_trail)
 {
     try
     {
@@ -460,7 +462,10 @@ Result<void> edit_asset_workspace(IFileSystem &a_files, const Project &a_project
         const bool isCopy = a_operation == EditorAssetOperation::Copy;
         const auto *startup = a_project.startup_scene_file();
         const auto *open = a_document.file();
-        if (!isCopy && ((startup && contains(a_source, *startup)) || (open && contains(a_source, *open))))
+        // 戻り先の原本とその親ディレクトリも、編集中の文書と同様に移動や削除から保護する
+        if (!isCopy &&
+            ((startup && contains(a_source, *startup)) || (open && contains(a_source, *open)) ||
+             std::ranges::any_of(a_trail, [&](const auto &a_location) { return contains(a_source, a_location.file); })))
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "EditorAssets.scene_in_use"});
         }

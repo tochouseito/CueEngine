@@ -67,6 +67,17 @@ int verify_asset_workspace(IFileSystem &a_files, const Project &a_project, const
         return edit_asset_workspace(a_files, a_project, a_document, a_kind, a_source, a_destination);
     };
     CHECK(manage(EditorAssetOperation::CreateFolder, content, "Workspace").has_value());
+    // 別の Prefab を編集中でも、親文書への経路を壊す操作は受け付けない
+    const auto folder = content.join("Workspace");
+    const auto parent = content.join("Workspace/Formation.cueprefab");
+    CHECK(folder.has_value() && parent.has_value());
+    const EditorDocumentLocation location{*parent.try_value()};
+    for (const auto &path : {*folder.try_value(), *parent.try_value()})
+    {
+        const auto blocked = edit_asset_workspace(a_files, a_project, a_document, EditorAssetOperation::Rename, path,
+                                                  "Moved", std::span{&location, 1});
+        CHECK(!blocked.has_value() && blocked.try_error()->operation == "EditorAssets.scene_in_use");
+    }
     CHECK(!manage(EditorAssetOperation::Rename, *notes.try_value(), "../Notes.txt").has_value());
     CHECK(manage(EditorAssetOperation::Rename, *notes.try_value(), "Renamed.txt").has_value());
     const auto renamed = content.join("Renamed.txt");
@@ -141,6 +152,39 @@ int verify_scene_recovery(IFileSystem &a_files, const Project &a_project, Editor
     CHECK(remove_scene_recovery(a_files, a_project).has_value());
     CHECK(a_files.write_all(a_scene, std::as_bytes(std::span(a_sceneText))).has_value());
     CHECK(a_editor.open_scene(a_files, a_scene).has_value());
+
+    // 自動保存から復旧しても Variant の基底が残り、同じファイルへ再保存できる
+    auto base = a_project.content_directory().join("Base.cueprefab");
+    auto elite = a_project.content_directory().join("Elite.cueprefab");
+    CHECK(base.has_value() && elite.has_value());
+    CHECK(a_editor.create_prefab(a_files, *base.try_value(), id).has_value());
+    CHECK(a_editor.create_prefab_variant(a_files, *base.try_value(), *elite.try_value()).has_value());
+    CHECK(a_editor.open_scene(a_files, *elite.try_value()).has_value());
+    const auto &original = a_editor.document().scene().descriptor();
+    const auto inherited = original.prefabBasePlacementId;
+    CHECK(!inherited.empty() &&
+          a_editor.rename_object(original.objects.front().objectId, "Recovered Elite").has_value());
+    CHECK(write_scene_recovery(a_files, a_project, a_editor.document(), branch).has_value());
+    std::string baseline;
+    auto restored = read_scene_recovery(a_files, a_project, branch, {}, &baseline);
+    CHECK(restored.has_value() && restored.try_value()->second && !baseline.empty() &&
+          restored.try_value()->first.descriptor().prefabBasePlacementId == inherited);
+    CHECK(a_editor
+              .restore_scene(std::move(restored.try_value()->first), std::move(restored.try_value()->second),
+                             std::move(baseline))
+              .has_value());
+    CHECK(a_editor.document().is_prefab() && a_editor.save_scene(a_files, *elite.try_value()).has_value());
+    CHECK(a_editor.open_scene(a_files, *elite.try_value()).has_value());
+    const auto &after = a_editor.document().scene().descriptor();
+    CHECK(after.prefabBasePlacementId == inherited && after.objects.front().name == "Recovered Elite");
+    // 古い復旧データは変更された原本に上書きせず、値と配置情報のある独立 Scene として取り出せる
+    auto detached = read_scene_recovery(a_files, a_project, branch);
+    CHECK(detached.has_value() && !detached.try_value()->second &&
+          detached.try_value()->first.descriptor().prefabBasePlacementId.empty() &&
+          detached.try_value()->first.descriptor().objects.front().prefabLink);
+    CHECK(remove_scene_recovery(a_files, a_project).has_value());
+    CHECK(a_editor.open_scene(a_files, a_scene).has_value());
+    CHECK(a_files.remove(*elite.try_value()).has_value() && a_files.remove(*base.try_value()).has_value());
     return 0;
 }
 } // namespace
@@ -285,7 +329,14 @@ int main()
 
     auto loaded = Scene::load(files, sceneFile);
     CHECK(loaded.has_value());
-    auto created = EditorApplication::create(loaded.take_value(), {sceneFile, game.content_directory()});
+    unsigned nextId = 0;
+    auto created = EditorApplication::create(
+        loaded.take_value(), {sceneFile, game.content_directory(), [&]()
+                              {
+                                  char id[37]{};
+                                  std::snprintf(id, sizeof(id), "34100000-0000-4000-8000-%012u", ++nextId);
+                                  return Result<std::string>::success(id);
+                              }});
     CHECK(created.has_value());
     auto editor = created.take_value();
     CHECK(verify_asset_workspace(files, game, editor->document(), *audioPath.try_value()) == 0);
@@ -321,6 +372,16 @@ int main()
                                                  &EditorScriptReferenceChoice::id);
     CHECK(audioReference != references.end() && audioReference->assetKind == ScriptAssetKind::Audio &&
           audioReference->path.utf8() == audioClip->path.utf8());
+    // Scene の編集時と Asset 再走査時に、参照先の消失と種類違いを同じイベントまで特定する
+    SceneDescriptor sequence;
+    const TimelineEvent sound{"33200000-0000-4000-8000-000000000003", "Pickup", TimelineEventKind::Audio,
+                              1, 0, {}, audioReference->id};
+    sequence.timelines = {{"33200000-0000-4000-8000-000000000001", "Intro", TimelineClock::Seconds, 2, {},
+                           {{"33200000-0000-4000-8000-000000000002", "SE", {}, {sound}}}}};
+    CHECK(timeline_asset_diagnostic(sequence, references).empty());
+    CHECK(timeline_asset_diagnostic(sequence, {}).find(sound.id) != std::string::npos);
+    sequence.timelines.front().tracks.front().events.front().kind = TimelineEventKind::Effect;
+    CHECK(timeline_asset_diagnostic(sequence, references).find(sound.assetId) != std::string::npos);
     const auto &source = assets.try_value()->back();
     CHECK(source.assets.size() == 1 && source.assets.front().kind == EditorAssetKind::Script &&
           !source.assets.front().isMissing);

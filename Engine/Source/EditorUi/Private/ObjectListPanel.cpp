@@ -265,7 +265,54 @@ void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_
     }
     if (a_document->is_prefab())
     {
-        ImGui::TextUnformatted(a_document->file()->filename().c_str());
+        const EditorDisabledScope disabled(!canEdit || !a_context.canManageAssets);
+        if (!a_context.prefabTrail.empty())
+        {
+            // ファイル名は表示だけに使い、同名の原本も完全パスで開き分ける
+            const auto &trail = a_context.prefabTrail;
+            const auto back = [&](const char *a_label, const Path &a_path)
+            {
+                if (ImGui::SmallButton(a_label))
+                {
+                    finish_transform_input(a_state, a_actions);
+                    emit_editor_action(a_actions, EditorActionKind::OpenAssetScene);
+                    a_actions.back().assetPath = a_path;
+                }
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("%s", a_path.utf8().c_str());
+                }
+            };
+            back(a_context.text("Back", "戻る"), trail.back().file);
+            if (trail.size() > 1 && trail.front().file.extension() == ".cuescene")
+            {
+                ImGui::SameLine();
+                back(a_context.text("Back to Scene", "Scene に戻る"), trail.front().file);
+            }
+        }
+        std::string breadcrumb;
+        for (const auto &location : a_context.prefabTrail)
+        {
+            breadcrumb += location.file.filename() + " > ";
+        }
+        breadcrumb += a_document->file()->filename();
+        ImGui::TextWrapped("%s%s", breadcrumb.c_str(), a_document->is_dirty() ? " *" : "");
+        blankStart = ImGui::GetCursorScreenPos();
+    }
+    if (canEdit && std::ranges::any_of(a_document->scene().descriptor().objects, [](const auto &a_item)
+                                       { return a_item.prefabLink && a_item.prefabLink->baseline; }))
+    {
+        const EditorDisabledScope disabled(!a_context.canManageAssets);
+        if (ImGui::SmallButton(a_context.text("Update all Prefabs", "全 Prefab を更新")))
+        {
+            finish_transform_input(a_state, a_actions);
+            emit_editor_action(a_actions, EditorActionKind::UpdateAllPrefabs);
+        }
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("%s", a_context.text("Keep overrides in this document. Undo once to revert.",
+                "このファイルの配置差分を保って更新します。1 回の Undo で元に戻せます。"));
+        }
         blankStart = ImGui::GetCursorScreenPos();
     }
     const bool showPlay = a_context.isPlaying && a_context.playScene;

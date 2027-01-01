@@ -1,0 +1,107 @@
+formatVersion=28
+sceneId=336a1000-a0b1-4c25-86d9-000000000001
+name=Timeline Flight
+timeline=336a1000-a0b1-4c25-86d9-000000000100|seconds|4||Score
+timeline.track=336a1000-a0b1-4c25-86d9-000000000101||BGM
+timeline.event=336a1000-a0b1-4c25-86d9-000000000102|audio|0|2||e117cd4f-3d76-43b2-ac57-3a3501f3f1ad|Cruise|bgm|1|0.36
+timeline.event=336a1000-a0b1-4c25-86d9-000000000103|audio|2|2||b0a1188f-ec2f-4460-a78a-6c46cbb38289|Contact|bgm|1|0.16
+timeline.track=336a1000-a0b1-4c25-86d9-000000000104|336a1000-a0b1-4c25-86d9-000000000005|Drive
+timeline.event=336a1000-a0b1-4c25-86d9-000000000105|effect|0|2||336a1000-a0b1-4c25-86d9-000000000061|Ion
+timeline.event=336a1000-a0b1-4c25-86d9-000000000106|effect|2|2||336a1000-a0b1-4c25-86d9-000000000062|Burst
+timeline=336a1000-a0b1-4c25-86d9-000000000200|distance|12|336a1000-a0b1-4c25-86d9-000000000004|Route
+timeline.track=336a1000-a0b1-4c25-86d9-000000000201|336a1000-a0b1-4c25-86d9-000000000006|Squad
+timeline.event=336a1000-a0b1-4c25-86d9-000000000202|prefab|0|5.5|Gate|336a1000-a0b1-4c25-86d9-000000000040|Vanguard|1
+timeline.track=336a1000-a0b1-4c25-86d9-000000000203|336a1000-a0b1-4c25-86d9-000000000003|Orbit
+timeline.event=336a1000-a0b1-4c25-86d9-000000000204|camera|1.5|5.25|Gate||Bank|0.5|0.035|0.22|8
+timeline.track=336a1000-a0b1-4c25-86d9-000000000205|336a1000-a0b1-4c25-86d9-000000000005|Comms
+timeline.event=336a1000-a0b1-4c25-86d9-000000000206|signal|3.75|0|Gate||Pass
+ambientLight.color=1,1,1
+ambientLight.intensity=0.899999976
+
+[object 336a1000-a0b1-4c25-86d9-000000000002]
+name=Director
+active=true
+transform.position=0,0,10
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.100000001
+camera.far=100
+script.336a1000-a0b1-4c25-86d9-000000000009.typeId=sample.FlightDirector
+script.336a1000-a0b1-4c25-86d9-000000000009.schemaVersion=1
+script.336a1000-a0b1-4c25-86d9-000000000009.enabled=true
+script.336a1000-a0b1-4c25-86d9-000000000009.property.path=object:336a1000-a0b1-4c25-86d9-000000000004
+script.336a1000-a0b1-4c25-86d9-000000000009.property.craft=object:336a1000-a0b1-4c25-86d9-000000000005
+
+[object 336a1000-a0b1-4c25-86d9-000000000003]
+name=Orbit
+active=true
+transform.position=5,0,8.66025352
+transform.rotation=0,0.258819044,0,0.965925813
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.100000001
+camera.far=100
+
+[object 336a1000-a0b1-4c25-86d9-000000000004]
+name=Path
+active=true
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+spline.path=open|linear,-6,-1,0,0,0,0,0,0,0|linear,6,-1,0,0,0,0,0,0,0
+spline.motion=once,3,3|3,Gate
+
+[object 336a1000-a0b1-4c25-86d9-000000000005]
+name=Craft
+active=true
+transform.position=-6,-1,0
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+
+[object 336a1000-a0b1-4c25-86d9-000000000006]
+name=Gate
+active=true
+transform.position=0,0.699999988,-1
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+
+[object 336a1000-a0b1-4c25-86d9-000000000007]
+name=Hull
+active=true
+parent=336a1000-a0b1-4c25-86d9-000000000005
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=1.14999998,0.330000013,0.379999995
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000051
+
+[object 336a1000-a0b1-4c25-86d9-000000000008]
+name=Wing
+active=true
+parent=336a1000-a0b1-4c25-86d9-000000000005
+transform.position=-0.200000003,0,0
+transform.rotation=0,0,0.173648,0.984808028
+transform.scale=0.280000001,0.949999988,0.209999993
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000054
+
+[object 336a1000-a0b1-4c25-86d9-000000000010]
+name=Lane
+active=true
+transform.position=0,-2.0999999,-1
+transform.rotation=0,0,0,1
+transform.scale=12,0.0549999997,0.119999997
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000053
+
+[object 336a1000-a0b1-4c25-86d9-000000000011]
+name=Gate post
+active=true
+transform.position=-3,-2.0999999,-1
+transform.rotation=0,0,0,1
+transform.scale=0.0799999982,0.439999998,0.119999997
+mesh.assetId=cue://engine/mesh/cube
+material.assetId=336a1000-a0b1-4c25-86d9-000000000052

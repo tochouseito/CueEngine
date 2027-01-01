@@ -1,4 +1,4 @@
-formatVersion=20
+formatVersion=27
 sceneId=00222000-2222-4022-a222-000002222000
 name=Duplicated Room
 ambientLight.color=0,1,0
@@ -13,6 +13,8 @@ skybox.specularIblIntensity=0.75
 
 [object 9a00d731-7759-424c-9ade-fd086d624551]
 name=Cube
+spline.path=closed|linear,0,0,0,0,0,0,0,0,0|linear,0,0,3,0,0,0,0,0,0
+spline.motion=loop,6,3|2,Gate
 mesh.assetId=cue://engine/mesh/cube
 material.assetId=2dfa128d-1459-4817-815c-ad0566bce595
 effect.playOnStart=false
@@ -31,3 +33,14 @@ camera.projection=perspective
 camera.fovYRadians=1.04719758
 camera.near=0.1
 camera.far=1000
+camera.rail=9a00d731-7759-424c-9ade-fd086d624551||tangent|0.75,0.75,0,1,0,30
+
+[object 00222000-2222-4022-a222-000002222005]
+name=BlendCamera
+transform.position=4,1,4
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.57079637
+camera.near=0.2
+camera.far=500

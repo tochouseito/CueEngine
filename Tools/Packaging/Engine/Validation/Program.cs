@@ -72,7 +72,7 @@ internal static class Program
             }
             SafePaths.regular_file(Path.Combine(engine.Root, "Bin", "Tools", "sqlite3.dll"));
             foreach (var sample in new[] { "RotateCube", "GameUI", "Navigation", "TriggerCrossing", "SpatialAudio", "Locomotion",
-                                          "AnimationController", "NavigationLinks" })
+                                          "AnimationController", "NavigationLinks", "CameraAim", "PrefabPool", "TimelineFlight" })
             {
                 var folder = Path.Combine(engine.Root, "Samples", sample);
                 SafePaths.regular_file(Path.Combine(folder, sample + ".cueproj"));
@@ -89,6 +89,12 @@ internal static class Program
             SafePaths.regular_file(Path.Combine(controllerContent, "Materials", "Marker.cuemat"));
             SafePaths.regular_file(Path.Combine(controllerContent, "Models", "Marker.cuemodel"));
             SafePaths.regular_file(Path.Combine(sampleRoot, "NavigationLinks", "Content", "Scenes", "Annex.cuescene"));
+            SafePaths.regular_file(Path.Combine(sampleRoot, "CameraAim", "Content", "Scenes", "Aim.cuescene"));
+            SafePaths.regular_file(Path.Combine(sampleRoot, "PrefabPool", "Content", "Pod.cueprefab"));
+            var flightContent = Path.Combine(sampleRoot, "TimelineFlight", "Content");
+            SafePaths.regular_file(Path.Combine(flightContent, "Vanguard.cueprefab"));
+            SafePaths.regular_file(Path.Combine(flightContent, "Sounds", "Air.wav"));
+            SafePaths.regular_file(Path.Combine(flightContent, "Sounds", "Impact.wav"));
             var projects = new ProjectService(store);
             var cube = await projects.create_async(engine, Path.Combine(root, "RotateCube"), "Package Cube", "PackageCube",
                 CancellationToken.None);

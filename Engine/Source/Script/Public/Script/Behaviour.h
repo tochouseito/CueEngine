@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <typeinfo>
@@ -35,6 +36,36 @@ struct ScriptCollision final
 {
     GameObjectRef other;
     bool isTrigger = false;
+};
+
+enum class ScriptTimelineAction : std::int32_t
+{
+    Trigger,
+    Enter,
+    Leave,
+    Restore,
+};
+
+enum class ScriptTimelineKind : std::int32_t
+{
+    Signal,
+    SpawnPrefab,
+    Camera,
+    Audio,
+    Effect,
+};
+
+/// @brief 通過したイベントの値。ゲーム側で文字列を保持できるよう ABI から複写する
+struct ScriptTimelineEvent final
+{
+    std::string timelineId;
+    std::string eventId;
+    std::string trackId;
+    std::string targetId;
+    std::string name;
+    double position;
+    ScriptTimelineAction action;
+    ScriptTimelineKind kind;
 };
 
 /// @brief ゲーム側で継承する実行単位。生成・破棄は Game Module、呼出順は ScriptSystem が管理する
@@ -85,6 +116,10 @@ class Behaviour
     }
     /// @brief 自身の Effect の再生終了または差し替え結果を受け取る
     virtual void on_effect_event(EffectEvent /*a_reason*/)
+    {
+    }
+    /// @brief 同じ Scene の演出を順番に受け取る。参照は Callback 中だけ有効
+    virtual void on_timeline_event(const ScriptTimelineEvent &)
     {
     }
     /// @brief 形状の組が接触・重複を開始した Tick の物理更新後に受け取る
@@ -609,6 +644,15 @@ class Behaviour
     }
     /// @brief 現在の World のメインカメラ選択を解除する
     void clear_main_camera() const { script::require(game_object().clear_main_camera()); }
+    /// @brief 同じ Scene に対象がある場合だけ切り替え、Camera や秒数の不正は通常通り通知する
+    void try_set_main_camera(std::string_view a_name, double a_blendSeconds = 0) const
+    {
+        auto camera = find_by_name(a_name);
+        if (camera.has_value())
+        {
+            script::require(camera.try_value()->set_main_camera(a_blendSeconds));
+        }
+    }
     /// @brief 自身の Camera を World の Main Camera として選ぶ
     [[nodiscard]] Result<void> set_main_camera() const
     {

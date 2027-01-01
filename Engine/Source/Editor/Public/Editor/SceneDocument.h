@@ -69,6 +69,7 @@ class SceneDocument final
     {
         AddObject,
         AddObjects,
+        UpdatePrefab,
         DeleteObject,
         EditObject,
         Transform,
@@ -78,6 +79,14 @@ class SceneDocument final
         AudioMixer,
         NavigationBake,
         Skybox,
+        Timeline,
+    };
+    // Apply の前後はコメントや改行を含む原本のバイト列で照合する。FileSystem は操作中だけ借用する
+    struct PrefabWrite final
+    {
+        Path file;
+        std::string before;
+        std::string after;
     };
     struct Command final
     {
@@ -85,6 +94,9 @@ class SceneDocument final
         SceneObjectDescriptor object;
         SceneObjectDescriptor objectAfter;
         std::vector<std::pair<std::size_t, SceneObjectDescriptor>> structuralObjects;
+        // Prefab 更新では対象配置だけを変更前後の位置と一緒に復元する
+        std::vector<std::pair<std::size_t, SceneObjectDescriptor>> updatedObjects;
+        std::optional<PrefabWrite> prefabWrite;
         std::size_t objectIndex = 0;
         math::floatTransform before;
         math::floatTransform after;
@@ -100,6 +112,10 @@ class SceneDocument final
         std::string bakeAfter;
         std::optional<SceneSkyboxDescriptor> skyboxBefore;
         std::optional<SceneSkyboxDescriptor> skyboxAfter;
+        // 追加・削除では片側だけを保持し、別の演出を複製せず元の順番へ戻す
+        std::size_t timelineIndex{};
+        std::optional<SceneTimeline> timelineBefore;
+        std::optional<SceneTimeline> timelineAfter;
         std::uint32_t formatBefore = 1;
         std::uint32_t formatAfter = 1;
         std::string selectedBefore;

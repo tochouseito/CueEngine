@@ -93,25 +93,339 @@ void draw_object_name(const SceneDocument &a_document, const SceneObjectDescript
     }
 }
 
-/// @brief 配置元のファイル名を表示し、見つからない場合も保存済み ID を確認できるようにする
-void draw_prefab_source(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context)
+/// @brief 長い参照 ID や複合値はセルの幅で切り、Hover で全体を表示する
+void draw_prefab_value(const std::string &a_text)
 {
-    if (!a_object.prefabSourceId)
+    ImGui::TextUnformatted(a_text.c_str());
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36.0f);
+        ImGui::TextUnformatted(a_text.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+/// @brief 右側の操作は確認画面を開くだけに留める。確認前の取消は履歴を作らない
+void draw_prefab_overrides(const SceneDocument &a_document, const SceneObjectDescriptor &a_object, const Path &a_file,
+                           const EditorUiContext &a_context, EditorUiState &a_state,
+                           std::vector<EditorAction> &a_actions)
+{
+    const auto *popup = a_context.text("Prefab Overrides###PrefabOverrides", "Prefab の差分###PrefabOverrides");
+    auto &summary = a_state.prefabOverrides;
+    auto &pending = a_state.pendingPrefabEdit;
+    const bool busy = !a_context.canManageAssets || a_context.isPlaying || a_context.isPlayBusy;
+    {
+        const EditorDisabledScope disabled(busy);
+        if (ImGui::Button(a_context.text("Overrides...###Overrides", "差分と関連解除...###Overrides")))
+        {
+            finish_transform_input(a_state, a_actions);
+            pending.reset();
+            a_state.prefabSelection = a_object.objectId;
+            a_state.prefabError.clear();
+            auto result = inspect_prefab_overrides(a_document, a_object.objectId);
+            if (result.has_value())
+            {
+                summary = result.take_value();
+            }
+            else
+            {
+                summary = {};
+                a_state.prefabError = result.try_error()->operation;
+            }
+            ImGui::OpenPopup(popup);
+        }
+    }
+    if (!ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        return;
+    }
+    const auto close = [&]
+    {
+        pending.reset();
+        summary = {};
+        ImGui::CloseCurrentPopup();
+    };
+    const auto &link = *a_object.prefabLink;
+    const bool isBase = link.placementId == a_document.scene().descriptor().prefabBasePlacementId;
+    const auto target = a_document.file() ? a_document.file()->filename() : a_document.scene().descriptor().name;
+    ImGui::Text("%s  %s", a_context.text("Editing", "編集先"), target.c_str());
+    ImGui::Text("%s  %s", isBase ? a_context.text("Base Prefab", "継承元") : a_context.text("Source Prefab", "配置元"),
+                a_file.is_empty() ? link.prefabId.c_str() : a_file.filename().c_str());
+    const bool available = link.baseline && !a_file.is_empty();
+    if (!a_state.prefabError.empty() || busy || summary.revision != a_document.revision() ||
+        link.placementId != summary.placementId || a_state.prefabSelection != a_object.objectId)
+    {
+        ImGui::TextUnformatted(
+            a_state.prefabError.empty()
+                ? a_context.text("Reopen to refresh the selection.", "状態が変わりました。差分を開き直してください。")
+                : a_state.prefabError.c_str());
+        if (ImGui::Button(a_context.text("Close", "閉じる")))
+        {
+            close();
+        }
+    }
+    else if (pending)
+    {
+        if (pending->item)
+        {
+            const auto &row = summary.items[*pending->item];
+            ImGui::Text("%s / %s", row.objectName.c_str(), row.field.c_str());
+        }
+        else if (pending->operation != PrefabOperation::Unpack)
+        {
+            ImGui::TextUnformatted(
+                isBase ? a_context.text("All inherited overrides.", "継承元に対するすべての差分が対象です。")
+                       : a_context.text("All changes except root placement transforms.",
+                                        "ルートの配置姿勢を除くすべての差分が対象です。"));
+        }
+        if (pending->operation != PrefabOperation::Unpack)
+        {
+            // 追加した子を消す Revert と、削除した子を他の配置からも消す Apply を明示する
+            std::size_t added = 0;
+            std::size_t removed = 0;
+            for (std::size_t i = 0; i < summary.items.size(); ++i)
+            {
+                if (!pending->item || *pending->item == i)
+                {
+                    added += summary.items[i].field == "Object.added";
+                    removed += summary.items[i].field == "Object.removed";
+                }
+            }
+            if (pending->operation == PrefabOperation::Revert)
+            {
+                std::swap(added, removed);
+            }
+            if (added || removed)
+            {
+                ImGui::Text(a_context.text("Object changes per placement: %zu added, %zu removed",
+                                           "配置あたりのオブジェクト変更　追加 %zu 個、削除 %zu 個"),
+                            added, removed);
+            }
+        }
+        switch (pending->operation)
+        {
+        case PrefabOperation::Apply:
+            ImGui::TextWrapped("%s", a_file.utf8().c_str());
+            ImGui::Text(a_context.isEditingPrefab
+                            ? a_context.text("Save the linked part and update %zu placements in this Prefab?",
+                                             "部品の原本を保存し、編集中の Prefab 内の %zu 配置に反映しますか？")
+                            : a_context.text("Save the Prefab and update %zu linked placements in this Scene?",
+                                             "原本を保存し、この Scene 内の %zu 配置に反映しますか？"),
+                        summary.linkedPlacements);
+            ImGui::TextUnformatted(
+                a_context.text("Other Scene files will not be edited.", "他の Scene ファイルは変更しません。"));
+            break;
+        case PrefabOperation::Revert:
+            ImGui::TextUnformatted(
+                isBase ? a_context.text("Restore values from the immediate base?", "直近の継承元の値に戻しますか？")
+                       : a_context.text("Restore only this placement from its Prefab?",
+                                        "この配置だけを原本の値に戻しますか？"));
+            break;
+        case PrefabOperation::Unpack:
+            ImGui::Text(a_context.text("Unlink %zu objects in this placement and keep their values?",
+                                       "この配置の %zu 個の値を保ち、関連を解除しますか？"),
+                        summary.linkedObjects);
+            break;
+        }
+        {
+            const EditorDisabledScope disabled(!available && pending->operation != PrefabOperation::Unpack);
+            if (ImGui::Button(a_context.text("Confirm###ConfirmPrefab", "実行###ConfirmPrefab")))
+            {
+                emit_editor_action(a_actions, EditorActionKind::EditPrefab, a_object.objectId);
+                a_actions.back().assetPath = a_file;
+                a_actions.back().prefabEdit = *pending;
+                close();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(a_context.text("Cancel###CancelPrefab", "キャンセル###CancelPrefab")))
+        {
+            pending.reset();
+        }
+    }
+    else
+    {
+        const auto choose = [&](PrefabOperation a_operation, std::optional<std::size_t> a_index = {})
+        { pending = PrefabEdit{a_operation, summary.placementId, summary.revision, a_index}; };
+        if (!available)
+        {
+            ImGui::TextUnformatted(isBase
+                                       ? a_context.text("Restore the missing base Prefab before editing.",
+                                                        "継承元の Prefab を復元してください。")
+                                       : a_context.text("Missing source or baseline. Only Unpack is available.",
+                                                        "原本または基準値を確認できないため、関連解除のみ可能です。"));
+        }
+        else if (summary.items.empty())
+        {
+            ImGui::TextUnformatted(a_context.text("No overrides.", "差分はありません。"));
+        }
+        else
+        {
+            const auto unit = ImGui::GetFontSize();
+            const auto display = ImGui::GetIO().DisplaySize;
+            const ImVec2 size{std::min(unit * 54, display.x * 0.92f), std::min(unit * 16, display.y * 0.55f)};
+            if (ImGui::BeginTable("##PrefabDiff", 4,
+                                  ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                                      ImGuiTableFlags_ScrollY,
+                                  size))
+            {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn(a_context.text("Object / Field", "対象 / 項目"));
+                ImGui::TableSetupColumn(isBase ? a_context.text("Inherited", "継承値") : a_context.text("Original (last sync)", "原本（同期時）"));
+                ImGui::TableSetupColumn(isBase ? a_context.text("Variant", "派生値") : a_context.text("Current", "現在"));
+                ImGui::TableSetupColumn(a_context.text("Action", "操作"), ImGuiTableColumnFlags_WidthFixed, unit * 10);
+                ImGui::TableHeadersRow();
+                for (std::size_t i = 0; i < summary.items.size(); ++i)
+                {
+                    const auto &row = summary.items[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::TableNextColumn();
+                    draw_prefab_value(row.objectName + " / " + row.field);
+                    ImGui::TableNextColumn();
+                    draw_prefab_value(row.original);
+                    ImGui::TableNextColumn();
+                    draw_prefab_value(row.current);
+                    ImGui::TableNextColumn();
+                    if (!isBase)
+                    {
+                        const EditorDisabledScope disabled(row.isPlacementTransform);
+                        if (ImGui::SmallButton(a_context.text("Apply", "反映")))
+                        {
+                            choose(PrefabOperation::Apply, i);
+                        }
+                        ImGui::SameLine();
+                    }
+                    if (ImGui::SmallButton(a_context.text("Revert", "元に戻す")))
+                    {
+                        choose(PrefabOperation::Revert, i);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            if (!isBase)
+            {
+                ImGui::TextUnformatted(a_context.text("Root transforms can only be reverted per field.",
+                                                      "ルートの姿勢は項目ごとの復元のみ可能です。"));
+            }
+            const EditorDisabledScope disabled(
+                std::ranges::all_of(summary.items, &PrefabDifference::isPlacementTransform));
+            if (!isBase)
+            {
+                if (ImGui::Button(a_context.text("Apply All###ApplyAll", "すべて反映###ApplyAll")))
+                {
+                    choose(PrefabOperation::Apply);
+                }
+                ImGui::SameLine();
+            }
+            if (ImGui::Button(a_context.text("Revert All###RevertAll", "すべて元に戻す###RevertAll")))
+            {
+                choose(PrefabOperation::Revert);
+            }
+            ImGui::SameLine();
+        }
+        if (!isBase)
+        {
+            if (ImGui::Button(a_context.text("Unpack###Unpack", "関連解除###Unpack")))
+            {
+                choose(PrefabOperation::Unpack);
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::Button(a_context.text("Close###CloseOverrides", "閉じる###CloseOverrides")))
+        {
+            close();
+        }
+    }
+    ImGui::EndPopup();
+}
+
+/// @brief 配置元のファイル名を表示し、見つからない場合も保存済み ID を確認できるようにする
+void draw_prefab_source(const SceneDocument &a_document, const SceneObjectDescriptor &a_object,
+                        const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+{
+    if (!a_object.prefabLink && !a_object.prefabSourceId)
     {
         return;
     }
 
-    const auto &id = *a_object.prefabSourceId;
-    const auto source = std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
-    {
-        return a_choice.kind == ScriptPropertyKind::Prefab && a_choice.id == id;
-    });
+    const auto &id = a_object.prefabLink ? a_object.prefabLink->prefabId : *a_object.prefabSourceId;
+    const auto source =
+        std::ranges::find_if(a_context.scriptReferences, [&](const auto &a_choice)
+                             { return a_choice.kind == ScriptPropertyKind::Prefab && a_choice.id == id; });
     const bool isMissing = source == a_context.scriptReferences.end();
-    draw_inspector_field_label(a_context.text("Source Prefab", "配置元Prefab"));
-    ImGui::TextUnformatted(isMissing ? a_context.text("Missing Prefab", "Prefab が見つかりません") : source->name.c_str());
+    const bool isBase = a_object.prefabLink &&
+                        a_document.scene().descriptor().prefabBasePlacementId == a_object.prefabLink->placementId;
+    draw_inspector_field_label(isBase ? a_context.text("Base Prefab", "継承元 Prefab")
+                                      : a_context.text("Source Prefab", "配置元Prefab"));
+    ImGui::TextUnformatted(isMissing ? a_context.text("Missing Prefab", "Prefab が見つかりません")
+                                     : source->name.c_str());
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
     {
-        ImGui::SetTooltip("%s", id.c_str());
+        ImGui::BeginTooltip();
+        ImGui::Text("Prefab ID: %s", id.c_str());
+        if (a_object.prefabLink)
+        {
+            const auto &link = *a_object.prefabLink;
+            ImGui::Text("%s: %s", a_context.text("Placement", "配置 ID"), link.placementId.c_str());
+            ImGui::Text("%s: %s", a_context.text("Source Object", "元の Object"), link.sourceObjectId.c_str());
+            ImGui::Text("%s: %s", a_context.text("Placed Object", "配置先 Object"), a_object.objectId.c_str());
+        }
+        ImGui::EndTooltip();
+    }
+    if (!a_object.prefabLink)
+    {
+        ImGui::TextWrapped("%s",
+                           a_context.text("Legacy placement. Source element IDs are unknown. Scene values are kept.",
+                                          "旧形式の配置です。元の要素と照合できないため Scene の値を保持します。"));
+        return;
+    }
+    const bool unique =
+        std::ranges::count_if(a_context.scriptReferences, [&](const auto &a_choice)
+                              { return a_choice.kind == ScriptPropertyKind::Prefab && a_choice.id == id; }) == 1;
+    draw_prefab_overrides(a_document, a_object, unique ? source->path : Path{}, a_context, a_state, a_actions);
+    if (!a_object.prefabLink->baseline)
+    {
+        ImGui::TextWrapped("%s", a_context.text("No original values. This placement cannot be updated safely.",
+                                                "配置時の基準値がないため、この配置は更新できません。"));
+        return;
+    }
+    if (isMissing)
+    {
+        return;
+    }
+    if (!unique)
+    {
+        ImGui::TextWrapped("%s",
+                           a_context.text("Duplicate Prefab ID. Update blocked.", "配置元の ID が重複しています。"));
+        return;
+    }
+    const EditorDisabledScope disabled(!a_context.canManageAssets || a_context.isPlaying || a_context.isPlayBusy ||
+                                       source->path.is_empty());
+    if (ImGui::Button(isBase ? a_context.text("Edit base Prefab", "継承元を編集")
+                             : a_context.text("Edit source Prefab", "配置元を編集")))
+    {
+        finish_transform_input(a_state, a_actions);
+        emit_editor_action(a_actions, EditorActionKind::OpenAssetScene);
+        a_actions.back().assetPath = source->path;
+    }
+    if (ImGui::Button(isBase ? a_context.text("Update from base Prefab", "継承元から更新")
+                      : a_context.isEditingPrefab
+                          ? a_context.text("Update linked parts in this Prefab", "この Prefab 内の同じ部品を更新")
+                          : a_context.text("Update all in this Scene", "この Scene 内の同じ Prefab を更新")))
+    {
+        finish_transform_input(a_state, a_actions);
+        emit_editor_action(a_actions, EditorActionKind::UpdatePrefab, a_object.objectId);
+        a_actions.back().assetPath = source->path;
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+    {
+        ImGui::SetTooltip(
+            "%s", a_context.text(
+                      "Keep local edits. Only linked placements with original values are updated. Save separately.",
+                      "個別の編集を保ち、基準値がある配置だけを更新します。保存は別途行ってください。"));
     }
 }
 
@@ -1215,6 +1529,10 @@ void draw_add_component(const SceneObjectDescriptor &a_object,
     {
         request(EditorComponentKind::Navigation);
     }
+    if (!a_object.spline && ImGui::MenuItem(a_context.text("Spline", "スプライン")))
+    {
+        request(EditorComponentKind::Spline);
+    }
     if (!a_object.gameUi && ImGui::MenuItem(a_context.text("Game UI", "ゲーム UI")))
     {
         request(EditorComponentKind::GameUi);
@@ -1538,8 +1856,63 @@ void draw_rigid_body_inspector(const SceneObjectDescriptor &a_object, const Edit
     }
 }
 
-/// @brief 透視投影の画角は度で入力し、確定した値を Scene と同じ単位で編集履歴へ渡す
-void draw_camera_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+/// @brief 経路を解除すると通常の Camera に戻す。参照先を切り替えるだけなら調整値を引き継ぐ
+[[nodiscard]] bool edit_camera_rail(std::optional<SceneCameraRail> &a_rail, const SceneObjectDescriptor &a_object,
+                                    const SceneDescriptor &a_scene, const EditorUiContext &a_context,
+                                    EditorUiState &a_state, bool a_canEdit)
+{
+    const auto reference = [&](const char *a_label, const char *a_widget, std::string &a_id, bool a_spline)
+    {
+        draw_inspector_field_label(a_label);
+        ScriptPropertyValue value;
+        value.kind = ScriptPropertyKind::Object;
+        value.text = a_id;
+        if (!draw_inspector_reference(a_widget, a_context.text("None", "なし"), value, ScriptAssetKind::Any,
+                                      a_scene.objects, a_context, a_state, a_canEdit, std::nullopt,
+                                      {a_object.objectId, a_spline}))
+        {
+            return false;
+        }
+        a_id = std::move(value.text);
+        return true;
+    };
+    std::string path = a_rail ? a_rail->splineId : std::string{};
+    bool changed = reference(a_context.text("Camera Spline", "カメラ経路"), "##CameraSpline", path, true);
+    if (changed)
+    {
+        if (path.empty())
+        {
+            a_rail.reset();
+            return true;
+        }
+        if (!a_rail)
+        {
+            a_rail.emplace();
+        }
+        a_rail->splineId = std::move(path);
+    }
+    if (!a_rail)
+    {
+        return false;
+    }
+    auto &settings = a_rail->settings;
+    changed = edit_inspector_scalar(a_context.text("Start Distance", "開始距離"), "##CameraStartDistance",
+                                    settings.startDistance) || changed;
+    changed = edit_inspector_scalar(a_context.text("Playback Speed (x)", "再生倍率"), "##CameraPlaybackSpeed",
+                                    settings.playbackSpeed) || changed;
+    changed = edit_inspector_vector(a_context.text("Local Offset", "ローカルオフセット"), "##CameraOffset",
+                                    settings.offset) || changed;
+    draw_inspector_field_label(a_context.text("Follow Tangent", "接線に追従"));
+    changed = ImGui::Checkbox("##CameraFollowTangent", &settings.followTangent) || changed;
+    changed = reference(a_context.text("Look At", "注視対象"), "##CameraLookAt", a_rail->lookAtId, false) || changed;
+    changed = edit_inspector_scalar(a_context.text("Roll (deg)", "ロール（度）"), "##CameraRoll",
+                                    settings.rollDegrees) || changed;
+    return changed;
+}
+
+/// @brief 透視投影と経路設定を同じ Camera の編集履歴に渡す
+void draw_camera_inspector(const SceneObjectDescriptor &a_object, const SceneDescriptor &a_scene,
+                           const EditorUiContext &a_context, EditorUiState &a_state,
                            std::vector<EditorAction> &a_actions, bool a_canEdit)
 {
     const EditorDisabledScope disabled(!a_canEdit);
@@ -1558,6 +1931,7 @@ void draw_camera_inspector(const SceneObjectDescriptor &a_object, const EditorUi
                                     camera.nearClip) || changed;
     changed = edit_inspector_scalar(a_context.text("Far Clip", "遠クリップ距離"), "##CameraFarClip",
                                     camera.farClip) || changed;
+    changed = edit_camera_rail(camera.rail, a_object, a_scene, a_context, a_state, a_canEdit) || changed;
     if (a_canEdit && changed)
     {
         // Scene の共通検証で画角と 0 < Near < Far をまとめて確認し、不正値なら正本と履歴を維持する
@@ -1778,8 +2152,18 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
             else if (operation == EditorValueOperation::Reset || operation == EditorValueOperation::Paste)
             {
                 emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_object.objectId);
-                a_actions.back().componentValues = operation == EditorValueOperation::Reset
-                    ? editorComponentValues(Value{}) : *copied;
+                if (operation == EditorValueOperation::Paste)
+                {
+                    a_actions.back().componentValues = *copied;
+                }
+                else if constexpr (std::is_same_v<Value, SceneSplineDescriptor>)
+                {
+                    a_actions.back().componentValues = default_editor_spline();
+                }
+                else
+                {
+                    a_actions.back().componentValues = Value{};
+                }
             }
         }
         if (isOpen)
@@ -1839,7 +2223,9 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     bool keepCamera = true;
     drawSection(a_object.camera.has_value(), a_context.text("Camera###InspectorCamera", "カメラ###InspectorCamera"), [&]
     {
-        draw_camera_inspector(a_object, a_context, a_actions, canEdit);
+        const auto &scene = a_context.isPlaying && a_context.playScene ? *a_context.playScene
+                                                                       : a_document.scene().descriptor();
+        draw_camera_inspector(a_object, scene, a_context, a_state, a_actions, canEdit);
     }, canRemove ? &keepCamera : nullptr, [&] { return *a_object.camera; });
     if (!keepCamera)
     {
@@ -1916,6 +2302,15 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
     {
         remove(EditorComponentKind::LineRenderer);
     }
+    bool keepSpline = true;
+    drawSection(
+        a_object.spline.has_value(), a_context.text("Spline###InspectorSpline", "スプライン###InspectorSpline"),
+        [&] { draw_spline_inspector(a_object, a_context, a_state, a_actions, canEdit); },
+        canRemove ? &keepSpline : nullptr, [&] { return *a_object.spline; });
+    if (!keepSpline)
+    {
+        remove(EditorComponentKind::Spline);
+    }
     bool keepNavigation = true;
     drawSection(a_object.navigation.has_value(),
         a_context.text("Navigation###InspectorNavigation", "ナビゲーション###InspectorNavigation"), [&]
@@ -1984,8 +2379,9 @@ void draw_component_sections(const SceneObjectDescriptor &a_object, const Editor
 }
 } // namespace
 
-Result<void> draw_transform_inspector(const SceneDocument &a_document, const EditorUiContext &a_context,
-                                      EditorUiState &a_state, std::vector<EditorAction> &a_actions)
+void draw_transform_inspector(const SceneDocument &a_document, const SceneObjectDescriptor *a_object,
+                              const EditorUiContext &a_context, EditorUiState &a_state,
+                              std::vector<EditorAction> &a_actions)
 {
     if (a_state.wasPlaying != a_context.isPlaying)
     {
@@ -2003,20 +2399,9 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
         a_state.hasInvalidRotationInput = false;
         a_state.wasPlaying = a_context.isPlaying;
     }
-    const SceneObjectDescriptor *object = nullptr;
-    const auto *descriptor = a_context.isPlaying ? a_context.playScene : &a_document.scene().descriptor();
-    if (descriptor)
-    {
-        for (const auto &candidate : descriptor->objects)
-            if (candidate.objectId == a_context.playSelection.value_or(a_document.selected_object_id()))
-            {
-                object = &candidate;
-                break;
-            }
-    }
     if (!a_context.isPlaying)
     {
-        synchronize_input(a_document, a_state, object);
+        synchronize_input(a_document, a_state, a_object);
     }
     const auto *viewport = ImGui::GetMainViewport();
     const float width = (std::max)(a_context.displayWidth, 1.0f);
@@ -2030,24 +2415,23 @@ Result<void> draw_transform_inspector(const SceneDocument &a_document, const Edi
     if (!panel.is_visible())
     {
         finish_hidden_transform(a_state, a_actions);
-        return Result<void>::success();
+        return;
     }
     if (!a_context.isProjectOpen)
     {
         finish_hidden_transform(a_state, a_actions);
         ImGui::TextUnformatted(a_context.text("No project open", "プロジェクト未選択"));
-        return Result<void>::success();
+        return;
     }
-    if (!object)
+    if (!a_object)
     {
         finish_hidden_transform(a_state, a_actions);
         ImGui::TextUnformatted(a_context.text("Select an object.", "オブジェクトを選択してください。"));
-        return Result<void>::success();
+        return;
     }
-    draw_object_name(a_document, *object, a_context, a_state, a_actions);
-    draw_prefab_source(*object, a_context);
-    draw_component_sections(*object, a_context, a_document, a_state, a_actions);
-    draw_add_component(*object, a_context, a_document.is_transform_editing(), a_actions);
-    return Result<void>::success();
+    draw_object_name(a_document, *a_object, a_context, a_state, a_actions);
+    draw_prefab_source(a_document, *a_object, a_context, a_state, a_actions);
+    draw_component_sections(*a_object, a_context, a_document, a_state, a_actions);
+    draw_add_component(*a_object, a_context, a_document.is_transform_editing(), a_actions);
 }
 } // namespace cue

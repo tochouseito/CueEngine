@@ -130,6 +130,20 @@ Result<ProductSceneAssets> load_product_assets(const Scene &a_scene, ResourceMan
             }
         }
 
+        // 追加 Scene と同様、Timeline だけが参照する Effect の描画資源も起動時に準備する
+        for (const auto &timeline : a_scene.descriptor().timelines)
+        {
+            for (const auto &track : timeline.tracks)
+            {
+                for (const auto &event : track.events)
+                {
+                    if (event.asset_kind() == AssetKind::Effect)
+                    {
+                        effectIds.insert(event.assetId);
+                    }
+                }
+            }
+        }
         ProductSceneAssets selected;
         if (const auto &skybox = a_scene.descriptor().skybox)
         {

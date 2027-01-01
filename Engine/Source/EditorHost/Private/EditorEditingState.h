@@ -160,6 +160,8 @@ struct EditorHost::EditingState final
     std::optional<MaterialAsset> previewMaterial;
     std::vector<EditorMaterialChoice> materials;
     std::vector<EditorScriptReferenceChoice> scriptReferences;
+    std::optional<std::uint64_t> timelineCheckedRevision;
+    std::string timelineDiagnostic;
     std::vector<EditorAsset> scriptSources;
     std::vector<DataTableAsset> dataTables;
     std::vector<AudioAsset> audioClips;

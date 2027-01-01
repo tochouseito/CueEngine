@@ -183,7 +183,7 @@ bool draw_property_value(ScriptPropertyValue &a_value, const ScriptPropertyDescr
 bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
                              ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
                              const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit,
-                             std::optional<TextureColorSpace> a_textureColorSpace)
+                             std::optional<TextureColorSpace> a_textureColorSpace, InspectorObjectFilter a_filter)
 {
     const auto matches = [&](const EditorScriptReferenceChoice &a_choice)
     {
@@ -215,11 +215,15 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
         const auto key = parse_scene_object_key(a_id);
         return key && key->ticket == (selected ? selected->ticket : 0) ? key->objectId : std::string_view{};
     };
+    const auto matchesObject = [&](const SceneObjectDescriptor &a_object)
+    {
+        return a_object.objectId != a_filter.excludedId && (!a_filter.requiresSpline || a_object.spline.has_value());
+    };
     const char *label = a_value.text.empty() ? a_empty : nullptr;
     if (isObject && !a_value.text.empty())
     {
         const auto found = std::ranges::find_if(a_objects, [&](const auto &a_object)
-        { return localId(a_object.objectId) == a_value.text; });
+        { return matchesObject(a_object) && localId(a_object.objectId) == a_value.text; });
         if (found != a_objects.end())
         {
             label = found->name.c_str();
@@ -287,7 +291,7 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
         if (isObject)
         {
             return std::ranges::any_of(a_objects, [&](const SceneObjectDescriptor &a_object)
-            { return select(a_object.objectId, a_object.name); });
+            { return matchesObject(a_object) && select(a_object.objectId, a_object.name); });
         }
         return std::ranges::any_of(a_context.scriptReferences, [&](const EditorScriptReferenceChoice &a_choice)
         { return matches(a_choice) && select(a_choice.id, a_choice.name); });
@@ -305,7 +309,7 @@ bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptP
     if (isObject)
     {
         const auto found = std::ranges::find(a_objects, payload, &SceneObjectDescriptor::objectId);
-        if (found != a_objects.end() && !localId(found->objectId).empty())
+        if (found != a_objects.end() && matchesObject(*found) && !localId(found->objectId).empty())
         {
             id = &found->objectId;
         }

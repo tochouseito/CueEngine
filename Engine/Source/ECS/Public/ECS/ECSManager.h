@@ -3100,6 +3100,42 @@ class Prototype
         return prefab;
     }
 
+    /// @brief from_entity と同じ ECS の構造変更境界で、非公開の Entity に生成時の値を戻す
+    /// 構成が変わっていなければ既存の格納位置を使う。復元に失敗した Entity は公開しない
+    void restore_components(ECSManager &a_ecs, Entity a_entity) const
+    {
+        a_ecs.require_mutation_allowed();
+        if (a_ecs.m_isUpdating || a_entity >= a_ecs.m_entityToArchetype.size())
+        {
+            throw std::logic_error("ECS.restore_components.invalid_target");
+        }
+        const bool changed = a_ecs.get_archetype(a_entity) != m_archetype;
+        if (changed)
+        {
+            // 貸出中に付けた型も外し、欠けた型を復元した後で索引を登録し直す
+            a_ecs.clear_entity(a_entity);
+        }
+        const auto restore = [&](const auto &a_values)
+        {
+            for (const auto &[id, value] : a_values)
+            {
+                auto *pool = a_ecs.get_raw_component_pool(id);
+                if (!pool)
+                {
+                    throw std::logic_error("ECS.restore_components.missing_pool");
+                }
+                pool->clone_raw_component_to(a_entity, value.get());
+            }
+        };
+        restore(m_components);
+        restore(m_multiComponents);
+        if (changed)
+        {
+            a_ecs.m_entityToArchetype[a_entity] = m_archetype;
+            a_ecs.m_archToEntities[m_archetype].add(a_entity);
+        }
+    }
+
     // ――――――――――――――――――
     //  ③ Instantiate するとき
     // ――――――――――――――――――

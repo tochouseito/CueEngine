@@ -1,0 +1,3 @@
+formatVersion=2
+script.sample.FlightDirector=FlightDirector.cs
+registration.sample.FlightDirector=FlightDirector

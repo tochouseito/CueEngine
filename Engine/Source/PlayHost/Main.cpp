@@ -1,3 +1,4 @@
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <memory>
@@ -28,6 +29,7 @@
 #include <Platform/Windows/WindowsPlatform.h>
 #include <Profiler/TransferTrace.h>
 #include <Runtime/FrameController.h>
+#include <Scene/NestedPrefab.h>
 #include <Scene/Scene.h>
 #include <Scene/SceneObjectKey.h>
 #include <SceneRender/SceneHardware.h>
@@ -394,6 +396,19 @@ int run(const Options &a_options, cue::PlayServer &a_server)
     cue::InputActionMap inputActions;
     if (a_options.contentRoot)
     {
+        // 埋め込み表示は親が確定した階層を維持する。独立ウィンドウだけは起動時に自分で展開する
+        if (!a_options.isEmbedded)
+        {
+            auto updated = cue::resolve_scene_prefabs(**installationFiles.try_value(), *a_options.contentRoot, *scene);
+            if (!updated.has_value())
+            {
+                return fail(a_server, *updated.try_error());
+            }
+            if (*updated.try_value())
+            {
+                scene = updated.take_value();
+            }
+        }
         auto defaults = cue::load_game_input_actions(**installationFiles.try_value(), *a_options.contentRoot);
         if (!defaults.has_value())
         {
@@ -618,6 +633,8 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             [&](std::uint64_t, std::stop_token)
             {
                 refreshHardware(session->has_audio_output());
+                // ゲームからの表示変更は次の Tick から反映し、同じ Tick の入力座標系を保つ
+                display.cameraAspect = cue::ScriptDisplayState::game_view_aspect(display.settings);
                 auto updated = session->update(cue::k_gameSimulationStep, gameInput.take_frame());
                 if (updated.has_value())
                 {
@@ -776,8 +793,10 @@ int run(const Options &a_options, cue::PlayServer &a_server)
             renderer = created.take_value();
             return renderer->set_assets(assets.meshes, assets.materials);
         };
+        std::atomic<float> cameraAspect{display.cameraAspect};
         config.graph.configure = [&](cue::FrameGraph &a_graph, cue::FrameGraphResourceHandle)
         {
+            cameraAspect.store(static_cast<float>(a_graph.width()) / a_graph.height(), std::memory_order_relaxed);
             return renderer->add_passes(a_graph);
         };
         config.callbacks.simulationUpdate = [&](const cue::SimulationStep &a_step, std::stop_token)
@@ -787,6 +806,7 @@ int run(const Options &a_options, cue::PlayServer &a_server)
                 return cue::Result<void>::success();
             }
             ++ticks;
+            display.cameraAspect = cameraAspect.load(std::memory_order_relaxed);
             return session->update(std::chrono::round<std::chrono::nanoseconds>(a_step.deltaTime));
         };
         // 同じ Cubemap でも Scene によって IBL の設定が異なるため設定と元 Texture を組にして再計算する

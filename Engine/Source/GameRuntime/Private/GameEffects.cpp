@@ -263,7 +263,7 @@ Result<void> GameSession::advance_effects(double a_seconds)
         // Snapshot の複数回取得で同じ音が重ならないよう、更新境界でだけ再生要求を発行する
         if (m_audio && m_audio->has_output() && a_effect.ageSeconds > before)
         {
-            auto audio = trigger_effect_audio(a_effect.effectAssetId, before, a_effect.ageSeconds);
+            auto audio = trigger_effect_audio(a_entity, a_effect.effectAssetId, before, a_effect.ageSeconds);
             if (!audio.has_value())
             {
                 return audio;

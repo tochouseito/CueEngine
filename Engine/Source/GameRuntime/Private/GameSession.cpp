@@ -13,9 +13,12 @@
 #include <GameRuntime/EffectAudio.h>
 #include <Jobs/JobSystem.h>
 #include <Physics/PhysicsSystem.h>
+#include <Profiler/CpuZone.h>
+#include <Profiler/TracyProfiling.h>
 #include <Runtime/Components/EffectComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
+#include <Runtime/CameraRailSystem.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
 #include <Scene/SceneObjectKey.h>
@@ -25,7 +28,9 @@
 
 #include "GameAnimation.h"
 #include "GameNavigation.h"
+#include "GameTimelines.h"
 #include "SceneStreaming.h"
+#include "TimelinePlayback.h"
 
 namespace cue
 {
@@ -154,6 +159,13 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
     try
     {
         std::unique_ptr<SceneStreaming> scenes;
+        // Asset Manager のない実行環境でも、起動 Scene の演出を実体ごとに所有する
+        auto timelines = std::make_unique<GameTimelines>();
+        auto prepared = timelines->initialize(a_scene);
+        if (!prepared.has_value())
+        {
+            return SessionResult::failure(*prepared.try_error());
+        }
         auto *jobs = a_scenes.jobs;
         auto *bindingJobs = a_scenes.parallelScriptBindings ? jobs : nullptr;
         auto physicsSettings = a_scenes.physics;
@@ -229,19 +241,38 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
             { return audio ? audio->play(a_clipId, AudioBus::Sfx, false, a_volume) : Result<void>::success(); },
             [audio = a_audio.get()](ScriptAudioBus a_bus, float a_volume)
             { return audio ? audio->set_volume(static_cast<AudioBus>(a_bus), a_volume) : Result<void>::success(); },
+            [audio = a_audio.get()](std::string_view a_clipId, float a_volume, std::stop_token a_owner)
+            { return audio ? audio->play_sfx(a_clipId, a_volume, std::move(a_owner)) : Result<void>::success(); },
         };
         std::unique_ptr<IScriptSaveStorage> saves;
         if (a_saves.files)
         {
             saves = std::make_unique<SessionSaves>(std::move(a_saves));
         }
-        auto createdSystem = ScriptSystem::create(std::move(a_module), a_report, a_assets,
-                                                  scenes ? scenes->services() : ScriptSceneServices{},
+        auto services = scenes ? scenes->services() : ScriptSceneServices{};
+        services.timeline = [startup = *instance.try_value(), initial = timelines.get(), streaming = scenes.get()](
+            SceneInstanceHandle a_owner, std::string_view a_id, std::uint32_t a_operation, double a_value, bool a_loop)
+        {
+            auto *players = a_owner == startup && (!streaming || streaming->has_startup()) ? initial
+                            : streaming ? streaming->timelines(a_owner) : nullptr;
+            if (!players)
+            {
+                return Result<CueScriptTimelineInfo>::failure({ErrorCategory::InvalidState, "Timeline.scene"});
+            }
+            return players->control(a_id, a_operation, a_value, a_loop);
+        };
+        auto createdSystem = ScriptSystem::create(std::move(a_module), a_report, a_assets, std::move(services),
                                                   std::move(a_inputActions), std::move(audioServices), a_display,
                                                   std::move(saves), bindingJobs);
         if (!createdSystem.has_value())
         {
             return SessionResult::failure(*createdSystem.try_error());
+        }
+        // Play と製品 App で同じ固定 Tick の姿勢を Script の照準計算と描画に渡す
+        auto rails = world->add_system(std::make_unique<CameraRailSystem>());
+        if (!rails.has_value())
+        {
+            return SessionResult::failure(*rails.try_error());
         }
         auto *scripts = createdSystem.try_value()->get();
         auto added = world->add_system(createdSystem.take_value());
@@ -312,6 +343,9 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const Scene &a_scene,
         session->m_audioScene.mixer = a_scene.descriptor().audioMixer;
         session->sync_audio();
         session->m_animation = animationSystem;
+        session->m_timelines = std::move(timelines);
+        session->m_timelinePlayback = std::make_unique<TimelinePlayback>(
+            *session->m_world, *scripts, session->m_scenes.get(), session->m_audio.get());
         return SessionResult::success(std::move(session));
     }
     catch (...)
@@ -345,6 +379,17 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
         return access;
     }
     ScopedFlag busy(m_isBusy);
+    auto result = advance_tick(a_deltaTime, a_input);
+    if (result.has_value() && m_scenes && tracy_is_connected())
+    {
+        m_scenes->trace_pool_work(m_completedTicks);
+    }
+    return result;
+}
+
+Result<void> GameSession::advance_tick(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input)
+{
+    CUE_PROFILE_ZONE(tickZone, "GameSession.Update");
     if (m_scenes)
     {
         auto advanced = m_scenes->advance(*m_world, *m_scripts);
@@ -353,6 +398,26 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
             m_failure = *advanced.try_error();
             return advanced;
         }
+    }
+    // Script が再生・再開した Tick には直前の経過時間を重ねない
+    const auto seconds = (std::max)(std::chrono::duration<double>(a_deltaTime).count(), 0.0);
+    if (m_scenes && !m_scenes->has_startup())
+    {
+        m_timelines.reset();
+    }
+    auto advanced = m_timelines ? m_timelines->advance(seconds) : Result<void>::success();
+    if (advanced.has_value() && m_scenes)
+    {
+        advanced = m_scenes->advance_timelines(seconds);
+    }
+    if (advanced.has_value())
+    {
+        advanced = m_timelinePlayback->prepare(m_instance, m_timelines.get());
+    }
+    if (!advanced.has_value())
+    {
+        m_failure = *advanced.try_error();
+        return advanced;
     }
     // 同じ Tick 内に移動しても、押下位置と Hover 位置で独立に最前面のボタンを判定する
     const auto scriptWidgets = m_scripts->game_ui();
@@ -403,8 +468,14 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
         m_scripts->warn("GameSession.game_ui.capacity: UI の表示枠を超えた要素は描画と入力から除外しました");
     }
     m_warnedUiCapacity = overflow;
+    // Script の実行中に World の構成を変えず、同一 Tick の描画と発音に反映する
+    auto dispatched = m_timelinePlayback->dispatch(m_instance, m_timelines.get());
+    if (!dispatched.has_value())
+    {
+        m_failure = *dispatched.try_error();
+        return dispatched;
+    }
     // Effect は Script/Physics の確定後の Tick 時間だけ進め、失敗した更新を描画に反映しない
-    const auto seconds = (std::max)(std::chrono::duration<double>(a_deltaTime).count(), 0.0);
     auto effects = advance_effects(seconds);
     if (!effects.has_value())
     {
@@ -426,7 +497,8 @@ Result<void> GameSession::update(std::chrono::nanoseconds a_deltaTime, const Gam
     return Result<void>::success();
 }
 
-Result<void> GameSession::trigger_effect_audio(std::string_view a_assetId, double a_before, double a_after)
+Result<void> GameSession::trigger_effect_audio(EntityHandle a_entity, std::string_view a_assetId, double a_before,
+                                               double a_after)
 {
     const auto nodes = m_scenes->effect_nodes(a_assetId);
     if (!nodes.has_value())
@@ -435,9 +507,15 @@ Result<void> GameSession::trigger_effect_audio(std::string_view a_assetId, doubl
     }
     return emit_effect_audio(*nodes.try_value(), {a_before, a_after},
         [this](std::string_view a_id) { return m_scenes->effect_nodes(a_id); },
-        [this](std::string_view a_id, float a_gain)
+        [this, a_entity](std::string_view a_id, float a_gain)
         {
-            const auto played = m_audio->play(a_id, AudioBus::Sfx, false, a_gain);
+            if (m_timelinePlayback->play_effect_audio(a_entity, a_id, a_gain))
+            {
+                return;
+            }
+            auto owner = m_world->pool_stop_token(a_entity);
+            const auto played = owner.has_value() ? m_audio->play_sfx(a_id, a_gain, owner.take_value())
+                                                  : Result<void>::failure(*owner.try_error());
             if (!played.has_value() && !m_warnedEffectAudio)
             {
                 m_scripts->warn(played.try_error()->operation);
@@ -574,6 +652,11 @@ Result<void> GameSession::shutdown()
             m_failure = *ended.try_error();
         }
     }
+    if (m_timelinePlayback)
+    {
+        m_timelinePlayback->shutdown();
+        m_timelinePlayback.reset();
+    }
     auto stopped = m_world->shutdown();
     if (!stopped.has_value() && !m_failure)
     {
@@ -582,6 +665,7 @@ Result<void> GameSession::shutdown()
     m_isStopped = true;
     m_scripts = nullptr;
     m_world.reset();
+    m_timelines.reset();
     m_audio.reset();
     m_scenes.reset();
     return m_failure ? Result<void>::failure(*m_failure) : Result<void>::success();

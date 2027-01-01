@@ -1,36 +1,51 @@
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <Scene/Scene.h>
 #include <ScriptPlay/PlayClient.h>
 
 /// @brief Editor と同じ Embedded 設定で DLL と Scene を子プロセスに渡す
-int main(int argc, char **argv)
+int main(int a_count, char **a_args)
 {
     using namespace std::chrono_literals;
-    if (argc != 5)
+    if (a_count != 5 && a_count != 7)
     {
         return 1;
     }
-    std::ifstream file(argv[3], std::ios::binary);
+    std::uint32_t ticks = 300;
+    std::string projectId = "15ccb6ef-0846-4509-8733-657b0fdb6209";
+    if (a_count == 7)
+    {
+        projectId = a_args[5];
+        const std::string_view count = a_args[6];
+        const auto end = count.data() + count.size();
+        const auto parsed = std::from_chars(count.data(), end, ticks);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !ticks)
+        {
+            return 1;
+        }
+    }
+    std::ifstream file(a_args[3], std::ios::binary);
     auto scene = cue::Scene::parse(std::string(std::istreambuf_iterator<char>(file), {}));
     if (!scene.has_value())
     {
         std::fprintf(stderr, "parse %s\n", scene.try_error()->operation.c_str());
         return 2;
     }
-    auto host = cue::Path::create(argv[1]), module = cue::Path::create(argv[2]), content = cue::Path::create(argv[4]);
+    auto host = cue::Path::create(a_args[1]), module = cue::Path::create(a_args[2]), content = cue::Path::create(a_args[4]);
     if (!host.has_value() || !module.has_value() || !content.has_value())
     {
         return 7;
     }
-    auto result = cue::PlayClient::create({host.take_value(), module.take_value(), true, 300, true,
-                                           cue::ScriptConfiguration::Development, content.take_value(),
-                                           "15ccb6ef-0846-4509-8733-657b0fdb6209"});
+    auto result = cue::PlayClient::create({host.take_value(), module.take_value(), true, ticks, true,
+                                           cue::ScriptConfiguration::Development, content.take_value(), projectId});
     if (!result.has_value())
     {
         return 3;

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <list>
 #include <map>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <stop_token>
@@ -15,7 +16,10 @@
 #include <Foundation/CpuMemory.h>
 #include <GameRuntime/GameSession.h>
 #include <Jobs/JobSystem.h>
+#include <Runtime/ObjectPool.h>
 #include <Scene/Prefab.h>
+
+#include "GameTimelines.h"
 
 namespace cue
 {
@@ -30,6 +34,12 @@ class SceneStreaming final
     ~SceneStreaming();
     /// @brief ScriptSystem の Callback に Scene 操作を割り当てる
     [[nodiscard]] ScriptSceneServices services();
+    /// @brief 公開済みの追加 Scene だけを進める。再生位置を別の読み込みと共有しない
+    [[nodiscard]] Result<void> advance_timelines(double a_seconds);
+    /// @brief 追加 Scene の要求順に演出を収集する。通知開始後の要求は次の Tick に回す
+    void collect_timelines(std::vector<TimelineCommand> &a_output);
+    /// @brief 更新中に限り、発行元に属する再生状態を借りる
+    [[nodiscard]] GameTimelines *timelines(SceneInstanceHandle a_owner) noexcept;
     /// @brief 起動 Scene の公開中は空と環境光の所有を維持する
     [[nodiscard]] bool has_startup() const noexcept { return m_startup.has_value(); }
     /// @brief 起動 Scene の解放後、要求順で最初に残った Scene の環境光を返す
@@ -58,11 +68,15 @@ class SceneStreaming final
     [[nodiscard]] std::shared_ptr<const TextureResource> sprite(std::string_view a_id) const noexcept;
     /// @brief 完了した I/O を確認し、構造公開・回収を World 更新前に確定する
     [[nodiscard]] Result<void> advance(World &a_world, ScriptSystem &a_scripts);
+    /// @brief 更新完了後に生存中のプールと通常の Prefab 数を Owner Thread で集計する
+    void trace_pool_work(std::uint64_t a_tick) const noexcept;
     /// @brief Scene 破棄の直前にだけ、有効な Script へ未通知の終了を届ける
     [[nodiscard]] static Result<void> end_effects(World &a_world, ScriptSystem &a_scripts,
                                                   std::optional<SceneInstanceHandle> a_owner = {});
 
   private:
+    // 同じ GameRuntime 内で Script と同じ要求・取消・返却の規則を使用する
+    friend class TimelinePlayback;
     struct AssetSet final
     {
         std::vector<std::shared_ptr<const ModelResource>> models;
@@ -114,9 +128,20 @@ class SceneStreaming final
         std::optional<RenderAmbientLight> ambient;
         SceneSkyboxView skybox;
         std::shared_ptr<const Scene> inspectedScene;
+        GameTimelines timelines;
         std::shared_ptr<const std::string> navigationBake;
         bool isPrefab = false;
+        bool isTimelineSpawn = false;
         bool willUnload = false;
+        // Pool は Scene 単位で所有する。待機中の個体しかない場合も依存を公開し続ける
+        std::optional<ObjectPoolSettings> poolSettings;
+        std::unique_ptr<ObjectPool> pool;
+
+        /// @brief 通常の実体と、貸出中の Prefab の世代を同じ所有権検査で扱う
+        [[nodiscard]] bool owns(SceneInstanceHandle a_instance) const noexcept
+        {
+            return instance == a_instance || (pool && pool->current_lease(a_instance).has_value());
+        }
     };
 
     // 同じ対象・Slot の要求は最新の一件だけ。Owner の世代と描画中の資源は別々に保持する
@@ -145,6 +170,15 @@ class SceneStreaming final
     [[nodiscard]] Result<void> cancel(std::uint64_t a_ticket);
     /// @brief 対象 Instance だけを次の境界で破棄する
     [[nodiscard]] Result<void> unload(SceneInstanceHandle a_instance);
+    /// @brief 読込と依存公開を既存の Prefab 要求に委ね、容量設定を要求ごとに保持する
+    [[nodiscard]] Result<std::uint64_t> prepare_pool(SceneInstanceHandle a_owner, std::string_view a_id,
+                                                    ObjectPoolSettings a_settings);
+    /// @brief 更新中は空きがなければ空の Entity を返す。増設は次の更新境界まで待つ
+    [[nodiscard]] Result<EntityHandle> acquire_pool(std::uint64_t a_ticket);
+    /// @brief Scene 自身または所有するプールの破棄予約を調べる
+    [[nodiscard]] bool will_unload(SceneInstanceHandle a_owner) const noexcept;
+    /// @brief 親 Scene の寿命を伝播し、待機枠の復元と遅延増設を行う
+    [[nodiscard]] Result<void> advance_pools(World &a_world);
     /// @brief Runtime 設定で参照された Material を所属 Instance の寿命まで保持して描画へ公開する
     [[nodiscard]] Result<void> retain_material(SceneInstanceHandle a_owner,
                                                std::shared_ptr<const MaterialResource> a_material);
@@ -167,6 +201,16 @@ class SceneStreaming final
     [[nodiscard]] Result<void> publish(const Request *a_addition = nullptr, bool a_applyUnloads = false);
     /// @brief 失敗・取消の情報だけを残し、保持していた CPU 資源を返す
     void finish(Request &a_request, std::uint32_t a_status, std::optional<Error> a_error = {});
+    /// @brief 取消済みの要求から照会に必要な番号と所有世代だけを残す
+    void compact_cancelled() noexcept;
+    /// @brief 期限切れまたは別の状態なら空を返す
+    [[nodiscard]] std::optional<SceneInstanceHandle> cancelled_owner(std::uint64_t a_ticket) const noexcept;
+
+    struct CancelledRequest final
+    {
+        std::uint64_t ticket;
+        SceneInstanceHandle owner;
+    };
 
     ResourceManager &m_assets;
     SceneLoadingConfig m_config;
@@ -177,6 +221,8 @@ class SceneStreaming final
     AssetSet m_published;
     std::map<std::string, MaterialProgram, std::less<>> m_projectPrograms;
     std::pmr::map<std::uint64_t, Request> m_requests{cpu_memory_resource(CpuMemoryUse::Asset)};
+    std::pmr::vector<CancelledRequest> m_cancelled{cpu_memory_resource(CpuMemoryUse::Asset)};
+    bool m_hasCancelled = false;
     std::pmr::vector<EffectChange> m_effectChanges{cpu_memory_resource(CpuMemoryUse::Asset)};
     // prepareAssets は Request のアドレスを照合する。別要求の追加で既存のアドレスを変えない
     std::pmr::list<VisualChange> m_visualChanges{cpu_memory_resource(CpuMemoryUse::Asset)};

@@ -2132,6 +2132,24 @@ bool verify_forward_particles(cue::ISceneRenderer &a_renderer, const Capture &a_
     CHECK((*sceneColor.try_value())[0] > (*sceneColor.try_value())[1] + 25);
     CHECK(*sceneColor.try_value() == *gameColor.try_value());
     CHECK((*previewColor.try_value())[1] > (*previewColor.try_value())[0] + 25);
+    // 遠方の視点から加算 Sprite を表示しても、深度復元と Preview 床の逆行列作成が失敗しない
+    const auto originalCamera = *a_snapshot.camera;
+    auto flight = originalCamera;
+    flight.view = cue::math::translation_matrix(cue::math::float3{0.0f, -20.0f, 487.0f});
+    flight.verticalFovRadians = cue::math::degrees_to_radians(58.0f);
+    flight.nearClip = 0.08f;
+    flight.farClip = 3500.0f;
+    a_snapshot.camera = views.primaryCamera = views.effectPreviewCamera = flight;
+    a_snapshot.effectEmitters[0].origin = views.effectPreviewEmitters[0].origin = {0.0f, 20.0f, -490.0f};
+    CHECK(render());
+    const auto distant = a_secondary.center();
+    const auto distantPreview = a_preview.center();
+    CHECK(distant.has_value() && distantPreview.has_value());
+    CHECK((*distant.try_value())[0] > (*distant.try_value())[1] + 25);
+    CHECK((*distantPreview.try_value())[1] > (*distantPreview.try_value())[0] + 25);
+    a_snapshot.camera = views.primaryCamera = views.effectPreviewCamera = originalCamera;
+    a_snapshot.effectEmitters[0] = scene;
+    views.effectPreviewEmitters[0] = preview;
     CHECK(verify_particle_surface(a_snapshot, views, a_primary, a_secondary, render));
 
     auto shifted = *views.effectPreviewCamera;

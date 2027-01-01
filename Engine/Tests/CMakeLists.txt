@@ -39,6 +39,11 @@ add_test(NAME Cue.Navigation.SceneBake COMMAND CueSceneNavigationBakeTests)
 add_executable(CueCameraTests Runtime/CameraTests.cpp)
 target_link_libraries(CueCameraTests PRIVATE Cue.Runtime)
 add_test(NAME Cue.Runtime.Camera COMMAND CueCameraTests)
+# 経路の形状と親子 Transform を描画環境なしで検証する
+add_executable(CueSplineTests Runtime/SplineTests.cpp)
+target_link_libraries(CueSplineTests PRIVATE Cue.Runtime)
+add_test(NAME Cue.Runtime.Spline COMMAND CueSplineTests)
+set_tests_properties(Cue.Runtime.Spline PROPERTIES TIMEOUT 10)
 add_executable(CueSceneRenderComponentsTests Scene/SceneRenderComponentsTests.cpp)
 target_link_libraries(CueSceneRenderComponentsTests PRIVATE Cue.SceneRuntime)
 add_test(NAME Cue.Scene.RenderComponents COMMAND CueSceneRenderComponentsTests)
@@ -160,12 +165,18 @@ add_test(NAME Cue.Scene.PublicHeaders COMMAND CueSceneHeaderCompile)
 add_executable(CueSceneInstantiationTests Scene/SceneInstantiationTests.cpp)
 target_link_libraries(CueSceneInstantiationTests PRIVATE Cue.SceneRuntime Threads::Threads)
 add_test(NAME Cue.Scene.Instantiation COMMAND CueSceneInstantiationTests)
+add_executable(CueTimelinePlayerTests Scene/TimelinePlayerTests.cpp)
+target_link_libraries(CueTimelinePlayerTests PRIVATE Cue.SceneRuntime)
+add_test(NAME Cue.Scene.TimelinePlayer COMMAND CueTimelinePlayerTests)
 add_executable(CueSceneCapacityTests Scene/SceneCapacityTests.cpp)
 target_link_libraries(CueSceneCapacityTests PRIVATE Cue.SceneRuntime)
 add_test(NAME Cue.Scene.InstantiationCapacity COMMAND CueSceneCapacityTests)
 add_executable(CuePrefabTests Scene/PrefabTests.cpp)
 target_link_libraries(CuePrefabTests PRIVATE Cue.SceneRuntime)
 add_test(NAME Cue.Scene.Prefab COMMAND CuePrefabTests)
+add_executable(CueObjectPoolTests Scene/ObjectPoolTests.cpp)
+target_link_libraries(CueObjectPoolTests PRIVATE Cue.SceneRuntime Threads::Threads)
+add_test(NAME Cue.Scene.ObjectPool COMMAND CueObjectPoolTests)
 if(WIN32)
     # 製品用 Cooker と Runtime の位置指定読込を同じ Pack で確認する
     target_link_libraries(CuePrefabTests PRIVATE Cue.WindowsHost Cue.Physics Cue.Memory Cue.Platform.Windows Cue.Foundation.Windows)
@@ -176,6 +187,22 @@ if(WIN32)
         "-DCUE_TEST_EXE=$<TARGET_FILE:CuePrefabTests>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/Scene/PrefabPackTests.cmake")
     set_tests_properties(Cue.Scene.PrefabPack PROPERTIES TIMEOUT 60)
+    # Nested Prefab の解決順、Play と製品の一致、循環・欠落時の Pack 保全を別の Fixture で調べる
+    add_test(NAME Cue.Scene.NestedPrefabPack COMMAND "${CMAKE_COMMAND}"
+        "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
+        "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/NestedPrefabPack/$<CONFIG>"
+        "-DCUE_TEST_EXE=$<TARGET_FILE:CuePrefabTests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/Scene/NestedPrefabPackTests.cmake")
+    set_tests_properties(Cue.Scene.NestedPrefabPack PROPERTIES TIMEOUT 60)
+    # Scene の Timeline だけが参照する素材の収録と、壊れた入力での旧 Pack 保全を確認する
+    add_test(NAME Cue.Scene.TimelinePack COMMAND "${CMAKE_COMMAND}"
+        "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
+        "-DCUE_FIXTURE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/TimelinePack/$<CONFIG>"
+        "-DCUE_TEST_EXE=$<TARGET_FILE:CuePrefabTests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/Scene/TimelinePackTests.cmake")
+    set_tests_properties(Cue.Scene.TimelinePack PROPERTIES TIMEOUT 60)
     add_test(NAME Cue.Assets.PackagePlan COMMAND "${CMAKE_COMMAND}"
         "-DCUE_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
         "-DCUE_ASSET_COOKER=$<TARGET_FILE:CueAssetCooker>"
@@ -1196,6 +1223,48 @@ if(WIN32)
     add_test(NAME Cue.Script.ViewTimeout COMMAND CueScriptPlayTests --view-timeout
         $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CuePlayFailureGame>)
     set_tests_properties(Cue.Script.ViewTimeout PROPERTIES TIMEOUT 75)
+    # 計測専用の親プロセス。通常開発と製品 App に計測用ゲームを含めない
+    if(taskConfiguredProjectId STREQUAL "331a1000-a0b1-4c25-86d9-000000000000" AND TARGET PrefabLoadGame)
+        add_executable(CuePrefabLoadPlay EXCLUDE_FROM_ALL Performance/ManagedDisable/Play.cpp)
+        target_link_libraries(CuePrefabLoadPlay PRIVATE Cue.ScriptPlay Cue.Scene)
+        target_compile_options(CuePrefabLoadPlay PRIVATE /utf-8)
+        add_dependencies(CuePrefabLoadPlay CuePlayHost PrefabLoadGame)
+    endif()
+    # 専用 Project の構成に先立ち、Editor の操作だけで検証用の Scene と Prefab を生成する
+    add_executable(CuePrefabWorkflowTests EXCLUDE_FROM_ALL Script/PrefabWorkflowTests.cpp)
+    target_link_libraries(CuePrefabWorkflowTests PRIVATE Cue.Editor Cue.ScriptPlay Cue.Platform.Windows
+        Cue.Foundation.Windows Threads::Threads)
+    target_compile_options(CuePrefabWorkflowTests PRIVATE /utf-8)
+    add_dependencies(CuePrefabWorkflowTests CuePlayHost)
+
+    # 制作用 Scene を変更せず、Editor で保存した同じ定義を Play と Cook に渡す
+    if(taskConfiguredProjectId STREQUAL "336a1000-a0b1-4c25-86d9-000000000000" AND TARGET TimelineFlightGame)
+        get_filename_component(taskFlightRoot "${taskConfiguredProject}" DIRECTORY)
+        add_executable(CueTimelineFlightTests EXCLUDE_FROM_ALL Script/TimelineFlightTests.cpp)
+        target_link_libraries(CueTimelineFlightTests PRIVATE Cue.Editor Cue.ScriptPlay Cue.Platform.Windows
+            Cue.Foundation.Windows Threads::Threads)
+        target_compile_options(CueTimelineFlightTests PRIVATE /utf-8)
+        add_dependencies(CueTimelineFlightTests CuePlayHost TimelineFlightGame)
+        add_test(NAME Cue.Script.TimelineFlight COMMAND CueTimelineFlightTests --play
+            "${taskFlightRoot}/Content/Scenes/Flight.cuescene" $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:TimelineFlightGame>)
+        set_tests_properties(Cue.Script.TimelineFlight PROPERTIES TIMEOUT 60)
+    endif()
+    # 同じ保存済み Scene を使い、通常 Play とデバッガー接続 Play の両方で貸出を検証する
+    if(taskConfiguredProjectId STREQUAL "330a1000-a0b1-4c25-86d9-000000000000" AND TARGET PrefabPoolGame)
+        get_filename_component(taskPoolRoot "${taskConfiguredProject}" DIRECTORY)
+        add_dependencies(CueScriptPlayTests PrefabPoolGame)
+        add_test(NAME Cue.Script.PrefabPool COMMAND CueScriptPlayTests --prefab-pool
+            $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:PrefabPoolGame> "${taskPoolRoot}/Content/Scenes/Pool.cuescene")
+        set_tests_properties(Cue.Script.PrefabPool PROPERTIES TIMEOUT 90)
+    endif()
+    # 移動中のカメラと同じ Tick の照準、命中点、ロックオン表示を実際の Game DLL で検証する
+    if(taskConfiguredProjectId STREQUAL "327a1000-a0b1-4c25-86d9-000000000000" AND TARGET CameraAimGame)
+        get_filename_component(taskAimRoot "${taskConfiguredProject}" DIRECTORY)
+        add_dependencies(CueScriptPlayTests CameraAimGame)
+        add_test(NAME Cue.Script.CameraAim COMMAND CueScriptPlayTests --camera-aim
+            $<TARGET_FILE:CuePlayHost> $<TARGET_FILE:CameraAimGame> "${taskAimRoot}/Content/Scenes/Aim.cuescene")
+        set_tests_properties(Cue.Script.CameraAim PROPERTIES TIMEOUT 90)
+    endif()
     # サンプル選択時のみ、実際の Game DLL で Play の値と両 View の画素を検証する
     if(taskConfiguredProjectId STREQUAL "60282bc8-98ab-4d8e-a384-5187bead1e11" AND TARGET MaterialParametersGame)
         get_filename_component(taskMaterialRoot "${taskConfiguredProject}" DIRECTORY)
@@ -1277,7 +1346,8 @@ add_test(NAME Cue.Math.Euler COMMAND CueMathEulerTests)
 if(WIN32)
     # Native Close の取消と Object UUID 発行を Dialog 操作なしで検証する
     add_executable(CueEditorUiTests Editor/EditorUiTests.cpp)
-    target_link_libraries(CueEditorUiTests PRIVATE Cue.Editor.Ui Cue.SceneRuntime imgui::imgui)
+    target_link_libraries(CueEditorUiTests PRIVATE Cue.Editor.Ui Cue.SceneRuntime imgui::imgui
+        Cue.Platform.Windows Cue.Foundation.Windows)
     add_test(NAME Cue.Editor.Ui COMMAND CueEditorUiTests)
     add_executable(CueWindowsCloseCancellationTests Platform/WindowsCloseCancellationTests.cpp)
     target_link_libraries(CueWindowsCloseCancellationTests PRIVATE Cue.Platform.Windows)

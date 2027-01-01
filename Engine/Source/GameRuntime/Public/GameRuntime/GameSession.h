@@ -27,6 +27,8 @@
 namespace cue
 {
 class GameAnimation;
+class GameTimelines;
+class TimelinePlayback;
 class JobSystem;
 class ResourceManager;
 class SceneStreaming;
@@ -164,12 +166,15 @@ class GameSession final
   private:
     /// @brief Thread・再入・停止・終端失敗を検証する
     [[nodiscard]] Result<void> check_running() const;
+    /// @brief Scene 公開・返却から World 更新までを処理し、外部への計測値送信は呼び出し元に戻してから行う
+    [[nodiscard]] Result<void> advance_tick(std::chrono::nanoseconds a_deltaTime, const GameInputFrame &a_input);
     /// @brief 起動 Scene の UUID または追加 Scene の複合キーを解決する。破棄済みの番号は拒否する
     [[nodiscard]] Result<EntityHandle> resolve_play_entity(std::string_view a_objectId) const;
     /// @brief 実行状態と対象 Scene の ID を検証し、読み書きの間だけ Transform を借用する
     [[nodiscard]] Result<TransformComponent *> find_transform(std::string_view a_objectId) const;
     /// @brief 前回の時刻を含めずに今回到達した発音点を処理する。先頭再生は負の開始時刻を渡す
-    [[nodiscard]] Result<void> trigger_effect_audio(std::string_view a_assetId, double a_before, double a_after);
+    [[nodiscard]] Result<void> trigger_effect_audio(EntityHandle a_entity, std::string_view a_assetId, double a_before,
+                                                    double a_after);
     /// @brief 音声と同じ Tick の終端を判定し、列挙を終えてから Script に通知する
     [[nodiscard]] Result<void> advance_effects(double a_seconds);
     std::thread::id m_owner;
@@ -177,7 +182,9 @@ class GameSession final
     std::unique_ptr<IAudioSystem> m_audio;
     // Stop Callback が呼ばれる World を先に破棄してから、Scene 要求の所有値を返す
     std::unique_ptr<SceneStreaming> m_scenes;
+    std::unique_ptr<GameTimelines> m_timelines;
     std::unique_ptr<World> m_world;
+    std::unique_ptr<TimelinePlayback> m_timelinePlayback;
     SceneInstanceHandle m_instance;
     ScriptSystem *m_scripts = nullptr;
     // 追加 Scene の Load / Unload で画面全体の照明が変わらないよう起動 Scene の値を保持する

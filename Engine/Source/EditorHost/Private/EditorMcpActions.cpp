@@ -62,10 +62,14 @@ namespace
 /// @brief Hierarchy と Inspector で同じ永続 ID と親 ID を返す
 [[nodiscard]] std::string object_summary(const SceneObjectDescriptor &a_object)
 {
+    // Inspector と同じく子も配置元を返し、旧 Scene ではルートに保存された ID を使う
+    const auto source = a_object.prefabLink
+                            ? quote_json_string(a_object.prefabLink->prefabId)
+                            : (a_object.prefabSourceId ? quote_json_string(*a_object.prefabSourceId) : "null");
     return R"({"objectId":)" + quote_json_string(a_object.objectId) + R"(,"name":)" + quote_json_string(a_object.name) +
            R"(,"active":)" + boolean(a_object.isActive) + R"(,"parentId":)" +
            (a_object.parentObjectId ? quote_json_string(*a_object.parentObjectId) : "null") + R"(,"sourcePrefabId":)" +
-           (a_object.prefabSourceId ? quote_json_string(*a_object.prefabSourceId) : "null") + "}";
+           source + "}";
 }
 
 /// @brief Script や Component ごとの独自変換を避け、保存形式のフィールドを対象 Object だけ返す

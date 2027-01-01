@@ -68,52 +68,59 @@ Result<SceneRenderSnapshot> extract_render_scene(World &a_world, bool a_includeO
         bool hasDirtyTransform = false;
         bool hasLightOverflow = false;
         bool hasDirectionalLightOverflow = false;
+        // ゲーム用の評価済み視点と Editor の独立したプレビューで同じ描画変換を使う
+        const auto setCamera = [&](const CameraView &a_view)
+        {
+            auto view = math::view_from_transform(a_view.pose);
+            if (!view.has_value())
+            {
+                validationError = *view.try_error();
+                return;
+            }
+            const auto &projection = a_view.projection;
+            snapshot.camera = RenderCameraData{view.take_value(), projection.verticalFovRadians,
+                                               projection.nearClip, projection.farClip};
+        };
         if (a_camera == SceneCameraSource::Main)
         {
-            auto selected = a_world.main_camera();
+            auto selected = a_world.main_camera_view();
             if (!selected.has_value())
             {
                 return Result<SceneRenderSnapshot>::failure(*selected.try_error());
             }
-            a_selectedCamera = selected.take_value();
-        }
-        auto cameras = a_world.for_each<TransformComponent, CameraComponent>(
-            [&](EntityHandle a_entity, TransformComponent &a_transform, CameraComponent &a_component) -> Result<void>
+            if (const auto current = selected.take_value())
             {
-                // Editor の候補選択と Runtime の Main Camera を同じ描画値へ変換する
-                if (snapshot.camera || (a_camera != SceneCameraSource::Preview && a_selectedCamera != a_entity))
-                {
-                    return Result<void>::success();
-                }
-                if (a_transform.is_dirty())
-                {
-                    hasDirtyTransform = true;
-                    return Result<void>::success();
-                }
-                try
-                {
-                    auto view = math::view_from_transform(a_transform.world_pose());
-                    if (!view.has_value())
-                    {
-                        validationError = *view.try_error();
-                    }
-                    else
-                    {
-                        const auto &projection = a_component.projection();
-                        snapshot.camera = RenderCameraData{view.take_value(), projection.verticalFovRadians,
-                                                           projection.nearClip, projection.farClip};
-                    }
-                }
-                catch (const std::bad_alloc &)
-                {
-                    hasAllocationFailure = true;
-                }
-                // 描画入力の不正で World の System 失敗状態へ遷移させない
-                return Result<void>::success();
-            });
-        if (!cameras.has_value())
+                setCamera(*current);
+            }
+        }
+        else
         {
-            return Result<SceneRenderSnapshot>::failure(*cameras.try_error());
+            auto cameras = a_world.for_each<TransformComponent, CameraComponent>(
+                [&](EntityHandle a_entity, TransformComponent &a_transform, CameraComponent &a_component) -> Result<void>
+                {
+                    if (snapshot.camera || (a_camera != SceneCameraSource::Preview && a_selectedCamera != a_entity))
+                    {
+                        return Result<void>::success();
+                    }
+                    if (a_transform.is_dirty())
+                    {
+                        hasDirtyTransform = true;
+                        return Result<void>::success();
+                    }
+                    try
+                    {
+                        setCamera({a_transform.world_pose(), a_component.projection()});
+                    }
+                    catch (const std::bad_alloc &)
+                    {
+                        hasAllocationFailure = true;
+                    }
+                    return Result<void>::success();
+                });
+            if (!cameras.has_value())
+            {
+                return Result<SceneRenderSnapshot>::failure(*cameras.try_error());
+            }
         }
         auto meshes = a_world.for_each<TransformComponent, MeshRendererComponent>(
             [&](EntityHandle a_entity, TransformComponent &a_transform, MeshRendererComponent &a_mesh) -> Result<void>

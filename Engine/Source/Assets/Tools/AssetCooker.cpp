@@ -24,6 +24,7 @@
 #include <Platform/Windows/WindowsFileSystem.h>
 #include <Project/InputSettings.h>
 #include <RenderData/ScenePostProcessFormat.h>
+#include <Scene/NestedPrefab.h>
 #include <Scene/Prefab.h>
 #include <Scene/Scene.h>
 
@@ -398,8 +399,8 @@ cue::Result<std::map<std::string, std::string>> read_arguments(int a_count, wcha
     return cue::Result<std::map<std::string, std::string>>::success(std::move(values));
 }
 
-/// @brief Scene と Prefab 共通の検証結果から、各 Controller が必要とする最小 Clip 数を返す
-int respond_controller_clips(const cue::Scene &a_scene)
+/// @brief 検証に使った本文から Clip 数と Timeline の型付き参照を返し、Cook 側の二重解析を避ける
+int respond_scene_metadata(const cue::Scene &a_scene)
 {
     std::map<std::string_view, std::uint16_t> maximum;
     for (const auto &object : a_scene.descriptor().objects)
@@ -438,6 +439,29 @@ int respond_controller_clips(const cue::Scene &a_scene)
             json += ',';
         }
         json += "{\"id\":" + cue::quote_json_string(id) + ",\"minimum\":" + std::to_string(clip + 1u) + '}';
+    }
+    json += "],\"timelineAssets\":[";
+    for (const auto &timeline : a_scene.descriptor().timelines)
+    {
+        for (const auto &track : timeline.tracks)
+        {
+            for (const auto &event : track.events)
+            {
+                const auto kind = event.asset_kind();
+                if (!kind)
+                {
+                    continue;
+                }
+                if (json.back() != '[')
+                {
+                    json += ',';
+                }
+                const auto tag = *kind == cue::AssetKind::Prefab ? "prefab" :
+                                 *kind == cue::AssetKind::Audio ? "audio" : "effect";
+                json += "{\"id\":" + cue::quote_json_string(event.assetId) + ",\"kind\":" +
+                        cue::quote_json_string(tag) + ",\"event\":" + cue::quote_json_string(event.id) + '}';
+            }
+        }
     }
     json += "]}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
@@ -478,9 +502,73 @@ int wmain(int a_count, wchar_t **a_arguments)
         if (command == L"index-assets" && values.contains("--input") && values.contains("--output") &&
             values.size() == (values.contains("--pack") ? 3u : 2u))
         {
-            const auto indexed = cue::index_assets(values.at("--input"),values.at("--output"),
+            const auto indexed = cue::index_assets(values.at("--input"), values.at("--output"),
                                                    values.contains("--pack") ? values.at("--pack") : std::string{});
             return indexed.has_value() ? 0 : respond_status(false, indexed.try_error()->operation);
+        }
+        if ((command == L"expand-prefab" || command == L"expand-scene") && values.size() == 2 &&
+            values.contains("--content") && values.contains("--input"))
+        {
+            // PowerShell が準備した一時ファイルだけを展開する。制作ファイルは上書きしない
+            const auto root = cue::Path::create(values.at("--content"));
+            const auto path = cue::Path::create(values.at("--input"));
+            if (!root.has_value() || !path.has_value() || !root.try_value()->is_absolute() ||
+                !path.try_value()->is_absolute() || path.try_value()->extension() != ".tmp")
+            {
+                return respond_status(false, "AssetCooker.nested.path");
+            }
+            const auto bytes = files->read_all(*path.try_value(), cue::Scene::k_maxFileBytes);
+            if (!bytes.has_value())
+            {
+                return respond_status(false, bytes.try_error()->operation);
+            }
+            const auto &data = *bytes.try_value();
+            if (command == L"expand-scene")
+            {
+                const auto scene =
+                    cue::Scene::parse({data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size()});
+                if (!scene.has_value())
+                {
+                    return respond_status(false, scene.try_error()->operation);
+                }
+                const auto updated = cue::resolve_scene_prefabs(*files, *root.try_value(), *scene.try_value());
+                if (!updated.has_value())
+                {
+                    return respond_status(false, updated.try_error()->operation);
+                }
+                if (!*updated.try_value())
+                {
+                    return respond_status(true, "");
+                }
+                const auto serialized = (**updated.try_value()).serialize();
+                if (!serialized.has_value())
+                {
+                    return respond_status(false, serialized.try_error()->operation);
+                }
+                const auto saved =
+                    files->replace_file(*path.try_value(), std::as_bytes(std::span{*serialized.try_value()}));
+                return saved.has_value() ? respond_status(true, "")
+                                         : respond_status(false, saved.try_error()->operation);
+            }
+            auto prefab =
+                cue::Prefab::parse({data.empty() ? "" : reinterpret_cast<const char *>(data.data()), data.size()});
+            if (!prefab.has_value())
+            {
+                return respond_status(false, prefab.try_error()->operation);
+            }
+            auto resolved = cue::resolve_nested_prefab(*files, *root.try_value(), prefab.take_value());
+            if (!resolved.has_value())
+            {
+                return respond_status(false, resolved.try_error()->operation);
+            }
+            auto revision = resolved.try_value()->capture_revision();
+            if (!revision.has_value())
+            {
+                return respond_status(false, revision.try_error()->operation);
+            }
+            const auto saved =
+                files->replace_file(*path.try_value(), std::as_bytes(std::span{(*revision.try_value())->text()}));
+            return saved.has_value() ? respond_status(true, "") : respond_status(false, saved.try_error()->operation);
         }
         if (command == L"validate-audio" && values.size() == 1 && values.contains("--input"))
         {
@@ -513,7 +601,8 @@ int wmain(int a_count, wchar_t **a_arguments)
             }
             return respond_status(true, "");
         }
-        if ((command == L"validate-colliders" || command == L"validate-controllers") && values.size() == 1 &&
+        if ((command == L"validate-components" || command == L"validate-colliders" ||
+             command == L"validate-controllers") && values.size() == 1 &&
             (values.contains("--scene") || values.contains("--prefab")))
         {
             // Pack に収録する本文の複製を読み、親の Scale も含めて Editor と同じ経路で検証する
@@ -534,14 +623,14 @@ int wmain(int a_count, wchar_t **a_arguments)
                 const auto prefab = cue::Prefab::parse(text);
                 if (prefab.has_value() && command == L"validate-controllers")
                 {
-                    return respond_controller_clips(prefab.try_value()->objects());
+                    return respond_scene_metadata(prefab.try_value()->objects());
                 }
                 return respond_status(prefab.has_value(), prefab.has_value() ? "" : prefab.try_error()->operation);
             }
             const auto scene = cue::Scene::parse(text);
-            if (scene.has_value() && command == L"validate-controllers")
+            if (scene.has_value() && (command == L"validate-controllers" || command == L"validate-components"))
             {
-                return respond_controller_clips(*scene.try_value());
+                return respond_scene_metadata(*scene.try_value());
             }
             return respond_status(scene.has_value(), scene.has_value() ? "" : scene.try_error()->operation);
         }

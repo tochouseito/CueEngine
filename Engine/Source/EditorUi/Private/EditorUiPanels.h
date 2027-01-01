@@ -16,6 +16,8 @@
 #include <Editor/SceneDocument.h>
 #include <EditorUi/EditorUi.h>
 #include <Navigation/Navigation.h>
+#include <Runtime/Components/SplineComponent.h>
+#include <SceneRuntime/TimelinePlayer.h>
 
 namespace cue
 {
@@ -103,6 +105,11 @@ inline constexpr std::string_view k_log = "\uE8EF";
 /// @brief Scene の正本から独立した入力 Buffer。Panel 構築中だけ Main Thread で使う
 struct EditorUiState
 {
+    // Popup を開いた時点の差分を保ち、別の選択・編集の行番号として使い回さない
+    PrefabOverrides prefabOverrides;
+    std::optional<PrefabEdit> pendingPrefabEdit;
+    std::string prefabError;
+    std::string prefabSelection;
     // Window の位置は ImGui に任せ、閲覧先とファイル選択は Path で保持する
     Path assetFolder;
     Path selectedAsset;
@@ -183,6 +190,51 @@ struct EditorUiState
         std::string error;
         bool generated = false;
     } navigationPreview;
+    // Gizmo 操作中だけ編集案を所有し、確定時に一度だけ Document の履歴へ渡す
+    struct SplineEdit final
+    {
+        enum class Handle
+        {
+            Point,
+            Incoming,
+            Outgoing
+        };
+        std::string objectId;
+        std::size_t index = 0;
+        Handle handle = Handle::Point;
+        bool editPoints = true;
+        std::uint64_t revision = 0;
+        std::optional<SceneSplineDescriptor> draft;
+        bool moved = false;
+
+        // プレビューは表示専用。Scene の Transform や Undo 履歴には一切書き込まない
+        struct Preview final
+        {
+            SplineComponent route;
+            math::float4x4 world{};
+            std::optional<SplineTravel> travel;
+            double seconds{};
+            double evaluatedSeconds{};
+            bool running{};
+            std::string lastMarker;
+        } preview;
+        std::string motionError;
+
+        /// @brief 同じ選択中は距離表を再利用し、Inspector が閉じていても再生を進める
+        void update_preview(const SceneSplineDescriptor &a_path, const EditorUiContext &a_context);
+
+        /// @brief 制御点を選択した場合だけ Object の移動 Gizmo を経路に割り当てる
+        [[nodiscard]] bool is_active() const noexcept
+        {
+            return editPoints && !objectId.empty();
+        }
+        /// @brief 端点や直線区間に接する側では未使用の接線を隠す
+        [[nodiscard]] bool has_handle(const SceneSplineDescriptor &a_path, Handle a_handle) const;
+        /// @brief Hermite の微分値も Bézier と共通のハンドル位置に換算する
+        [[nodiscard]] math::float3 position(const SceneSplineDescriptor &a_path, Handle a_handle) const;
+        /// @brief 選択中の点または接線だけを Local 空間で更新する
+        void move_to(math::float3 a_position);
+    } spline;
     std::string clipboardProject;
     std::optional<std::variant<editorComponentValues, EditorScriptValues>> componentClipboard;
     bool isAssetListVisible = false;
@@ -197,6 +249,11 @@ struct EditorUiState
     SceneDisplay sceneDisplay = SceneDisplay::Lit;
     bool isSceneGizmoLocal = false;
     SceneGizmoMode sceneGizmoMode = SceneGizmoMode::Translate;
+    /// @brief 制御点の編集中も Object 用の回転・拡縮の選択を保持する
+    [[nodiscard]] SceneGizmoMode gizmo_mode() const noexcept
+    {
+        return spline.is_active() ? SceneGizmoMode::Translate : sceneGizmoMode;
+    }
     bool snapGizmo = false;
     std::array<float, 3> snapIncrements{0.25f, 15.0f, 0.1f};
     // ImGuizmo の Drag は Inspector の Scalar 入力と同じ Document Transaction を使う
@@ -225,6 +282,29 @@ struct EditorUiState
     bool shouldFocusPreferences = false;
     bool isSceneLightingVisible = false;
     bool isAudioMixerVisible = false;
+    /// @brief 編集用 World と独立した再生位置。履歴の適用後は永続 ID で選択を復元する
+    struct TimelinePanel final
+    {
+        bool isVisible = false;
+        std::string sceneId;
+        std::string timelineId;
+        std::string trackId;
+        std::string eventId;
+        std::uint64_t revision{};
+        std::optional<TimelinePlayer> player;
+        SplineComponent route;
+        math::float4x4 translation = math::float4x4::identity();
+        std::optional<math::float3> cursor;
+        struct Drag final
+        {
+            double offset;
+            double start;
+        };
+        std::optional<Drag> drag;
+        bool loop = false;
+        double speed = 1;
+        std::string error;
+    } timeline;
     bool hasScriptRemovalPopup = false;
     /// @brief Scene の切り替えや再読込で破棄する Hierarchy の一時入力
     struct HierarchyInput
@@ -416,6 +496,24 @@ void draw_controller_reference(const SceneDescriptor &a_scene, const SceneObject
 void draw_navigation_inspector(const SceneObjectDescriptor &a_object, const SceneDescriptor &a_scene,
                                std::uint64_t a_revision, const EditorUiContext &a_context, EditorUiState &a_state,
                                std::vector<EditorAction> &a_actions, bool a_canEdit);
+/// @brief 選択変更や Undo で失効した点やドラッグを破棄し、この Frame で借用する経路を返す
+[[nodiscard]] const SceneSplineDescriptor *sync_spline_selection(const SceneObjectDescriptor *a_object,
+                                                                 std::uint64_t a_revision, EditorUiState &a_state,
+                                                                 std::vector<EditorAction> &a_actions);
+/// @brief Inspector と Scene View で同じ制御点の選択と接線の編集を共有する
+void draw_spline_inspector(const SceneObjectDescriptor &a_object, const EditorUiContext &a_context,
+                           EditorUiState &a_state, std::vector<EditorAction> &a_actions, bool a_canEdit);
+/// @brief 区間の分割と表示に共通の 3 次 Bézier 制御多角形を返す
+[[nodiscard]] std::array<math::float3, 4> spline_controls(const math::SplineControlPoint &a_start,
+                                                          const math::SplineControlPoint &a_end);
+/// @brief 平行移動を除く World 変換から距離表を作り、Inspector と Timeline の距離基準を揃える
+[[nodiscard]] Result<void> prepare_editor_spline(SplineComponent &a_route, const SceneSplineDescriptor &a_path,
+                                                 const math::float4x4 &a_world);
+/// @brief Scene の演出定義を編集し、ゲームに通知しない専用 Player で再生位置を更新する
+void draw_scene_timeline(const SceneDocument &a_document, const EditorUiContext &a_context, EditorUiState &a_state,
+                         std::vector<EditorAction> &a_actions);
+/// @brief 目盛と各 Track を描き、ドラッグ終了時だけ更新する定義を返す
+[[nodiscard]] std::optional<SceneTimeline> draw_timeline_canvas(EditorUiState::TimelinePanel &a_panel);
 /// @brief 数値入力を Enter で確定し、途中の文字列で Scene を更新しない
 [[nodiscard]] bool edit_inspector_scalar(const char *a_label, const char *a_id, float &a_value);
 /// @brief 変更を確定した三成分だけを所有値として呼出側へ戻す
@@ -423,11 +521,19 @@ void draw_navigation_inspector(const SceneObjectDescriptor &a_object, const Scen
 enum class EditorValueOperation { None, Reset, Copy, Paste };
 /// @brief Component メニューから一度だけ値操作を返す
 EditorValueOperation draw_inspector_value_menu(const EditorUiContext &a_context, bool a_canEdit, bool a_canPaste);
+/// @brief 検索候補と Drop の両方に同じ Object 制約を適用する
+struct InspectorObjectFilter final
+{
+    std::string_view excludedId;
+    bool requiresSpline = false;
+};
+
 /// @brief 名前検索と型検証済み Drop を共有し、選択が変わったときだけ永続 ID を更新する
 [[nodiscard]] bool draw_inspector_reference(const char *a_widget, const char *a_empty, ScriptPropertyValue &a_value,
                                              ScriptAssetKind a_kind, std::span<const SceneObjectDescriptor> a_objects,
                                              const EditorUiContext &a_context, EditorUiState &a_state, bool a_canEdit,
-                                             std::optional<TextureColorSpace> a_textureColorSpace = std::nullopt);
+                                             std::optional<TextureColorSpace> a_textureColorSpace = std::nullopt,
+                                             InspectorObjectFilter a_filter = {});
 /// @brief File / Edit と Keyboard Shortcut の要求を構築する
 void draw_scene_menu(const SceneDocument *a_document, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
                      const EditorUiContext &a_context, bool a_isInputEnabled);
@@ -440,8 +546,9 @@ void request_script_creation(EditorUiState &a_state, std::vector<EditorAction> &
 void draw_object_list(const SceneDocument *a_document, const EditorUiContext &a_context, EditorUiState &a_state,
                       std::vector<EditorAction> &a_actions);
 /// @brief 選択 Object の Transform 入力を所有 Buffer で編集する
-[[nodiscard]] Result<void> draw_transform_inspector(const SceneDocument &a_document, const EditorUiContext &a_context,
-                                                    EditorUiState &a_state, std::vector<EditorAction> &a_actions);
+void draw_transform_inspector(const SceneDocument &a_document, const SceneObjectDescriptor *a_object,
+                              const EditorUiContext &a_context, EditorUiState &a_state,
+                              std::vector<EditorAction> &a_actions);
 /// @brief 型情報と保存値から Script の割当・設定を表示し、所有値の操作要求を返す
 void draw_script_inspector(const SceneObjectDescriptor &a_object, std::span<const SceneObjectDescriptor> a_objects,
                            const EditorUiContext &a_context, EditorUiState &a_state,
@@ -451,7 +558,8 @@ void draw_script_type_choices(const SceneObjectDescriptor &a_object, const Edito
                              std::vector<EditorAction> &a_actions);
 /// @brief 編集用 Camera の画像を表示し、実際に画像が見えているか返す
 [[nodiscard]] bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state,
-                                   std::vector<EditorAction> &a_actions, bool a_isInputBlocked);
+                                   std::vector<EditorAction> &a_actions, bool a_isInputBlocked,
+                                   const SceneSplineDescriptor *a_spline);
 /// @brief ImGuizmo が所有する編集を確定または取り消し、Mouse Release まで新しい操作を抑止する
 void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_actions, EditorActionKind a_kind);
 /// @brief Game Camera の画像を表示し、画像の可視性と Play 入力の取得状態を返す

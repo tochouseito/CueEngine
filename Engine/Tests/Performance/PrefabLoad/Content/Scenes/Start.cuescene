@@ -1,0 +1,19 @@
+formatVersion=24
+sceneId=331a1000-a0b1-4c25-86d9-000000000001
+name=Start
+ambientLight.color=1,1,1
+ambientLight.intensity=1
+
+[object 331a1000-a0b1-4c25-86d9-000000000002]
+name=Driver
+transform.position=0,0,5
+transform.rotation=0,0,0,1
+transform.scale=1,1,1
+camera.projection=perspective
+camera.fovYRadians=1.04719758
+camera.near=0.1
+camera.far=1000
+script.331a1000-a0b1-4c25-86d9-000000000003.typeId=probe.Driver
+script.331a1000-a0b1-4c25-86d9-000000000003.schemaVersion=1
+script.331a1000-a0b1-4c25-86d9-000000000003.enabled=true
+script.331a1000-a0b1-4c25-86d9-000000000003.property.room=scene:331a1000-a0b1-4c25-86d9-000000000011

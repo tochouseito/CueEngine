@@ -9,6 +9,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -203,6 +204,17 @@ struct StreamPlayback final
     std::size_t nextBuffer = 0;
 };
 
+/// @brief 停止通知では XAudio2 に触れず、Voice を所有する Thread を起こす
+struct WakeOnStop final
+{
+    HANDLE wake;
+    /// @brief Playback の破棄で通知が解除されるまで Audio System の Event を借りる
+    void operator()() const noexcept
+    {
+        SetEvent(wake);
+    }
+};
+
 struct Playback final
 {
     /// @brief 保持アドレスを固定し、XAudio2 に渡す Callback を一緒に所有する
@@ -214,6 +226,8 @@ struct Playback final
     std::string clipId;
     AudioBus bus;
     std::optional<AudioSourceId> source;
+    std::stop_token owner;
+    std::optional<std::stop_callback<WakeOnStop>> wakeOnStop;
     std::uint32_t channels = 0;
     std::shared_ptr<const audio::WaveData> wave;
     std::atomic<bool> hasWaveEnded{false};
@@ -230,6 +244,8 @@ struct PlayRequest final
     bool isLooping;
     float gain;
     std::optional<AudioSourceId> source;
+    std::stop_token owner;
+    std::string location;
 };
 
 /// @brief 一度停止した Voice は古い Entity や再生世代に戻さない
@@ -543,21 +559,47 @@ class WindowsAudioSystem final : public IAudioSystem
     /// @brief Voice 作成を内部へ委ね、Scene や Script をファイル I/O で待たせない
     [[nodiscard]] Result<void> play(std::string_view a_clipId, AudioBus a_bus, bool a_isLooping, float a_gain) override
     {
+        return enqueue_play(a_clipId, a_bus, a_isLooping, a_gain, {});
+    }
+
+    /// @brief 読み込み待ちから再生終了まで貸出元の停止を監視する
+    [[nodiscard]] Result<void> play_sfx(std::string_view a_clipId, float a_gain, std::stop_token a_owner) override
+    {
+        return enqueue_play(a_clipId, AudioBus::Sfx, false, a_gain, std::move(a_owner));
+    }
+
+    /// @brief 同じ音源を再生中の別の Voice に停止要求を送らない
+    [[nodiscard]] Result<void> play_owned(std::string_view a_clipId, AudioBus a_bus, bool a_loop, float a_gain,
+                                          std::stop_token a_owner, std::string_view a_location) override
+    {
+        return enqueue_play(a_clipId, a_bus, a_loop, a_gain, std::move(a_owner), a_location);
+    }
+
+    /// @brief 常駐音は停止元なしで、個体に属する音は貸出ごとの停止元で登録する
+    [[nodiscard]] Result<void> enqueue_play(std::string_view a_clipId, AudioBus a_bus, bool a_isLooping,
+                                             float a_gain, std::stop_token a_owner, std::string_view a_location = {})
+    {
         if (a_clipId.empty() || !is_mix_bus(a_bus) || !is_valid_gain(a_gain))
         {
             return Result<void>::failure({ErrorCategory::InvalidArgument, "Audio.play.arguments"});
         }
         std::scoped_lock lock(m_mutex);
-        if (!has_output())
+        if (!has_output() || a_owner.stop_requested())
         {
             // 出力のない Session では再生を蓄積せず、ゲームの進行だけを続ける
             return Result<void>::success();
+        }
+        // 読込中に停止された貸出の要求は、新しい貸出の枠を消費させない
+        if (m_requests.size() == k_pendingLimit)
+        {
+            std::erase_if(m_requests, [](const PlayRequest &a_request) { return a_request.owner.stop_requested(); });
         }
         if (m_requests.size() == k_pendingLimit)
         {
             return Result<void>::failure({ErrorCategory::InvalidState, "Audio.play.queue_full"});
         }
-        m_requests.push_back({std::string(a_clipId), a_bus, a_isLooping, a_gain, std::nullopt});
+        m_requests.push_back({std::string(a_clipId), a_bus, a_isLooping, a_gain, std::nullopt, std::move(a_owner),
+                              std::string(a_location)});
         SetEvent(m_wake.get());
         return Result<void>::success();
     }
@@ -586,7 +628,10 @@ class WindowsAudioSystem final : public IAudioSystem
                 // 失敗時に前のキューを保つ。読み込み中の音源は再生直前にも所有者を検証する
                 auto pending = m_requests;
                 std::erase_if(pending, [&](const PlayRequest &a_request)
-                    { return a_request.source && !find_source(*next, *a_request.source); });
+                {
+                    return a_request.owner.stop_requested() ||
+                           (a_request.source && !find_source(*next, *a_request.source));
+                });
                 for (const auto &source : next->emitters)
                 {
                     if (!m_scene || !find_source(*m_scene, source.id))
@@ -703,6 +748,10 @@ class WindowsAudioSystem final : public IAudioSystem
         std::erase_if(a_output.voices,
                       [this, a_stop](const std::unique_ptr<Playback> &a_playback)
                       {
+                          if (a_playback->owner.stop_requested())
+                          {
+                              return true;
+                          }
                           const auto status = a_playback->callback.status.load(std::memory_order_acquire);
                           if (FAILED(status))
                           {
@@ -811,6 +860,10 @@ class WindowsAudioSystem final : public IAudioSystem
     /// @brief カテゴリ別の上限を超えない範囲で、新規再生を既存の Voice と独立して開始する
     [[nodiscard]] Result<void> play_now(Output &a_output, const PlayRequest &a_request, std::stop_token a_stop)
     {
+        if (a_request.owner.stop_requested())
+        {
+            return Result<void>::success();
+        }
         const auto active = std::ranges::count_if(a_output.voices, [&a_request](const auto &a_playback)
                                                   { return a_playback->bus == a_request.bus; });
         const auto limit = a_request.bus == AudioBus::Bgm ? k_bgmVoices : k_sfxVoices;
@@ -820,6 +873,15 @@ class WindowsAudioSystem final : public IAudioSystem
         }
         auto playback = std::make_unique<Playback>(a_request.clipId, a_request.bus, m_wake.get());
         auto prepared = prepare(a_output, *playback, a_request, a_stop);
+        if (a_request.owner.stop_possible())
+        {
+            playback->owner = a_request.owner;
+            playback->wakeOnStop.emplace(playback->owner, WakeOnStop{m_wake.get()});
+            if (playback->owner.stop_requested())
+            {
+                return Result<void>::success();
+            }
+        }
         if (!prepared.has_value() || a_stop.stop_requested())
         {
             return prepared;
@@ -924,7 +986,7 @@ class WindowsAudioSystem final : public IAudioSystem
             take_requests(play, gains, scene);
             if (scene && output.scene != scene)
             {
-                // Scene から消えた音源だけを回収する。Script と Effect の単発 Voice は独立している
+                // Scene 音源は発音元 ID で、貸出に属する単発音は update_voices で停止する
                 std::erase_if(output.voices, [&](const auto &a_playback)
                 {
                     if (!a_playback->source)
@@ -959,6 +1021,7 @@ class WindowsAudioSystem final : public IAudioSystem
                 auto result = play_now(output, *play, a_stop);
                 if (auto *error = result.try_error(); error && !a_stop.stop_requested())
                 {
+                    error->operation += play->location;
                     diagnose_clip(std::move(*error), play->clipId);
                 }
                 // 1 要求ごとに Stream の空きを確認し、短い音源を大量再生しても BGM の補充を続ける

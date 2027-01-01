@@ -1,0 +1,5 @@
+formatVersion=2
+script.test.Workflow=Workflow.cs
+registration.test.Workflow=Workflow
+script.test.Formation=Formation.cs
+registration.test.Formation=Formation

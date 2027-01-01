@@ -14,6 +14,9 @@ M26 の変更を含む Windows x64 SDK と CueRuntime を使います。開発�
 |---|---|
 | RotateCube | 基本の Scene、メインカメラ、回転、エフェクト |
 | TriggerCrossing | 連続検出、レイヤー、無効なオブジェクト、1 Tick の複数接触 |
+| [CameraAim](CameraAim/README.md) | M29 の移動カメラで照準・命中点・ロックオン枠を検証します。#326 までのカメラ API を含む SDK が必要です |
+| [PrefabPool](PrefabPool/README.md) | M30 の事前生成・増設・枯渇・返却・再貸出を確認します。Script ABI 39 以降が必要です |
+| [TimelineFlight](TimelineFlight/README.md) | M31 の秒・距離の演出を使い、敵編隊、カメラ、BGM、Effect を Play と Windows 製品 App で照合します |
 | GameUI | 日本語 HUD、多角形、回転画像、NineSlice、入力、画面比率、プロファイルの保存 |
 | [MaterialParameters](MaterialParameters/README.md) | 共有マテリアルの発光色と強度を片方の板だけで動かし、保存値へ戻す |
 | SpatialAudio | 左右定位と距離減衰、Mixer、消音と再生 |

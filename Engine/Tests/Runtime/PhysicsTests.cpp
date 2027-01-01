@@ -566,11 +566,84 @@ int run()
     CUE_PHYSICS_CHECK(world->shutdown().has_value());
     return 0;
 }
+/// @brief 衝突中に返却した弾を同じ Trigger 内に再貸出し、速度・力積・前回の通知を分離する
+int verify_pooled_projectile()
+{
+    using namespace cue;
+    auto created = World::create();
+    CUE_PHYSICS_CHECK(created.has_value());
+    auto world = created.take_value();
+    auto scene = world->create_scene_instance("sensor");
+    CUE_PHYSICS_CHECK(scene.has_value());
+    auto trigger = place(*world, *scene.try_value(), "sensor", {}, true);
+    CUE_PHYSICS_CHECK(trigger.has_value());
+    SceneDescriptor descriptor;
+    descriptor.name = "Projectile";
+    descriptor.sceneId = "c0329000-0000-4000-8000-000000000010";
+    auto &bullet = descriptor.objects.emplace_back();
+    constexpr auto k_bullet = "c0329000-0000-4000-8000-000000000011";
+    bullet.name = "Bullet";
+    bullet.objectId = k_bullet;
+    bullet.collider.emplace().shape = SceneColliderShape::Sphere;
+    bullet.rigidBody.emplace().useGravity = false;
+    auto prefab = Prefab::create(std::move(descriptor));
+    CUE_PHYSICS_CHECK(prefab.has_value());
+    auto made = create_prefab_pool(*prefab.try_value(), *world, {1, 0, 1});
+    CUE_PHYSICS_CHECK(made.has_value());
+    auto pool = made.take_value();
+    auto first = pool->acquire();
+    CUE_PHYSICS_CHECK(first.has_value());
+    const auto lease = first.take_value();
+    auto before = world->find_by_id(lease.instance, k_bullet);
+    CUE_PHYSICS_CHECK(before.has_value());
+    const auto prior = before.take_value();
+    std::vector<CollisionEvent> events;
+    PhysicsSimulation *simulation = nullptr;
+    bool returned = false;
+    auto physics = create_physics_system([&](World &a_world, std::span<const CollisionEvent> a_events)
+    {
+        events.assign(a_events.begin(), a_events.end());
+        if (!returned && count(events, prior, *trigger.try_value(), CollisionPhase::Enter, true) == 1)
+        {
+            auto queued = simulation->add_impulse(a_world, prior, {20, 0, 0});
+            if (!queued.has_value())
+            {
+                return queued;
+            }
+            returned = pool->release(lease).has_value() && !pool->release(lease).has_value() &&
+                       !pool->collect_returns().has_value() && !pool->resolve(lease).has_value();
+        }
+        return Result<void>::success();
+    });
+    CUE_PHYSICS_CHECK(physics.has_value());
+    simulation = physics.try_value()->get();
+    CUE_PHYSICS_CHECK(world->add_system(physics.take_value()).has_value() && world->initialize().has_value());
+    CUE_PHYSICS_CHECK(simulation->add_impulse(*world, prior, {3, 0, 0}).has_value());
+    CUE_PHYSICS_CHECK(world->update(k_tick).has_value() && returned);
+    CUE_PHYSICS_CHECK(!simulation->add_impulse(*world, prior, {1, 0, 0}).has_value());
+    CUE_PHYSICS_CHECK(pool->collect_returns().has_value());
+    auto second = pool->acquire();
+    CUE_PHYSICS_CHECK(second.has_value());
+    auto next = world->find_by_id(second.try_value()->instance, k_bullet);
+    CUE_PHYSICS_CHECK(next.has_value() && next.try_value()->index == prior.index && *next.try_value() != prior);
+    for (const auto phase : {CollisionPhase::Enter, CollisionPhase::Stay})
+    {
+        events.clear();
+        CUE_PHYSICS_CHECK(world->update(k_tick).has_value());
+        CUE_PHYSICS_CHECK(events.size() == 1 && count(events, *next.try_value(), *trigger.try_value(), phase, true) == 1);
+        auto pose = world->current_world_pose(*next.try_value());
+        CUE_PHYSICS_CHECK(pose.has_value() && std::abs(pose.try_value()->position.x) < 1.0e-5f);
+    }
+    auto hits = simulation->overlap_box(*world, {{}, {1, 1, 1}});
+    CUE_PHYSICS_CHECK(hits.has_value() && hits.try_value()->size() == 1 && hits.try_value()->front() == *next.try_value());
+    return 0;
+}
 } // namespace
 
 /// @brief テスト失敗時は検出した行番号を CTest に返す
 int main()
 {
+    CUE_PHYSICS_CHECK(verify_pooled_projectile() == 0);
     CUE_PHYSICS_CHECK(verify_first_move(MoveCase::FirstTick) == 0);
     CUE_PHYSICS_CHECK(verify_first_move(MoveCase::SecondTick) == 0);
     CUE_PHYSICS_CHECK(verify_first_move(MoveCase::QueryBeforeMove) == 0);

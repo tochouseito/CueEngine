@@ -1,5 +1,9 @@
 # Scene 編集の正本と Preview 接続を Native UI / GPU から分離する
-add_library(Cue.Editor STATIC Private/SceneDocument.cpp Private/EditorApplication.cpp)
+add_library(Cue.Editor STATIC
+    Private/SceneDocument.cpp
+    Private/EditorApplication.cpp
+    Private/PrefabUpdate.cpp
+    Private/PrefabOverrides.cpp)
 target_include_directories(Cue.Editor PUBLIC Public)
 target_link_libraries(Cue.Editor
     PUBLIC Cue.Scene Cue.Platform Cue.Runtime Cue.RenderData

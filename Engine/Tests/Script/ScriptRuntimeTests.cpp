@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,7 +32,9 @@
 #include <Runtime/Components/MeshRendererComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
+#include <Scene/Prefab.h>
 #include <Scene/Scene.h>
+#include <SceneRuntime/PrefabInstantiation.h>
 #include <SceneRuntime/RenderSceneExtraction.h>
 #include <SceneRuntime/SceneInstantiation.h>
 #include <Script/Module.h>
@@ -85,6 +88,7 @@ struct Counters final
     double lastUpdatedSpeed = 0.0;
     bool shouldThrowUpdate = false;
     bool shouldReport = false;
+    std::vector<std::uint32_t> timelineRecipients;
 };
 
 // C の登録入口を持つ静的 Module Fixture。各 Test の World より長く所有する
@@ -166,6 +170,16 @@ class Move final : public cue::Behaviour
             static_cast<float>(m_speed * std::chrono::duration<double>(delta_time()).count());
         transform.set(value);
     }
+    /// @brief 同一 Scene ファイルを複数回開いても通知先は発行元の実体に限る
+    void on_timeline_event(const cue::ScriptTimelineEvent &a_event) override
+    {
+        if (a_event.action != cue::ScriptTimelineAction::Restore || a_event.kind != cue::ScriptTimelineKind::Effect ||
+            a_event.name != "Flash" || update_tick() != m_lastTick)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Move.timeline.context"};
+        }
+        g_counters.timelineRecipients.push_back(game_object().handle().index);
+    }
     /// @brief 削除済み Entity でも停止が一度だけ呼ばれることを数える
     cue::Result<void> stop(cue::GameObject &a_self) override
     {
@@ -187,7 +201,16 @@ CueScriptStatus CUE_SCRIPT_CALL legacy_start(void *, CueScriptInstance, const Cu
                                              CueScriptEntity) noexcept
 {
     const auto expected =
-        g_legacyAbi == CUE_SCRIPT_ABI_VERSION_31 ? offsetof(CueScriptEngineApi, set_material_parameter)
+        g_legacyAbi == CUE_SCRIPT_ABI_VERSION_40 ? sizeof(CueScriptEngineApi)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_39 ? offsetof(CueScriptEngineApi, timeline)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_38 ? offsetof(CueScriptEngineApi, prepare_pool)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_37 ? offsetof(CueScriptEngineApi, play_entity_sound)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_36 ? offsetof(CueScriptEngineApi, play_camera_shake)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_35 ? offsetof(CueScriptEngineApi, blend_main_camera)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_34 ? offsetof(CueScriptEngineApi, screen_point_to_ray)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_33 ? offsetof(CueScriptEngineApi, travel_spline)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_32 ? offsetof(CueScriptEngineApi, get_spline)
+        : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_31 ? offsetof(CueScriptEngineApi, set_material_parameter)
         : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_30 ? offsetof(CueScriptEngineApi, draw_polygon)
         : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_29 ? offsetof(CueScriptEngineApi, draw_ui)
         : g_legacyAbi == CUE_SCRIPT_ABI_VERSION_28
@@ -380,7 +403,8 @@ CueScriptStatus CUE_SCRIPT_CALL entry(std::uint32_t a_version, CueScriptModuleAp
                 return legacy_start(a_context, a_instance, a_engine, a_entity);
             };
         }
-        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_29   ? sizeof(CueScriptModuleApi)
+        a_api->timeline_event = nullptr;
+        a_api->structSize = a_version >= CUE_SCRIPT_ABI_VERSION_29   ? offsetof(CueScriptModuleApi, timeline_event)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_26 ? offsetof(CueScriptModuleApi, callback_mask)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_25 ? offsetof(CueScriptModuleApi, effect_event)
                             : a_version >= CUE_SCRIPT_ABI_VERSION_23 ? offsetof(CueScriptModuleApi, begin_update)
@@ -729,6 +753,18 @@ int test_multiple_and_instances()
     CUE_RUNTIME_SCRIPT_CHECK(g_counters.created == 4 && g_counters.started == 4 && g_counters.setters == 6 &&
                              g_counters.updated == 0);
     CUE_RUNTIME_SCRIPT_CHECK(world.update(1s).has_value() && g_counters.updated == 4 && g_counters.setters == 6);
+    const CueScriptTimelineEvent notice{{"Timeline", 8},
+                                        {"Event", 5},
+                                        {"Track", 5},
+                                        {},
+                                        {"Flash", 5},
+                                        0.5,
+                                        static_cast<std::int32_t>(ScriptTimelineAction::Restore),
+                                        static_cast<std::int32_t>(ScriptTimelineKind::Effect)};
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.scripts->dispatch_timeline_event(world, *extra.try_value(), notice).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(
+        g_counters.timelineRecipients ==
+        std::vector<std::uint32_t>{extraEntity.try_value()->index, extraEntity.try_value()->index});
     auto left = world.get_component<TransformComponent>(fixture.entity);
     auto right = world.get_component<TransformComponent>(*extraEntity.try_value());
     CUE_RUNTIME_SCRIPT_CHECK(left.has_value() && right.has_value() && (*left.try_value())->local().position.x == 5 &&
@@ -743,6 +779,8 @@ int test_multiple_and_instances()
     CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(fixture.instance).has_value() &&
                              world.update(1s).has_value());
     CUE_RUNTIME_SCRIPT_CHECK(g_counters.stopped == 2 && g_counters.destroyed == 2);
+    CUE_RUNTIME_SCRIPT_CHECK(fixture.scripts->dispatch_timeline_event(world, fixture.instance, notice).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_counters.timelineRecipients.size() == 2);
     CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value() && g_counters.stopped == 4 && g_counters.destroyed == 4);
     return 0;
 }
@@ -1183,6 +1221,105 @@ int test_hardware_api()
     return 0;
 }
 
+// テストの World が所有する 2 配置の世代付き ID だけを検査用 Script に渡す
+std::array<CueScriptSceneInstance, 2> g_splineInstances{};
+
+class ReadSpline final : public cue::Behaviour
+{
+  public:
+    /// @brief 同じ Object ID の別配置と無効な距離、対象の破棄後の再照会を ABI 越しに検査する
+    void update() override
+    {
+        auto self = game_object();
+        auto first = self.find_by_id(g_splineInstances[0], k_objectId);
+        auto second = cue::script::require(self.find_by_id(g_splineInstances[1], k_objectId));
+        const auto info = cue::script::require(second.get_component<cue::ScriptSpline>());
+        const auto sample = cue::script::require(second.sample_spline(3));
+        const auto travel = cue::script::require(second.travel_spline(1, 9, "Gate"));
+        if (self.travel_spline(0, 1).has_value() || second.travel_spline(0, 1, "Missing").has_value() ||
+            second.travel_spline(1, 0).has_value() || second.travel_spline(0, std::numeric_limits<double>::quiet_NaN()).has_value() ||
+            travel.length != 8 || travel.duration != 4 || travel.loops != 2 || travel.markerCrossings != 2 ||
+            travel.startDistance != 2 || travel.distance != 2 || travel.position.x != 12 || !travel.loop || travel.isFinished)
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Spline.travel"};
+        }
+        if (self.spline().has_value() || self.sample_spline(1).has_value() ||
+            second.sample_spline(std::numeric_limits<double>::quiet_NaN()).has_value() ||
+            second.sample_spline(std::numeric_limits<double>::infinity()).has_value() ||
+            info.length != 8 || info.isClosed || sample.position != cue::math::float3{13, 0, 0} ||
+            sample.tangent != cue::math::float3{1, 0, 0})
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Spline.second"};
+        }
+        if (!m_previous.world)
+        {
+            auto object = cue::script::require(std::move(first));
+            if (cue::script::require(object.spline()).length != 4 ||
+                cue::script::require(object.travel_spline(0, 9, "Gate")).markerCrossings != 5 ||
+                cue::script::require(object.sample_spline(3)).position.x != 3)
+            {
+                throw cue::Error{cue::ErrorCategory::InvalidState, "Spline.first"};
+            }
+            m_previous = object.handle();
+            report(0, "two paths");
+            return;
+        }
+        if (first.has_value() || self.resolve(m_previous).has_value())
+        {
+            throw cue::Error{cue::ErrorCategory::InvalidState, "Spline.stale"};
+        }
+        report(0, "remaining path");
+    }
+
+  private:
+    CueScriptEntity m_previous{};
+};
+
+/// @brief 前の配置を破棄しても同じ Prefab の別配置を Script から参照できる
+int test_spline_api()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    auto module = ScriptModule::create({make_script_registration<ReadSpline>("test.rail", "Rail", 1, {})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    auto script = assignment();
+    script.typeId = "test.rail";
+    std::string observed;
+    auto prepared = prepare({script}, [&](const ScriptDiagnostic &a_diagnostic) { observed = a_diagnostic.text; });
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
+    auto fixture = prepared.take_value();
+    auto &world = *fixture.world;
+    SceneDescriptor descriptor;
+    descriptor.sceneId = "f96eb2ab-01ef-4bab-ae29-75c51924cc47";
+    descriptor.name = "Rails";
+    SceneObjectDescriptor rail;
+    rail.objectId = k_objectId;
+    rail.name = "Rail";
+    rail.spline = SceneSplineDescriptor{{{}, {{4, 0, 0}}}, false};
+    rail.spline->points[0].speed = 2;
+    rail.spline->motion = {true, {{"Gate", 2}}};
+    descriptor.objects.push_back(std::move(rail));
+    auto prefab = Prefab::create(std::move(descriptor));
+    CUE_RUNTIME_SCRIPT_CHECK(prefab.has_value());
+    const std::array overrides{PrefabTransformOverride{k_objectId, {{10, 0, 0}, {}, {2, 1, 1}}}};
+    auto first = instantiate_prefab(*prefab.try_value(), world);
+    auto second = instantiate_prefab(*prefab.try_value(), world, overrides);
+    CUE_RUNTIME_SCRIPT_CHECK(first.has_value() && second.has_value());
+    const auto handle = [](SceneInstanceHandle a_scene)
+    {
+        return CueScriptSceneInstance{a_scene.world, a_scene.index, a_scene.generation};
+    };
+    g_splineInstances = {handle(*first.try_value()), handle(*second.try_value())};
+    CUE_RUNTIME_SCRIPT_CHECK(world.initialize().has_value() && world.update(16ms).has_value() &&
+                             observed == "two paths");
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(*first.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(16ms).has_value() && observed == "remaining path");
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    return 0;
+}
+
 class DriveMaterial final : public cue::Behaviour
 {
   public:
@@ -1592,6 +1729,7 @@ int test_invalid_module_tables()
         invalid_module_table<&CueScriptModuleApi::collision, nullptr>,
         invalid_module_table<&CueScriptModuleApi::begin_update, nullptr>,
         invalid_module_table<&CueScriptModuleApi::effect_event, nullptr>,
+        invalid_module_table<&CueScriptModuleApi::timeline_event, nullptr>,
         invalid_module_table<&CueScriptModuleApi::callback_mask, nullptr>,
         invalid_module_table<&CueScriptModuleApi::phase, nullptr>,
         invalid_module_table<&CueScriptModuleApi::destroy, nullptr>};
@@ -1649,12 +1787,17 @@ int test_abi_negotiation()
     return 0;
 }
 
-/// @brief 版 29〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
+/// @brief 版 40〜2 の Metadata と Engine API の範囲を守り、版ごとの入口で有効・無効を通知する
 int test_legacy_api_prefix()
 {
     using namespace std::chrono_literals;
     for (const auto version :
-         {CUE_SCRIPT_ABI_VERSION_31, CUE_SCRIPT_ABI_VERSION_30, CUE_SCRIPT_ABI_VERSION_29, CUE_SCRIPT_ABI_VERSION_28,
+         {CUE_SCRIPT_ABI_VERSION_40, CUE_SCRIPT_ABI_VERSION_39, CUE_SCRIPT_ABI_VERSION_38, CUE_SCRIPT_ABI_VERSION_37,
+          CUE_SCRIPT_ABI_VERSION_36, CUE_SCRIPT_ABI_VERSION_35,
+          CUE_SCRIPT_ABI_VERSION_34,
+          CUE_SCRIPT_ABI_VERSION_33,
+          CUE_SCRIPT_ABI_VERSION_32,
+          CUE_SCRIPT_ABI_VERSION_31, CUE_SCRIPT_ABI_VERSION_30, CUE_SCRIPT_ABI_VERSION_29, CUE_SCRIPT_ABI_VERSION_28,
           CUE_SCRIPT_ABI_VERSION_27, CUE_SCRIPT_ABI_VERSION_26, CUE_SCRIPT_ABI_VERSION_25, CUE_SCRIPT_ABI_VERSION_24,
           CUE_SCRIPT_ABI_VERSION_23, CUE_SCRIPT_ABI_VERSION_22, CUE_SCRIPT_ABI_VERSION_21, CUE_SCRIPT_ABI_VERSION_20,
           CUE_SCRIPT_ABI_VERSION_19, CUE_SCRIPT_ABI_VERSION_18, CUE_SCRIPT_ABI_VERSION_17, CUE_SCRIPT_ABI_VERSION_16,
@@ -2090,6 +2233,7 @@ struct HookProbe final
     std::weak_ptr<int> subscription;
     unsigned received = 0;
     ListenerChange listenerChange = ListenerChange::None;
+    cue::ScriptEvent<int> *signal = nullptr;
     bool shouldReport = false;
     bool shouldFailEnable = false;
     bool shouldFailDisable = false;
@@ -2118,6 +2262,10 @@ class HookPublisher final : public cue::Behaviour
                                                                              : listener.destroy());
         }
         m_event.publish(1);
+        if (g_hooks.signal)
+        {
+            g_hooks.signal->publish(1);
+        }
         if (g_hooks.shouldReport)
         {
             report(0, "published");
@@ -2183,6 +2331,223 @@ class HookListener final : public cue::Behaviour
         return cue::Result<void>::success();
     }
 };
+
+struct PoolProbe final
+{
+    cue::ObjectPool *pool = nullptr;
+    cue::ObjectLease lease;
+    cue::ScriptSceneRequest request;
+    std::vector<int> hp;
+    std::uint32_t completions = 0;
+    bool shouldReturn = false;
+    bool returnInStart = false;
+};
+
+PoolProbe g_poolProbe;
+
+class PoolEnemy final : public cue::Behaviour
+{
+  public:
+    /// @brief 新しい貸出のたびに初期 HP で開始し、完了していない要求を一つ残す
+    void start() override
+    {
+        g_poolProbe.request = load_scene_async({"next"}, [](cue::ScriptSceneInstance) { ++g_poolProbe.completions; });
+        play_sound(cue::AudioRef{"f96eb2ab-01ef-4bab-ae29-75c51924cc47"});
+        if (g_poolProbe.returnInStart)
+        {
+            cue::script::require(g_poolProbe.pool->release(g_poolProbe.lease));
+        }
+    }
+    /// @brief 別の Scene から通知されたときも、音の所有者は購読した敵になる
+    void on_enable() override
+    {
+        if (g_hooks.signal)
+        {
+            cue::script::require(g_hooks.signal->subscribe(*this, [this](const int &)
+            {
+                play_sound(cue::AudioRef{"f96eb2ab-01ef-4bab-ae29-75c51924cc47"});
+                return cue::Result<void>::success();
+            }));
+        }
+    }
+    /// @brief 発行者が更新される前に同じ個体を返却する
+    void update() override
+    {
+        g_poolProbe.hp.push_back(m_hp);
+        m_hp -= 10;
+        if (g_poolProbe.shouldReturn)
+        {
+            cue::script::require(g_poolProbe.pool->release(g_poolProbe.lease));
+        }
+    }
+
+  private:
+    int m_hp = 100;
+};
+
+/// @brief 実 Module の購読・非同期要求・単発音を貸出世代で分け、破棄順と二重停止を確認する
+int test_pool_lifecycle()
+{
+    using namespace cue;
+    using namespace std::chrono_literals;
+    CUE_RUNTIME_SCRIPT_CHECK(reset_module());
+    g_hooks = {};
+    g_poolProbe = {};
+    ScriptEvent<int> signal;
+    auto module = ScriptModule::create(
+        {make_script_registration<HookListener>({"test.hookListener", "Listener", 1, {}}),
+         make_script_registration<HookPublisher>({"test.hookPublisher", "Publisher", 1, {}}),
+         make_script_registration<PoolEnemy>({"test.poolEnemy", "Enemy", 1, {}})});
+    CUE_RUNTIME_SCRIPT_CHECK(module.has_value());
+    g_module = module.take_value();
+    std::vector<SceneInstanceHandle> owners;
+    std::vector<std::uint64_t> cancelled;
+    std::vector<std::stop_token> voices;
+    ScriptAudioServices audio;
+    audio.playSound = [](std::string_view, float) { return Result<void>::success(); };
+    audio.playOwnedSound = [&](std::string_view, float, std::stop_token a_owner)
+    {
+        voices.push_back(std::move(a_owner));
+        return Result<void>::success();
+    };
+    ScriptSceneServices scenes;
+    scenes.request = [&](SceneInstanceHandle a_owner, std::string_view)
+    {
+        owners.push_back(a_owner);
+        return Result<std::uint64_t>::success(owners.size());
+    };
+    scenes.ownsRequest = [&](std::uint64_t a_ticket, SceneInstanceHandle a_owner)
+    { return a_ticket > 0 && a_ticket <= owners.size() && owners[a_ticket - 1] == a_owner; };
+    scenes.status = [&](std::uint64_t a_ticket)
+    {
+        // 前の要求だけが遅れて完了する。次の Script に届いた場合は失敗
+        return Result<std::uint32_t>::success(a_ticket < owners.size() ? CUE_SCRIPT_ASSET_READY : CUE_SCRIPT_ASSET_LOADING);
+    };
+    scenes.instance = [](std::uint64_t a_ticket)
+    { return Result<SceneInstanceHandle>::success({1, static_cast<std::uint32_t>(a_ticket), 1}); };
+    scenes.cancel = [&](std::uint64_t a_ticket)
+    {
+        cancelled.push_back(a_ticket);
+        return Result<void>::success();
+    };
+    auto made = prepare({}, {}, nullptr, {}, std::move(scenes), std::move(audio));
+    CUE_RUNTIME_SCRIPT_CHECK(made.has_value());
+    auto fixture = made.take_value();
+    auto &world = *fixture.world;
+    SceneDescriptor scene;
+    scene.name = "Enemy";
+    scene.sceneId = "c0329000-0000-4000-8000-000000000021";
+    auto &root = scene.objects.emplace_back();
+    root.name = "Listener";
+    root.objectId = k_objectId;
+    root.scripts = {assignment(), assignment(k_secondScriptId)};
+    root.scripts[0].typeId = "test.hookListener";
+    root.scripts[1].typeId = "test.poolEnemy";
+    auto &child = scene.objects.emplace_back();
+    child.objectId = "c0329000-0000-4000-8000-000000000022";
+    child.parentObjectId = k_objectId;
+    child.name = "Publisher";
+    child.scripts = {assignment("c0329000-0000-4000-8000-000000000023")};
+    child.scripts.front().typeId = "test.hookPublisher";
+    auto prefab = Prefab::create(std::move(scene));
+    CUE_RUNTIME_SCRIPT_CHECK(prefab.has_value());
+    auto prepared = create_prefab_pool(*prefab.try_value(), world, {1, 0, 1});
+    CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value() && world.initialize().has_value() && g_hooks.steps.empty());
+    auto pool = prepared.take_value();
+    g_poolProbe.pool = pool.get();
+    constexpr unsigned k_cycles = 8;
+    for (unsigned i = 1; i <= k_cycles; ++i)
+    {
+        auto acquired = pool->acquire();
+        CUE_RUNTIME_SCRIPT_CHECK(acquired.has_value());
+        g_poolProbe.lease = acquired.take_value();
+        g_poolProbe.shouldReturn = false;
+        CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+        CUE_RUNTIME_SCRIPT_CHECK(owners.size() == i && owners.back() == g_poolProbe.lease.instance);
+        CUE_RUNTIME_SCRIPT_CHECK(voices.size() == i && !voices.back().stop_requested());
+        CUE_RUNTIME_SCRIPT_CHECK(g_poolProbe.hp.back() == 100 && g_hooks.received == i && !g_hooks.subscription.expired());
+        auto request = g_poolProbe.request;
+        if (i == k_cycles)
+        {
+            // 明示返却を忘れたまま Scene 所有者がプールを破棄する
+            pool.reset();
+        }
+        else
+        {
+            g_poolProbe.shouldReturn = true;
+            CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && g_poolProbe.hp.back() == 90);
+            CUE_RUNTIME_SCRIPT_CHECK(pool->collect_returns().has_value());
+        }
+        CUE_RUNTIME_SCRIPT_CHECK(g_hooks.received == i && g_hooks.subscription.expired() && g_hooks.steps.ends_with("DS"));
+        CUE_RUNTIME_SCRIPT_CHECK(voices.back().stop_requested() && request.status() == ScriptRequestStatus::Cancelled);
+        CUE_RUNTIME_SCRIPT_CHECK(cancelled.size() == i && cancelled.back() == i && g_poolProbe.completions == 0);
+    }
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(std::ranges::count(g_hooks.steps, 'D') == k_cycles &&
+                             std::ranges::count(g_hooks.steps, 'S') == k_cycles && cancelled.size() == k_cycles);
+
+    // 親の start で返却したら子の start も、開始済みの親の on_enable も実行しない
+    g_hooks.steps.clear();
+    auto early = create_prefab_pool(*prefab.try_value(), world, {1, 0, 1});
+    CUE_RUNTIME_SCRIPT_CHECK(early.has_value());
+    pool = early.take_value();
+    auto acquired = pool->acquire();
+    CUE_RUNTIME_SCRIPT_CHECK(acquired.has_value());
+    g_poolProbe.pool = pool.get();
+    g_poolProbe.lease = acquired.take_value();
+    g_poolProbe.returnInStart = true;
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(g_hooks.steps.starts_with("l") && g_hooks.steps.find_first_of("LpPy") == std::string::npos);
+    CUE_RUNTIME_SCRIPT_CHECK(cancelled.size() == k_cycles + 1 && voices.back().stop_requested());
+    pool.reset();
+
+    // Scene 破棄時も失効直前の所有者として未完了の要求を取り消す
+    g_poolProbe.returnInStart = false;
+    SceneDescriptor level;
+    level.name = "Level";
+    level.sceneId = "c0329000-0000-4000-8000-000000000024";
+    auto &enemy = level.objects.emplace_back();
+    enemy.name = "Enemy";
+    enemy.objectId = k_objectId;
+    enemy.scripts = {assignment()};
+    enemy.scripts.front().typeId = "test.poolEnemy";
+    auto listener = Prefab::create(level);
+    auto levelScene = Scene::create(std::move(level));
+    CUE_RUNTIME_SCRIPT_CHECK(levelScene.has_value());
+    auto instance = instantiate_scene(*levelScene.try_value(), world);
+    CUE_RUNTIME_SCRIPT_CHECK(instance.has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(attach_scene_scripts(*levelScene.try_value(), world, *instance.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value());
+    auto pending = g_poolProbe.request;
+    CUE_RUNTIME_SCRIPT_CHECK(pending.status() == ScriptRequestStatus::Loading);
+    CUE_RUNTIME_SCRIPT_CHECK(world.destroy_scene_instance(*instance.try_value()).has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && pending.status() == ScriptRequestStatus::Cancelled);
+    CUE_RUNTIME_SCRIPT_CHECK(cancelled.size() == k_cycles + 2 && g_poolProbe.completions == 0);
+
+    // 常駐 Script がイベントを発行しても、購読中の敵が鳴らした音だけを貸出と一緒に停止する
+    CUE_RUNTIME_SCRIPT_CHECK(listener.has_value());
+    auto publisher = assignment();
+    publisher.typeId = "test.hookPublisher";
+    auto scripts = world.add_component<ScriptComponent>(fixture.entity);
+    CUE_RUNTIME_SCRIPT_CHECK(scripts.has_value() && (*scripts.try_value())->set_scripts({publisher}).has_value());
+    auto eventPool = create_prefab_pool(*listener.try_value(), world, {1, 0, 1});
+    CUE_RUNTIME_SCRIPT_CHECK(eventPool.has_value());
+    pool = eventPool.take_value();
+    auto eventLease = pool->acquire();
+    CUE_RUNTIME_SCRIPT_CHECK(eventLease.has_value());
+    g_poolProbe.pool = pool.get();
+    g_poolProbe.lease = eventLease.take_value();
+    g_hooks.signal = &signal;
+    const auto before = voices.size();
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && voices.size() == before + 2);
+    CUE_RUNTIME_SCRIPT_CHECK(voices[before] == voices.back() && !voices.back().stop_requested());
+    CUE_RUNTIME_SCRIPT_CHECK(pool->release(g_poolProbe.lease).has_value() && pool->collect_returns().has_value());
+    CUE_RUNTIME_SCRIPT_CHECK(world.update(1ms).has_value() && voices.back().stop_requested() && voices.size() == before + 2);
+    g_hooks.signal = nullptr;
+    CUE_RUNTIME_SCRIPT_CHECK(world.shutdown().has_value());
+    g_poolProbe = {};
+    return 0;
+}
 
 /// @brief Scene の前方に購読者、後方に発行者を配置する。実行中追加の場合は空の World を先に開始する
 cue::Result<Fixture> prepare_hooks(bool a_addWhileRunning, cue::scriptDiagnosticCallback a_report = {})
@@ -2645,6 +3010,21 @@ class ReadObjectReferences final : public cue::Behaviour
             {
                 throw Error{ErrorCategory::InvalidState, "CameraRef.fov_rollback"};
             }
+            // 画角・位置はただちに反映し、Host が適用していない表示要求だけは投影に含めない
+            cameraObject.transform.translate(2.0f);
+            auto self = game_object();
+            auto request = script::require(self.display_settings());
+            request.aspectWidth = 1;
+            request.aspectHeight = 1;
+            script::require(self.set_display_settings(request));
+            const auto ray = script::require(self.screen_point_to_ray({1, 0.5f}));
+            const auto point = script::require(self.world_to_screen_point({3, 0, -1}));
+            const auto extent = std::tan(math::degrees_to_radians(37.5f)) * (16.0f / 9.0f);
+            if (!ray.isValid || ray.origin.x != 2 || std::abs(ray.direction.x / -ray.direction.z - extent) > 1e-5f ||
+                !point.isInFrustum || std::abs(point.position.x - (0.5f + 0.5f / extent)) > 1e-5f)
+            {
+                throw Error{ErrorCategory::InvalidState, "CameraRef.requested_aspect"};
+            }
         }
         else if (g_objectRefUpdates == 1)
         {
@@ -2657,6 +3037,11 @@ class ReadObjectReferences final : public cue::Behaviour
                 throw Error{ErrorCategory::InvalidState, "ObjectRef.parent_synchronization"};
             }
             m_target->clear_parent();
+            const auto point = script::require(game_object().world_to_screen_point({3, 0, -1}));
+            if (!point.isValid || point.isInFrustum || point.position.x <= 1)
+            {
+                throw Error{ErrorCategory::InvalidState, "CameraRef.applied_aspect"};
+            }
             clear_main_camera();
             auto camera = main_camera();
             bool rejectedCamera = false;
@@ -2720,7 +3105,8 @@ int test_object_references()
     g_module = module.take_value();
     auto script = assignment();
     script.typeId = "test.references";
-    auto prepared = prepare({script});
+    ScriptDisplayState display;
+    auto prepared = prepare({script}, {}, nullptr, {}, {}, {}, &display);
     CUE_RUNTIME_SCRIPT_CHECK(prepared.has_value());
     auto fixture = prepared.take_value();
     auto &world = *fixture.world;
@@ -2745,6 +3131,8 @@ int test_object_references()
     CUE_RUNTIME_SCRIPT_CHECK(cameraComponent.has_value());
     const auto actualFov = (*cameraComponent.try_value())->projection().verticalFovRadians;
     CUE_RUNTIME_SCRIPT_CHECK(std::abs(math::radians_to_degrees(actualFov) - 75.0f) < 1e-4f);
+    CUE_RUNTIME_SCRIPT_CHECK(display.revision == 1);
+    display.cameraAspect = ScriptDisplayState::game_view_aspect(display.settings);
     CUE_RUNTIME_SCRIPT_CHECK(world.update(10ms).has_value() && g_objectRefUpdates == 2);
     actualCamera = world.main_camera();
     CUE_RUNTIME_SCRIPT_CHECK(actualCamera.has_value() && !actualCamera.try_value()->has_value());
@@ -3009,6 +3397,7 @@ int main()
                       test_script_order,
                       test_diagnostics,
                       test_audio_api,
+                      test_spline_api,
                       test_material_parameters,
                       test_animation_controller_inputs,
                       test_hardware_api,
@@ -3020,6 +3409,7 @@ int main()
                       test_input_callback,
                       test_script_communication,
                       test_enable_lifecycle,
+                      test_pool_lifecycle,
                       test_event_after_entity_change,
                       test_event_diagnostic_sender,
                       test_enable_failures,

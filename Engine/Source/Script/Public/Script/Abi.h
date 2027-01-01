@@ -10,7 +10,16 @@
 #define CUE_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define CUE_SCRIPT_ABI_VERSION 32u
+#define CUE_SCRIPT_ABI_VERSION 41u
+#define CUE_SCRIPT_ABI_VERSION_40 40u
+#define CUE_SCRIPT_ABI_VERSION_39 39u
+#define CUE_SCRIPT_ABI_VERSION_38 38u
+#define CUE_SCRIPT_ABI_VERSION_37 37u
+#define CUE_SCRIPT_ABI_VERSION_36 36u
+#define CUE_SCRIPT_ABI_VERSION_35 35u
+#define CUE_SCRIPT_ABI_VERSION_34 34u
+#define CUE_SCRIPT_ABI_VERSION_33 33u
+#define CUE_SCRIPT_ABI_VERSION_32 32u
 #define CUE_SCRIPT_ABI_VERSION_31 31u
 #define CUE_SCRIPT_ABI_VERSION_30 30u
 #define CUE_SCRIPT_ABI_VERSION_29 29u
@@ -236,6 +245,56 @@ extern "C"
         uint64_t value;
     } CueScriptSceneRequest;
 
+    // ABI 39。Scene が所有するプールの統計を値で受け取る
+    typedef struct CueScriptPoolInfo
+    {
+        int32_t capacity;
+        int32_t available;
+        int32_t inUse;
+        int32_t pending;
+        int32_t maxCapacity;
+    } CueScriptPoolInfo;
+
+    // ABI 40。再生位置は秒または World 距離。時刻と距離を混在させない
+    enum
+    {
+        CUE_TIMELINE_INFO,
+        CUE_TIMELINE_PLAY,
+        CUE_TIMELINE_PAUSE,
+        CUE_TIMELINE_RESUME,
+        CUE_TIMELINE_STOP,
+        CUE_TIMELINE_SEEK,
+        CUE_TIMELINE_SPEED,
+        CUE_TIMELINE_DISTANCE
+    };
+
+    typedef struct CueScriptTimelineInfo
+    {
+        double position;
+        double length;
+        double speed;
+        uint32_t isPlaying;
+        uint32_t isPaused;
+        uint32_t isFinished;
+        uint32_t loop;
+        uint32_t isDistance;
+        int32_t triggerCount;
+        int32_t activeCount;
+    } CueScriptTimelineInfo;
+
+    // ABI 41。文字列は通知中だけ借用する。位置は Timeline と同じ秒または World 距離
+    typedef struct CueScriptTimelineEvent
+    {
+        CueScriptString timelineId;
+        CueScriptString eventId;
+        CueScriptString trackId;
+        CueScriptString targetId;
+        CueScriptString name;
+        double position;
+        int32_t action;
+        int32_t kind;
+    } CueScriptTimelineEvent;
+
     // Key / Button は GameInput の値順。各 Byte は down=1, pressed=2, released=4 の組合せ
     typedef struct CueScriptInput
     {
@@ -362,12 +421,65 @@ extern "C"
         float value[3];
     } CueScriptTransformChange;
 
+    // ABI 35。画面座標は入力と同じく描画領域の左上を原点とする
+    typedef struct CueScriptCameraRay
+    {
+        float origin[3];
+        float direction[3];
+        uint32_t isValid;
+    } CueScriptCameraRay;
+
+    typedef struct CueScriptScreenPoint
+    {
+        float position[2];
+        float depth;
+        uint32_t isValid;
+        uint32_t isInFrustum;
+    } CueScriptScreenPoint;
+
+    // ABI 33。経路の評価結果だけを複写し、制御点や ECS の参照を Module に渡さない
+    typedef struct CueScriptSpline
+    {
+        double length;
+        uint32_t isClosed;
+    } CueScriptSpline;
+
+    typedef struct CueScriptSplineSample
+    {
+        float position[3];
+        float tangent[3];
+    } CueScriptSplineSample;
+
+    // ABI 34。既存の距離評価の出力サイズを変えず、前回からの移動区間を値で渡す
+    typedef struct CueScriptSplineTravel
+    {
+        CueScriptSplineSample sample;
+        double startDistance;
+        double distance;
+        double length;
+        double duration;
+        uint64_t loops;
+        uint64_t markerCrossings;
+        uint32_t isFinished;
+        uint32_t loop;
+    } CueScriptSplineTravel;
+
     typedef struct CueScriptCamera
     {
         float verticalFovRadians;
         float nearClip;
         float farClip;
     } CueScriptCamera;
+
+    // ABI 37。カメラのローカル振幅と再生条件だけを値で渡す
+    typedef struct CueScriptCameraShake
+    {
+        float translation[3];
+        float rotationDegrees[3];
+        double frequencyHz;
+        double durationSeconds;
+        double decay;
+    } CueScriptCameraShake;
 
     typedef struct CueScriptMeshRenderer
     {
@@ -620,6 +732,31 @@ extern "C"
         // ABI 32。値は呼出中のみ借用し、nullptr と成分数 0 の組で上書きを解除する
         CueScriptStatus(CUE_SCRIPT_CALL *set_material_parameter)(void *, CueScriptEntity, int32_t, CueScriptString,
                                                                  const float *, uint32_t);
+        // ABI 33。距離と出力は World 空間。出力先は呼び出し中だけ借用する
+        CueScriptStatus(CUE_SCRIPT_CALL *get_spline)(void *, CueScriptEntity, CueScriptSpline *);
+        CueScriptStatus(CUE_SCRIPT_CALL *sample_spline)(void *, CueScriptEntity, double, CueScriptSplineSample *);
+        // ABI 34。累積秒数の組と任意のマーカー名を受け取る
+        CueScriptStatus(CUE_SCRIPT_CALL *travel_spline)(void *, CueScriptEntity, double, double, CueScriptString,
+                                                        CueScriptSplineTravel *);
+        // ABI 35。World のメインカメラと有効な描画領域に対して変換する
+        CueScriptStatus(CUE_SCRIPT_CALL *screen_point_to_ray)(void *, float, float, CueScriptCameraRay *);
+        CueScriptStatus(CUE_SCRIPT_CALL *world_to_screen_point)(void *, float, float, float, CueScriptScreenPoint *);
+        // ABI 36。旧版の即時切り替えは残し、補間に使う秒数を末尾の関数にだけ渡す
+        CueScriptStatus(CUE_SCRIPT_CALL *blend_main_camera)(void *, CueScriptEntity, double);
+        // ABI 37。ID は World 内でのみ有効。停止時に ID を省略した場合だけ全停止
+        CueScriptStatus(CUE_SCRIPT_CALL *play_camera_shake)(void *, const CueScriptCameraShake *, int32_t *);
+        CueScriptStatus(CUE_SCRIPT_CALL *stop_camera_shake)(void *, const int32_t *);
+        // Event の発行元と購読者を区別し、単発音を実際の発音元の貸出に結び付ける
+        CueScriptStatus(CUE_SCRIPT_CALL *play_entity_sound)(void *, CueScriptEntity, CueScriptString, float);
+        // ABI 39。要求の状態と破棄には Scene の照会・取消入口を共用する
+        CueScriptStatus(CUE_SCRIPT_CALL *prepare_pool)(void *, CueScriptEntity, CueScriptString, int32_t, int32_t,
+                                                       int32_t, CueScriptSceneRequest *);
+        CueScriptStatus(CUE_SCRIPT_CALL *pool_info)(void *, CueScriptEntity, CueScriptSceneRequest, CueScriptPoolInfo *);
+        CueScriptStatus(CUE_SCRIPT_CALL *acquire_pool)(void *, CueScriptEntity, CueScriptSceneRequest, CueScriptEntity *);
+        CueScriptStatus(CUE_SCRIPT_CALL *return_to_pool)(void *, CueScriptEntity, uint32_t *);
+        // ABI 40。文字列は呼出中のみ借用し、発行元の Scene 内で ID を解決する
+        CueScriptStatus(CUE_SCRIPT_CALL *timeline)(void *, CueScriptEntity, CueScriptString, uint32_t, double,
+                                                  uint32_t, CueScriptTimelineInfo *);
     } CueScriptEngineApi;
 
     // ABI 29。更新とイベントの購読を生成時に決定する。phase には先頭の四種類のうち一つだけを渡す
@@ -633,7 +770,8 @@ extern "C"
         CUE_SCRIPT_COLLISION = 1u << 5,
         CUE_SCRIPT_ANIMATION = 1u << 6,
         CUE_SCRIPT_EFFECT = 1u << 7,
-        CUE_SCRIPT_ALL_CALLBACKS = (1u << 8) - 1
+        CUE_SCRIPT_TIMELINE = 1u << 8,
+        CUE_SCRIPT_ALL_CALLBACKS = (1u << 9) - 1
     };
 
     // context は Module 自身を借用する。Unload の前に全 Instance を destroy し、この Table を失効させる
@@ -681,6 +819,10 @@ extern "C"
         // ABI 29。Hot Reload 時だけ使用し、文字列は次の呼出しまでに Host が複写する
         CueScriptStatus(CUE_SCRIPT_CALL *read_property)(void *, CueScriptInstance, uint32_t, CueScriptPropertyValue *,
                                                         CueScriptPropertyData *);
+        // ABI 41。対象への割り当てとは独立に、同じ Scene 実体の購読者だけに配送する
+        CueScriptStatus(CUE_SCRIPT_CALL *timeline_event)(void *, CueScriptInstance, const CueScriptEngineApi *,
+                                                         CueScriptEntity, CueScriptUpdateContext,
+                                                         const CueScriptTimelineEvent *);
     } CueScriptModuleApi;
 
     // Export 名は CueScriptGetModule。Module の登録を構築する例外もこの境界内で Status に変換する

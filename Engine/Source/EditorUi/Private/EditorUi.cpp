@@ -273,8 +273,10 @@ void draw_unsaved_confirmation(const EditorUiContext &a_context, bool &a_wasRequ
         } popup;
         if (a_context.hasUnsavedSceneChanges || (!a_context.hasUnsavedInputChanges && !a_context.hasUnsavedEffectChanges))
         {
-            ImGui::TextUnformatted(a_context.text("This scene has unsaved changes.",
-                                                   "シーンに未保存の変更があります。"));
+            ImGui::TextUnformatted(
+                a_context.isEditingPrefab
+                    ? a_context.text("This Prefab has unsaved changes.", "Prefab に未保存の変更があります。")
+                    : a_context.text("This scene has unsaved changes.", "シーンに未保存の変更があります。"));
         }
         if (a_context.hasUnsavedEffectChanges)
         {
@@ -495,6 +497,7 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
             m_state->modelLodLevels.clear();
             m_state->effectEditor = {};
             m_state->gameUiEditor = {};
+            m_state->timeline = {};
         }
         if (!a_document)
         {
@@ -546,25 +549,43 @@ Result<std::vector<EditorAction>> EditorUi::draw(const SceneDocument *a_document
         {
             DisabledScope disabled;
             draw_editor_dockspace(context, *m_state);
+            const SceneSplineDescriptor *spline = nullptr;
             if (a_document)
             {
                 // 未選択の起動 Shell は表示だけを維持し、仮 Document を編集対象として公開しない
                 EditorDisabledScope noProject(!context.isProjectOpen);
                 draw_object_list(a_document, context, *m_state, actions);
                 draw_game_ui_editor(*a_document, context, *m_state, actions);
+                draw_scene_timeline(*a_document, context, *m_state, actions);
                 m_state->animationEditor.draw(*a_document, context, m_state->isAnimationEditorVisible, actions);
-                auto inspector = draw_transform_inspector(*a_document, context, *m_state, actions);
-                if (!inspector.has_value())
+                // Inspector と Scene View は同じ選択を借用する。Play 中の表示値を編集用に流用しない
+                const auto *scene = context.isPlaying ? context.playScene : &a_document->scene().descriptor();
+                const SceneObjectDescriptor *object = nullptr;
+                if (scene)
                 {
-                    return Result<std::vector<EditorAction>>::failure(*inspector.try_error());
+                    const auto id = context.playSelection.value_or(a_document->selected_object_id());
+                    const auto found = std::ranges::find(scene->objects, id, &SceneObjectDescriptor::objectId);
+                    if (found != scene->objects.end())
+                    {
+                        object = &*found;
+                    }
                 }
+                const bool editable = context.isProjectOpen && !context.isPlaying && !context.isPlayBusy;
+                spline = sync_spline_selection(editable ? object : nullptr, a_document->revision(), *m_state, actions);
+                if (spline)
+                {
+                    m_state->spline.update_preview(*spline, context);
+                }
+                draw_transform_inspector(*a_document, object, context, *m_state, actions);
             }
             else
             {
                 draw_object_list(nullptr, context, *m_state, actions);
+                m_state->timeline = {};
                 draw_empty_inspector(context);
             }
-            m_state->viewVisibility.isSceneVisible = draw_scene_view(context, *m_state, actions, isInputBlocked);
+            m_state->viewVisibility.isSceneVisible =
+                draw_scene_view(context, *m_state, actions, isInputBlocked, spline);
             m_state->viewVisibility.showSceneGizmos = m_state->showSceneGizmos;
             m_state->viewVisibility.isSceneWireframe = m_state->isSceneWireframe;
             m_state->viewVisibility.showSceneBones = m_state->showSceneBones;
@@ -741,6 +762,8 @@ void EditorUi::reset() noexcept
     m_state->shouldReleaseGizmo |= !m_state->gizmoObjectId.empty();
     m_state->gizmoObjectId.clear();
     m_state->gizmoActiveId = 0;
+    m_state->spline = {};
+    m_state->timeline = {};
     m_state->scenePick = {};
     m_state->sceneToolbarMouseCapture = {};
     m_state->playTransform = {};

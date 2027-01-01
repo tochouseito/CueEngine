@@ -224,7 +224,8 @@ function Assert-CuePhysicsField([IO.FileInfo]$File, [string]$Key, [string]$Value
 }
 
 # 読込後の編集が検証結果と Pack に別々に反映されないよう、収録する本文そのものを渡す
-function Read-CueValidation([IO.FileInfo]$File, [byte[]]$Bytes, [string]$Kind, [bool]$HasController)
+function Read-CueValidation([IO.FileInfo]$File, [byte[]]$Bytes, [string]$Kind, [bool]$HasController,
+                            [bool]$HasComponents, [Collections.Generic.List[object]]$TimelineAssets = $null)
 {
     if (!$AssetCooker -or ![IO.Path]::IsPathFullyQualified($AssetCooker) -or ![IO.File]::Exists($AssetCooker))
     {
@@ -234,14 +235,23 @@ function Read-CueValidation([IO.FileInfo]$File, [byte[]]$Bytes, [string]$Kind, [
     try
     {
         [IO.File]::WriteAllBytes($snapshot, $Bytes)
-        $command = if ($HasController) { 'validate-controllers' } else { 'validate-colliders' }
+        # 制御点の数値・補間方法は Scene / Prefab の共通 Parser で検証する
+        $command = if ($HasController) { 'validate-controllers' }
+                   elseif ($HasComponents) { 'validate-components' }
+                   else { 'validate-colliders' }
         $result = & $AssetCooker $command $Kind $snapshot
         $status = $LASTEXITCODE
         $response = $result | ConvertFrom-Json
         if ($status -ne 0 -or $response.schemaVersion -ne 1 -or $response.success -ne $true)
         {
             if ($HasController) { throw "Invalid controller $($response.message) in $($File.FullName)" }
+            if ($HasComponents) { throw "Invalid component $($response.message) in $($File.FullName)" }
             throw "Invalid physics field $($response.message) in $($File.FullName)"
+        }
+        if ($null -ne $TimelineAssets)
+        {
+            if ($null -eq $response.timelineAssets) { throw "Missing Timeline metadata in $($File.FullName)" }
+            foreach ($item in $response.timelineAssets) { $TimelineAssets.Add($item) }
         }
         if ($HasController)
         {
@@ -689,6 +699,32 @@ function Add-CueScriptReference($References, [string]$Key, [string]$Value)
     }
 }
 
+# 一時ファイルを使い、Play と同じ順序で配置を更新してから素材依存を収集する
+function Expand-CueDefinition([IO.FileInfo]$File, [byte[]]$Bytes, [string]$Kind)
+{
+    if (!$AssetCooker -or ![IO.Path]::IsPathFullyQualified($AssetCooker) -or ![IO.File]::Exists($AssetCooker))
+    {
+        throw "CueAssetCooker is required to expand Nested Prefab: $($File.FullName)"
+    }
+    $snapshot = [IO.Path]::GetTempFileName()
+    try
+    {
+        [IO.File]::WriteAllBytes($snapshot, $bytes)
+        $result = & $AssetCooker "expand-$Kind" --content $ContentRoot --input $snapshot
+        $status = $LASTEXITCODE
+        $response = $result | ConvertFrom-Json
+        if ($status -ne 0 -or $response.schemaVersion -ne 1 -or $response.success -ne $true)
+        {
+            throw "Nested Prefab $($response.message) in $($File.FullName)"
+        }
+        return ,(Read-CueBoundedFile ([IO.FileInfo]::new($snapshot)) 1 $maxSceneSize $Kind)
+    }
+    finally
+    {
+        [IO.File]::Delete($snapshot)
+    }
+}
+
 # Prefab の識別子、親子関係、直接依存を検証したうえで、元の UTF-8 本文を保持する
 function Read-CuePrefab([IO.FileInfo]$File)
 {
@@ -698,12 +734,24 @@ function Read-CuePrefab([IO.FileInfo]$File)
     catch [Text.DecoderFallbackException] { throw "Invalid Prefab UTF-8: $($File.FullName)" }
     if ($content.StartsWith([char]0xfeff)) { $content = $content.Substring(1) }
     if ($content.Contains([char]0)) { throw "Invalid Prefab NUL character: $($File.FullName)" }
+    # 展開前の参照は制作時の依存表示だけに使う。Script の遅延参照とは異なり、循環はここで拒否する
+    $parts = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    if ($content -cmatch '(?m)^[ \t]*prefabVersion[ \t]*=[ \t]*(?:21|22)[ \t]*\r?$')
+    {
+        foreach ($link in [regex]::Matches($content, '(?m)^[ \t]*prefab\.link[ \t]*=[ \t]*[^|\r\n]+\|([^|\r\n]+)\|'))
+        {
+            [void]$parts.Add($link.Groups[1].Value)
+        }
+        $bytes = Expand-CueDefinition $File $bytes 'prefab'
+        $content = $utf8.GetString($bytes)
+    }
 
     $header = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $parents = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $objectFields = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $hasPhysics = $false
     $hasController = $false
+    $hasSpline = $false
     $references = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
     $scriptAssets = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     $objectId = ''
@@ -751,7 +799,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if (-not $objectFields.Add($key)) { throw "Duplicate Prefab object field '$key': $($File.FullName)" }
         if ($key.StartsWith('script.', [StringComparison]::Ordinal))
         {
-            if ($header['prefabVersion'] -cnotin @('2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab Script Component requires prefabVersion=2 or later: $($File.FullName)"
             }
@@ -775,11 +823,11 @@ function Read-CuePrefab([IO.FileInfo]$File)
                         'collider.halfHeight', 'collider.isTrigger', 'rigidBody.motion', 'rigidBody.mass',
                         'rigidBody.useGravity'))
         {
-            if ($header['prefabVersion'] -cnotin @('3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab Physics Component requires prefabVersion=3 or later: $($File.FullName)"
             }
-            if ($key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and $header['prefabVersion'] -cnotin @('14', '15', '16', '17', '18', '19'))
+            if ($key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and $header['prefabVersion'] -cnotin @('14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab mesh and 2D colliders require prefabVersion=14 or later: $($File.FullName)"
             }
@@ -787,7 +835,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cin @('pointLight.color', 'pointLight.intensity', 'pointLight.range'))
         {
-            if ($header['prefabVersion'] -cnotin @('4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab Point Light requires prefabVersion=4 or later: $($File.FullName)"
             }
@@ -795,7 +843,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'pointLight.castsShadow')
         {
-            if ($header['prefabVersion'] -cnotin @('12', '13', '14', '15', '16', '17', '18', '19') -or $value -cnotin @('true', 'false'))
+            if ($header['prefabVersion'] -cnotin @('12', '13', '14', '15', '16', '17', '18', '19', '20') -or $value -cnotin @('true', 'false'))
             {
                 throw "Invalid Prefab Point Light shadow or prefabVersion: $($File.FullName)"
             }
@@ -803,7 +851,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cin @('directionalLight.color', 'directionalLight.intensity'))
         {
-            if ($header['prefabVersion'] -cnotin @('8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab Directional Light requires prefabVersion=8 or later: $($File.FullName)"
             }
@@ -811,7 +859,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'directionalLight.castsShadow')
         {
-            if ($header['prefabVersion'] -cnotin @('9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19') -or $value -cnotin @('true', 'false'))
+            if ($header['prefabVersion'] -cnotin @('9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20') -or $value -cnotin @('true', 'false'))
             {
                 throw "Invalid Prefab Directional Light shadow or prefabVersion: $($File.FullName)"
             }
@@ -820,7 +868,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if ($key -cin @('spotLight.color', 'spotLight.intensity', 'spotLight.range', 'spotLight.innerAngleDegrees',
                        'spotLight.outerAngleDegrees'))
         {
-            if ($header['prefabVersion'] -cnotin @('10', '11', '12', '13', '14', '15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab Spot Light requires prefabVersion=10 or later: $($File.FullName)"
             }
@@ -828,21 +876,21 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'spotLight.castsShadow')
         {
-            if ($header['prefabVersion'] -cnotin @('11', '12', '13', '14', '15', '16', '17', '18', '19') -or $value -cnotin @('true', 'false'))
+            if ($header['prefabVersion'] -cnotin @('11', '12', '13', '14', '15', '16', '17', '18', '19', '20') -or $value -cnotin @('true', 'false'))
             {
                 throw "Invalid Prefab Spot Light shadow or prefabVersion: $($File.FullName)"
             }
             continue
         }
         if ($key.StartsWith('audio.', [StringComparison]::Ordinal) -and
-            $header['prefabVersion'] -cnotin @('5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19'))
+            $header['prefabVersion'] -cnotin @('5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20'))
         {
             throw "Prefab Audio Source requires prefabVersion=5 or later: $($File.FullName)"
         }
         if ($key -ceq 'mesh.modelMeshIndex')
         {
             [uint32]$meshIndex = 0
-            if ($header['prefabVersion'] -cnotin @('7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19') -or $value -cnotmatch '^[0-9]+$' -or
+            if ($header['prefabVersion'] -cnotin @('7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20') -or $value -cnotmatch '^[0-9]+$' -or
                 -not [uint32]::TryParse($value, [ref]$meshIndex))
             {
                 throw "Invalid Prefab model mesh index or prefabVersion: $($File.FullName)"
@@ -851,7 +899,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cin @('navigation.settings', 'audio.settings', 'collider.continuousTrigger', 'collider.triggerLayers'))
         {
-            if ($header['prefabVersion'] -cnotin @('17', '18', '19') -or
+            if ($header['prefabVersion'] -cnotin @('17', '18', '19', '20') -or
                 ($key -ceq 'collider.continuousTrigger' -and $value -cnotin @('0', '1')))
             {
                 throw "Invalid Prefab component '$key' or prefabVersion: $($File.FullName)"
@@ -860,15 +908,24 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -ceq 'material.decal')
         {
-            if ($header['prefabVersion'] -cnotin @('16', '17', '18', '19') -or $value -cne 'true')
+            if ($header['prefabVersion'] -cnotin @('16', '17', '18', '19', '20') -or $value -cne 'true')
             {
                 throw "Invalid Prefab decal: $($File.FullName)"
             }
             continue
         }
+        if ($key -cin @('spline.path', 'spline.motion', 'camera.rail'))
+        {
+            if ($header['prefabVersion'] -cne '20' -or !$value)
+            {
+                throw "Invalid Prefab spline: $($File.FullName)"
+            }
+            $hasSpline = $true
+            continue
+        }
         if ($key -ceq 'navigation.options')
         {
-            if ($header['prefabVersion'] -cne '19' -or !$value) {
+            if ($header['prefabVersion'] -cnotin @('19', '20') -or !$value) {
                 throw "Invalid Prefab navigation extension: $($File.FullName)"
             }
             continue
@@ -876,14 +933,14 @@ function Read-CuePrefab([IO.FileInfo]$File)
         if ($key -cin @('mesh.controllerId', 'mesh.controller'))
         {
             $hasController = $true
-            if ($header['prefabVersion'] -cnotin @('18', '19') -or !$value) {
+            if ($header['prefabVersion'] -cnotin @('18', '19', '20') -or !$value) {
                 throw "Invalid controller or prefabVersion: $($File.FullName)"
             }
             continue
         }
         if ($key -cin @('mesh.locomotion', 'collider.layer'))
         {
-            if ($header['prefabVersion'] -cnotin @('15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab locomotion and collider layers require prefabVersion=15: $($File.FullName)"
             }
@@ -891,24 +948,24 @@ function Read-CuePrefab([IO.FileInfo]$File)
         }
         if ($key -cin @('mesh.animation', 'line.renderer'))
         {
-            if ($header['prefabVersion'] -cnotin @('14', '15', '16', '17', '18', '19'))
+            if ($header['prefabVersion'] -cnotin @('14', '15', '16', '17', '18', '19', '20'))
             {
                 throw "Prefab animation and lines require prefabVersion=14 or later: $($File.FullName)"
             }
             continue
         }
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
-        if ($isMaterialSlot -and ($header['prefabVersion'] -cnotin @('6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19') -or
+        if ($isMaterialSlot -and ($header['prefabVersion'] -cnotin @('6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20') -or
                                   -not (Test-CueMaterialSlotKey $key)))
         {
             throw "Invalid Prefab Material Slot '$key' or prefabVersion: $($File.FullName)"
         }
         if ($key -cin @('effect.assetId', 'effect.playOnStart') -and
-            ($header['prefabVersion'] -cnotin @('13', '14', '15', '16', '17', '18', '19') -or ($key -ceq 'effect.playOnStart' -and $value -cnotin @('true', 'false'))))
+            ($header['prefabVersion'] -cnotin @('13', '14', '15', '16', '17', '18', '19', '20') -or ($key -ceq 'effect.playOnStart' -and $value -cnotin @('true', 'false'))))
         {
             throw "Invalid Prefab Effect or prefabVersion: $($File.FullName)"
         }
-        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $header['prefabVersion'] -cnotin @('14', '15', '16', '17', '18', '19'))
+        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $header['prefabVersion'] -cnotin @('14', '15', '16', '17', '18', '19', '20'))
         {
             throw "Game UI requires prefabVersion=14 or later: $($File.FullName)"
         }
@@ -942,7 +999,7 @@ function Read-CuePrefab([IO.FileInfo]$File)
         $references[$value] = $kind
     }
 
-    if ($header['prefabVersion'] -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19') -or
+    if ($header['prefabVersion'] -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20') -or
         $header['prefabId'] -cnotmatch $idPattern -or
         $header['prefabId'] -ceq $nilId -or -not $header.ContainsKey('name'))
     {
@@ -971,14 +1028,15 @@ function Read-CuePrefab([IO.FileInfo]$File)
         $validated.UnionWith($ancestry)
     }
 
-    $controllerClips = if ($hasPhysics -or $hasController)
+    $controllerClips = if ($hasPhysics -or $hasController -or $hasSpline)
     {
-        Read-CueValidation $File $bytes '--prefab' $hasController
+        Read-CueValidation $File $bytes '--prefab' $hasController $hasSpline
     }
     return @{
         AssetId = $header['prefabId']
         Kind = [uint32]6
         Prefab = $bytes
+        NestedPrefabs = $parts
         Size = [uint64]$bytes.Length
         Source = $File
         TypedReferences = $references
@@ -995,6 +1053,12 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     $content = $utf8.GetString($bytes)
     if ($content.StartsWith([char]0xfeff)) { $content = $content.Substring(1) }
     if ($content.Contains([char]0)) { throw "Invalid Scene text: $($File.FullName)" }
+    if ($content -cmatch '(?m)^[ \t]*prefab\.baseline[ \t]*=')
+    {
+        $bytes = Expand-CueDefinition $File $bytes 'scene'
+        $content = $utf8.GetString($bytes)
+        if ($content.StartsWith([char]0xfeff)) { $content = $content.Substring(1) }
+    }
     $id = $null
     $version = $null
     $skyboxTextureId = $null
@@ -1002,9 +1066,12 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     $diffuseIblIntensity = $null
     $specularIbl = $null
     $specularIblIntensity = $null
+    $timelineAssets = $null
+    $hasPrefabLinks = $false
     $isObject = $false
     $hasPhysics = $false
     $hasController = $false
+    $hasSpline = $false
     $references = [Collections.Generic.SortedDictionary[string,uint32]]::new([StringComparer]::Ordinal)
     $scriptAssets = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($sourceLine in $content.Split("`n"))
@@ -1020,12 +1087,50 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         if ($separator -lt 1) { continue }
         $key = $line.Substring(0, $separator).Trim($whitespace)
         $value = $line.Substring($separator + 1).Trim($whitespace)
+        # 配置元は編集用の識別子。展開済みの Scene の読込に元 Prefab を要求しない
+        if ($key -ceq 'prefab.baseline')
+        {
+            if ($isObject -or !$RequiresIdentity -or $version -lt 30 -or !$value)
+            {
+                throw "Invalid Scene prefab baseline: $($File.FullName)"
+            }
+            # 基準値内の旧 Asset ID は依存先に加えず、本文の整合性は Cooker で検証する
+            $hasPrefabLinks = $true
+            continue
+        }
+        if ($key -cin @('prefab.link', 'prefab.script'))
+        {
+            if (!$isObject -or !$RequiresIdentity -or $version -lt 29 -or !$value)
+            {
+                throw "Invalid Scene prefab link: $($File.FullName)"
+            }
+            $hasPrefabLinks = $true
+            continue
+        }
+        if ($key -ceq 'timeline' -or $key -clike 'timeline.*')
+        {
+            if ($isObject -or !$RequiresIdentity -or $version -lt 28)
+            {
+                throw "Invalid Scene Timeline: $($File.FullName)"
+            }
+            $timelineAssets ??= [Collections.Generic.List[object]]::new()
+            continue
+        }
+        if ($key -cin @('spline.path', 'spline.motion', 'camera.rail'))
+        {
+            if (!$isObject -or !$RequiresIdentity -or $version -lt 27 -or !$value)
+            {
+                throw "Invalid Scene spline: $($File.FullName)"
+            }
+            $hasSpline = $true
+            continue
+        }
         if ($key -cin @('navigation.bake', 'navigation.options') -and
-            (!$RequiresIdentity -or $version -cne '26' -or !$value -or $isObject -eq ($key -ceq 'navigation.bake')))
+            (!$RequiresIdentity -or $version -lt 26 -or !$value -or $isObject -eq ($key -ceq 'navigation.bake')))
         {
             throw "Invalid navigation extension: $($File.FullName)"
         }
-        if (-not $isObject -and $key -ceq 'audio.mixer' -and $RequiresIdentity -and $version -cnotin @('24', '25', '26'))
+        if (-not $isObject -and $key -ceq 'audio.mixer' -and $RequiresIdentity -and $version -lt 24)
         {
             throw "Audio mixer settings require formatVersion=24: $($File.FullName)"
         }
@@ -1098,7 +1203,12 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
             elseif ($key -ceq 'formatVersion')
             {
                 if ($null -ne $version) { throw "Duplicate Scene format version: $($File.FullName)" }
-                $version = $value
+                # 版の上限はここだけに置き、各機能では導入した最小の版を照合する
+                if ($value -cnotmatch '^[1-9][0-9]?$' -or [int]$value -gt 30)
+                {
+                    throw "Scene ID or format version is invalid: $($File.FullName)"
+                }
+                $version = [int]$value
             }
             continue
         }
@@ -1109,39 +1219,39 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         $isMaterialSlot = $key.StartsWith('material.slot.', [StringComparison]::Ordinal)
         if ($isMaterialSlot -and ((-not (Test-CueMaterialSlotKey $key)) -or $value -cnotmatch $idPattern -or
                                  $value -ceq $nilId -or ($RequiresIdentity -and
-                                     $version -cnotin @('10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26'))))
+                                     $version -lt 10)))
         {
             throw "Invalid Scene Material Slot '$key' or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'mesh.modelMeshIndex')
         {
             [uint32]$meshIndex = 0
-            if ($version -cnotin @('11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26') -or $value -cnotmatch '^[0-9]+$' -or
+            if ($version -lt 11 -or $value -cnotmatch '^[0-9]+$' -or
                 -not [uint32]::TryParse($value, [ref]$meshIndex))
             {
                 throw "Invalid Scene model mesh index or formatVersion: $($File.FullName)"
             }
         }
         if ($RequiresIdentity -and $key -cin @('navigation.settings', 'audio.settings', 'collider.continuousTrigger', 'collider.triggerLayers') -and
-            ($version -cnotin @('24', '25', '26') -or ($key -ceq 'collider.continuousTrigger' -and $value -cnotin @('0', '1'))))
+            ($version -lt 24 -or ($key -ceq 'collider.continuousTrigger' -and $value -cnotin @('0', '1'))))
         {
             throw "Invalid Scene component '$key' or formatVersion: $($File.FullName)"
         }
-        if ($key -ceq 'material.decal' -and ($version -cnotin @('23', '24', '25', '26') -or $value -cne 'true'))
+        if ($key -ceq 'material.decal' -and ($version -lt 23 -or $value -cne 'true'))
         {
             throw "Invalid Scene decal: $($File.FullName)"
         }
         if ($key -cin @('mesh.controllerId', 'mesh.controller') -and
-            (!$RequiresIdentity -or $version -cnotin @('25', '26') -or !$value))
+            (!$RequiresIdentity -or $version -lt 25 -or !$value))
         {
             throw "Invalid controller or scene version: $($File.FullName)"
         }
         if ($key -cin @('mesh.controllerId', 'mesh.controller')) { $hasController = $true }
-        if ($RequiresIdentity -and $key -cin @('mesh.locomotion', 'collider.layer') -and $version -cnotin @('22', '23', '24', '25', '26'))
+        if ($RequiresIdentity -and $key -cin @('mesh.locomotion', 'collider.layer') -and $version -lt 22)
         {
             throw "Scene locomotion and collider layers require formatVersion=22: $($File.FullName)"
         }
-        if ($RequiresIdentity -and $key -cin @('mesh.animation', 'line.renderer') -and $version -cnotin @('21', '22', '23', '24', '25', '26'))
+        if ($RequiresIdentity -and $key -cin @('mesh.animation', 'line.renderer') -and $version -lt 21)
         {
             throw "Scene animation and lines require formatVersion=21 or later: $($File.FullName)"
         }
@@ -1152,44 +1262,44 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
             if (!$RequiresIdentity) { Assert-CuePhysicsField $File $key $value }
         }
         if ($RequiresIdentity -and $key -ceq 'collider.shape' -and $value -cin @('mesh', 'box2d') -and
-            $version -cnotin @('21', '22', '23', '24', '25', '26'))
+            $version -lt 21)
         {
             throw "Scene mesh and 2D colliders require formatVersion=21 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'pointLight.castsShadow' -and
-            ($version -cnotin @('16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26') -or $value -cnotin @('true', 'false')))
+            ($version -lt 16 -or $value -cnotin @('true', 'false')))
         {
             throw "Invalid Scene Point Light shadow or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -cin @('directionalLight.color', 'directionalLight.intensity') -and
-            $version -cnotin @('12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26'))
+            $version -lt 12)
         {
             throw "Scene Directional Light requires formatVersion=12 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'directionalLight.castsShadow' -and
-            ($version -cnotin @('13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26') -or $value -cnotin @('true', 'false')))
+            ($version -lt 13 -or $value -cnotin @('true', 'false')))
         {
             throw "Invalid Scene Directional Light shadow or formatVersion: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -cin @('spotLight.color', 'spotLight.intensity', 'spotLight.range',
             'spotLight.innerAngleDegrees', 'spotLight.outerAngleDegrees') -and
-            $version -cnotin @('14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26'))
+            $version -lt 14)
         {
             throw "Scene Spot Light requires formatVersion=14 or later: $($File.FullName)"
         }
         if ($RequiresIdentity -and $key -ceq 'spotLight.castsShadow' -and
-            ($version -cnotin @('15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26') -or $value -cnotin @('true', 'false')))
+            ($version -lt 15 -or $value -cnotin @('true', 'false')))
         {
             throw "Invalid Scene Spot Light shadow or formatVersion: $($File.FullName)"
         }
         if ($key -cin @('effect.assetId', 'effect.playOnStart') -and
-            (($RequiresIdentity -and $version -cnotin @('17', '18', '19', '20', '21', '22', '23', '24', '25', '26')) -or
+            (($RequiresIdentity -and $version -lt 17) -or
              ($key -ceq 'effect.playOnStart' -and $value -cnotin @('true', 'false')) -or
              ($key -ceq 'effect.assetId' -and ($value -cnotmatch $idPattern -or $value -ceq $nilId))))
         {
             throw "Invalid Scene Effect or formatVersion: $($File.FullName)"
         }
-        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $RequiresIdentity -and $version -cnotin @('21', '22', '23', '24', '25', '26'))
+        if ($key -cin @('ui.element', 'ui.text', 'ui.textureAssetId') -and $RequiresIdentity -and $version -lt 21)
         {
             throw "Game UI requires formatVersion=21 or later: $($File.FullName)"
         }
@@ -1216,7 +1326,7 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     if ($null -ne $skyboxTextureId)
     {
         # Scene の空は Material と別の直接依存として Package に収録する
-        if (($RequiresIdentity -and $version -cnotin @('18', '19', '20', '21', '22', '23', '24', '25', '26')) -or $references.ContainsKey($skyboxTextureId))
+        if (($RequiresIdentity -and $version -lt 18) -or $references.ContainsKey($skyboxTextureId))
         {
             throw "Invalid Scene SkyBox Texture or formatVersion: $($File.FullName)"
         }
@@ -1224,25 +1334,50 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
     }
     if (($null -ne $diffuseIbl -or $null -ne $diffuseIblIntensity) -and
         ($null -eq $diffuseIbl -or $null -eq $diffuseIblIntensity -or $null -eq $skyboxTextureId -or
-         ($RequiresIdentity -and $version -cnotin @('19', '20', '21', '22', '23', '24', '25', '26')) -or
+         ($RequiresIdentity -and $version -lt 19) -or
          (-not $RequiresIdentity -and $diffuseIbl -ceq 'true')))
     {
         throw "Invalid Scene diffuse IBL settings or formatVersion: $($File.FullName)"
     }
     if (($null -ne $specularIbl -or $null -ne $specularIblIntensity) -and
         ($null -eq $specularIbl -or $null -eq $specularIblIntensity -or $null -eq $skyboxTextureId -or
-         ($RequiresIdentity -and $version -cnotin @('20', '21', '22', '23', '24', '25', '26')) -or (-not $RequiresIdentity -and $specularIbl -ceq 'true')))
+         ($RequiresIdentity -and $version -lt 20) -or (-not $RequiresIdentity -and $specularIbl -ceq 'true')))
     {
         throw "Invalid Scene specular IBL settings or formatVersion: $($File.FullName)"
     }
     if ($RequiresIdentity -and ($id -cnotmatch $idPattern -or $id -ceq $nilId -or
-                                $version -cnotin @('1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26')))
+                                $version -lt 1))
     {
         throw "Scene ID or format version is invalid: $($File.FullName)"
     }
-    $controllerClips = if (($hasPhysics -or $hasController) -and $RequiresIdentity)
+    $hasComponents = $hasSpline -or $hasPrefabLinks -or $null -ne $timelineAssets
+    $controllerClips = if (($hasPhysics -or $hasController -or $hasComponents) -and $RequiresIdentity)
     {
-        Read-CueValidation $File $bytes '--scene' $hasController
+        Read-CueValidation $File $bytes '--scene' $hasController $hasComponents $timelineAssets
+    }
+    $timelineSources = @{}
+    foreach ($item in $timelineAssets)
+    {
+        # 欠落時に Script 由来と誤認せず、同じ素材を使う先頭のイベントを報告する
+        if (!$timelineSources.ContainsKey($item.id)) { $timelineSources[$item.id] = $item.event }
+        # Prefab は Script の生成と同じ遅延参照。起動 Scene の直接依存を再帰的に広げない
+        if ($item.kind -ceq 'prefab')
+        {
+            [void]$scriptAssets.Add("prefab:$($item.id)")
+            continue
+        }
+        $kind = switch -CaseSensitive ($item.kind)
+        {
+            'audio'  { 8 }
+            'effect' { 9 }
+            default  { throw "Invalid Timeline asset kind for event $($item.event): $($File.FullName)" }
+        }
+        [uint32]$existing = 0
+        if ($references.TryGetValue($item.id, [ref]$existing) -and $existing -ne $kind)
+        {
+            throw "Conflicting Timeline reference for event $($item.event): $($File.FullName) -> $($item.id)"
+        }
+        $references[$item.id] = $kind
     }
     return @{
         AssetId = $id
@@ -1255,6 +1390,7 @@ function Read-CueScene([IO.FileInfo]$File, [bool]$RequiresIdentity)
         References = $references.Keys
         ScriptAssets = $scriptAssets
         ControllerClips = $controllerClips
+        TimelineSources = $timelineSources
         DiffuseIblTexture = if ($diffuseIbl -ceq 'true') { $skyboxTextureId } else { $null }
         SkyboxTexture = $skyboxTextureId
         SpecularIblEnabled = $specularIbl -ceq 'true'
@@ -1496,7 +1632,7 @@ foreach ($entry in $assets.GetEnumerator())
             2 { $entry.Value.TextureIds }
             3 { $entry.Value.MaterialIds }
             4 { $entry.Value.References }
-            6 { $entry.Value.References }
+            6 { $entry.Value.References; $entry.Value.NestedPrefabs }
             7 { $entry.Value.PlanNames }
             9 { $entry.Value.TypedReferences.Keys }
         }
@@ -1519,6 +1655,10 @@ foreach ($definition in $definitions)
                     elseif ($reference.Value -eq 8) { 'Audio' }
                     elseif ($reference.Value -eq 9) { 'Effect' }
                     else { 'Material' }
+            if ($definition.Kind -eq 4 -and $definition.TimelineSources.ContainsKey($id))
+            {
+                throw "Timeline $type is missing or has the wrong type (event $($definition.TimelineSources[$id])): $source -> $id"
+            }
             throw "$type is missing or has the wrong type: $source -> $id"
         }
         Select-CuePackageAsset $id 'automatic'
@@ -1533,6 +1673,10 @@ foreach ($definition in $definitions)
             $expected = if ($tag -ceq 'scene') { 4 } else { 6 }
             if (-not $assets.ContainsKey($id) -or $assets[$id].Kind -ne $expected)
             {
+                if ($tag -ceq 'prefab' -and $definition.Kind -eq 4 -and $definition.TimelineSources.ContainsKey($id))
+                {
+                    throw "Timeline prefab is missing or has the wrong type (event $($definition.TimelineSources[$id])): $source -> $id"
+                }
                 throw "Script $tag is missing or has the wrong type: $source -> $id"
             }
             if ($PlanOnly) { Add-CuePlanReference $id $definition.AssetId }

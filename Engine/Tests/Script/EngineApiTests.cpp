@@ -119,6 +119,18 @@ int main()
     hero.name = "Hero";
     hero.transform.emplace();
     hero.transform->position.x = 10.0f;
+    auto &path = hero.spline.emplace();
+    path.points = {{{0, 0, 0}}, {{10, 0, 0}}};
+    path.motion.markers = {{"Entry", 3}};
+    // 表示名が一致しても ID と時計が異なる二つの演出を個別に制御する
+    descriptor.timelines = {
+        {"33300000-0000-4000-8000-000000000001", "Intro", TimelineClock::Seconds, 0.1, {},
+         {{"33300000-0000-4000-8000-000000000002", "Cue", {},
+           {{"33300000-0000-4000-8000-000000000003", "Start", TimelineEventKind::Signal, 0},
+            {"33300000-0000-4000-8000-000000000004", "Range", TimelineEventKind::Signal, 0.02, 0.04}}}}},
+        {"33300000-0000-4000-8000-000000000005", "Intro", TimelineClock::Distance, 10, hero.objectId,
+         {{"33300000-0000-4000-8000-000000000006", "Route", hero.objectId,
+           {{"33300000-0000-4000-8000-000000000007", "Here", TimelineEventKind::Signal, 0.5, 0, "Entry"}}}}}};
     hero.scripts = {{"3ce1feb2-e711-4ca3-9698-2b32e0d9637c", "test.EngineApiProbe", 1, true, {}}};
     descriptor.objects.push_back(std::move(hero));
     const auto scene = Scene::create(std::move(descriptor));

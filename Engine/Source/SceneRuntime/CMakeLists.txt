@@ -2,6 +2,7 @@
 add_library(Cue.SceneRuntime STATIC Private/SceneInstantiation.cpp Private/RenderSceneExtraction.cpp
     Private/GameUiLayout.cpp
     Private/NavigationBake.cpp
+    Private/TimelinePlayer.cpp
     Private/EffectSampling.cpp)
 target_include_directories(Cue.SceneRuntime PUBLIC Public)
 target_link_libraries(Cue.SceneRuntime PUBLIC Cue.Assets Cue.Foundation Cue.Math Cue.Navigation Cue.Scene Cue.Runtime Cue.RenderData)

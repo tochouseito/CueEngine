@@ -29,11 +29,13 @@
 #include <Foundation/Uuid.h>
 #include <Jobs/JobSystem.h>
 #include <RenderData/AnimationController.h>
+#include <Runtime/CameraScreen.h>
 #include <Runtime/Components/AudioSourceComponent.h>
 #include <Runtime/Components/CameraComponent.h>
 #include <Runtime/Components/GameUiComponent.h>
 #include <Runtime/Components/NavigationComponent.h>
 #include <Runtime/Components/MeshRendererComponent.h>
+#include <Runtime/Components/SplineComponent.h>
 #include <Runtime/Components/TransformComponent.h>
 #include <Runtime/World.h>
 #include <Scene/Scene.h>
@@ -1242,6 +1244,46 @@ struct ScriptSystem::State final
         return world_call(a_context, [&](World &a_world, State &) { return a_world.set_main_camera(entity(a_camera)); });
     }
 
+    /// @brief 遷移の時間管理と割り込みは World に集約し、Script の生存期間から独立させる
+    static CueScriptStatus CUE_SCRIPT_CALL blend_main_camera(void *a_context, CueScriptEntity a_camera,
+                                                             double a_blendSeconds) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &)
+                          { return a_world.set_main_camera(entity(a_camera), a_blendSeconds); });
+    }
+
+    /// @brief 呼び出し元の出力領域を確認した後で World に再生を依頼する
+    static CueScriptStatus CUE_SCRIPT_CALL play_camera_shake(void *a_context, const CueScriptCameraShake *a_settings,
+                                                            std::int32_t *a_output) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            if (!a_settings || !a_output)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.camera_shake.arguments"});
+            }
+            const auto &offset = a_settings->translation;
+            const auto &angles = a_settings->rotationDegrees;
+            auto play = a_world.play_camera_shake({{offset[0], offset[1], offset[2]}, {angles[0], angles[1], angles[2]},
+                                                  a_settings->frequencyHz, a_settings->durationSeconds, a_settings->decay});
+            if (!play.has_value())
+            {
+                return Result<void>::failure(*play.try_error());
+            }
+            *a_output = play.take_value();
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief ID の借用は呼び出し中のみ。未選択時の ID 0 と全停止を区別する
+    static CueScriptStatus CUE_SCRIPT_CALL stop_camera_shake(void *a_context, const std::int32_t *a_id) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &)
+        {
+            return a_id ? a_world.stop_camera_shake(*a_id) : a_world.stop_camera_shake();
+        });
+    }
+
     /// @brief 現在の選択だけを返し、未選択のときに別の Camera を探索しない
     static CueScriptStatus CUE_SCRIPT_CALL get_main_camera(void *a_context, CueScriptEntity *a_output) noexcept
     {
@@ -1258,6 +1300,53 @@ struct ScriptSystem::State final
             }
             *a_output = entity(camera.try_value()->value_or(EntityHandle{}));
             return Result<void>::success();
+        });
+    }
+
+    /// @brief Host が提供したゲーム画面だけを使用する。表示面がない場合も未選択カメラと同様に扱う
+    template <typename Output, typename Convert>
+    static CueScriptStatus read_camera_screen(void *a_context, Output *a_output, Convert a_convert) noexcept
+    {
+        if (!a_output)
+        {
+            return status(1, "Script.camera_screen.output");
+        }
+        return world_call<true>(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        {
+            if (!a_state.display || a_state.display->cameraAspect <= 0)
+            {
+                *a_output = {};
+                return Result<void>::success();
+            }
+            auto screen = CameraScreen::from_main_camera(a_world, a_state.display->cameraAspect);
+            if (!screen.has_value())
+            {
+                return Result<void>::failure(*screen.try_error());
+            }
+            *a_output = a_convert(*screen.try_value());
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 正規化済みの入力をそのまま受け取り、World 空間のレイを値で渡す
+    static CueScriptStatus CUE_SCRIPT_CALL screen_point_to_ray(void *a_context, float a_x, float a_y,
+                                                               CueScriptCameraRay *a_output) noexcept
+    {
+        return read_camera_screen(a_context, a_output, [&](const CameraScreen &a_screen)
+        {
+            const auto [p, d, valid] = a_screen.screen_point_to_ray({a_x, a_y});
+            return CueScriptCameraRay{{p.x, p.y, p.z}, {d.x, d.y, d.z}, valid ? 1u : 0u};
+        });
+    }
+
+    /// @brief 画面外の位置とカメラ背後を区別できるよう、前方距離と有効性も返す
+    static CueScriptStatus CUE_SCRIPT_CALL world_to_screen_point(void *a_context, float a_x, float a_y, float a_z,
+                                                                 CueScriptScreenPoint *a_output) noexcept
+    {
+        return read_camera_screen(a_context, a_output, [&](const CameraScreen &a_screen)
+        {
+            const auto [p, depth, valid, inside] = a_screen.world_to_screen_point({a_x, a_y, a_z});
+            return CueScriptScreenPoint{{p.x, p.y}, depth, valid ? 1u : 0u, inside ? 1u : 0u};
         });
     }
 
@@ -1467,6 +1556,109 @@ struct ScriptSystem::State final
         });
     }
 
+    /// @brief 呼び出すたびに世代付き Entity を解決し、同じ Prefab の別配置や再読込済みの経路を区別する
+    template <typename Callback>
+    static CueScriptStatus read_spline(void *a_context, CueScriptEntity a_target, Callback a_callback) noexcept
+    {
+        return world_call<true>(a_context, [&](World &a_world, State &) -> Result<void>
+        {
+            const auto id = entity(a_target);
+            auto spline = a_world.get_component<const SplineComponent>(id);
+            if (!spline.has_value())
+            {
+                return Result<void>::failure(*spline.try_error());
+            }
+            auto transform = a_world.get_component<const TransformComponent>(id);
+            if (!transform.has_value())
+            {
+                return Result<void>::failure(*transform.try_error());
+            }
+            // TRS に分解せず、親の非均一 Scale によるせん断も含む同期済み行列で評価する
+            return a_callback(*spline.take_value(), transform.take_value());
+        });
+    }
+
+    /// @brief 現在の配置に対する全長と閉路設定を返す
+    static CueScriptStatus CUE_SCRIPT_CALL get_spline(void *a_context, CueScriptEntity a_target,
+                                                       CueScriptSpline *a_output) noexcept
+    {
+        if (!a_output)
+        {
+            return status(1, "Script.spline.output");
+        }
+        return read_spline(a_context, a_target, [&](const SplineComponent &a_spline,
+                                                     const TransformComponent *a_transform)
+        {
+            auto length = a_spline.length(a_transform);
+            if (!length.has_value())
+            {
+                return Result<void>::failure(*length.try_error());
+            }
+            *a_output = {length.take_value(), a_spline.is_closed() ? 1u : 0u};
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 距離の検証、端点制限と周回を Runtime の距離評価に統一する
+    static CueScriptStatus CUE_SCRIPT_CALL sample_spline(void *a_context, CueScriptEntity a_target, double a_distance,
+                                                          CueScriptSplineSample *a_output) noexcept
+    {
+        if (!a_output)
+        {
+            return status(1, "Script.spline.output");
+        }
+        return read_spline(a_context, a_target, [&](const SplineComponent &a_spline,
+                                                     const TransformComponent *a_transform)
+        {
+            auto sample = a_spline.evaluate_distance(a_distance, a_transform);
+            if (!sample.has_value())
+            {
+                return Result<void>::failure(*sample.try_error());
+            }
+            const auto [p, t] = sample.take_value();
+            *a_output = {{p.x, p.y, p.z}, {t.x, t.y, t.z}};
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 名前が指定された場合だけ、同じ時間範囲でのマーカー通過回数を数える
+    static CueScriptStatus CUE_SCRIPT_CALL travel_spline(void *a_context, CueScriptEntity a_target, double a_from,
+                                                         double a_to, CueScriptString a_marker,
+                                                         CueScriptSplineTravel *a_output) noexcept
+    {
+        if (!a_output || (a_marker.size && !a_marker.data))
+        {
+            return status(1, "Script.spline.arguments");
+        }
+        return read_spline(a_context, a_target, [&](const SplineComponent &a_spline,
+                                                     const TransformComponent *a_transform)
+        {
+            auto travel = a_spline.travel(a_from, a_to, a_transform);
+            if (!travel.has_value())
+            {
+                return Result<void>::failure(*travel.try_error());
+            }
+            const auto value = travel.take_value();
+            std::uint64_t crossings = 0;
+            if (a_marker.size)
+            {
+                const auto &markers = a_spline.motion().markers;
+                const std::string_view name(a_marker.data, a_marker.size);
+                const auto marker = std::ranges::find(markers, name, &SplineMarker::name);
+                if (marker == markers.end())
+                {
+                    return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.spline.marker"});
+                }
+                crossings = value.crossings(marker->distance);
+            }
+            const auto &[p, t] = value.sample;
+            *a_output = {{{p.x, p.y, p.z}, {t.x, t.y, t.z}}, value.startDistance, value.distance, value.length,
+                         value.duration, value.loops, crossings, value.isFinished ? 1u : 0u,
+                         a_spline.motion().loop ? 1u : 0u};
+            return Result<void>::success();
+        });
+    }
+
     /// @brief 対象の Slot と有効な定数を照合し、共有 Material を変更せずに値を渡す
     static CueScriptStatus CUE_SCRIPT_CALL set_material_parameter(void *a_context, CueScriptEntity a_target,
                                                                   std::int32_t a_slot, CueScriptString a_name,
@@ -1629,8 +1821,14 @@ struct ScriptSystem::State final
     static bool valid_scene_request(World &a_world, const State &a_state, CueScriptEntity a_owner,
                                     CueScriptSceneRequest a_request)
     {
-        return a_request.value != 0 && a_request.world == a_owner.world &&
-            (a_world.scene_instance(entity(a_owner)).has_value() || a_state.releasing_scene(a_owner).has_value());
+        if (a_request.value == 0 || a_request.world != a_owner.world)
+        {
+            return false;
+        }
+        auto scene = a_world.scene_instance(entity(a_owner));
+        // Disable / Stop では失効直前の所有者として自分の要求だけを取り消せる
+        auto owner = scene.has_value() ? std::optional{scene.take_value()} : a_state.releasing_scene(a_owner);
+        return owner && (!a_state.sceneServices.ownsRequest || a_state.sceneServices.ownsRequest(a_request.value, *owner));
     }
 
     /// @brief World を変更せず、背景の Scene / Prefab 準備だけを予約する
@@ -1651,6 +1849,127 @@ struct ScriptSystem::State final
                 return Result<void>::failure(*submitted.try_error());
             }
             *a_request = {a_owner.world, *submitted.try_value()};
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief Handle の世代から所属 Scene を解決し、操作後の状態だけを出力に渡す
+    static CueScriptStatus CUE_SCRIPT_CALL timeline(void *a_context, CueScriptEntity a_owner, CueScriptString a_id,
+                                                    std::uint32_t a_operation, double a_value, std::uint32_t a_loop,
+                                                    CueScriptTimelineInfo *a_info) noexcept
+    {
+        const auto invoke = [&](World &a_world, State &a_state) -> Result<void>
+        {
+            auto owner = a_world.scene_instance(entity(a_owner));
+            if (!owner.has_value() || !a_info || !a_state.sceneServices.timeline || !a_id.data || !a_id.size ||
+                a_id.size > 1024 || a_loop > 1)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.timeline.arguments"});
+            }
+            auto result = a_state.sceneServices.timeline(*owner.try_value(), {a_id.data, a_id.size}, a_operation,
+                                                         a_value, a_loop != 0);
+            if (!result.has_value())
+            {
+                return Result<void>::failure(*result.try_error());
+            }
+            *a_info = result.take_value();
+            return Result<void>::success();
+        };
+        // ホットリロード時の状態復元では読取だけを許可する
+        return a_operation == CUE_TIMELINE_INFO ? world_call<true>(a_context, invoke) : world_call(a_context, invoke);
+    }
+
+    /// @brief 負数を符号なしに変換する前に拒否し、発行元の Scene にだけ要求を登録する
+    static CueScriptStatus CUE_SCRIPT_CALL prepare_pool(void *a_context, CueScriptEntity a_owner, CueScriptString a_id,
+                                                       std::int32_t a_initial, std::int32_t a_growth,
+                                                       std::int32_t a_maximum, CueScriptSceneRequest *a_value) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        {
+            auto owner = a_world.scene_instance(entity(a_owner));
+            if (!owner.has_value() || !a_value || !a_state.sceneServices.preparePool || !a_id.data || !a_id.size ||
+                a_id.size > 1024 || a_initial < 0 || a_growth < 0 || a_maximum <= 0)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.prepare_pool.arguments"});
+            }
+            const ObjectPoolSettings settings{static_cast<std::size_t>(a_initial), static_cast<std::size_t>(a_growth),
+                                              static_cast<std::size_t>(a_maximum)};
+            auto submitted = a_state.sceneServices.preparePool(*owner.try_value(), {a_id.data, a_id.size}, settings);
+            if (!submitted.has_value())
+            {
+                return Result<void>::failure(*submitted.try_error());
+            }
+            *a_value = {a_owner.world, *submitted.try_value()};
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 取得要求と同じ所有者検証を通して現在の空き数を返す
+    static CueScriptStatus CUE_SCRIPT_CALL pool_info(void *a_context, CueScriptEntity a_owner,
+                                                    CueScriptSceneRequest a_request, CueScriptPoolInfo *a_value) noexcept
+    {
+        return world_call<true>(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        {
+            if (!a_value || !a_state.sceneServices.poolStats || !valid_scene_request(a_world, a_state, a_owner, a_request))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.pool_info.arguments"});
+            }
+            auto stats = a_state.sceneServices.poolStats(a_request.value);
+            if (!stats.has_value())
+            {
+                return Result<void>::failure(*stats.try_error());
+            }
+            const auto &value = *stats.try_value();
+            *a_value = {static_cast<std::int32_t>(value.capacity), static_cast<std::int32_t>(value.available),
+                        static_cast<std::int32_t>(value.inUse), static_cast<std::int32_t>(value.pending),
+                        static_cast<std::int32_t>(value.maxCapacity)};
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 更新中は準備済みの個体を公開するだけで、構造変更と I/O を発生させない
+    static CueScriptStatus CUE_SCRIPT_CALL acquire_pool(void *a_context, CueScriptEntity a_owner,
+                                                       CueScriptSceneRequest a_request, CueScriptEntity *a_value) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        {
+            if (!a_value || !a_state.sceneServices.acquirePool || !valid_scene_request(a_world, a_state, a_owner, a_request))
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.acquire_pool.arguments"});
+            }
+            auto acquired = a_state.sceneServices.acquirePool(a_request.value);
+            if (!acquired.has_value())
+            {
+                return Result<void>::failure(*acquired.try_error());
+            }
+            *a_value = entity(*acquired.try_value());
+            return Result<void>::success();
+        });
+    }
+
+    /// @brief 古い世代や一般の Object は回収せず、呼び出し元から false で区別できるようにする
+    static CueScriptStatus CUE_SCRIPT_CALL return_to_pool(void *a_context, CueScriptEntity a_target,
+                                                         std::uint32_t *a_value) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
+        {
+            if (!a_value || !a_state.sceneServices.returnToPool)
+            {
+                return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.return_to_pool.arguments"});
+            }
+            *a_value = 0;
+            auto instance = a_world.scene_instance(entity(a_target));
+            if (!instance.has_value())
+            {
+                return instance.try_error()->category == ErrorCategory::InvalidArgument
+                           ? Result<void>::success() : Result<void>::failure(*instance.try_error());
+            }
+            auto returned = a_state.sceneServices.returnToPool(*instance.try_value());
+            if (!returned.has_value())
+            {
+                return Result<void>::failure(*returned.try_error());
+            }
+            *a_value = *returned.try_value() ? 1u : 0u;
             return Result<void>::success();
         });
     }
@@ -1832,10 +2151,17 @@ struct ScriptSystem::State final
         });
     }
 
-    /// @brief 効果音の ID と個別音量を検証して Session に渡す
+    /// @brief 旧 ABI の発音元には、実行中の Script を使用する
     static CueScriptStatus CUE_SCRIPT_CALL play_sound(void *a_context, CueScriptString a_id, float a_gain) noexcept
     {
-        return world_call(a_context, [&](World &, State &a_state) -> Result<void>
+        return play_entity_sound(a_context, {}, a_id, a_gain);
+    }
+
+    /// @brief 発音元の貸出世代を検証し、停止通知と個別音量を Session に渡す
+    static CueScriptStatus CUE_SCRIPT_CALL play_entity_sound(void *a_context, CueScriptEntity a_source,
+                                                            CueScriptString a_id, float a_gain) noexcept
+    {
+        return world_call(a_context, [&](World &a_world, State &a_state) -> Result<void>
         {
             if (!a_id.data || !(a_gain >= 0.0f && a_gain <= 1.0f))
             {
@@ -1845,6 +2171,27 @@ struct ScriptSystem::State final
             if (!is_valid_uuid_text(clipId))
             {
                 return Result<void>::failure({ErrorCategory::InvalidArgument, "Script.play_sound.clip_id"});
+            }
+            if (a_source.world || a_state.callbackRecord)
+            {
+                const auto source = a_source.world ? entity(a_source) : a_state.callbackRecord->entity;
+                if (a_world.was_returned(source))
+                {
+                    return Result<void>::success();
+                }
+                auto owner = a_world.pool_stop_token(source);
+                if (owner.has_value() && owner.try_value()->stop_possible())
+                {
+                    if (!a_state.audioServices.playOwnedSound)
+                    {
+                        return Result<void>::failure({ErrorCategory::InvalidState, "Script.play_sound.owner_unavailable"});
+                    }
+                    return a_state.audioServices.playOwnedSound(clipId, a_gain, owner.take_value());
+                }
+                if (!owner.has_value() && (a_source.world || owner.try_error()->category != ErrorCategory::InvalidArgument))
+                {
+                    return Result<void>::failure(*owner.try_error());
+                }
             }
             if (!a_state.audioServices.playSound)
             {
@@ -2676,6 +3023,11 @@ struct ScriptSystem::State final
     /// @brief 失敗しても Disable、Stop、破棄を順に試み、同じ Callback を再実行しない
     Result<void> release(Record &a_record, World &a_world)
     {
+        if (!a_record.token)
+        {
+            // 返却確定時に破棄済み。次の実行リスト再構築や World 停止時には再通知しない
+            return Result<void>::success();
+        }
         std::optional<Error> failure;
         const auto &api = module->api();
         if (a_record.isActive && api.abiVersion > CUE_SCRIPT_ABI_VERSION_10)
@@ -2940,6 +3292,12 @@ struct ScriptSystem::State final
         bool hasPendingEnable = false;
         for (auto &desired : a_desired)
         {
+            // 先行する start から親子まとめて返却された場合は、後続の生成と開始を取り消す
+            if (a_world.has_pending_pool_returns() && a_world.was_returned(desired.entity))
+            {
+                desired.isActive = false;
+                continue;
+            }
             const bool isNew = desired.reverseRank == 0;
             Record *record = isNew ? nullptr : &records[retained - desired.reverseRank];
             if (isNew)
@@ -3053,7 +3411,7 @@ struct ScriptSystem::State final
             }
             auto *record = desired.record;
             // start で要求した処理は、Enable に入る前に無効化された場合も回収する
-            if (didChangeEntities)
+            if (didChangeEntities || a_world.has_pending_pool_returns())
             {
                 auto active = can_update_entity(a_world, record->entity);
                 if (!active.has_value())
@@ -3146,7 +3504,7 @@ struct ScriptSystem::State final
                 continue;
             }
             // 物理や他の System が変更した Entity も LateUpdate の前に再検証する
-            if (didChangeEntities || a_phase == CUE_SCRIPT_LATE_UPDATE)
+            if (didChangeEntities || a_phase == CUE_SCRIPT_LATE_UPDATE || a_world.has_pending_pool_returns())
             {
                 auto active = can_update_entity(a_world, record->entity);
                 if (!active.has_value())
@@ -3330,6 +3688,38 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
         {
             apiSize = offsetof(CueScriptEngineApi, set_material_parameter);
         }
+        else if (version == CUE_SCRIPT_ABI_VERSION_32)
+        {
+            apiSize = offsetof(CueScriptEngineApi, get_spline);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_33)
+        {
+            apiSize = offsetof(CueScriptEngineApi, travel_spline);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_34)
+        {
+            apiSize = offsetof(CueScriptEngineApi, screen_point_to_ray);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_35)
+        {
+            apiSize = offsetof(CueScriptEngineApi, blend_main_camera);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_36)
+        {
+            apiSize = offsetof(CueScriptEngineApi, play_camera_shake);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_37)
+        {
+            apiSize = offsetof(CueScriptEngineApi, play_entity_sound);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_38)
+        {
+            apiSize = offsetof(CueScriptEngineApi, prepare_pool);
+        }
+        else if (version == CUE_SCRIPT_ABI_VERSION_39)
+        {
+            apiSize = offsetof(CueScriptEngineApi, timeline);
+        }
         state->engine = {version,
                          static_cast<std::uint32_t>(apiSize),
                          state.get(),
@@ -3410,7 +3800,21 @@ Result<std::unique_ptr<ScriptSystem>> ScriptSystem::create(std::unique_ptr<Runti
                          State::styled_ui,
                          State::draw_polygon,
                          State::draw_image,
-                         State::set_material_parameter};
+                         State::set_material_parameter,
+                         State::get_spline,
+                         State::sample_spline,
+                         State::travel_spline,
+                         State::screen_point_to_ray,
+                         State::world_to_screen_point,
+                         State::blend_main_camera,
+                         State::play_camera_shake,
+                         State::stop_camera_shake,
+                         State::play_entity_sound,
+                         State::prepare_pool,
+                         State::pool_info,
+                         State::acquire_pool,
+                         State::return_to_pool,
+                         State::timeline};
 #if defined(CUE_PROFILE_ZONES)
         state->engine.script_profile = State::profile;
 #endif
@@ -3507,6 +3911,7 @@ Result<void> ScriptSystem::reload(World &a_world, std::unique_ptr<RuntimeGameMod
         // 旧世代が持つ未完了要求だけを返却する。公開済み Scene の再読込や破棄は行わない
         next.sceneServices.status = m_state->sceneServices.status;
         next.sceneServices.cancel = m_state->sceneServices.cancel;
+        next.sceneServices.ownsRequest = m_state->sceneServices.ownsRequest;
         next.assetScopes.swap(m_state->assetScopes);
         // レコードを指す実行リストも一緒に交換する。Host の入力、保存先、Job 設定はそのまま使う
         m_state->module.swap(next.module);
@@ -3653,6 +4058,34 @@ Result<void> ScriptSystem::update(World &a_world, const WorldUpdateContext &a_co
     return result.has_value() ? m_state->deactivate_changed_entities(a_world) : std::move(result);
 }
 
+Result<void> ScriptSystem::on_pool_returns(World &a_world)
+{
+    if (!m_state->isRunning || m_state->world != &a_world || m_state->isBusy)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.pool_returns.lifecycle"});
+    }
+    ScopedFlag busy(m_state->isBusy);
+    std::optional<Error> failure;
+    for (auto it = m_state->records.rbegin(); it != m_state->records.rend(); ++it)
+    {
+        if (!it->token || !a_world.was_returned(it->entity))
+        {
+            continue;
+        }
+        // 実行リストは Record を借用する。次の再構築まで位置を保ち、Token と購読だけを先に破棄する
+        m_state->needsSchedule = true;
+        auto stopped = m_state->release(*it, a_world);
+        it->isReady = false;
+        it->isActive = false;
+        if (!stopped.has_value() && !failure)
+        {
+            failure = std::move(*stopped.try_error());
+        }
+    }
+    auto cleared = m_state->release_dead_scene_assets(a_world);
+    return failure ? Result<void>::failure(std::move(*failure)) : std::move(cleared);
+}
+
 std::uint64_t ScriptSystem::schedule_builds() const noexcept
 {
     return m_state->scheduleBuilds;
@@ -3690,6 +4123,53 @@ Result<void> ScriptSystem::dispatch_animation_event(World &a_world, EntityHandle
 Result<void> ScriptSystem::dispatch_effect_event(World &a_world, EntityHandle a_receiver, EffectEvent a_reason)
 {
     return dispatch_playback_event(a_world, a_receiver, 0, static_cast<std::uint32_t>(a_reason), true);
+}
+
+Result<void> ScriptSystem::dispatch_timeline_event(World &a_world, SceneInstanceHandle a_owner,
+                                                   const CueScriptTimelineEvent &a_event)
+{
+    auto owner = m_state->module->check_owner();
+    if (!owner.has_value())
+    {
+        return owner;
+    }
+    if (m_state->world != &a_world || !m_state->isRunning || m_state->isBusy)
+    {
+        return Result<void>::failure({ErrorCategory::InvalidState, "ScriptSystem.timeline_event.lifecycle"});
+    }
+    const auto &api = m_state->module->api();
+    if (api.abiVersion <= CUE_SCRIPT_ABI_VERSION_40 || !(m_state->scheduledCallbacks & CUE_SCRIPT_TIMELINE))
+    {
+        return Result<void>::success();
+    }
+    ScopedFlag busy(m_state->isBusy);
+    // Script の生成順に依存せず、同じ Tick の Update と同じ割当順に送る
+    for (const auto *receiver : m_state->schedule)
+    {
+        const auto &record = *receiver;
+        // 同じ Scene ファイルが複数回読み込まれても、発行元の実体にだけ順番に通知する
+        if (record.scene != a_owner || !record.isActive || !record.isReady || !(record.callbacks & CUE_SCRIPT_TIMELINE))
+        {
+            continue;
+        }
+        auto active = State::can_update_entity(a_world, record.entity);
+        if (!active.has_value())
+        {
+            return Result<void>::failure(*active.try_error());
+        }
+        if (!*active.try_value())
+        {
+            continue;
+        }
+        State::CallbackScope scope(*m_state, a_world, record, true);
+        auto notified = m_state->checked_callback(api.timeline_event(
+            api.context, record.token, &m_state->engine, entity(record.entity), m_state->lastUpdate, &a_event));
+        if (!notified.has_value())
+        {
+            return notified;
+        }
+    }
+    return m_state->deactivate_changed_entities(a_world);
 }
 
 Result<void> ScriptSystem::dispatch_playback_event(World &a_world, EntityHandle a_receiver, std::uint32_t a_clip,
@@ -3783,7 +4263,7 @@ Result<void> ScriptSystem::dispatch_collision_events(World &a_world, std::span<c
     {
         for (const auto *record : receivers.at(a_receiver.index))
         {
-            if (record->entity != a_receiver)
+            if (record->entity != a_receiver || a_world.was_returned(a_other))
             {
                 continue;
             }

@@ -201,7 +201,7 @@ const EffectResource *SceneStreaming::effect(std::string_view a_id) const noexce
     }
     for (const auto &[ticket, request] : m_requests)
     {
-        if (request.instance)
+        if (request.instance || request.pool)
         {
             if (const auto *effect = find(request.effects))
             {
@@ -229,7 +229,7 @@ std::shared_ptr<const TextureResource> SceneStreaming::sprite(std::string_view a
     }
     for (const auto &[ticket, request] : m_requests)
     {
-        if (request.instance)
+        if (request.instance || request.pool)
         {
             for (const auto &texture : request.sprites)
             {
@@ -327,7 +327,39 @@ ScriptSceneServices SceneStreaming::services()
     };
     result.request = [this](auto a_owner, auto a_id) { return request(a_owner, a_id, AssetKind::Scene); };
     result.requestPrefab = [this](auto a_owner, auto a_id) { return request(a_owner, a_id, AssetKind::Prefab); };
+    result.preparePool = [this](auto a_owner, auto a_id, auto a_settings)
+    { return prepare_pool(a_owner, a_id, a_settings); };
+    result.poolStats = [this](std::uint64_t a_ticket)
+    {
+        auto found = m_requests.find(a_ticket);
+        if (found == m_requests.end() || !found->second.pool || found->second.willUnload)
+        {
+            return Result<ObjectPoolStats>::failure({ErrorCategory::InvalidState, "SceneStreaming.pool_not_ready"});
+        }
+        return found->second.pool->statistics();
+    };
+    result.acquirePool = [this](auto a_ticket) { return acquire_pool(a_ticket); };
+    result.returnToPool = [this](SceneInstanceHandle a_instance)
+    {
+        for (auto &[ticket, entry] : m_requests)
+        {
+            if (entry.pool)
+            {
+                if (const auto lease = entry.pool->current_lease(a_instance))
+                {
+                    auto released = entry.pool->release(*lease);
+                    return released.has_value() ? Result<bool>::success(true) : Result<bool>::failure(*released.try_error());
+                }
+            }
+        }
+        return Result<bool>::success(false);
+    };
     result.status = [this](auto a_ticket) { return status(a_ticket); };
+    result.ownsRequest = [this](auto a_ticket, SceneInstanceHandle a_owner)
+    {
+        const auto found = m_requests.find(a_ticket);
+        return found != m_requests.end() ? found->second.owner == a_owner : cancelled_owner(a_ticket) == a_owner;
+    };
     result.instance = [this](auto a_ticket) { return instance(a_ticket); };
     result.cancel = [this](auto a_ticket) { return cancel(a_ticket); };
     result.unload = [this](auto a_instance) { return unload(a_instance); };
@@ -361,19 +393,22 @@ ScriptSceneServices SceneStreaming::services()
 Result<std::uint64_t> SceneStreaming::request(SceneInstanceHandle a_owner, std::string_view a_id, AssetKind a_kind)
 {
     using ticketResult = Result<std::uint64_t>;
-    if (m_requests.size() >= k_maxRequests)
+    auto expired = m_requests.end();
+    bool expireCancelled = false;
+    if (m_requests.size() + m_cancelled.size() >= k_maxRequests)
     {
-        // すでに終了した要求だけを期限切れにし、生存中の Instance は残す
-        const auto expired = std::ranges::find_if(m_requests, [](const auto &a_entry)
+        // 圧縮前と同じく、終了した要求のうち最も古い番号だけを期限切れにする
+        expired = std::ranges::find_if(m_requests, [](const auto &a_entry)
         {
             return a_entry.second.status == CUE_SCRIPT_ASSET_FAILED ||
                    a_entry.second.status == CUE_SCRIPT_ASSET_CANCELLED;
         });
-        if (expired == m_requests.end())
+        expireCancelled = !m_cancelled.empty() &&
+                          (expired == m_requests.end() || m_cancelled.front().ticket < expired->first);
+        if (!expireCancelled && expired == m_requests.end())
         {
             return ticketResult::failure({ErrorCategory::InvalidState, "SceneStreaming.request_limit"});
         }
-        m_requests.erase(expired);
     }
     if (m_nextTicket == (std::numeric_limits<std::uint64_t>::max)())
     {
@@ -387,6 +422,8 @@ Result<std::uint64_t> SceneStreaming::request(SceneInstanceHandle a_owner, std::
     // 先に所有先を確保し、予算不足で I/O やチケットだけが残らないようにする
     try
     {
+        // 返却・破棄の途中でメモリを要求しない。読み込みを行わないゲームでは確保しない
+        m_cancelled.reserve(k_maxRequests);
         auto entry = m_requests.try_emplace(m_nextTicket).first;
         auto queued = m_assets.request(*id.try_value());
         if (!queued.has_value())
@@ -396,6 +433,15 @@ Result<std::uint64_t> SceneStreaming::request(SceneInstanceHandle a_owner, std::
         }
         entry->second.owner = a_owner;
         entry->second.file = queued.take_value();
+        // 不正な ID や予算不足で受付に失敗したときは、従来の照会結果を失効させない
+        if (expireCancelled)
+        {
+            m_cancelled.erase(m_cancelled.begin());
+        }
+        else if (expired != m_requests.end())
+        {
+            m_requests.erase(expired);
+        }
         return ticketResult::success(m_nextTicket++);
     }
     catch (const std::bad_alloc &)
@@ -405,12 +451,58 @@ Result<std::uint64_t> SceneStreaming::request(SceneInstanceHandle a_owner, std::
     }
 }
 
+void SceneStreaming::compact_cancelled() noexcept
+{
+    if (!m_hasCancelled)
+    {
+        return;
+    }
+    // 走査・停止通知が終わってから移す。破棄順は発行順と異なるため番号順に並べる
+    for (auto it = m_requests.begin(); it != m_requests.end();)
+    {
+        if (it->second.status != CUE_SCRIPT_ASSET_CANCELLED)
+        {
+            ++it;
+            continue;
+        }
+        const auto pos = std::ranges::lower_bound(m_cancelled, it->first, {}, &CancelledRequest::ticket);
+        m_cancelled.insert(pos, CancelledRequest{it->first, it->second.owner});
+        it = m_requests.erase(it);
+    }
+    m_hasCancelled = false;
+}
+
+std::optional<SceneInstanceHandle> SceneStreaming::cancelled_owner(std::uint64_t a_ticket) const noexcept
+{
+    const auto found = std::ranges::lower_bound(m_cancelled, a_ticket, {}, &CancelledRequest::ticket);
+    if (found == m_cancelled.end() || found->ticket != a_ticket)
+    {
+        return std::nullopt;
+    }
+    return found->owner;
+}
+
 Result<std::uint32_t> SceneStreaming::status(std::uint64_t a_ticket) const
 {
     const auto found = m_requests.find(a_ticket);
-    return found == m_requests.end()
-               ? Result<std::uint32_t>::failure({ErrorCategory::InvalidArgument, "SceneStreaming.ticket"})
-               : Result<std::uint32_t>::success(found->second.status);
+    if (found == m_requests.end())
+    {
+        if (cancelled_owner(a_ticket))
+        {
+            return Result<std::uint32_t>::success(CUE_SCRIPT_ASSET_CANCELLED);
+        }
+        return Result<std::uint32_t>::failure({ErrorCategory::InvalidArgument, "SceneStreaming.ticket"});
+    }
+    const auto &request = found->second;
+    if (request.pool && request.willUnload)
+    {
+        return Result<std::uint32_t>::success(CUE_SCRIPT_ASSET_CANCELLED);
+    }
+    if (request.pool && request.error)
+    {
+        return Result<std::uint32_t>::success(CUE_SCRIPT_ASSET_FAILED);
+    }
+    return Result<std::uint32_t>::success(request.status);
 }
 
 Result<SceneInstanceHandle> SceneStreaming::instance(std::uint64_t a_ticket) const
@@ -418,6 +510,11 @@ Result<SceneInstanceHandle> SceneStreaming::instance(std::uint64_t a_ticket) con
     const auto found = m_requests.find(a_ticket);
     if (found == m_requests.end())
     {
+        if (cancelled_owner(a_ticket))
+        {
+            return Result<SceneInstanceHandle>::failure(
+                {ErrorCategory::InvalidState, "SceneStreaming.instance_unavailable"});
+        }
         return Result<SceneInstanceHandle>::failure({ErrorCategory::InvalidArgument, "SceneStreaming.ticket"});
     }
     const auto &request = found->second;
@@ -429,9 +526,19 @@ Result<SceneInstanceHandle> SceneStreaming::instance(std::uint64_t a_ticket) con
 Result<void> SceneStreaming::cancel(std::uint64_t a_ticket)
 {
     const auto found = m_requests.find(a_ticket);
+    if (found == m_requests.end() && cancelled_owner(a_ticket))
+    {
+        return Result<void>::success();
+    }
     if (found == m_requests.end() || found->second.instance)
     {
         return Result<void>::failure({ErrorCategory::InvalidArgument, "SceneStreaming.cancel"});
+    }
+    // 公開済みのプールは Script 実行中に破棄せず、描画資源の公開を切り替えてから回収する
+    if (found->second.pool)
+    {
+        found->second.willUnload = true;
+        return Result<void>::success();
     }
     finish(found->second, CUE_SCRIPT_ASSET_CANCELLED);
     return Result<void>::success();
@@ -465,7 +572,7 @@ Result<void> SceneStreaming::retain_material(SceneInstanceHandle a_owner,
     else
     {
         const auto found = std::ranges::find_if(m_requests, [&](const auto &a_entry)
-        { return a_entry.second.instance == a_owner && !a_entry.second.willUnload; });
+        { return a_entry.second.owns(a_owner) && !a_entry.second.willUnload; });
         if (found != m_requests.end())
         {
             assets = &found->second.assets;
@@ -764,6 +871,11 @@ Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
     if (!prefab)
     {
         a_request.skybox.settings = scene.descriptor().skybox;
+        auto timelines = a_request.timelines.initialize(scene);
+        if (!timelines.has_value())
+        {
+            return R::failure(*timelines.try_error());
+        }
         if (m_config.hasPlayInspector)
         {
             a_request.inspectedScene = std::make_shared<const Scene>(scene);
@@ -777,17 +889,41 @@ Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
                 : std::make_shared<const std::string>(scene.descriptor().navigationBake);
         }
     }
-    auto created = prefab ? instantiate_prefab(*prefab, a_world) : instantiate_scene(scene, a_world);
-    if (!created.has_value())
+    std::optional<SceneInstanceHandle> instance;
+    if (a_request.poolSettings)
     {
-        return R::failure(*created.try_error());
+        // GameObject 一つで全子孫を配置できるよう、プール用の Prefab は単一ルートを要求する
+        const auto &objects = scene.descriptor().objects;
+        const auto root = [](const auto &a_object) { return !a_object.parentObjectId; };
+        if (!prefab || std::ranges::count_if(objects, root) != 1)
+        {
+            return R::failure({ErrorCategory::InvalidArgument, "SceneStreaming.pool_single_root"});
+        }
+        auto created = create_prefab_pool(*prefab, a_world, *a_request.poolSettings);
+        if (!created.has_value())
+        {
+            return R::failure(*created.try_error());
+        }
+        a_request.pool = created.take_value();
     }
-    const auto instance = *created.try_value();
+    else
+    {
+        auto created = prefab ? instantiate_prefab(*prefab, a_world) : instantiate_scene(scene, a_world);
+        if (!created.has_value())
+        {
+            return R::failure(*created.try_error());
+        }
+        instance = created.take_value();
+    }
+    const auto rollback = [&]()
+    {
+        a_request.pool.reset();
+        return instance ? a_world.destroy_scene_instance(*instance) : Result<void>::success();
+    };
     // Script は次の World 更新で初めて起動する。途中失敗した Instance は先に回収する
     try
     {
-        auto attached = attach_scene_scripts(scene, a_world, instance);
-        auto published = std::move(attached);
+        auto published = instance ? attach_scene_scripts(scene, a_world, *instance) : Result<void>::success();
         if (published.has_value() && m_preparedAssets)
         {
             published = m_config.prepareAssets.commit();
@@ -803,14 +939,14 @@ Result<bool> SceneStreaming::activate(World &a_world, const ScriptSystem &a_scri
         }
         if (!published.has_value())
         {
-            auto removed = a_world.destroy_scene_instance(instance);
+            auto removed = rollback();
             return R::failure(removed.has_value() ? std::move(*published.try_error())
                                                  : std::move(*removed.try_error()));
         }
     }
     catch (...)
     {
-        auto removed = a_world.destroy_scene_instance(instance);
+        auto removed = rollback();
         if (!removed.has_value())
         {
             return R::failure(std::move(*removed.try_error()));
@@ -880,7 +1016,7 @@ SceneStreaming::AssetSet SceneStreaming::collect_assets(const Request *a_additio
     }
     for (const auto &[ticket, request] : m_requests)
     {
-        if ((request.instance && !(a_applyUnloads && request.willUnload)) || &request == a_addition)
+        if (((request.instance || request.pool) && !(a_applyUnloads && request.willUnload)) || &request == a_addition)
         {
             collect(request.assets);
         }
@@ -890,9 +1026,7 @@ SceneStreaming::AssetSet SceneStreaming::collect_assets(const Request *a_additio
     { return &a_change.candidate == a_addition; });
     for (const auto &change : m_visualChanges)
     {
-        if (a_applyUnloads && ((m_willUnloadStartup && m_startup == change.owner) ||
-            std::ranges::any_of(m_requests, [&](const auto &a_item)
-            { return a_item.second.willUnload && a_item.second.instance == change.owner; })))
+        if (a_applyUnloads && will_unload(change.owner))
         {
             continue;
         }
@@ -912,9 +1046,7 @@ SceneStreaming::AssetSet SceneStreaming::collect_assets(const Request *a_additio
         {
             continue;
         }
-        if (a_applyUnloads && ((m_willUnloadStartup && m_startup == change.owner) ||
-            std::ranges::any_of(m_requests, [&](const auto &a_item)
-            { return a_item.second.willUnload && a_item.second.instance == change.owner; })))
+        if (a_applyUnloads && will_unload(change.owner))
         {
             continue;
         }
@@ -985,9 +1117,14 @@ void SceneStreaming::finish(Request &a_request, std::uint32_t a_status, std::opt
     {
         a_request.parse->stop.request_stop();
     }
+    // 完了後も要求元が結果を照会できるよう、所有者の世代だけは同じチケットに残す
+    const auto owner = a_request.owner;
+    a_request.pool.reset();
     a_request = {};
+    a_request.owner = owner;
     a_request.status = a_status;
     a_request.error = std::move(a_error);
+    m_hasCancelled |= a_status == CUE_SCRIPT_ASSET_CANCELLED;
 }
 
 Result<void> SceneStreaming::advance(World &a_world, ScriptSystem &a_scripts)
@@ -1005,8 +1142,13 @@ Result<void> SceneStreaming::advance(World &a_world, ScriptSystem &a_scripts)
                 {
                     return Result<void>::failure(*occupied.try_error());
                 }
-                request.willUnload = !*occupied.try_value();
+                request.willUnload = !*occupied.try_value() || (request.isTimelineSpawn && will_unload(request.owner));
             }
+        }
+        auto pools = advance_pools(a_world);
+        if (!pools.has_value())
+        {
+            return pools;
         }
         const auto hasUnload = m_willUnloadStartup || std::ranges::any_of(m_requests, [](const auto &a_entry)
         { return a_entry.second.willUnload; });
@@ -1039,6 +1181,11 @@ Result<void> SceneStreaming::advance(World &a_world, ScriptSystem &a_scripts)
             {
                 if (request.willUnload)
                 {
+                    if (request.pool)
+                    {
+                        finish(request, CUE_SCRIPT_ASSET_CANCELLED);
+                        continue;
+                    }
                     auto ended = end_effects(a_world, a_scripts, request.instance);
                     if (!ended.has_value())
                     {
@@ -1104,6 +1251,7 @@ Result<void> SceneStreaming::advance(World &a_world, ScriptSystem &a_scripts)
                 attemptedActivation = true;
             }
         }
+        compact_cancelled();
         return Result<void>::success();
     }
     catch (const std::bad_alloc &)

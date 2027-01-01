@@ -17,6 +17,7 @@
 #include <ImGuizmo.h>
 
 #include <Foundation/GamePointer.h>
+#include <Math/Curves.h>
 #include <Math/Quaternion.h>
 #include <Math/Scalar.h>
 
@@ -167,7 +168,7 @@ bool draw_view_image(const EditorUiContext &a_context, std::uint64_t a_textureId
 {
     using Mode = EditorUiState::SceneGizmoMode;
     auto local = a_selection.local;
-    if (a_state.sceneGizmoMode == Mode::Translate)
+    if (a_state.gizmo_mode() == Mode::Translate)
     {
         auto parentBasis = a_selection.parentWorld;
         const auto &parentPosition = parentBasis.values[3];
@@ -357,7 +358,8 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
         {
             ImGui::SameLine();
         }
-        if (ImGui::RadioButton(a_labels.transform[a_index], a_state.sceneGizmoMode == modes[a_index]))
+        const EditorDisabledScope editingPath(a_state.spline.is_active());
+        if (ImGui::RadioButton(a_labels.transform[a_index], a_state.gizmo_mode() == modes[a_index]))
         {
             a_state.sceneGizmoMode = modes[a_index];
         }
@@ -368,7 +370,7 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     });
 
     // ImGuizmo の Scale は常に Local 軸に沿う。移動・回転へ戻すと直前の設定を使う
-    const bool isScaling = a_state.sceneGizmoMode == Mode::Scale;
+    const bool isScaling = a_state.gizmo_mode() == Mode::Scale;
     toolbar_row(a_labels.axes, width, [&](std::size_t a_index, bool a_sameLine)
     {
         if (a_sameLine)
@@ -394,8 +396,8 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     if (a_state.snapGizmo && !ImGui::IsItemEdited())
     {
         ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-        const bool rotating = a_state.sceneGizmoMode == Mode::Rotate;
-        auto &step = a_state.snapIncrements[static_cast<std::size_t>(a_state.sceneGizmoMode)];
+        const bool rotating = a_state.gizmo_mode() == Mode::Rotate;
+        auto &step = a_state.snapIncrements[static_cast<std::size_t>(a_state.gizmo_mode())];
         float candidate = step;
         ImGui::SetNextItemWidth(-1);
         if (ImGui::DragFloat("##GizmoIncrement", &candidate, rotating ? 0.5f : 0.01f, 0.001f,
@@ -407,10 +409,11 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     }
 }
 
-/// @brief 画角外の端点を Clip 空間で切り、視錐台のうち画像に見える線分だけを返す
-[[nodiscard]] std::optional<std::array<ImVec2, 2>> project_camera_edge(
-    const math::float3 &a_from, const math::float3 &a_to, const math::float4x4 &a_viewProjection,
-    ImVec2 a_min, ImVec2 a_max)
+/// @brief 画角外の端点を Clip 空間で切り、画像に見える線分だけを返す
+[[nodiscard]] std::optional<std::array<ImVec2, 2>> project_overlay_edge(const math::float3 &a_from,
+                                                                        const math::float3 &a_to,
+                                                                        const math::float4x4 &a_viewProjection,
+                                                                        ImVec2 a_min, ImVec2 a_max)
 {
     const auto from = math::float4{a_from.x, a_from.y, a_from.z, 1.0f} * a_viewProjection;
     const auto to = math::float4{a_to.x, a_to.y, a_to.z, 1.0f} * a_viewProjection;
@@ -557,7 +560,7 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
         }
         const auto checkEdge = [&](const math::float3 &a_start, const math::float3 &a_end)
         {
-            if (const auto edge = project_camera_edge(a_start, a_end, viewProjection, a_min, a_max))
+            if (const auto edge = project_overlay_edge(a_start, a_end, viewProjection, a_min, a_max))
             {
                 const float distanceSquared = camera_edge_distance_squared(mouse, *edge);
                 if (distanceSquared < nearestEdgeSquared)
@@ -583,10 +586,147 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     return upMarkerHit.empty() ? edgeHit : upMarkerHit;
 }
 
+constexpr auto k_path = IM_COL32(66, 217, 246, 255);
+
+/// @brief 選択中の経路と Timeline で参照する経路を同じ分割数で投影する
+void draw_spline_curve(std::span<const math::SplineControlPoint> a_points, bool a_closed,
+                       const math::float4x4 &a_projection, ImDrawList &a_drawList, const ImRect &a_image)
+{
+    const std::size_t segments = a_points.size() - (a_closed ? 0 : 1);
+    for (std::size_t i = 0; i < segments; ++i)
+    {
+        const auto &start = a_points[i];
+        const auto &end = a_points[(i + 1) % a_points.size()];
+        const auto controls = spline_controls(start, end);
+        const bool linear = start.interpolation == math::SplineInterpolation::Linear;
+        constexpr int k_curveSteps = 32;
+        const int steps = linear ? 1 : k_curveSteps;
+        auto previous = start.position;
+        for (int j = 1; j <= steps; ++j)
+        {
+            const auto next = linear ? end.position : math::cubic_bezier(controls, static_cast<float>(j) / steps);
+            if (const auto segment = project_overlay_edge(previous, next, a_projection, a_image.Min, a_image.Max))
+            {
+                const auto [p, q] = *segment;
+                a_drawList.AddLine(p, q, k_path, 2.0f);
+                // 矢印の大きさを画面上で一定にし、経路の進行方向を示す
+                const float length = std::hypot(q.x - p.x, q.y - p.y);
+                if (j == (steps + 1) / 2 && length > 0.01f)
+                {
+                    const ImVec2 dir{(q.x - p.x) / length, (q.y - p.y) / length};
+                    const ImVec2 mid{(p.x + q.x) * 0.5f, (p.y + q.y) * 0.5f};
+                    a_drawList.AddTriangleFilled({mid.x + dir.x * 6, mid.y + dir.y * 6},
+                                                 {mid.x - dir.x * 5 - dir.y * 5, mid.y - dir.y * 5 + dir.x * 5},
+                                                 {mid.x - dir.x * 5 + dir.y * 5, mid.y - dir.y * 5 - dir.x * 5},
+                                                 k_path);
+                }
+            }
+            previous = next;
+        }
+    }
+
+}
+
+/// @brief 選択中の経路を Scene View の画像だけに重ねる。クリック時はマウスに最も近い操作点を優先する
+[[nodiscard]] bool draw_scene_spline(const EditorUiContext &a_context, EditorUiState::SplineEdit &a_edit,
+                                     const SceneSplineDescriptor &a_path, ImDrawList &a_drawList, const ImRect &a_image,
+                                     bool a_allowPick)
+{
+    using Handle = EditorUiState::SplineEdit::Handle;
+    const auto &camera = *a_context.sceneViewDebugCamera;
+    const auto projection = a_context.sceneViewSelection->world * camera.view * camera.projection;
+    constexpr auto k_selected = IM_COL32(255, 178, 55, 255);
+    constexpr auto k_tangent = IM_COL32(245, 124, 178, 255);
+    const auto &points = a_path.points;
+    draw_spline_curve(points, a_path.isClosed, projection, a_drawList, a_image);
+
+    // 距離表は既に回転と Scale を含む。移動中のリングと名前付きマーカーは入力を取得しない
+    if (const auto &preview = a_edit.preview; preview.travel && !a_edit.draft)
+    {
+        auto translation = math::float4x4::identity();
+        translation.values[3] = preview.world.values[3];
+        const auto view = translation * camera.view * camera.projection;
+        constexpr auto k_marker = IM_COL32(255, 221, 100, 255);
+        constexpr auto k_previewCursor = IM_COL32(102, 255, 156, 255);
+        for (const auto &entry : a_path.motion.markers)
+        {
+            if (entry.distance > preview.travel->length)
+            {
+                continue;
+            }
+            const auto sample = preview.route.evaluate_distance(entry.distance);
+            if (sample.has_value())
+            {
+                if (auto p = project_overlay(sample.try_value()->position, view, a_image.Min, a_image.Max))
+                {
+                    a_drawList.AddLine({p->x, p->y - 17}, *p, k_marker, 2.0f);
+                    a_drawList.AddText({p->x + 3, p->y - 17 - ImGui::GetFontSize()}, k_marker, entry.name.c_str());
+                }
+            }
+        }
+        if (auto p = project_overlay(preview.travel->sample.position, view, a_image.Min, a_image.Max))
+        {
+            a_drawList.AddCircle(*p, 11.0f, IM_COL32_BLACK, 24, 5.0f);
+            a_drawList.AddCircle(*p, 11.0f, k_previewCursor, 24, 3.0f);
+        }
+    }
+    const auto mouse = ImGui::GetIO().MousePos;
+    float nearest = 9.0f;
+    auto hitIndex = a_edit.index;
+    auto hitHandle = a_edit.handle;
+    const auto marker = [&](math::float3 a_position, std::size_t a_index, Handle a_handle)
+    {
+        const auto p = project_overlay(a_position, projection, a_image.Min, a_image.Max);
+        if (!p)
+        {
+            return;
+        }
+        const bool selected = a_edit.index == a_index && a_edit.handle == a_handle;
+        const bool point = a_handle == Handle::Point;
+        const float radius = selected ? 6.0f : point ? 5.0f : 4.0f;
+        a_drawList.AddCircleFilled(*p, radius + 1.0f, IM_COL32_BLACK);
+        a_drawList.AddCircleFilled(*p, radius, selected ? k_selected : point ? k_path : k_tangent);
+        const float distance = std::hypot(p->x - mouse.x, p->y - mouse.y);
+        if (distance < nearest)
+        {
+            nearest = distance;
+            hitIndex = a_index;
+            hitHandle = a_handle;
+        }
+    };
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        marker(points[i].position, i, Handle::Point);
+    }
+    if (a_edit.is_active() && a_edit.index < points.size())
+    {
+        const auto &origin = points[a_edit.index].position;
+        for (const auto handle : {Handle::Incoming, Handle::Outgoing})
+        {
+            if (a_edit.has_handle(a_path, handle))
+            {
+                const auto position = a_edit.position(a_path, handle);
+                if (auto line = project_overlay_edge(origin, position, projection, a_image.Min, a_image.Max))
+                {
+                    a_drawList.AddLine((*line)[0], (*line)[1], k_tangent, 1.5f);
+                }
+                marker(position, a_edit.index, handle);
+            }
+        }
+    }
+    if (!a_allowPick || !a_edit.is_active() || nearest >= 9.0f)
+    {
+        return false;
+    }
+    a_edit.index = hitIndex;
+    a_edit.handle = hitHandle;
+    return true;
+}
+
 /// @brief ImGuizmo の操作を一回の Begin / Preview / Commit にまとめ、入力を使った場合に true を返す
 [[nodiscard]] bool manipulate_scene_object(const EditorUiContext &a_context, EditorUiState &a_state,
-                                           std::vector<EditorAction> &a_actions, ImDrawList &a_drawList,
-                                           ImVec2 a_min, ImVec2 a_max, bool a_isToolbarInput)
+                                           std::vector<EditorAction> &a_actions, ImDrawList &a_drawList, ImVec2 a_min,
+                                           ImVec2 a_max, bool a_isToolbarInput, const SceneSplineDescriptor *a_spline)
 {
     if (!a_context.sceneViewSelection || a_context.sceneViewSelection->objectId.empty() ||
         a_context.isPlaying || a_context.isPlayBusy)
@@ -594,7 +734,7 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
         finish_scene_gizmo(a_state, a_actions, EditorActionKind::CommitTransformEdit);
         return false;
     }
-    const auto &selected = *a_context.sceneViewSelection;
+    auto selected = *a_context.sceneViewSelection;
     const bool isEditing = !a_state.gizmoObjectId.empty();
     if (isEditing && selected.objectId != a_state.gizmoObjectId)
     {
@@ -614,8 +754,8 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     using Mode = EditorUiState::SceneGizmoMode;
     const bool isCameraMoving = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
                                 ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-    if (!isEditing && !a_isToolbarInput && !isCameraMoving && ImGui::IsItemHovered() && !ImGui::IsAnyItemActive() &&
-        !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt)
+    if (!a_spline && !isEditing && !a_isToolbarInput && !isCameraMoving && ImGui::IsItemHovered() &&
+        !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt)
     {
         if (ImGui::IsKeyPressed(ImGuiKey_W, false))
         {
@@ -638,6 +778,22 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     }
     const auto &position = selected.world.values[3];
     math::floatTransform pose{{position[0], position[1], position[2]}, selected.worldRotation};
+    auto &edit = a_state.spline;
+    if (a_spline)
+    {
+        // 点に対しては選択 Object 自体が親になる。逆変換にも同じ行列を使う
+        const auto &path = edit.draft ? *edit.draft : *a_spline;
+        const auto local = edit.position(path, edit.handle);
+        auto origin = math::transform_point(local, selected.world);
+        if (!origin.has_value())
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CancelTransformEdit);
+            return isEditing;
+        }
+        pose.position = origin.take_value();
+        selected.parentWorld = selected.world;
+        selected.local = math::floatTransform{local};
+    }
     auto world = pose.to_matrix();
     if (!world.has_value())
     {
@@ -662,23 +818,33 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
         /// @brief Action 確保の失敗でも ImGuizmo の ID Stack を復元する
         ~GizmoIdScope() { ImGuizmo::PopID(); }
     } gizmoId;
-    const auto operation = a_state.sceneGizmoMode == Mode::Translate ? ImGuizmo::TRANSLATE
-                           : a_state.sceneGizmoMode == Mode::Rotate  ? ImGuizmo::ROTATE
+    const auto operation = a_state.gizmo_mode() == Mode::Translate ? ImGuizmo::TRANSLATE
+                           : a_state.gizmo_mode() == Mode::Rotate  ? ImGuizmo::ROTATE
                                                                    : ImGuizmo::SCALE;
     const auto mode = a_state.isSceneGizmoLocal ? ImGuizmo::LOCAL : ImGuizmo::WORLD;
     // 移動は距離、回転は度数、拡縮はドラッグ開始時からの倍率を使う
-    const auto step = a_state.snapIncrements[static_cast<std::size_t>(a_state.sceneGizmoMode)];
+    const auto step = a_state.snapIncrements[static_cast<std::size_t>(a_state.gizmo_mode())];
     const std::array steps{step, step, step};
     const bool shouldSnap = a_state.snapGizmo || ImGui::GetIO().KeyCtrl;
     // ImGuizmo の Scale スナップは未操作軸の 1 倍も丸めるため、拡縮だけは生の倍率を受け取る
-    const bool snapScale = shouldSnap && a_state.sceneGizmoMode == Mode::Scale;
-    const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data(), nullptr,
-                                             shouldSnap && !snapScale ? steps.data() : nullptr);
+    const bool snapScale = shouldSnap && a_state.gizmo_mode() == Mode::Scale;
+    const bool manipulated = ImGuizmo::Manipulate(view.data(), projection.data(), operation, mode, model.data(),
+                                                  nullptr, shouldSnap && !snapScale ? steps.data() : nullptr);
+    // 接線を選び直しただけでも行列の再計算で差が出る。実際にポインターが動くまで値を保持する
+    const bool changed = manipulated && (!a_spline || ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left, 0.5f));
     // Widget は別 Window で Mouse Release を処理しない場合があるため、UI 側でも確定を判定する
     const bool isUsing = ImGuizmo::IsUsing() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
     if (!isEditing && (isUsing || changed))
     {
-        emit_editor_action(a_actions, EditorActionKind::BeginTransformEdit, selected.objectId);
+        if (a_spline)
+        {
+            edit.draft = *a_spline;
+            edit.moved = false;
+        }
+        else
+        {
+            emit_editor_action(a_actions, EditorActionKind::BeginTransformEdit, selected.objectId);
+        }
         a_state.gizmoObjectId = selected.objectId;
         a_state.gizmoStartScale = selected.local.scale;
         // Image と ImGuizmo 自体は Active ID を取らないため、未 Dock の Window が Drag されないようにする
@@ -690,7 +856,15 @@ void draw_scene_gizmo_toolbar(const EditorUiContext &a_context, EditorUiState &a
     {
         if (const auto local = apply_gizmo_matrix(selected, a_state, model, snapScale ? step : 0.0f))
         {
-            emit_editor_action(a_actions, EditorActionKind::PreviewTransform, selected.objectId, *local);
+            if (edit.draft)
+            {
+                edit.move_to(local->position);
+                edit.moved = true;
+            }
+            else
+            {
+                emit_editor_action(a_actions, EditorActionKind::PreviewTransform, selected.objectId, *local);
+            }
         }
     }
     if (!isUsing)
@@ -790,7 +964,20 @@ void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_act
     {
         return;
     }
-    emit_editor_action(a_actions, a_kind, a_state.gizmoObjectId);
+    auto &edit = a_state.spline;
+    if (edit.draft)
+    {
+        if (a_kind == EditorActionKind::CommitTransformEdit && edit.moved)
+        {
+            emit_editor_action(a_actions, EditorActionKind::SetComponentValues, a_state.gizmoObjectId);
+            a_actions.back().componentValues = std::move(*edit.draft);
+        }
+        edit.draft.reset();
+    }
+    else
+    {
+        emit_editor_action(a_actions, a_kind, a_state.gizmoObjectId);
+    }
     a_state.gizmoObjectId.clear();
     if (ImGui::GetActiveID() == a_state.gizmoActiveId)
     {
@@ -803,7 +990,7 @@ void finish_scene_gizmo(EditorUiState &a_state, std::vector<EditorAction> &a_act
 }
 
 bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, std::vector<EditorAction> &a_actions,
-                     bool a_isInputBlocked)
+                     bool a_isInputBlocked, const SceneSplineDescriptor *a_spline)
 {
     a_isInputBlocked = a_isInputBlocked || a_context.isBuildConfirmationRequested;
     set_view_panel_position(a_context, false);
@@ -916,10 +1103,41 @@ bool draw_scene_view(const EditorUiContext &a_context, EditorUiState &a_state, s
                                    4.0f);
             drawList.AddText({start.x + 6.0f, start.y + 4.0f}, IM_COL32_WHITE, label);
         }
-        if (!a_isInputBlocked)
+        auto &edit = a_state.spline;
+        const bool showPath =
+            a_spline && a_context.sceneViewSelection && a_context.sceneViewSelection->objectId == edit.objectId;
+        if (showPath)
         {
-            isGizmoManipulating = manipulate_scene_object(a_context, a_state, a_actions, drawList, image.Min, image.Max,
-                                                          isToolbarInput);
+            const auto &path = edit.draft ? *edit.draft : *a_spline;
+            isGizmoManipulating =
+                draw_scene_spline(a_context, edit, path, drawList, image, isPickPress && !ImGui::IsAnyItemActive());
+        }
+        const auto &timeline = a_state.timeline;
+        if (timeline.cursor && timeline.player)
+        {
+            // Timeline の表示は選択を変えず、Gizmo や Object 選択の入力も消費しない
+            const auto &camera = *a_context.sceneViewDebugCamera;
+            const auto view = timeline.translation * camera.view * camera.projection;
+            if (!showPath || timeline.player->definition().splineId != edit.objectId)
+            {
+                draw_spline_curve(timeline.route.points(), timeline.route.is_closed(), view, drawList, image);
+            }
+            if (const auto p = project_overlay(*timeline.cursor, view, image.Min, image.Max))
+            {
+                drawList.AddCircle(*p, 9.0f, IM_COL32_BLACK, 24, 6.0f);
+                drawList.AddCircle(*p, 9.0f, IM_COL32(255, 100, 187, 255), 24, 3.0f);
+            }
+        }
+        if (!a_isInputBlocked && (!edit.is_active() || (showPath && edit.index < a_spline->points.size())))
+        {
+            // クリックだけで離した場合も、背後の Object への選択要求を送らない
+            isGizmoManipulating |=
+                manipulate_scene_object(a_context, a_state, a_actions, drawList, image.Min, image.Max, isToolbarInput,
+                                        edit.is_active() ? a_spline : nullptr);
+        }
+        else if (edit.draft)
+        {
+            finish_scene_gizmo(a_state, a_actions, EditorActionKind::CancelTransformEdit);
         }
     }
     else if (!a_isInputBlocked)

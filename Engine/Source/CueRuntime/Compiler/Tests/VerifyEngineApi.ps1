@@ -11,14 +11,21 @@ try {
     $before = [IO.File]::ReadAllText($generated)
     foreach ($fragment in @('try_component<cue::ScriptMeshRenderer>', 'cue::script::found_entity',
         '.loaded_scene(', 'sphere_cast(', 'capsule_cast(', 'open_table(', 'cue::script::request(',
-        'set_effect_parameter(', 'cue::script::play_clip(', 'cue::script::set_display(')) {
+        '.sample_spline(', '.travel_spline(', 'try_component<cue::ScriptSpline>', 'set_effect_parameter(',
+        '.screen_point_to_ray(', '.world_to_screen_point(',
+        '.set_main_camera(', 'try_set_main_camera(',
+        '.play_camera_shake(', '.stop_camera_shake(local_id)', '.stop_camera_shake()',
+        'cue::script::play_clip(', 'cue::script::set_display(')) {
         if (!$before.Contains($fragment)) { throw "Missing generated API $fragment" }
     }
     $source = [IO.File]::ReadAllText($fixture)
     foreach ($body in @(
         $source.Replace('AddComponent<TransformComponent>', 'AddComponent<int>'),
+        $source.Replace('AddComponent<TransformComponent>', 'AddComponent<SplineComponent>'),
+        $source.Replace('AddComponent<TransformComponent>', 'RemoveComponent<SplineComponent>'),
         $source.Replace('private ObjectRef target;', '[Property("saved","Saved")] private GameObject saved; private ObjectRef target;'),
-        $source.Replace('SetPosition(obj, hit.Position)', 'SetPosition(position: hit.Position, target: obj)')
+        $source.Replace('SetPosition(obj, hit.Position)', 'SetPosition(position: hit.Position, target: obj)'),
+        $source.Replace('SetMainCamera(obj, 0.25)', 'SetMainCamera(blendSeconds: 0.25, target: obj)')
     )) {
         [IO.File]::WriteAllText($invalid, $body)
         try {

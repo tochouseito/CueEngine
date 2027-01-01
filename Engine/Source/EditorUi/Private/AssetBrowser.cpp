@@ -499,8 +499,16 @@ void draw_asset(const EditorUiContext &a_context, EditorUiState &a_state, std::v
             {
                 request_asset(a_state, a_actions, EditorActionKind::OpenAssetScene, a_asset);
             }
-            if (ImGui::MenuItem(a_context.text("Add to Scene", "シーンに追加###AddPrefab"), nullptr, false,
-                                a_context.canManageAssets && !a_context.isEditingPrefab))
+            if (ImGui::MenuItem(
+                    a_context.text("Create Prefab Variant###CreateVariant", "派生 Prefab を作成###CreateVariant"),
+                    nullptr, false, a_context.canManageAssets))
+            {
+                request_asset(a_state, a_actions, EditorActionKind::CreatePrefabVariant, a_asset);
+            }
+            const auto *addLabel = a_context.isEditingPrefab
+                                       ? a_context.text("Add to Prefab###AddPrefab", "Prefab に追加###AddPrefab")
+                                       : a_context.text("Add to Scene", "シーンに追加###AddPrefab");
+            if (ImGui::MenuItem(addLabel, nullptr, false, a_context.canManageAssets))
             {
                 request_asset(a_state, a_actions, EditorActionKind::AddAssetPrefab, a_asset);
             }

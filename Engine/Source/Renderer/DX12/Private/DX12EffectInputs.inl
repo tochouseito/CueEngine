@@ -22,6 +22,52 @@ void order_effect_events(std::vector<RenderEffectEmitter> &a_emitters)
     }
 }
 
+/// @brief 深度衝突と Preview 床で、画面から World へ戻す同じ行列を使う
+[[nodiscard]] Result<math::float4x4> inverse_effect_view_projection(const math::float4x4 &a_view,
+                                                                   const math::float4x4 &a_projection)
+{
+    using R = Result<math::float4x4>;
+    // View はアフィン変換。平行移動が投影の深度成分に混じる前に、基底と投影を別々に検証する
+    if (a_view.values[0][3] != 0 || a_view.values[1][3] != 0 || a_view.values[2][3] != 0 ||
+        a_view.values[3][3] != 1)
+    {
+        return R::failure({ErrorCategory::InvalidArgument, "Effect.view.affine"});
+    }
+    auto basis = inverse_view_basis(a_view);
+    if (!basis.has_value())
+    {
+        return R::failure(*basis.try_error());
+    }
+    math::double4x4 projection;
+    for (std::size_t row = 0; row < 4; ++row)
+    {
+        std::ranges::copy(a_projection.values[row], projection.values[row].begin());
+    }
+    const auto inverseProjection = math::inverse(projection);
+    if (!inverseProjection.has_value())
+    {
+        return R::failure(*inverseProjection.try_error());
+    }
+    // 行ベクトルなので投影、平行移動、基底の順に戻す。GPU 向けの丸めは最後の一度だけ行う
+    const auto &offset = a_view.values[3];
+    const auto translation = math::translation_matrix(math::double3{-offset[0], -offset[1], -offset[2]});
+    const auto world = *inverseProjection.try_value() * (translation * *basis.try_value());
+    math::float4x4 result;
+    for (std::size_t row = 0; row < 4; ++row)
+    {
+        for (std::size_t column = 0; column < 4; ++column)
+        {
+            const auto value = world.values[row][column];
+            if (!std::isfinite(value) || std::abs(value) > (std::numeric_limits<float>::max)())
+            {
+                return R::failure({ErrorCategory::InvalidArgument, "Effect.inverse_view_projection.range"});
+            }
+            result.values[row][column] = static_cast<float>(value);
+        }
+    }
+    return R::success(result);
+}
+
 /// @brief GPU で参照する寿命曲線、アトラス、形状、生成元と組み合わせる照明の確定値
 struct EffectInputs final
 {
@@ -59,7 +105,7 @@ struct EffectInputs final
                 return Result<void>::failure(*projection.try_error());
             }
             const auto vp = camera->view * *projection.try_value();
-            auto inverse = math::inverse(vp);
+            auto inverse = inverse_effect_view_projection(camera->view, *projection.try_value());
             if (!inverse.has_value())
             {
                 return Result<void>::failure(*inverse.try_error());

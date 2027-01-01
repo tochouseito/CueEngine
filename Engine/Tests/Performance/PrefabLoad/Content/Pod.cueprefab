@@ -1,0 +1,10 @@
+prefabVersion=20
+prefabId=331a1000-a0b1-4c25-86d9-000000000021
+name=Pod
+
+[object 331a1000-a0b1-4c25-86d9-000000000022]
+name=Pod
+transform.position=0,0,0
+transform.rotation=0,0,0,1
+transform.scale=0.16,0.16,0.16
+mesh.assetId=cue://engine/mesh/cube

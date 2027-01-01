@@ -11622,7 +11622,7 @@ class SceneParticleCompositePass final : public FrameGraphPass
             {
                 return Result<void>::failure(*projection.try_error());
             }
-            auto inverse = math::inverse(camera.view * *projection.try_value());
+            auto inverse = inverse_effect_view_projection(camera.view, *projection.try_value());
             if (!inverse.has_value())
             {
                 return Result<void>::failure(*inverse.try_error());

@@ -120,10 +120,20 @@ class EditorMemoryFiles final : public IFileSystem
     {
         return unsupported();
     }
-    /// @brief Test に不要な一覧を空で返す
-    Result<std::vector<Path>> list_directory(const Path &) override
+    /// @brief Content 内の入れ子の依存先を実際の Directory と同じ単位で列挙する
+    Result<std::vector<Path>> list_directory(const Path &a_directory) override
     {
-        return Result<std::vector<Path>>::success({});
+        std::vector<Path> children;
+        for (const auto &entry : entries)
+        {
+            auto path = Path::create(entry.first);
+            if (path.has_value() && entry.first != a_directory.utf8() &&
+                path.try_value()->parent().utf8() == a_directory.utf8())
+            {
+                children.push_back(path.take_value());
+            }
+        }
+        return Result<std::vector<Path>>::success(std::move(children));
     }
     /// @brief 失敗した新規公開の一時 File を回収する
     Result<bool> remove(const Path &a_path) override

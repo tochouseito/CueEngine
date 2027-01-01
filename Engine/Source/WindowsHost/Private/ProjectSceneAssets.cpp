@@ -26,6 +26,7 @@
 #include <Foundation/CpuMemory.h>
 #include <Memory/MemoryAllocator.h>
 #include <Platform/FileSystem.h>
+#include <Scene/NestedPrefab.h>
 #include <Scene/Prefab.h>
 
 #include "PanoramaSource.h"
@@ -327,6 +328,28 @@ Result<PrefabResource> read_project_prefab(IFileSystem &a_files, const Path &a_r
     {
         return Result<PrefabResource>::failure(*prefab.try_error());
     }
+    // 入れ子は制作時の依存。実行時に参照する素材一覧も Cook と同じ展開済みの本文から作る
+    if (prefab.try_value()->has_nested())
+    {
+        auto resolved = resolve_nested_prefab(a_files, a_root, prefab.take_value(), {}, a_stop);
+        if (!resolved.has_value())
+        {
+            return Result<PrefabResource>::failure(*resolved.try_error());
+        }
+        auto revision = resolved.try_value()->capture_revision();
+        if (!revision.has_value())
+        {
+            return Result<PrefabResource>::failure(*revision.try_error());
+        }
+        const auto &text = (*revision.try_value())->text();
+        const auto flat = std::as_bytes(std::span{text});
+        auto direct = resolved.try_value()->objects().direct_dependencies(SceneDependencyUsage::Pack);
+        if (!direct.has_value())
+        {
+            return Result<PrefabResource>::failure(*direct.try_error());
+        }
+        return Result<PrefabResource>::success({a_id.text(), {flat.begin(), flat.end()}, direct.take_value()});
+    }
     auto dependencies = prefab.try_value()->objects().direct_dependencies(SceneDependencyUsage::Pack);
     if (!dependencies.has_value())
     {
@@ -574,6 +597,34 @@ Result<std::unique_ptr<ResourceManager>> create_project_streaming_manager(
                 if (!bytes.has_value())
                 {
                     return Result<MemoryBuffer>::failure(*bytes.try_error());
+                }
+                // 追加ロードも起動時と同じ規則にする。リンクがなければ元のバイト列をそのまま渡す
+                const auto &payload = *bytes.try_value();
+                const std::string_view input(payload.empty() ? "" : reinterpret_cast<const char *>(payload.data()),
+                                             payload.size());
+                if (input.find("prefab.baseline") != std::string_view::npos)
+                {
+                    const auto scene = Scene::parse(input);
+                    if (!scene.has_value())
+                    {
+                        return Result<MemoryBuffer>::failure(*scene.try_error());
+                    }
+                    const auto updated =
+                        resolve_scene_prefabs(a_files, a_contentRoot, *scene.try_value(), false, a_stop);
+                    if (!updated.has_value())
+                    {
+                        return Result<MemoryBuffer>::failure(*updated.try_error());
+                    }
+                    if (*updated.try_value())
+                    {
+                        const auto serialized = (**updated.try_value()).serialize();
+                        if (!serialized.has_value())
+                        {
+                            return Result<MemoryBuffer>::failure(*serialized.try_error());
+                        }
+                        const auto data = std::as_bytes(std::span{*serialized.try_value()});
+                        bytes.try_value()->assign(data.begin(), data.end());
+                    }
                 }
                 auto allocated = memory->allocate(bytes.try_value()->size());
                 if (allocated.has_value())

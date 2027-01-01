@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string_view>
 #include <vector>
 
@@ -16,6 +17,8 @@
 #include <Foundation/Hardware.h>
 #include <RenderData/GameUi.h>
 #include <Runtime/CollisionEvent.h>
+#include <Runtime/Components/ScriptComponent.h>
+#include <Runtime/ObjectPool.h>
 #include <Runtime/PhysicsQuery.h>
 #include <Runtime/WorldHandle.h>
 #include <Runtime/WorldSystem.h>
@@ -54,6 +57,16 @@ struct ScriptSceneServices final
     // World 更新中のみ公開済みの定義を借用する。要求の発行や GPU 転送は行わない
     std::function<const ModelAsset *(std::string_view)> modelDefinition;
     std::function<const MaterialProgram *(std::string_view)> materialProgram;
+    // チケットだけを保持した旧貸出が、別世代の読み込みを参照・取消することを防ぐ
+    std::function<bool(std::uint64_t, SceneInstanceHandle)> ownsRequest;
+    // World Owner の更新中は準備済みの枠だけを操作する。実体の追加・復元は Scene 側が行う
+    std::function<Result<std::uint64_t>(SceneInstanceHandle, std::string_view, ObjectPoolSettings)> preparePool;
+    std::function<Result<ObjectPoolStats>(std::uint64_t)> poolStats;
+    std::function<Result<EntityHandle>(std::uint64_t)> acquirePool;
+    std::function<Result<bool>(SceneInstanceHandle)> returnToPool;
+    // 再生状態を実体ごとに保持する GameRuntime にだけ操作を委譲する
+    std::function<Result<CueScriptTimelineInfo>(SceneInstanceHandle, std::string_view, std::uint32_t, double, bool)>
+        timeline;
 };
 
 /// @brief Host が Session 終了まで所有する。World Owner の更新と更新の間でのみ Host が読み戻す
@@ -63,6 +76,15 @@ struct ScriptDisplayState final
     std::uint64_t revision = 0;
     // Host がフレーム境界で確定した実効状態。表示設定の要求とは独立に更新する
     HardwareSnapshot hardware;
+    // 要求中の解像度と区別し、現在のゲーム画像から余白を除いた縦横比を保持する
+    float cameraAspect = game_view_aspect(settings);
+
+    /// @brief Game View と初回の描画領域は描画側と同じ整数ピクセルの内接矩形から求める
+    [[nodiscard]] static float game_view_aspect(const DisplaySettings &a_settings) noexcept
+    {
+        const auto rect = fit_display(a_settings.width, a_settings.height, a_settings.aspectWidth, a_settings.aspectHeight);
+        return rect.height ? static_cast<float>(rect.width) / rect.height : 0.0f;
+    }
 };
 
 /// @brief GameSession の Mixer 操作を World Owner 上で同期要求する。実際の再生の完了は待たない
@@ -71,6 +93,7 @@ struct ScriptAudioServices final
 {
     std::function<Result<void>(std::string_view, float)> playSound;
     std::function<Result<void>(ScriptAudioBus, float)> setVolume;
+    std::function<Result<void>(std::string_view, float, std::stop_token)> playOwnedSound;
 };
 
 /// @brief ScriptSystem が所有し、World Owner の Callback でのみ同期利用するプロジェクト単位の保存先
@@ -105,24 +128,6 @@ struct ScriptPhysicsServices final
     std::function<Result<std::vector<EntityHandle>>(World &, const PhysicsBoxOverlap &)> overlapBox;
 };
 
-/// @brief 一 Entity の Script 設定を所有する。実行 Instance は ScriptSystem が別に管理する
-/// Owner Thread でだけ変更する。構造変更と同じ Callback 中には設定を変更しない
-class ScriptComponent final : public ecs::IComponentTag
-{
-  public:
-    /// @brief 空の Script 設定を作る。Instance は生成しない
-    ScriptComponent() = default;
-    /// @brief 検証済み候補へ置き換える。失敗時は旧設定を保つ
-    [[nodiscard]] Result<void> set_scripts(std::vector<ScriptDescriptor> a_scripts);
-    /// @brief 次の設定変更・Component の移動 / 削除まで設定を借用する
-    [[nodiscard]] const std::vector<ScriptDescriptor> &scripts() const noexcept;
-
-  private:
-    friend class ScriptSystem;
-    // 実行リストも同じ設定を所有し、Component の移動や再生成を越えて同一性を比較する
-    std::shared_ptr<const std::vector<ScriptDescriptor>> m_scripts;
-};
-
 /// @brief World Owner Thread で Script Instance を生成・更新・停止してから Game DLL を解放する
 /// World の終端失敗でも shutdown が全 Instance を回収する。再入と World の使い回しを拒否する
 class ScriptSystem final : public WorldSystem
@@ -152,6 +157,8 @@ class ScriptSystem final : public WorldSystem
     /// @brief 全割当を検証・生成し、対象の start を終えてから on_enable を呼ぶ
     /// 非 Active / 無効な Script も型の不一致を検出する
     [[nodiscard]] Result<void> initialize(World &a_world) override;
+    /// @brief 再貸出の前に、旧世代の Script と購読、所有中の要求を停止する
+    [[nodiscard]] Result<void> on_pool_returns(World &a_world) override;
     /// @brief 追加 Scene の Script 設定を現在の Module と照合する。失敗時は World を変更しない
     [[nodiscard]] Result<void> validate_scene(const Scene &a_scene) const;
     /// @brief World 更新間に保存項目と購読を候補で復元し、成功時だけ旧 DLL の所有を手放す
@@ -169,6 +176,10 @@ class ScriptSystem final : public WorldSystem
                                                        std::uint32_t a_clip, std::uint32_t a_eventId);
     /// @brief Effect と同じ実体で実行中の Script へ再生の結果を通知する
     [[nodiscard]] Result<void> dispatch_effect_event(World &a_world, EntityHandle a_receiver, EffectEvent a_reason);
+    /// @brief Owner Thread から World 更新後に、同じ Scene の有効な Script だけへ順に通知する
+    /// 引数と文字列を呼出中だけ借用する。再入不可。失敗時は後続を呼ばず、それまでの処理は巻き戻さない
+    [[nodiscard]] Result<void> dispatch_timeline_event(World &a_world, SceneInstanceHandle a_owner,
+                                                       const CueScriptTimelineEvent &a_event);
     /// @brief 更新後の接触を有効な双方の Script に通知する。World Owner 上の同じ固定 Tick から呼ぶ
     /// 借用する Event は呼出中だけ参照し、失敗は World の回収に委ねる
     [[nodiscard]] Result<void> dispatch_collision_events(World &a_world, std::span<const CollisionEvent> a_events);
